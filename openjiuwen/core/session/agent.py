@@ -263,16 +263,16 @@ class Session:
             return self
         from openjiuwen.core.runner.callback import trigger
         from openjiuwen.core.runner.callback.events import SessionEvents
-        await trigger(SessionEvents.AGENT_SESSION_CREATED,
-                                    session_id=self.get_session_id(),
-                                    card=self._card,
-                                    session=self)
         inputs = kwargs.get("inputs")
         if self._checkpointer_injected:
             checkpointer = self._inner.checkpointer()
         else:
             checkpointer = CheckpointerFactory.get_checkpointer()
         await checkpointer.pre_agent_execute(self._inner, inputs)
+        await trigger(SessionEvents.AGENT_SESSION_CREATED,
+                      session_id=self.get_session_id(),
+                      card=self._card,
+                      session=self)
         self._pre_run_done = True
         return self
 
