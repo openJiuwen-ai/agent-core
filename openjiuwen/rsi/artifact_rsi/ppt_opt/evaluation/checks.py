@@ -109,6 +109,7 @@ def _options(options):
         "timeout",
         "python",
         "probes",
+        "instruction_model",
     }
     if set(result) - allowed:
         raise invalid(f"Unknown options: {sorted(set(result) - allowed)}")
@@ -128,6 +129,10 @@ def _options(options):
         raise invalid("timeout must be positive")
     if "cache_enabled" in result and type(result["cache_enabled"]) is not bool:
         raise invalid("cache_enabled must be boolean")
+    if "instruction_model" in result and (
+        not isinstance(result["instruction_model"], str) or not result["instruction_model"].strip()
+    ):
+        raise invalid("instruction_model must be a nonempty model name")
     selected = result.get("probes") or DEFAULT_PROBES
     if (
         not isinstance(selected, (list, tuple))
@@ -306,6 +311,7 @@ def _evaluate(request, report, options, reviewer, baseline):
     directory = Path(report["report_path"]).parent
     options["request_limit_dir"] = str(directory / "request_slots")
     frozen = FrozenInputs(directory / "frozen")
+    instruction = None
     try:
         if "content" in options.get("routes", ["spatial", "content"]):
             options["source_run"] = str(frozen.freeze_source(request.source_run))
@@ -323,6 +329,17 @@ def _evaluate(request, report, options, reviewer, baseline):
             snapshots, directory / "native", options, bounded_reviewer, options["spatial_model"], baseline
         )
         report["native_report_path"] = native["report_path"]
+        if request.requirements is not None:
+            from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.instruction.evaluator import evaluate_for_quality
+
+            instruction = evaluate_for_quality(
+                request.requirements,
+                snapshots,
+                directory,
+                options,
+                options.get("source_run") or request.source_run,
+                getattr(request, "deck_slide_ids", None),
+            )
         frozen.verify()
         probes.verify_snapshots(native["snapshots"])
         add_check(report, "integrity", "passed", "All evaluated page and source snapshots verified")
@@ -379,11 +396,30 @@ def _evaluate(request, report, options, reviewer, baseline):
         for route in report["evaluated_routes"]:
             if route not in {item["check_id"] for item in report["checks"]}:
                 add_check(report, route, "not_run", "Evaluation could not complete")
-    return finish(report)
+    quality = finish(report)
+    if request.requirements is not None:
+        from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.instruction.reporting import combine_reports
+
+        if instruction is None:
+            instruction = _instruction_not_run(request, directory, "Quality evaluation did not complete")
+        return combine_reports(quality, instruction, directory)
+    return quality
 
 
 def _preflight(request, reviewer, options):
     _pages(request.pages)
+    if request.requirements is not None:
+        from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.schema.instruction import validate_requirements
+
+        validate_requirements(request.requirements)
+        # Validate scope metadata even when quality prerequisites would short-circuit.
+        inventory = getattr(request, "deck_slide_ids", None)
+        if inventory is not None and (not inventory or len(inventory) != len(set(inventory))):
+            raise invalid("deck_slide_ids must be nonempty and unique")
+        if request.source_run and inventory is not None:
+            context = source_context(request.source_run, Path(__file__).parent)
+            if set(inventory) != {slide["slide_id"] for slide in context["blueprint"]["slides"]}:
+                raise invalid("deck_slide_ids must match source blueprint")
     routes = options.get("routes", ["spatial", "content"])
     if "spatial" in routes and not callable(reviewer):
         raise invalid("spatial checks require a reviewer(page_snapshot) callable")
@@ -392,6 +428,40 @@ def _preflight(request, reviewer, options):
             raise invalid("content checks require source_run")
         source_context(request.source_run, Path(__file__).parent)
     return _baseline(request.baseline_report_path)
+
+
+def _instruction_not_run(request, directory, reason):
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import digest
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.instruction.evaluator import _unavailable
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.instruction.reporting import summarize
+
+    path = Path(directory) / "instruction"
+    path.mkdir(exist_ok=False)
+    requirements = request.requirements
+    report = {
+        "schema_version": "1.0",
+        "evaluation_id": "instruction-review",
+        "requirements": [item.model_dump() for item in requirements],
+        "requirements_sha256": digest([item.model_dump() for item in requirements]),
+        "snapshots": [],
+        "report_path": str((path / "instruction_report.json").resolve()),
+        **summarize(requirements, [_unavailable(item, reason) for item in requirements]),
+    }
+    write_json(report["report_path"], report)
+    return report
+
+
+def _finish_prerequisite_failure(request, report):
+    quality = finish(report)
+    if request.requirements is None:
+        return quality
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.instruction.reporting import combine_reports
+
+    directory = Path(report["report_path"]).parent
+    instruction = _instruction_not_run(
+        request, directory, "Quality prerequisites did not pass; instructions were not evaluated"
+    )
+    return combine_reports(quality, instruction, directory)
 
 
 @public_boundary
@@ -419,7 +489,7 @@ def check_turn(request: dict, reviewer=None) -> dict:
     if not proceed:
         for route in report["evaluated_routes"]:
             add_check(report, route, "not_run", "Step prerequisites did not pass")
-        return finish(report)
+        return _finish_prerequisite_failure(parsed, report)
     return _evaluate(parsed, report, options, reviewer, baseline)
 
 
@@ -448,5 +518,5 @@ def check_submission(request: dict, reviewer) -> dict:
     if not complete:
         for route in options["routes"]:
             add_check(report, route, "not_run", "Final pages must exactly match blueprint")
-        return finish(report)
+        return _finish_prerequisite_failure(parsed, report)
     return _evaluate(parsed, report, options, reviewer, baseline)

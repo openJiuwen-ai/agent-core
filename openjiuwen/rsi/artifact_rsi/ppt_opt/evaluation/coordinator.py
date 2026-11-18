@@ -234,7 +234,9 @@ def review_pages(pages, output_dir, options=None, baseline=None):
 
 
 @public_boundary
-def review_run(run_path: str | Path, output_dir: str | Path, options: dict | None = None) -> dict:
+def review_run(
+    run_path: str | Path, output_dir: str | Path, options: dict | None = None, *, requirements: list[dict] | None = None
+) -> dict:
     run_path = Path(run_path).resolve()
     options = {**(options or {}), "source_run": run_path}
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.checks import _options
@@ -245,6 +247,11 @@ def review_run(run_path: str | Path, output_dir: str | Path, options: dict | Non
         if key not in {"source_run", "mode", "model", "slides", "probe_root", "request_limit_dir"}
     }
     _options(shared)
+    parsed_requirements = None
+    if requirements is not None:
+        from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.schema.instruction import validate_requirements
+
+        parsed_requirements = validate_requirements(requirements)
     if options.get("mode", "content") not in {"off", "content"}:
         raise invalid("mode must be content or off")
     requested = options.get("probes") or DEFAULT_PROBES
@@ -289,4 +296,8 @@ def review_run(run_path: str | Path, output_dir: str | Path, options: dict | Non
         raise invalid("Some requested slide IDs have no generated HTML")
     if len({page["slide_id"] for page in pages}) != len(pages):
         raise invalid("Duplicate generated slide IDs")
+    if parsed_requirements is not None:
+        from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.instruction.evaluator import review_with_instructions
+
+        return review_with_instructions(pages, run_path, output_dir, options, parsed_requirements)
     return review_pages(pages, output_dir, options)

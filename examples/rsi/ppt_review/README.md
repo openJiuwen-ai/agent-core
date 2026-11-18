@@ -33,3 +33,10 @@ fixtures, not model-generated repairs. Each run requires a new output directory;
 to inspect the HTML/source material before any model calls, then `--run-prepared`
 to evaluate it. Real-model evaluations can fail or remain incomplete; the script
 does not force successful quality verdicts.
+
+For standalone structured user-requirement evaluation, prepare a JSON request
+using the [instruction review guide](../../../docs/zh/rsi/presentation_instruction_review.md), then run:
+
+```powershell
+python examples/rsi/ppt_review/instruction_review_example.py D:/reviews/instruction_request.json
+```
