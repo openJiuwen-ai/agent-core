@@ -85,6 +85,7 @@ dependencies = [
 # A2A: required for `openjiuwen.remote_clients` / `openjiuwen.server_adapters` A2A entry
 # points (`pip install "openjiuwen[all-a2a]"` — entry points do not auto-install deps).
 [project.optional-dependencies]
+ppt-review = ["playwright>=1.49,<2", "Pillow>=10.4"]
 # Parallel to `all-mq` / `all-storage` / `all-vector` (integration bundle name).
 all-a2a = ["a2a-sdk[http-server]==1.0.0"]
 pulsar = ["pulsar-client>=3.5.0"]
@@ -207,6 +208,8 @@ include = ["openjiuwen*"]
 
 [tool.setuptools.package-data]
 openjiuwen = [
+    "rsi/artifact_rsi/ppt_opt/evaluation/**/*.json",
+    "rsi/artifact_rsi/ppt_opt/evaluation/third_party/*.txt",
     "rsi/**/*.yaml",
     "rsi/**/*.md",
     "rsi/**/*.template",

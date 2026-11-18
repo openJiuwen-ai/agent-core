@@ -1,0 +1,1714 @@
+{
+  "A01": {
+    "issue_type": "weak_thesis",
+    "family": "A",
+    "summary": "A01: Weak Thesis — thesis_clarity",
+    "checks": [
+      {
+        "id": "A01.1",
+        "text": "Multiple competing purposes exist without a clear hierarchy",
+        "source": "fail_if"
+      },
+      {
+        "id": "A01.2",
+        "text": "The main point is too vague to act on or remember",
+        "source": "fail_if"
+      },
+      {
+        "id": "A01.3",
+        "text": "Early slides and late slides appear to serve different purposes",
+        "source": "fail_if"
+      },
+      {
+        "id": "A01.4",
+        "text": "The deck reads as source-dumping without a unifying thread",
+        "source": "fail_if"
+      },
+      {
+        "id": "A01.5",
+        "text": "no discernible purpose can be extracted",
+        "source": "severity_critical"
+      },
+      {
+        "id": "A01.6",
+        "text": "purpose exists but competes with other threads or is too vague",
+        "source": "severity_major"
+      },
+      {
+        "id": "A01.7",
+        "text": "purpose is present but could be sharpened",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "A02": {
+    "issue_type": "missing_context",
+    "family": "A",
+    "summary": "A02: Missing Context — opening_context",
+    "checks": [
+      {
+        "id": "A02.1",
+        "text": "The deck jumps into details without framing the problem or situation",
+        "source": "fail_if"
+      },
+      {
+        "id": "A02.2",
+        "text": "Generic title pages waste the opening without providing context",
+        "source": "fail_if"
+      },
+      {
+        "id": "A02.3",
+        "text": "Audience relevance appears much later than slides 1–2",
+        "source": "fail_if"
+      },
+      {
+        "id": "A02.4",
+        "text": "Later slides depend on context that was never introduced",
+        "source": "fail_if"
+      },
+      {
+        "id": "A02.5",
+        "text": "the audience cannot orient themselves after the first two slides",
+        "source": "severity_critical"
+      },
+      {
+        "id": "A02.6",
+        "text": "partial context is given but key framing is missing",
+        "source": "severity_major"
+      },
+      {
+        "id": "A02.7",
+        "text": "context is present but could be stronger",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "A03": {
+    "issue_type": "poor_flow",
+    "family": "A",
+    "summary": "A03: Poor Flow — logical_flow",
+    "checks": [
+      {
+        "id": "A03.1",
+        "text": "A specific transition between two adjacent slides has no logical bridge",
+        "source": "fail_if"
+      },
+      {
+        "id": "A03.2",
+        "text": "multiple transitions are broken and the deck feels random",
+        "source": "severity_critical"
+      },
+      {
+        "id": "A03.3",
+        "text": "a key transition is missing and disrupts comprehension",
+        "source": "severity_major"
+      },
+      {
+        "id": "A03.4",
+        "text": "a single transition is rough but recoverable",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "A04": {
+    "issue_type": "title_content_mismatch",
+    "family": "A",
+    "summary": "A04: Title–Content Mismatch — title_content_alignment",
+    "checks": [
+      {
+        "id": "A04.1",
+        "text": "A title promises one topic but the body presents another",
+        "source": "fail_if"
+      },
+      {
+        "id": "A04.2",
+        "text": "A title states a conclusion not supported by the slide's evidence",
+        "source": "fail_if"
+      },
+      {
+        "id": "A04.3",
+        "text": "Multiple slides use generic labels where specific titles are needed",
+        "source": "fail_if"
+      },
+      {
+        "id": "A04.4",
+        "text": "Titles systematically mislead the reader about slide content",
+        "source": "fail_if"
+      },
+      {
+        "id": "A04.5",
+        "text": "titles actively mislead across multiple slides",
+        "source": "severity_critical"
+      },
+      {
+        "id": "A04.6",
+        "text": "a key slide's title contradicts its content",
+        "source": "severity_major"
+      },
+      {
+        "id": "A04.7",
+        "text": "a title is vague but not misleading",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "A05": {
+    "issue_type": "misallocated_detail",
+    "family": "A",
+    "summary": "A05: Misallocated Detail — detail_allocation",
+    "checks": [
+      {
+        "id": "A05.1",
+        "text": "The same point is restated across slides without adding value",
+        "source": "fail_if"
+      },
+      {
+        "id": "A05.2",
+        "text": "Verbose qualifiers push the core argument into a small corner — but faithfully quoting a source is NOT a failure",
+        "source": "fail_if"
+      },
+      {
+        "id": "A05.3",
+        "text": "the core argument is buried and a reader would miss it",
+        "source": "severity_critical"
+      },
+      {
+        "id": "A05.4",
+        "text": "significant space is wasted on redundancy",
+        "source": "severity_major"
+      },
+      {
+        "id": "A05.5",
+        "text": "detail allocation is slightly off but the main point is still findable",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "A06": {
+    "issue_type": "weak_closing",
+    "family": "A",
+    "summary": "A06: Weak Closing — closing_closure",
+    "checks": [
+      {
+        "id": "A06.1",
+        "text": "The deck ends abruptly without synthesis",
+        "source": "fail_if"
+      },
+      {
+        "id": "A06.2",
+        "text": "The closing slide repeats prior bullets without adding implications",
+        "source": "fail_if"
+      },
+      {
+        "id": "A06.3",
+        "text": "The ending does not connect back to the stated purpose",
+        "source": "fail_if"
+      },
+      {
+        "id": "A06.4",
+        "text": "The deck stops on a detail slide and feels unfinished",
+        "source": "fail_if"
+      },
+      {
+        "id": "A06.5",
+        "text": "there is no closing synthesis and the deck just stops",
+        "source": "severity_critical"
+      },
+      {
+        "id": "A06.6",
+        "text": "a closing exists but fails to connect to the opening",
+        "source": "severity_major"
+      },
+      {
+        "id": "A06.7",
+        "text": "the closing is adequate but could be stronger",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "A07": {
+    "issue_type": "placeholder_slide",
+    "family": "A",
+    "summary": "A07: Placeholder Slide — placeholder_slide",
+    "checks": [
+      {
+        "id": "A07.1",
+        "text": "A slide has only a title with no body, evidence, or visual",
+        "source": "fail_if"
+      },
+      {
+        "id": "A07.2",
+        "text": "Multiple structural placeholders appear throughout the deck",
+        "source": "fail_if"
+      },
+      {
+        "id": "A07.3",
+        "text": "A slide is a near-duplicate of another slide",
+        "source": "fail_if"
+      },
+      {
+        "id": "A07.4",
+        "text": "Page budget is wasted on purely cosmetic slides",
+        "source": "fail_if"
+      },
+      {
+        "id": "A07.5",
+        "text": "multiple slides are empty placeholders wasting significant budget",
+        "source": "severity_critical"
+      },
+      {
+        "id": "A07.6",
+        "text": "a single slide is clearly a placeholder in a key position",
+        "source": "severity_major"
+      },
+      {
+        "id": "A07.7",
+        "text": "a slide is thin but not entirely empty",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "B01": {
+    "issue_type": "visual_inconsistency",
+    "family": "B_visual",
+    "summary": "B01: Visual Consistency — visual_inconsistency",
+    "checks": [
+      {
+        "id": "B01.1",
+        "text": "Inconsistent type scales or margins across slides",
+        "source": "fail_if"
+      },
+      {
+        "id": "B01.2",
+        "text": "Arbitrary color changes between slides with no logical basis",
+        "source": "fail_if"
+      },
+      {
+        "id": "B01.3",
+        "text": "Inconsistent recurring components (e.g., cards styled differently for no reason)",
+        "source": "fail_if"
+      },
+      {
+        "id": "B01.4",
+        "text": "Deck feels assembled from unrelated templates",
+        "source": "fail_if"
+      },
+      {
+        "id": "B01.5",
+        "text": "Full-width title bands or title rules alternate between Primary, Accent, Secondary, or Support hues across body slides; filled and light treatments may vary, but their structural hue must stay Primary",
+        "source": "fail_if"
+      },
+      {
+        "id": "B01.6",
+        "text": "deck-wide inconsistency across multiple dimensions (type, color, spacing)",
+        "source": "severity_critical"
+      },
+      {
+        "id": "B01.7",
+        "text": "clear inconsistency in one dimension across multiple slides",
+        "source": "severity_major"
+      },
+      {
+        "id": "B01.8",
+        "text": "subtle inconsistency noticeable only on close inspection",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "B02": {
+    "issue_type": "layout_inappropriate",
+    "family": "B_visual",
+    "summary": "B02: Layout Appropriateness - layout_inappropriate",
+    "checks": [
+      {
+        "id": "B02.1",
+        "text": "The slide uses a layout skeleton that does not match the content task, such as a process shown as unrelated cards, a comparison shown as disconnected prose, or a figure-centric point placed in a layout that prevents figure inspection.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B02.2",
+        "text": "The slide has no identifiable first focal region or reading path because co-equal regions share similar size/weight/placement and lack sequence, hierarchy labels, or grouping cues.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B02.3",
+        "text": "A secondary region, note, decoration, metadata block, or supporting image is larger, darker, more central, or more saturated than the actual core message, causing the core message to be compressed or visually subordinated.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B02.4",
+        "text": "Multiple major regions, typically four or more, are presented as competing peers even though titles, labels, or content semantics indicate hierarchy, sequence, or grouping.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B02.5",
+        "text": "Title and subtitle/body roles are structurally ambiguous because they use near-identical placement, size, weight, and spacing, making the heading stack read as one undifferentiated block.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B02.6",
+        "text": "A slide that needs side-by-side comparison, ordered stages, or input-output reasoning uses a free-form scatter of boxes/text/images that forces the viewer to infer the relationships from content alone.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B02.7",
+        "text": "the layout skeleton makes the main message or content relationship incomprehensible.",
+        "source": "severity_critical"
+      },
+      {
+        "id": "B02.8",
+        "text": "the layout choice visibly works against the content task and slows or confuses reading.",
+        "source": "severity_major"
+      },
+      {
+        "id": "B02.9",
+        "text": "one local structural choice slows reading, but the intended message and reading path remain recoverable.",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "B03": {
+    "issue_type": "overlap",
+    "family": "B_visual",
+    "summary": "B03: Overlap / Occlusion - overlap",
+    "checks": [
+      {
+        "id": "B03.1",
+        "text": "A text block, label, number, icon, table cell, chart mark, legend, or image is visibly covered by another element and the covered content becomes unreadable, ambiguous, or only partially inspectable.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B03.2",
+        "text": "A foreground/background layering choice lacks the contrast, padding, or overlay treatment needed to make the foreground content readable.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B03.3",
+        "text": "Chart internals collide: labels overlap labels, labels cover data marks, a legend covers plotted data, or axis/tick text collides with marks or captions.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B03.4",
+        "text": "An image, screenshot, figure, or video frame is placed over nearby text or a panel so that either the image or the text/panel cannot be inspected.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B03.5",
+        "text": "Decorative shapes, dividers, diagonal rules, badges, header/footer bands, or container backgrounds cut through or cover meaningful content.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B03.6",
+        "text": "A repair moves or scales an element so that a previously readable neighbor is now partially hidden, even if the moved element itself looks larger or more prominent.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B03.7",
+        "text": "primary content, key data, or the main figure is hidden enough that the slide cannot be interpreted.",
+        "source": "severity_critical"
+      },
+      {
+        "id": "B03.8",
+        "text": "meaningful content is partially occluded and reading or inspection is clearly impaired.",
+        "source": "severity_major"
+      },
+      {
+        "id": "B03.9",
+        "text": "non-primary overlap affects a local label, icon, or decorative-adjacent element, but the main message remains recoverable.",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "B04": {
+    "issue_type": "text_overflow",
+    "family": "B_visual",
+    "summary": "B04: Text Overflow — text_overflow",
+    "checks": [
+      {
+        "id": "B04.1",
+        "text": "Text is cut off, clipped, or extends beyond its container",
+        "source": "fail_if"
+      },
+      {
+        "id": "B04.2",
+        "text": "Text is so dense that lines merge together",
+        "source": "fail_if"
+      },
+      {
+        "id": "B04.3",
+        "text": "text is literally hidden — content is lost and cannot be read",
+        "source": "severity_critical"
+      },
+      {
+        "id": "B04.4",
+        "text": "text visibly extends outside its container or is truncated",
+        "source": "severity_major"
+      },
+      {
+        "id": "B04.5",
+        "text": "text is cramped but fully visible",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "B05": {
+    "issue_type": "low_contrast",
+    "family": "B_visual",
+    "summary": "B05: Low Contrast - low_contrast",
+    "checks": [
+      {
+        "id": "B05.1",
+        "text": "Text is difficult to read because foreground and background have low luminance contrast, regardless of the specific colors used.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B05.2",
+        "text": "Text is difficult to read because foreground and background have similar hue and saturation, such as tinted text on a similarly tinted panel.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B05.3",
+        "text": "Text over an image, chart, gradient, or textured area becomes unreadable in some region because the background varies behind it.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B05.4",
+        "text": "Secondary but still meaningful text, such as captions, footnotes, axis labels, legends, or table notes, falls below readable contrast for its size.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B05.5",
+        "text": "Information-bearing chart marks, icons, separators, or emphasis colors are so close to the background that the encoded distinction is difficult to see.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B05.6",
+        "text": "A repair changes palette or background treatment and leaves formerly readable text or labels with noticeably worse contrast.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B05.7",
+        "text": "primary title, key takeaway, main number, or essential chart label is nearly invisible or unreadable.",
+        "source": "severity_critical"
+      },
+      {
+        "id": "B05.8",
+        "text": "body text or important labels are difficult to read and the slide's content requires those elements to understand the message.",
+        "source": "severity_major"
+      },
+      {
+        "id": "B05.9",
+        "text": "secondary text or marks have marginal contrast but remain decipherable.",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "B06": {
+    "issue_type": "text_visual_imbalance",
+    "family": "B_visual",
+    "summary": "B06: Text-Visual Imbalance - text_visual_imbalance",
+    "checks": [
+      {
+        "id": "B06.1",
+        "text": "The slide is essentially a single image, screenshot, or figure without caption, annotation, title linkage, or takeaway text that states why the visual supports the claim.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B06.2",
+        "text": "Dense prose or bullets are used for content that naturally requires visual structure, such as process steps, model architecture, causal flow, grouped factors, or spatial relationships.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B06.3",
+        "text": "Relevant source figures, tables, charts, or diagrams are available and central to the slide's stated point, but the slide replaces them with less effective prose.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B06.4",
+        "text": "Decorative imagery, background photography, or large icons occupy one of the main content regions while adding no label, evidence, relationship, or explanatory role, causing meaningful text or data to be reduced.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B06.5",
+        "text": "A slide uses a visual as the main communication mode, but missing labels, callouts, legend, or explanatory text prevent the visual from being read as evidence for the title/claim.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B06.6",
+        "text": "The slide uses prose as the main communication mode even though the same visible content already contains named categories, relationships, stages, or evidence that should be organized visually for scanning.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B06.7",
+        "text": "the chosen communication mode prevents the main point from being understood.",
+        "source": "severity_critical"
+      },
+      {
+        "id": "B06.8",
+        "text": "the slide needs a specific missing text or visual role for comprehension or source-grounded explanation.",
+        "source": "severity_major"
+      },
+      {
+        "id": "B06.9",
+        "text": "one text/visual role is under-specified, but the slide remains readable and interpretable.",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "B07": {
+    "issue_type": "form_misfit",
+    "family": "B_visual",
+    "summary": "B07: Form Misfit - form_misfit",
+    "checks": [
+      {
+        "id": "B07.1",
+        "text": "The form encodes the wrong relationship, such as using a pie chart for a trend, a line chart for unordered categories, or a flowchart for unrelated peer facts.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B07.2",
+        "text": "A table, chart, or diagram makes the intended comparison, trend, composition, distribution, relationship, process, hierarchy, or architecture harder to perceive than structured text would.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B07.3",
+        "text": "The visual encoding creates low discrimination for important differences, such as compressed bar/line variation, inappropriate axis domain, excessive aggregation, or too many nearly indistinguishable series.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B07.4",
+        "text": "The axis or scale minimizes meaningful differences by using an inappropriate range, baseline, transformation, or aggregation for the stated claim.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B07.5",
+        "text": "The axis or scale exaggerates minor differences by truncating, stretching, or transforming values without clear labeling and justification.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B07.6",
+        "text": "A process, causal, or architecture diagram has semantic connector errors, such as wrong arrow direction, missing input/output, false sequence, or unlabeled component interactions.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B07.7",
+        "text": "Diagram elements do not match the concepts they represent, such as using hierarchy/nesting for non-hierarchical items or peer boxes for parent-child relationships.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B07.8",
+        "text": "The visual merely restates adjacent text while occupying a main content region and adding no structural relationship, lookup value, or pattern perception.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B07.9",
+        "text": "A chart or diagram is not interpretable because essential labels are missing, such as both axis labels and value labels, unexplained units, or unlabeled series/legend.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B07.10",
+        "text": "A multi-metric or multi-series result is encoded in a form that prevents fair comparison because scales, baselines, or groupings are inconsistent.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B07.11",
+        "text": "the form actively misleads about the data, process, hierarchy, or system relationship.",
+        "source": "severity_critical"
+      },
+      {
+        "id": "B07.12",
+        "text": "the form encodes the relationship incorrectly enough to impede interpretation.",
+        "source": "severity_major"
+      },
+      {
+        "id": "B07.13",
+        "text": "one local encoding choice reduces clarity, but the intended relationship remains recoverable.",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "B08": {
+    "issue_type": "irrelevant_visual",
+    "family": "B_visual",
+    "summary": "B08: Irrelevant Visual — irrelevant_visual",
+    "checks": [
+      {
+        "id": "B08.1",
+        "text": "Decorative images are arbitrary — no connection to slide content",
+        "source": "fail_if"
+      },
+      {
+        "id": "B08.2",
+        "text": "Visuals create misleading associations with the topic",
+        "source": "fail_if"
+      },
+      {
+        "id": "B08.3",
+        "text": "Repeated decorative elements waste valuable slide space",
+        "source": "fail_if"
+      },
+      {
+        "id": "B08.4",
+        "text": "A visual could be removed with no information loss",
+        "source": "fail_if"
+      },
+      {
+        "id": "B08.5",
+        "text": "visual actively misleads or significantly wastes space",
+        "source": "severity_major"
+      },
+      {
+        "id": "B08.6",
+        "text": "visual is tangential but not harmful",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "B09": {
+    "issue_type": "density_imbalance",
+    "family": "B_visual",
+    "summary": "B09: Density Imbalance - density_imbalance",
+    "checks": [
+      {
+        "id": "B09.1",
+        "text": "Substantive content is clustered in a corner, edge, or narrow band while a contiguous blank region of comparable or larger visual weight has no framing, counterweight, directional role, or hierarchy function.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B09.2",
+        "text": "The element implied by the title or claim as focal is smaller, less central, or lower contrast than secondary notes, decorations, or blank space, and its details are not comfortably inspectable.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B09.3",
+        "text": "A contiguous blank region sits between title and body, between related groups, or along the expected reading path, causing the visible sequence to break.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B09.4",
+        "text": "Related existing elements lack a shared container, alignment axis, proximity, or scale relationship, so they read as isolated fragments rather than one composition.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B09.5",
+        "text": "The visible elements do not establish a primary focal area or complete group structure for the slide's stated task, even though the issue can be fixed by rearranging/rescaling existing elements rather than adding new content.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B09.6",
+        "text": "Multiple groups occupy the same visual zone with similar size/color weight and no separator, container, label, or spacing cue that assigns priority.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B09.7",
+        "text": "Gaps between semantic groups are comparable to or smaller than internal line, item, or label gaps, so group boundaries are not distinguishable at full-slide scale.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B09.8",
+        "text": "Content is technically visible, but scanning requires reading many adjacent elements of similar weight before the main sequence or grouping can be found.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B09.9",
+        "text": "A repair increases element size or adds structure but leaves neighboring groups with insufficient separation, causing a new crowding problem.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B09.10",
+        "text": "A chart, image, table, diagram, or focal panel cannot be inspected comfortably at full-slide scale.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B09.11",
+        "text": "The element is described or titled as central, but its rendered size makes it visually secondary to captions, side notes, decorations, or whitespace.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B09.12",
+        "text": "The element occupies much less visual weight than its assigned region while surrounding blank space, captions, notes, or decoration draw more attention.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B09.13",
+        "text": "Enlarging the element within its region would improve inspection and hierarchy without causing overlap, clipping, or loss of visible content.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B09.14",
+        "text": "Repeated peer panels, columns, cards, or list groups have no visible semantic reason for large differences in emptiness, height, density, or visual weight.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B09.15",
+        "text": "One peer region is compressed while another has avoidable internal slack, weakening comparison or reading order.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B09.16",
+        "text": "Equal-role peer groups use inconsistent scale or whitespace allocation that makes one item appear more important without semantic reason.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B09.17",
+        "text": "The mismatch is visible at the group level; it is not just a few pixels of bottom-edge difference or normal variation in text length.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B09.18",
+        "text": "the slide is effectively unusable because density/canvas use blocks reading, inspection, or basic composition.",
+        "source": "severity_critical"
+      },
+      {
+        "id": "B09.19",
+        "text": "the imbalance is visible at first glance and materially harms scanning, interpretation, or comparison.",
+        "source": "severity_major"
+      },
+      {
+        "id": "B09.20",
+        "text": "the imbalance is clear but non-blocking; do not report personal style preference.",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "B10": {
+    "issue_type": "missing_data_visualization",
+    "family": "B_visual",
+    "summary": "B10: Missing Data Visualization - missing_data_visualization",
+    "checks": [
+      {
+        "id": "B10.1",
+        "text": "Five or more numeric results, percentages, measurements, model scores, or benchmark values are presented mainly as prose or unaligned bullets and the slide asks the viewer to compare them.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B10.2",
+        "text": "A trend, before/after change, ablation, ranking, distribution, or multi-metric result is described in text but not visually organized, so the viewer must compare values manually to see the pattern.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B10.3",
+        "text": "A raw quantitative table with multiple rows/columns/groups is shown without grouping, highlighting, sorting, sparklines, heatmap treatment, or summary structure, so the key result is not visually discoverable.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B10.4",
+        "text": "Numeric evidence is central to the slide's claim, but the current prose makes the viewer manually compute direction, magnitude, or relative importance.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B10.5",
+        "text": "Multiple datasets, methods, conditions, cohorts, or time points are compared in sentences where an aligned chart/table/matrix would materially reduce cognitive load.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B10.6",
+        "text": "A repair preserves numeric prose but still fails to expose the intended quantitative pattern or comparison.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B10.7",
+        "text": "central quantitative evidence is impossible or highly error-prone to interpret because it is not visually organized.",
+        "source": "severity_critical"
+      },
+      {
+        "id": "B10.8",
+        "text": "the current prose/table form slows or obscures interpretation of a central quantitative comparison, trend, ranking, or result pattern.",
+        "source": "severity_major"
+      },
+      {
+        "id": "B10.9",
+        "text": "visualization would improve scanning, but the numeric message remains understandable.",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "B11": {
+    "issue_type": "typography_error",
+    "family": "B_visual",
+    "summary": "B11: Text Clarity — typography_error",
+    "checks": [
+      {
+        "id": "B11.1",
+        "text": "Garbled or corrupted characters visible",
+        "source": "fail_if"
+      },
+      {
+        "id": "B11.2",
+        "text": "Words broken mid-word (not at syllable boundaries)",
+        "source": "fail_if"
+      },
+      {
+        "id": "B11.3",
+        "text": "Special characters appear as empty boxes or placeholder glyphs",
+        "source": "fail_if"
+      },
+      {
+        "id": "B11.4",
+        "text": "Encoding artifacts visible (mojibake, escape sequences)",
+        "source": "fail_if"
+      },
+      {
+        "id": "B11.5",
+        "text": "Rendering artifacts: misplaced elements, CSS collapse, HTML tags visible in output",
+        "source": "fail_if"
+      },
+      {
+        "id": "B11.6",
+        "text": "Container rendering defects: missing borders, overlapping labels, half-clipped characters, off-center elements",
+        "source": "fail_if"
+      },
+      {
+        "id": "B11.7",
+        "text": "primary text garbled or unreadable",
+        "source": "severity_critical"
+      },
+      {
+        "id": "B11.8",
+        "text": "multiple rendering errors or font size below 10pt",
+        "source": "severity_major"
+      },
+      {
+        "id": "B11.9",
+        "text": "isolated character rendering issue in secondary text",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "B12": {
+    "issue_type": "formatting_error",
+    "family": "B_visual",
+    "summary": "B12: Formatting Consistency — formatting_error",
+    "checks": [
+      {
+        "id": "B12.1",
+        "text": "Font sizes change inconsistently within a single text block",
+        "source": "fail_if"
+      },
+      {
+        "id": "B12.2",
+        "text": "Line spacing varies within a single text block",
+        "source": "fail_if"
+      },
+      {
+        "id": "B12.3",
+        "text": "Capitalization is inconsistent across similar elements (some titles capitalized, others not)",
+        "source": "fail_if"
+      },
+      {
+        "id": "B12.4",
+        "text": "Visible formatting artifacts (extra spaces, broken formatting)",
+        "source": "fail_if"
+      },
+      {
+        "id": "B12.5",
+        "text": "Footnote-level elements using body-text-sized fonts (≥14pt)",
+        "source": "fail_if"
+      },
+      {
+        "id": "B12.6",
+        "text": "LaTeX rendering artifacts: raw `$...$` syntax visible, backslash commands showing as text",
+        "source": "fail_if"
+      },
+      {
+        "id": "B12.7",
+        "text": "formatting inconsistency clearly visible and distracting",
+        "source": "severity_major"
+      },
+      {
+        "id": "B12.8",
+        "text": "subtle inconsistency noticeable on close inspection",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "B13": {
+    "issue_type": "alignment_inconsistency",
+    "family": "B_visual",
+    "summary": "B13: Spatial Coherence / Alignment - alignment_inconsistency",
+    "checks": [
+      {
+        "id": "B13.1",
+        "text": "Same-role peers that should share an edge, centerline, baseline, width, or height visibly deviate from that shared anchor, weakening comparison or making the peer set read as unrelated placements.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B13.2",
+        "text": "Repeating peer items have visibly uneven gaps that are not explained by hierarchy, content length, or grouping structure.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B13.3",
+        "text": "A label/value, icon/text, figure/caption, title/body, or callout/target pair uses mismatched anchors or a larger-than-peer gap, weakening the association.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B13.4",
+        "text": "A related element is orphaned from its logical group because it is farther from its group than comparable group members are, lacks their shared anchor, or sits outside the group boundary/proximity cue.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B13.5",
+        "text": "Unrelated elements appear grouped because they are closer to each other, share an anchor, sit in the same container, or align more strongly with each other than with their true groups.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B13.6",
+        "text": "A natural group lacks a visible grouping cue, such as proximity, shared boundary, consistent padding, repeated alignment, or connector, so the viewer must infer the grouping only from text.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B13.7",
+        "text": "Peer panels, columns, or cards with equal semantic role use inconsistent internal padding, edge rhythm, label placement, or slack distribution that weakens comparison or implies a role difference not supported by content.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B13.8",
+        "text": "A repair fixes one element's position but leaves the peer set with a new near-miss alignment, uneven gap rhythm, or broken parent-child association.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B13.9",
+        "text": "spatial contract failures make the slide's grouping, comparison, or reading path materially ambiguous.",
+        "source": "severity_critical"
+      },
+      {
+        "id": "B13.10",
+        "text": "a visible group-level alignment, gap, anchor, or proximity failure harms scanning, comparison, association, or reading order.",
+        "source": "severity_major"
+      },
+      {
+        "id": "B13.11",
+        "text": "a local spatial inconsistency is visible but the group relationship and message remain clear.",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "B14": {
+    "issue_type": "form_redundancy",
+    "family": "B_visual",
+    "summary": "B14: Form Redundancy — form_redundancy",
+    "checks": [
+      {
+        "id": "B14.1",
+        "text": "Same data shown in a chart AND in bullet text restating the chart's values",
+        "source": "fail_if"
+      },
+      {
+        "id": "B14.2",
+        "text": "Numbered list repeats a diagram's steps one-by-one",
+        "source": "fail_if"
+      },
+      {
+        "id": "B14.3",
+        "text": "Metric card and adjacent text both state the same number",
+        "source": "fail_if"
+      },
+      {
+        "id": "B14.4",
+        "text": "large portion of slide is duplicated content",
+        "source": "severity_major"
+      },
+      {
+        "id": "B14.5",
+        "text": "small duplication that slightly wastes space",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "B15": {
+    "issue_type": "container_contract_breach",
+    "family": "B_visual",
+    "summary": "B15: Container Contract Breach — container_contract_breach",
+    "checks": [
+      {
+        "id": "B15.1",
+        "text": "Content extends beyond container borders",
+        "source": "fail_if"
+      },
+      {
+        "id": "B15.2",
+        "text": "Container is vastly oversized for its content (feels empty)",
+        "source": "fail_if"
+      },
+      {
+        "id": "B15.3",
+        "text": "Table cell content overflows or is truncated",
+        "source": "fail_if"
+      },
+      {
+        "id": "B15.4",
+        "text": "overflow makes content unreadable",
+        "source": "severity_critical"
+      },
+      {
+        "id": "B15.5",
+        "text": "clear visual break between content and container",
+        "source": "severity_major"
+      },
+      {
+        "id": "B15.6",
+        "text": "slight mismatch between content and container size",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "B16": {
+    "issue_type": "text_wall",
+    "family": "B_visual",
+    "summary": "B16: Text Wall — text_wall",
+    "checks": [
+      {
+        "id": "B16.1",
+        "text": "≥7 equal-weight bullets with no grouping, labels, or visual relief",
+        "source": "fail_if"
+      },
+      {
+        "id": "B16.2",
+        "text": "Bullet lengths vary wildly (1 line vs 4+ lines) with no grouping structure",
+        "source": "fail_if"
+      },
+      {
+        "id": "B16.3",
+        "text": "≥7 ungrouped bullets with no labels",
+        "source": "severity_major"
+      },
+      {
+        "id": "B16.4",
+        "text": "5–6 ungrouped bullets with no labels and no visual element",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "B17": {
+    "issue_type": "raw_figure",
+    "family": "B_visual",
+    "summary": "B17: Raw Figure - raw_figure",
+    "checks": [
+      {
+        "id": "B17.1",
+        "text": "Essential figure text, labels, legends, tick marks, node labels, or panel labels are unreadable at full-slide scale, and the slide relies on those details for its claim.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B17.2",
+        "text": "The slide asks the viewer to compare or locate specific panels, series, branches, stages, or marks inside a dense figure, but the relevant targets cannot be found from the rendered image and surrounding text.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B17.3",
+        "text": "The intended subject is mixed with source-page margins, partial neighboring panels, clipped prose, or extraction artifacts that weaken the figure frame.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B17.4",
+        "text": "A key trend, branch, or result is present but not highlighted or annotated, while surrounding slide text does not guide the viewer to it.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B17.5",
+        "text": "The figure is presented as the primary evidence, but the rendered image is so miniaturized, blurred, cropped, or internally cluttered that the specific evidence named by the slide cannot be identified.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B17.6",
+        "text": "the figure is essential evidence and is effectively unusable or misleading in the rendered slide.",
+        "source": "severity_critical"
+      },
+      {
+        "id": "B17.7",
+        "text": "the unreadable or unadapted figure materially harms inspection, hierarchy, or takeaway discovery.",
+        "source": "severity_major"
+      },
+      {
+        "id": "B17.8",
+        "text": "the adaptation weakness is visible but the slide remains understandable; do not report personal style preference.",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "B18": {
+    "issue_type": "color_semantic_mismatch",
+    "family": "B_visual",
+    "summary": "B18: Color Semantic Mismatch - color_semantic_mismatch",
+    "checks": [
+      {
+        "id": "B18.1",
+        "text": "The same semantic role changes hue or accent treatment within a slide or related slide sequence, making categories, states, or importance ambiguous.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B18.2",
+        "text": "The same color is used for different meanings in the same slide or nearby related slides, causing the viewer to infer a false relationship.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B18.3",
+        "text": "Neutral peer items use value-laden colors, such as success, danger, warning, or strong accent colors, implying good/bad/risk/priority where the content is merely parallel.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B18.4",
+        "text": "A strong accent falsely highlights a neutral, tentative, non-conclusive, or low-priority number or claim as if it were the main result.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B18.5",
+        "text": "Same-type containers, cards, process steps, or result blocks use inconsistent hero colors that imply different state, importance, or category without a content reason.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B18.6",
+        "text": "A categorical, ordered, or divergent palette maps colors to categories or values in a way that reverses, confuses, or obscures the intended meaning.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B18.7",
+        "text": "Cross-slide color semantics change for a recurring category, method, condition, or state while labels/legends do not define a new mapping, causing the recurring item to appear to mean something different.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B18.8",
+        "text": "color semantics reverse or materially falsify the meaning of a key result, state, category, or comparison.",
+        "source": "severity_critical"
+      },
+      {
+        "id": "B18.9",
+        "text": "color mapping or emphasis misleads the viewer about importance, category, state, or value judgment.",
+        "source": "severity_major"
+      },
+      {
+        "id": "B18.10",
+        "text": "color semantics are inconsistent or noisy but the content meaning is still recoverable.",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "B20": {
+    "issue_type": "svg_visual_defect",
+    "family": "B_visual",
+    "summary": "B20: SVG Visual Integrity — svg_visual_defect",
+    "checks": [
+      {
+        "id": "B20.1",
+        "text": "Two or more visible roles merge so that their separate jobs are difficult to parse.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B20.2",
+        "text": "Content visibly lacks sufficient room in its apparent owner, crosses a structural boundary, or appears to belong to the wrong region.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B20.3",
+        "text": "A relationship is detached, interrupted, misdirected, ambiguously attached, or routed through unrelated content in a misleading way.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B20.4",
+        "text": "An intersection or occlusion creates false grouping, false continuation, or an unclear foreground/background order.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B20.5",
+        "text": "Independent contours remain visibly continuous through the same junction and create a merged boundary, attachment, or label field with no clear reason.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B20.6",
+        "text": "A relationship passes a non-target enclosure or supporting contour through a fused, one-stroke-width crossing with no optical separation corridor.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B20.7",
+        "text": "Several otherwise legible parts create a full-slide-visible concentration of competing contours, marks, and labels.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B20.8",
+        "text": "Repeated peers use visibly inconsistent spacing, attachment, endpoints, or visual weight without semantic purpose.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B20.9",
+        "text": "Information-bearing content is clipped, distorted, duplicated, or visibly misregistered.",
+        "source": "fail_if"
+      },
+      {
+        "id": "B20.10",
+        "text": "the visible structure is materially misleading or unusable",
+        "source": "severity_critical"
+      },
+      {
+        "id": "B20.11",
+        "text": "an immediately visible failure impedes interpretation or looks clearly broken",
+        "source": "severity_major"
+      },
+      {
+        "id": "B20.12",
+        "text": "the scene is understandable but has a specific, perceptible craft inconsistency",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "C01": {
+    "issue_type": "missing_section",
+    "family": "C",
+    "summary": "C01: Required Sections Present — missing_section",
+    "checks": [
+      {
+        "id": "C01.1",
+        "text": "Required section missing entirely",
+        "source": "fail_if"
+      },
+      {
+        "id": "C01.2",
+        "text": "Only token heading without content",
+        "source": "fail_if"
+      },
+      {
+        "id": "C01.3",
+        "text": "Multiple required components merged causing one to disappear",
+        "source": "fail_if"
+      },
+      {
+        "id": "C01.4",
+        "text": "Substitutes easier section",
+        "source": "fail_if"
+      },
+      {
+        "id": "C01.5",
+        "text": "required thematic area has ZERO representation anywhere",
+        "source": "severity_critical"
+      },
+      {
+        "id": "C01.6",
+        "text": "partially covered but missing key substance",
+        "source": "severity_major"
+      },
+      {
+        "id": "C01.7",
+        "text": "coverage exists but thin",
+        "source": "severity_minor"
+      }
+    ]
+  },
+  "C02": {
+    "issue_type": "missing_point",
+    "family": "C",
+    "summary": "C02: Must-Cover Points — missing_point",
+    "checks": [
+      {
+        "id": "C02.1",
+        "text": "Must-cover points absent",
+        "source": "fail_if"
+      },
+      {
+        "id": "C02.2",
+        "text": "Technically mentioned but too weakly",
+        "source": "fail_if"
+      },
+      {
+        "id": "C02.3",
+        "text": "Covers easier points omits harder ones",
+        "source": "fail_if"
+      },
+      {
+        "id": "C02.4",
+        "text": "Coverage so compressed audience would miss",
+        "source": "fail_if"
+      }
+    ]
+  },
+  "C03": {
+    "issue_type": "missing_evidence",
+    "family": "C",
+    "summary": "C03: Evidence Included — missing_evidence",
+    "checks": [
+      {
+        "id": "C03.1",
+        "text": "Important claims without necessary evidence",
+        "source": "fail_if"
+      },
+      {
+        "id": "C03.2",
+        "text": "Required result/example/limitation absent weakening deck",
+        "source": "fail_if"
+      },
+      {
+        "id": "C03.3",
+        "text": "Outcomes without interpretation context",
+        "source": "fail_if"
+      },
+      {
+        "id": "C03.4",
+        "text": "Presentation depends on evidence audience never sees",
+        "source": "fail_if"
+      }
+    ]
+  },
+  "C04": {
+    "issue_type": "missing_entity",
+    "family": "C",
+    "summary": "C04: Entities Present — missing_entity",
+    "checks": [
+      {
+        "id": "C04.1",
+        "text": "Key entity/number/time marker missing weakening comprehension",
+        "source": "fail_if"
+      },
+      {
+        "id": "C04.2",
+        "text": "Comparison/result described without defining metric",
+        "source": "fail_if"
+      },
+      {
+        "id": "C04.3",
+        "text": "Essential specificity removed making claims unsupported",
+        "source": "fail_if"
+      },
+      {
+        "id": "C04.4",
+        "text": "Terminology ambiguous from omitted names",
+        "source": "fail_if"
+      }
+    ]
+  },
+  "C05": {
+    "issue_type": "missing_conclusion",
+    "family": "C",
+    "summary": "C05: Conclusions Present — missing_conclusion",
+    "checks": [
+      {
+        "id": "C05.1",
+        "text": "Required conclusion/recommendation entirely omitted (NO slide attempts it)",
+        "source": "fail_if"
+      },
+      {
+        "id": "C05.2",
+        "text": "Major limitations absent making deck overconfident",
+        "source": "fail_if"
+      },
+      {
+        "id": "C05.3",
+        "text": "Evidence presented but never converted to required implication",
+        "source": "fail_if"
+      }
+    ]
+  },
+  "D01": {
+    "issue_type": "incorrect_claim",
+    "family": "D",
+    "summary": "D01: Key Claims Correct — incorrect_claim",
+    "checks": [
+      {
+        "id": "D01.1",
+        "text": "Key claim contradicts source",
+        "source": "fail_if"
+      },
+      {
+        "id": "D01.2",
+        "text": "Tentative evidence → definitive claim without support",
+        "source": "fail_if"
+      },
+      {
+        "id": "D01.3",
+        "text": "Scope/condition/population changed altering meaning",
+        "source": "fail_if"
+      },
+      {
+        "id": "D01.4",
+        "text": "Major takeaway directionally wrong",
+        "source": "fail_if"
+      }
+    ]
+  },
+  "D02": {
+    "issue_type": "numeric_error",
+    "family": "D",
+    "summary": "D02: Numeric Accuracy — numeric_error",
+    "checks": [
+      {
+        "id": "D02.1",
+        "text": "Number copied incorrectly",
+        "source": "fail_if"
+      },
+      {
+        "id": "D02.2",
+        "text": "Percentage/delta/trend miscomputed",
+        "source": "fail_if"
+      },
+      {
+        "id": "D02.3",
+        "text": "Units/dates/denominators missing/wrong changing interpretation",
+        "source": "fail_if"
+      },
+      {
+        "id": "D02.4",
+        "text": "Rounding distorts result",
+        "source": "fail_if"
+      }
+    ]
+  },
+  "D03": {
+    "issue_type": "entity_error",
+    "family": "D",
+    "summary": "D03: Entity Accuracy — entity_error",
+    "checks": [
+      {
+        "id": "D03.1",
+        "text": "Wrong entity/method named",
+        "source": "fail_if"
+      },
+      {
+        "id": "D03.2",
+        "text": "Terminology misuse changes meaning",
+        "source": "fail_if"
+      },
+      {
+        "id": "D03.3",
+        "text": "Two distinct entities conflated",
+        "source": "fail_if"
+      },
+      {
+        "id": "D03.4",
+        "text": "Simplified label creates ambiguity/error",
+        "source": "fail_if"
+      }
+    ]
+  },
+  "D04": {
+    "issue_type": "chart_misinterpretation",
+    "family": "D",
+    "summary": "D04: Chart/Diagram Interpretation — chart_misinterpretation",
+    "checks": [
+      {
+        "id": "D04.1",
+        "text": "Chart takeaway contradicts chart/source",
+        "source": "fail_if"
+      },
+      {
+        "id": "D04.2",
+        "text": "Labels misstate measurement",
+        "source": "fail_if"
+      },
+      {
+        "id": "D04.3",
+        "text": "Slide infers stronger comparison than chart supports",
+        "source": "fail_if"
+      },
+      {
+        "id": "D04.4",
+        "text": "Important chart caveats omitted",
+        "source": "fail_if"
+      },
+      {
+        "id": "D04.5",
+        "text": "Chart numeric values differ from source",
+        "source": "fail_if"
+      },
+      {
+        "id": "D04.6",
+        "text": "Flowchart wrong order/missing critical step/invented steps",
+        "source": "fail_if"
+      },
+      {
+        "id": "D04.7",
+        "text": "Architecture diagram misrepresents structural relationships",
+        "source": "fail_if"
+      }
+    ]
+  },
+  "D05": {
+    "issue_type": "unsupported_causality",
+    "family": "D",
+    "summary": "D05: Causality Check — unsupported_causality",
+    "checks": [
+      {
+        "id": "D05.1",
+        "text": "Implies causation from correlation without support",
+        "source": "fail_if"
+      },
+      {
+        "id": "D05.2",
+        "text": "Comparison ignores scope/baseline/context differences",
+        "source": "fail_if"
+      },
+      {
+        "id": "D05.3",
+        "text": "Stronger language than source (\"proves\", \"drives\")",
+        "source": "fail_if"
+      },
+      {
+        "id": "D05.4",
+        "text": "Turns descriptive evidence into prescriptive certainty",
+        "source": "fail_if"
+      }
+    ]
+  },
+  "D06": {
+    "issue_type": "language_inconsistency",
+    "family": "A",
+    "summary": "D06: Spelling, Grammar & Language Consistency — spelling_error, grammar_error, language_inconsistency",
+    "checks": [
+      {
+        "id": "D06.1",
+        "text": "A technical term or proper noun is misspelled",
+        "source": "fail_if"
+      },
+      {
+        "id": "D06.2",
+        "text": "Garbled PDF artifacts appear on a slide",
+        "source": "fail_if"
+      },
+      {
+        "id": "D06.3",
+        "text": "A prominent typo is visible to the audience",
+        "source": "fail_if"
+      },
+      {
+        "id": "D06.4",
+        "text": "Acronym usage is inconsistent (e.g., alternating between spelled-out and abbreviated forms without pattern)",
+        "source": "fail_if"
+      },
+      {
+        "id": "D06.5",
+        "text": "A sentence is ungrammatical in a way that impairs comprehension",
+        "source": "fail_if"
+      },
+      {
+        "id": "D06.6",
+        "text": "Bullet items break parallel construction",
+        "source": "fail_if"
+      },
+      {
+        "id": "D06.7",
+        "text": "Languages are mixed unintentionally within the deck",
+        "source": "fail_if"
+      },
+      {
+        "id": "D06.8",
+        "text": "Labels or legends are left untranslated",
+        "source": "fail_if"
+      },
+      {
+        "id": "D06.9",
+        "text": "garbled artifacts or errors make content unintelligible",
+        "source": "severity_critical"
+      },
+      {
+        "id": "D06.10",
+        "text": "a prominent term is misspelled or grammar impairs comprehension",
+        "source": "severity_major"
+      }
+    ]
+  },
+  "E01": {
+    "issue_type": "untraceable",
+    "family": "E",
+    "summary": "E01: Traceability — untraceable",
+    "checks": [
+      {
+        "id": "E01.1",
+        "text": "Major content can't be mapped to source",
+        "source": "fail_if"
+      },
+      {
+        "id": "E01.2",
+        "text": "Key claims from model invention/unexplained synthesis",
+        "source": "fail_if"
+      },
+      {
+        "id": "E01.3",
+        "text": "Multiple slides rely on opaque-origin statements",
+        "source": "fail_if"
+      },
+      {
+        "id": "E01.4",
+        "text": "Source linkage so weak auditability breaks",
+        "source": "fail_if"
+      }
+    ]
+  },
+  "E02": {
+    "issue_type": "fabricated",
+    "family": "E",
+    "summary": "E02: No Fabrication — fabricated",
+    "checks": [
+      {
+        "id": "E02.1",
+        "text": "Deck introduces unsupported number/fact",
+        "source": "fail_if"
+      },
+      {
+        "id": "E02.2",
+        "text": "Conclusion presented as sourced when invented",
+        "source": "fail_if"
+      },
+      {
+        "id": "E02.3",
+        "text": "Contextual background changes interpretation without evidence",
+        "source": "fail_if"
+      },
+      {
+        "id": "E02.4",
+        "text": "Rhetorical polishing inserts unsupported specifics",
+        "source": "fail_if"
+      }
+    ]
+  },
+  "E03": {
+    "issue_type": "unfaithful_compression",
+    "family": "E",
+    "summary": "E03: Faithful Compression — unfaithful_compression",
+    "checks": [
+      {
+        "id": "E03.1",
+        "text": "Paraphrase changes meaning/certainty",
+        "source": "fail_if"
+      },
+      {
+        "id": "E03.2",
+        "text": "Compression drops qualifier materially changing interpretation",
+        "source": "fail_if"
+      },
+      {
+        "id": "E03.3",
+        "text": "Rewritten claim simpler but substantively inaccurate",
+        "source": "fail_if"
+      },
+      {
+        "id": "E03.4",
+        "text": "Important nuance lost biasing audience",
+        "source": "fail_if"
+      }
+    ]
+  },
+  "E04": {
+    "issue_type": "misleading_omission",
+    "family": "E",
+    "summary": "E04: Non-Misleading Omission — misleading_omission",
+    "checks": [
+      {
+        "id": "E04.1",
+        "text": "Omitted caveats/limits/exceptions materially change meaning",
+        "source": "fail_if"
+      },
+      {
+        "id": "E04.2",
+        "text": "Selectively keeps favorable evidence drops balancing",
+        "source": "fail_if"
+      },
+      {
+        "id": "E04.3",
+        "text": "Omission changes priority ordering misleadingly",
+        "source": "fail_if"
+      },
+      {
+        "id": "E04.4",
+        "text": "Audience would reach different conclusion if omitted material restored",
+        "source": "fail_if"
+      }
+    ]
+  }
+}
