@@ -5,6 +5,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import budget_scope, current_budget
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import model_client
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import digest
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.instruction.checks import (
@@ -131,6 +132,9 @@ def check_instructions(request: dict) -> dict:
     logs = directory / "judge"
     logs.mkdir()
 
+    active_budget = current_budget()
+    budget_dir = active_budget.directory if active_budget else None
+
     def evaluate(requirement):
         scope = set(requirement.scope_slide_ids) if requirement.scope_slide_ids is not None else set(deck_ids or [])
         if requirement.requirement_id in conflicts:
@@ -151,7 +155,10 @@ def check_instructions(request: dict) -> dict:
             return _unavailable(requirement, {sid: failures[sid] for sid in sorted(scope & set(failures))}, "error")
         selected = [snapshots[sid] for sid in sorted(scope)]
         try:
-            with request_scope(directory.parent / "request_slots", parsed.options.request_limit):
+            with (
+                budget_scope(budget_dir),
+                request_scope(directory.parent / "request_slots", parsed.options.request_limit),
+            ):
                 return _judge(requirement, parsed.requirements, selected, source_text, parsed.options, logs)
         except Exception as error:
             return _unavailable(requirement, f"{type(error).__name__}: {error}", "error", sorted(scope))

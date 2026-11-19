@@ -1,0 +1,305 @@
+"""User gates, final validation, recovery and stopping behavior."""
+
+import asyncio
+
+import pytest
+from filelock import FileLock, Timeout
+
+from openjiuwen.rsi.artifact_rsi.ppt_opt import cancel_task, confirm_brief, revise_brief
+from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.schema import PptBrief
+from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import current_budget
+from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import BriefTurn, report_from_review, run_rounds
+from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.index import commit_run
+from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.schema import ArtifactRecord, ExecutionReport, SkillResult
+from openjiuwen.rsi.artifact_rsi.ppt_opt.state import FlowConfig, load_task, write_json
+
+
+def artifact(number):
+    return SkillResult(
+        request_id="fixture",
+        status="success",
+        execution=ExecutionReport(summary="ok"),
+        artifact=ArtifactRecord(
+            artifact_id=f"ppt-v{number}", version=f"V{number}", file_uri=f"artifact://ppt-v{number}"
+        ),
+    )
+
+
+def callbacks(passes_at=1):
+    seen = []
+
+    async def align(text, root, model):
+        seen.append("align")
+        return BriefTurn(brief=PptBrief(input_kind="topic", topic=text))
+
+    async def generate(brief, root, model):
+        seen.append("generate")
+        return artifact(0)
+
+    async def evaluate(*args):
+        seen.append(f"evaluate:{args[4]}")
+        number = int(args[4].split("v")[-1])
+        payload = {"status": "passed" if number >= passes_at else "failed", "issues": []}
+        if number < passes_at:
+            payload["issues"] = [
+                {
+                    "probe_id": "C01",
+                    "severity": "major",
+                    "affected_slides": [1],
+                    "evidence": {"description": "missing section"},
+                    "suggestion": "add section",
+                }
+            ]
+        return report_from_review(payload, args[4], args[5])
+
+    async def modify(plan, pptx, root, request_id, model):
+        seen.append("modify")
+        return artifact(int(request_id.split("-")[-1]))
+
+    return dict(align_brief=align, generate_deck=generate, evaluate_deck=evaluate, modify_deck=modify), seen
+
+
+def run(root, options, **kwargs):
+    return asyncio.run(run_rounds("test topic", workspace=root, **options, **kwargs))
+
+
+def confirmed(root, options, **kwargs):
+    waiting = run(root, options, **kwargs)
+    assert waiting.status == "WAIT_USER"
+    confirm_brief(root, waiting.brief_revision)
+    return run(root, options, **kwargs)
+
+
+def test_confirm_then_final_modification_is_reviewed(tmp_path):
+    options, seen = callbacks()
+    result = confirmed(tmp_path, options, rounds=1)
+    assert result.status == "COMPLETED"
+    assert seen == ["align", "generate", "evaluate:ppt-v0", "modify", "evaluate:ppt-v1"]
+    assert result.artifact.artifact.artifact_id == "ppt-v1"
+    assert result.artifact_reviewed
+    assert result.artifact_qualified
+    assert (tmp_path / "rounds/2/evaluation_report.json").exists()
+    with pytest.raises(ValueError, match="后续内容反馈"):
+        revise_brief(tmp_path, 1, "change")
+    assert run(tmp_path, options).status == "COMPLETED"
+    assert seen.count("generate") == 1
+
+
+def test_revision_resets_deadline_and_rejects_old_revision(monkeypatch, tmp_path):
+    clock = [100.0]
+    monkeypatch.setattr("openjiuwen.rsi.artifact_rsi.ppt_opt.controller.time.time", lambda: clock[0])
+    options, seen = callbacks()
+    first = run(tmp_path, options)
+    assert first.brief_deadline == 280
+    clock[0] = 200
+    revise_brief(tmp_path, first.brief_revision, "more technical")
+    second = run(tmp_path, options)
+    assert second.brief_revision == 2
+    assert second.brief_deadline == 380
+    assert "more technical" in second.brief.topic
+    with pytest.raises(ValueError, match="过期"):
+        confirm_brief(tmp_path, first.brief_revision)
+    assert "generate" not in seen
+
+
+def test_timeout_confirmation_survives_restart(monkeypatch, tmp_path):
+    clock = [100.0]
+    monkeypatch.setattr("openjiuwen.rsi.artifact_rsi.ppt_opt.controller.time.time", lambda: clock[0])
+    options, seen = callbacks(0)
+    first = run(tmp_path, options)
+    clock[0] = 279
+    assert run(tmp_path, options).brief_deadline == first.brief_deadline
+    assert "generate" not in seen
+    clock[0] = 280
+    result = run(tmp_path, options)
+    assert result.status == "COMPLETED"
+    assert result.task["brief_confirmation"]["source"] == "timeout"
+
+
+def test_clarification_does_not_auto_confirm(tmp_path):
+    options, seen = callbacks()
+
+    async def clarify(*args):
+        return BriefTurn(question="Which topic?")
+
+    options["align_brief"] = clarify
+    result = run(tmp_path, options)
+    assert result.wait_reason == "clarification"
+    assert result.brief_deadline is None
+    with pytest.raises(ValueError, match="关键输入"):
+        confirm_brief(tmp_path, 0)
+    revise_brief(tmp_path, 0, "topic supplied")
+    assert load_task(tmp_path)["status"] == "BRIEF_ALIGN"
+    assert not seen
+
+
+def test_legacy_token_limit_does_not_stop_optimization(tmp_path):
+    options, seen = callbacks()
+
+    async def generate(*args):
+        budget = current_budget()
+        budget.finish(budget.begin(), {"total_tokens": 200000})
+        return artifact(0)
+
+    options["generate_deck"] = generate
+    result = confirmed(tmp_path, options, config=FlowConfig(max_tokens=10))
+    assert result.status == "COMPLETED"
+    assert result.task["budget"]["used_tokens"] == 200000
+    assert result.task["budget"]["max_tokens"] is None
+    assert result.task["config"]["max_tokens"] is None
+    assert result.artifact_reviewed
+    assert result.artifact_qualified
+    assert "evaluate:ppt-v1" in seen
+
+
+def test_missing_usage_does_not_block_delivery(tmp_path):
+    options, _ = callbacks(0)
+
+    async def generate(*args):
+        budget = current_budget()
+        budget.finish(budget.begin(), None)
+        return artifact(0)
+
+    options["generate_deck"] = generate
+    result = confirmed(tmp_path, options)
+    assert result.status == "COMPLETED"
+    assert not result.task["budget"]["complete"]
+
+
+def test_empty_plan_is_not_success(tmp_path):
+    options, _ = callbacks()
+
+    async def evaluate(*args):
+        return report_from_review({"status": "incomplete", "issues": []}, args[4], args[5])
+
+    options["evaluate_deck"] = evaluate
+    result = confirmed(tmp_path, options)
+    assert result.status == "STOPPED"
+    assert "没有可执行" in result.stop_reason
+
+
+def test_stagnation_keeps_earlier_best(tmp_path):
+    options, seen = callbacks(10)
+    result = confirmed(tmp_path, options, rounds=5)
+    assert result.status == "CONVERGED"
+    assert result.task["current_iteration"] == 2
+    assert result.artifact.artifact.artifact_id == "ppt-v0"
+    assert seen.count("modify") == 2
+
+
+def test_cancellation_and_exclusive_execution(tmp_path):
+    options, seen = callbacks()
+    run(tmp_path, options)
+    with FileLock(str(tmp_path / ".task.lock")):
+        with pytest.raises(Timeout):
+            run(tmp_path, options)
+    cancel_task(tmp_path)
+    result = run(tmp_path, options)
+    assert result.status == "STOPPED"
+    assert result.stop_reason == "用户终止"
+    assert "generate" not in seen
+
+
+def test_interrupted_generation_recovers_committed_artifact(tmp_path):
+    options, seen = callbacks(0)
+    waiting = run(tmp_path, options)
+    confirm_brief(tmp_path, waiting.brief_revision)
+    task = load_task(tmp_path)
+    task.update(status="GENERATE", inflight="generate")
+    write_json(tmp_path / "task.json", task)
+    path = tmp_path / "artifacts/ppt-v0.pptx"
+    path.parent.mkdir()
+    path.write_bytes(b"fixture")
+    commit_run(
+        tmp_path,
+        request_id="flow-generate",
+        operation="generate",
+        status="success",
+        artifact_id="ppt-v0",
+        version="V0",
+        file_uri="artifact://ppt-v0",
+    )
+    result = run(tmp_path, options)
+    assert result.status == "COMPLETED"
+    assert "generate" not in seen
+
+
+def test_interrupted_generation_does_not_blindly_repeat(tmp_path):
+    options, seen = callbacks()
+    waiting = run(tmp_path, options)
+    confirm_brief(tmp_path, waiting.brief_revision)
+    task = load_task(tmp_path)
+    task.update(status="GENERATE", inflight="generate")
+    write_json(tmp_path / "task.json", task)
+    result = run(tmp_path, options)
+    assert result.status == "STOPPED"
+    assert "结果不明" in result.stop_reason
+    assert "generate" not in seen
+
+
+def test_retries_are_bounded(tmp_path):
+    options, seen = callbacks()
+
+    async def evaluate(*args):
+        seen.append("failure")
+        raise ConnectionError("temporarily unavailable")
+
+    options["evaluate_deck"] = evaluate
+    result = confirmed(tmp_path, options)
+    assert result.status == "STOPPED"
+    assert seen.count("failure") == 2
+    assert any(item["to"] == "RECOVERY" for item in result.task["history"])
+
+
+def test_real_score_regression_keeps_best(tmp_path):
+    options, _ = callbacks()
+
+    async def evaluate(*args):
+        report = report_from_review({"status": "failed", "issues": []}, args[4], args[5])
+        # Keep an actionable issue and provide actual evaluator scores.
+        report.issues = report_from_review(
+            {"status": "failed", "issues": [{"probe_id": "C01", "severity": "major", "affected_slides": [1]}]},
+            args[4],
+            args[5],
+        ).issues
+        report.score_is_measured = True
+        report.overall.total_score = 80 if args[4] == "ppt-v0" else 60
+        report.regression_check.passed = args[4] == "ppt-v0"
+        return report
+
+    options["evaluate_deck"] = evaluate
+    result = confirmed(tmp_path, options, rounds=1)
+    assert result.status == "STOPPED"
+    assert result.task["current_artifact"]["artifact_id"] == "ppt-v1"
+    assert result.artifact.artifact.artifact_id == "ppt-v0"
+
+
+def test_generation_timeout_is_not_reissued(tmp_path):
+    options, seen = callbacks()
+
+    async def generate(*args):
+        seen.append("slow generation")
+        raise TimeoutError("generation timed out")
+
+    options["generate_deck"] = generate
+    result = confirmed(tmp_path, options)
+    assert result.status == "STOPPED"
+    assert seen.count("slow generation") == 1
+
+
+def test_unknown_hard_constraint_cannot_complete(tmp_path):
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.optimizer.schema import HardConstraintResult
+
+    options, _ = callbacks(0)
+    original = options["evaluate_deck"]
+
+    async def evaluate(*args):
+        report = await original(*args)
+        report.hard_constraints = [
+            HardConstraintResult(requirement_id="constraint", requirement="verify", status="uncertain")
+        ]
+        return report
+
+    options["evaluate_deck"] = evaluate
+    result = confirmed(tmp_path, options)
+    assert result.status == "STOPPED"

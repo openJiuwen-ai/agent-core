@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import current_budget
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import summarize_records
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.editorial import (
     EDITORIAL_PROBE_ID,
@@ -187,6 +188,7 @@ def review_pages(pages, output_dir, options=None, baseline=None):
                 **report,
                 **context,
                 "pages": snapshots,
+                "budget_dir": str(current_budget().directory) if current_budget() else None,
                 "probe_root": str(probe_root),
                 "api": options.get("api", "openai"),
                 "baseline": baseline,

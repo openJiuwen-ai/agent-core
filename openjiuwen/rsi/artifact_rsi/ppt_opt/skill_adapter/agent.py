@@ -12,6 +12,7 @@ from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.harness.factory import create_deep_agent
 from openjiuwen.harness.rails import SkillUseRail, SysOperationRail
 from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.agent import load_ppt_brief_model
+from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import budget_model, budget_vision_tools, current_budget
 from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.instructions import _host_skill_dir
 
 _PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "skill.md"
@@ -30,6 +31,7 @@ def create_ppt_skill_agent(
 ) -> Any:
     """Create the agent that follows one skill instruction and writes a pptx."""
     resolved = model if model is not None else load_ppt_brief_model(model_config_ref or "")
+    resolved = budget_model(resolved)
     work_dir = Path(workspace)
     work_dir.mkdir(parents=True, exist_ok=True)
     extra: dict[str, Any] = {"add_general_purpose_agent": True}
@@ -38,7 +40,17 @@ def create_ppt_skill_agent(
     if mcps:
         extra["mcps"] = list(mcps)
     if vision_model_config is not None:
-        extra["vision_model_config"] = vision_model_config
+        if current_budget() is None:
+            extra["vision_model_config"] = vision_model_config
+        else:
+            from openjiuwen.harness.tools.multimodal.vision import ImageOCRTool, VisualQuestionAnsweringTool
+
+            existing = [
+                tool
+                for tool in extra.get("tools", [])
+                if not isinstance(tool, (ImageOCRTool, VisualQuestionAnsweringTool))
+            ]
+            extra["tools"] = existing + budget_vision_tools(vision_model_config)
     return create_deep_agent(
         resolved,
         card=AgentCard(

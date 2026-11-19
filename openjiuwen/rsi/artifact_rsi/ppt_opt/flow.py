@@ -2,7 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """One requirement through brief, draft, evaluation, Edit Plan, and modify.
 
-The round cap lives here. The optimizer only turns one report into a plan.
+The controller owns persistent lifecycle and budgets; helpers adapt evaluator inputs.
 """
 
 from __future__ import annotations
@@ -18,17 +18,16 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.schema import PptBrief, parse_ppt_brief
-from openjiuwen.rsi.artifact_rsi.ppt_opt.optimizer import EvaluationReport, decide
+from openjiuwen.rsi.artifact_rsi.ppt_opt.optimizer import EvaluationReport
 from openjiuwen.rsi.artifact_rsi.ppt_opt.optimizer.schema import (
     HardConstraintResult,
     Issue,
     OverallScore,
 )
-from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter import SkillResult, generate, modify, resolve_artifact
-from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.schema import ArtifactRecord, ExecutionReport
+from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter import SkillResult, generate, modify
+from openjiuwen.rsi.artifact_rsi.ppt_opt.state import FlowConfig
 
 _SLIDE_XML = re.compile(r"(?:^|/)ppt/slides/slide(\d+)\.xml$")
 _TEXT = re.compile(r"<a:t[^>]*>(.*?)</a:t>")
@@ -53,111 +52,41 @@ class FlowResult:
     brief: PptBrief | None = None
     question: str = ""
     artifact: SkillResult | None = None
+    brief_revision: int = 0
+    brief_deadline: float | None = None
+    wait_reason: str | None = None
+    artifact_reviewed: bool = False
+    artifact_qualified: bool = False
 
 
 async def run_rounds(
     requirement: str,
     *,
     workspace: str | Path,
-    rounds: int,
+    rounds: int = 5,
     model: Any = None,
     model_name: str = "gpt-5.5",
     align_brief: Callable[..., Awaitable[BriefTurn]] | None = None,
     generate_deck: Callable[..., Awaitable[SkillResult]] | None = None,
     evaluate_deck: Callable[..., Awaitable[EvaluationReport]] | None = None,
     modify_deck: Callable[..., Awaitable[SkillResult]] | None = None,
+    config: FlowConfig | None = None,
 ) -> FlowResult:
-    """Run the draft, then at most ``rounds`` evaluate-plan-modify cycles."""
-    if rounds < 1:
-        raise ValueError("rounds must be at least 1")
-    text = requirement.strip()
-    if not text:
-        raise ValueError("requirement is required")
-    root = Path(workspace)
-    root.mkdir(parents=True, exist_ok=True)
-    resumed = _resume_draft(root, rounds)
-    if resumed is None:
-        task = _task(rounds)
-        _save(root, task)
+    """Advance a persistent task; return WAIT_USER until Brief confirmation."""
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.controller import run_task
 
-        task["status"] = "BRIEF_ALIGN"
-        _save(root, task)
-        turn = await (align_brief or _align_brief)(text, root, model)
-        if turn.brief is None:
-            task["status"] = "WAIT_USER"
-            task["stop_reason"] = "需要确认 Brief"
-            _save(root, task)
-            return FlowResult("WAIT_USER", task["stop_reason"], task, question=turn.question or "需要补充需求")
-        if turn.brief.input_kind == "edit":
-            return _stop(root, task, "编辑不走这轮生成", brief=turn.brief)
-        task["brief_id"] = turn.brief.topic or turn.brief.input_kind
-        (root / "brief.json").write_text(turn.brief.model_dump_json(indent=2), encoding="utf-8")
-
-        task["status"] = "GENERATE"
-        _save(root, task)
-        draft = await (generate_deck or _generate)(turn.brief, root, model)
-        if draft.status != "success" or draft.artifact is None:
-            return _stop(root, task, f"初稿生成失败：{draft.execution.summary}", brief=turn.brief)
-        current = draft
-        task["current_artifact"] = draft.artifact.model_dump()
-        task["best_artifact_id"] = draft.artifact.artifact_id
-        _save(root, task)
-    else:
-        turn, current, task = resumed
-        _save(root, task)
-
-    for iteration in range(1, rounds + 1):
-        artifact_id = current.artifact.artifact_id if current.artifact is not None else ""
-        pptx = resolve_artifact(root, current.artifact.file_uri) if current.artifact is not None else None
-        evaluation_id = f"eval-{artifact_id}-r{iteration}"
-        review_dir = root / "rounds" / str(iteration)
-        task["status"] = "RENDER"
-        _save(root, task)
-        task["status"] = "EVALUATE"
-        _save(root, task)
-        try:
-            report = await (evaluate_deck or _evaluate)(
-                pptx, turn.brief, text, review_dir, artifact_id, evaluation_id, model_name, model
-            )
-        except Exception as exc:
-            return _stop(root, task, f"评估失败：{exc}", brief=turn.brief, artifact=current)
-        report_path = review_dir / "evaluation_report.json"
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
-        task["latest_evaluation_id"] = report.evaluation_id
-
-        task["status"] = "DECIDE"
-        _save(root, task)
-        plan = decide(report)
-        (review_dir / "edit_plan.json").write_text(plan.model_dump_json(indent=2), encoding="utf-8")
-        task["pending_edit_plan_id"] = plan.plan_id
-        if not plan.edits:
-            reason = "达到质量目标" if report.overall.total_score >= 85 else "没有可执行的修改"
-            task["status"] = "COMPLETED"
-            task["stop_reason"] = reason
-            task["pending_edit_plan_id"] = None
-            _save(root, task)
-            return FlowResult("COMPLETED", reason, task, brief=turn.brief, artifact=current)
-
-        task["status"] = "PLAN"
-        _save(root, task)
-        task["status"] = "EXECUTE"
-        _save(root, task)
-        try:
-            revised = await (modify_deck or _modify)(
-                plan.to_adapter_plan(), pptx, root, f"flow-modify-{iteration}", model
-            )
-        except Exception as exc:
-            return _stop(root, task, f"修改失败：{exc}", brief=turn.brief, artifact=current)
-        if revised.status != "success" or revised.artifact is None:
-            return _stop(root, task, f"修改失败：{revised.execution.summary}", brief=turn.brief, artifact=current)
-        current = revised
-        task["current_iteration"] = iteration
-        task["current_artifact"] = revised.artifact.model_dump()
-        task["pending_edit_plan_id"] = None
-        _save(root, task)
-
-    return _stop(root, task, "达到最大优化轮次", artifact=current, brief=turn.brief)
+    return await run_task(
+        requirement,
+        workspace=workspace,
+        rounds=rounds,
+        model=model,
+        model_name=model_name,
+        align_brief=align_brief,
+        generate_deck=generate_deck,
+        evaluate_deck=evaluate_deck,
+        modify_deck=modify_deck,
+        config=config,
+    )
 
 
 def prepare_review_input(pptx: Path, brief: PptBrief, requirement: str, run_path: Path) -> Path:
@@ -169,9 +98,7 @@ def prepare_review_input(pptx: Path, brief: PptBrief, requirement: str, run_path
     for number, text in slides:
         proposition = text.splitlines()[0].strip() if text.strip() else "本页"
         (code / f"slide_{number:02d}.html").write_text(_page(number, text), encoding="utf-8")
-        blueprint_slides.append(
-            {"slide_id": number, "role": "body", "primary_proposition": proposition[:200]}
-        )
+        blueprint_slides.append({"slide_id": number, "role": "body", "primary_proposition": proposition[:200]})
     source = _fresh_dir(run_path / "source_pack")
     (source / "paper_full.md").write_text(_source(brief, requirement), encoding="utf-8")
     (run_path / "blueprint.json").write_text(
@@ -273,6 +200,8 @@ def report_from_review(payload: dict[str, Any], artifact_id: str, evaluation_id:
         ),
         hard_constraints=constraints,
         issues=issues,
+        coverage_complete=payload.get("coverage_complete", payload.get("status") != "incomplete"),
+        score_is_measured=False,
         recommended_next_action=str(payload.get("status") or ""),
     )
 
@@ -314,7 +243,6 @@ async def _evaluate(
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import review_run
 
     run_path = prepare_review_input(pptx, brief, requirement, review_dir / "input")
-    _clear_dir(review_dir / "review")
     requirements = requirements_from_brief(brief)
     previous = _use_model_endpoint(model)
     try:
@@ -328,52 +256,6 @@ async def _evaluate(
     finally:
         _restore_endpoint(previous)
     return report_from_review(raw, artifact_id, evaluation_id)
-
-
-def _resume_draft(root: Path, rounds: int) -> tuple[BriefTurn, SkillResult, dict[str, Any]] | None:
-    """Continue an existing deck when its last review never actually scored."""
-    brief_path = root / "brief.json"
-    task_path = root / "task.json"
-    if not brief_path.is_file() or not task_path.is_file():
-        return None
-    try:
-        task = json.loads(task_path.read_text(encoding="utf-8"))
-        brief = parse_ppt_brief(brief_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, ValueError):
-        return None
-    if not isinstance(task, dict) or not _review_was_incomplete(root):
-        return None
-    artifact = task.get("current_artifact")
-    if not isinstance(artifact, dict):
-        return None
-    try:
-        record = ArtifactRecord.model_validate(artifact)
-        pptx = resolve_artifact(root, record.file_uri)
-    except (OSError, ValueError):
-        return None
-    if not pptx.is_file():
-        return None
-    task["max_iterations"] = rounds
-    task["stop_reason"] = None
-    task["status"] = "EVALUATE"
-    current = SkillResult(
-        request_id="flow-resume",
-        status="success",
-        artifact=record,
-        execution=ExecutionReport(summary="继续评估已有初稿"),
-    )
-    return BriefTurn(brief=brief), current, task
-
-
-def _review_was_incomplete(root: Path) -> bool:
-    reports = sorted((root / "rounds").glob("*/evaluation_report.json")) if (root / "rounds").is_dir() else []
-    if not reports:
-        return False
-    try:
-        data = json.loads(reports[-1].read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
-    return isinstance(data, dict) and data.get("recommended_next_action") == "incomplete"
 
 
 def _use_model_endpoint(model: Any) -> dict[str, str | None]:
@@ -399,51 +281,12 @@ def _restore_endpoint(previous: dict[str, str | None]) -> None:
             os.environ[name] = old
 
 
-def _clear_dir(path: Path) -> None:
-    """Remove a directory the evaluator insists on creating itself."""
-    if path.exists():
-        shutil.rmtree(path)
-
-
 def _fresh_dir(path: Path) -> Path:
     """Replace a directory so a second run in the same workspace can write it."""
     if path.exists():
         shutil.rmtree(path)
     path.mkdir(parents=True)
     return path
-
-
-def _task(rounds: int) -> dict[str, Any]:
-    return {
-        "task_id": f"ppt-rsi-{uuid4().hex[:8]}",
-        "status": "INIT",
-        "brief_id": "",
-        "current_iteration": 0,
-        "max_iterations": rounds,
-        "current_artifact": None,
-        "best_artifact_id": None,
-        "latest_evaluation_id": None,
-        "pending_edit_plan_id": None,
-        "stop_reason": None,
-    }
-
-
-def _stop(
-    root: Path,
-    task: dict[str, Any],
-    reason: str,
-    *,
-    artifact: SkillResult | None = None,
-    brief: PptBrief | None = None,
-) -> FlowResult:
-    task["status"] = "STOPPED"
-    task["stop_reason"] = reason
-    _save(root, task)
-    return FlowResult("STOPPED", reason, task, brief=brief, artifact=artifact)
-
-
-def _save(root: Path, task: dict[str, Any]) -> None:
-    (root / "task.json").write_text(json.dumps(task, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def _slide_texts(pptx: Path) -> list[tuple[int, str]]:
@@ -466,7 +309,7 @@ def _page(number: int, text: str) -> str:
     body = html.escape(text.strip() or "（本页没有可提取的文字）")
     paragraphs = "".join(f"<p>{line}</p>" for line in body.splitlines() if line.strip())
     return (
-        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+        '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
         f"<title>slide {number}</title></head><body><main><h1>第 {number} 页</h1>{paragraphs}</main></body></html>"
     )
 

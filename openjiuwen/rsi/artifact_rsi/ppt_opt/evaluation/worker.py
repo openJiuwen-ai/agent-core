@@ -10,6 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from openjiuwen.core.common.exception.errors import BaseError
+from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import budget_scope
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import (
     GROUP_CONTENT_PROBES,
     digest,
@@ -278,7 +279,10 @@ def run(request):
                     + json.dumps([item for item in obligations if item["slide_id"] in scope], ensure_ascii=False)
                 )
                 task_suffix += reading_prompt(selected_pages)
-                with request_scope(request.get("request_limit_dir"), request.get("request_limit", 4)):
+                with (
+                    budget_scope(request.get("budget_dir")),
+                    request_scope(request.get("request_limit_dir"), request.get("request_limit", 4)),
+                ):
                     issues = runner.run_probe(
                         probe_id,
                         scope,

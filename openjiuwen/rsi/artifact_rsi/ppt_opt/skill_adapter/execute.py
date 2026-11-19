@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.schema import PptBrief
+from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import BudgetExceeded, current_budget
 from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.index import assign_artifact, commit_run
 from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.instructions import (
     build_edit_instruction,
@@ -345,8 +346,13 @@ async def _attempt(
 ) -> tuple[SkillOutcome | None, str]:
     error = "执行失败"
     for _ in range(_ATTEMPTS):
+        budget = current_budget()
+        if budget:
+            budget.check()
         try:
             outcome = await asyncio.wait_for(executor(call), timeout_seconds)
+        except BudgetExceeded:
+            raise
         except Exception as exc:
             error = str(exc).strip() or exc.__class__.__name__
             found = _locate_pptx(call)

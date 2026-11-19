@@ -26,8 +26,8 @@ _SCOPE = {
 
 
 def _host_skill_dir() -> Path:
-    """Personal-edition host skill. Script paths in the skill text use this directory."""
-    return (
+    """Prefer the installed host skill, otherwise use the bundled skill."""
+    installed = (
         Path.home()
         / ".jiuwenswarm"
         / "service_default"
@@ -37,6 +37,7 @@ def _host_skill_dir() -> Path:
         / "skills"
         / "pptx-craft"
     )
+    return installed if (installed / "SKILL.md").is_file() else _PACKAGE.parent / "pptx-craft"
 
 
 def build_generate_instruction(brief: PptBrief) -> str:

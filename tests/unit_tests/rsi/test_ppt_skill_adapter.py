@@ -54,7 +54,9 @@ def test_generate_instruction_leaves_unstated_fields_empty() -> None:
     assert "business-classic" not in task
     assert "不要补页数" in task
     assert "pptx-craft" in task
-    assert "jiuwenclaw_workspace" in task
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.instructions import _host_skill_dir
+
+    assert str(_host_skill_dir()) in task
     assert "先 configure()" in task
     assert "不要搜索磁盘" in task
     assert "cli.js" not in task
@@ -129,3 +131,16 @@ def test_edit_instruction_translates_the_brief() -> None:
     assert "不要编页码" in text
     assert "技能不接收 Brief JSON" in text
     assert "Edit Plan" not in text
+
+
+def test_skill_directory_falls_back_to_bundle(tmp_path, monkeypatch):
+    from pathlib import Path
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.instructions import _host_skill_dir
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    bundled = _host_skill_dir()
+    assert (bundled / "SKILL.md").is_file()
+    installed = tmp_path / ".jiuwenswarm/service_default/agent_default/agent/jiuwenclaw_workspace/skills/pptx-craft"
+    installed.mkdir(parents=True)
+    (installed / "SKILL.md").write_text("fixture", encoding="utf-8")
+    assert _host_skill_dir() == installed

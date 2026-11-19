@@ -99,6 +99,8 @@ class EvaluationReport(BaseModel):
     hard_constraints: list[HardConstraintResult] = Field(default_factory=list)
     issues: list[Issue] = Field(default_factory=list)
     regression_check: RegressionCheck = Field(default_factory=RegressionCheck)
+    coverage_complete: bool = True
+    score_is_measured: bool = True
     recommended_next_action: str = ""
 
     @field_validator("evaluation_id", "artifact_id", "recommended_next_action")

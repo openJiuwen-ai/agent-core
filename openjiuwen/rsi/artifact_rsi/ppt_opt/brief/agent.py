@@ -17,6 +17,7 @@ from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.harness.factory import create_deep_agent
 from openjiuwen.harness.rails import AskUserRail
 from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.template_route import resolve_template_route_tool
+from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import budget_model
 
 _PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "brief.md"
 _ENV_VAR_RE = re.compile(r"\$\{(\w+)}")
@@ -31,6 +32,7 @@ def create_ppt_brief_agent(
 ) -> Any:
     """Create the agent that confirms a new-deck brief and then stops."""
     resolved = model if model is not None else load_ppt_brief_model(model_config_ref or "")
+    resolved = budget_model(resolved)
     work_dir = Path(workspace)
     work_dir.mkdir(parents=True, exist_ok=True)
     return create_deep_agent(

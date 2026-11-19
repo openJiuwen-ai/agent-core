@@ -16,7 +16,9 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import (
     _evaluate,
     prepare_review_input,
     report_from_review,
-    run_rounds,
+)
+from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import (
+    run_rounds as _run_rounds,
 )
 from openjiuwen.rsi.artifact_rsi.ppt_opt.optimizer import decide
 from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.schema import (
@@ -24,6 +26,16 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.schema import (
     ExecutionReport,
     SkillResult,
 )
+
+
+async def run_rounds(*args, **kwargs):
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.controller import confirm_brief
+
+    result = await _run_rounds(*args, **kwargs)
+    if result.wait_reason == "brief_confirmation":
+        confirm_brief(kwargs["workspace"], result.brief_revision)
+        return await _run_rounds(*args, **kwargs)
+    return result
 
 
 def _brief() -> PptBrief:
@@ -79,7 +91,7 @@ def test_one_round_generates_then_modifies(tmp_path: Path) -> None:
 
     async def evaluate_deck(*args: object) -> object:
         seen.append("evaluate")
-        return report_from_review(_review(), "ppt-v0", "eval-ppt-v0-r1")
+        return report_from_review(_review(), str(args[4]), f"eval-{args[4]}-r1")
 
     async def modify_deck(plan, base_pptx: Path, workspace: Path, request_id: str, model: object) -> SkillResult:
         seen.append(f"modify:{plan.plan_id}:{base_pptx.name}:{request_id}")
@@ -103,11 +115,12 @@ def test_one_round_generates_then_modifies(tmp_path: Path) -> None:
         "generate:国庆",
         "evaluate",
         "modify:plan-eval-ppt-v0-r1:ppt-v0.pptx:flow-modify-1",
+        "evaluate",
     ]
     assert result.status == "STOPPED"
     assert result.stop_reason == "达到最大优化轮次"
     assert result.artifact is not None
-    assert result.artifact.artifact.artifact_id == "ppt-v1"
+    assert result.artifact.artifact.artifact_id == "ppt-v0"
     assert (tmp_path / "rounds" / "1" / "evaluation_report.json").is_file()
     assert (tmp_path / "rounds" / "1" / "edit_plan.json").is_file()
     assert (tmp_path / "task.json").read_text(encoding="utf-8").find("STOPPED") > 0
@@ -177,10 +190,10 @@ def test_two_rounds_modify_twice(tmp_path: Path) -> None:
         )
     )
 
-    assert step["n"] == 2
+    assert step["n"] == 3
     assert result.status == "STOPPED"
     assert result.artifact is not None
-    assert result.artifact.artifact.artifact_id == "ppt-v2"
+    assert result.artifact.artifact.artifact_id == "ppt-v0"
 
 
 def test_an_open_question_does_not_generate(tmp_path: Path) -> None:
@@ -213,10 +226,7 @@ def test_review_payload_becomes_an_edit_plan() -> None:
 
 def test_prepare_review_input_writes_the_evaluator_run(tmp_path: Path) -> None:
     pptx = tmp_path / "deck.pptx"
-    slide = (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        '<p:sld><a:t>国庆从何而来</a:t><a:t>开国大典</a:t></p:sld>'
-    )
+    slide = '<?xml version="1.0" encoding="UTF-8"?><p:sld><a:t>国庆从何而来</a:t><a:t>开国大典</a:t></p:sld>'
     with zipfile.ZipFile(pptx, "w") as package:
         package.writestr("ppt/slides/slide1.xml", slide)
 
@@ -254,9 +264,7 @@ def test_evaluate_uses_the_configured_model_endpoint(monkeypatch, tmp_path: Path
     class _Model:
         model_client_config = _Client()
 
-    asyncio.run(
-        _evaluate(pptx, _brief(), "做一份介绍", tmp_path / "round", "ppt-v0", "eval-1", "demo-model", _Model())
-    )
+    asyncio.run(_evaluate(pptx, _brief(), "做一份介绍", tmp_path / "round", "ppt-v0", "eval-1", "demo-model", _Model()))
 
     assert seen == {"key": "configured-key", "base": "http://models.example/v1"}
     assert os.environ.get("OPENAI_API_KEY") is None

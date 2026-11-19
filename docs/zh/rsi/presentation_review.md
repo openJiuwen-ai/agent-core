@@ -1,5 +1,7 @@
 # Presentation RSI Review 评估
 
+生成、Brief 用户确认、预算和多轮优化入口见 [有状态优化流程](presentation_rsi_flow.md)。
+
 实现对应 `Presentation_RSI_Backend_API_Design_V1.0` §7。四个同步入口位于
 `openjiuwen.rsi.artifact_rsi.ppt_opt`：
 
