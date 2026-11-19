@@ -9,6 +9,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import PptLoggingConfig, bind_context, log_event
+
 
 class TaskStatus(str, Enum):
     INIT = "INIT"
@@ -37,6 +39,7 @@ class FlowConfig(BaseModel):
     convergence_rounds: int = Field(default=2, ge=1)
     minimum_improvement: float = Field(default=1, ge=0)
     max_retries: int = Field(default=1, ge=0, le=1)
+    logging: PptLoggingConfig = Field(default_factory=PptLoggingConfig)
 
 
 class TaskState(BaseModel):
@@ -95,3 +98,15 @@ def transition(root: Path, task: dict, status: str, reason: str = "") -> None:
     task["status"] = TaskStatus(status).value
     task["stop_reason"] = reason or None
     write_json(root / "task.json", task)
+    bind_context(
+        task_id=task.get("task_id"),
+        iteration=task.get("current_iteration"),
+        stage=status,
+        artifact_id=(task.get("current_artifact") or {}).get("artifact_id"),
+    )
+    if old != status:
+        log_event("state.transition", "任务状态已保存", previous_status=old, status=status, reason=reason)
+        if status in TERMINAL:
+            log_event(
+                "task.end", "任务结束", status=status, reason=reason, best_artifact_id=task.get("best_artifact_id")
+            )

@@ -10,6 +10,7 @@ from filelock import FileLock
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.schema import PptBrief
 from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import Budget, BudgetExceeded, budget_scope
+from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import bind_context, log_event, log_issues, task_entry
 from openjiuwen.rsi.artifact_rsi.ppt_opt.optimizer import decide
 from openjiuwen.rsi.artifact_rsi.ppt_opt.optimizer.schema import DecisionPolicy, EvaluationReport
 from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter import SkillResult, resolve_artifact
@@ -22,6 +23,7 @@ def _lock(root):
     return FileLock(str(root / ".task.lock"), timeout=0)
 
 
+@task_entry
 def confirm_brief(workspace: str | Path, revision: int) -> dict:
     """Confirm exactly the displayed revision; call run_rounds to continue."""
     root = Path(workspace)
@@ -30,9 +32,11 @@ def confirm_brief(workspace: str | Path, revision: int) -> dict:
         _waiting(task, revision)
         task["brief_confirmation"] = {"revision": revision, "source": "user", "at": time.time()}
         write_json(root / "task.json", task)
+        log_event("brief.confirmed", "用户已确认 Brief", revision=revision, source="user")
         return task
 
 
+@task_entry
 def revise_brief(workspace: str | Path, revision: int, feedback: str) -> dict:
     """Queue a revision request (or answer a clarification) for the next run."""
     if not feedback.strip():
@@ -46,14 +50,17 @@ def revise_brief(workspace: str | Path, revision: int, feedback: str) -> dict:
         task["brief_confirmation"] = None
         task["brief_deadline"] = None
         transition(root, task, "BRIEF_ALIGN", "用户修订 Brief")
+        log_event("brief.revision_requested", "已接收 Brief 修订请求", revision=revision)
         return task
 
 
+@task_entry
 def cancel_task(workspace: str | Path) -> None:
     """Request cancellation, including while a task is running."""
     root = Path(workspace)
     load_task(root)
     write_json(root / "cancel.json", {"at": time.time()})
+    log_event("task.cancel_requested", "已请求终止任务")
 
 
 def _waiting(task, revision, clarification=False):
@@ -80,6 +87,15 @@ def _result(task, brief, question=""):
     from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import FlowResult
 
     selected = task.get("best_artifact") or task.get("current_artifact")
+    log_event(
+        "flow.result",
+        "本次调用结果",
+        status=task["status"],
+        reason=task.get("stop_reason"),
+        wait_reason=task.get("wait_reason"),
+        revision=task.get("brief_revision"),
+        artifact_id=selected.get("artifact_id") if selected else None,
+    )
     return FlowResult(
         task["status"],
         task.get("stop_reason") or "",
@@ -122,6 +138,7 @@ def _new(requirement, rounds, config):
     )
 
 
+@task_entry
 async def run_task(
     requirement,
     *,
@@ -143,6 +160,16 @@ async def run_task(
     with _lock(root):
         settings = config or FlowConfig()
         task = load_task(root) if (root / "task.json").exists() else _new(requirement.strip(), rounds, settings)
+        bind_context(
+            task_id=task.get("task_id"), iteration=task.get("current_iteration", 0), stage=task.get("status", "INIT")
+        )
+        log_event(
+            "task.resume" if (root / "task.json").exists() else "task.created",
+            "加载任务执行状态",
+            status=task.get("status", "INIT"),
+            max_iterations=task.get("max_iterations"),
+            max_runtime_seconds=task.get("config", {}).get("max_runtime_seconds"),
+        )
         if task.get("schema_version") != 2:
             old = task
             task = _new(requirement.strip(), rounds, settings)
@@ -177,6 +204,7 @@ async def run_task(
                 if task["status"] == "INIT":
                     transition(root, task, "BRIEF_ALIGN")
                 if task["status"] == "BRIEF_ALIGN":
+                    log_event("brief.align.start", "开始整理 Brief")
                     context = task["requirement"]
                     if task.get("brief_feedback"):
                         context += "\n当前候选 Brief：" + (brief.model_dump_json() if brief else "无")
@@ -187,6 +215,7 @@ async def run_task(
                     if turn.brief is None:
                         task.update(wait_reason="clarification", question=turn.question, brief_deadline=None)
                         transition(root, task, "WAIT_USER", "需要关键输入")
+                        log_event("brief.clarification_required", "Brief 缺少关键输入，等待用户补充")
                         return _result(task, brief)
                     brief = turn.brief
                     if brief.input_kind in {"material", "template"} and (
@@ -200,6 +229,7 @@ async def run_task(
                             brief_deadline=None,
                         )
                         transition(root, task, "WAIT_USER", "需要关键输入")
+                        log_event("brief.clarification_required", "素材路径或模板路由缺失，等待用户补充")
                         return _result(task, brief)
                     _candidate(root, task, brief, settings)
                     return _result(task, brief)
@@ -214,6 +244,9 @@ async def run_task(
                             "source": "timeout",
                             "at": time.time(),
                         }
+                        log_event(
+                            "brief.confirmed", "Brief 超时默认确认", revision=task["brief_revision"], source="timeout"
+                        )
                     if brief.input_kind == "edit":
                         transition(root, task, "STOPPED", "编辑不走这轮生成")
                         return _result(task, brief)
@@ -232,9 +265,11 @@ async def run_task(
                     modify_deck or _modify,
                 )
             except BudgetExceeded as exc:
+                log_event("task.budget_stop", "任务预算或终止条件触发", level="WARNING", reason=str(exc))
                 transition(root, task, "STOPPED", str(exc))
                 return _result(task, brief)
             except Exception as exc:
+                log_event("task.error", "任务执行失败", level="ERROR", error=exc)
                 if task["status"] not in TERMINAL:
                     transition(root, task, "STOPPED", f"执行失败：{type(exc).__name__}: {exc}")
                 return _result(task, brief)
@@ -242,6 +277,7 @@ async def run_task(
                 budget.pause()
                 task["budget"] = budget.snapshot()
                 write_json(root / "task.json", task)
+                log_event("budget.summary", "任务消耗统计已保存", **task["budget"])
 
 
 def _candidate(root, task, brief, settings):
@@ -256,18 +292,45 @@ def _candidate(root, task, brief, settings):
     write_json(root / "briefs" / f"revision-{task['brief_revision']}.json", brief.model_dump())
     write_json(root / "brief.json", brief.model_dump())
     transition(root, task, "WAIT_USER", f"等待 Brief 确认，{settings.brief_timeout_seconds:g} 秒无反馈默认继续")
+    log_event("brief.completed", "候选 Brief 已完成", revision=task["brief_revision"], brief=brief.model_dump())
+    log_event(
+        "brief.confirmation_required",
+        "已生成确认请求，等待调用方展示及用户确认",
+        revision=task["brief_revision"],
+        deadline=task["brief_deadline"],
+    )
 
 
 async def _call(root, task, settings, budget, stage, key, function, *args):
     """Retry only explicitly transient failures, with durable attempt limits."""
     while True:
         budget.check()
+        bind_context(stage=stage)
+        started = time.monotonic()
+        log_event(stage.lower() + ".start", "阶段执行开始", attempt=task["retries"].get(key, 0) + 1)
         try:
             remaining = budget.snapshot()["max_runtime_seconds"] - budget.snapshot()["used_runtime_seconds"]
-            return await asyncio.wait_for(function(*args), timeout=max(0.001, remaining))
+            result = await asyncio.wait_for(function(*args), timeout=max(0.001, remaining))
+            artifact = getattr(result, "artifact", None)
+            log_event(
+                stage.lower() + ".end",
+                "阶段执行结束",
+                elapsed_seconds=time.monotonic() - started,
+                status=getattr(result, "status", None),
+                artifact_id=getattr(artifact, "artifact_id", None),
+                file_uri=getattr(artifact, "file_uri", None),
+            )
+            return result
         except BudgetExceeded:
             raise
         except (TimeoutError, ConnectionError, OSError) as exc:
+            log_event(
+                stage.lower() + ".error",
+                "阶段执行异常",
+                level="ERROR",
+                error=exc,
+                elapsed_seconds=time.monotonic() - started,
+            )
             transition(root, task, "RECOVERY", str(exc))
             if isinstance(exc, TimeoutError) and stage in {"GENERATE", "EXECUTE"}:
                 # Cancellation may leave a remote skill running. Never start a
@@ -277,11 +340,21 @@ async def _call(root, task, settings, budget, stage, key, function, *args):
             if count >= settings.max_retries:
                 raise
             task["retries"][key] = count + 1
+            log_event("stage.retry", "准备重试阶段", retry=task["retries"][key])
             transition(root, task, stage, "重试暂时性错误")
             if stage == "EVALUATE":
                 values = list(args)
                 values[3] = Path(values[3]).parent / f"retry-{uuid4().hex[:8]}"
                 args = tuple(values)
+        except Exception as exc:
+            log_event(
+                stage.lower() + ".error",
+                "阶段执行失败",
+                level="ERROR",
+                error=exc,
+                elapsed_seconds=time.monotonic() - started,
+            )
+            raise
 
 
 async def _optimize(root, task, brief, settings, budget, model, model_name, generate, evaluate, modify):
@@ -302,6 +375,7 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, gene
             transition(root, task, "STOPPED", "上次调用结果不明，保留产物，请核验后创建恢复任务")
             return _result(task, brief)
         item = committed[-1]
+        log_event("artifact.recovered", "复用已成功提交的产物", artifact_id=item["artifact_id"])
         if task["inflight"] == "modify":
             task["current_iteration"] += 1
         task.update(
@@ -327,11 +401,13 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, gene
         iteration = task["current_iteration"]
         record = task["current_artifact"]
         artifact_id = record["artifact_id"]
+        bind_context(iteration=iteration, artifact_id=artifact_id, evaluation_id=None)
         pptx = resolve_artifact(root, record["file_uri"])
         review_dir = root / "rounds" / str(task.get("review_offset", 0) + iteration + 1)
         report_path = review_dir / "evaluation_report.json"
         if report_path.exists():
             report = EvaluationReport.model_validate_json(report_path.read_text(encoding="utf-8"))
+            log_event("evaluation.reused", "复用已保存的评估报告", report_path=str(report_path))
             if report.artifact_id != artifact_id:
                 raise ValueError("评估报告与当前版本不匹配")
             if task["status"] not in {"DECIDE", "PLAN"}:
@@ -365,6 +441,15 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, gene
             write_json(report_path, report.model_dump())
             transition(root, task, "DECIDE")
         task["latest_evaluation_id"] = report.evaluation_id
+        bind_context(evaluation_id=report.evaluation_id)
+        log_event(
+            "evaluation.result",
+            "评估报告已保存",
+            report_path=str(report_path),
+            coverage_complete=report.coverage_complete,
+            ready_for_delivery=report.overall.ready_for_delivery,
+        )
+        log_issues(report.model_dump(), report_path=report_path)
         _record_review(task, record, report, settings)
         write_json(root / "task.json", task)
         if (root / "cancel.json").exists():
@@ -381,6 +466,14 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, gene
             return _result(task, brief)
         transition(root, task, "PLAN")
         plan = decide(report, DecisionPolicy(quality_target=settings.quality_target))
+        log_event(
+            "plan.created",
+            "已生成修改计划",
+            plan_id=plan.plan_id,
+            edit_count=len(plan.edits),
+            target_slides=[edit.target.slide for edit in plan.edits],
+            plan_path=str(review_dir / "edit_plan.json") if plan.edits else None,
+        )
         if not plan.edits:
             transition(root, task, "STOPPED", "未达标且没有可执行的修改")
             return _result(task, brief)
@@ -469,3 +562,10 @@ def _record_review(task, record, report, settings):
     best = task.get("best_artifact_id")
     if report.coverage_complete and (best is None or entry["rank"] > task["versions"][best]["rank"]):
         task.update(best_artifact_id=report.artifact_id, best_artifact=record)
+        log_event(
+            "artifact.best_updated",
+            "最佳版本已更新",
+            previous_artifact_id=best,
+            artifact_id=report.artifact_id,
+            qualified=entry["qualified"],
+        )

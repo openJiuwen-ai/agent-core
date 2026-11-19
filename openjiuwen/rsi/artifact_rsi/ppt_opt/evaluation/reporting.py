@@ -6,6 +6,7 @@ from pathlib import Path
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError, build_error
+from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import check_logging, log_event, log_issues
 
 
 def invalid(reason):
@@ -18,16 +19,25 @@ def public_boundary(function):
 
     @wraps(function)
     def wrapped(*args, **kwargs):
-        try:
-            return function(*args, **kwargs)
-        except BaseError:
-            raise
-        except Exception as error:
-            raise build_error(
-                StatusCode.COMMON_JSON_EXECUTION_PROCESS_ERROR,
-                cause=error,
-                error_msg=f"Presentation review {function.__name__}: {error}",
-            ) from error
+        with check_logging(function.__name__, args, kwargs) as outcome:
+            try:
+                result = function(*args, **kwargs)
+            except BaseError:
+                raise
+            except Exception as error:
+                raise build_error(
+                    StatusCode.COMMON_JSON_EXECUTION_PROCESS_ERROR,
+                    cause=error,
+                    error_msg=f"Presentation review {function.__name__}: {error}",
+                ) from error
+            outcome.update(
+                status=result.get("status"),
+                coverage_complete=result.get("coverage_complete"),
+                report_path=result.get("report_path"),
+            )
+            log_event(function.__name__ + ".result", "检查结果已保存", **outcome)
+            log_issues(result)
+            return result
 
     return wrapped
 

@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Any
 
-from openjiuwen.rsi.artifact_rsi.ppt_opt import FlowConfig, confirm_brief, revise_brief
+from openjiuwen.rsi.artifact_rsi.ppt_opt import FlowConfig, PptLoggingConfig, confirm_brief, revise_brief
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import FlowResult, run_rounds
 
 
@@ -15,7 +15,9 @@ async def advance(workspace: Path, model: Any, evaluator_model: str) -> FlowResu
         model=model,
         model_name=evaluator_model,
         rounds=5,
-        config=FlowConfig(max_runtime_seconds=43200),
+        # Flow events append to workspace/logs/pipeline.log. Enable console only
+        # for interactive debugging; SDK output settings remain host-owned.
+        config=FlowConfig(max_runtime_seconds=43200, logging=PptLoggingConfig(console=False)),
     )
 
 

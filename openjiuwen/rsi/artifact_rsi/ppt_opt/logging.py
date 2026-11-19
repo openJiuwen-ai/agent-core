@@ -1,0 +1,451 @@
+"""Task-scoped flow logs using the core logger and safe rotating file sink."""
+
+from __future__ import annotations
+
+import inspect
+import json
+import logging as std_logging
+import os
+import re
+import sys
+import threading
+import time
+import traceback
+import weakref
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from functools import wraps
+from pathlib import Path
+from typing import Any, Iterator, Literal
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from openjiuwen.core.common.logging import LogManager
+from openjiuwen.core.common.logging.default.default_impl import SafeRotatingFileHandler
+from openjiuwen.core.common.logging.events import (
+    BaseLogEvent,
+    LogLevel,
+    create_log_event,
+    register_event_class,
+    sanitize_event_for_logging,
+)
+from openjiuwen.core.common.logging.utils import normalize_and_validate_log_path
+
+
+class PptLoggingConfig(BaseModel):
+    """Flow logging only; SDK output and agent traces are unaffected."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    enabled: bool = True
+    level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    console: bool = False
+    max_field_chars: int = Field(default=4000, ge=1)
+    max_bytes: int = Field(default=10 * 1024 * 1024, ge=1)
+    backup_count: int = Field(default=10, ge=1)
+
+
+register_event_class("ppt_opt.flow", BaseLogEvent)
+_CST = timezone(timedelta(hours=8))
+_SENSITIVE = re.compile(
+    r"api[_-]?key|authorization|password|passwd|secret|credential|private[_-]?key|(^|[_-])token$", re.I
+)
+_TOKEN_VALUE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}|\bBearer\s+\S+", re.I)
+_PRIVATE_CONTENT = {
+    "html",
+    "html_content",
+    "image",
+    "image_data",
+    "prompt",
+    "messages",
+    "model_config",
+    "attachment_content",
+}
+_LOCK = threading.RLock()
+_WIRED: weakref.WeakSet = weakref.WeakSet()
+
+
+@dataclass
+class _Sink:
+    path: Path
+    config: PptLoggingConfig
+    handler: SafeRotatingFileHandler | None = None
+    console: std_logging.StreamHandler | None = None
+    warned: bool = False
+    closed: bool = False
+    lock: threading.RLock = field(default_factory=threading.RLock)
+
+    def fail(self) -> None:
+        if not self.warned:
+            self.warned = True
+            try:
+                sys.stderr.write("PPT flow logging unavailable; task execution continues.\n")
+            except Exception:
+                pass
+
+    def emit(self, text: str, level: int) -> None:
+        with self.lock:
+            if self.closed or self.warned:
+                return
+            try:
+                if self.handler is None:
+                    path = normalize_and_validate_log_path(self.path)
+                    self.handler = _SafeHandler(
+                        path, maxBytes=self.config.max_bytes, backupCount=self.config.backup_count, encoding="utf-8"
+                    )
+                    self.handler.setFormatter(std_logging.Formatter("%(message)s"))
+                    if self.config.console:
+                        self.console = _SafeConsoleHandler(sys.stdout)
+                        self.console.setFormatter(std_logging.Formatter("%(message)s"))
+                record = std_logging.LogRecord("ppt_opt", level, "", 0, text, (), None)
+                self.handler.handle(record)
+                if self.console:
+                    self.console.handle(record)
+            except Exception:
+                self.fail()
+
+    def close(self) -> None:
+        with self.lock:
+            self.closed = True
+            for handler in (self.handler, self.console):
+                if handler:
+                    try:
+                        handler.close()
+                    except Exception:
+                        self.fail()
+
+
+class _SafeHandler(SafeRotatingFileHandler):
+    def handleError(self, record: std_logging.LogRecord) -> None:
+        # The standard handler otherwise prints the unsanitized exception and
+        # record on a write failure. The task boundary reports one fixed warning.
+        raise OSError("PPT flow log write failed")
+
+
+class _SafeConsoleHandler(std_logging.StreamHandler):
+    def handleError(self, record: std_logging.LogRecord) -> None:
+        raise OSError("PPT flow console write failed")
+
+
+@dataclass(frozen=True)
+class _Context:
+    sink: _Sink
+    fields: dict[str, Any]
+    secrets: tuple[str, ...] = ()
+
+
+_CONTEXT: ContextVar[_Context | None] = ContextVar("ppt_flow_log_context", default=None)
+_PAYLOAD: ContextVar[str | None] = ContextVar("ppt_flow_log_payload", default=None)
+_SINKS: dict[Path, tuple[_Sink, int]] = {}
+
+
+class _Router(std_logging.Handler):
+    def emit(self, record: std_logging.LogRecord) -> None:
+        context, payload = _CONTEXT.get(), _PAYLOAD.get()
+        if context is not None and payload is not None:
+            context.sink.emit(payload, record.levelno)
+
+
+def _logger():
+    # Resolve on every event so a host configuration reset cannot leave a stale
+    # LoggerProtocol cached here. Only the PPT namespace is configured.
+    with _LOCK:
+        logger = LogManager.get_logger("ppt_opt.flow")
+        if logger not in _WIRED:
+            # DefaultLogger.close deliberately leaves caller-owned handlers on
+            # its stdlib logger. Remove only our old router after a host reset.
+            for handler in list(getattr(logger.logger(), "handlers", ())):
+                if isinstance(handler, _Router):
+                    logger.remove_handler(handler)
+                    handler.close()
+            logger.reconfigure({"level": "DEBUG", "output": [], "propagate": False})
+            logger.add_handler(_Router())
+            _WIRED.add(logger)
+        return logger
+
+
+@contextmanager
+def logging_scope(
+    workspace: str | Path,
+    *,
+    task_id: str | None = None,
+    config: PptLoggingConfig | None = None,
+    secrets: tuple[str, ...] = (),
+    **fields: Any,
+) -> Iterator[Path]:
+    """Append to workspace/logs/pipeline.log; nested work inherits its task sink."""
+    parent = _CONTEXT.get()
+    owner = parent is None
+    path = Path(workspace).resolve() / "logs" / "pipeline.log"
+    if owner:
+        with _LOCK:
+            sink, count = _SINKS.get(path, (_Sink(path, config or PptLoggingConfig()), 0))
+            _SINKS[path] = (sink, count + 1)
+    else:
+        sink = parent.sink
+    context_fields = {**(parent.fields if parent else {}), **fields}
+    if task_id is not None:
+        context_fields["task_id"] = task_id
+    context = _Context(sink, context_fields, (parent.secrets if parent else ()) + secrets)
+    token = _CONTEXT.set(context)
+    try:
+        yield sink.path
+    finally:
+        _CONTEXT.reset(token)
+        if owner:
+            with _LOCK:
+                _, count = _SINKS[path]
+                if count == 1:
+                    del _SINKS[path]
+                    sink.close()
+                else:
+                    _SINKS[path] = (sink, count - 1)
+
+
+def bind_context(**fields: Any) -> None:
+    """Update correlation fields in this async execution context only."""
+    context = _CONTEXT.get()
+    if context:
+        _CONTEXT.set(_Context(context.sink, {**context.fields, **fields}, context.secrets))
+
+
+def _sanitize(value: Any, config: PptLoggingConfig, secrets: tuple[str, ...], depth: int = 0) -> Any:
+    if depth > 12:
+        return "[depth limited]"
+    if isinstance(value, dict):
+        return {
+            str(key): "[redacted]"
+            if _SENSITIVE.search(str(key)) or str(key).lower() in _PRIVATE_CONTENT
+            else _sanitize(item, config, secrets, depth + 1)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sanitize(item, config, secrets, depth + 1) for item in value]
+    if value is None or isinstance(value, (int, float, bool)):
+        return value
+    text = str(value)
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    text = _TOKEN_VALUE.sub("[redacted]", text)
+    if len(text) > config.max_field_chars:
+        return {"text": text[: config.max_field_chars], "truncated": True, "chars": len(text)}
+    return text
+
+
+def log_event(
+    event: str, message: str, *, level: str = "INFO", error: BaseException | None = None, **fields: Any
+) -> None:
+    """Emit a bounded, redacted lifecycle event without affecting business results."""
+    context = _CONTEXT.get()
+    if context is None or not context.sink.config.enabled:
+        return
+    config = context.sink.config
+    try:
+        if getattr(std_logging, level) < getattr(std_logging, config.level):
+            return
+        if error:
+            fields.update(
+                exception_type=type(error).__name__,
+                error=str(error),
+                stack=[
+                    {"file": frame.filename, "line": frame.lineno, "function": frame.name}
+                    for frame in traceback.extract_tb(error.__traceback__)
+                ],
+            )
+        known = context.secrets + tuple(v for k, v in os.environ.items() if _SENSITIVE.search(k) and len(v) >= 8)
+        record = create_log_event(
+            "ppt_opt.flow",
+            message=message,
+            timestamp=datetime.now(_CST),
+            log_level=LogLevel[level],
+            metadata={**context.fields, "event": event, **fields},
+        )
+        payload = json.dumps(_sanitize(sanitize_event_for_logging(record), config, known), ensure_ascii=False)
+        token = _PAYLOAD.set(payload)
+        try:
+            if error:
+                _logger().exception("%s", payload)
+            else:
+                _logger().log(getattr(std_logging, level), "%s", payload)
+        finally:
+            _PAYLOAD.reset(token)
+    except Exception:
+        context.sink.fail()
+
+
+def log_issues(report: dict[str, Any], *, report_path: str | Path | None = None) -> None:
+    """Log every issue separately so a long list never hides later findings."""
+    context = _CONTEXT.get()
+    if context is None or not context.sink.config.enabled:
+        return
+    try:
+        _log_issues(report, report_path=report_path)
+    except Exception:
+        context.sink.fail()
+
+
+def _log_issues(report: dict[str, Any], *, report_path: str | Path | None = None) -> None:
+    common = {
+        "report_path": str(report_path or report.get("report_path") or ""),
+        "evaluation_id": report.get("evaluation_id"),
+    }
+    quality, instruction = report.get("issues") or [], report.get("instruction_issues") or []
+    log_event(
+        "issue_list",
+        "检查问题清单",
+        issue_count=len(quality) + len(instruction),
+        quality_issue_count=len(quality),
+        instruction_issue_count=len(instruction),
+        coverage_complete=report.get("coverage_complete"),
+        **common,
+    )
+    if report.get("coverage_complete") is False:
+        log_event("check.coverage_incomplete", "评估覆盖不完整，详见检查报告", level="WARNING", **common)
+        for collection in ("checks", "probes", "requirement_results"):
+            for check in report.get(collection) or []:
+                if check.get("status") in {"incomplete", "error", "not_run", "skipped", "uncertain"}:
+                    log_event(
+                        "check.unresolved",
+                        "检查未完成",
+                        level="WARNING",
+                        check_id=check.get("check_id") or check.get("probe_id") or check.get("requirement_id"),
+                        status=check.get("status"),
+                        reason=check.get("reason"),
+                        **common,
+                    )
+    for kind, items in (("quality", quality), ("instruction", instruction)):
+        for index, issue in enumerate(items):
+            evidence = issue.get("evidence") or {}
+            log_event(
+                "issue.item",
+                "检查发现问题",
+                kind=kind,
+                index=index,
+                issue_id=issue.get("issue_id") or issue.get("requirement_id") or issue.get("probe_id"),
+                category=issue.get("category") or issue.get("probe_id"),
+                severity=issue.get("severity") or ("high" if issue.get("blocking") else "medium")
+                if kind == "instruction"
+                else issue.get("severity"),
+                affected_slides=issue.get("affected_slides")
+                or (evidence.get("affected_slides") if isinstance(evidence, dict) else []),
+                description=issue.get("description")
+                or (evidence.get("description") if isinstance(evidence, dict) else evidence),
+                suggestion=issue.get("suggestion"),
+                blocking=issue.get("blocking"),
+                **common,
+            )
+
+
+def task_entry(function):
+    """Log each invocation, including validation/locking failures and WAIT_USER returns."""
+    signature = inspect.signature(function)
+    name = "run_rounds" if function.__name__ == "run_task" else function.__name__
+
+    @contextmanager
+    def scope(args, kwargs):
+        values = signature.bind(*args, **kwargs).arguments
+        root = Path(values["workspace"])
+        task = {}
+        try:
+            task = json.loads((root / "task.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        config = values.get("config")
+        settings = PptLoggingConfig.model_validate((task.get("config") or {}).get("logging") or {})
+        if not task and config is not None:
+            settings = config.logging
+        model = values.get("model")
+        key = getattr(getattr(model, "model_client_config", None), "api_key", "")
+        with logging_scope(
+            root,
+            task_id=task.get("task_id"),
+            config=settings,
+            secrets=(key,) if isinstance(key, str) else (),
+            invocation_id=uuid4().hex,
+            operation=name,
+        ):
+            started = time.monotonic()
+            outcome: dict[str, Any] = {}
+            log_event(name + ".start", "流程调用开始")
+            try:
+                yield outcome
+            except BaseException as error:
+                outcome["status"] = "error"
+                log_event(name + ".error", "流程调用失败", level="ERROR", error=error)
+                raise
+            finally:
+                log_event(name + ".return", "流程调用返回", elapsed_seconds=time.monotonic() - started, **outcome)
+
+    if inspect.iscoroutinefunction(function):
+
+        @wraps(function)
+        async def async_wrapped(*args, **kwargs):
+            with scope(args, kwargs) as outcome:
+                result = await function(*args, **kwargs)
+                outcome["status"] = getattr(result, "status", None)
+                return result
+
+        return async_wrapped
+
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        with scope(args, kwargs) as outcome:
+            result = function(*args, **kwargs)
+            outcome["status"] = result.get("status") if isinstance(result, dict) else None
+            return result
+
+    return wrapped
+
+
+@contextmanager
+def check_logging(operation: str, args: tuple, kwargs: dict) -> Iterator[dict[str, Any]]:
+    """Standalone check sidecars do not pre-create a requested output directory."""
+    request = args[0] if args else kwargs.get("request", {})
+    output = kwargs.get("output_dir") or (args[1] if operation == "review_run" and len(args) > 1 else None)
+    if isinstance(request, dict):
+        output = output or request.get("output_dir")
+    parent = _CONTEXT.get()
+    outcome: dict[str, Any] = {}
+    # Invalid/missing output paths remain the checker's validation error, without
+    # creating directories unrelated to a known request.
+    if parent is None and not isinstance(output, (str, Path)):
+        yield outcome
+        return
+    try:
+        root = Path(str(output)) if parent is None else parent.sink.path.parent.parent
+        if parent is None:
+            root = root.resolve().with_name(root.name + ".logs")
+    except (OSError, ValueError, TypeError):
+        # Path validation remains the public checker's responsibility. Logging
+        # must not turn a framework validation error into a raw path exception.
+        yield outcome
+        return
+    with logging_scope(
+        root,
+        stage=operation,
+        check_id=(
+            request.get("step_id")
+            or request.get("turn_id")
+            or request.get("submission_id")
+            or request.get("evaluation_id")
+        )
+        if isinstance(request, dict)
+        else None,
+    ):
+        # Sidecars are <output_dir>.logs/pipeline.log, rather than another logs/ level.
+        context = _CONTEXT.get()
+        if parent is None and context:
+            context.sink.path = root / "pipeline.log"
+        started = time.monotonic()
+        log_event(operation + ".start", "检查开始")
+        try:
+            yield outcome
+        except BaseException as error:
+            outcome["status"] = "error"
+            log_event(operation + ".error", "检查失败", level="ERROR", error=error)
+            raise
+        finally:
+            log_event(operation + ".end", "检查结束", elapsed_seconds=time.monotonic() - started, **outcome)

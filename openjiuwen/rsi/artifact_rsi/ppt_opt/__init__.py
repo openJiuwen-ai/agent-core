@@ -9,6 +9,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import (
     review_run,
 )
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import run_rounds
+from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import PptLoggingConfig, logging_scope
 from openjiuwen.rsi.artifact_rsi.ppt_opt.state import FlowConfig, TaskState, TaskStatus
 
 __all__ = [
@@ -24,4 +25,6 @@ __all__ = [
     "FlowConfig",
     "TaskStatus",
     "TaskState",
+    "PptLoggingConfig",
+    "logging_scope",
 ]

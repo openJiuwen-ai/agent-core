@@ -66,3 +66,52 @@ usage 缺失或中断后存在未完成记账时标记统计不完整，已知�
 
 当前默认评估仍为 PPTX 文本重建 HTML 后的内容与指令检查。
 `COMPLETED` 只代表该检查范围内通过，不代表原 PPTX 的真实视觉排版已通过联合验收。
+
+## 流程日志
+
+PPT RSI 默认将流程日志写到 `workspace/logs/pipeline.log`，不新增 Agent 调用轨迹，也不重定向 SDK 原始日志。
+日志按行保存 JSON，时间为 UTC+8；每个记录包含 `metadata.event` 事件名、中文说明，以及适用的
+task_id、invocation_id、iteration、stage、artifact_id 和 evaluation_id。
+
+默认配置如下，旧任务缺少配置时自动采用这些默认值：
+
+```python
+from openjiuwen.rsi.artifact_rsi.ppt_opt import FlowConfig, PptLoggingConfig
+
+config = FlowConfig(logging=PptLoggingConfig(
+    enabled=True, level="INFO", console=False,
+    max_field_chars=4000, max_bytes=10 * 1024 * 1024, backup_count=10,
+))
+```
+
+`console=True` 同时打印流程日志到后端终端；`enabled=False` 禁用本模块的流程日志。
+这些开关不改变 Paper RSI、SDK 或根 logger 的输出配置。配置随任务保存，恢复任务会追加原日志。
+轮转文件为 `pipeline.log.1` 至 `pipeline.log.10`。
+
+关键事件包括 `run_rounds.start/return`、`task.created/resume/end`、`state.transition`、
+`brief.align.start`、`brief.completed`、`brief.confirmation_required`、`brief.confirmed`、
+生成/评估/修改阶段的开始与结束、`stage.retry`、`evaluation.result`、`plan.created` 和停止原因。
+等待确认只表示后端已生成确认请求并返回，不能据此判定前端已经展示或用户已经收到消息。
+返回 `WAIT_USER` 会记录调用返回，但不会记录整个任务结束。
+
+每次检查记录 `issue_list` 总数和逐条 `issue.item`，包含质量或指令问题的 ID、严重程度、页码、描述、
+建议及完整报告位置。空清单明确记录零个问题；覆盖不完整单独标记。
+长字段截断后记录 `truncated=true`，但不会省略后续问题条目。
+日志递归脱敏密钥与敏感字段，不记录完整 HTML、图片、模型提示词或附件正文。
+
+独立调用 `review_run`、`check_step`、`check_turn`、`check_submission`、`check_instructions`
+时，默认写到 `<output_dir>.logs/pipeline.log`，使用同级目录以保持输出目录必须不存在的约束。
+也可以显式汇入某个任务的日志目录：
+
+```python
+from openjiuwen.rsi.artifact_rsi.ppt_opt import check_step, logging_scope
+
+with logging_scope(workspace, task_id="my-task", config=PptLoggingConfig(console=True)):
+    step = check_step(request)
+```
+
+检查记录 `<接口名>.start/result/end` 和异常时的 `<接口名>.error`；输入校验失败也有日志。
+独立调用若未提供可解析的输出目录，需要用 `logging_scope` 指定日志位置，不会向当前目录随意写入日志。
+`run_rounds` 当前不调用 `check_step`，只有实际调用该接口才会记录相应事件。
+异步任务和 `asyncio.to_thread` 继承日志上下文，手动创建线程时应使用 `contextvars.copy_context` 传递，
+或在线程内显式打开 `logging_scope`。日志写入失败只向标准错误输出一次固定提示，不影响任务结果或原异常。
