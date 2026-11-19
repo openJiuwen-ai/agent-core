@@ -57,11 +57,11 @@ def validate_artifact_task_request(request: RsiTaskCreateRequest) -> ArtifactVal
                 'artifact optimization requests must set scenario to "artifact"',
             )
         )
-    if request.artifact_type not in ("program", "paper"):
+    if request.artifact_type not in ("program", "paper", "presentation"):
         errors.append(
             _error(
                 "ARTIFACT_TYPE_REQUIRED",
-                'artifact optimization requests must set artifact_type to "program" or "paper"',
+                'artifact optimization requests must set artifact_type to "program", "paper", or "presentation"',
             )
         )
     if request.web_proxy and request.artifact_type != "paper":
@@ -108,6 +108,14 @@ def validate_artifact_task_request(request: RsiTaskCreateRequest) -> ArtifactVal
                 _error(
                     "PAPER_INPUT_REQUIRED",
                     "paper optimization requires artifact_path or optimization_instruction",
+                )
+            )
+    elif request.artifact_type == "presentation":
+        if not _non_empty(request.artifact_path) and not _non_empty(request.optimization_instruction):
+            errors.append(
+                _error(
+                    "PRESENTATION_INPUT_REQUIRED",
+                    "presentation optimization requires artifact_path or optimization_instruction",
                 )
             )
 

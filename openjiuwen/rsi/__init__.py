@@ -2,38 +2,6 @@
 
 from importlib import import_module
 
-from openjiuwen.rsi.harness_rsi.config import (
-    AutoCoordinatingHarnessConfig,
-    DataLoaderConfig,
-    EvaluationResultAnalyzerConfig,
-    EvaluatorConfig,
-    MemberOptimizerConfig,
-    ModelConfigs,
-    OrchestratorSchedulingConfig,
-)
-from openjiuwen.rsi.harness_rsi.data_loader import DataLoader
-from openjiuwen.rsi.harness_rsi.evaluation_result_analyzer import (
-    EvaluationResultAnalysisStrategy,
-    EvaluationResultAnalyzer,
-)
-from openjiuwen.rsi.harness_rsi.evaluator import TeamEvaluator
-from openjiuwen.rsi.harness_rsi.member_optimizer import MemberOptimizer
-from openjiuwen.rsi.harness_rsi.schema import (
-    ActionDefinition,
-    CaseMapping,
-    DatasetArtifact,
-    EvaluationCaseTraceRef,
-    EvaluationResultAnalysisArtifact,
-    EvaluationResultAnalysisInvocation,
-    TeamIssue,
-)
-from openjiuwen.rsi.harness_rsi.single_harness import (
-    IterativeSingleHarnessRequest,
-    IterativeSingleHarnessResult,
-    SingleHarnessIterativeOptimizationOrchestrator,
-    load_cases,
-)
-
 __all__ = [
     "EXTENDED_EVOLVE_PIPELINE",
     "META_EVOLVE_PIPELINE",
@@ -74,16 +42,45 @@ __all__ = [
     "create_auto_harness_orchestrator",
     "load_auto_harness_config",
     "load_cases",
-]
-
-_ARTIFACT_EXPORTS = {
     "ArtifactProvider",
     "PaperArtifactProvider",
     "ProgramArtifactProvider",
     "build_request",
     "validate_artifact_task_request",
+    "PuctProgramArtifactProvider",
+]
+
+_EXPORT_MODULES = {
+    "AutoCoordinatingHarnessConfig": "openjiuwen.rsi.harness_rsi.config",
+    "DataLoaderConfig": "openjiuwen.rsi.harness_rsi.config",
+    "EvaluationResultAnalyzerConfig": "openjiuwen.rsi.harness_rsi.config",
+    "EvaluatorConfig": "openjiuwen.rsi.harness_rsi.config",
+    "MemberOptimizerConfig": "openjiuwen.rsi.harness_rsi.config",
+    "ModelConfigs": "openjiuwen.rsi.harness_rsi.config",
+    "OrchestratorSchedulingConfig": "openjiuwen.rsi.harness_rsi.config",
+    "DataLoader": "openjiuwen.rsi.harness_rsi.data_loader",
+    "EvaluationResultAnalysisStrategy": "openjiuwen.rsi.harness_rsi.evaluation_result_analyzer",
+    "EvaluationResultAnalyzer": "openjiuwen.rsi.harness_rsi.evaluation_result_analyzer",
+    "TeamEvaluator": "openjiuwen.rsi.harness_rsi.evaluator",
+    "MemberOptimizer": "openjiuwen.rsi.harness_rsi.member_optimizer",
+    "ActionDefinition": "openjiuwen.rsi.harness_rsi.schema",
+    "CaseMapping": "openjiuwen.rsi.harness_rsi.schema",
+    "DatasetArtifact": "openjiuwen.rsi.harness_rsi.schema",
+    "EvaluationCaseTraceRef": "openjiuwen.rsi.harness_rsi.schema",
+    "EvaluationResultAnalysisArtifact": "openjiuwen.rsi.harness_rsi.schema",
+    "EvaluationResultAnalysisInvocation": "openjiuwen.rsi.harness_rsi.schema",
+    "TeamIssue": "openjiuwen.rsi.harness_rsi.schema",
+    "IterativeSingleHarnessRequest": "openjiuwen.rsi.harness_rsi.single_harness",
+    "IterativeSingleHarnessResult": "openjiuwen.rsi.harness_rsi.single_harness",
+    "SingleHarnessIterativeOptimizationOrchestrator": "openjiuwen.rsi.harness_rsi.single_harness",
+    "load_cases": "openjiuwen.rsi.harness_rsi.single_harness",
+    "PuctProgramArtifactProvider": "openjiuwen.rsi.artifact_rsi.program_opt",
+    "ArtifactProvider": "openjiuwen.rsi.artifact_rsi",
+    "PaperArtifactProvider": "openjiuwen.rsi.artifact_rsi",
+    "ProgramArtifactProvider": "openjiuwen.rsi.artifact_rsi",
+    "build_request": "openjiuwen.rsi.artifact_rsi",
+    "validate_artifact_task_request": "openjiuwen.rsi.artifact_rsi",
 }
-__all__ += sorted(_ARTIFACT_EXPORTS | {"PuctProgramArtifactProvider"})
 
 # Map public AutoHarness symbols to their defining modules so
 # `import openjiuwen.rsi` does not eagerly pull DeepAgent/security deps.
@@ -109,12 +106,7 @@ _AUTO_HARNESS_EXPORTS = {
 
 
 def __getattr__(name: str):
-    if name == "PuctProgramArtifactProvider":
-        module = "openjiuwen.rsi.artifact_rsi.program_opt"
-    elif name in _ARTIFACT_EXPORTS:
-        module = "openjiuwen.rsi.artifact_rsi"
-    elif name in _AUTO_HARNESS_EXPORTS:
-        module = _AUTO_HARNESS_EXPORTS[name]
-    else:
+    module_name = _EXPORT_MODULES.get(name) or _AUTO_HARNESS_EXPORTS.get(name)
+    if module_name is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    return getattr(import_module(module), name)
+    return getattr(import_module(module_name), name)

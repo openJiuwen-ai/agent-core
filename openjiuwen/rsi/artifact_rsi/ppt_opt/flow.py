@@ -32,6 +32,18 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.state import FlowConfig
 _SLIDE_XML = re.compile(r"(?:^|/)ppt/slides/slide(\d+)\.xml$")
 _TEXT = re.compile(r"<a:t[^>]*>(.*?)</a:t>")
 _SEVERITY = {"critical": "critical", "major": "high", "minor": "low"}
+_DEFAULT_MODEL_NAME = "gpt-5.5"
+
+
+def resolve_model_name(model: Any = None, model_name: str | None = None) -> str:
+    """Prefer the bound Model's provider id so evaluation uses the same key scope as generation."""
+    for attr in ("model_config", "model_request_config"):
+        cfg = getattr(model, attr, None) if model is not None else None
+        name = str(getattr(cfg, "model_name", None) or "").strip()
+        if name:
+            return name
+    explicit = str(model_name or "").strip()
+    return explicit or _DEFAULT_MODEL_NAME
 
 
 @dataclass
@@ -65,7 +77,7 @@ async def run_rounds(
     workspace: str | Path,
     rounds: int = 5,
     model: Any = None,
-    model_name: str = "gpt-5.5",
+    model_name: str | None = None,
     align_brief: Callable[..., Awaitable[BriefTurn]] | None = None,
     generate_deck: Callable[..., Awaitable[SkillResult]] | None = None,
     evaluate_deck: Callable[..., Awaitable[EvaluationReport]] | None = None,
@@ -80,7 +92,7 @@ async def run_rounds(
         workspace=workspace,
         rounds=rounds,
         model=model,
-        model_name=model_name,
+        model_name=resolve_model_name(model, model_name),
         align_brief=align_brief,
         generate_deck=generate_deck,
         evaluate_deck=evaluate_deck,
@@ -244,13 +256,14 @@ async def _evaluate(
 
     run_path = prepare_review_input(pptx, brief, requirement, review_dir / "input")
     requirements = requirements_from_brief(brief)
+    review_model = resolve_model_name(model, model_name)
     previous = _use_model_endpoint(model)
     try:
         raw = await asyncio.to_thread(
             review_run,
             run_path,
             review_dir / "review",
-            {"model": model_name, "cache_enabled": False},
+            {"model": review_model, "cache_enabled": False},
             requirements=requirements or None,
         )
     finally:
