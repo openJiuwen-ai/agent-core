@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.schema import PptBrief, SlideCount
+from openjiuwen.rsi.artifact_rsi.ppt_opt.locations import relay_skill_dir
 from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.schema import EditPlan
 
 _PACKAGE = Path(__file__).resolve().parent
@@ -25,24 +27,9 @@ _SCOPE = {
 }
 
 
-def _host_skill_dir() -> Path:
-    """Prefer the installed host skill, otherwise use the bundled skill."""
-    installed = (
-        Path.home()
-        / ".jiuwenswarm"
-        / "service_default"
-        / "agent_default"
-        / "agent"
-        / "jiuwenclaw_workspace"
-        / "skills"
-        / "pptx-craft"
-    )
-    return installed if (installed / "SKILL.md").is_file() else _PACKAGE.parent / "pptx-craft"
-
-
 def build_generate_instruction(brief: PptBrief) -> str:
-    """Describe one confirmed brief, then attach the HTML generate skill."""
-    skill_dir = _host_skill_dir()
+    """Describe one confirmed brief, then attach the relay-claw generate route."""
+    skill_dir = relay_skill_dir()
     lines = [
         "这是一次生成。按下面的 Brief 执行。技能不接收 Brief JSON。",
         f"输入：{_KIND[brief.input_kind]}",
@@ -56,10 +43,10 @@ def build_generate_instruction(brief: PptBrief) -> str:
         _template_line(brief),
         "没写的受众、目的、页数保持原样，不要补默认值。",
         f"技能目录：{skill_dir}",
-        "脚本都在这个目录里。按技能正文的最小调用顺序执行：先 configure()，再画页。不要搜索磁盘，也不要改用别的 pptx-craft。不要使用加速、极速或 turbo。",
-        "Brief 已确认输入。技能正文里的 Step 0 不要再问有没有模板：输入是模板时用上面的模板分支，否则没有专用模板。",
+        "这是 relay-claw 的 pptx-craft。按技能正文的新建路由执行。不要搜索磁盘，也不要改用别的 pptx-craft。不要使用加速、极速或 turbo。",
+        "Brief 已确认。不要进入引导模式，不要再问模板、受众或页数。输入是模板时用上面的模板分支，否则没有专用模板。",
         "技能正文：",
-        _GENERATE_SKILL.read_text(encoding="utf-8").strip(),
+        _skill_body(_GENERATE_SKILL, skill_dir),
     ]
     return "\n".join(line for line in lines if line)
 
@@ -70,21 +57,20 @@ def build_edit_instruction(
     base_pptx: str | Path | None = None,
     output_pptx: str | Path | None = None,
 ) -> str:
-    """Describe one edit brief, then attach the edit skill."""
+    """Describe one edit brief, then attach the relay-claw file-edit route."""
     source = base_pptx or brief.source_pptx
     lines = [
         "这是一次编辑。按下面的 Brief 执行。技能不接收 Brief JSON。",
         _path_line("原件", source),
         _path_line("产物文件", output_pptx),
-        "只改副本，不覆盖原件。" if source else "",
-        "按技能正文执行。先 configure()，再改页。",
-        f"要改的文件：{brief.source_pptx}",
+        "只改副本，不覆盖原件。",
+        "按技能正文的文件编辑路由执行。先复制副本，再 open_pptx。打开和保存的都是产物文件，原件只读。",
         _list_block("改动", brief.hard_requirements) or "改动：按用户写进 Brief 的原话处理。",
         _optional("视觉原话", brief.visual_requirements),
         "用户点了页码就只改这些页。没点页码就按原话处理，不要编页码。没提到的页保持原内容。",
         "不要补主题、页数、受众或风格。",
         "技能正文：",
-        _skill_body(_EDIT_SKILL, _host_skill_dir()),
+        _skill_body(_EDIT_SKILL, relay_skill_dir()),
     ]
     return "\n".join(line for line in lines if line)
 
@@ -95,19 +81,19 @@ def build_modify_instruction(
     base_pptx: str | Path | None = None,
     output_pptx: str | Path | None = None,
 ) -> str:
-    """Describe one Edit Plan, then attach the modify skill."""
+    """Describe one Edit Plan, then attach the relay-claw file-edit route."""
     lines = [
         "这是一次修改。按下面的 Edit Plan 执行。技能不接收计划 JSON。",
         _path_line("原件", base_pptx),
         _path_line("产物文件", output_pptx),
-        "只改副本，不覆盖原件。" if base_pptx else "",
-        "按技能正文执行。先 configure()，再改页。",
+        "只改副本，不覆盖原件。",
+        "按技能正文的文件编辑路由执行。先复制副本，再 open_pptx。打开和保存的都是产物文件，原件只读。",
         f"计划：{plan.plan_id}",
         f"范围：{plan.optimization_scope}。{_SCOPE[plan.optimization_scope]}。",
         _edits(plan),
         _list_block("保留", plan.preserve),
         "技能正文：",
-        _skill_body(_MODIFY_SKILL, _host_skill_dir()),
+        _skill_body(_MODIFY_SKILL, relay_skill_dir()),
     ]
     return "\n".join(line for line in lines if line)
 
@@ -161,8 +147,50 @@ def _optional(label: str, value: str) -> str:
 
 
 def _skill_body(path: Path, skill_dir: Path) -> str:
-    text = path.read_text(encoding="utf-8")
-    return text.replace("{skill_directory}", str(skill_dir)).strip()
+    return _anchor_skill_paths(path.read_text(encoding="utf-8"), skill_dir).strip()
+
+
+def _anchor_skill_paths(text: str, skill_dir: Path) -> str:
+    """Turn skill-relative indexes into absolute paths under the pptx-craft root."""
+    root = str(skill_dir)
+    separator = "\\" if root[:1].isalpha() and "\\" in root else "/"
+    rooted = root + separator
+    text = text.replace("{skill_root}/pptx-craft/", rooted).replace("{skill_directory}/", rooted)
+    text = text.replace("<skill_directory>/", rooted)
+    text = text.replace("{skill_directory}", root).replace("<skill_directory>", root)
+    text = text.replace("{skill_root}", str(skill_dir.parent))
+    text = re.sub(r"\]\(([^)]+)\)", lambda match: f"]({_absolute_skill_path(match.group(1), skill_dir)})", text)
+    text = re.sub(
+        r"(?<![\w.:\\/])((?:\./|\.\./)?(?:references|scripts|packages|image2pptx)/[^\s)`，。；、]+)",
+        lambda match: _absolute_skill_path(match.group(1), skill_dir),
+        text,
+    )
+    rooted = re.escape(str(skill_dir)) + r"(?:[\\/][^\s)`，。；、\"'`<>]+)+"
+    text = re.sub(rooted, lambda match: str(Path(match.group(0))), text)
+    return text
+
+
+def _absolute_skill_path(raw: str, skill_dir: Path) -> str:
+    fragment = ""
+    path = raw.strip()
+    if "#" in path:
+        path, frag = path.split("#", 1)
+        fragment = "#" + frag
+    if not path or path.startswith(("http://", "https://")) or Path(path).is_absolute():
+        return raw
+    name = path[2:] if path.startswith("./") else path
+    if name.startswith("../routes/"):
+        name = "references/routes/" + name[len("../routes/") :]
+    elif name.startswith("../"):
+        name = "references/" + name[3:]
+    elif "/" not in name and name.endswith(".md"):
+        sibling = skill_dir / "references" / "routes" / name
+        if not sibling.is_file():
+            return raw
+        name = f"references/routes/{name}"
+    elif not name.startswith(("references/", "scripts/", "packages/", "image2pptx/")):
+        return raw
+    return str(skill_dir / name) + fragment
 
 
 def _list_block(label: str, items: list[str]) -> str:
@@ -172,4 +200,9 @@ def _list_block(label: str, items: list[str]) -> str:
     return f"{label}：\n{body}"
 
 
-__all__ = ["build_edit_instruction", "build_generate_instruction", "build_modify_instruction"]
+__all__ = [
+    "build_edit_instruction",
+    "build_generate_instruction",
+    "build_modify_instruction",
+    "relay_skill_dir",
+]
