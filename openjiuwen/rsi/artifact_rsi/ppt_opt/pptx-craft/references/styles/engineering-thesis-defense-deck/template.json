@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 1,
+  "id": "engineering-thesis-defense-deck",
+  "name": "工程证据答辩",
+  "format": "slide-deck",
+  "usage": "chrome-template",
+  "category": "preset",
+  "chrome": {
+    "file": "template.pptx",
+    "sha256": "c3ee9fbb2b00eb0324e406a0dfe3dda0cc967a4b28d8717bcd7bf30d364e209f",
+    "pageCount": 1,
+    "slideIndex": 0,
+    "canvas": {
+      "width": 1280,
+      "height": 720,
+      "unit": "px"
+    },
+    "contentRegion": {
+      "x": 112,
+      "y": 140,
+      "cx": 1104,
+      "cy": 500,
+      "unit": "px",
+      "intentionalEmpty": true
+    },
+    "fields": {
+      "spinePage": {
+        "placeholder": "[PAGE]",
+        "box": {
+          "x": 9,
+          "y": 26,
+          "cx": 54,
+          "cy": 18
+        }
+      },
+      "spineDate": {
+        "placeholder": "[DATE]",
+        "box": {
+          "x": 9,
+          "y": 662,
+          "cx": 54,
+          "cy": 18
+        }
+      },
+      "project": {
+        "placeholder": "[PROJECT]",
+        "box": {
+          "x": 112,
+          "y": 34,
+          "cx": 650,
+          "cy": 28
+        }
+      },
+      "topic": {
+        "placeholder": "[TOPIC]",
+        "box": {
+          "x": 988,
+          "y": 34,
+          "cx": 228,
+          "cy": 24
+        }
+      },
+      "section": {
+        "placeholder": "[SECTION]",
+        "box": {
+          "x": 112,
+          "y": 98,
+          "cx": 254,
+          "cy": 24
+        }
+      },
+      "source": {
+        "placeholder": "[SOURCE]",
+        "box": {
+          "x": 112,
+          "y": 674,
+          "cx": 940,
+          "cy": 22
+        }
+      },
+      "page": {
+        "placeholder": "[PAGE]",
+        "box": {
+          "x": 1120,
+          "y": 674,
+          "cx": 96,
+          "cy": 22
+        }
+      }
+    },
+    "preview": {
+      "file": "preview/chrome.png",
+      "sha256": "01877c735c7cb3d011bab423d4b5b06dda77cebc96228c1b7a0be1ac647411b9",
+      "width": 1280,
+      "height": 720
+    }
+  }
+}

@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "id": "humanities-seminar-deck",
+  "name": "人文研讨",
+  "format": "slide-deck",
+  "usage": "chrome-template",
+  "category": "preset",
+  "chrome": {
+    "file": "template.pptx",
+    "sha256": "eb7903d1f1c36aa1a94976325fb39a353cbe950532c87e7b4ff45a6bf2a7f3b1",
+    "pageCount": 1,
+    "slideIndex": 0,
+    "canvas": {
+      "width": 1280,
+      "height": 720,
+      "unit": "px"
+    },
+    "contentRegion": {
+      "x": 64,
+      "y": 84,
+      "width": 1152,
+      "height": 558,
+      "unit": "px",
+      "intentionalEmpty": true,
+      "placeholderElementId": null
+    },
+    "fields": {
+      "section": {
+        "placeholder": "[SECTION]",
+        "box": {
+          "x": 44,
+          "y": 22,
+          "cx": 218,
+          "cy": 36
+        }
+      },
+      "page": {
+        "placeholder": "[PAGE]",
+        "box": {
+          "x": 1140,
+          "y": 23,
+          "cx": 96,
+          "cy": 34
+        }
+      },
+      "source": {
+        "placeholder": "[SOURCE]",
+        "box": {
+          "x": 265,
+          "y": 665,
+          "cx": 750,
+          "cy": 38
+        }
+      }
+    },
+    "preview": {
+      "file": "preview/chrome.png",
+      "sha256": "d7864ee434d9f7c81d7c198950e632d25d60e204699066d09326b557e9df5ff3",
+      "width": 1280,
+      "height": 720
+    }
+  }
+}

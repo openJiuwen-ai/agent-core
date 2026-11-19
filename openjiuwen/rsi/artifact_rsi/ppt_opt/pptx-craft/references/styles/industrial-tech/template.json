@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "id": "industrial-tech",
+  "name": "工业科技",
+  "format": "slide-deck",
+  "usage": "chrome-template",
+  "category": "preset",
+  "chrome": {
+    "file": "template.pptx",
+    "sha256": "43b1b1842fa3e22d24d9b9209cda8b49ff06741831bdb02ca8b08214030858eb",
+    "pageCount": 1,
+    "slideIndex": 0,
+    "canvas": {
+      "width": 1280,
+      "height": 720,
+      "unit": "px"
+    },
+    "contentRegion": {
+      "x": 64,
+      "y": 84,
+      "cx": 1152,
+      "cy": 568,
+      "unit": "px",
+      "intentionalEmpty": true
+    },
+    "fields": {
+      "section": {
+        "placeholder": "[SECTION]",
+        "box": {
+          "x": 64,
+          "y": 28,
+          "cx": 720,
+          "cy": 28
+        }
+      },
+      "source": {
+        "placeholder": "[SOURCE]",
+        "box": {
+          "x": 64,
+          "y": 680,
+          "cx": 960,
+          "cy": 24
+        }
+      },
+      "page": {
+        "placeholder": "[PAGE]",
+        "box": {
+          "x": 1120,
+          "y": 676,
+          "cx": 96,
+          "cy": 36
+        }
+      }
+    },
+    "preview": {
+      "file": "preview/chrome.png",
+      "sha256": "f11310141e8b108f1a89de5a82021938a763619e91c9b43f0f933584b11f3c21",
+      "width": 1280,
+      "height": 720
+    }
+  }
+}

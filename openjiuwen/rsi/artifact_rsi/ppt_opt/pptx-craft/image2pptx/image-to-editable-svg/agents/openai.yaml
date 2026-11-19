@@ -1,0 +1,4 @@
+interface:
+  display_name: "Image to Editable SVG"
+  short_description: "将架构图图片重建为适合原生可编辑 PPTX 的语义化 SVG"
+  default_prompt: "Use $image-to-editable-svg to reconstruct this image or diagram as an editable semantic SVG and validate it."

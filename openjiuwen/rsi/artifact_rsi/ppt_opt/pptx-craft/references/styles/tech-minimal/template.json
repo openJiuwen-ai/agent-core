@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "id": "tech-minimal",
+  "name": "科技极简",
+  "format": "slide-deck",
+  "usage": "chrome-template",
+  "category": "preset",
+  "chrome": {
+    "file": "template.pptx",
+    "sha256": "8057137575047a337e30ace8b1417a822b5e1818db3752348cf57f80a4ad1c30",
+    "pageCount": 1,
+    "slideIndex": 0,
+    "canvas": {
+      "width": 1280,
+      "height": 720,
+      "unit": "px"
+    },
+    "contentRegion": {
+      "x": 48,
+      "y": 84,
+      "cx": 1184,
+      "cy": 568,
+      "unit": "px",
+      "intentionalEmpty": true
+    },
+    "fields": {
+      "section": {
+        "placeholder": "[SECTION]",
+        "box": {
+          "x": 48,
+          "y": 28,
+          "cx": 720,
+          "cy": 28
+        }
+      },
+      "source": {
+        "placeholder": "[SOURCE]",
+        "box": {
+          "x": 48,
+          "y": 680,
+          "cx": 960,
+          "cy": 24
+        }
+      },
+      "page": {
+        "placeholder": "[PAGE]",
+        "box": {
+          "x": 1120,
+          "y": 676,
+          "cx": 96,
+          "cy": 36
+        }
+      }
+    },
+    "preview": {
+      "file": "preview/chrome.png",
+      "sha256": "fa56fe2c8ada0fa1d40bd21b8e697b00d5d67a49f385b533739a78a46d60606a",
+      "width": 1280,
+      "height": 720
+    }
+  }
+}

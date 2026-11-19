@@ -1,0 +1,71 @@
+{
+  "schemaVersion": 1,
+  "id": "interdisciplinary-job-talk",
+  "name": "跨学科求职",
+  "format": "slide-deck",
+  "usage": "chrome-template",
+  "category": "preset",
+  "chrome": {
+    "file": "template.pptx",
+    "sha256": "ae6738f9a8275ac346eed144aefb6d4b8a88a1162b6faafdc3e4ae8e2e556bda",
+    "pageCount": 1,
+    "slideIndex": 0,
+    "canvas": {
+      "width": 1280,
+      "height": 720,
+      "unit": "px"
+    },
+    "contentRegion": {
+      "x": 58,
+      "y": 94,
+      "cx": 1164,
+      "cy": 546,
+      "unit": "px",
+      "intentionalEmpty": true
+    },
+    "fields": {
+      "project": {
+        "placeholder": "[PROJECT]",
+        "box": {
+          "x": 58,
+          "y": 23,
+          "cx": 720,
+          "cy": 34
+        }
+      },
+      "section": {
+        "placeholder": "[SECTION]",
+        "box": {
+          "x": 920,
+          "y": 23,
+          "cx": 302,
+          "cy": 34
+        }
+      },
+      "source": {
+        "placeholder": "[SOURCE]",
+        "box": {
+          "x": 58,
+          "y": 674,
+          "cx": 1020,
+          "cy": 32
+        }
+      },
+      "page": {
+        "placeholder": "[PAGE]",
+        "box": {
+          "x": 1130,
+          "y": 674,
+          "cx": 92,
+          "cy": 32
+        }
+      }
+    },
+    "preview": {
+      "file": "preview/chrome.png",
+      "sha256": "79fe00cf9dc31aeea758b3a3069f973e58e1a026c68124ecff50cd69a8883cef",
+      "width": 1280,
+      "height": 720
+    }
+  }
+}

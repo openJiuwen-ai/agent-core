@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "id": "pmp-project-management-deck",
+  "name": "纸感项目管理",
+  "format": "slide-deck",
+  "usage": "chrome-template",
+  "category": "preset",
+  "chrome": {
+    "file": "template.pptx",
+    "sha256": "4b88b048ca8f323c9aacbd980552627747dcefba11be9691b00fe0d2f9d7a847",
+    "pageCount": 1,
+    "slideIndex": 0,
+    "canvas": {
+      "width": 1280,
+      "height": 720,
+      "unit": "px"
+    },
+    "contentRegion": {
+      "x": 54,
+      "y": 82,
+      "width": 1172,
+      "height": 558,
+      "unit": "px",
+      "intentionalEmpty": true,
+      "placeholderElementId": null
+    },
+    "fields": {
+      "project": {
+        "placeholder": "[PROJECT]",
+        "box": {
+          "x": 54,
+          "y": 16,
+          "cx": 610,
+          "cy": 40
+        }
+      },
+      "section": {
+        "placeholder": "[SECTION]",
+        "box": {
+          "x": 840,
+          "y": 18,
+          "cx": 386,
+          "cy": 36
+        }
+      },
+      "source": {
+        "placeholder": "[SOURCE]",
+        "box": {
+          "x": 54,
+          "y": 678,
+          "cx": 980,
+          "cy": 32
+        }
+      },
+      "page": {
+        "placeholder": "[PAGE]",
+        "box": {
+          "x": 1116,
+          "y": 676,
+          "cx": 110,
+          "cy": 36
+        }
+      }
+    },
+    "preview": {
+      "file": "preview/chrome.png",
+      "sha256": "9751d89aab7e907022bcc0829fb99989358f38de466e8ae0f93e369f12ead6a8",
+      "width": 1280,
+      "height": 720
+    }
+  }
+}

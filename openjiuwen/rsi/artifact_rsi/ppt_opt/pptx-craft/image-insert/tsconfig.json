@@ -1,0 +1,16 @@
+{
+  "extends": "../packages/share/tsconfig.base.json",
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "rootDir": "src",
+    "outDir": "scripts",
+    "allowJs": false,
+    "noEmit": false,
+    "strict": false,
+    "types": ["node"]
+  },
+  "include": ["src/**/*.ts"],
+  "exclude": ["node_modules", "scripts", ".test-dist", "tests"]
+}

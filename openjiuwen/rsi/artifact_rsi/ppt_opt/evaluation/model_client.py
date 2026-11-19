@@ -22,7 +22,7 @@ def call_llm(client, model, system_prompt, content, max_output_tokens=8192, log_
         response = client.chat.completions.create(
             model=model,
             messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": content}],
-            max_completion_tokens=max_output_tokens,
+            max_tokens=max_output_tokens,
         )
     if not response.choices or not response.choices[0].message.content:
         raise invalid("Model returned no review content")

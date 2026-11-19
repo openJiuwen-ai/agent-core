@@ -1,0 +1,71 @@
+{
+  "schemaVersion": 1,
+  "id": "ai-101-explainer-deck",
+  "name": "手绘拼贴 AI 科普",
+  "format": "slide-deck",
+  "usage": "chrome-template",
+  "category": "preset",
+  "chrome": {
+    "file": "template.pptx",
+    "sha256": "ee80a97559220a8cf884b90b214d2acb1ed2a0808f8fdd761107508d38559951",
+    "pageCount": 1,
+    "slideIndex": 0,
+    "canvas": {
+      "width": 1280,
+      "height": 720,
+      "unit": "px"
+    },
+    "contentRegion": {
+      "x": 64,
+      "y": 86,
+      "cx": 1152,
+      "cy": 568,
+      "unit": "px",
+      "intentionalEmpty": true
+    },
+    "fields": {
+      "project": {
+        "placeholder": "[PROJECT]",
+        "box": {
+          "x": 40,
+          "y": 20,
+          "cx": 170,
+          "cy": 28
+        }
+      },
+      "section": {
+        "placeholder": "[SECTION]",
+        "box": {
+          "x": 892,
+          "y": 20,
+          "cx": 344,
+          "cy": 28
+        }
+      },
+      "source": {
+        "placeholder": "[SOURCE]",
+        "box": {
+          "x": 42,
+          "y": 688,
+          "cx": 760,
+          "cy": 20
+        }
+      },
+      "page": {
+        "placeholder": "[PAGE]",
+        "box": {
+          "x": 1160,
+          "y": 686,
+          "cx": 78,
+          "cy": 22
+        }
+      }
+    },
+    "preview": {
+      "file": "preview/chrome.png",
+      "sha256": "219dd780125ea0e889d2578a5cc3416251bcb1e54f00f0a617544d6e05085b9c",
+      "width": 1280,
+      "height": 720
+    }
+  }
+}

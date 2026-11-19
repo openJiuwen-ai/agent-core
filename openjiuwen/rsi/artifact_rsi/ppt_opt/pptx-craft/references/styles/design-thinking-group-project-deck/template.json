@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "id": "design-thinking-group-project-deck",
+  "name": "设计思维作业",
+  "format": "slide-deck",
+  "usage": "chrome-template",
+  "category": "preset",
+  "chrome": {
+    "file": "template.pptx",
+    "sha256": "2e4ea787b128062a1c21c1cd8182b98c0bdfef9533b0fc4fae9daf024d746054",
+    "pageCount": 1,
+    "slideIndex": 0,
+    "canvas": {
+      "width": 1280,
+      "height": 720,
+      "unit": "px"
+    },
+    "contentRegion": {
+      "x": 40,
+      "y": 140,
+      "cx": 1200,
+      "cy": 485,
+      "unit": "px",
+      "intentionalEmpty": true,
+      "placeholderElementId": null
+    },
+    "fields": {
+      "project": {
+        "placeholder": "[PROJECT]",
+        "box": {
+          "x": 40,
+          "y": 62,
+          "cx": 742,
+          "cy": 38
+        }
+      },
+      "section": {
+        "placeholder": "[SECTION]",
+        "box": {
+          "x": 900,
+          "y": 62,
+          "cx": 340,
+          "cy": 38
+        }
+      },
+      "source": {
+        "placeholder": "[SOURCE]",
+        "box": {
+          "x": 40,
+          "y": 666,
+          "cx": 856,
+          "cy": 34
+        }
+      },
+      "page": {
+        "placeholder": "[PAGE]",
+        "box": {
+          "x": 1116,
+          "y": 666,
+          "cx": 124,
+          "cy": 34
+        }
+      }
+    },
+    "preview": {
+      "file": "preview/chrome.png",
+      "sha256": "ff69617378fe20e676f4ce03e4dbbeb64a86d569e1852364fd61ab300f531dbc",
+      "width": 1280,
+      "height": 720
+    }
+  }
+}

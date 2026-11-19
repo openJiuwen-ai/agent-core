@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "id": "divinity-school-lecture-deck",
+  "name": "神学院讲座",
+  "format": "slide-deck",
+  "usage": "chrome-template",
+  "category": "preset",
+  "chrome": {
+    "file": "template.pptx",
+    "sha256": "53aeabf21d67524b11734f2a19aa88a1ea34209c17d76a8dff32567f7be5219b",
+    "pageCount": 1,
+    "slideIndex": 0,
+    "canvas": {
+      "width": 1280,
+      "height": 720,
+      "unit": "px"
+    },
+    "contentRegion": {
+      "x": 62,
+      "y": 132,
+      "width": 1156,
+      "height": 482,
+      "unit": "px",
+      "intentionalEmpty": true,
+      "placeholderElementId": null
+    },
+    "fields": {
+      "section": {
+        "placeholder": "[SECTION]",
+        "box": {
+          "x": 62,
+          "y": 56,
+          "cx": 782,
+          "cy": 38
+        }
+      },
+      "project": {
+        "placeholder": "[PROJECT]",
+        "box": {
+          "x": 928,
+          "y": 56,
+          "cx": 290,
+          "cy": 38
+        }
+      },
+      "source": {
+        "placeholder": "[SOURCE]",
+        "box": {
+          "x": 62,
+          "y": 651,
+          "cx": 970,
+          "cy": 34
+        }
+      },
+      "page": {
+        "placeholder": "[PAGE]",
+        "box": {
+          "x": 1096,
+          "y": 651,
+          "cx": 122,
+          "cy": 34
+        }
+      }
+    },
+    "preview": {
+      "file": "preview/chrome.png",
+      "sha256": "75938537b763789b9dc91392c89c714213218a16947349cbf2436a1af110de3b",
+      "width": 1280,
+      "height": 720
+    }
+  }
+}

@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "id": "incident-postmortem-deck",
+  "name": "故障复盘",
+  "format": "slide-deck",
+  "usage": "chrome-template",
+  "category": "preset",
+  "chrome": {
+    "file": "template.pptx",
+    "sha256": "674002476085cde08b47575a27125d11459b73c9e72362455b7ecced329bc530",
+    "pageCount": 1,
+    "slideIndex": 0,
+    "canvas": {
+      "width": 1280,
+      "height": 720,
+      "unit": "px"
+    },
+    "contentRegion": {
+      "x": 40,
+      "y": 84,
+      "cx": 1204,
+      "cy": 548,
+      "unit": "px",
+      "intentionalEmpty": true
+    },
+    "fields": {
+      "project": {
+        "placeholder": "[PROJECT]",
+        "box": {
+          "x": 40,
+          "y": 14,
+          "cx": 520,
+          "cy": 34
+        }
+      },
+      "section": {
+        "placeholder": "[SECTION]",
+        "box": {
+          "x": 650,
+          "y": 14,
+          "cx": 350,
+          "cy": 34
+        }
+      },
+      "status": {
+        "placeholder": "[STATUS]",
+        "box": {
+          "x": 1080,
+          "y": 16,
+          "cx": 164,
+          "cy": 36
+        }
+      },
+      "source": {
+        "placeholder": "[SOURCE]",
+        "box": {
+          "x": 40,
+          "y": 672,
+          "cx": 1050,
+          "cy": 34
+        }
+      },
+      "page": {
+        "placeholder": "[PAGE]",
+        "box": {
+          "x": 1144,
+          "y": 672,
+          "cx": 100,
+          "cy": 34
+        }
+      }
+    },
+    "preview": {
+      "file": "preview/chrome.png",
+      "sha256": "13e33ed5d59891c8f6f633efba28f4a0cc61ecfe42b2bf28603539720791a81f",
+      "width": 1280,
+      "height": 720
+    }
+  }
+}

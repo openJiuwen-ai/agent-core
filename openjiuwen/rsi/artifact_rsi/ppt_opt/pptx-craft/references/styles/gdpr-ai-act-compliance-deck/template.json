@@ -1,0 +1,81 @@
+{
+  "schemaVersion": 1,
+  "id": "gdpr-ai-act-compliance-deck",
+  "name": "合规证据",
+  "format": "slide-deck",
+  "usage": "chrome-template",
+  "category": "preset",
+  "chrome": {
+    "file": "template.pptx",
+    "sha256": "963e7049953b31e728c22353b6728a9251dde3d7644f3a76dfefa2ab79c1d3e5",
+    "pageCount": 1,
+    "slideIndex": 0,
+    "canvas": {
+      "width": 1280,
+      "height": 720,
+      "unit": "px"
+    },
+    "contentRegion": {
+      "x": 40,
+      "y": 94,
+      "width": 1200,
+      "height": 556,
+      "unit": "px",
+      "intentionalEmpty": true,
+      "placeholderElementId": null
+    },
+    "fields": {
+      "project": {
+        "placeholder": "[PROJECT]",
+        "box": {
+          "x": 40,
+          "y": 16,
+          "cx": 610,
+          "cy": 40
+        }
+      },
+      "section": {
+        "placeholder": "[SECTION]",
+        "box": {
+          "x": 708,
+          "y": 22,
+          "cx": 318,
+          "cy": 32
+        }
+      },
+      "date": {
+        "placeholder": "[DATE]",
+        "box": {
+          "x": 1074,
+          "y": 22,
+          "cx": 166,
+          "cy": 32
+        }
+      },
+      "source": {
+        "placeholder": "[SOURCE]",
+        "box": {
+          "x": 40,
+          "y": 681,
+          "cx": 1000,
+          "cy": 28
+        }
+      },
+      "page": {
+        "placeholder": "[PAGE]",
+        "box": {
+          "x": 1090,
+          "y": 681,
+          "cx": 90,
+          "cy": 28
+        }
+      }
+    },
+    "preview": {
+      "file": "preview/chrome.png",
+      "sha256": "4e3c0fd8441b7754d21ddb8a8183eee2f369be312aa188a1b834ddc9fb2af3db",
+      "width": 1280,
+      "height": 720
+    }
+  }
+}
