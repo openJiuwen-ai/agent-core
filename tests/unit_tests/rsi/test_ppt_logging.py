@@ -82,7 +82,7 @@ def test_flow_wait_confirm_resume_and_finish(tmp_path):
 
 def test_brief_revision_timeout_and_rejected_confirmation(monkeypatch, tmp_path):
     clock = [100.0]
-    monkeypatch.setattr("openjiuwen.rsi.artifact_rsi.ppt_opt.controller.time.time", lambda: clock[0])
+    monkeypatch.setattr("openjiuwen.rsi.artifact_rsi.ppt_opt.flow.time.time", lambda: clock[0])
 
     async def align(*args):
         return BriefTurn(brief=PptBrief(input_kind="topic", topic="test"))
@@ -297,11 +297,12 @@ def test_review_run_result_and_end_match_report(tmp_path):
     assert "issue_list" in events(tmp_path / "output.logs/pipeline.log")
 
 
-def test_invalid_output_path_keeps_framework_error():
+def test_invalid_output_path_keeps_framework_error(tmp_path):
     from openjiuwen.core.common.exception.errors import BaseError
 
     with pytest.raises(BaseError):
-        check_step({"output_dir": "invalid\x00path"})
+        check_step({"output_dir": str(tmp_path / "invalid") + "\x00path"})
+    assert not (tmp_path / "invalid").exists()
 
 
 def test_explicit_scope_collects_checks_into_task_log(tmp_path):

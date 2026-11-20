@@ -12,13 +12,14 @@ import threading
 import time
 import traceback
 import weakref
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
-from typing import Any, Iterator, Literal
+from typing import Any, Iterator, Literal, TypeVar, cast
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -65,6 +66,7 @@ _PRIVATE_CONTENT = {
 }
 _LOCK = threading.RLock()
 _WIRED: weakref.WeakSet = weakref.WeakSet()
+_TaskEntry = TypeVar("_TaskEntry", bound=Callable[..., Any])
 
 
 @dataclass
@@ -339,10 +341,10 @@ def _log_issues(report: dict[str, Any], *, report_path: str | Path | None = None
             )
 
 
-def task_entry(function):
+def task_entry(function: _TaskEntry) -> _TaskEntry:
     """Log each invocation, including validation/locking failures and WAIT_USER returns."""
     signature = inspect.signature(function)
-    name = "run_rounds" if function.__name__ == "run_task" else function.__name__
+    name = function.__name__
 
     @contextmanager
     def scope(args, kwargs):
@@ -388,7 +390,9 @@ def task_entry(function):
                 outcome["status"] = getattr(result, "status", None)
                 return result
 
-        return async_wrapped
+        # The runtime branch changes how the call is awaited, not its public
+        # parameters or result. Preserve the original callable's complete type.
+        return cast(_TaskEntry, async_wrapped)
 
     @wraps(function)
     def wrapped(*args, **kwargs):
@@ -397,7 +401,7 @@ def task_entry(function):
             outcome["status"] = result.get("status") if isinstance(result, dict) else None
             return result
 
-    return wrapped
+    return cast(_TaskEntry, wrapped)
 
 
 @contextmanager
@@ -411,7 +415,7 @@ def check_logging(operation: str, args: tuple, kwargs: dict) -> Iterator[dict[st
     outcome: dict[str, Any] = {}
     # Invalid/missing output paths remain the checker's validation error, without
     # creating directories unrelated to a known request.
-    if parent is None and not isinstance(output, (str, Path)):
+    if parent is None and (not isinstance(output, (str, Path)) or "\x00" in str(output)):
         yield outcome
         return
     try:

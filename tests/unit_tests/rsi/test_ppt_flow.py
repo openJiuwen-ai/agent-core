@@ -9,6 +9,9 @@ import json
 import os
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.schema import PptBrief
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import (
@@ -36,6 +39,54 @@ async def run_rounds(*args, **kwargs):
         confirm_brief(kwargs["workspace"], result.brief_revision)
         return await _run_rounds(*args, **kwargs)
     return result
+
+
+@pytest.mark.parametrize(
+    "config_attribute,configured_name,explicit_name,expected",
+    [
+        ("model_config", "bound-model", None, "bound-model"),
+        ("model_request_config", "alternate-model", None, "alternate-model"),
+        ("model_config", "bound-model", "other-model", "bound-model"),
+        ("model_config", " ", " explicit-model ", "explicit-model"),
+        (None, "", "explicit-model", "explicit-model"),
+        (None, "", None, "gpt-5.5"),
+    ],
+)
+def test_evaluation_keeps_model_resolution_after_flow_move(
+    tmp_path: Path,
+    config_attribute,
+    configured_name,
+    explicit_name,
+    expected,
+) -> None:
+    model = (
+        SimpleNamespace(**{config_attribute: SimpleNamespace(model_name=configured_name)}) if config_attribute else None
+    )
+    seen = []
+
+    async def align(*args):
+        return BriefTurn(brief=_brief())
+
+    async def generate_deck(*args):
+        return _result("ppt-v0")
+
+    async def evaluate_deck(*args):
+        seen.append(args[6])
+        return report_from_review({"status": "passed", "issues": []}, args[4], args[5])
+
+    result = asyncio.run(
+        run_rounds(
+            "test",
+            workspace=tmp_path,
+            model=model,
+            model_name=explicit_name,
+            align_brief=align,
+            generate_deck=generate_deck,
+            evaluate_deck=evaluate_deck,
+        )
+    )
+    assert result.status == "COMPLETED"
+    assert seen == [expected]
 
 
 def _brief() -> PptBrief:

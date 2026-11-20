@@ -87,7 +87,7 @@ def test_confirm_then_final_modification_is_reviewed(tmp_path):
 
 def test_revision_resets_deadline_and_rejects_old_revision(monkeypatch, tmp_path):
     clock = [100.0]
-    monkeypatch.setattr("openjiuwen.rsi.artifact_rsi.ppt_opt.controller.time.time", lambda: clock[0])
+    monkeypatch.setattr("openjiuwen.rsi.artifact_rsi.ppt_opt.flow.time.time", lambda: clock[0])
     options, seen = callbacks()
     first = run(tmp_path, options)
     assert first.brief_deadline == 280
@@ -104,7 +104,7 @@ def test_revision_resets_deadline_and_rejects_old_revision(monkeypatch, tmp_path
 
 def test_timeout_confirmation_survives_restart(monkeypatch, tmp_path):
     clock = [100.0]
-    monkeypatch.setattr("openjiuwen.rsi.artifact_rsi.ppt_opt.controller.time.time", lambda: clock[0])
+    monkeypatch.setattr("openjiuwen.rsi.artifact_rsi.ppt_opt.flow.time.time", lambda: clock[0])
     options, seen = callbacks(0)
     first = run(tmp_path, options)
     clock[0] = 279

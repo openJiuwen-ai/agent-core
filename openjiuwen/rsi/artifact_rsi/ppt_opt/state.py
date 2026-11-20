@@ -7,6 +7,7 @@ from enum import Enum
 from pathlib import Path
 from uuid import uuid4
 
+from filelock import FileLock
 from pydantic import BaseModel, ConfigDict, Field
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import PptLoggingConfig, bind_context, log_event
@@ -69,6 +70,12 @@ _NEXT = {
     "EXECUTE": {"RENDER"},
     "RECOVERY": {"GENERATE", "RENDER", "EVALUATE", "EXECUTE", "WAIT_USER", "DECIDE", "PLAN"},
 }
+
+
+def task_lock(root: Path) -> FileLock:
+    """Share the same nonblocking workspace lock across task entry points."""
+    root.mkdir(parents=True, exist_ok=True)
+    return FileLock(str(root / ".task.lock"), timeout=0)
 
 
 def write_json(path: Path, value: dict) -> None:
