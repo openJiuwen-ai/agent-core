@@ -179,6 +179,27 @@ async def test_missing_pptx_is_a_failed_result(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_an_older_artifact_is_not_reused_as_this_run(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    _write_pptx(work / "artifacts" / "ppt-v0.pptx", 4)
+
+    async def _executor(call: ExecutionRequest) -> SkillOutcome:
+        return SkillOutcome(summary="没有写出新文件")
+
+    result = await modify(
+        _plan(),
+        base_pptx=_prepare_source(tmp_path),
+        executor=_executor,
+        workspace=work,
+        request_id="req-modify-stale",
+    )
+
+    assert result.status == "failed"
+    assert result.artifact is None
+    assert not (work / "artifacts" / "ppt-v3.pptx").exists()
+
+
+@pytest.mark.asyncio
 async def test_missing_base_does_not_call_the_skill(tmp_path: Path) -> None:
     called = False
 
@@ -291,13 +312,14 @@ def test_create_ppt_skill_agent_builds_a_deep_agent(tmp_path: Path, monkeypatch:
     assert kwargs["card"].name == "ppt_skill"
     assert kwargs["add_general_purpose_agent"] is True
     assert "不要追问" in kwargs["system_prompt"]
-    assert "turbo" in kwargs["system_prompt"]
+    assert "turbo" not in kwargs["system_prompt"]
+    assert "relay-claw" not in kwargs["system_prompt"]
     rail_names = [type(rail).__name__ for rail in kwargs["rails"]]
     assert rail_names == ["SysOperationRail", "SkillUseRail"]
     skill_rail = kwargs["rails"][1]
     assert skill_rail.enabled_skills == {"pptx-craft"}
     assert "pptx-craft-turbo" not in skill_rail.enabled_skills
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.instructions import relay_skill_dir
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.locations import relay_skill_dir
 
     assert Path(skill_rail.skills_dir) == relay_skill_dir().parent
 

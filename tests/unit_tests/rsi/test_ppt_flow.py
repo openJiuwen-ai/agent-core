@@ -23,7 +23,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import (
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import (
     run_rounds as _run_rounds,
 )
-from openjiuwen.rsi.artifact_rsi.ppt_opt.optimizer import decide
+from openjiuwen.rsi.artifact_rsi.ppt_opt.optimizer import build_edit_plan
 from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.schema import (
     ArtifactRecord,
     ExecutionReport,
@@ -270,7 +270,7 @@ def test_an_open_question_does_not_generate(tmp_path: Path) -> None:
 
 def test_review_payload_becomes_an_edit_plan() -> None:
     report = report_from_review(_review(), "ppt-v0", "eval-1")
-    plan = decide(report)
+    plan = build_edit_plan(report)
     assert plan.edits[0].target.slide == 2
     assert "拉开标题和正文" in plan.edits[0].instruction
 

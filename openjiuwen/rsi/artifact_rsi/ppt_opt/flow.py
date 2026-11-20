@@ -24,7 +24,7 @@ from uuid import uuid4
 from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.schema import PptBrief, parse_ppt_brief
 from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import Budget, BudgetExceeded, budget_scope
 from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import bind_context, log_event, log_issues, task_entry
-from openjiuwen.rsi.artifact_rsi.ppt_opt.optimizer import EvaluationReport, decide
+from openjiuwen.rsi.artifact_rsi.ppt_opt.optimizer import EvaluationReport, build_edit_plan
 from openjiuwen.rsi.artifact_rsi.ppt_opt.optimizer.schema import (
     DecisionPolicy,
     HardConstraintResult,
@@ -485,7 +485,7 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, gene
             transition(root, task, "CONVERGED", "连续优化收益不足")
             return _result(task, brief)
         transition(root, task, "PLAN")
-        plan = decide(report, DecisionPolicy(quality_target=settings.quality_target))
+        plan = build_edit_plan(report, DecisionPolicy(quality_target=settings.quality_target))
         log_event(
             "plan.created",
             "已生成修改计划",

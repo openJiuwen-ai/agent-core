@@ -13,7 +13,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter import (
     build_edit_instruction,
     build_modify_instruction,
 )
-from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.instructions import relay_skill_dir
+from openjiuwen.rsi.artifact_rsi.ppt_opt.locations import relay_skill_dir
 
 
 def _brief(**overrides) -> PptBrief:
@@ -54,11 +54,10 @@ def test_generate_instruction_leaves_unstated_fields_empty() -> None:
     assert "受众：" not in task
     assert "business-classic" not in task
     assert "不要补页数" in task
-    assert "pptx-craft" in task
-    assert str(relay_skill_dir()) in task
+    assert "relay-claw" not in task
+    assert "turbo" not in task
     assert "新建路由" in task
     assert "不要进入引导模式" in task
-    assert "不要搜索磁盘" in task
     assert "cli.js" not in task
     assert "技能不接收 Brief JSON" in task
     assert "open_pptx" in _skill

@@ -50,9 +50,13 @@ def validate_edit_plan(plan: OptimizerEditPlan) -> list[str]:
     return errors
 
 
-def build_edit_plan(report: EvaluationReport, policy: DecisionPolicy) -> OptimizerEditPlan:
+def build_edit_plan(
+    report: EvaluationReport,
+    policy: DecisionPolicy | None = None,
+) -> OptimizerEditPlan:
     """Turn unresolved report items into one plan. No items means an empty plan."""
-    by_slide, deck_wide = _collect(report, include_low=report.overall.total_score < policy.quality_target)
+    chosen = policy or DecisionPolicy()
+    by_slide, deck_wide = _collect(report, include_low=report.overall.total_score < chosen.quality_target)
     placed = _place_deck_wide(by_slide, deck_wide)
     if not placed:
         return _empty(report)

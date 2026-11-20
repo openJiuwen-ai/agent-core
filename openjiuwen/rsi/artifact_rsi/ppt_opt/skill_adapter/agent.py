@@ -13,7 +13,7 @@ from openjiuwen.harness.factory import create_deep_agent
 from openjiuwen.harness.rails import SkillUseRail, SysOperationRail
 from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.agent import load_ppt_brief_model
 from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import budget_model, budget_vision_tools, current_budget
-from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.instructions import relay_skill_dir
+from openjiuwen.rsi.artifact_rsi.ppt_opt.locations import relay_skill_dir
 
 _PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "skill.md"
 _RELAY_SKILLS = relay_skill_dir().parent

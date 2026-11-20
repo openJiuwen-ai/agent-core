@@ -9,7 +9,7 @@ import pytest
 from openjiuwen.rsi.artifact_rsi.ppt_opt.optimizer import (
     EvaluationReport,
     OptimizerEditPlan,
-    decide,
+    build_edit_plan,
     validate_edit_plan,
 )
 from openjiuwen.rsi.artifact_rsi.ppt_opt.optimizer.schema import OptimizerEdit, PlanTarget
@@ -66,7 +66,7 @@ def test_a_passing_report_is_an_empty_plan() -> None:
         issues=[],
     )
 
-    plan = decide(report)
+    plan = build_edit_plan(report)
 
     assert plan.edits == []
     assert plan.source_issue_ids == []
@@ -75,7 +75,7 @@ def test_a_passing_report_is_an_empty_plan() -> None:
 
 
 def test_a_low_score_with_nothing_to_edit_is_an_empty_plan() -> None:
-    plan = decide(_report(issues=[], hard_constraints=[]))
+    plan = build_edit_plan(_report(issues=[], hard_constraints=[]))
 
     assert plan.edits == []
 
@@ -99,7 +99,7 @@ def test_failed_constraint_plans_a_local_edit() -> None:
         ],
     )
 
-    plan = decide(report)
+    plan = build_edit_plan(report)
 
     assert plan.optimization_scope == "local"
     assert plan.base_artifact_id == "ppt-v2"
@@ -145,7 +145,7 @@ def test_open_issue_merges_same_slide_and_skips_closed_issues() -> None:
         ]
     )
 
-    plan = decide(report)
+    plan = build_edit_plan(report)
 
     assert [edit.target.slide for edit in plan.edits] == [5]
     assert plan.source_issue_ids == ["ISSUE-005", "ISSUE-008"]
@@ -175,7 +175,7 @@ def test_low_issues_are_skipped_once_the_score_is_high_enough() -> None:
         ],
     )
 
-    assert decide(report).edits == []
+    assert build_edit_plan(report).edits == []
 
 
 def test_validate_rejects_a_plan_that_must_not_reach_the_skill() -> None:
@@ -212,7 +212,7 @@ def test_validate_rejects_a_plan_that_must_not_reach_the_skill() -> None:
 
 
 def test_an_empty_plan_is_not_sent_to_the_skill() -> None:
-    plan = decide(
+    plan = build_edit_plan(
         _report(
             issues=[],
             overall={

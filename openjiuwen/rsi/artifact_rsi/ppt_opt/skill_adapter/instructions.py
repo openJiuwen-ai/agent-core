@@ -28,8 +28,7 @@ _SCOPE = {
 
 
 def build_generate_instruction(brief: PptBrief) -> str:
-    """Describe one confirmed brief, then attach the relay-claw generate route."""
-    skill_dir = relay_skill_dir()
+    """Describe one confirmed brief, then attach the generate route."""
     lines = [
         "这是一次生成。按下面的 Brief 执行。技能不接收 Brief JSON。",
         f"输入：{_KIND[brief.input_kind]}",
@@ -42,11 +41,10 @@ def build_generate_instruction(brief: PptBrief) -> str:
         _list_block("素材路径", brief.material_paths),
         _template_line(brief),
         "没写的受众、目的、页数保持原样，不要补默认值。",
-        f"技能目录：{skill_dir}",
-        "这是 relay-claw 的 pptx-craft。按技能正文的新建路由执行。不要搜索磁盘，也不要改用别的 pptx-craft。不要使用加速、极速或 turbo。",
+        "按技能正文的新建路由执行。",
         "Brief 已确认。不要进入引导模式，不要再问模板、受众或页数。输入是模板时用上面的模板分支，否则没有专用模板。",
         "技能正文：",
-        _skill_body(_GENERATE_SKILL, skill_dir),
+        _skill_body(_GENERATE_SKILL, relay_skill_dir()),
     ]
     return "\n".join(line for line in lines if line)
 
@@ -57,7 +55,7 @@ def build_edit_instruction(
     base_pptx: str | Path | None = None,
     output_pptx: str | Path | None = None,
 ) -> str:
-    """Describe one edit brief, then attach the relay-claw file-edit route."""
+    """Describe one edit brief, then attach the file-edit route."""
     source = base_pptx or brief.source_pptx
     lines = [
         "这是一次编辑。按下面的 Brief 执行。技能不接收 Brief JSON。",
@@ -81,7 +79,7 @@ def build_modify_instruction(
     base_pptx: str | Path | None = None,
     output_pptx: str | Path | None = None,
 ) -> str:
-    """Describe one Edit Plan, then attach the relay-claw file-edit route."""
+    """Describe one Edit Plan, then attach the file-edit route."""
     lines = [
         "这是一次修改。按下面的 Edit Plan 执行。技能不接收计划 JSON。",
         _path_line("原件", base_pptx),
@@ -204,5 +202,4 @@ __all__ = [
     "build_edit_instruction",
     "build_generate_instruction",
     "build_modify_instruction",
-    "relay_skill_dir",
 ]

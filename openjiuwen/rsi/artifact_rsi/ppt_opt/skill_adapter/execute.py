@@ -53,12 +53,12 @@ async def generate(
     """Run the generate skill and return one normalized result."""
     if brief.input_kind == "edit":
         root = _workspace(workspace)
-        _record(root, request_id, "generate", "failed")
+        commit_run(root, request_id=request_id, operation="generate", status="failed")
         return _failed(request_id, "编辑不走生成", 0)
     root = _workspace(workspace)
     runner = _runner(model, executor)
     if runner is None:
-        _record(root, request_id, "generate", "failed")
+        commit_run(root, request_id=request_id, operation="generate", status="failed")
         return _failed(request_id, "没有可执行的模型", 0)
     assigned = assign_artifact(
         root,
@@ -86,7 +86,6 @@ async def generate(
         request_id=request_id,
         assigned=assigned,
         timeout_seconds=timeout_seconds,
-        base_pptx=None,
         planned_slides=None,
         plan_id="",
     )
@@ -107,15 +106,15 @@ async def edit(
     """Run the edit skill from a confirmed brief and return one result."""
     root = _workspace(workspace)
     if brief.input_kind != "edit":
-        _record(root, request_id, "edit", "failed")
+        commit_run(root, request_id=request_id, operation="edit", status="failed")
         return _failed(request_id, "这份 Brief 不走编辑", 0)
     source = Path(base_pptx or brief.source_pptx)
     if not source.is_file():
-        _record(root, request_id, "edit", "failed")
+        commit_run(root, request_id=request_id, operation="edit", status="failed")
         return _failed(request_id, f"原件不存在：{source}", 0)
     runner = _runner(model, executor)
     if runner is None:
-        _record(root, request_id, "edit", "failed")
+        commit_run(root, request_id=request_id, operation="edit", status="failed")
         return _failed(request_id, "没有可执行的模型", 0)
     assigned = assign_artifact(
         root,
@@ -141,7 +140,6 @@ async def edit(
         request_id=request_id,
         assigned=assigned,
         timeout_seconds=timeout_seconds,
-        base_pptx=stored,
         planned_slides=named_pages or None,
         plan_id="",
     )
@@ -166,11 +164,11 @@ async def modify(
     root = _workspace(workspace)
     source = Path(base_pptx)
     if not source.is_file():
-        _record(root, request_id, "modify", "failed", plan.plan_id)
+        commit_run(root, request_id=request_id, operation="modify", status="failed", plan_id=plan.plan_id)
         return _failed(request_id, f"原件不存在：{source}", 0)
     runner = _runner(model, executor)
     if runner is None:
-        _record(root, request_id, "modify", "failed", plan.plan_id)
+        commit_run(root, request_id=request_id, operation="modify", status="failed", plan_id=plan.plan_id)
         return _failed(request_id, "没有可执行的模型", 0)
     assigned = assign_artifact(
         root,
@@ -196,7 +194,6 @@ async def modify(
         request_id=request_id,
         assigned=assigned,
         timeout_seconds=timeout_seconds,
-        base_pptx=stored,
         planned_slides=[item.target.slide for item in plan.edits],
         plan_id=plan.plan_id,
     )
@@ -248,7 +245,7 @@ def agent_executor(model: Any) -> SkillExecutor:
 
 
 async def _ppt_runtime(workspace: str | None = None) -> dict[str, Any]:
-    """Search, vision, and the live pptx editor. Turbo stays off."""
+    """Load search, vision, and the live pptx editor for one run."""
     empty: dict[str, Any] = {
         "tools": None,
         "mcps": None,
@@ -266,8 +263,6 @@ async def _ppt_runtime(workspace: str | None = None) -> dict[str, Any]:
 
 
 async def _release_runtime(release: Any) -> None:
-    import asyncio
-
     try:
         result = release()
         if asyncio.iscoroutine(result):
@@ -283,23 +278,22 @@ async def _run(
     request_id: str,
     assigned,
     timeout_seconds: float,
-    base_pptx: Path | None,
     planned_slides: list[int] | None,
     plan_id: str,
 ) -> SkillResult:
-    del base_pptx
     root = Path(call.workspace)
+    prior = _existing_pptx(root)
     started = time.monotonic()
-    outcome, error = await _attempt(call, executor, timeout_seconds)
+    outcome, error = await _attempt(call, executor, timeout_seconds, prior)
     elapsed = int(time.monotonic() - started)
     if outcome is None:
         _discard_invalid(Path(call.output_pptx))
-        _record(root, request_id, call.operation, "failed", plan_id)
+        commit_run(root, request_id=request_id, operation=call.operation, status="failed", plan_id=plan_id)
         return _failed(request_id, error or "执行失败", elapsed)
-    produced = _locate_pptx(call, outcome.pptx_path)
+    produced = _locate_pptx(call, outcome.pptx_path, prior)
     if produced is None:
         _discard_invalid(Path(call.output_pptx))
-        _record(root, request_id, call.operation, "failed", plan_id)
+        commit_run(root, request_id=request_id, operation=call.operation, status="failed", plan_id=plan_id)
         return _failed(request_id, "技能没有返回有效的 pptx", elapsed, outcome.warnings)
     output = Path(call.output_pptx)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -311,15 +305,15 @@ async def _run(
         warnings.append(assigned.note)
     warnings = [*outcome.warnings, *warnings]
     summary = outcome.summary.strip() or _default_summary(call.operation, modified, len(slides))
-    _record(
+    commit_run(
         root,
-        request_id,
-        call.operation,
-        "success",
-        plan_id,
-        assigned.artifact_id,
-        assigned.version,
-        assigned.file_uri,
+        request_id=request_id,
+        operation=call.operation,
+        status="success",
+        plan_id=plan_id,
+        artifact_id=assigned.artifact_id,
+        version=assigned.version,
+        file_uri=assigned.file_uri,
     )
     return SkillResult(
         request_id=request_id,
@@ -343,6 +337,7 @@ async def _attempt(
     call: ExecutionRequest,
     executor: SkillExecutor,
     timeout_seconds: float,
+    prior: set[Path],
 ) -> tuple[SkillOutcome | None, str]:
     error = "执行失败"
     for _ in range(_ATTEMPTS):
@@ -355,11 +350,11 @@ async def _attempt(
             raise
         except Exception as exc:
             error = str(exc).strip() or exc.__class__.__name__
-            found = _locate_pptx(call)
+            found = _locate_pptx(call, prior=prior)
             if found is not None:
                 return _kept_after_error(found, error), ""
             continue
-        if _locate_pptx(call, outcome.pptx_path) is not None:
+        if _locate_pptx(call, outcome.pptx_path, prior) is not None:
             return outcome, ""
         error = "技能没有返回有效的 pptx"
     return None, error
@@ -383,28 +378,6 @@ def _failed(request_id: str, summary: str, runtime: int, warnings: list[str] | N
         status="failed",
         execution=ExecutionReport(summary=summary, warnings=warnings or []),
         usage=UsageReport(runtime_seconds=runtime),
-    )
-
-
-def _record(
-    workspace: Path,
-    request_id: str,
-    operation: str,
-    status: str,
-    plan_id: str = "",
-    artifact_id: str = "",
-    version: str = "",
-    file_uri: str = "",
-) -> None:
-    commit_run(
-        workspace,
-        request_id=request_id,
-        operation=operation,
-        status=status,
-        plan_id=plan_id,
-        artifact_id=artifact_id,
-        version=version,
-        file_uri=file_uri,
     )
 
 
@@ -450,8 +423,16 @@ def _default_summary(operation: str, modified: list[int], total: int) -> str:
     return f"已完成{pages}修改"
 
 
-def _locate_pptx(call: ExecutionRequest, declared: str = "") -> Path | None:
+def _existing_pptx(root: Path) -> set[Path]:
+    if not root.is_dir():
+        return set()
+    return {path.resolve() for path in root.rglob("*.pptx") if path.is_file()}
+
+
+def _locate_pptx(call: ExecutionRequest, declared: str = "", prior: set[Path] | None = None) -> Path | None:
     ignore = {Path(call.base_pptx).resolve()} if call.base_pptx else set()
+    output = Path(call.output_pptx).resolve()
+    ignore.update(path for path in (prior or set()) if path != output)
     candidates: list[Path] = []
     if declared.strip():
         candidates.append(Path(declared))
