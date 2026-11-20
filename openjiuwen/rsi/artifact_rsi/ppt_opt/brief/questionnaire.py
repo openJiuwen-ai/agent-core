@@ -1,11 +1,11 @@
 """Collect all clarification choices before presenting the editable brief."""
 
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.schema import PptBrief, load_json_object
+from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.schema import PptBrief, TemplateBranch, load_json_object
 
 _FIELDS = set(PptBrief.model_fields) - {"status", "source_pptx"}
 
@@ -91,6 +91,11 @@ def answer_questions(workspace: str | Path, revision: int, answers: dict[str, st
                 else:
                     data[key] = value
         data.setdefault("input_kind", "topic")
+        template_branch = data.get("template_branch")
+        if isinstance(template_branch, str) and not template_branch.strip():
+            data["template_branch"] = None
+        elif template_branch is not None and template_branch not in get_args(TemplateBranch):
+            raise ValueError("模板策略无效，请刷新后重试")
         if data["input_kind"] in {"material", "template"} and not data.get("material_paths"):
             data.update(input_kind="topic", template_branch=None, template_reason="")
         brief = PptBrief.model_validate(data)

@@ -5,7 +5,7 @@ from pydantic import ValidationError
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.questionnaire import BriefQuestionnaire, answer_questions
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import run_rounds
-from openjiuwen.rsi.artifact_rsi.ppt_opt.state import FlowConfig, load_task, task_lock
+from openjiuwen.rsi.artifact_rsi.ppt_opt.state import FlowConfig, load_task, task_lock, write_json
 
 
 def sheet():
@@ -59,6 +59,38 @@ def test_exactly_three_choices_and_protected_fields():
     data["questions"][0]["options"][0]["updates"] = {"status": "confirmed"}
     with pytest.raises(ValidationError):
         BriefQuestionnaire.model_validate(data)
+
+
+@pytest.mark.parametrize(
+    "branch, expected",
+    [("", None), ("  ", None), ("fill", "fill"), ("unsupported", None)],
+)
+def test_saved_questionnaire_template_strategy(tmp_path, branch, expected):
+    pending = sheet().model_dump()
+    pending["brief"].update(
+        input_kind="template", material_paths=[str(tmp_path / "template.pptx")], template_branch=branch,
+    )
+    write_json(tmp_path / "task.json", {
+        "status": "WAIT_USER",
+        "wait_reason": "brief_questions",
+        "brief_revision": 1,
+        "brief_draft": pending["brief"],
+        "brief_questions": pending["questions"],
+        "config": FlowConfig(brief_questionnaire_enabled=True).model_dump(),
+    })
+    if branch == "unsupported":
+        with pytest.raises(ValueError, match="模板策略无效"):
+            answer_questions(tmp_path, 1, {"focus": "visual"})
+        assert load_task(tmp_path)["wait_reason"] == "brief_questions"
+        assert not (tmp_path / "brief.json").exists()
+        return
+
+    result = answer_questions(tmp_path, 1, {"focus": "visual"})
+    assert result["status"] == "WAIT_USER"
+    assert result["wait_reason"] == "brief_confirmation"
+    assert result["brief_confirmation"] is None
+    brief = json.loads((tmp_path / "brief.json").read_text(encoding="utf-8"))
+    assert brief["template_branch"] == expected
 
 
 @pytest.mark.asyncio

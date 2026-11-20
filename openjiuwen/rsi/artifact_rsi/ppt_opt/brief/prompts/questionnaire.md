@@ -9,6 +9,7 @@ slide_count（target/min/max）、素材路径 material_paths、输入方式 inp
 （topic/material/template）、硬性要求 hard_requirements、视觉要求 visual_requirements、
 模板策略 template_branch、模板说明 template_reason。只记录用户明确表达的内容；
 未知文本留空，未知列表为空，未知页数为 null。路径原样保留，不打开文件。
+未指定模板策略时，template_branch 返回 null，不使用空字符串。
 
 把影响后续生成的重要不确定点一次性列出，已明确的内容不要重复追问。
 可涉及优化重点、允许修改内容的范围、受众、演示目的、视觉偏好等，按任务实际需要提问。
