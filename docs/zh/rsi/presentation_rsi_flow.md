@@ -44,6 +44,23 @@ result = await run_rounds(
 
 ## 预算与恢复
 
+### 集中提问与最终字段确认
+
+新任务设置 `FlowConfig(brief_questionnaire_enabled=True)` 可启用两步确认：
+
+1. Agent 一次解析请求并返回全部待澄清问题，每题严格三个单选项，结果保存在任务
+   `brief_questions`，候选数据保存在 `brief_draft`。返回 `WAIT_USER/brief_questions`，
+   调用方只展示问题和选项，不展示候选 Brief。
+2. 调用 `brief.answer_questions(workspace, revision, answers)`；answers 是问题 ID 到
+   选项 ID 的映射。函数校验版本及选项，以已保存的选项更新候选，写入 Brief 修订文件，
+   返回 `WAIT_USER/brief_confirmation`，不调用生成器。
+3. 调用方展示可编辑 Brief，并在最终用户确认后继续 `run_rounds`。此模式不会因
+   Brief 超时自动确认。JiuwenSwarm 工作台另提供保存用户编辑后继续的宿主接口。
+
+此开关默认关闭，旧任务与旧调用方保持原流程。问题类型 `BriefQuestionnaire` 和
+`collect_questions`、`answer_questions` 由 `openjiuwen.rsi.artifact_rsi.ppt_opt.brief` 导出。
+
+
 统一累计 Brief、生成、修改、内容及指令检查的模型输入/输出 token，重试也计费。
 任务累计 token 不设上限，仅统计消耗；默认有效执行时间为 43,200 秒（12 小时），等待用户期间暂停计时。
 在调用前检查执行时间和终止请求，调用后累计真实 usage；单次模型调用的输出限制仍保留。

@@ -145,6 +145,20 @@ async def run_rounds(
                     transition(root, task, "BRIEF_ALIGN")
                 if task["status"] == "BRIEF_ALIGN":
                     log_event("brief.align.start", "开始整理 Brief")
+                    if settings.brief_questionnaire_enabled and align_brief is None:
+                        from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.questionnaire import collect_questions
+
+                        sheet = await collect_questions(task["requirement"], root, model)
+                        task.update(
+                            brief_draft=sheet.brief,
+                            brief_questions=[question.model_dump() for question in sheet.questions],
+                            brief_revision=task["brief_revision"] + 1,
+                            wait_reason="brief_questions",
+                            question="请确认演示文稿的需求与优化方向",
+                            brief_deadline=None,
+                        )
+                        transition(root, task, "WAIT_USER", "等待用户集中确认需求选项")
+                        return _result(task, None)
                     context = task["requirement"]
                     if task.get("brief_feedback"):
                         context += "\n当前候选 Brief：" + (brief.model_dump_json() if brief else "无")
@@ -177,6 +191,8 @@ async def run_rounds(
                     if task.get("wait_reason") != "brief_confirmation":
                         return _result(task, brief)
                     if not task.get("brief_confirmation"):
+                        if settings.brief_questionnaire_enabled:
+                            return _result(task, brief)
                         if time.time() < task["brief_deadline"]:
                             return _result(task, brief)
                         task["brief_confirmation"] = {

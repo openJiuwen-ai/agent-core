@@ -36,6 +36,7 @@ class FlowConfig(BaseModel):
     max_tokens: int | None = Field(default=None, gt=0, description="Legacy field; task token limits are ignored")
     max_runtime_seconds: float = Field(default=43200, gt=0)
     brief_timeout_seconds: float = Field(default=180, gt=0)
+    brief_questionnaire_enabled: bool = False
     quality_target: float = Field(default=85, ge=0, le=100)
     convergence_rounds: int = Field(default=2, ge=1)
     minimum_improvement: float = Field(default=1, ge=0)

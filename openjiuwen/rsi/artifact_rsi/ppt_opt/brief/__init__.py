@@ -10,6 +10,11 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.schema import (
     parse_ppt_brief,
 )
 from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.template_route import resolve_template_route
+from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.questionnaire import (
+    BriefQuestionnaire,
+    answer_questions,
+    collect_questions,
+)
 
 __all__ = [
     "PptBrief",
@@ -18,4 +23,7 @@ __all__ = [
     "load_ppt_brief_model",
     "parse_ppt_brief",
     "resolve_template_route",
+    "BriefQuestionnaire",
+    "answer_questions",
+    "collect_questions",
 ]

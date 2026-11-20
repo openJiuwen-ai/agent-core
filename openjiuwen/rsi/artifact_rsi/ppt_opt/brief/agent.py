@@ -29,6 +29,7 @@ def create_ppt_brief_agent(
     workspace: str | Path,
     model_config_ref: str | None = None,
     model: Model | None = None,
+    questionnaire: bool = False,
 ) -> Any:
     """Create the agent that confirms a new-deck brief and then stops."""
     resolved = model if model is not None else load_ppt_brief_model(model_config_ref or "")
@@ -41,9 +42,9 @@ def create_ppt_brief_agent(
             name="ppt_brief",
             description="Confirms a brief for a new PPT from a topic, materials, or a template.",
         ),
-        system_prompt=_PROMPT_PATH.read_text(encoding="utf-8"),
-        tools=[resolve_template_route_tool],
-        rails=[AskUserRail()],
+        system_prompt=(_PROMPT_PATH.with_name("questionnaire.md") if questionnaire else _PROMPT_PATH).read_text(encoding="utf-8"),
+        tools=[] if questionnaire else [resolve_template_route_tool],
+        rails=[] if questionnaire else [AskUserRail()],
         language="cn",
         enable_task_loop=False,
         restrict_to_work_dir=True,
