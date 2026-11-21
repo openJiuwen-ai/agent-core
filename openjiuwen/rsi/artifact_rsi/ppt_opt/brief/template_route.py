@@ -9,13 +9,14 @@ import subprocess
 from pathlib import Path
 
 from openjiuwen.core.foundation.tool import tool
-from openjiuwen.rsi.artifact_rsi.ppt_opt.locations import relay_skill_dir
 
+_SCRIPT = (
+    Path(__file__).resolve().parents[1]
+    / "pptx-craft"
+    / "scripts"
+    / "resolve-template-route.mjs"
+)
 _KEEP = ("branch", "reason", "warnings", "packDir", "sourcePath")
-
-
-def _resolver_script() -> Path:
-    return relay_skill_dir() / "scripts" / "resolve-template-route.mjs"
 
 
 def resolve_template_route(pack_dir: str = "", source_path: str = "") -> dict:
@@ -30,11 +31,10 @@ def resolve_template_route(pack_dir: str = "", source_path: str = "") -> dict:
         return {"branch": "error", "reason": "path_not_absolute", "warnings": []}
     if not pack and not source:
         return {"branch": "error", "reason": "missing_template_source", "warnings": []}
-    script = _resolver_script()
-    if not script.is_file():
-        return {"branch": "error", "reason": "resolver_missing", "warnings": [str(script)]}
+    if not _SCRIPT.is_file():
+        return {"branch": "error", "reason": "resolver_missing", "warnings": [str(_SCRIPT)]}
 
-    command = ["node", str(script)]
+    command = ["node", str(_SCRIPT)]
     if pack:
         command.extend(["--pack", pack])
     if source:

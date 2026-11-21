@@ -286,7 +286,3 @@ tests/unit_tests/extensions/context_evolver/memory_file/
 /.codex/
 /.agents/
 .pytest_tmp*/
-
-# Vendored pptx-craft ships as source. Its npm install does not.
-node_modules/
-/openjiuwen/rsi/artifact_rsi/ppt_opt/package-lock.json
