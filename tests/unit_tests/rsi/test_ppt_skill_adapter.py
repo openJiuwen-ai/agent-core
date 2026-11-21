@@ -13,7 +13,6 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter import (
     build_edit_instruction,
     build_modify_instruction,
 )
-from openjiuwen.rsi.artifact_rsi.ppt_opt.locations import relay_skill_dir
 
 
 def _brief(**overrides) -> PptBrief:
@@ -54,16 +53,15 @@ def test_generate_instruction_leaves_unstated_fields_empty() -> None:
     assert "受众：" not in task
     assert "business-classic" not in task
     assert "不要补页数" in task
-    assert "relay-claw" not in task
-    assert "turbo" not in task
-    assert "新建路由" in task
-    assert "不要进入引导模式" in task
+    assert "pptx-craft" in task
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.instructions import _host_skill_dir
+
+    assert str(_host_skill_dir()) in task
+    assert "先 configure()" in task
+    assert "不要搜索磁盘" in task
     assert "cli.js" not in task
     assert "技能不接收 Brief JSON" in task
-    assert "open_pptx" in _skill
-    assert str(relay_skill_dir() / "packages" / "cli" / "dist" / "cli.js") in _skill
-    assert str(relay_skill_dir() / "references" / "routes" / "template-pack.md") in _skill
-    assert "./references/" not in _skill
+    assert "html2ppt.py" in _skill
 
 
 def test_generate_instruction_keeps_stated_bounds_and_materials(tmp_path: Path) -> None:
@@ -112,10 +110,7 @@ def test_modify_instruction_translates_the_edit_plan() -> None:
     assert "全局配色" in text
     assert "技能不接收计划 JSON" in text
     assert "不覆盖原件" in text
-    assert "prepare-pptx-copy" in text
-    assert "open_pptx" in text
-    assert str(relay_skill_dir() / "references" / "routes" / "edit-live-pptx.md") in text
-    assert "../routes/" not in text
+    assert "engine_runner.py" in text
 
 
 def test_edit_instruction_translates_the_brief() -> None:
@@ -131,18 +126,21 @@ def test_edit_instruction_translates_the_brief() -> None:
     )
 
     assert "这是一次编辑" in text
-    assert "原件：D:/deck.pptx" in text
-    assert "打开和保存的都是产物文件" in text
+    assert "要改的文件：D:/deck.pptx" in text
     assert "把第 3 页标题改成红色" in text
     assert "不要编页码" in text
     assert "技能不接收 Brief JSON" in text
     assert "Edit Plan" not in text
 
 
-def test_skill_directory_stays_on_the_bundled_tree(tmp_path, monkeypatch):
+def test_skill_directory_falls_back_to_bundle(tmp_path, monkeypatch):
+    from pathlib import Path
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.instructions import _host_skill_dir
+
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    bundled = _host_skill_dir()
+    assert (bundled / "SKILL.md").is_file()
     installed = tmp_path / ".jiuwenswarm/service_default/agent_default/agent/jiuwenclaw_workspace/skills/pptx-craft"
     installed.mkdir(parents=True)
     (installed / "SKILL.md").write_text("fixture", encoding="utf-8")
-    assert (relay_skill_dir() / "SKILL.md").is_file()
-    assert relay_skill_dir() != installed
+    assert _host_skill_dir() == installed

@@ -319,9 +319,9 @@ def test_create_ppt_skill_agent_builds_a_deep_agent(tmp_path: Path, monkeypatch:
     skill_rail = kwargs["rails"][1]
     assert skill_rail.enabled_skills == {"pptx-craft"}
     assert "pptx-craft-turbo" not in skill_rail.enabled_skills
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.locations import relay_skill_dir
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.instructions import _host_skill_dir
 
-    assert Path(skill_rail.skills_dir) == relay_skill_dir().parent
+    assert Path(skill_rail.skills_dir) == _host_skill_dir().parent
 
 
 @pytest.mark.asyncio
