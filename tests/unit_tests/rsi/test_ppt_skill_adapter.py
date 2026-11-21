@@ -53,15 +53,12 @@ def test_generate_instruction_leaves_unstated_fields_empty() -> None:
     assert "受众：" not in task
     assert "business-classic" not in task
     assert "不要补页数" in task
-    assert "pptx-craft" in task
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.instructions import _host_skill_dir
-
-    assert str(_host_skill_dir()) in task
-    assert "先 configure()" in task
-    assert "不要搜索磁盘" in task
-    assert "cli.js" not in task
     assert "技能不接收 Brief JSON" in task
-    assert "html2ppt.py" in _skill
+    assert "不要直接生成 PPTX" in task
+    assert "page-1.pptx.html" in _skill
+    assert "1920×1080" in _skill
+    assert "PPT RSI 默认生成约束（优先于下文）" in _skill
+    assert "先 configure()" not in task
 
 
 def test_generate_instruction_keeps_stated_bounds_and_materials(tmp_path: Path) -> None:
@@ -109,8 +106,9 @@ def test_modify_instruction_translates_the_edit_plan() -> None:
     assert "层次清晰" in text
     assert "全局配色" in text
     assert "技能不接收计划 JSON" in text
-    assert "不覆盖原件" in text
-    assert "engine_runner.py" in text
+    assert "page-N.pptx.html" in text
+    assert "不要直接生成 PPTX" in text
+    assert "PPT RSI 默认修改约束（优先于下文）" in text
 
 
 def test_edit_instruction_translates_the_brief() -> None:

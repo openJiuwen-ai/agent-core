@@ -40,9 +40,8 @@ def _host_skill_dir() -> Path:
     return installed if (installed / "SKILL.md").is_file() else _PACKAGE.parent / "pptx-craft"
 
 
-def build_generate_instruction(brief: PptBrief) -> str:
+def build_generate_instruction(brief: PptBrief, *, html_only: bool = True) -> str:
     """Describe one confirmed brief, then attach the HTML generate skill."""
-    skill_dir = _host_skill_dir()
     lines = [
         "这是一次生成。按下面的 Brief 执行。技能不接收 Brief JSON。",
         f"输入：{_KIND[brief.input_kind]}",
@@ -55,12 +54,13 @@ def build_generate_instruction(brief: PptBrief) -> str:
         _list_block("素材路径", brief.material_paths),
         _template_line(brief),
         "没写的受众、目的、页数保持原样，不要补默认值。",
-        f"技能目录：{skill_dir}",
-        "脚本都在这个目录里。按技能正文的最小调用顺序执行：先 configure()，再画页。不要搜索磁盘，也不要改用别的 pptx-craft。不要使用加速、极速或 turbo。",
-        "Brief 已确认输入。技能正文里的 Step 0 不要再问有没有模板：输入是模板时用上面的模板分支，否则没有专用模板。",
-        "技能正文：",
-        _GENERATE_SKILL.read_text(encoding="utf-8").strip(),
     ]
+    if html_only:
+        lines.extend((
+            "Brief 已确认。按技能正文编写逐页 HTML；不要直接生成 PPTX。",
+            "技能正文：",
+            _GENERATE_SKILL.read_text(encoding="utf-8").strip(),
+        ))
     return "\n".join(line for line in lines if line)
 
 
@@ -94,6 +94,7 @@ def build_modify_instruction(
     *,
     base_pptx: str | Path | None = None,
     output_pptx: str | Path | None = None,
+    html_only: bool = True,
 ) -> str:
     """Describe one Edit Plan, then attach the modify skill."""
     lines = [
@@ -101,14 +102,17 @@ def build_modify_instruction(
         _path_line("原件", base_pptx),
         _path_line("产物文件", output_pptx),
         "只改副本，不覆盖原件。" if base_pptx else "",
-        "按技能正文执行。先 configure()，再改页。",
         f"计划：{plan.plan_id}",
         f"范围：{plan.optimization_scope}。{_SCOPE[plan.optimization_scope]}。",
         _edits(plan),
         _list_block("保留", plan.preserve),
-        "技能正文：",
-        _skill_body(_MODIFY_SKILL, _host_skill_dir()),
     ]
+    if html_only:
+        lines.extend((
+            "按技能正文修改逐页 HTML；不要直接生成 PPTX。",
+            "技能正文：",
+            _MODIFY_SKILL.read_text(encoding="utf-8").strip(),
+        ))
     return "\n".join(line for line in lines if line)
 
 

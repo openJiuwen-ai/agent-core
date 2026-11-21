@@ -13,7 +13,7 @@ def _layout_validity(page):
     return page.evaluate(
         """
 ({minimumContrast, fragmentShortEdge, fragmentLongEdge, fragmentAspectRatio}) => {
-  const viewport = {w: 1280, h: 720};
+  const viewport = {w: window.innerWidth, h: window.innerHeight};
   const visible = el => {
     const s = getComputedStyle(el);
     const r = el.getBoundingClientRect();
@@ -611,7 +611,7 @@ def _layout_validity(page):
     for (let ancestor=element.parentElement; ancestor && ancestor!==document.body; ancestor=ancestor.parentElement) {
       const style=getComputedStyle(ancestor), rect=ancestor.getBoundingClientRect();
       const framed=parseFloat(style.borderTopWidth)>0 || parseFloat(style.borderLeftWidth)>0;
-      if (framed && rect.width>=100 && rect.width<=660 && rect.height>=40 && rect.height<=720) return ancestor;
+      if (framed && rect.width>=100 && rect.width<=660 && rect.height>=40 && rect.height<=viewport.h) return ancestor;
     }
     return null;
   };
@@ -748,7 +748,7 @@ def _layout_validity(page):
       return {selector:selector(element),parent_selector:selector(element.parentElement),rect:rectData(rect),
         display:style.display,columns:style.gridTemplateColumns,rows:style.gridTemplateRows,
         gap:style.gap,padding:style.padding,overflow:style.overflow,
-        content_height_px:element.scrollHeight,available_canvas_height_px:Math.max(0,720-rect.top),
+        content_height_px:element.scrollHeight,available_canvas_height_px:Math.max(0,viewport.h-rect.top),
         overflow_y_px:Math.max(0,element.scrollHeight-element.clientHeight),
         child_selectors:Array.from(element.children).slice(0,12).map(selector)};
     }),
@@ -794,7 +794,8 @@ def _surface_validity(page):
     if (!image.includes('gradient')) continue;
     if (el.getAttribute('data-ink') === 'signal') continue;
     const r = el.getBoundingClientRect();
-    const isCanvas = el === document.body || el.classList.contains('slide') || r.width * r.height > 1280 * 720 * .18;
+    const isCanvas = el === document.body || el.classList.contains('slide') ||
+      r.width * r.height > window.innerWidth * window.innerHeight * .18;
     const isDecorative = el.classList.contains('deco') || el.getAttribute('aria-hidden') === 'true';
     if (isCanvas || isDecorative) violations.push(String(label(el)));
   }

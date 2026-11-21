@@ -28,13 +28,14 @@ def create_ppt_skill_agent(
     tools: list[Any] | None = None,
     mcps: list[Any] | None = None,
     vision_model_config: Any | None = None,
+    html_only: bool = False,
 ) -> Any:
-    """Create the agent that follows one skill instruction and writes a pptx."""
+    """Create the agent for an HTML authoring or standalone PPTX edit request."""
     resolved = model if model is not None else load_ppt_brief_model(model_config_ref or "")
     resolved = budget_model(resolved)
     work_dir = Path(workspace)
     work_dir.mkdir(parents=True, exist_ok=True)
-    extra: dict[str, Any] = {"add_general_purpose_agent": True}
+    extra: dict[str, Any] = {"add_general_purpose_agent": not html_only}
     if tools:
         extra["tools"] = list(tools)
     if mcps:
@@ -51,22 +52,26 @@ def create_ppt_skill_agent(
                 if not isinstance(tool, (ImageOCRTool, VisualQuestionAnsweringTool))
             ]
             extra["tools"] = existing + budget_vision_tools(vision_model_config)
+    rails = [SysOperationRail()]
+    if not html_only:
+        rails.append(SkillUseRail(
+            skills_dir=str(_HOST_SKILLS),
+            skill_mode=SkillUseRail.SKILL_MODE_AUTO_LIST,
+            include_tools=False,
+            enabled_skills=["pptx-craft"],
+        ))
     return create_deep_agent(
         resolved,
         card=AgentCard(
             name="ppt_skill",
-            description="Runs one pptx generate or modify instruction and writes the pptx.",
+            description="Authors PPT slide HTML or edits an existing presentation.",
         ),
-        system_prompt=_PROMPT_PATH.read_text(encoding="utf-8"),
-        rails=[
-            SysOperationRail(),
-            SkillUseRail(
-                skills_dir=str(_HOST_SKILLS),
-                skill_mode=SkillUseRail.SKILL_MODE_AUTO_LIST,
-                include_tools=False,
-                enabled_skills=["pptx-craft"],
-            ),
-        ],
+        system_prompt=(
+            "按已确认的需求和技能正文编写逐页 HTML。只写指定 pages 目录内的 HTML 和资源。"
+            "不要追问，不要创建、编辑、转换或保存 PPTX；导出由适配器完成。"
+            if html_only else _PROMPT_PATH.read_text(encoding="utf-8")
+        ),
+        rails=rails,
         language="cn",
         enable_task_loop=False,
         restrict_to_work_dir=False,

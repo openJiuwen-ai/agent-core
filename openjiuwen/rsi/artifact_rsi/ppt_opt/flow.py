@@ -425,11 +425,14 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, gene
         pptx = resolve_artifact(root, record["file_uri"])
         review_dir = root / "rounds" / str(task.get("review_offset", 0) + iteration + 1)
         report_path = review_dir / "evaluation_report.json"
-        if report_path.exists():
-            report = EvaluationReport.model_validate_json(report_path.read_text(encoding="utf-8"))
+        report = (
+            EvaluationReport.model_validate_json(report_path.read_text(encoding="utf-8"))
+            if report_path.exists() else None
+        )
+        if report is not None and report.artifact_id != artifact_id:
+            raise ValueError("评估报告与当前版本不匹配")
+        if report is not None and (evaluate is not _evaluate or report.visual_coverage_complete is not None):
             log_event("evaluation.reused", "复用已保存的评估报告", report_path=str(report_path))
-            if report.artifact_id != artifact_id:
-                raise ValueError("评估报告与当前版本不匹配")
             if task["status"] not in {"DECIDE", "PLAN"}:
                 transition(root, task, "RECOVERY", "复用已提交报告")
                 transition(root, task, "DECIDE")
@@ -542,7 +545,8 @@ def _passed(report, settings):
 
 
 def _record_review(task, record, report, settings):
-    if report.artifact_id in task["versions"]:
+    existing = task["versions"].get(report.artifact_id)
+    if existing and (report.visual_coverage_complete is None or existing.get("visual_coverage_complete") is not None):
         return
     issues = sorted(
         {
@@ -560,6 +564,7 @@ def _record_review(task, record, report, settings):
         score_is_measured=report.score_is_measured,
         signature=signature,
         coverage_complete=report.coverage_complete,
+        visual_coverage_complete=report.visual_coverage_complete,
         qualified=_passed(report, settings),
         rank=[
             int(report.coverage_complete),
@@ -570,7 +575,7 @@ def _record_review(task, record, report, settings):
         ],
     )
     previous = task.get("last_review")
-    if previous and report.coverage_complete and previous["coverage_complete"]:
+    if previous and not existing and report.coverage_complete and previous["coverage_complete"]:
         gain = (
             entry["score"] - previous["score"] >= settings.minimum_improvement
             if report.score_is_measured and previous["score_is_measured"]
@@ -580,6 +585,9 @@ def _record_review(task, record, report, settings):
     task["last_review"] = entry
     task["versions"][report.artifact_id] = entry
     best = task.get("best_artifact_id")
+    if report.visual_coverage_complete is not None and best and not task["versions"][best].get("visual_coverage_complete"):
+        best = None
+        task.update(best_artifact_id=None, best_artifact=None)
     if report.coverage_complete and (best is None or entry["rank"] > task["versions"][best]["rank"]):
         task.update(best_artifact_id=report.artifact_id, best_artifact=record)
         log_event(
@@ -743,6 +751,7 @@ async def _evaluate(
     model: Any = None,
 ) -> EvaluationReport:
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import review_run
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.artifact_visual import review_artifact_visual
 
     run_path = prepare_review_input(pptx, brief, requirement, review_dir / "input")
     requirements = requirements_from_brief(brief)
@@ -756,9 +765,23 @@ async def _evaluate(
             {"model": review_model, "cache_enabled": False},
             requirements=requirements or None,
         )
+        visual = await asyncio.to_thread(
+            review_artifact_visual, pptx, review_dir / "visual", len(_slide_texts(pptx)), review_model
+        )
     finally:
         _restore_endpoint(previous)
-    return report_from_review(raw, artifact_id, evaluation_id)
+    write_json(review_dir / "visual_report.json", visual)
+    if visual["issues"] and raw.get("quality_status", raw.get("status")) == "passed":
+        raw = {**raw, "instruction_status": raw.get("instruction_status") or "passed", "quality_status": "failed"}
+    report = report_from_review(raw, artifact_id, evaluation_id)
+    report.visual_coverage_complete = visual["coverage_complete"]
+    report.coverage_complete = report.coverage_complete and report.visual_coverage_complete
+    visual_issues = [_quality_issue(item, index) for index, item in enumerate(visual["issues"], start=1)]
+    report.issues.extend(visual_issues)
+    if not report.visual_coverage_complete or visual_issues:
+        report.overall.ready_for_delivery = False
+        report.recommended_next_action = "failed" if report.coverage_complete else "incomplete"
+    return report
 
 
 def _use_model_endpoint(model: Any) -> dict[str, str | None]:
@@ -835,14 +858,20 @@ def _status_score(status: str) -> float:
 
 def _quality_issue(item: dict[str, Any], index: int) -> Issue:
     probe = str(item.get("probe_id") or "quality")
+    evidence = item.get("evidence")
+    description = str(item.get("description") or _evidence_text(evidence) or probe)
+    suggestion = str(item.get("suggestion") or "")
+    if not suggestion and probe.startswith("spatial.") and isinstance(evidence, dict) and evidence.get("details"):
+        details = json.dumps(evidence["details"], ensure_ascii=False)[:1200]
+        suggestion = f"修复本页的 {probe.removeprefix('spatial.')} 问题。定位信息：{details}"
     return Issue(
         issue_id=str(item.get("issue_id") or f"{probe}-{index}"),
         category=probe,
         severity=_SEVERITY.get(str(item.get("severity") or ""), "medium"),
         affected_slides=_slides(item),
-        description=_evidence_text(item.get("evidence")) or probe,
-        evidence=_evidence_text(item.get("evidence")),
-        suggestion=str(item.get("suggestion") or ""),
+        description=description,
+        evidence=_evidence_text(evidence),
+        suggestion=suggestion,
         status="open",
     )
 

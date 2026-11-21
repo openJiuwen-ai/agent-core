@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import re
 import shutil
+import tempfile
 import time
 import zipfile
 from collections.abc import Awaitable, Callable
@@ -15,7 +16,8 @@ from typing import Any
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.schema import PptBrief
 from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import BudgetExceeded, current_budget
-from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.index import assign_artifact, commit_run
+from openjiuwen.rsi.artifact_rsi.ppt_opt.html_pages import export_deck, page_files, pages_directory
+from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.index import AssignedArtifact, assign_artifact, commit_run
 from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.instructions import (
     build_edit_instruction,
     build_generate_instruction,
@@ -56,7 +58,7 @@ async def generate(
         commit_run(root, request_id=request_id, operation="generate", status="failed")
         return _failed(request_id, "编辑不走生成", 0)
     root = _workspace(workspace)
-    runner = _runner(model, executor)
+    runner = _runner(model, executor, html_only=True)
     if runner is None:
         commit_run(root, request_id=request_id, operation="generate", status="failed")
         return _failed(request_id, "没有可执行的模型", 0)
@@ -67,11 +69,19 @@ async def generate(
         version=version,
     )
     output = _artifact_file(root, assigned.artifact_id)
+    if executor is None:
+        if brief.input_kind == "template":
+            commit_run(root, request_id=request_id, operation="generate", status="failed")
+            return _failed(request_id, "HTML 转换暂不支持复用 PPTX 模板或母版", 0)
+        return await _run_html(
+            output, root, runner, assigned, request_id,
+            build_generate_instruction(brief), timeout_seconds,
+        )
     instruction = "\n".join(
         [
             f"产物文件：{output}",
             "完成后只保留这一份 pptx 作为产物。",
-            build_generate_instruction(brief),
+            build_generate_instruction(brief, html_only=False),
         ]
     )
     call = ExecutionRequest(
@@ -166,7 +176,7 @@ async def modify(
     if not source.is_file():
         commit_run(root, request_id=request_id, operation="modify", status="failed", plan_id=plan.plan_id)
         return _failed(request_id, f"原件不存在：{source}", 0)
-    runner = _runner(model, executor)
+    runner = _runner(model, executor, html_only=True)
     if runner is None:
         commit_run(root, request_id=request_id, operation="modify", status="failed", plan_id=plan.plan_id)
         return _failed(request_id, "没有可执行的模型", 0)
@@ -177,13 +187,18 @@ async def modify(
         artifact_id=artifact_id,
         version=version,
     )
+    output = _artifact_file(root, assigned.artifact_id)
+    if executor is None:
+        return await _run_html(
+            output, root, runner, assigned, request_id,
+            build_modify_instruction(plan), timeout_seconds, source, plan,
+        )
     stored = root / "input" / source.name
     stored.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, stored)
-    output = _artifact_file(root, assigned.artifact_id)
     call = ExecutionRequest(
         operation="modify",
-        instruction=build_modify_instruction(plan, base_pptx=stored, output_pptx=output),
+        instruction=build_modify_instruction(plan, base_pptx=stored, output_pptx=output, html_only=False),
         workspace=str(root),
         output_pptx=str(output),
         base_pptx=str(stored),
@@ -199,12 +214,12 @@ async def modify(
     )
 
 
-def _runner(model: Any, executor: SkillExecutor | None) -> SkillExecutor | None:
+def _runner(model: Any, executor: SkillExecutor | None, *, html_only: bool = False) -> SkillExecutor | None:
     if executor is not None:
         return executor
     if model is None:
         return None
-    return agent_executor(model)
+    return agent_executor(model, html_only=html_only) if html_only else agent_executor(model)
 
 
 def resolve_artifact(workspace: str | Path, file_uri: str) -> Path:
@@ -214,27 +229,28 @@ def resolve_artifact(workspace: str | Path, file_uri: str) -> Path:
     return _artifact_file(Path(workspace), file_uri[len(_ARTIFACT_URI) :])
 
 
-def agent_executor(model: Any) -> SkillExecutor:
+def agent_executor(model: Any, *, html_only: bool = False) -> SkillExecutor:
     """Run each request on a ppt skill deep agent."""
 
     async def _run(call: ExecutionRequest) -> SkillOutcome:
         from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.agent import create_ppt_skill_agent
 
-        runtime = await _ppt_runtime(call.workspace)
+        runtime = {} if html_only else await _ppt_runtime(call.workspace)
         release = runtime.get("release")
         try:
             agent = create_ppt_skill_agent(
                 workspace=call.workspace,
                 model=model,
-                tools=runtime["tools"],
-                mcps=runtime["mcps"],
-                vision_model_config=runtime["vision_model_config"],
+                tools=runtime.get("tools"),
+                mcps=runtime.get("mcps"),
+                vision_model_config=runtime.get("vision_model_config"),
+                html_only=html_only,
             )
             result = await agent.invoke({"query": call.instruction, "conversation_id": "ppt-skill"})
         finally:
             if release is not None:
                 await _release_runtime(release)
-        found = _locate_pptx(call)
+        found = None if html_only else _locate_pptx(call)
         return SkillOutcome(
             pptx_path=str(found) if found is not None else "",
             summary=_reply_text(result),
@@ -242,6 +258,94 @@ def agent_executor(model: Any) -> SkillExecutor:
         )
 
     return _run
+
+
+async def _run_html(
+    output: Path,
+    workspace: Path,
+    executor: SkillExecutor,
+    assigned: AssignedArtifact,
+    request_id: str,
+    instruction: str,
+    timeout_seconds: float,
+    base: Path | None = None,
+    plan: EditPlan | None = None,
+) -> SkillResult:
+    started = time.monotonic()
+    operation = "modify" if plan else "generate"
+    plan_id = plan.plan_id if plan else ""
+    planned = sorted({item.target.slide for item in plan.edits}) if plan else None
+    destination = pages_directory(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+
+    async def produce(scratch: Path, converted: Path) -> tuple[SkillOutcome, int]:
+        pages = scratch / "pages"
+        protected: dict[Path, bytes] = {}
+        if base is None:
+            pages.mkdir()
+        else:
+            original = pages_directory(base)
+            expected = set(range(1, len(_slide_numbers(base)) + 1))
+            if set(page_files(original)) != expected or not set(planned or []) <= expected:
+                raise ValueError("基准 PPTX 缺少对应的 HTML 页面，或修改页码超出范围")
+            shutil.copytree(original, pages)
+            targets = {pages / f"page-{number}.pptx.html" for number in planned or []}
+            protected = {path: path.read_bytes() for path in pages.rglob("*") if path.is_file() and path not in targets}
+        call = ExecutionRequest(
+            operation=operation,
+            instruction=f"HTML 页面目录：{pages}\n{instruction}",
+            workspace=str(scratch),
+            output_pptx=str(scratch / "not-an-agent-output.pptx"),
+        )
+        outcome = await executor(call)
+        if outcome.pptx_path or any(path.suffix.lower() == ".pptx" for path in scratch.rglob("*")):
+            raise ValueError("Agent 只能提交 HTML 和静态资源，不能直接生成 PPTX")
+        if base is not None:
+            if set(page_files(pages)) != expected:
+                raise ValueError("修改不得新增、移除或重排 HTML 页面")
+            if any(not path.is_file() or path.read_bytes() != data for path, data in protected.items()):
+                raise ValueError("修改了未指定的 HTML 页面或原有资源；新资源必须另存")
+        count = await export_deck(pages, converted)
+        if _slide_numbers(converted) != list(range(1, count + 1)):
+            raise ValueError("转换生成的 PPTX 页数与 HTML 不匹配")
+        return outcome, count
+
+    try:
+        if output.exists() or destination.parent.exists():
+            raise ValueError("目标产物或 HTML 版本目录已存在")
+        with tempfile.TemporaryDirectory(prefix="ppt-html-", dir=output.parent) as temporary:
+            temp = Path(temporary)
+            scratch = temp / "agent"
+            scratch.mkdir()
+            converted = temp / "converted.pptx"
+            outcome, count = await asyncio.wait_for(produce(scratch, converted), timeout_seconds)
+            if output.exists():
+                raise ValueError("目标产物在导出前已存在")
+            destination.parent.mkdir(exist_ok=False)
+            (scratch / "pages").rename(destination)
+            converted.replace(output)
+    except BudgetExceeded:
+        raise
+    except Exception as exc:
+        commit_run(workspace, request_id=request_id, operation=operation, status="failed", plan_id=plan_id)
+        reason = str(exc).strip() or type(exc).__name__
+        return _failed(request_id, f"HTML 生成或转换失败：{reason}", int(time.monotonic() - started))
+    modified, preserved, warnings = _slide_sets(list(range(1, count + 1)), planned)
+    commit_run(
+        workspace, request_id=request_id, operation=operation, status="success", plan_id=plan_id,
+        artifact_id=assigned.artifact_id, version=assigned.version, file_uri=assigned.file_uri,
+    )
+    return SkillResult(
+        request_id=request_id,
+        status="success",
+        artifact=ArtifactRecord(artifact_id=assigned.artifact_id, version=assigned.version, file_uri=assigned.file_uri),
+        execution=ExecutionReport(
+            summary=outcome.summary or _default_summary(operation, modified, count),
+            modified_slides=modified, preserved_slides=preserved,
+            warnings=[*outcome.warnings, *warnings, *([assigned.note] if assigned.note else [])],
+        ),
+        usage=UsageReport(tokens=outcome.tokens, runtime_seconds=int(time.monotonic() - started)),
+    )
 
 
 async def _ppt_runtime(workspace: str | None = None) -> dict[str, Any]:

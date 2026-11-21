@@ -100,6 +100,7 @@ class EvaluationReport(BaseModel):
     issues: list[Issue] = Field(default_factory=list)
     regression_check: RegressionCheck = Field(default_factory=RegressionCheck)
     coverage_complete: bool = True
+    visual_coverage_complete: bool | None = None
     score_is_measured: bool = True
     recommended_next_action: str = ""
 

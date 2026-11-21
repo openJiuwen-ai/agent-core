@@ -5,6 +5,8 @@ description: 按 Edit Plan 修改已有 pptx。原件只读，结果写到产物
 
 # 修改
 
+> **PPT RSI 默认修改约束（优先于下文）**：只在指定的 `pages/` 副本中修改 Edit Plan 点名的 `page-N.pptx.html`，不增删或重排页面，不覆盖原有共享资源。每页保留一个左上角对齐的 1920×1080 `.slide`，只用本地静态资源。下文的修改范围、保留项和验收规则仍适用；跳过 PPTX 复制、模板克隆和脚本步骤。禁止 Agent 直接生成或修改 PPTX，由仓库适配器统一导出。
+
 输入只有本次指令中的 Edit Plan。不要再读宿主 `{skill_directory}/SKILL.md` 全文，不要另写计划文件，不要追问主题、页数或风格。
 
 原件是 `template_path`。先把它复制到产物目录，只改这份副本，不覆盖原件。沿用宿主技能的模板克隆：打开副本，测量要改页面的可用区（`slide.shapes` 与 `slide.slide_layout.shapes`），在可用区内按计划重绘。未点名的页保持副本里的原内容。

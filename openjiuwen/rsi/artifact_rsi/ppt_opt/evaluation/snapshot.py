@@ -6,6 +6,9 @@ import re
 from pathlib import Path
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.reading import capture_reading
+from openjiuwen.rsi.artifact_rsi.ppt_opt.html_pages import (
+    CHECK_SLIDE, VIEWPORT, local_resource, page_url, verify_render,
+)
 
 SNAPSHOT_SCHEMA = "1.12"
 
@@ -14,7 +17,7 @@ def file_hash(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def capture_page(source, png_path):
+def capture_page(source, png_path, *, pages_root=None):
     from playwright.sync_api import Error as PlaywrightError
     from playwright.sync_api import sync_playwright
 
@@ -25,11 +28,31 @@ def capture_page(source, png_path):
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         try:
-            page = browser.new_page(viewport={"width": 1280, "height": 720}, java_script_enabled=False)
-            page.route(re.compile(r"^https?://"), lambda route: route.abort())
-            page.goto(source.as_uri(), wait_until="load")
+            page = browser.new_page(
+                viewport=VIEWPORT if pages_root is not None else {"width": 1280, "height": 720},
+                java_script_enabled=False,
+            )
+            resource_errors = []
+
+            def serve(route):
+                response = local_resource(route.request.url, pages_root)
+                if response is None:
+                    resource_errors.append(route.request.url)
+                    route.abort()
+                else:
+                    route.fulfill(**response)
+
+            if pages_root is None:
+                page.route(re.compile(r"^https?://"), lambda route: route.abort())
+                url = source.as_uri()
+            else:
+                page.route("**/*", serve)
+                url = page_url(source, pages_root)
+            page.goto(url, wait_until="load")
             page.evaluate("document.fonts.ready")
             page.wait_for_function("Array.from(document.images).every(image => image.complete)")
+            if pages_root is not None:
+                verify_render(source, resource_errors, page.evaluate(CHECK_SLIDE))
             page.wait_for_timeout(120)
             validity = _layout_validity(page)
             validity.update(_surface_validity(page))

@@ -61,7 +61,7 @@ result = await run_rounds(
 `collect_questions`、`answer_questions` 由 `openjiuwen.rsi.artifact_rsi.ppt_opt.brief` 导出。
 
 
-统一累计 Brief、生成、修改、内容及指令检查的模型输入/输出 token，重试也计费。
+统一累计 Brief、生成、修改、内容、指令和视觉检查的模型输入/输出 token，重试也计费。
 任务累计 token 不设上限，仅统计消耗；默认有效执行时间为 43,200 秒（12 小时），等待用户期间暂停计时。
 在调用前检查执行时间和终止请求，调用后累计真实 usage；单次模型调用的输出限制仍保留。
 usage 缺失或中断后存在未完成记账时标记统计不完整，已知消耗继续累计，不因此停止任务。
@@ -73,16 +73,21 @@ usage 缺失或中断后存在未完成记账时标记统计不完整，已知�
 
 `task.json` 保存配置、状态历史、确认凭据、预算摘要、版本和评估索引；
 `briefs/revision-N.json` 保存各版 Brief，`budget/calls/` 保存调用消耗。
-`rounds/N/` 保存原始 `review/report.json`、`evaluation_report.json` 和需要修改时的 `edit_plan.json`。
-问题仍使用报告内的 `issues`、`instruction_issues` 字段。
+`rounds/N/` 保存原始 `review/report.json`、`visual_report.json`、`evaluation_report.json` 和需要修改时的 `edit_plan.json`。
+合并后的 `evaluation_report.json` 使用同一个 `issues` 列表保存内容、指令和视觉问题。
 
 再次调用同一目录时复用已提交结果，不重新生成整份 PPT。
 中断的生成/修改先查 Adapter 已成功登记的产物；无法确认结果则停止，避免重复执行。
 旧任务保留历史文件并进入 Brief 确认，新评估写入后续轮次；不会补造旧用户确认记录。
 已终止任务只返回持久化结果；如需重新尝试或更换配置，使用新任务目录。
 
-当前默认评估仍为 PPTX 文本重建 HTML 后的内容与指令检查。
-`COMPLETED` 只代表该检查范围内通过，不代表原 PPTX 的真实视觉排版已通过联合验收。
+默认生成和修改只让 Agent 编写 `artifacts/ppt-vN/pages/page-N.pptx.html` 对应的逐页源文件及本地资源。
+仓库适配器用 Chromium 和开源 `html-to-pptx` 导出同版本的 PPTX。首次使用前运行 `uv run playwright install chromium`。
+HTML 页面使用静态 CSS，不使用外链资源或脚本。文本可在 PowerPoint 中编辑，部分图形会以图片导出。
+需要沿用原生 PPTX 模板或母版时，默认 HTML 生成链路会报告不支持；单独编辑已有 PPTX 仍走原来的入口。
+
+默认评估从 PPTX 提取文字做内容和指令检查，并渲染同一版本的 HTML 做布局规则检查和视觉模型评估。
+缺少页面、渲染失败或视觉模型未能给出有效结论时，标记评估覆盖不完整。视觉评估检查 HTML 的渲染结果，不检查 Office 的实际显示效果。
 
 ## 流程日志
 
