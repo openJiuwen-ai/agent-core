@@ -3,130 +3,129 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.questionnaire import BriefQuestionnaire, answer_questions
+from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.pipeline import BriefQuestionnaire, answer_questions
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import run_rounds
-from openjiuwen.rsi.artifact_rsi.ppt_opt.state import FlowConfig, load_task, task_lock, write_json
+from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import FlowConfig, load_task, task_lock, write_json
 
 
 def sheet():
-    return BriefQuestionnaire.model_validate({"brief": {"topic": "季度汇报", "input_kind": "topic"}, "questions": [
-        {"id": "focus", "title": "优化重点", "options": [
-            {"id": "both", "label": "内容与视觉", "updates": {"hard_requirements": ["保留数据"]}},
-            {"id": "visual", "label": "仅视觉", "updates": {"hard_requirements": ["仅调整排版"]}},
-            {"id": "content", "label": "仅内容", "updates": {"audience": "管理层"}},
-        ]},
-    ]})
+    return BriefQuestionnaire.model_validate({
+        "spec": {"topic": "季度汇报", "audience": "管理层"},
+        "questions": [{
+            "id": "goal",
+            "field": "presentation_goal",
+            "title": "这次季度汇报主要想达成什么？",
+            "kind": "single",
+            "options": [
+                {"id": "review", "label": "复盘本季结果", "value": "经营复盘"},
+                {"id": "plan", "label": "要下季资源", "value": "资源申请"},
+                {"id": "agent", "label": "让 Agent 决定", "value": "由 Agent 决定"},
+            ],
+        }],
+    })
+
+
+def _pending(root, pending):
+    write_json(root / "task.json", {
+        "status": "WAIT_USER",
+        "wait_reason": "brief_questions",
+        "brief_revision": 1,
+        "brief_draft": pending["spec"],
+        "brief_questions": pending["questions"],
+        "config": FlowConfig(brief_questionnaire_enabled=True).model_dump(),
+    })
 
 
 @pytest.mark.asyncio
-async def test_questionnaire_answers_confirm_brief_and_start_generate(tmp_path, monkeypatch):
+async def test_questionnaire_then_editable_brief_requires_final_confirmation(tmp_path, monkeypatch):
     async def collect(*args):
         return sheet()
 
-    monkeypatch.setattr("openjiuwen.rsi.artifact_rsi.ppt_opt.brief.questionnaire.collect_questions", collect)
+    monkeypatch.setattr("openjiuwen.rsi.artifact_rsi.ppt_opt.flow.pipeline.collect_questions", collect)
     first = await run_rounds("季度汇报", workspace=tmp_path, config=FlowConfig(brief_questionnaire_enabled=True))
     assert first.status == "WAIT_USER" and first.wait_reason == "brief_questions"
     assert first.brief is None
     revision = first.brief_revision
     with pytest.raises(ValueError):
-        answer_questions(tmp_path, revision, {"focus": "forged"})
+        answer_questions(tmp_path, revision, {"goal": "forged"})
     with pytest.raises(ValueError):
-        answer_questions(tmp_path, revision - 1, {"focus": "visual"})
-    with pytest.raises(ValueError):
-        answer_questions(tmp_path, revision, {})
-    updated = answer_questions(tmp_path, revision, {"focus": "visual"})
-    assert updated["status"] == "GENERATE"
-    assert updated.get("wait_reason") in (None, "")
+        answer_questions(tmp_path, revision - 1, {"goal": "plan"})
+    updated = answer_questions(tmp_path, revision, {"goal": "plan"})
+    assert updated["status"] == "OUTLINE"
     assert updated["brief_confirmation"]["source"] == "questionnaire"
     brief = json.loads((tmp_path / "brief.json").read_text(encoding="utf-8"))
-    assert brief["hard_requirements"] == ["仅调整排版"]
+    assert brief["topic"] == "季度汇报"
+    assert brief["audience"] == "管理层"
+    assert brief["presentation_goal"] == "资源申请"
     with pytest.raises(ValueError):
-        answer_questions(tmp_path, revision, {"focus": "visual"})
+        answer_questions(tmp_path, revision, {"goal": "plan"})
+
+    async def outline_deck(root, model):
+        from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import write_json as dump
+        dump(root / "outline.json", {"slides": [
+            {"index": 1, "title": "封面", "description": "开场", "badge": "cover"},
+        ]})
+
+    pending = await run_rounds("季度汇报", workspace=tmp_path, outline_deck=outline_deck)
+    assert pending.status == "WAIT_USER" and pending.wait_reason == "outline"
+    assert pending.artifact is None
 
 
-def test_exactly_three_choices_and_protected_fields():
+def test_known_fields_are_not_asked_again():
+    data = sheet().model_dump()
+    data["questions"].append({
+        "id": "audience",
+        "field": "audience",
+        "title": "听众是谁？",
+        "kind": "text",
+    })
+    with pytest.raises(ValidationError, match="already known"):
+        BriefQuestionnaire.model_validate(data)
     data = sheet().model_dump()
     data["questions"][0]["options"].pop()
-    with pytest.raises(ValidationError):
-        BriefQuestionnaire.model_validate(data)
-    data = sheet().model_dump()
-    data["questions"][0]["options"][0]["updates"] = {"status": "confirmed"}
-    with pytest.raises(ValidationError):
+    data["questions"][0]["options"].pop()
+    with pytest.raises(ValidationError, match="at least two"):
         BriefQuestionnaire.model_validate(data)
 
 
-def test_answer_questions_accepts_custom_prefix(tmp_path):
-    pending = sheet().model_dump()
-    write_json(tmp_path / "task.json", {
-        "status": "WAIT_USER",
-        "wait_reason": "brief_questions",
-        "brief_revision": 1,
-        "brief_draft": pending["brief"],
-        "brief_questions": pending["questions"],
-        "config": FlowConfig(brief_questionnaire_enabled=True).model_dump(),
-    })
-    result = answer_questions(tmp_path, 1, {"focus": "custom:面向小学低年级"})
-    assert result["status"] == "GENERATE"
+def test_optional_answer_can_be_skipped(tmp_path):
+    _pending(tmp_path, sheet().model_dump())
+    result = answer_questions(tmp_path, 1, {})
+    assert result["status"] == "OUTLINE"
     brief = json.loads((tmp_path / "brief.json").read_text(encoding="utf-8"))
-    assert brief["hard_requirements"] == ["面向小学低年级"]
+    assert brief["presentation_goal"] == ""
+    assert brief["audience"] == "管理层"
 
 
-def test_answer_questions_coerces_string_field_lists(tmp_path):
-    """Models sometimes emit visual_requirements as a one-item list; coerce to str."""
+def test_other_text_and_agent_decision(tmp_path):
     pending = sheet().model_dump()
-    pending["questions"][0]["options"][1]["updates"] = {
-        "visual_requirements": ["庄重喜庆的红金配色"],
-        "hard_requirements": "仅调整排版",
-    }
-    write_json(tmp_path / "task.json", {
-        "status": "WAIT_USER",
-        "wait_reason": "brief_questions",
-        "brief_revision": 1,
-        "brief_draft": pending["brief"],
-        "brief_questions": pending["questions"],
-        "config": FlowConfig(brief_questionnaire_enabled=True).model_dump(),
+    pending["questions"].append({
+        "id": "style",
+        "field": "presentation_style",
+        "title": "表达用哪种口吻？",
+        "kind": "multiple",
+        "options": [
+            {"id": "plain", "label": "通俗", "value": "通俗"},
+            {"id": "formal", "label": "专业", "value": "专业"},
+        ],
     })
-    result = answer_questions(tmp_path, 1, {"focus": "visual"})
-    assert result["status"] == "GENERATE"
+    _pending(tmp_path, pending)
+    answer_questions(tmp_path, 1, {"goal": {"other": "先对齐口径再要预算"}, "style": {"agent": True}})
     brief = json.loads((tmp_path / "brief.json").read_text(encoding="utf-8"))
-    assert brief["visual_requirements"] == "庄重喜庆的红金配色"
-    assert brief["hard_requirements"] == ["仅调整排版"]
+    assert brief["presentation_goal"] == "先对齐口径再要预算"
+    assert brief["presentation_style"] == "由 Agent 决定"
 
 
-@pytest.mark.parametrize(
-    "branch, expected",
-    [("", None), ("  ", None), ("fill", "fill"), ("unsupported", None)],
-)
-def test_saved_questionnaire_template_strategy(tmp_path, branch, expected):
-    pending = sheet().model_dump()
-    pending["brief"].update(
-        input_kind="template", material_paths=[str(tmp_path / "template.pptx")], template_branch=branch,
-    )
-    write_json(tmp_path / "task.json", {
-        "status": "WAIT_USER",
-        "wait_reason": "brief_questions",
-        "brief_revision": 1,
-        "brief_draft": pending["brief"],
-        "brief_questions": pending["questions"],
-        "config": FlowConfig(brief_questionnaire_enabled=True).model_dump(),
-    })
-    if branch == "unsupported":
-        with pytest.raises(ValueError, match="模板策略无效"):
-            answer_questions(tmp_path, 1, {"focus": "visual"})
-        assert load_task(tmp_path)["wait_reason"] == "brief_questions"
-        assert not (tmp_path / "brief.json").exists()
-        return
-
-    result = answer_questions(tmp_path, 1, {"focus": "visual"})
-    assert result["status"] == "GENERATE"
-    assert result["brief_confirmation"]["source"] == "questionnaire"
+def test_frontend_custom_prefix_is_saved(tmp_path):
+    _pending(tmp_path, sheet().model_dump())
+    answer_questions(tmp_path, 1, {"goal": "custom:面向小学低年级"})
     brief = json.loads((tmp_path / "brief.json").read_text(encoding="utf-8"))
-    assert brief["template_branch"] == expected
+    assert brief["presentation_goal"] == "面向小学低年级"
 
 
 @pytest.mark.asyncio
 async def test_collection_is_one_agent_turn_with_questionnaire_mode(tmp_path, monkeypatch):
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.questionnaire import collect_questions
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.pipeline import collect_questions
     seen = []
 
     class Agent:
@@ -135,12 +134,12 @@ async def test_collection_is_one_agent_turn_with_questionnaire_mode(tmp_path, mo
             return {"output": sheet().model_dump_json()}
 
     def factory(**kwargs):
-        assert kwargs["questionnaire"] is True
         return Agent()
 
-    monkeypatch.setattr("openjiuwen.rsi.artifact_rsi.ppt_opt.brief.agent.create_ppt_brief_agent", factory)
+    monkeypatch.setattr("openjiuwen.rsi.artifact_rsi.ppt_opt.agents.brief.create_ppt_brief_agent", factory)
     result = await collect_questions("完整的用户请求", tmp_path, object())
     assert seen == ["完整的用户请求"]
+    assert result.questions[0].kind == "single"
     assert len(result.questions[0].options) == 3
 
 

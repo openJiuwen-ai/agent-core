@@ -13,7 +13,7 @@ from uuid import uuid4
 from filelock import FileLock
 
 from openjiuwen.core.foundation.llm import Model
-from openjiuwen.rsi.artifact_rsi.ppt_opt.state import write_json
+from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import write_json
 
 _CURRENT: ContextVar[Budget | None] = ContextVar("ppt_budget", default=None)
 

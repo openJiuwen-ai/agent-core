@@ -2,7 +2,7 @@
 
 import pytest
 
-from openjiuwen.rsi.artifact_rsi.ppt_opt.state import FlowConfig, load_task, transition
+from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import FlowConfig, load_task, transition
 
 
 def test_persistent_transitions(tmp_path):

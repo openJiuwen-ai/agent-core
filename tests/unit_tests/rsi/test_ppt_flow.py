@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.schema import PptBrief
+from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.brief import PptTaskSpec
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import (
     BriefTurn,
     _evaluate,
@@ -23,8 +23,8 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import (
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import (
     run_rounds as _run_rounds,
 )
-from openjiuwen.rsi.artifact_rsi.ppt_opt.optimizer import build_edit_plan
-from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.schema import (
+from tests.unit_tests.rsi.ppt_plan_fixture import plan_deck
+from openjiuwen.rsi.artifact_rsi.ppt_opt.versions.schema import (
     ArtifactRecord,
     ExecutionReport,
     SkillResult,
@@ -32,7 +32,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.schema import (
 
 
 async def run_rounds(*args, **kwargs):
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.controller import confirm_brief
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.controller import confirm_brief
 
     result = await _run_rounds(*args, **kwargs)
     if result.wait_reason == "brief_confirmation":
@@ -89,13 +89,8 @@ def test_evaluation_keeps_model_resolution_after_flow_move(
     assert seen == [expected]
 
 
-def _brief() -> PptBrief:
-    return PptBrief(
-        input_kind="topic",
-        topic="国庆",
-        hard_requirements=["写开国大典"],
-        status="confirmed",
-    )
+def _brief() -> PptTaskSpec:
+    return PptTaskSpec(topic="国庆", outline_requirements=["写开国大典"])
 
 
 def _result(artifact_id: str) -> SkillResult:
@@ -136,7 +131,7 @@ def test_one_round_generates_then_modifies(tmp_path: Path) -> None:
         seen.append(f"brief:{requirement}")
         return BriefTurn(brief=_brief())
 
-    async def generate_deck(brief: PptBrief, workspace: Path, model: object) -> SkillResult:
+    async def generate_deck(brief: PptTaskSpec, workspace: Path, model: object) -> SkillResult:
         seen.append(f"generate:{brief.topic}")
         return _result("ppt-v0")
 
@@ -158,6 +153,7 @@ def test_one_round_generates_then_modifies(tmp_path: Path) -> None:
             generate_deck=generate_deck,
             evaluate_deck=evaluate_deck,
             modify_deck=modify_deck,
+            plan_deck=plan_deck,
         )
     )
 
@@ -204,6 +200,7 @@ def test_a_passing_report_stops_before_modify(tmp_path: Path) -> None:
             generate_deck=generate_deck,
             evaluate_deck=evaluate_deck,
             modify_deck=modify_deck,
+            plan_deck=plan_deck,
         )
     )
 
@@ -238,6 +235,7 @@ def test_two_rounds_modify_twice(tmp_path: Path) -> None:
             generate_deck=generate_deck,
             evaluate_deck=evaluate_deck,
             modify_deck=modify_deck,
+            plan_deck=plan_deck,
         )
     )
 
@@ -266,13 +264,6 @@ def test_an_open_question_does_not_generate(tmp_path: Path) -> None:
 
     assert result.status == "WAIT_USER"
     assert result.question == "这份给谁看？"
-
-
-def test_review_payload_becomes_an_edit_plan() -> None:
-    report = report_from_review(_review(), "ppt-v0", "eval-1")
-    plan = build_edit_plan(report)
-    assert plan.edits[0].target.slide == 2
-    assert "拉开标题和正文" in plan.edits[0].instruction
 
 
 def test_prepare_review_input_writes_the_evaluator_run(tmp_path: Path) -> None:

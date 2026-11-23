@@ -118,7 +118,7 @@ def test_missing_usage_does_not_stop_next_call(tmp_path):
 def test_old_ledger_cap_is_removed_without_losing_usage(tmp_path):
     import json
 
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.state import write_json
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import write_json
 
     budget = ledger(tmp_path)
     budget.finish(budget.begin(), {"total_tokens": 101})

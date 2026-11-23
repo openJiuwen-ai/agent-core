@@ -21,10 +21,11 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt import (
     revise_brief,
     run_rounds,
 )
-from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.schema import PptBrief
+from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.brief import PptTaskSpec
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import BriefTurn, report_from_review
 from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import log_event, log_issues
-from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.schema import ArtifactRecord, ExecutionReport, SkillResult
+from openjiuwen.rsi.artifact_rsi.ppt_opt.versions.schema import ArtifactRecord, ExecutionReport, SkillResult
+from tests.unit_tests.rsi.ppt_plan_fixture import plan_deck
 
 
 def records(path):
@@ -37,7 +38,7 @@ def events(path):
 
 def test_flow_wait_confirm_resume_and_finish(tmp_path):
     async def align(*args):
-        return BriefTurn(brief=PptBrief(input_kind="topic", topic="test", audience="students"))
+        return BriefTurn(brief=PptTaskSpec(topic="test", audience="students"))
 
     async def generate(*args):
         return SkillResult(
@@ -85,7 +86,7 @@ def test_brief_revision_timeout_and_rejected_confirmation(monkeypatch, tmp_path)
     monkeypatch.setattr("openjiuwen.rsi.artifact_rsi.ppt_opt.flow.time.time", lambda: clock[0])
 
     async def align(*args):
-        return BriefTurn(brief=PptBrief(input_kind="topic", topic="test"))
+        return BriefTurn(brief=PptTaskSpec(topic="test"))
 
     async def fail(*args):
         raise ValueError("cannot generate")
@@ -346,7 +347,7 @@ def test_retry_cancel_and_two_modification_rounds(tmp_path):
     attempts = []
 
     async def align(*args):
-        return BriefTurn(brief=PptBrief(input_kind="topic", topic="test"))
+        return BriefTurn(brief=PptTaskSpec(topic="test"))
 
     def artifact(number):
         return SkillResult(
@@ -391,6 +392,7 @@ def test_retry_cancel_and_two_modification_rounds(tmp_path):
             generate_deck=generate,
             evaluate_deck=evaluate,
             modify_deck=modify,
+            plan_deck=plan_deck,
             rounds=2,
         )
         first = await run_rounds("test", **kwargs)

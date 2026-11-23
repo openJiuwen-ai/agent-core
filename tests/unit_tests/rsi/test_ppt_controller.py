@@ -6,12 +6,12 @@ import pytest
 from filelock import FileLock, Timeout
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt import cancel_task, confirm_brief, revise_brief
-from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.schema import PptBrief
+from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.brief import PptTaskSpec
 from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import current_budget
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import BriefTurn, report_from_review, run_rounds
-from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.index import commit_run
-from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.schema import ArtifactRecord, ExecutionReport, SkillResult
-from openjiuwen.rsi.artifact_rsi.ppt_opt.state import FlowConfig, load_task, write_json
+from openjiuwen.rsi.artifact_rsi.ppt_opt.versions import ArtifactRecord, ExecutionReport, SkillResult, commit_run
+from tests.unit_tests.rsi.ppt_plan_fixture import plan_deck
+from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import FlowConfig, load_task, write_json
 
 
 def artifact(number):
@@ -30,7 +30,7 @@ def callbacks(passes_at=1):
 
     async def align(text, root, model):
         seen.append("align")
-        return BriefTurn(brief=PptBrief(input_kind="topic", topic=text))
+        return BriefTurn(brief=PptTaskSpec(topic=text))
 
     async def generate(brief, root, model):
         seen.append("generate")
@@ -56,7 +56,13 @@ def callbacks(passes_at=1):
         seen.append("modify")
         return artifact(int(request_id.split("-")[-1]))
 
-    return dict(align_brief=align, generate_deck=generate, evaluate_deck=evaluate, modify_deck=modify), seen
+    return dict(
+        align_brief=align,
+        generate_deck=generate,
+        evaluate_deck=evaluate,
+        modify_deck=modify,
+        plan_deck=plan_deck,
+    ), seen
 
 
 def run(root, options, **kwargs):
@@ -288,7 +294,7 @@ def test_generation_timeout_is_not_reissued(tmp_path):
 
 
 def test_unknown_hard_constraint_cannot_complete(tmp_path):
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.optimizer.schema import HardConstraintResult
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import HardConstraintResult
 
     options, _ = callbacks(0)
     original = options["evaluate_deck"]

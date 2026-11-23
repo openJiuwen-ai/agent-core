@@ -7,12 +7,9 @@ import pytest
 from pptx import Presentation
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt import evaluation, flow
-from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.schema import PptBrief
+from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.brief import PptTaskSpec
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import artifact_visual
 from openjiuwen.rsi.artifact_rsi.ppt_opt.html_pages import export_deck, pages_directory
-from openjiuwen.rsi.artifact_rsi.ppt_opt.optimizer.plan import build_edit_plan
-from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter import execute
-from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.schema import EditPlan, SkillOutcome
 
 
 @pytest.fixture
@@ -40,30 +37,19 @@ def _css(pages: Path) -> None:
     )
 
 
-def _brief() -> PptBrief:
-    return PptBrief(input_kind="topic", topic="示例文稿", status="confirmed")
+def _brief() -> PptTaskSpec:
+    return PptTaskSpec(topic="示例文稿")
 
 
 @pytest.mark.asyncio
-async def test_default_export_visual_issues_and_edit_loop(tmp_path, monkeypatch, chromium) -> None:
-    async def author(call):
-        pages = Path(call.workspace) / "pages"
-        if call.operation == "generate":
-            _css(pages)
-            _page(pages, 1, "第一页")
-            _page(pages, 2, "第二页", extra='<p style="position:absolute;left:1930px">Off canvas</p>')
-        else:
-            _page(pages, 2, "第二页已修改")
-        return SkillOutcome()
-
-    def make_executor(model, *, html_only):
-        assert html_only
-        return author
-
-    monkeypatch.setattr(execute, "agent_executor", make_executor)
-    generated = await execute.generate(_brief(), workspace=tmp_path, request_id="generate", model=object())
-    assert generated.status == "success", generated
-    base = execute.resolve_artifact(tmp_path, generated.artifact.file_uri)
+async def test_exported_deck_reports_visual_issues(tmp_path, monkeypatch, chromium) -> None:
+    pages = tmp_path / "pages"
+    pages.mkdir()
+    _css(pages)
+    _page(pages, 1, "第一页")
+    _page(pages, 2, "第二页", extra='<p style="position:absolute;left:1930px">Off canvas</p>')
+    base = tmp_path / "deck.pptx"
+    await export_deck(pages, base)
     exported = Presentation(base)
     assert len(exported.slides) == 2
     assert any(shape.has_text_frame and "第一页" in shape.text for shape in exported.slides[0].shapes)
@@ -86,76 +72,12 @@ async def test_default_export_visual_issues_and_edit_loop(tmp_path, monkeypatch,
     assert not report.overall.ready_for_delivery
     assert any(issue.category == "spatial.overflow" and issue.affected_slides == [2] for issue in report.issues)
     assert any(issue.category == "spatial.visual" and issue.affected_slides == [2] for issue in report.issues)
-    plan = build_edit_plan(report).to_adapter_plan()
-    assert [edit.target.slide for edit in plan.edits] == [2]
-    assert "强调标题" in plan.edits[0].instruction
 
-    modified = await execute.modify(plan, base_pptx=base, workspace=tmp_path, request_id="modify", model=object())
-    assert modified.status == "success", modified
-    updated = execute.resolve_artifact(tmp_path, modified.artifact.file_uri)
-    assert updated != base
-    assert (pages_directory(updated) / "page-1.pptx.html").read_bytes() == (
-        pages_directory(base) / "page-1.pptx.html"
-    ).read_bytes()
-    assert any(shape.has_text_frame and "第二页已修改" in shape.text for shape in Presentation(updated).slides[1].shapes)
-
-    (pages_directory(updated) / "page-2.pptx.html").unlink()
-    incomplete = await flow._evaluate(updated, _brief(), "做文稿", tmp_path / "missing", "ppt-v1", "eval-2", "model")
+    kept = pages_directory(base)
+    (kept / "page-2.pptx.html").unlink()
+    incomplete = await flow._evaluate(base, _brief(), "做文稿", tmp_path / "missing", "ppt-v0", "eval-2", "model")
     assert incomplete.visual_coverage_complete is False
     assert not incomplete.coverage_complete and not incomplete.overall.ready_for_delivery
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("write_first", "unchanged"), [(False, "1、2"), (True, "2")])
-async def test_modify_rejects_targets_without_html_changes(tmp_path, monkeypatch, write_first, unchanged) -> None:
-    base = tmp_path / "base.pptx"
-    deck = Presentation()
-    for _ in range(2):
-        deck.slides.add_slide(deck.slide_layouts[6])
-    deck.save(base)
-    pages = pages_directory(base)
-    pages.mkdir(parents=True)
-    _page(pages, 1, "第一页")
-    _page(pages, 2, "第二页")
-
-    async def author(call):
-        if write_first:
-            _page(Path(call.workspace) / "pages", 1, "第一页已修改")
-        return SkillOutcome(summary="两页都已修改")
-
-    async def unexpected_export(*args, **kwargs):
-        pytest.fail("未写回的修改不应进入导出")
-
-    monkeypatch.setattr(execute, "agent_executor", lambda *args, **kw: author)
-    monkeypatch.setattr(execute, "export_deck", unexpected_export)
-    plan = EditPlan.model_validate({
-        "plan_id": "plan-test",
-        "optimization_scope": "local",
-        "edits": [
-            {"edit_id": f"edit-{number}", "target": {"slide": number}, "instruction": "修改标题"}
-            for number in (1, 2)
-        ],
-    })
-
-    result = await execute.modify(plan, base_pptx=base, workspace=tmp_path, request_id="no-write", model=object())
-
-    assert result.status == "failed" and result.artifact is None
-    assert f"第 {unchanged} 页" in result.execution.summary
-    assert "第一页已修改" not in (pages / "page-1.pptx.html").read_text(encoding="utf-8")
-    assert not list((tmp_path / "artifacts").glob("*.pptx"))
-
-
-@pytest.mark.asyncio
-async def test_default_generate_rejects_agent_owned_pptx(tmp_path, monkeypatch) -> None:
-    async def author(call):
-        path = Path(call.output_pptx)
-        Presentation().save(path)
-        return SkillOutcome(pptx_path=str(path))
-
-    monkeypatch.setattr(execute, "agent_executor", lambda *args, **kw: author)
-    result = await execute.generate(_brief(), workspace=tmp_path, request_id="direct", model=object())
-    assert result.status == "failed"
-    assert not list((tmp_path / "artifacts").glob("*.pptx"))
 
 
 @pytest.mark.asyncio

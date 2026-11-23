@@ -1,4 +1,0 @@
-interface:
-  display_name: "SVG 转可编辑 PPTX"
-  short_description: "将 SVG 原生转换为可编辑 PowerPoint 页面"
-  default_prompt: "使用 $svg2pptx 将此 SVG 转换为可编辑的 PPTX，并验证所有文字与形状均为原生对象。"
