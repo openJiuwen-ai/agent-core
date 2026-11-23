@@ -281,6 +281,7 @@ async def _run_html(
     async def produce(scratch: Path, converted: Path) -> tuple[SkillOutcome, int]:
         pages = scratch / "pages"
         protected: dict[Path, bytes] = {}
+        targets_before: dict[int, bytes] = {}
         if base is None:
             pages.mkdir()
         else:
@@ -289,8 +290,12 @@ async def _run_html(
             if set(page_files(original)) != expected or not set(planned or []) <= expected:
                 raise ValueError("基准 PPTX 缺少对应的 HTML 页面，或修改页码超出范围")
             shutil.copytree(original, pages)
-            targets = {pages / f"page-{number}.pptx.html" for number in planned or []}
-            protected = {path: path.read_bytes() for path in pages.rglob("*") if path.is_file() and path not in targets}
+            targets = {number: pages / f"page-{number}.pptx.html" for number in planned or []}
+            targets_before = {number: path.read_bytes() for number, path in targets.items()}
+            target_paths = set(targets.values())
+            protected = {
+                path: path.read_bytes() for path in pages.rglob("*") if path.is_file() and path not in target_paths
+            }
         call = ExecutionRequest(
             operation=operation,
             instruction=f"HTML 页面目录：{pages}\n{instruction}",
@@ -301,11 +306,17 @@ async def _run_html(
         if outcome.pptx_path or any(path.suffix.lower() == ".pptx" for path in scratch.rglob("*")):
             raise ValueError("Agent 只能提交 HTML 和静态资源，不能直接生成 PPTX")
         if base is not None:
-            if set(page_files(pages)) != expected:
+            current = page_files(pages)
+            if set(current) != expected:
                 raise ValueError("修改不得新增、移除或重排 HTML 页面")
             if any(not path.is_file() or path.read_bytes() != data for path, data in protected.items()):
                 raise ValueError("修改了未指定的 HTML 页面或原有资源；新资源必须另存")
-        count = await export_deck(pages, converted)
+            unchanged = [str(number) for number, before in targets_before.items() if current[number].read_bytes() == before]
+            if unchanged:
+                raise ValueError(f"目标页 HTML 未写回有效文件改动：第 {'、'.join(unchanged)} 页")
+        count = await export_deck(
+            pages, converted, baseline=pages_directory(base) if base is not None else None, compare_pages=planned or (),
+        )
         if _slide_numbers(converted) != list(range(1, count + 1)):
             raise ValueError("转换生成的 PPTX 页数与 HTML 不匹配")
         return outcome, count

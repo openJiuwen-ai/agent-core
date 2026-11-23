@@ -84,6 +84,7 @@ usage 缺失或中断后存在未完成记账时标记统计不完整，已知�
 默认生成和修改只让 Agent 编写 `artifacts/ppt-vN/pages/page-N.pptx.html` 对应的逐页源文件及本地资源。
 仓库适配器用 Chromium 和开源 `html-to-pptx` 导出同版本的 PPTX。首次使用前运行 `uv run playwright install chromium`。
 HTML 页面使用静态 CSS，不使用外链资源或脚本。文本可在 PowerPoint 中编辑，部分图形会以图片导出。
+默认修改要求每个目标页都写回 HTML，且 Chromium 渲染画面与上一版有可见差异；任一页不满足时不导出或登记新版本。
 需要沿用原生 PPTX 模板或母版时，默认 HTML 生成链路会报告不支持；单独编辑已有 PPTX 仍走原来的入口。
 
 默认评估从 PPTX 提取文字做内容和指令检查，并渲染同一版本的 HTML 做布局规则检查和视觉模型评估。

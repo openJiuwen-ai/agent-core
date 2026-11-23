@@ -109,7 +109,9 @@ def build_modify_instruction(
     ]
     if html_only:
         lines.extend((
-            "按技能正文修改逐页 HTML；不要直接生成 PPTX。",
+            "逐页把计划要求的改动写回指定的 page-N.pptx.html，再重新读取核对；只在回复中说明不算完成。",
+            "目标页渲染后应有与计划一致的可见变化；只改注释、空白或隐藏元素不算完成。",
+            "不要直接生成 PPTX。",
             "技能正文：",
             _MODIFY_SKILL.read_text(encoding="utf-8").strip(),
         ))

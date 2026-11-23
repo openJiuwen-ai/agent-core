@@ -2,6 +2,9 @@
 
 import mimetypes
 import re
+from collections.abc import Collection
+from contextlib import asynccontextmanager
+from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
@@ -64,7 +67,45 @@ def verify_render(source: Path, errors: list[str], slide_error: str) -> None:
         raise ValueError(f"{source.name}: {slide_error}")
 
 
-async def export_deck(directory: Path, output: Path) -> int:
+@asynccontextmanager
+async def _load_slide(browser, source: Path, directory: Path):
+    page = await browser.new_page(viewport=VIEWPORT, java_script_enabled=False)
+    errors: list[str] = []
+
+    async def serve(route):
+        response = local_resource(route.request.url, directory)
+        if response is None:
+            errors.append(route.request.url)
+            await route.abort()
+        else:
+            await route.fulfill(**response)
+
+    try:
+        await page.route("**/*", serve)
+        await page.goto(page_url(source, directory), wait_until="load")
+        await page.evaluate("document.fonts.ready")
+        verify_render(source, errors, await page.evaluate(CHECK_SLIDE))
+        yield page
+        verify_render(source, errors, "")
+    finally:
+        await page.close()
+
+
+async def _slide_pixels(page) -> bytes:
+    from PIL import Image
+
+    screenshot = await page.screenshot(clip={"x": 0, "y": 0, **VIEWPORT}, animations="disabled", scale="css")
+    with Image.open(BytesIO(screenshot)) as image:
+        return image.convert("RGB").tobytes()
+
+
+async def export_deck(
+    directory: Path,
+    output: Path,
+    *,
+    baseline: Path | None = None,
+    compare_pages: Collection[int] = (),
+) -> int:
     """Measure each static HTML page, then export one editable slide per page."""
     from html_to_pptx.converter import extract_from_page, render_pptx
     from playwright.async_api import async_playwright
@@ -75,36 +116,30 @@ async def export_deck(directory: Path, output: Path) -> int:
         raise ValueError("HTML 页必须从 page-1.pptx.html 开始连续编号且非空")
     if len(list(directory.glob("page-*.pptx.html"))) != len(files):
         raise ValueError("存在无效、空白或非规范命名的 HTML 页")
+    previous = page_files(baseline) if baseline is not None else {}
+    if not set(compare_pages) <= (files.keys() & previous.keys()):
+        raise ValueError("视觉差异检查缺少目标页对应的 HTML")
     measurements = []
+    unchanged = []
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         try:
             for number in numbers:
                 source = files[number]
-                page = await browser.new_page(viewport=VIEWPORT, java_script_enabled=False)
-                errors: list[str] = []
-
-                async def serve(route):
-                    response = local_resource(route.request.url, directory)
-                    if response is None:
-                        errors.append(route.request.url)
-                        await route.abort()
-                    else:
-                        await route.fulfill(**response)
-
-                try:
-                    await page.route("**/*", serve)
-                    await page.goto(page_url(source, directory), wait_until="load")
-                    await page.evaluate("document.fonts.ready")
-                    verify_render(source, errors, await page.evaluate(CHECK_SLIDE))
+                async with _load_slide(browser, source, directory) as page:
+                    if baseline is not None and number in compare_pages:
+                        async with _load_slide(browser, previous[number], baseline) as original:
+                            before = await _slide_pixels(original)
+                        if before == await _slide_pixels(page):
+                            unchanged.append(str(number))
+                            continue
                     extracted = await extract_from_page(page)
-                    verify_render(source, errors, "")
                     if len(extracted) != 1:
                         raise ValueError(f"{source.name}: expected one exported slide")
                     measurements.extend(extracted)
-                finally:
-                    await page.close()
         finally:
             await browser.close()
+    if unchanged:
+        raise ValueError(f"目标页 HTML 渲染画面仍与修改前相同：第 {'、'.join(unchanged)} 页")
     render_pptx(measurements).save(str(output))
     return len(numbers)

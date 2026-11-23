@@ -12,7 +12,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import artifact_visual
 from openjiuwen.rsi.artifact_rsi.ppt_opt.html_pages import export_deck, pages_directory
 from openjiuwen.rsi.artifact_rsi.ppt_opt.optimizer.plan import build_edit_plan
 from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter import execute
-from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.schema import SkillOutcome
+from openjiuwen.rsi.artifact_rsi.ppt_opt.skill_adapter.schema import EditPlan, SkillOutcome
 
 
 @pytest.fixture
@@ -106,6 +106,46 @@ async def test_default_export_visual_issues_and_edit_loop(tmp_path, monkeypatch,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("write_first", "unchanged"), [(False, "1、2"), (True, "2")])
+async def test_modify_rejects_targets_without_html_changes(tmp_path, monkeypatch, write_first, unchanged) -> None:
+    base = tmp_path / "base.pptx"
+    deck = Presentation()
+    for _ in range(2):
+        deck.slides.add_slide(deck.slide_layouts[6])
+    deck.save(base)
+    pages = pages_directory(base)
+    pages.mkdir(parents=True)
+    _page(pages, 1, "第一页")
+    _page(pages, 2, "第二页")
+
+    async def author(call):
+        if write_first:
+            _page(Path(call.workspace) / "pages", 1, "第一页已修改")
+        return SkillOutcome(summary="两页都已修改")
+
+    async def unexpected_export(*args, **kwargs):
+        pytest.fail("未写回的修改不应进入导出")
+
+    monkeypatch.setattr(execute, "agent_executor", lambda *args, **kw: author)
+    monkeypatch.setattr(execute, "export_deck", unexpected_export)
+    plan = EditPlan.model_validate({
+        "plan_id": "plan-test",
+        "optimization_scope": "local",
+        "edits": [
+            {"edit_id": f"edit-{number}", "target": {"slide": number}, "instruction": "修改标题"}
+            for number in (1, 2)
+        ],
+    })
+
+    result = await execute.modify(plan, base_pptx=base, workspace=tmp_path, request_id="no-write", model=object())
+
+    assert result.status == "failed" and result.artifact is None
+    assert f"第 {unchanged} 页" in result.execution.summary
+    assert "第一页已修改" not in (pages / "page-1.pptx.html").read_text(encoding="utf-8")
+    assert not list((tmp_path / "artifacts").glob("*.pptx"))
+
+
+@pytest.mark.asyncio
 async def test_default_generate_rejects_agent_owned_pptx(tmp_path, monkeypatch) -> None:
     async def author(call):
         path = Path(call.output_pptx)
@@ -116,6 +156,25 @@ async def test_default_generate_rejects_agent_owned_pptx(tmp_path, monkeypatch) 
     result = await execute.generate(_brief(), workspace=tmp_path, request_id="direct", model=object())
     assert result.status == "failed"
     assert not list((tmp_path / "artifacts").glob("*.pptx"))
+
+
+@pytest.mark.asyncio
+async def test_export_blocks_invisible_changes_on_target_slides(tmp_path, chromium) -> None:
+    baseline = tmp_path / "baseline"
+    baseline.mkdir()
+    revised = tmp_path / "revised"
+    revised.mkdir()
+    for pages in (baseline, revised):
+        _css(pages)
+        _page(pages, 1, "Original title")
+        _page(pages, 2, "Other title")
+    _page(revised, 1, "Original title", extra="<!-- Edited -->\n<p hidden>Edited</p>")
+    _page(revised, 2, "Visible change")
+
+    output = tmp_path / "out.pptx"
+    with pytest.raises(ValueError, match="渲染画面仍与修改前相同：第 1 页"):
+        await export_deck(revised, output, baseline=baseline, compare_pages=(1, 2))
+    assert not output.exists()
 
 
 @pytest.mark.asyncio
