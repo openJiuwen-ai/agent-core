@@ -8,6 +8,21 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.schema import PptBrief, TemplateBranch, load_json_object
 
 _FIELDS = set(PptBrief.model_fields) - {"status", "source_pptx"}
+_LIST_FIELDS = {"hard_requirements", "material_paths"}
+
+
+def _apply_option_update(data: dict[str, Any], key: str, value: Any) -> None:
+    """Merge one option update into the draft brief, normalizing model shape mistakes."""
+    if key in _LIST_FIELDS:
+        items = value if isinstance(value, list) else [value]
+        items = [str(item).strip() for item in items if str(item).strip()]
+        data[key] = list(dict.fromkeys([*(data.get(key) or []), *items]))
+        return
+    if isinstance(value, list):
+        # Models sometimes emit string fields as one-item arrays (e.g. visual_requirements).
+        data[key] = "；".join(str(item).strip() for item in value if str(item).strip())
+        return
+    data[key] = value
 
 
 class BriefChoice(BaseModel):
@@ -86,10 +101,7 @@ def answer_questions(workspace: str | Path, revision: int, answers: dict[str, st
             if option is None:
                 raise ValueError("选项无效，请刷新")
             for key, value in option.updates.items():
-                if key in {"hard_requirements", "material_paths"} and isinstance(value, list):
-                    data[key] = list(dict.fromkeys([*data.get(key, []), *value]))
-                else:
-                    data[key] = value
+                _apply_option_update(data, key, value)
         data.setdefault("input_kind", "topic")
         template_branch = data.get("template_branch")
         if isinstance(template_branch, str) and not template_branch.strip():

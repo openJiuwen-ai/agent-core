@@ -61,6 +61,28 @@ def test_exactly_three_choices_and_protected_fields():
         BriefQuestionnaire.model_validate(data)
 
 
+def test_answer_questions_coerces_string_field_lists(tmp_path):
+    """Models sometimes emit visual_requirements as a one-item list; coerce to str."""
+    pending = sheet().model_dump()
+    pending["questions"][0]["options"][1]["updates"] = {
+        "visual_requirements": ["庄重喜庆的红金配色"],
+        "hard_requirements": "仅调整排版",
+    }
+    write_json(tmp_path / "task.json", {
+        "status": "WAIT_USER",
+        "wait_reason": "brief_questions",
+        "brief_revision": 1,
+        "brief_draft": pending["brief"],
+        "brief_questions": pending["questions"],
+        "config": FlowConfig(brief_questionnaire_enabled=True).model_dump(),
+    })
+    result = answer_questions(tmp_path, 1, {"focus": "visual"})
+    assert result["wait_reason"] == "brief_confirmation"
+    brief = json.loads((tmp_path / "brief.json").read_text(encoding="utf-8"))
+    assert brief["visual_requirements"] == "庄重喜庆的红金配色"
+    assert brief["hard_requirements"] == ["仅调整排版"]
+
+
 @pytest.mark.parametrize(
     "branch, expected",
     [("", None), ("  ", None), ("fill", "fill"), ("unsupported", None)],

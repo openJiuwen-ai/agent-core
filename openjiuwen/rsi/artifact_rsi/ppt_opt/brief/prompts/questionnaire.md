@@ -16,7 +16,10 @@ slide_count（target/min/max）、素材路径 material_paths、输入方式 inp
 若主题缺失，必须提供主题方向问题。其他需求允许选择暂不指定。
 每题恰好三个互斥选项，使用中文；首项为推荐项，但不得擅自覆盖用户明确要求。
 每个选项包含稳定 id、中文 label、可选 description，以及选择后需要写入 Brief 的 updates。
-updates 仅能写上述 Brief 需求字段；硬性要求的 updates 使用字符串数组。
+updates 仅能写上述 Brief 需求字段。
+`hard_requirements`、`material_paths` 的 updates 必须是字符串数组；
+`topic`、`audience`、`presentation_purpose`、`visual_requirements`、`template_reason`、
+`input_kind`、`template_branch` 必须是字符串（不要写成数组）。
 若需求已充分明确，可以返回空 questions 数组，交由前端让用户继续到最终确认。
 
 示例（根据实际请求生成，不要照搬问题）：
