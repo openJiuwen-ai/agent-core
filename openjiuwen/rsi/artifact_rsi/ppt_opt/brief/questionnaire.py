@@ -9,6 +9,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.brief.schema import PptBrief, TemplateB
 
 _FIELDS = set(PptBrief.model_fields) - {"status", "source_pptx"}
 _LIST_FIELDS = {"hard_requirements", "material_paths"}
+_CUSTOM_PREFIX = "custom:"
 
 
 def _apply_option_update(data: dict[str, Any], key: str, value: Any) -> None:
@@ -23,6 +24,37 @@ def _apply_option_update(data: dict[str, Any], key: str, value: Any) -> None:
         data[key] = "；".join(str(item).strip() for item in value if str(item).strip())
         return
     data[key] = value
+
+
+def _preferred_update_key(question: "BriefQuestion") -> str:
+    """Pick the most common update field among choices for free-text custom answers."""
+    counts: dict[str, int] = {}
+    for option in question.options:
+        for key in option.updates:
+            counts[key] = counts.get(key, 0) + 1
+    if not counts:
+        return "hard_requirements"
+    return max(counts, key=lambda key: (counts[key], key == "hard_requirements", key))
+
+
+def _apply_custom_answer(data: dict[str, Any], question: "BriefQuestion", text: str) -> None:
+    """Map a free-text custom answer onto the question's primary brief field."""
+    key = _preferred_update_key(question)
+    if key == "slide_count":
+        digits = "".join(ch if ch.isdigit() else " " for ch in text).split()
+        numbers = [int(item) for item in digits if item.isdigit() and int(item) >= 1]
+        if len(numbers) >= 2:
+            low, high = min(numbers[0], numbers[1]), max(numbers[0], numbers[1])
+            data["slide_count"] = {"target": None, "min": low, "max": high}
+        elif numbers:
+            data["slide_count"] = {"target": numbers[0], "min": None, "max": None}
+        else:
+            _apply_option_update(data, "hard_requirements", [f"页数：{text}"])
+        return
+    if key in _LIST_FIELDS:
+        _apply_option_update(data, key, [text])
+        return
+    _apply_option_update(data, key, text)
 
 
 class BriefChoice(BaseModel):
@@ -79,9 +111,11 @@ async def collect_questions(requirement: str, workspace: Path, model: Any) -> Br
 
 
 def answer_questions(workspace: str | Path, revision: int, answers: dict[str, str]) -> dict:
-    """Apply saved option IDs and present a new brief; never start generation."""
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import _candidate
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.state import FlowConfig, load_task, task_lock
+    """Apply option IDs, confirm the brief, and advance to GENERATE (skip editable form)."""
+    import time
+
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import log_event
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.state import load_task, task_lock, transition, write_json
 
     root = Path(workspace)
     with task_lock(root):
@@ -97,7 +131,14 @@ def answer_questions(workspace: str | Path, revision: int, answers: dict[str, st
             raise ValueError("请确认全部问题")
         data = dict(sheet.brief)
         for question in sheet.questions:
-            option = next((item for item in question.options if item.id == answers[question.id]), None)
+            answer = str(answers[question.id] or "").strip()
+            if answer.startswith(_CUSTOM_PREFIX):
+                custom_text = answer[len(_CUSTOM_PREFIX):].strip()
+                if not custom_text:
+                    raise ValueError("自定义内容不能为空")
+                _apply_custom_answer(data, question, custom_text)
+                continue
+            option = next((item for item in question.options if item.id == answer), None)
             if option is None:
                 raise ValueError("选项无效，请刷新")
             for key, value in option.updates.items():
@@ -112,5 +153,26 @@ def answer_questions(workspace: str | Path, revision: int, answers: dict[str, st
             data.update(input_kind="topic", template_branch=None, template_reason="")
         brief = PptBrief.model_validate(data)
         task["brief_answers"] = dict(answers)
-        _candidate(root, task, brief, FlowConfig.model_validate(task["config"]))
+        task["brief_revision"] = int(task.get("brief_revision") or 0) + 1
+        payload = brief.model_dump()
+        write_json(root / "briefs" / f"revision-{task['brief_revision']}.json", payload)
+        write_json(root / "brief.json", payload)
+        task.update(
+            brief_confirmation={
+                "revision": task["brief_revision"],
+                "source": "questionnaire",
+                "at": time.time(),
+            },
+            wait_reason=None,
+            question="",
+            brief_deadline=None,
+        )
+        transition(root, task, "GENERATE", "问卷已确认，跳过 Brief 表单直接生成")
+        log_event(
+            "brief.confirmed",
+            "问卷选项已确认并写入 Brief",
+            revision=task["brief_revision"],
+            source="questionnaire",
+            brief=payload,
+        )
         return task

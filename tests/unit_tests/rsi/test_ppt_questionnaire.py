@@ -19,7 +19,7 @@ def sheet():
 
 
 @pytest.mark.asyncio
-async def test_questionnaire_then_editable_brief_requires_final_confirmation(tmp_path, monkeypatch):
+async def test_questionnaire_answers_confirm_brief_and_start_generate(tmp_path, monkeypatch):
     async def collect(*args):
         return sheet()
 
@@ -35,19 +35,13 @@ async def test_questionnaire_then_editable_brief_requires_final_confirmation(tmp
     with pytest.raises(ValueError):
         answer_questions(tmp_path, revision, {})
     updated = answer_questions(tmp_path, revision, {"focus": "visual"})
-    assert updated["status"] == "WAIT_USER" and updated["wait_reason"] == "brief_confirmation"
-    assert updated["brief_confirmation"] is None
+    assert updated["status"] == "GENERATE"
+    assert updated.get("wait_reason") in (None, "")
+    assert updated["brief_confirmation"]["source"] == "questionnaire"
     brief = json.loads((tmp_path / "brief.json").read_text(encoding="utf-8"))
     assert brief["hard_requirements"] == ["仅调整排版"]
     with pytest.raises(ValueError):
         answer_questions(tmp_path, revision, {"focus": "visual"})
-    # Even an expired deadline must not bypass final user confirmation.
-    task = load_task(tmp_path)
-    task["brief_deadline"] = 0
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.state import write_json
-    write_json(tmp_path / "task.json", task)
-    pending = await run_rounds("季度汇报", workspace=tmp_path)
-    assert pending.status == "WAIT_USER" and pending.artifact is None
 
 
 def test_exactly_three_choices_and_protected_fields():
@@ -59,6 +53,22 @@ def test_exactly_three_choices_and_protected_fields():
     data["questions"][0]["options"][0]["updates"] = {"status": "confirmed"}
     with pytest.raises(ValidationError):
         BriefQuestionnaire.model_validate(data)
+
+
+def test_answer_questions_accepts_custom_prefix(tmp_path):
+    pending = sheet().model_dump()
+    write_json(tmp_path / "task.json", {
+        "status": "WAIT_USER",
+        "wait_reason": "brief_questions",
+        "brief_revision": 1,
+        "brief_draft": pending["brief"],
+        "brief_questions": pending["questions"],
+        "config": FlowConfig(brief_questionnaire_enabled=True).model_dump(),
+    })
+    result = answer_questions(tmp_path, 1, {"focus": "custom:面向小学低年级"})
+    assert result["status"] == "GENERATE"
+    brief = json.loads((tmp_path / "brief.json").read_text(encoding="utf-8"))
+    assert brief["hard_requirements"] == ["面向小学低年级"]
 
 
 def test_answer_questions_coerces_string_field_lists(tmp_path):
@@ -77,7 +87,7 @@ def test_answer_questions_coerces_string_field_lists(tmp_path):
         "config": FlowConfig(brief_questionnaire_enabled=True).model_dump(),
     })
     result = answer_questions(tmp_path, 1, {"focus": "visual"})
-    assert result["wait_reason"] == "brief_confirmation"
+    assert result["status"] == "GENERATE"
     brief = json.loads((tmp_path / "brief.json").read_text(encoding="utf-8"))
     assert brief["visual_requirements"] == "庄重喜庆的红金配色"
     assert brief["hard_requirements"] == ["仅调整排版"]
@@ -108,9 +118,8 @@ def test_saved_questionnaire_template_strategy(tmp_path, branch, expected):
         return
 
     result = answer_questions(tmp_path, 1, {"focus": "visual"})
-    assert result["status"] == "WAIT_USER"
-    assert result["wait_reason"] == "brief_confirmation"
-    assert result["brief_confirmation"] is None
+    assert result["status"] == "GENERATE"
+    assert result["brief_confirmation"]["source"] == "questionnaire"
     brief = json.loads((tmp_path / "brief.json").read_text(encoding="utf-8"))
     assert brief["template_branch"] == expected
 
