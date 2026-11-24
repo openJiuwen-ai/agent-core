@@ -2,9 +2,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """One issue list carried across evaluation rounds.
 
-A finding keeps its id. The next evaluation decides the status: still present
-stays open, a resolved finding that returns is regressed, and an open finding
-that disappears is resolved. A repair note does not close an issue by itself.
+A finding keeps its id. The default evaluator supplies verified issue status.
+Untracked reports still use the original merge. Edit-agent claims are notes.
 """
 
 from __future__ import annotations
@@ -31,7 +30,11 @@ def update_issue_list(root: Path, report: EvaluationReport, *, turn: int) -> dic
         "turn": turn,
         "evaluation_id": report.evaluation_id,
         "artifact_id": report.artifact_id,
-        "issues": _merge(previous.get("issues") or [], [item.model_dump() for item in report.issues], turn),
+        "issues": (
+            _tracked_entries(previous.get("issues") or [], report, turn)
+            if report.tracking_version is not None
+            else _merge(previous.get("issues") or [], [item.model_dump() for item in report.issues], turn)
+        ),
         "hard_constraints": [item.model_dump() for item in report.hard_constraints if item.status == "fail"],
     }
     write_json(path, document)
@@ -58,6 +61,26 @@ def note_repair(root: Path, status_path: Path) -> dict[str, Any] | None:
             issue["repair_note"] = note
     write_json(path, document)
     return document
+
+
+def _tracked_entries(previous: list[dict[str, Any]], report: EvaluationReport, turn: int) -> list[dict[str, Any]]:
+    """Project the accepted ledger without recomputing issue status from absence."""
+    by_id = {item["issue_id"]: item for item in previous if isinstance(item, dict) and item.get("issue_id")}
+    entries = []
+    for issue in report.issues:
+        prior = by_id.get(issue.issue_id, {})
+        entry = {**prior, **issue.model_dump()}
+        entry["opened_at_turn"] = prior.get("opened_at_turn", turn)
+        if issue.status in _RESOLVED:
+            entry["resolved_at_turn"] = prior.get("resolved_at_turn") or turn
+            entry["persisted_turns"] = 0
+        else:
+            entry["resolved_at_turn"] = None
+            entry["persisted_turns"] = int(prior.get("persisted_turns") or 0) + (issue.change == "continued")
+            if issue.change in {"new", "reopened"}:
+                entry["persisted_turns"] = 0
+        entries.append(entry)
+    return entries
 
 
 def _merge(previous: list[dict[str, Any]], findings: list[dict[str, Any]], turn: int) -> list[dict[str, Any]]:

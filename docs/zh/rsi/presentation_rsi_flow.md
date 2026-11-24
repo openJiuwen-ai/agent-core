@@ -73,7 +73,7 @@ usage 缺失或中断后存在未完成记账时标记统计不完整，已知�
 
 `task.json` 保存配置、状态历史、确认凭据、预算摘要、版本和评估索引；
 `briefs/revision-N.json` 保存各版 Brief，`budget/calls/` 保存调用消耗。
-`rounds/N/` 保存原始 `review/report.json`、`visual_report.json`、`evaluation_report.json` 和需要修改时的 `edit_plan.json`。
+`rounds/N/` 保存正式 `evaluation_report.json` 和需要修改时的 `edit_plan.json`；原始 `review/report.json` 和 `visual_report.json` 保存在对应的候选评估目录。
 合并后的 `evaluation_report.json` 使用同一个 `issues` 列表保存内容、指令和视觉问题。
 
 再次调用同一目录时复用已提交结果，不重新生成整份 PPT。
@@ -89,6 +89,12 @@ HTML 页面使用静态 CSS，不使用外链资源或脚本。文本可在 Powe
 
 默认评估从 PPTX 提取文字做内容和指令检查，并渲染同一版本的 HTML 做布局规则检查和视觉模型评估。
 缺少页面、渲染失败或视觉模型未能给出有效结论时，标记评估覆盖不完整。视觉评估检查 HTML 的渲染结果，不检查 Office 的实际显示效果。
+
+默认评估先复核上一已接受版本的未关闭问题，再检查新问题。累计清单写入工作区 `issue_list.json`，
+并在 `rounds/N/issue_list.json` 保存本轮快照供 Edit Plan Agent 使用。已确认修复的条目标为 `resolved`，无法确认修复的仍为 `open`，复发沿用原 ID。
+布局和视觉按页复用，内容按检查项、输入和页范围复用；未完成的检查不会作为明确结论复用。
+候选版及其报告保存在 `rounds/N/trials/`；只有通过回归验收的版本才更新正式清单。
+可定位到目标页的回归先尝试逐页恢复并重新验收，其他情况保留此前已接受的版本。
 
 ## 流程日志
 

@@ -237,7 +237,8 @@ def review_pages(pages, output_dir, options=None, baseline=None):
 
 @public_boundary
 def review_run(
-    run_path: str | Path, output_dir: str | Path, options: dict | None = None, *, requirements: list[dict] | None = None
+    run_path: str | Path, output_dir: str | Path, options: dict | None = None, *,
+    requirements: list[dict] | None = None, baseline: dict | None = None,
 ) -> dict:
     run_path = Path(run_path).resolve()
     options = {**(options or {}), "source_run": run_path}
@@ -301,5 +302,5 @@ def review_run(
     if parsed_requirements is not None:
         from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.instruction.evaluator import review_with_instructions
 
-        return review_with_instructions(pages, run_path, output_dir, options, parsed_requirements)
-    return review_pages(pages, output_dir, options)
+        return review_with_instructions(pages, run_path, output_dir, options, parsed_requirements, baseline=baseline)
+    return review_pages(pages, output_dir, options, baseline=baseline)

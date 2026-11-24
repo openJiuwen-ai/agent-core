@@ -295,6 +295,15 @@ def _log_issues(report: dict[str, Any], *, report_path: str | Path | None = None
         "evaluation_id": report.get("evaluation_id"),
     }
     quality, instruction = report.get("issues") or [], report.get("instruction_issues") or []
+    tracked = {}
+    if report.get("tracking_version") is not None:
+        tracked = {
+            "open_issue_count": sum(item.get("status") == "open" for item in quality),
+            "resolved_issue_count": sum(item.get("status") == "resolved" for item in quality),
+            "new_issue_count": sum(item.get("change") == "new" for item in quality),
+            "reopened_issue_count": sum(item.get("change") == "reopened" for item in quality),
+            "newly_resolved_issue_count": sum(item.get("change") == "resolved" for item in quality),
+        }
     log_event(
         "issue_list",
         "检查问题清单",
@@ -303,6 +312,7 @@ def _log_issues(report: dict[str, Any], *, report_path: str | Path | None = None
         instruction_issue_count=len(instruction),
         coverage_complete=report.get("coverage_complete"),
         **common,
+        **tracked,
     )
     if report.get("coverage_complete") is False:
         log_event("check.coverage_incomplete", "评估覆盖不完整，详见检查报告", level="WARNING", **common)
@@ -337,6 +347,8 @@ def _log_issues(report: dict[str, Any], *, report_path: str | Path | None = None
                 or (evidence.get("description") if isinstance(evidence, dict) else evidence),
                 suggestion=issue.get("suggestion"),
                 blocking=issue.get("blocking"),
+                status=issue.get("status"),
+                change=issue.get("change"),
                 **common,
             )
 

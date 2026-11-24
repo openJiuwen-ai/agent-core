@@ -9,7 +9,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.visual import call_visual_re
 from openjiuwen.rsi.artifact_rsi.ppt_opt.html_pages import page_files, pages_directory
 
 
-def review_artifact_visual(pptx: Path, directory: Path, slide_count: int, model: str) -> dict:
+def capture_artifact(pptx: Path, directory: Path, slide_count: int) -> tuple[list, dict]:
     root = pages_directory(pptx)
     files = page_files(root)
     errors = {}
@@ -27,12 +27,21 @@ def review_artifact_visual(pptx: Path, directory: Path, slide_count: int, model:
     for number in sorted(set(files) - set(range(1, slide_count + 1))):
         errors[str(number)] = "HTML 没有对应的 PPTX 页面"
 
+    return snapshots, errors
+
+
+def review_artifact_visual(
+    pptx: Path, directory: Path, slide_count: int, model: str, *, captured=None, baseline=None,
+) -> dict:
+    snapshots, errors = captured if captured is not None else capture_artifact(pptx, directory, slide_count)
+    errors = dict(errors)
+
     def review(page):
         image = Path(page["png"])
         with get_client() as client:
             return call_visual_review(client, model, image, image, page["validity"])
 
-    result = spatial_route(snapshots, review, model) if snapshots else {"issues": [], "pages": {}}
+    result = spatial_route(snapshots, review, model, baseline) if snapshots else {"issues": [], "pages": {}}
     for number, page_result in result["pages"].items():
         for probe in page_result["probes"]:
             if probe["status"] not in {"passed", "failed"}:
@@ -41,4 +50,5 @@ def review_artifact_visual(pptx: Path, directory: Path, slide_count: int, model:
         "coverage_complete": bool(slide_count and not errors),
         "errors": errors,
         "issues": result["issues"],
+        "pages": result["pages"],
     }

@@ -8,7 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-IssueStatus = Literal["open", "planned", "fixed", "rejected", "regressed"]
+IssueStatus = Literal["open", "planned", "fixed", "rejected", "regressed", "resolved"]
 IssueSeverity = Literal["critical", "high", "medium", "low"]
 IssueScope = Literal["element", "slide", "section", "global"]
 ExecutionMode = Literal["modify_existing", "regenerate"]
@@ -63,6 +63,13 @@ class Issue(BaseModel):
     suggestion: str = ""
     status: IssueStatus = "open"
     confidence: float | None = Field(default=None, ge=0, le=1)
+    tracking_key: str = ""
+    source_probe: str = ""
+    confirmed: bool = True
+    verification: str = ""
+    verification_target: dict = Field(default_factory=dict)
+    resolved_in: str | None = None
+    change: Literal["new", "continued", "resolved", "reopened"] | None = None
 
     @field_validator("issue_id", "category", "description", "evidence", "impact", "suggestion")
     @classmethod
@@ -97,6 +104,9 @@ class EvaluationReport(BaseModel):
     visual_coverage_complete: bool | None = None
     score_is_measured: bool = True
     recommended_next_action: str = ""
+    tracking_version: int | None = None
+    native_reports: dict[str, str] = Field(default_factory=dict)
+    regression_slides: list[int] = Field(default_factory=list)
 
     @field_validator("evaluation_id", "artifact_id", "recommended_next_action")
     @classmethod

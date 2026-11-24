@@ -17,12 +17,17 @@ import time
 import zipfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.brief import PptTaskSpec, load_saved_brief
 from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import Budget, BudgetExceeded, budget_scope
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import digest
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.issue_tracking import (
+    TRACKING_VERSION, compare_regressions, finding_key, merge_issues, verify_open,
+)
 from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import bind_context, log_event, log_issues, task_entry
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import (
     EvaluationReport,
@@ -256,7 +261,7 @@ def _artifact(record):
 
 
 def _result(task, brief, question=""):
-    selected = task.get("best_artifact") or task.get("current_artifact")
+    selected = task.get("accepted_artifact") or task.get("best_artifact") or task.get("current_artifact")
     log_event(
         "flow.result",
         "本次调用结果",
@@ -433,14 +438,18 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, gene
         pptx = resolve_artifact(root, record["file_uri"])
         review_dir = root / "rounds" / str(task.get("review_offset", 0) + iteration + 1)
         report_path = review_dir / "evaluation_report.json"
-        report = (
-            EvaluationReport.model_validate_json(report_path.read_text(encoding="utf-8"))
-            if report_path.exists() else None
-        )
+        if evaluate is _evaluate:
+            record, report = await _tracked_round(root, task, brief, settings, budget, model, model_name, review_dir, record)
+            artifact_id = record["artifact_id"]
+            pptx = resolve_artifact(root, record["file_uri"])
+            bind_context(artifact_id=artifact_id)
+        else:
+            report = _read_round_report(report_path)
         if report is not None and report.artifact_id != artifact_id:
             raise ValueError("评估报告与当前版本不匹配")
-        if report is not None and (evaluate is not _evaluate or report.visual_coverage_complete is not None):
-            log_event("evaluation.reused", "复用已保存的评估报告", report_path=str(report_path))
+        if report is not None:
+            if evaluate is not _evaluate:
+                log_event("evaluation.reused", "复用已保存的评估报告", report_path=str(report_path))
             if task["status"] not in {"DECIDE", "PLAN"}:
                 transition(root, task, "RECOVERY", "复用已提交报告")
                 transition(root, task, "DECIDE")
@@ -485,6 +494,9 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, gene
         from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.issue_list import update_issue_list
 
         carried = update_issue_list(root, report, turn=iteration + 1)
+        if task.get("regression_feedback") or task.get("content_blocked_slides"):
+            carried = {**carried, "regression_feedback": task.get("regression_feedback", []),
+                       "layout_only_slides": task.get("content_blocked_slides", [])}
         write_json(review_dir / "issue_list.json", carried)
         write_json(root / "task.json", task)
         if (root / "cancel.json").exists():
@@ -517,6 +529,11 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, gene
             return _result(task, brief)
         write_json(review_dir / "edit_plan.json", plan.model_dump())
         task["pending_edit_plan_id"] = plan.plan_id
+        if evaluate is _evaluate:
+            targets = {item.target.slide for item in plan.edits}
+            task["pending_target_slides"] = (
+                [number for number, _ in _slide_texts(pptx)] if None in targets else sorted(targets)
+            )
         transition(root, task, "EXECUTE")
         task["inflight"] = "modify"
         write_json(root / "task.json", task)
@@ -553,8 +570,151 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, gene
 
         noted = note_repair(root, review_dir / "repair_status.json")
         if noted is not None:
-            write_json(review_dir / "issue_list.json", noted)
+            write_json(review_dir / "issue_list.json", {**carried, "issues": noted["issues"]})
         transition(root, task, "RENDER")
+
+
+def _read_round_report(path: Path) -> EvaluationReport | None:
+    try:
+        return EvaluationReport.model_validate_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _accepted_report(root: Path, task: dict, round_dir: Path, artifact_id: str) -> EvaluationReport | None:
+    saved = task.get("accepted_report_path")
+    if saved:
+        accepted = task.get("accepted_artifact") or {}
+        report = _read_round_report(root / saved)
+        if report is None or report.artifact_id != accepted.get("artifact_id"):
+            raise ValueError("无法读取已接受版本的评估基线，保留此前的问题清单")
+        return report
+    previous = (task.get("last_review") or {}).get("artifact", {}).get("artifact_id")
+    if previous:
+        prior_dir = round_dir if previous == artifact_id else round_dir.parent / str(int(round_dir.name) - 1)
+        report = _read_round_report(prior_dir / "evaluation_report.json")
+        if report and report.artifact_id == previous:
+            issue_path = root / "issue_list.json"
+            if report.tracking_version is None and issue_path.is_file():
+                legacy = json.loads(issue_path.read_text(encoding="utf-8"))
+                if legacy.get("evaluation_id") == report.evaluation_id:
+                    report.issues = [Issue.model_validate(item) for item in legacy.get("issues", [])]
+            task["accepted_artifact"] = task["last_review"]["artifact"]
+            return report
+    return None
+
+
+async def _tracked_round(root, task, brief, settings, budget, model, model_name, directory, candidate):
+    """Select an evaluated candidate before committing the official issue list."""
+    report_path = directory / "evaluation_report.json"
+    decision_path = directory / "selection.json"
+    if decision_path.is_file():
+        decision = json.loads(decision_path.read_text(encoding="utf-8"))
+        report = _read_round_report(root / decision["report"])
+        if report is None or report.artifact_id != decision["artifact"]["artifact_id"]:
+            raise ValueError("已保存的评估决策与报告不匹配")
+        return _apply_selection(root, task, report_path, decision, report)
+
+    candidate_id = candidate["artifact_id"]
+    baseline = _accepted_report(root, task, directory, candidate_id)
+    cache_location = task.get("last_trial_report")
+    cache = (_read_round_report(root / cache_location) if cache_location else None) or baseline
+
+    async def assess(artifact, prior_cache):
+        artifact_id = artifact["artifact_id"]
+        trial = directory / "trials" / artifact_id / "evaluation_report.json"
+        report = _read_round_report(trial)
+        if report and report.tracking_version == TRACKING_VERSION and report.artifact_id == artifact_id:
+            return report, trial
+        attempt = trial.parent / f"attempt-{uuid4().hex[:8]}"
+        report = await _call(
+            root, task, settings, budget, "EVALUATE", f"eval-{task['current_iteration']}-{artifact_id}",
+            partial(_evaluate, baseline=baseline, cache=prior_cache), resolve_artifact(root, artifact["file_uri"]),
+            brief, task["requirement"], attempt, artifact_id, f"eval-{artifact_id}-r{directory.name}", model_name, model,
+        )
+        write_json(trial, report.model_dump())
+        return report, trial
+
+    if task["status"] != "EVALUATE":
+        if task["status"] != "RENDER":
+            transition(root, task, "RECOVERY", "恢复评估")
+            transition(root, task, "RENDER")
+        transition(root, task, "EVALUATE")
+    result, trial = await assess(candidate, cache)
+    latest_trial = trial
+    accepted, accepted_report, accepted_trial = candidate, result, trial
+    blocked = set(task.get("content_blocked_slides", []))
+    feedback = []
+    base_artifact = task.get("accepted_artifact")
+    if baseline and base_artifact and candidate_id != baseline.artifact_id and (
+        not result.regression_check.passed or not result.coverage_complete
+    ):
+        feedback = list(result.regression_check.regressions) or ["候选版本评估覆盖不完整"]
+        rollback = set(result.regression_slides)
+        targets = set(task.get("pending_target_slides", []))
+        accepted, accepted_report = base_artifact, baseline
+        if result.coverage_complete and rollback and rollback < targets:
+            repaired = await _try_restore(root, budget, directory.name, candidate, base_artifact, sorted(rollback))
+            if repaired:
+                recheck, latest_trial = await assess(repaired, result)
+                if recheck.coverage_complete and recheck.regression_check.passed:
+                    accepted, accepted_report, accepted_trial = repaired, recheck, latest_trial
+                else:
+                    feedback.extend(recheck.regression_check.regressions or ["逐页回退后复验未通过"])
+        blocked.update(
+            issue.affected_slides[0] for issue in result.issues
+            if issue.confirmed and issue.change in {"new", "reopened"} and not issue.category.startswith("spatial.")
+            and len(issue.affected_slides) == 1 and issue.affected_slides[0] in rollback & targets
+        )
+        log_event("artifact.rollback", "候选版本未通过回归验收", candidate_id=candidate_id,
+                  selected_id=accepted["artifact_id"], restored_slides=sorted(rollback) if accepted != base_artifact else [],
+                  reasons=feedback)
+    if accepted_report is baseline:
+        accepted_report = baseline.model_copy(update={
+            "evaluation_id": f"eval-{baseline.artifact_id}-r{directory.name}",
+            "tracking_version": TRACKING_VERSION,
+            "issues": [issue.model_copy(update={"change": None}) for issue in baseline.issues],
+        })
+        accepted_trial = directory / "retained_report.json"
+        write_json(accepted_trial, accepted_report.model_dump())
+    decision = {
+        "artifact": accepted, "report": accepted_trial.relative_to(root).as_posix(),
+        "last_trial_report": latest_trial.relative_to(root).as_posix(),
+        "content_blocked_slides": sorted(blocked), "regression_feedback": feedback,
+    }
+    budget.check()
+    write_json(decision_path, decision)
+    return _apply_selection(root, task, report_path, decision, accepted_report)
+
+
+def _apply_selection(root, task, report_path, decision, report):
+    write_json(report_path, report.model_dump())
+    task.update(
+        current_artifact=decision["artifact"], accepted_artifact=decision["artifact"],
+        accepted_report_path=decision["report"], last_trial_report=decision["last_trial_report"],
+        content_blocked_slides=decision["content_blocked_slides"], regression_feedback=decision["regression_feedback"],
+    )
+    if task["status"] == "EVALUATE":
+        transition(root, task, "DECIDE")
+    return decision["artifact"], report
+
+
+async def _try_restore(root, budget, round_number, candidate, baseline, slides):
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.rollback import restore_html_pages
+
+    budget.check()
+    timing = budget.snapshot()
+    try:
+        return await asyncio.wait_for(
+            restore_html_pages(root, resolve_artifact(root, candidate["file_uri"]),
+                               resolve_artifact(root, baseline["file_uri"]), slides, f"flow-restore-{round_number}"),
+            timeout=max(0.001, timing["max_runtime_seconds"] - timing["used_runtime_seconds"]),
+        )
+    except BudgetExceeded:
+        raise
+    except Exception as exc:
+        log_event("artifact.rollback_fallback", "无法安全完成逐页回退，保留原版本", error=exc)
+        return None
 
 
 def _passed(report, settings):
@@ -572,10 +732,13 @@ def _passed(report, settings):
 
 def _record_review(task, record, report, settings):
     existing = task["versions"].get(report.artifact_id)
-    if existing and (report.visual_coverage_complete is None or existing.get("visual_coverage_complete") is not None):
+    if existing and (
+        report.tracking_version is None or existing.get("tracking_version") == report.tracking_version
+    ) and (report.visual_coverage_complete is None or existing.get("visual_coverage_complete") is not None):
         return
     issues = sorted(
         {
+            item.issue_id if report.tracking_version is not None else
             json.dumps([item.category, sorted(item.affected_slides), item.description], ensure_ascii=False)
             for item in report.issues
             if item.status in {"open", "regressed"}
@@ -591,6 +754,7 @@ def _record_review(task, record, report, settings):
         signature=signature,
         coverage_complete=report.coverage_complete,
         visual_coverage_complete=report.visual_coverage_complete,
+        tracking_version=report.tracking_version,
         qualified=_passed(report, settings),
         rank=[
             int(report.coverage_complete),
@@ -911,36 +1075,80 @@ async def _evaluate(
     evaluation_id: str,
     model_name: str,
     model: Any = None,
+    *,
+    baseline: EvaluationReport | None = None,
+    cache: EvaluationReport | None = None,
 ) -> EvaluationReport:
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import review_run
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.artifact_visual import review_artifact_visual
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.artifact_visual import capture_artifact, review_artifact_visual
 
     run_path = prepare_review_input(pptx, brief, requirement, review_dir / "input")
     requirements = requirements_from_brief(brief)
     review_model = resolve_model_name(model, model_name)
+    slide_texts = _slide_texts(pptx)
+    cache = cache or baseline
+    workspace = next((parent.parent for parent in review_dir.parents if parent.name == "rounds"), review_dir.parent)
     previous = _use_model_endpoint(model)
     try:
+        endpoint_hash = digest(os.getenv("OPENAI_BASE_URL", ""))
+        cached_content = _native_report(workspace, cache, "content")
+        cached_visual = _native_report(workspace, cache, "visual")
+        if cached_content.get("model") != review_model or cached_content.get("endpoint_hash") != endpoint_hash:
+            cached_content = {}
+        if cached_visual.get("model") != review_model or cached_visual.get("endpoint_hash") != endpoint_hash:
+            cached_visual = {}
+        prior_blueprint = _native_report(workspace, baseline, "blueprint")
+        fresh_blueprint = json.loads((run_path / "blueprint.json").read_text(encoding="utf-8"))
+        if prior_blueprint and [s["slide_id"] for s in prior_blueprint["slides"]] == [s["slide_id"] for s in fresh_blueprint["slides"]]:
+            write_json(run_path / "blueprint.json", prior_blueprint)
+        captured = await asyncio.to_thread(capture_artifact, pptx, review_dir / "visual", len(slide_texts))
+        checks = await asyncio.to_thread(
+            verify_open, baseline.issues if baseline else [], slide_texts, captured[0],
+            _source(brief, requirement), review_model, cached_visual,
+        )
+        write_json(review_dir / "issue_verification.json", checks)
+        kwargs = {"baseline": cached_content} if cached_content else {}
         raw = await asyncio.to_thread(
-            review_run,
-            run_path,
-            review_dir / "review",
-            {"model": review_model, "cache_enabled": False},
-            requirements=requirements or None,
+            review_run, run_path, review_dir / "review", {"model": review_model, "cache_enabled": True},
+            requirements=requirements or None, **kwargs,
         )
         visual = await asyncio.to_thread(
-            review_artifact_visual, pptx, review_dir / "visual", len(_slide_texts(pptx)), review_model
+            review_artifact_visual, pptx, review_dir / "visual", len(slide_texts), review_model,
+            captured=captured, baseline=cached_visual,
         )
     finally:
         _restore_endpoint(previous)
-    write_json(review_dir / "visual_report.json", visual)
+    visual_path = review_dir / "visual_report.json"
+    content_path = review_dir / "content_cache.json"
+    write_json(visual_path, {**visual, "model": review_model, "endpoint_hash": endpoint_hash, "report_path": str(visual_path)})
+    write_json(content_path, {**raw, "model": review_model, "endpoint_hash": endpoint_hash})
     if visual["issues"] and raw.get("quality_status", raw.get("status")) == "passed":
         raw = {**raw, "instruction_status": raw.get("instruction_status") or "passed", "quality_status": "failed"}
     report = report_from_review(raw, artifact_id, evaluation_id)
+    _add_verification_context(report.issues, raw.get("probes", []))
     report.visual_coverage_complete = visual["coverage_complete"]
     report.coverage_complete = report.coverage_complete and report.visual_coverage_complete
     visual_issues = [_quality_issue(item, index) for index, item in enumerate(visual["issues"], start=1)]
-    report.issues.extend(visual_issues)
-    if not report.visual_coverage_complete or visual_issues:
+    if not report.coverage_complete:
+        checks = {
+            key: ("uncertain", "本轮评估覆盖不完整，暂不关闭") if value[0] == "resolved" else value
+            for key, value in checks.items()
+        }
+    report.issues = merge_issues(baseline.issues if baseline else [], [*report.issues, *visual_issues], checks, evaluation_id)
+    report.tracking_version = TRACKING_VERSION
+    report.native_reports = {
+        "visual": str(visual_path.resolve()), "content": str(content_path.resolve()),
+        "blueprint": str((run_path / "blueprint.json").resolve()),
+    }
+    if baseline and baseline.coverage_complete and report.coverage_complete:
+        report.regression_check, report.regression_slides = compare_regressions(
+            baseline, report, _native_report(workspace, baseline, "visual"), visual,
+        )
+    unresolved = [issue for issue in report.issues if issue.status == "open"]
+    if unresolved and report.overall.presentation_quality == 100:
+        report.overall.presentation_quality = _status_score("failed")
+        report.overall.total_score = round(report.overall.instruction_following * 0.3 + report.overall.presentation_quality * 0.7, 1)
+    if not report.visual_coverage_complete or unresolved:
         report.overall.ready_for_delivery = False
         report.recommended_next_action = "failed" if report.coverage_complete else "incomplete"
     return report
@@ -1108,6 +1316,55 @@ def _status_score(status: str) -> float:
     return 0.0
 
 
+
+def _add_verification_context(issues: list[Issue], probes: list[dict]) -> None:
+    by_probe = {probe.get("probe_id"): probe.get("parts", [probe]) for probe in probes or []}
+    for issue in issues:
+        target = set(issue.affected_slides)
+        scopes = [part for part in by_probe.get(issue.source_probe, [])
+                  if target <= set(part.get("scope_slide_ids", []))]
+        if len(scopes) == 1:
+            issue.verification_target.update(
+                scope_slide_ids=scopes[0].get("scope_slide_ids", []),
+                requires_vision=scopes[0].get("requires_vision", False),
+            )
+
+def _native_report(root: Path, report: EvaluationReport | None, name: str) -> dict:
+    if report is None or not report.native_reports.get(name):
+        return {}
+    path = Path(report.native_reports[name]).resolve()
+    if not path.is_relative_to(root.resolve()):
+        return {}
+    try:
+        result = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(result, dict):
+            return {}
+        if name == "visual" and (not isinstance(result.get("pages"), dict) or any(
+            not isinstance(page, dict) or not {"probes", "validity", "review"} <= page.keys()
+            or not isinstance(page["probes"], list) or not isinstance(page["validity"], dict)
+            or not isinstance(page["review"], dict) or not page["probes"]
+            or any(not isinstance(probe, dict) or not isinstance(probe.get("issues"), list)
+                   or "status" not in probe for probe in page["probes"])
+            for page in result["pages"].values()
+        )):
+            return {}
+        if name == "content" and (not isinstance(result.get("probes"), list) or any(
+            not isinstance(probe, dict) or "probe_id" not in probe
+            or not isinstance(probe.get("parts", [probe]), list)
+            or any(not isinstance(part, dict) or not isinstance(part.get("issues"), list)
+                   for part in probe.get("parts", [probe]))
+            for probe in result["probes"]
+        )):
+            return {}
+        if name == "blueprint" and (not isinstance(result.get("slides"), list) or any(
+            not isinstance(slide, dict) or "slide_id" not in slide for slide in result["slides"]
+        )):
+            return {}
+        return result
+    except (ValueError, OSError):
+        return {}
+
+
 def _quality_issue(item: dict[str, Any], index: int) -> Issue:
     probe = str(item.get("probe_id") or "quality")
     evidence = item.get("evidence")
@@ -1119,6 +1376,12 @@ def _quality_issue(item: dict[str, Any], index: int) -> Issue:
     return Issue(
         issue_id=str(item.get("issue_id") or f"{probe}-{index}"),
         category=probe,
+        tracking_key=finding_key(item, probe, _slides(item)),
+        source_probe=probe,
+        confirmed=item.get("observation_status") != "unconfirmed",
+        verification_target={key: item[key] for key in ("selector", "kind", "fix_detail") if key in item}
+        | ({key: evidence[key] for key in ("object_refs", "source_refs", "observed_text") if key in evidence}
+           if isinstance(evidence, dict) else {}),
         severity=_SEVERITY.get(str(item.get("severity") or ""), "medium"),
         affected_slides=_slides(item),
         description=description,
@@ -1132,6 +1395,9 @@ def _instruction_issue(item: dict[str, Any]) -> Issue:
     return Issue(
         issue_id=str(item.get("issue_id") or item.get("requirement_id") or "instruction"),
         category=str(item.get("category") or "instruction"),
+        tracking_key=finding_key(item, "instruction", _slides(item), requirement=True),
+        source_probe="instruction",
+        verification_target={"requirement_id": item.get("requirement_id")},
         severity="high" if item.get("blocking") else "medium",
         scope="global" if not _slides(item) else "slide",
         affected_slides=_slides(item),

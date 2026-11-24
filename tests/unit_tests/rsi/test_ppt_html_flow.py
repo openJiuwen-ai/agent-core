@@ -1,5 +1,7 @@
 """Exercise the default HTML authoring, conversion, and visual feedback path."""
 
+import asyncio
+import json
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -9,6 +11,8 @@ from pptx import Presentation
 from openjiuwen.rsi.artifact_rsi.ppt_opt import evaluation, flow
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.brief import PptTaskSpec
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import artifact_visual
+from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.rollback import restore_html_pages
+from openjiuwen.rsi.artifact_rsi.ppt_opt.versions import resolve_artifact
 from openjiuwen.rsi.artifact_rsi.ppt_opt.html_pages import export_deck, pages_directory
 
 
@@ -43,12 +47,12 @@ def _brief() -> PptTaskSpec:
 
 @pytest.mark.asyncio
 async def test_exported_deck_reports_visual_issues(tmp_path, monkeypatch, chromium) -> None:
-    pages = tmp_path / "pages"
-    pages.mkdir()
+    base = tmp_path / "deck.pptx"
+    pages = pages_directory(base)
+    pages.mkdir(parents=True)
     _css(pages)
     _page(pages, 1, "第一页")
     _page(pages, 2, "第二页", extra='<p style="position:absolute;left:1930px">Off canvas</p>')
-    base = tmp_path / "deck.pptx"
     await export_deck(pages, base)
     exported = Presentation(base)
     assert len(exported.slides) == 2
@@ -57,7 +61,10 @@ async def test_exported_deck_reports_visual_issues(tmp_path, monkeypatch, chromi
     monkeypatch.setattr(evaluation, "review_run", lambda *args, **kw: {"status": "passed", "coverage_complete": True})
     monkeypatch.setattr(artifact_visual, "get_client", nullcontext)
 
+    reviewed_slides = []
+
     def visual_review(client, model, original, current, validity):
+        reviewed_slides.append(current.name)
         assert original == current and current.is_file()
         if current.name == "slide_01.png":
             return {"verdict": "pass", "valid": True, "issues": []}
@@ -72,6 +79,25 @@ async def test_exported_deck_reports_visual_issues(tmp_path, monkeypatch, chromi
     assert not report.overall.ready_for_delivery
     assert any(issue.category == "spatial.overflow" and issue.affected_slides == [2] for issue in report.issues)
     assert any(issue.category == "spatial.visual" and issue.affected_slides == [2] for issue in report.issues)
+
+    updated = tmp_path / "updated.pptx"
+    revised = pages_directory(updated)
+    revised.mkdir(parents=True)
+    _css(revised)
+    _page(revised, 1, "第一页")
+    _page(revised, 2, "第二页已修改")
+    await export_deck(revised, updated)
+    previously_reviewed = json.loads(Path(report.native_reports["visual"]).read_text(encoding="utf-8"))
+    reviewed_slides.clear()
+    next_visual = await asyncio.to_thread(
+        artifact_visual.review_artifact_visual, updated, tmp_path / "next-visual", 2, "model", baseline=previously_reviewed,
+    )
+    assert reviewed_slides == ["slide_02.png"]
+    assert {probe["execution"] for probe in next_visual["pages"]["1"]["probes"]} == {"reused"}
+    restored = await restore_html_pages(tmp_path, updated, base, [2], "restore-2")
+    restored_file = resolve_artifact(tmp_path, restored["file_uri"])
+    assert (pages_directory(restored_file) / "page-2.pptx.html").read_bytes() == (pages / "page-2.pptx.html").read_bytes()
+    assert await restore_html_pages(tmp_path, updated, base, [2], "restore-2") == restored
 
     kept = pages_directory(base)
     (kept / "page-2.pptx.html").unlink()

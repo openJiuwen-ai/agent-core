@@ -202,7 +202,7 @@ def evaluate_for_quality(requirements, pages, directory, options, source_run=Non
     )
 
 
-def review_with_instructions(pages, run_path, output_dir, options, requirements):
+def review_with_instructions(pages, run_path, output_dir, options, requirements, *, baseline=None):
     """Evaluate both dimensions against one shared immutable input snapshot."""
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import review_pages
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.instruction.reporting import combine_reports
@@ -223,7 +223,9 @@ def review_with_instructions(pages, run_path, output_dir, options, requirements)
             "options": {key: str(value) if isinstance(value, Path) else value for key, value in options.items()},
         },
     )
-    quality = review_pages(shared_pages, directory / "native_content", {**options, "source_run": frozen_run})
+    quality = review_pages(
+        shared_pages, directory / "native_content", {**options, "source_run": frozen_run}, baseline=baseline
+    )
     # Reuse valid rendered caches if content evaluation produced them.
     request_file = directory / "native_content/request.json"
     if request_file.is_file():
