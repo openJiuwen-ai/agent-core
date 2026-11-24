@@ -25,8 +25,9 @@ from uuid import uuid4
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.brief import PptTaskSpec, load_saved_brief
 from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import Budget, BudgetExceeded, budget_scope
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import digest
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import grade
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.issue_tracking import (
-    TRACKING_VERSION, compare_regressions, finding_key, merge_issues, verify_open,
+    TRACKING_VERSION, compare_regressions, deduplicate_probe_issues, finding_key, merge_issues, verify_open,
 )
 from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import bind_context, log_event, log_issues, task_entry
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import (
@@ -501,7 +502,7 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, gene
             "评估报告已保存",
             report_path=str(report_path),
             coverage_complete=report.coverage_complete,
-            ready_for_delivery=report.overall.ready_for_delivery,
+            ready_for_delivery=report.delivery_ready,
         )
         log_issues(report.model_dump(), report_path=report_path)
         _record_review(task, record, report, settings)
@@ -633,17 +634,29 @@ async def _tracked_round(root, task, brief, settings, budget, model, model_name,
     baseline = _accepted_report(root, task, directory, candidate_id)
     cache_location = task.get("last_trial_report")
     cache = (_read_round_report(root / cache_location) if cache_location else None) or baseline
+    revision = task.get("brief_revision", 0)
+    probe_path = root / grade.probe_location(revision)
 
     async def assess(artifact, prior_cache):
         artifact_id = artifact["artifact_id"]
         trial = directory / "trials" / artifact_id / "evaluation_report.json"
         report = _read_round_report(trial)
-        if report and report.tracking_version == TRACKING_VERSION and report.artifact_id == artifact_id:
+        scoring_identity = grade.scoring_identity(grade.probe_hash(probe_path))
+        if (
+            report and report.tracking_version == TRACKING_VERSION and report.artifact_id == artifact_id
+            and report.ppt_bench and report.ppt_bench.status == "complete"
+            and scoring_identity and report.scoring_identity == scoring_identity
+            and getattr(report.ppt_bench, "deduplication_status", None) != "failed"
+        ):
             return report, trial
         attempt = trial.parent / f"attempt-{uuid4().hex[:8]}"
         report = await _call(
             root, task, settings, budget, "EVALUATE", f"eval-{task['current_iteration']}-{artifact_id}",
-            partial(_evaluate, baseline=baseline, cache=prior_cache), resolve_artifact(root, artifact["file_uri"]),
+            partial(
+                _evaluate, baseline=baseline, cache=prior_cache, workspace=root, brief_revision=revision,
+                quality_target=settings.quality_target if settings else None,
+            ),
+            resolve_artifact(root, artifact["file_uri"]),
             brief, task["requirement"], attempt, artifact_id, f"eval-{artifact_id}-r{directory.name}", model_name, model,
         )
         write_json(trial, report.model_dump())
@@ -683,7 +696,11 @@ async def _tracked_round(root, task, brief, settings, budget, model, model_name,
         log_event("artifact.rollback", "候选版本未通过回归验收", candidate_id=candidate_id,
                   selected_id=accepted["artifact_id"], restored_slides=sorted(rollback) if accepted != base_artifact else [],
                   reasons=feedback)
-    if accepted_report is baseline:
+    if accepted_report is baseline and result.ppt_bench and (
+        not baseline.ppt_bench or baseline.scoring_identity != result.scoring_identity
+    ):
+        accepted_report, accepted_trial = await assess(accepted, baseline)
+    elif accepted_report is baseline:
         accepted_report = baseline.model_copy(update={
             "evaluation_id": f"eval-{baseline.artifact_id}-r{directory.name}",
             "tracking_version": TRACKING_VERSION,
@@ -732,23 +749,28 @@ async def _try_restore(root, budget, round_number, candidate, baseline, slides):
 
 
 def _passed(report, settings):
+    score = report.comparison_score
     return (
         report.coverage_complete
-        and report.overall.ready_for_delivery
+        and report.delivery_ready
         and report.regression_check.passed
         and all(item.status == "pass" for item in report.hard_constraints)
         and not any(
             item.status in {"open", "regressed"} and item.severity in {"critical", "high"} for item in report.issues
         )
-        and report.overall.total_score >= settings.quality_target
+        and score is not None
+        and score >= settings.quality_target
     )
 
 
 def _record_review(task, record, report, settings):
     existing = task["versions"].get(report.artifact_id)
+    scoring_sha256 = report.scoring_identity
     if existing and (
         report.tracking_version is None or existing.get("tracking_version") == report.tracking_version
-    ) and (report.visual_coverage_complete is None or existing.get("visual_coverage_complete") is not None):
+    ) and (report.visual_coverage_complete is None or existing.get("visual_coverage_complete") is not None) and (
+        _scoring_sha256(existing) == scoring_sha256 and existing.get("score_is_measured") == report.score_is_measured
+    ):
         return
     issues = sorted(
         {
@@ -760,29 +782,35 @@ def _record_review(task, record, report, settings):
     )
     hard = [item.requirement_id for item in report.hard_constraints if item.status != "pass"]
     signature = sorted(issues + [f"hard:{item}" for item in hard])
+    score = report.comparison_score
+    measured = report.score_is_measured and score is not None
+    qualified = _passed(report, settings)
     entry = dict(
         artifact=record,
         evaluation_id=report.evaluation_id,
-        score=report.overall.total_score,
-        score_is_measured=report.score_is_measured,
+        score=score,
+        score_is_measured=measured,
+        scoring_sha256=scoring_sha256,
         signature=signature,
         coverage_complete=report.coverage_complete,
         visual_coverage_complete=report.visual_coverage_complete,
         tracking_version=report.tracking_version,
-        qualified=_passed(report, settings),
+        qualified=qualified,
         rank=[
             int(report.coverage_complete),
             int(not hard and report.regression_check.passed),
-            int(_passed(report, settings)),
-            report.overall.total_score if report.score_is_measured else -len(signature),
+            int(qualified),
+            score if measured else -len(signature),
             -len(signature),
         ],
     )
     previous = task.get("last_review")
-    if previous and not existing and report.coverage_complete and previous["coverage_complete"]:
+    if previous and previous.get("evaluation_id") != entry["evaluation_id"] and (
+        report.coverage_complete and previous["coverage_complete"]
+    ):
         gain = (
             entry["score"] - previous["score"] >= settings.minimum_improvement
-            if report.score_is_measured and previous["score_is_measured"]
+            if _comparable_scores(entry, previous)
             else set(signature) < set(previous["signature"])
         )
         task["low_gain_rounds"] = 0 if gain else task["low_gain_rounds"] + 1
@@ -792,7 +820,8 @@ def _record_review(task, record, report, settings):
     if report.visual_coverage_complete is not None and best and not task["versions"][best].get("visual_coverage_complete"):
         best = None
         task.update(best_artifact_id=None, best_artifact=None)
-    if report.coverage_complete and (best is None or entry["rank"] > task["versions"][best]["rank"]):
+    if report.coverage_complete and (best is None or best == report.artifact_id
+                                     or _better_review(entry, task["versions"][best])):
         task.update(best_artifact_id=report.artifact_id, best_artifact=record)
         log_event(
             "artifact.best_updated",
@@ -801,6 +830,25 @@ def _record_review(task, record, report, settings):
             artifact_id=report.artifact_id,
             qualified=entry["qualified"],
         )
+
+
+def _scoring_sha256(review):
+    return review.get("scoring_sha256", review.get("rubric_sha256"))
+
+
+def _comparable_scores(first, second):
+    return (
+        first["score_is_measured"] and second["score_is_measured"]
+        and _scoring_sha256(first) == _scoring_sha256(second)
+    )
+
+
+def _better_review(candidate, current):
+    if _comparable_scores(candidate, current) or not (_scoring_sha256(candidate) or _scoring_sha256(current)):
+        return candidate["rank"] > current["rank"]
+    return (*candidate["rank"][:2], -len(candidate["signature"])) > (
+        *current["rank"][:2], -len(current["signature"]),
+    )
 
 
 def prepare_review_input(pptx: Path, brief: PptTaskSpec, requirement: str, run_path: Path) -> Path:
@@ -1092,6 +1140,9 @@ async def _evaluate(
     *,
     baseline: EvaluationReport | None = None,
     cache: EvaluationReport | None = None,
+    workspace: Path | None = None,
+    brief_revision: int = 0,
+    quality_target: float | None = None,
 ) -> EvaluationReport:
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import review_run
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.artifact_visual import capture_artifact, review_artifact_visual
@@ -1101,7 +1152,9 @@ async def _evaluate(
     review_model = resolve_model_name(model, model_name)
     slide_texts = _slide_texts(pptx)
     cache = cache or baseline
-    workspace = next((parent.parent for parent in review_dir.parents if parent.name == "rounds"), review_dir.parent)
+    workspace = workspace or next(
+        (parent.parent for parent in review_dir.parents if parent.name == "rounds"), review_dir.parent
+    )
     previous = _use_model_endpoint(model)
     try:
         endpoint_hash = digest(os.getenv("OPENAI_BASE_URL", ""))
@@ -1130,25 +1183,41 @@ async def _evaluate(
             review_artifact_visual, pptx, review_dir / "visual", len(slide_texts), review_model,
             captured=captured, baseline=cached_visual,
         )
+        review = raw
+        if visual["issues"] and raw.get("quality_status", raw.get("status")) == "passed":
+            review = {**raw, "instruction_status": raw.get("instruction_status") or "passed", "quality_status": "failed"}
+        report = report_from_review(review, artifact_id, evaluation_id)
+        _add_verification_context(report.issues, raw.get("probes", []))
+        visual_issues = [_quality_issue(item, index) for index, item in enumerate(visual["issues"], start=1)]
+        grading = await asyncio.to_thread(
+            grade.grade_deck, workspace, brief_revision, {"requirement": requirement, "brief": brief.model_dump(mode="json")},
+            slide_texts, captured, review_model, fixed_records=raw.get("probes", []),
+        )
+        previous_issues = baseline.issues if baseline else []
+        findings, dedup_status, dedup_error = await asyncio.to_thread(
+            deduplicate_probe_issues, [*report.issues, *visual_issues], grading.issues, previous_issues, review_model,
+        )
+        grading.report.deduplication_status = dedup_status
+        grading.report.deduplication_error = dedup_error
     finally:
         _restore_endpoint(previous)
     visual_path = review_dir / "visual_report.json"
     content_path = review_dir / "content_cache.json"
     write_json(visual_path, {**visual, "model": review_model, "endpoint_hash": endpoint_hash, "report_path": str(visual_path)})
     write_json(content_path, {**raw, "model": review_model, "endpoint_hash": endpoint_hash})
-    if visual["issues"] and raw.get("quality_status", raw.get("status")) == "passed":
-        raw = {**raw, "instruction_status": raw.get("instruction_status") or "passed", "quality_status": "failed"}
-    report = report_from_review(raw, artifact_id, evaluation_id)
-    _add_verification_context(report.issues, raw.get("probes", []))
+    ready = report.delivery_ready
+    report.overall = grading.scores
+    report.total_score = grading.total_score
+    report.ppt_bench = grading.report
+    report.score_is_measured = grading.total_score is not None
     report.visual_coverage_complete = visual["coverage_complete"]
-    report.coverage_complete = report.coverage_complete and report.visual_coverage_complete
-    visual_issues = [_quality_issue(item, index) for index, item in enumerate(visual["issues"], start=1)]
+    report.coverage_complete = report.coverage_complete and report.visual_coverage_complete and report.score_is_measured
     if not report.coverage_complete:
         checks = {
             key: ("uncertain", "本轮评估覆盖不完整，暂不关闭") if value[0] == "resolved" else value
             for key, value in checks.items()
         }
-    report.issues = merge_issues(baseline.issues if baseline else [], [*report.issues, *visual_issues], checks, evaluation_id)
+    report.issues = merge_issues(previous_issues, findings, checks, evaluation_id)
     report.tracking_version = TRACKING_VERSION
     report.native_reports = {
         "visual": str(visual_path.resolve()), "content": str(content_path.resolve()),
@@ -1159,11 +1228,12 @@ async def _evaluate(
             baseline, report, _native_report(workspace, baseline, "visual"), visual,
         )
     unresolved = [issue for issue in report.issues if issue.status == "open"]
-    if unresolved and report.overall.presentation_quality == 100:
-        report.overall.presentation_quality = _status_score("failed")
-        report.overall.total_score = round(report.overall.instruction_following * 0.3 + report.overall.presentation_quality * 0.7, 1)
-    if not report.visual_coverage_complete or unresolved:
-        report.overall.ready_for_delivery = False
+    report.ready_for_delivery = bool(
+        ready and report.coverage_complete and report.regression_check.passed and not unresolved
+        and all(item.status == "pass" for item in report.hard_constraints)
+        and (quality_target is None or grading.total_score is not None and grading.total_score >= quality_target)
+    )
+    if not report.ready_for_delivery:
         report.recommended_next_action = "failed" if report.coverage_complete else "incomplete"
     return report
 

@@ -256,6 +256,7 @@ CLAUDE.local.md
 
 images/
 *.txt
+!/openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/third_party/PPTBench-LICENSE.txt
 *.bin
 *.sqlite3
 tests/system_tests/config_llm_local.yaml

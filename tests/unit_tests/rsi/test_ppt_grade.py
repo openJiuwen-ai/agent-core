@@ -1,0 +1,219 @@
+"""Dynamic probe scores, CDE aggregation, and issue deduplication."""
+
+import json
+from contextlib import nullcontext
+from pathlib import Path
+
+import pytest
+
+from openjiuwen.rsi.artifact_rsi.ppt_opt import flow
+from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import Budget
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import grade, issue_tracking
+from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import FlowConfig, write_json
+from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import EvaluationReport, Issue
+from tests.unit_tests.rsi.ppt_grade_fixture import GradeJudge, fixed_records
+
+
+def _grade(workspace: Path, revision=1, *, omit_slide=False, fixed=None):
+    image = workspace / "mock.png"
+    image.write_bytes(b"mock PNG")
+    available = [1] if omit_slide else [1, 2]
+    snapshots = [{"slide_id": number, "png": str(image)} for number in available]
+    return grade.grade_deck(
+        workspace, revision, {"requirement": "Summarize KPIs", "brief": {"topic": "KPIs"}},
+        [(1, "Title"), (2, "KPI cards")], (snapshots, {}), "model",
+        fixed_records=fixed_records() if fixed is None else fixed,
+    )
+
+
+def _report(result, artifact_id="v1"):
+    return EvaluationReport(
+        artifact_id=artifact_id, evaluation_id=f"eval-{artifact_id}", overall=result.scores,
+        total_score=result.total_score, ready_for_delivery=result.total_score is not None,
+        ppt_bench=result.report, tracking_version=issue_tracking.TRACKING_VERSION,
+        score_is_measured=result.total_score is not None, coverage_complete=result.total_score is not None,
+        issues=result.issues,
+    )
+
+
+def test_equal_probe_scores_and_saved_definitions(tmp_path, monkeypatch):
+    judge = GradeJudge(monkeypatch, failures=[("PPT01", 2), ("PPT05", 2)])
+    fixed = fixed_records(failed=["C01", "D03", "E04"])
+    first = _grade(tmp_path, fixed=fixed)
+    assert first.scores.comprehensiveness == 5
+    assert first.scores.layout_aesthetics == 0
+    assert first.scores.fixed_probes == 8
+    assert first.report.dynamic.model_dump() == {"passed": 5, "total": 7}
+    assert first.report.fixed.model_dump() == {"passed": 12, "total": 15}
+    assert first.total_score == pytest.approx(100 * 17 / 22)
+    layout = next(item for item in first.report.probes if item.probe_id == "PPT05")
+    assert [item.status for item in layout.parts] == ["passed", "failed"]
+    assert layout.affected_slides == [2] and "slide 2" in layout.evidence
+    assert first.issues[1].verification_target["requires_vision"]
+
+    path = tmp_path / "briefs/revision-1.probes.json"
+    assert first.report.probe_sha256 == grade.probe_hash(path)
+    assert _grade(tmp_path, fixed=fixed).report.scoring_sha256 == first.report.scoring_sha256
+    assert _grade(tmp_path, 2, fixed=fixed).report.scoring_sha256 != first.report.scoring_sha256
+    assert judge.calls.count("generate") == 2
+
+    serialized = _report(first).model_dump()
+    assert set(serialized["overall"]) == {*grade.DIMENSIONS, "fixed_probes"}
+    assert EvaluationReport.model_validate(serialized).model_dump() == serialized
+
+
+def test_incomplete_groups_preserve_other_results(tmp_path, monkeypatch):
+    GradeJudge(monkeypatch, omit="PPT04")
+    fixed = fixed_records(missing=["C01"])
+    result = _grade(tmp_path, omit_slide=True, fixed=fixed)
+    assert result.total_score is None
+    assert result.scores.comprehensiveness == 10
+    assert result.scores.readability is None
+    assert result.scores.layout_aesthetics is None
+    assert result.scores.fixed_probes is None
+    assert result.report.fixed.total == 15
+    assert not flow._passed(_report(result), FlowConfig(quality_target=0))
+
+
+def test_fixed_probe_counts_all_required_parts_once(tmp_path, monkeypatch):
+    GradeJudge(monkeypatch)
+    fixed = fixed_records()
+    fixed[0].update(status="failed", parts=[
+        {"status": "passed", "scope_slide_ids": [1]},
+        {"status": "failed", "scope_slide_ids": [2],
+         "issues": [{"evidence": {"description": "Missing a key chart"}}]},
+    ])
+    result = _grade(tmp_path, fixed=fixed)
+    assert result.total_score == pytest.approx(100 * 21 / 22)
+    assert result.report.probes[7].reason == "Missing a key chart"
+    fixed[0]["parts"][0]["status"] = "skipped"
+    result = _grade(tmp_path, fixed=fixed)
+    assert result.total_score is None and result.scores.fixed_probes is None
+
+
+def test_corrupt_probe_file_is_preserved(tmp_path, monkeypatch):
+    judge = GradeJudge(monkeypatch)
+    path = tmp_path / grade.probe_location(1)
+    path.parent.mkdir()
+    path.write_text("{invalid", encoding="utf-8")
+    result = _grade(tmp_path)
+    assert result.total_score is None and "dynamic" in result.report.errors
+    assert result.scores.fixed_probes == 10
+    assert not judge.calls and path.read_text(encoding="utf-8") == "{invalid"
+
+
+def _issue(source, key, description, pages=(2,)):
+    return Issue(
+        issue_id=key, tracking_key=key, source_probe=source, category="quality", severity="low",
+        description=description, evidence=f"Evidence: {description}", affected_slides=list(pages),
+    )
+
+
+def _dedup_reply(monkeypatch, groups):
+    monkeypatch.setattr(issue_tracking, "get_client", nullcontext)
+    inputs = []
+
+    def call(client, model, prompt, content, **kwargs):
+        inputs.append(json.loads(content))
+        return (json.dumps({"groups": groups}),)
+
+    monkeypatch.setattr(issue_tracking, "call_llm", call)
+    return inputs
+
+
+def test_llm_links_native_and_dynamic_findings_to_historical_id(monkeypatch):
+    native = _issue("D03", "native", "Incorrect KPI label")
+    dynamic = _issue("PPT05", "dynamic", "Label for revenue actually says profit")
+    other = _issue("PPT06", "other", "Chart overlaps the heading")
+    old = dynamic.model_copy(update={"status": "resolved", "issue_id": "prior-id"})
+    inputs = _dedup_reply(monkeypatch, [["current:0", "current:1", "previous:0"]])
+    issues, status, error = issue_tracking.deduplicate_probe_issues([native], [dynamic, other], [old], "model")
+    assert len(inputs) == 1 and len(inputs[0]) == 4
+    assert status == "completed" and not error
+    merged = issue_tracking.merge_issues([old], issues, {}, "eval-2")
+    assert len(merged) == 2
+    assert merged[0].issue_id == "prior-id" and merged[0].change == "reopened"
+    assert merged[0].source_probes == ["D03", "PPT05"]
+    assert merged[0].supporting_evidence == [dynamic.evidence]
+    assert merged[1].description == other.description
+    followup = issue_tracking.merge_issues(merged, [native], {}, "eval-3")
+    assert len(followup) == 2 and followup[0].issue_id == "prior-id"
+
+
+@pytest.mark.parametrize("groups", [[["current:0", "unknown"]], [["current:0", "current:0"]]])
+def test_invalid_llm_groups_keep_all_findings(monkeypatch, groups):
+    native = _issue("D03", "native", "Incorrect KPI label")
+    dynamic = _issue("PPT05", "dynamic", "Label for revenue actually says profit")
+    _dedup_reply(monkeypatch, groups)
+    issues, status, error = issue_tracking.deduplicate_probe_issues([native], [dynamic], [], "model")
+    assert issues == [native, dynamic] and status == "failed" and error
+
+
+def test_llm_reconciles_duplicates_from_an_earlier_round(monkeypatch):
+    native = _issue("D03", "native", "Incorrect KPI label")
+    dynamic = _issue("PPT05", "dynamic", "Label for revenue actually says profit")
+    _dedup_reply(monkeypatch, [["current:0", "current:1", "previous:0", "previous:1"]])
+    prior = [native, dynamic]
+    issues, status, _ = issue_tracking.deduplicate_probe_issues([native], [dynamic], prior, "model")
+    assert status == "completed"
+    merged = issue_tracking.merge_issues(prior, issues, {}, "eval-2")
+    assert [(item.issue_id, item.change) for item in merged] == [("native", "continued")]
+    assert merged[0].tracking_aliases == ["dynamic"]
+
+
+def test_old_report_and_new_score_ordering(tmp_path, monkeypatch):
+    legacy = flow.report_from_review({"status": "passed"}, "v0", "eval-v0")
+    assert EvaluationReport.model_validate(legacy.model_dump()).comparison_score == 100
+    old_six = EvaluationReport(
+        artifact_id="v0", evaluation_id="eval-v0", overall=dict.fromkeys(grade.DIMENSIONS, 8),
+        total_score=80, ready_for_delivery=True, ppt_bench={
+            "status": "complete", "rubric_version": "1", "rubric_path": "old.json", "rubric_sha256": "old",
+        },
+    )
+    assert "fixed_probes" not in old_six.model_dump()["overall"]
+    assert old_six.scoring_identity == "old"
+
+    GradeJudge(monkeypatch)
+    result = _grade(tmp_path)
+    task = {"versions": {}, "low_gain_rounds": 0}
+    settings = FlowConfig(quality_target=85, minimum_improvement=2)
+    first = _report(result, "v1").model_copy(update={"total_score": 84})
+    second = _report(result, "v2").model_copy(update={"total_score": 87})
+    flow._record_review(task, {"artifact_id": "v1"}, first, settings)
+    flow._record_review(task, {"artifact_id": "v2"}, second, settings)
+    assert not task["versions"]["v1"]["qualified"] and task["versions"]["v2"]["qualified"]
+    assert task["best_artifact_id"] == "v2" and task["low_gain_rounds"] == 0
+    revised = _report(_grade(tmp_path, 2), "v3")
+    flow._record_review(task, {"artifact_id": "v3"}, revised, settings)
+    assert task["best_artifact_id"] == "v2" and task["low_gain_rounds"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale", [False, True])
+async def test_candidate_report_reuse_checks_probe_identity(tmp_path, monkeypatch, stale):
+    GradeJudge(monkeypatch)
+    result = _grade(tmp_path)
+    candidate = {"artifact_id": "v1", "file_uri": "artifact://v1"}
+    task = {"status": "EVALUATE", "brief_revision": 1, "current_iteration": 0, "requirement": "KPIs"}
+    directory = tmp_path / "rounds/1"
+    saved = _report(result)
+    if stale:
+        saved.ppt_bench = saved.ppt_bench.model_copy(update={"scoring_sha256": "stale"})
+    write_json(directory / "trials/v1/evaluation_report.json", saved.model_dump())
+    monkeypatch.setattr(flow, "resolve_artifact", lambda *_: tmp_path / "v1.pptx")
+    calls = []
+
+    async def assess(root, task, settings, budget, stage, key, callback, *args):
+        calls.append(callback.keywords["brief_revision"])
+        return _report(result)
+
+    monkeypatch.setattr(flow, "_call", assess)
+    budget = Budget(tmp_path / "budget")
+    budget.initialize(None, 60)
+    selected, report = await flow._tracked_round(
+        tmp_path, task, None, FlowConfig(), budget, None, "model", directory, candidate,
+    )
+    assert calls == ([1] if stale else [])
+    assert selected == candidate and report.scoring_identity == result.report.scoring_sha256
+    persisted = json.loads((directory / "evaluation_report.json").read_text(encoding="utf-8"))
+    assert set(persisted["overall"]) == {*grade.DIMENSIONS, "fixed_probes"}

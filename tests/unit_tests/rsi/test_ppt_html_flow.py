@@ -14,6 +14,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import artifact_visual
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.rollback import restore_html_pages
 from openjiuwen.rsi.artifact_rsi.ppt_opt.versions import resolve_artifact
 from openjiuwen.rsi.artifact_rsi.ppt_opt.html_pages import export_deck, pages_directory
+from tests.unit_tests.rsi.ppt_grade_fixture import GradeJudge, fixed_records
 
 
 @pytest.fixture
@@ -58,8 +59,11 @@ async def test_exported_deck_reports_visual_issues(tmp_path, monkeypatch, chromi
     assert len(exported.slides) == 2
     assert any(shape.has_text_frame and "第一页" in shape.text for shape in exported.slides[0].shapes)
 
-    monkeypatch.setattr(evaluation, "review_run", lambda *args, **kw: {"status": "passed", "coverage_complete": True})
+    monkeypatch.setattr(evaluation, "review_run", lambda *args, **kw: {
+        "status": "passed", "coverage_complete": True, "probes": fixed_records(),
+    })
     monkeypatch.setattr(artifact_visual, "get_client", nullcontext)
+    grader = GradeJudge(monkeypatch)
 
     reviewed_slides = []
 
@@ -76,7 +80,9 @@ async def test_exported_deck_reports_visual_issues(tmp_path, monkeypatch, chromi
     monkeypatch.setattr(artifact_visual, "call_visual_review", visual_review)
     report = await flow._evaluate(base, _brief(), "做文稿", tmp_path / "round", "ppt-v0", "eval-1", "model")
     assert report.visual_coverage_complete is True
-    assert not report.overall.ready_for_delivery
+    assert not report.ready_for_delivery
+    assert report.total_score == 100
+    assert grader.calls == ["generate", "text", 1, 2]
     assert any(issue.category == "spatial.overflow" and issue.affected_slides == [2] for issue in report.issues)
     assert any(issue.category == "spatial.visual" and issue.affected_slides == [2] for issue in report.issues)
 
@@ -103,7 +109,10 @@ async def test_exported_deck_reports_visual_issues(tmp_path, monkeypatch, chromi
     (kept / "page-2.pptx.html").unlink()
     incomplete = await flow._evaluate(base, _brief(), "做文稿", tmp_path / "missing", "ppt-v0", "eval-2", "model")
     assert incomplete.visual_coverage_complete is False
-    assert not incomplete.coverage_complete and not incomplete.overall.ready_for_delivery
+    assert not incomplete.coverage_complete and not incomplete.ready_for_delivery
+    assert incomplete.total_score is None
+    assert incomplete.overall.layout_aesthetics is None
+    assert grader.calls == ["generate", "text", 1, 2, "text", 1]
 
 
 @pytest.mark.asyncio

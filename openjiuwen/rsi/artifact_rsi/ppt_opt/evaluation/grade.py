@@ -1,0 +1,337 @@
+# coding: utf-8
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Generate task-specific PPT probes and combine their results with fixed CDE probes."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Annotated, Literal
+
+from filelock import FileLock
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import BudgetExceeded
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import digest
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import DEFAULT_PROBES
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.model_client import call_llm, get_client
+from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import write_json
+from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import (
+    GradeScores, Issue, ProbeGradeReport, ProbeJudgment, ProbeTally, ScoredProbe,
+)
+
+VERSION = 1
+TEXT_DIMENSIONS = ("comprehensiveness", "insight", "instruction_following", "readability")
+VISUAL_DIMENSIONS = ("layout_aesthetics", "visual_text_consistency")
+DIMENSIONS = TEXT_DIMENSIONS + VISUAL_DIMENSIONS
+FIXED_DIMENSION = "fixed_probes"
+PROMPTS = Path(__file__).parent / "_source" / "prompts" / "probes"
+VISUAL_RUBRIC = Path(__file__).with_name("grade_visual_rubric.json")
+_Nonempty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class ProbeDefinition(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dimension: str
+    scope: Literal["slide", "deck"]
+    focus: _Nonempty
+    pass_if: _Nonempty
+    fail_if: _Nonempty
+    evidence_required: _Nonempty
+
+
+class ProbeSet(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version: Literal[1]
+    brief_revision: int
+    probes: dict[str, ProbeDefinition] = Field(min_length=len(DIMENSIONS))
+
+
+@dataclass(frozen=True)
+class GradeResult:
+    scores: GradeScores
+    total_score: float | None
+    report: ProbeGradeReport
+    issues: list[Issue]
+
+
+def probe_location(revision: int) -> Path:
+    return Path("briefs") / f"revision-{revision}.probes.json"
+
+
+def probe_hash(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def scoring_identity(file_hash: str | None) -> str | None:
+    if not file_hash:
+        return None
+    templates = [path for path in PROMPTS.glob("*.md") if path.name.split("_")[0] in DEFAULT_PROBES]
+    templates.extend((PROMPTS / "_shared").glob("*.md"))
+    templates.append(PROMPTS / "probe_registry.json")
+    return digest(["probe_pass_rate", VERSION, file_hash, DEFAULT_PROBES,
+                   {path.relative_to(PROMPTS).as_posix(): probe_hash(path) for path in templates}])
+
+
+def _judge(model: str, prompt: str, content: str | list) -> dict:
+    with get_client() as client:
+        raw, *_ = call_llm(client, model, prompt, content)
+    raw = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    result = json.loads(raw)
+    if not isinstance(result, dict):
+        raise ValueError("Expected a JSON object")
+    return result
+
+
+def _validate_definitions(probes: dict[str, ProbeDefinition]) -> None:
+    counts = Counter(item.dimension for item in probes.values())
+    if set(counts) != set(DIMENSIONS) or any(count > 8 for count in counts.values()):
+        raise ValueError("Expect one to eight probes in each of the six dimensions")
+    for number, (probe_id, probe) in enumerate(probes.items(), 1):
+        if probe_id != f"PPT{number:02d}":
+            raise ValueError("Invalid dynamic probe ID or order")
+        if probe.dimension in VISUAL_DIMENSIONS and probe.scope != "slide":
+            raise ValueError("Visual probes require slide scope")
+    focuses = {" ".join(item.focus.casefold().split()) for item in probes.values()}
+    if len(focuses) != len(probes):
+        raise ValueError("Probe focuses must be distinct")
+
+
+def _load_probes(path: Path, revision: int, task_input: dict, model: str) -> tuple[ProbeSet, str]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(path.with_suffix(".lock")), timeout=120):
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            references = json.loads(VISUAL_RUBRIC.read_text(encoding="utf-8"))
+            for dimension in references:
+                dimension.pop("dimension_weight")
+                for criterion in dimension["criterions"]:
+                    criterion.pop("weight")
+            generated = _judge(
+                model, (PROMPTS / "_shared" / "dynamic_generation.md").read_text(encoding="utf-8"),
+                json.dumps({**task_input, "visual_reference": references}, ensure_ascii=False),
+            )
+            definitions = generated.get("probes")
+            if not isinstance(definitions, list) or not 6 <= len(definitions) <= 48:
+                raise ValueError("Invalid dynamic probe array")
+            probe_set = ProbeSet(version=VERSION, brief_revision=revision, probes={
+                f"PPT{number:02d}": ProbeDefinition.model_validate(item)
+                for number, item in enumerate(definitions, 1)
+            })
+            _validate_definitions(probe_set.probes)
+            write_json(path, probe_set.model_dump())
+            data = path.read_bytes()
+    probe_set = ProbeSet.model_validate_json(data)
+    if probe_set.brief_revision != revision:
+        raise ValueError("Saved probe set belongs to a different Brief revision")
+    _validate_definitions(probe_set.probes)
+    return probe_set, hashlib.sha256(data).hexdigest()
+
+
+def _page_ids(value: object, allowed: set[int]) -> list[int]:
+    if not isinstance(value, list) or any(type(number) is not int or number not in allowed for number in value):
+        raise ValueError("Evidence must use in-scope slide IDs")
+    return sorted(set(value))
+
+
+def _required(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Missing judgment reason or observed evidence")
+    return value.strip()
+
+
+def _finding(probe_id: str, definition: ProbeDefinition, judgment: ProbeJudgment, row: dict) -> Issue:
+    anchor = _required(row.get("anchor"))
+    key = digest([definition.dimension, definition.focus, judgment.affected_slides, " ".join(anchor.casefold().split())])
+    return Issue(
+        issue_id=f"probe-{key[:16]}",
+        category="instruction" if definition.dimension == "instruction_following" else "quality",
+        severity=row.get("severity"), scope="slide" if judgment.affected_slides else "global",
+        affected_slides=judgment.affected_slides, description=judgment.reason, evidence=judgment.evidence,
+        impact=row.get("impact", ""), suggestion=row.get("suggestion", ""),
+        confidence=row.get("confidence"), tracking_key=key, source_probe=probe_id,
+        verification_target={"requires_vision": definition.dimension in VISUAL_DIMENSIONS},
+    )
+
+
+def _assess(
+    model: str, prompt: str, task_input: dict, definitions: dict[str, ProbeDefinition],
+    slides: dict[int, str], image: Path | None = None,
+) -> tuple[dict[str, ProbeJudgment], list[Issue]]:
+    payload = json.dumps({
+        **task_input, "probes": {key: item.model_dump() for key, item in definitions.items()}, "slides": slides,
+    }, ensure_ascii=False)
+    content = payload
+    if image is not None:
+        encoded = base64.b64encode(image.read_bytes()).decode("ascii")
+        content = [
+            {"type": "text", "text": payload},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
+        ]
+    rows = _judge(model, prompt, content).get("results")
+    if not isinstance(rows, list):
+        raise ValueError("Missing probe results array")
+    by_id = defaultdict(list)
+    for row in rows:
+        if isinstance(row, dict) and isinstance(row.get("probe_id"), str):
+            by_id[row["probe_id"]].append(row)
+    results, issues = {}, []
+    for key, definition in definitions.items():
+        try:
+            if len(by_id[key]) != 1:
+                raise ValueError("Expected exactly one judgment for the probe")
+            row = by_id[key][0]
+            pages = _page_ids(row.get("affected_slides"), set(slides))
+            if definition.scope == "slide" and not pages:
+                raise ValueError("Missing slide ID for slide probe")
+            result = ProbeJudgment(
+                status=row.get("status"), reason=_required(row.get("reason")), affected_slides=pages,
+                evidence=_required(row.get("evidence")) if row.get("status") != "incomplete" else "",
+            )
+            if result.status == "failed":
+                issues.append(_finding(key, definition, result, row))
+            results[key] = result
+        except ValueError as error:
+            results[key] = ProbeJudgment(status="incomplete", reason=str(error), affected_slides=list(slides))
+    return results, issues
+
+
+def _aggregate(key: str, dimension: str, parts: list[ProbeJudgment]) -> ScoredProbe:
+    statuses = {part.status for part in parts}
+    status = "incomplete" if not statuses or "incomplete" in statuses else "failed" if "failed" in statuses else "passed"
+    relevant = [part for part in parts if part.status == status]
+    return ScoredProbe(
+        probe_id=key, dimension=dimension, status=status, parts=parts,
+        reason="\n".join(part.reason for part in relevant) or "No judgment available",
+        evidence="\n".join(part.evidence for part in relevant if part.evidence),
+        affected_slides=sorted({number for part in relevant for number in part.affected_slides}),
+    )
+
+
+def _fixed_part(record: dict) -> ProbeJudgment:
+    raw_status = record.get("status")
+    issues = record.get("issues", [])
+    evidence = []
+    for issue in issues:
+        value = issue.get("evidence") or issue.get("description") or ""
+        if isinstance(value, dict):
+            value = value.get("description", "")
+        if isinstance(value, str) and value.strip():
+            evidence.append(value.strip())
+    return ProbeJudgment(
+        status=raw_status if raw_status in {"passed", "failed"} else "incomplete",
+        reason=record.get("reason") or "\n".join(evidence) or (
+            "CDE probe found no violation in the checked scope" if raw_status == "passed"
+            else "CDE probe reported a violation" if raw_status == "failed" else "No valid CDE judgment"
+        ),
+        evidence="\n".join(evidence), affected_slides=record.get("scope_slide_ids") or [],
+    )
+
+
+def _fixed_records(records: list[dict], slide_ids: set[int]) -> list[ScoredProbe]:
+    by_id = defaultdict(list)
+    for record in records:
+        by_id[record.get("probe_id")].append(record)
+    results = []
+    for key in DEFAULT_PROBES:
+        matches = by_id[key]
+        if len(matches) != 1:
+            parts = [ProbeJudgment(status="incomplete", reason="Expected exactly one CDE probe record")]
+        else:
+            record = matches[0]
+            parts = [_fixed_part(part) for part in (record.get("parts") or [record])]
+            checked = {number for part in parts for number in part.affected_slides}
+            if checked != slide_ids:
+                parts.append(ProbeJudgment(
+                    status="incomplete", reason="CDE probe scope does not match the assessed deck",
+                    affected_slides=sorted(slide_ids - checked),
+                ))
+            if record.get("parts") and record.get("status") not in {"passed", "failed"}:
+                parts.append(_fixed_part(record))
+        results.append(_aggregate(key, FIXED_DIMENSION, parts))
+    return results
+
+
+def _score(probes: list[ScoredProbe], scale: int) -> float | None:
+    if not probes or any(item.status == "incomplete" for item in probes):
+        return None
+    return round(sum(item.status == "passed" for item in probes) * scale / len(probes), 6)
+
+
+def grade_deck(
+    workspace: Path, revision: int, task_input: dict, slide_texts: list[tuple[int, str]],
+    captured: tuple[list, dict], model: str, *, fixed_records: list[dict],
+) -> GradeResult:
+    relative_path = probe_location(revision)
+    errors, issues = {}, []
+    dynamic = []
+    file_hash = None
+    try:
+        probe_set, file_hash = _load_probes(workspace / relative_path, revision, task_input, model)
+        prompt = (PROMPTS / "_shared" / "dynamic_judgment.md").read_text(encoding="utf-8")
+    except BudgetExceeded:
+        raise
+    except Exception as error:
+        errors["dynamic"] = f"{type(error).__name__}: {error}"
+    else:
+        slides = dict(slide_texts)
+        snapshots, capture_errors = captured
+        images = {page["slide_id"]: Path(page["png"]) for page in snapshots}
+        deck = {key: item for key, item in probe_set.probes.items() if item.scope == "deck"}
+        page = {key: item for key, item in probe_set.probes.items() if item.scope == "slide"}
+        text = {key: item for key, item in page.items() if item.dimension in TEXT_DIMENSIONS}
+        visual = {key: item for key, item in page.items() if item.dimension in VISUAL_DIMENSIONS}
+        observations = defaultdict(list)
+
+        def assess(definitions, texts, image=None, missing=""):
+            if not definitions:
+                return
+            try:
+                if missing:
+                    raise ValueError(missing)
+                results, findings = _assess(model, prompt, task_input, definitions, texts, image)
+            except BudgetExceeded:
+                raise
+            except Exception as error:
+                results = {key: ProbeJudgment(
+                    status="incomplete", reason=f"{type(error).__name__}: {error}", affected_slides=list(texts),
+                ) for key in definitions}
+                findings = []
+            issues.extend(findings)
+            for key, result in results.items():
+                observations[key].append(result)
+
+        assess(deck, slides, missing="" if slides else "No PPT slides available")
+        for number, label in sorted(slides.items()):
+            texts = {number: label}
+            if number in images and str(number) not in capture_errors:
+                assess(page, texts, images[number])
+            else:
+                assess(text, texts)
+                assess(visual, texts, missing=capture_errors.get(str(number)) or "No slide render is available")
+        dynamic = [
+            _aggregate(key, item.dimension, observations[key]) for key, item in probe_set.probes.items()
+        ]
+    fixed = _fixed_records(fixed_records, {number for number, _ in slide_texts})
+    combined = [*dynamic, *fixed]
+    total = _score(combined, 100) if dynamic and not errors else None
+    dimensions = {key: _score([item for item in combined if item.dimension == key], 10)
+                  for key in (*DIMENSIONS, FIXED_DIMENSION)}
+    report = ProbeGradeReport(
+        status="complete" if total is not None else "incomplete",
+        probe_file=relative_path.as_posix(), probe_sha256=file_hash, scoring_sha256=scoring_identity(file_hash),
+        dynamic=ProbeTally(passed=sum(item.status == "passed" for item in dynamic), total=len(dynamic)),
+        fixed=ProbeTally(passed=sum(item.status == "passed" for item in fixed), total=len(fixed)),
+        probes=combined, errors=errors,
+    )
+    return GradeResult(GradeScores.model_validate(dimensions), total, report, issues)

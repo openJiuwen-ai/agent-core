@@ -14,6 +14,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.brief import PptTaskSpec
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import EvaluationReport, Issue, RegressionCheck
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.issue_list import update_issue_list
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import write_json
+from tests.unit_tests.rsi.ppt_grade_fixture import GradeJudge, fixed_records
 
 
 def _issue(label, description=None):
@@ -88,7 +89,10 @@ async def test_default_evaluator_verifies_before_discovery_and_uses_native_basel
     order = []
     monkeypatch.setenv("OPENAI_BASE_URL", "https://example.invalid")
     monkeypatch.setattr(flow, "_slide_texts", lambda pptx: [(1, "Changed title")])
-    monkeypatch.setattr(artifact_visual, "capture_artifact", lambda *args: ([], {}))
+    png = tmp_path / "slide.png"
+    png.write_bytes(b"mock render")
+    monkeypatch.setattr(artifact_visual, "capture_artifact", lambda *args: ([{"slide_id": 1, "png": str(png)}], {}))
+    GradeJudge(monkeypatch)
 
     def verify(*args):
         order.append("verify")
@@ -98,7 +102,7 @@ async def test_default_evaluator_verifies_before_discovery_and_uses_native_basel
         order.append("discover")
         assert kwargs["baseline"]["probes"] == []
         assert "Stable" in (source / "blueprint.json").read_text(encoding="utf-8")
-        return {"status": "passed", "probes": []}
+        return {"status": "passed", "probes": fixed_records(slides=[1])}
 
     def vision(*args, **kwargs):
         assert kwargs["baseline"]["pages"] == {}
@@ -111,7 +115,7 @@ async def test_default_evaluator_verifies_before_discovery_and_uses_native_basel
     monkeypatch.setattr(flow, "requirements_from_brief", lambda brief: [])
     report = await flow._evaluate(Path("deck.pptx"), brief, "Topic", tmp_path / "current", "ppt-v1", "r2", "model", baseline=baseline)
     assert order == ["verify", "discover"]
-    assert report.issues[0].status == "resolved" and report.overall.ready_for_delivery
+    assert report.issues[0].status == "resolved" and report.ready_for_delivery
 
 
 @pytest.mark.asyncio
