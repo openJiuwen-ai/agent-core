@@ -943,43 +943,64 @@ async def _content_stage(root: Path, task: dict, model: Any, content_deck) -> No
     present_content(root, task, path)
 
 
+_HTML_FORMAT = (
+    "正确格式：在产物目录根下写从 page-1.pptx.html 起连续编号、非空的完整 HTML。"
+    "不要放进子目录，不要用别的文件名，也不要留下空白或命名不规范的 page-*.pptx.html。"
+    "每一页有且只有一个 class 为 slide 的元素，可见，位于 (0, 0)，宽 1920px、高 1080px。"
+)
+_PLAN_FORMAT = (
+    "正确格式：用 write_file 把修改计划写成 JSON，写到原来的计划文件。不要把正文写进回复。"
+    "必须包含 plan_id、base_artifact_id、optimization_scope（local 或 global）、"
+    "execution_mode（modify_existing）、edits。"
+    "每条修改包含 edit_id、target.slide（页码或 null）、action、instruction、"
+    "至少一条 acceptance_criteria、priority、source_issue_ids。不要增加未定义字段。"
+)
+_STATUS_FORMAT = (
+    "修复情况写成 JSON：包含 plan_id 和 items。"
+    "每一项包含 issue_id、status、note。status 只能是 fixed 或 unresolved。"
+    "计划里的每个问题编号都要有一条。"
+)
+
+
 async def _invoke_outline(root: Path, path: Path, model: Any) -> None:
     from openjiuwen.rsi.artifact_rsi.ppt_opt.agents.outline import build_outline_instruction, create_ppt_outline_agent
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.format_repair import file_text, invoke_until_valid
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.pipeline import _OUTLINE_FORMAT, load_outline_document
 
     if model is None:
         raise RuntimeError("没有可执行的模型")
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.thought import invoke_with_thought
-
     agent = create_ppt_outline_agent(workspace=root / "outline-agent", model=model)
-    await invoke_with_thought(
-        agent,
-        {
-            "query": build_outline_instruction(brief_path=root / "brief.json", output_path=path),
-            "conversation_id": "ppt-outline",
-        },
-        root,
+    await invoke_until_valid(
+        agent=agent,
+        query=build_outline_instruction(brief_path=root / "brief.json", output_path=path),
+        workspace=root,
+        conversation_id="ppt-outline",
+        validate=lambda _result: load_outline_document(path),
+        format_hint=_OUTLINE_FORMAT,
+        preview=lambda _result: file_text(path),
     )
 
 
 async def _invoke_content(root: Path, path: Path, model: Any) -> None:
     from openjiuwen.rsi.artifact_rsi.ppt_opt.agents.content import build_content_instruction, create_ppt_content_agent
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.format_repair import file_text, invoke_until_valid
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.pipeline import _CONTENT_FORMAT, load_content_document
 
     if model is None:
         raise RuntimeError("没有可执行的模型")
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.thought import invoke_with_thought
-
     agent = create_ppt_content_agent(workspace=root / "content-agent", model=model)
-    await invoke_with_thought(
-        agent,
-        {
-            "query": build_content_instruction(
-                outline_path=root / "outline.json",
-                brief_path=root / "brief.json",
-                output_path=path,
-            ),
-            "conversation_id": "ppt-content",
-        },
-        root,
+    await invoke_until_valid(
+        agent=agent,
+        query=build_content_instruction(
+            outline_path=root / "outline.json",
+            brief_path=root / "brief.json",
+            output_path=path,
+        ),
+        workspace=root,
+        conversation_id="ppt-content",
+        validate=lambda _result: load_content_document(path),
+        format_hint=_CONTENT_FORMAT,
+        preview=lambda _result: file_text(path),
     )
 
 
@@ -993,17 +1014,28 @@ async def _design(brief: PptTaskSpec, workspace: Path, model: Any) -> SkillResul
     pages.mkdir(parents=True)
     if model is None:
         return _failed_result("flow-generate", "没有可执行的模型")
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.format_repair import file_text, invoke_until_valid, require_html_pages
+
     agent = create_ppt_design_agent(workspace=root / "design-agent", model=model)
-    await agent.invoke(
-        {
-            "query": build_design_instruction(
-                brief_path=root / "brief.json",
-                outline_path=root / "outline.json",
-                content_path=root / "content.json",
-                output_dir=pages,
-            ),
-            "conversation_id": "ppt-design",
-        }
+
+    def _preview(_result: Any) -> str:
+        names = sorted(path.name for path in pages.glob("page-*.pptx.html"))
+        bodies = [file_text(pages / name) for name in names]
+        return "\n".join(names + bodies)
+
+    await invoke_until_valid(
+        agent=agent,
+        query=build_design_instruction(
+            brief_path=root / "brief.json",
+            outline_path=root / "outline.json",
+            content_path=root / "content.json",
+            output_dir=pages,
+        ),
+        workspace=root,
+        conversation_id="ppt-design",
+        validate=lambda _result: require_html_pages(pages),
+        format_hint=_HTML_FORMAT,
+        preview=_preview,
     )
     return await _publish_pages(root, pages, "flow-generate", "generate", "设计稿已导出")
 
@@ -1030,16 +1062,21 @@ async def _edit_plan_stage(root: Path, report: EvaluationReport, review_dir: Pat
         )
         write_json(issue_path, carried)
     pages = pptx.with_suffix("") / "pages"
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.format_repair import file_text, invoke_until_valid
+
     agent = create_ppt_edit_plan_agent(workspace=root / "edit-plan-agent", model=model)
-    await agent.invoke(
-        {
-            "query": build_edit_plan_instruction(
-                issue_list_path=issue_path,
-                artifact_path=pages if pages.is_dir() else pptx,
-                output_path=plan_path,
-            ),
-            "conversation_id": "ppt-edit-plan",
-        }
+    await invoke_until_valid(
+        agent=agent,
+        query=build_edit_plan_instruction(
+            issue_list_path=issue_path,
+            artifact_path=pages if pages.is_dir() else pptx,
+            output_path=plan_path,
+        ),
+        workspace=root,
+        conversation_id="ppt-edit-plan",
+        validate=lambda _result: load_edit_plan(plan_path),
+        format_hint=_PLAN_FORMAT,
+        preview=lambda _result: file_text(plan_path),
     )
     return load_edit_plan(plan_path)
 
@@ -1054,17 +1091,49 @@ async def _edit_stage(root: Path, plan, pptx: Path, review_dir: Path, model: Any
     if repaired.exists():
         shutil.rmtree(repaired)
     repaired.mkdir(parents=True)
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.format_repair import (
+        file_text,
+        invoke_until_valid,
+        require_html_pages,
+        require_repair_status,
+    )
+
+    status_path = review_dir / "repair_status.json"
+    issue_ids = set(plan.source_issue_ids)
+    for edit in plan.edits:
+        issue_ids.update(edit.source_issue_ids)
     agent = create_ppt_edit_agent(workspace=root / "edit-agent", model=model)
-    await agent.invoke(
-        {
-            "query": build_edit_instruction(
-                edit_plan_path=review_dir / "edit_plan.json",
-                artifact_path=pages if pages.is_dir() else pptx,
-                output_dir=repaired,
-                status_path=review_dir / "repair_status.json",
-            ),
-            "conversation_id": "ppt-edit",
-        }
+
+    def _check(_result: Any) -> None:
+        errors: list[str] = []
+        try:
+            require_html_pages(repaired)
+        except ValueError as exc:
+            errors.append(str(exc))
+        try:
+            require_repair_status(status_path, issue_ids)
+        except ValueError as exc:
+            errors.append(str(exc))
+        if errors:
+            raise ValueError("；".join(errors))
+
+    def _preview(_result: Any) -> str:
+        names = sorted(path.name for path in repaired.glob("page-*.pptx.html"))
+        return "\n".join([*names, file_text(status_path)])
+
+    await invoke_until_valid(
+        agent=agent,
+        query=build_edit_instruction(
+            edit_plan_path=review_dir / "edit_plan.json",
+            artifact_path=pages if pages.is_dir() else pptx,
+            output_dir=repaired,
+            status_path=status_path,
+        ),
+        workspace=root,
+        conversation_id="ppt-edit",
+        validate=_check,
+        format_hint=_HTML_FORMAT + _STATUS_FORMAT,
+        preview=_preview,
     )
     return await _publish_pages(root, repaired, f"flow-modify-{plan.plan_id}", "modify", "修复稿已导出", plan.plan_id)
 

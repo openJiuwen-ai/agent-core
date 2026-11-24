@@ -144,6 +144,41 @@ async def test_collection_is_one_agent_turn_with_questionnaire_mode(tmp_path, mo
 
 
 @pytest.mark.asyncio
+async def test_invalid_questionnaire_is_sent_back_with_the_format(tmp_path, monkeypatch):
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.pipeline import collect_questions
+
+    seen = []
+
+    class Agent:
+        async def invoke(self, inputs):
+            seen.append(inputs["query"])
+            if len(seen) == 1:
+                return {"output": "不是 JSON"}
+            if len(seen) == 2:
+                return {"output": json.dumps({
+                    "spec": {"topic": "季度汇报"},
+                    "questions": [{
+                        "id": "goal",
+                        "field": "not_a_field",
+                        "title": "目标？",
+                        "kind": "text",
+                    }],
+                }, ensure_ascii=False)}
+            return {"output": sheet().model_dump_json()}
+
+    monkeypatch.setattr(
+        "openjiuwen.rsi.artifact_rsi.ppt_opt.agents.brief.create_ppt_brief_agent",
+        lambda **kwargs: Agent(),
+    )
+    result = await collect_questions("完整的用户请求", tmp_path, object())
+    assert result.spec.topic == "季度汇报"
+    assert "brief output is not JSON" in seen[1]
+    assert "unknown spec field" in seen[2]
+    assert seen[1].count("只输出一个 JSON 对象") == 1
+    assert seen[2].count("只输出一个 JSON 对象") == 1
+
+
+@pytest.mark.asyncio
 async def test_question_reasoning_is_kept_for_the_workbench(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

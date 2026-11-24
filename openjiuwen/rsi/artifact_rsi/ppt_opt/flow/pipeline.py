@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.brief import (
     PptTaskSpec,
@@ -99,6 +99,40 @@ def start_outline(root: Path, task: dict, spec) -> dict:
     return task
 
 
+_FORMAT_FIX = (
+    "正确格式：只输出一个 JSON 对象，不要解释，也不要在对象外写文字。"
+    "对象必须包含 spec 和 questions。"
+    "spec 只用系统提示里列出的字段；未知字符串留空，未知列表留空。"
+    "questions 每项包含 id、field、title、kind、required、options。"
+    "kind 只能是 single、multiple、text。选择题至少两个选项，每个选项包含 id、label、value。"
+    "不要增加未定义字段。按上面的校验错误改完后，交回完整对象。"
+)
+_OUTLINE_FORMAT = (
+    "正确格式：用 write_file 把大纲写成 JSON，写到原来的大纲文件。不要把正文写进回复。"
+    "对象只含 slides。每一项包含 index、title、description、badge。"
+    "index 从 1 连续编号。title 不能为空。badge 只能是 cover、closing 或 null。"
+)
+_CONTENT_FORMAT = (
+    "正确格式：用 write_file 把内容卡片写成 JSON，写到原来的内容文件。不要把正文写进回复。"
+    "对象只含 pages。每一项包含 index、title、body、badge。"
+    "index 从 1 连续编号，并与大纲一致。title 不能为空。badge 只能是 cover、closing 或 null。"
+)
+
+
+def _questionnaire_errors(raw: dict) -> list[str]:
+    """Return field errors. An empty list means the questionnaire can be used."""
+    try:
+        BriefQuestionnaire.model_validate(raw)
+    except ValidationError as exc:
+        lines = []
+        for item in exc.errors():
+            loc = ".".join(str(part) for part in item.get("loc", ()))
+            message = str(item.get("msg") or "invalid")
+            lines.append(f"{loc}: {message}" if loc else message)
+        return lines or [str(exc)]
+    return []
+
+
 async def collect_questions(
     requirement: str,
     workspace: Path,
@@ -107,25 +141,40 @@ async def collect_questions(
     materials: list[str] | None = None,
     templates: list[str] | None = None,
 ) -> BriefQuestionnaire:
-    """Return the extracted spec and every question for this request in one turn."""
+    """Return the extracted spec and questions. Invalid JSON is sent back for repair."""
     if model is None:
         raise RuntimeError("没有可执行的模型")
     from openjiuwen.rsi.artifact_rsi.ppt_opt.agents.brief import create_ppt_brief_agent
-
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.thought import invoke_with_thought
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.format_repair import invoke_until_valid
 
     material_files = source_files(materials, kind="material")
     template_files = source_files(templates, kind="template")
+    query = _question_query(requirement, material_files, template_files)
     agent = create_ppt_brief_agent(workspace=workspace / "brief-agent", model=model)
-    result = await invoke_with_thought(
-        agent,
-        {"query": _question_query(requirement, material_files, template_files), "conversation_id": "ppt-questions"},
-        workspace,
+
+    def _reply(result: Any) -> str:
+        output = result.get("output", result.get("content", "")) if isinstance(result, dict) else str(result)
+        if isinstance(output, dict):
+            output = output.get("output", output.get("content", ""))
+        return str(output)
+
+    def _validate(result: Any) -> dict:
+        raw = load_json_object(_reply(result))
+        errors = _questionnaire_errors(raw)
+        if errors:
+            raise ValueError("；".join(errors))
+        return raw
+
+    raw = await invoke_until_valid(
+        agent=agent,
+        query=query,
+        workspace=workspace,
+        conversation_id="ppt-questions",
+        validate=_validate,
+        format_hint=_FORMAT_FIX,
+        preview=_reply,
     )
-    output = result.get("output", result.get("content", "")) if isinstance(result, dict) else str(result)
-    if isinstance(output, dict):
-        output = output.get("output", output.get("content", ""))
-    sheet = BriefQuestionnaire.model_validate(load_json_object(str(output)))
+    sheet = BriefQuestionnaire.model_validate(raw)
     data = sheet.spec.model_dump()
     data["reference_materials"] = _union(data.get("reference_materials"), material_files)
     data["templates"] = _union(data.get("templates"), template_files)
@@ -210,6 +259,16 @@ def confirm_content(workspace: str | Path, revision: int, pages: Any) -> dict:
         task.update(content_pages=normalized, wait_reason=None, question="")
         transition(root, task, "GENERATE", "内容已确认，开始生成文稿")
         return task
+
+
+def load_outline_document(path: Path) -> dict:
+    """Validate the outline file the agent wrote."""
+    return {"slides": _slides(_read(path).get("slides"))}
+
+
+def load_content_document(path: Path) -> dict:
+    """Validate the content file the agent wrote."""
+    return {"pages": _pages(_read(path).get("pages"))}
 
 
 def present_outline(root: Path, task: dict, path: Path) -> None:
