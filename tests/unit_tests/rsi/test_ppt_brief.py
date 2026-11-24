@@ -56,14 +56,18 @@ def test_brief_agent_stops_at_confirmation(monkeypatch, tmp_path: Path) -> None:
     assert created["card"].name == "ppt_brief"
     assert captured["language"] == "cn"
     assert captured["enable_task_loop"] is False
-    assert captured["max_iterations"] == 12
+    assert captured["max_iterations"] == 16
     assert captured["model"].model_client_config.api_key == "sk-test"
-    assert captured["rails"] == []
     assert captured["tools"] == []
+    assert captured["restrict_to_work_dir"] is False
+    assert [item.__class__.__name__ for item in captured["rails"]] == ["SysOperationRail"]
     prompt = str(captured["system_prompt"])
     assert "不要生成演示文稿" in prompt
     assert "presentation_goal" in prompt
     assert "reference_materials" in prompt
+    assert "templates" in prompt
+    assert "other_notes" in prompt
+    assert "read_file" in prompt
     assert "由 Agent 决定" in prompt
 
 

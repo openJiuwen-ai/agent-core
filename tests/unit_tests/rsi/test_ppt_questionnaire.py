@@ -38,7 +38,7 @@ def _pending(root, pending):
 
 @pytest.mark.asyncio
 async def test_questionnaire_then_editable_brief_requires_final_confirmation(tmp_path, monkeypatch):
-    async def collect(*args):
+    async def collect(*args, **kwargs):
         return sheet()
 
     monkeypatch.setattr("openjiuwen.rsi.artifact_rsi.ppt_opt.flow.pipeline.collect_questions", collect)
@@ -162,6 +162,44 @@ async def test_question_reasoning_is_kept_for_the_workbench(tmp_path, monkeypatc
     result = await collect_questions("完整的用户请求", tmp_path, object())
     assert result.questions[0].id == "goal"
     assert (tmp_path / "stage_thought.txt").read_text(encoding="utf-8") == "先确认受众"
+
+
+@pytest.mark.asyncio
+async def test_questions_keep_material_and_template_paths(tmp_path, monkeypatch):
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.pipeline import collect_questions
+
+    folder = tmp_path / "materials"
+    folder.mkdir()
+    (folder / "notes.pdf").write_bytes(b"%PDF")
+    (folder / "photo.png").write_bytes(b"png")
+    (folder / "skip.zip").write_bytes(b"zip")
+    template = tmp_path / "theme.html"
+    template.write_text("<html></html>", encoding="utf-8")
+    seen = []
+
+    class Agent:
+        async def invoke(self, inputs):
+            seen.append(inputs["query"])
+            return {"output": sheet().model_dump_json()}
+
+    monkeypatch.setattr(
+        "openjiuwen.rsi.artifact_rsi.ppt_opt.agents.brief.create_ppt_brief_agent",
+        lambda **kwargs: Agent(),
+    )
+    result = await collect_questions(
+        "做一份介绍",
+        tmp_path,
+        object(),
+        materials=[str(folder)],
+        templates=[str(template)],
+    )
+    assert "notes.pdf" in seen[0]
+    assert "photo.png" in seen[0]
+    assert "skip.zip" not in seen[0]
+    assert "theme.html" in seen[0]
+    assert any(path.endswith("notes.pdf") for path in result.spec.reference_materials)
+    assert any(path.endswith("photo.png") for path in result.spec.reference_materials)
+    assert any(path.endswith("theme.html") for path in result.spec.templates)
 
 
 def test_sdk_poll_lock_is_nonblocking(tmp_path):

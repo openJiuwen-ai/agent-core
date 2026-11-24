@@ -46,7 +46,7 @@ def _deck(artifact_id: str) -> SkillResult:
 
 @pytest.mark.asyncio
 async def test_answers_outline_and_content_reach_design(tmp_path, monkeypatch):
-    async def collect(*args):
+    async def collect(*args, **kwargs):
         return _sheet()
 
     monkeypatch.setattr("openjiuwen.rsi.artifact_rsi.ppt_opt.flow.pipeline.collect_questions", collect)

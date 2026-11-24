@@ -30,7 +30,7 @@
 
 ```json
 {
-  "plan_id": "plan-eval-v2",
+  "plan_id": "plan-001",
   "items": [
     {"issue_id": "ISSUE-005", "edit_id": "EDIT-001", "status": "fixed", "note": "第5页已改为分层架构图"}
   ]

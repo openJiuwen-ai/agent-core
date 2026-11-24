@@ -8,10 +8,11 @@ from pathlib import Path
 from typing import Any
 
 from openjiuwen.core.foundation.llm import Model
+from openjiuwen.harness.rails import SysOperationRail
 from openjiuwen.rsi.artifact_rsi.ppt_opt.assembly import assemble_ppt_agent
 
 _PROMPTS = Path(__file__).resolve().parent / "prompts"
-_MAX_ITERATIONS = 12
+_MAX_ITERATIONS = 16
 
 
 def create_ppt_brief_agent(
@@ -30,7 +31,8 @@ def create_ppt_brief_agent(
         model=model,
         model_config_ref=model_config_ref,
         tools=[],
-        rails=[],
+        rails=[SysOperationRail()],
+        restrict_to_work_dir=False,
     )
 
 

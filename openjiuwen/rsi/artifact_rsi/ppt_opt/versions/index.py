@@ -31,12 +31,16 @@ def assign_artifact(
     artifact_id: str | None = None,
     version: str | None = None,
 ) -> AssignedArtifact:
-    """Pick the next free ppt version. An existing success is never reused."""
+    """Pick the next free ppt version. An existing success is never reused.
+
+    ``operation`` and ``plan_id`` identify the run for callers. They do not choose the number.
+    """
+    _ = (operation, plan_id)
     taken = _taken(workspace)
     if artifact_id or version:
         chosen_id, chosen_version = _explicit(artifact_id, version)
     else:
-        chosen_id, chosen_version = _preferred(operation, plan_id, _load(workspace)["next_version"])
+        chosen_id, chosen_version = _preferred(_load(workspace)["next_version"])
     note = ""
     if chosen_id in taken:
         previous = chosen_id
@@ -91,11 +95,8 @@ def resolve_artifact(workspace: str | Path, file_uri: str) -> Path:
     return _artifact_file(Path(workspace), file_uri[len(_ARTIFACT_URI) :])
 
 
-def _preferred(operation: str, plan_id: str, next_version: int) -> tuple[str, str]:
-    if operation == "modify":
-        match = _VERSION_RE.search(plan_id.strip())
-        if match:
-            return f"ppt-v{match.group(1)}", f"V{match.group(1)}"
+def _preferred(next_version: int) -> tuple[str, str]:
+    """Number the deck from the index. A plan id is not a version."""
     return f"ppt-v{next_version}", f"V{next_version}"
 
 

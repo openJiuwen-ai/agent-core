@@ -25,7 +25,7 @@
 
 ```json
 {
-  "plan_id": "plan-eval-v2",
+  "plan_id": "plan-001",
   "base_artifact_id": "ppt-v2",
   "optimization_scope": "local",
   "objective": "重新组织第5页的架构图",

@@ -70,7 +70,11 @@ def test_outline_agent_has_prompt_and_search(monkeypatch, tmp_path: Path) -> Non
     prompt = str(captured["system_prompt"])
     assert "大纲已完成" in prompt
     assert "free_search" in prompt
+    assert "检索不可用时按任务说明定" in prompt
+    assert "不要自己写脚本去抓网页" in prompt
     assert "不要写内容卡片" in prompt
+    assert "reference_materials" in prompt
+    assert "templates" in prompt
     assert "任务说明" in prompt
     assert "read_file" in prompt
     assert "write_file" in prompt
@@ -150,8 +154,13 @@ def test_content_agent_has_prompt_and_search(monkeypatch, tmp_path: Path) -> Non
     assert tools[0].card.name == "free_search"
     prompt = str(captured["system_prompt"])
     assert "内容卡片生成完成" in prompt
+    assert "image_search" not in prompt
     assert "free_search" in prompt
+    assert "直接写成内容卡片" in prompt
+    assert "不要自己写脚本去抓网页" in prompt
     assert "不要改" in prompt
+    assert "reference_materials" in prompt
+    assert "templates" in prompt
     assert "大纲" in prompt
     assert "read_file" in prompt
     assert "write_file" in prompt

@@ -14,6 +14,7 @@ from openjiuwen.core.foundation.tool.base import Tool
 from openjiuwen.harness.tools.web._common import is_free_search_enabled, is_paid_search_enabled
 from openjiuwen.harness.tools.web.fetch_webpage import WebFetchWebpageTool
 from openjiuwen.harness.tools.web.free_search import WebFreeSearchTool
+from openjiuwen.harness.tools.web.image_search import WebImageSearchTool
 from openjiuwen.harness.tools.web.paid_search import WebPaidSearchTool
 
 
@@ -39,6 +40,7 @@ def create_web_tools(
 __all__ = [
     "WebFetchWebpageTool",
     "WebFreeSearchTool",
+    "WebImageSearchTool",
     "WebPaidSearchTool",
     "create_web_tools",
     "is_free_search_enabled",

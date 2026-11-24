@@ -17,6 +17,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.brief import (
     spec_field_value,
 )
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import OptimizerEditPlan
+from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.sources import source_files
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import load_task, task_lock, transition, write_json
 
 QuestionKind = Literal["single", "multiple", "text"]
@@ -69,6 +70,8 @@ class BriefQuestionnaire(BaseModel):
         if len({item.id for item in self.questions}) != len(self.questions):
             raise ValueError("Question IDs must be unique")
         for question in self.questions:
+            if question.field == "other_notes":
+                raise ValueError("other_notes must not be asked")
             if spec_field_filled(self.spec, question.field):
                 raise ValueError(f"{question.field} is already known and must not be asked")
             if question.field == "topic" and not self.spec.topic.strip():
@@ -96,7 +99,14 @@ def start_outline(root: Path, task: dict, spec) -> dict:
     return task
 
 
-async def collect_questions(requirement: str, workspace: Path, model: Any) -> BriefQuestionnaire:
+async def collect_questions(
+    requirement: str,
+    workspace: Path,
+    model: Any,
+    *,
+    materials: list[str] | None = None,
+    templates: list[str] | None = None,
+) -> BriefQuestionnaire:
     """Return the extracted spec and every question for this request in one turn."""
     if model is None:
         raise RuntimeError("没有可执行的模型")
@@ -104,16 +114,44 @@ async def collect_questions(requirement: str, workspace: Path, model: Any) -> Br
 
     from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.thought import invoke_with_thought
 
+    material_files = source_files(materials, kind="material")
+    template_files = source_files(templates, kind="template")
     agent = create_ppt_brief_agent(workspace=workspace / "brief-agent", model=model)
     result = await invoke_with_thought(
         agent,
-        {"query": requirement, "conversation_id": "ppt-questions"},
+        {"query": _question_query(requirement, material_files, template_files), "conversation_id": "ppt-questions"},
         workspace,
     )
     output = result.get("output", result.get("content", "")) if isinstance(result, dict) else str(result)
     if isinstance(output, dict):
         output = output.get("output", output.get("content", ""))
-    return BriefQuestionnaire.model_validate(load_json_object(str(output)))
+    sheet = BriefQuestionnaire.model_validate(load_json_object(str(output)))
+    data = sheet.spec.model_dump()
+    data["reference_materials"] = _union(data.get("reference_materials"), material_files)
+    data["templates"] = _union(data.get("templates"), template_files)
+    sheet.spec = PptTaskSpec.model_validate(data)
+    return sheet
+
+
+def _question_query(requirement: str, materials: list[str], templates: list[str]) -> str:
+    if not materials and not templates:
+        return requirement
+    lines = [requirement, "", "下面这些路径已经由用户提供。先用 read_file 逐个读取，再写 spec 和问题。"]
+    if materials:
+        lines.append("原材料：")
+        lines.extend(f"- {path}" for path in materials)
+    if templates:
+        lines.append("模板：")
+        lines.extend(f"- {path}" for path in templates)
+    return "\n".join(lines)
+
+
+def _union(current: Any, extra: list[str]) -> list[str]:
+    values = [str(item).strip() for item in (current or []) if str(item).strip()]
+    for item in extra:
+        if item not in values:
+            values.append(item)
+    return values
 
 
 def answer_questions(workspace: str | Path, revision: int, answers: dict[str, Any]) -> dict:
@@ -299,6 +337,7 @@ def _write_answer(data: dict[str, Any], question: BriefQuestion, answer: Any) ->
     list_field = question.field in {
         "outline_requirements",
         "reference_materials",
+        "templates",
         "content_scope.cover",
         "content_scope.emphasis",
         "content_scope.exclude",

@@ -80,6 +80,8 @@ class PptTaskSpec(BaseModel):
     visual_style: str = ""
     output_constraints: OutputConstraints = Field(default_factory=OutputConstraints)
     reference_materials: list[str] = Field(default_factory=list)
+    templates: list[str] = Field(default_factory=list)
+    other_notes: str = ""
 
     @field_validator(
         "topic",
@@ -90,12 +92,13 @@ class PptTaskSpec(BaseModel):
         "narrative_structure",
         "presentation_style",
         "visual_style",
+        "other_notes",
     )
     @classmethod
     def _strip_text(cls, value: str) -> str:
         return value.strip()
 
-    @field_validator("outline_requirements", "reference_materials")
+    @field_validator("outline_requirements", "reference_materials", "templates")
     @classmethod
     def _strip_items(cls, value: list[str]) -> list[str]:
         return [item.strip() for item in value if item.strip()]
@@ -112,6 +115,8 @@ _SPEC_FIELDS = {
     "visual_style",
     "outline_requirements",
     "reference_materials",
+    "templates",
+    "other_notes",
     "content_scope.cover",
     "content_scope.emphasis",
     "content_scope.exclude",
@@ -123,6 +128,7 @@ _SPEC_FIELDS = {
 _LIST_FIELDS = {
     "outline_requirements",
     "reference_materials",
+    "templates",
     "content_scope.cover",
     "content_scope.emphasis",
     "content_scope.exclude",

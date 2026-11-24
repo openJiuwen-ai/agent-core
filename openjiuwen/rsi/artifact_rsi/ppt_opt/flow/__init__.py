@@ -103,6 +103,8 @@ async def run_rounds(
     outline_deck: Callable[..., Awaitable[None]] | None = None,
     content_deck: Callable[..., Awaitable[None]] | None = None,
     config: FlowConfig | None = None,
+    materials: list[str] | None = None,
+    templates: list[str] | None = None,
 ) -> FlowResult:
     """Advance a persistent task; return WAIT_USER until Brief confirmation."""
     model_name = resolve_model_name(model, model_name)
@@ -136,6 +138,12 @@ async def run_rounds(
             if (root / "brief.json").exists():
                 brief = load_saved_brief((root / "brief.json").read_text(encoding="utf-8"))
                 _candidate(root, task, brief, settings)
+        from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.sources import source_files
+
+        if materials:
+            task["source_materials"] = source_files(materials, kind="material")
+        if templates:
+            task["source_templates"] = source_files(templates, kind="template")
         settings = FlowConfig.model_validate(task["config"]).model_copy(update={"max_tokens": None})
         task["config"] = settings.model_dump()
         write_json(root / "task.json", task)
@@ -160,7 +168,13 @@ async def run_rounds(
                     if align_brief is None:
                         from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.pipeline import collect_questions
 
-                        sheet = await collect_questions(task["requirement"], root, model)
+                        sheet = await collect_questions(
+                            task["requirement"],
+                            root,
+                            model,
+                            materials=list(task.get("source_materials") or []),
+                            templates=list(task.get("source_templates") or []),
+                        )
                         task.update(
                             brief_draft=sheet.spec.model_dump(),
                             brief_questions=[question.model_dump() for question in sheet.questions],
@@ -1305,6 +1319,10 @@ def _spec_source(brief: PptTaskSpec, requirement: str) -> str:
         lines.extend(f"- {item}" for item in brief.outline_requirements)
     if brief.reference_materials:
         lines.append("资料：" + "；".join(brief.reference_materials))
+    if brief.templates:
+        lines.append("模板：" + "；".join(brief.templates))
+    if brief.other_notes.strip():
+        lines.append("其他注意事项：" + brief.other_notes.strip())
     return "\n".join(lines).strip() + "\n"
 
 

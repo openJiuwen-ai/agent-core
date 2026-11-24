@@ -30,6 +30,8 @@ class ArtifactEngineRequest:
     max_iterations: int
     optimization_instruction: str | None
     web_proxy: str | None = None
+    template_path: str | None = None
+    materials_path: str | None = None
 
 
 def _error(code: str, message: str) -> dict[str, str]:
