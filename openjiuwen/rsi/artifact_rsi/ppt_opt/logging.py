@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging as std_logging
+import logging.handlers
 import os
 import re
 import sys
@@ -34,6 +35,23 @@ from openjiuwen.core.common.logging.events import (
     sanitize_event_for_logging,
 )
 from openjiuwen.core.common.logging.utils import normalize_and_validate_log_path
+
+# 与 program_opt 一致：可读文本日志落在 ~/.jiuwenswarm/rsi/logs/
+_HUMAN_ROOT = "openjiuwen.rsi.ppt_opt"
+_HUMAN_SINK_ATTACHED = False
+# logger=ppt_opt.flow；message 前缀=`__init__.py run_rounds`；其余为关联字段。
+_HUMAN_FIELD_KEYS = (
+    "task_id",
+    "event",
+    "caller",
+    "stage",
+    "status",
+    "wait_reason",
+    "artifact_id",
+    "previous_status",
+    "reason",
+    "elapsed_seconds",
+)
 
 
 class PptLoggingConfig(BaseModel):
@@ -213,6 +231,140 @@ def bind_context(**fields: Any) -> None:
         _CONTEXT.set(_Context(context.sink, {**context.fields, **fields}, context.secrets))
 
 
+def human_log_path() -> Path:
+    """Readable ppt_opt log path: ~/.jiuwenswarm/rsi/logs/ppt_opt.log."""
+    home = (
+        os.environ.get("JIUWENSWARM_HOME")
+        or os.environ.get("HOME")
+        or os.path.expanduser("~")
+    )
+    return Path(home) / ".jiuwenswarm" / "rsi" / "logs" / "ppt_opt.log"
+
+
+def _attach_human_sink() -> None:
+    """Mirror program_opt: rotating text sink under rsi/logs, propagate kept True."""
+    global _HUMAN_SINK_ATTACHED
+    if _HUMAN_SINK_ATTACHED:
+        return
+    _HUMAN_SINK_ATTACHED = True
+    logger = std_logging.getLogger(_HUMAN_ROOT)
+    logger.setLevel(std_logging.INFO)
+    try:
+        path = human_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(
+            path, maxBytes=20 * 1024 * 1024, backupCount=5, encoding="utf-8"
+        )
+        handler.setLevel(std_logging.INFO)
+        handler.setFormatter(
+            std_logging.Formatter(
+                # 例: INFO openjiuwen.rsi.ppt_opt.flow __init__.py run_rounds: 加载任务执行状态
+                "%(asctime)s.%(msecs)03d %(levelname)s %(name)s %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S",
+            )
+        )
+        logger.addHandler(handler)
+    except OSError:
+        pass
+
+
+def get_human_logger(name: str | None = None) -> std_logging.Logger:
+    """Stdlib logger for human-readable ppt_opt lines (rsi/logs/ppt_opt.log)."""
+    _attach_human_sink()
+    return std_logging.getLogger(_HUMAN_ROOT if name is None else f"{_HUMAN_ROOT}.{name}")
+
+
+def _caller_label() -> str:
+    """Skip logging/contextlib frames; return module.function for the outer caller."""
+    for frame in inspect.stack()[1:]:
+        module = frame.frame.f_globals.get("__name__", "") or ""
+        if (
+            module.endswith("ppt_opt.logging")
+            or module == __name__
+            or module == "contextlib"
+            or module.startswith("contextlib.")
+        ):
+            continue
+        short = module.rsplit(".", 1)[-1] if module else Path(frame.filename).stem
+        return f"{short}.{frame.function}"
+    return ""
+
+
+def _module_leaf(module: str) -> str:
+    """Map Python module to logger child, e.g. ...ppt_opt.flow → flow（对应 flow/__init__.py）。"""
+    text = (module or "").strip()
+    marker = ".ppt_opt."
+    if marker in text:
+        return text.split(marker, 1)[1] or "flow"
+    if text.endswith(".ppt_opt"):
+        return "ppt_opt"
+    return text.rsplit(".", 1)[-1] or "flow"
+
+
+def _resolve_module_leaf(fields: dict[str, Any]) -> str:
+    """Prefer task_entry 写入的 module；否则从调用栈落到 ppt_opt 下的真实子包。"""
+    explicit = str(fields.get("module") or "").strip()
+    if explicit:
+        return _module_leaf(explicit)
+    for frame in inspect.stack()[1:]:
+        module = frame.frame.f_globals.get("__name__", "") or ""
+        if "ppt_opt" not in module or module.endswith(".logging") or module == __name__:
+            continue
+        return _module_leaf(module)
+    return "flow"
+
+
+def _source_file_and_func(fields: dict[str, Any]) -> tuple[str, str]:
+    """Locate ppt_opt call site → (`__init__.py`, `run_rounds`)."""
+    for frame in inspect.stack()[1:]:
+        module = frame.frame.f_globals.get("__name__", "") or ""
+        if (
+            "ppt_opt" not in module
+            or module.endswith(".logging")
+            or module == __name__
+            or module == "contextlib"
+            or module.startswith("contextlib.")
+        ):
+            continue
+        return Path(frame.filename).name, frame.function
+    filename = str(fields.get("source_file") or "").strip()
+    if not filename:
+        module = str(fields.get("module") or "")
+        filename = "__init__.py" if module.endswith(".flow") or module.endswith("ppt_opt.flow") else "unknown"
+    function = str(fields.get("function") or fields.get("operation") or "flow").strip() or "flow"
+    return filename, function
+
+
+def _human_message(event: str, message: str, fields: dict[str, Any]) -> str:
+    """`__init__.py run_rounds: 加载任务执行状态 event=task.created ...`."""
+    filename, function = _source_file_and_func(fields)
+    parts = [f"{filename} {function}: {message}"]
+    merged = {**fields, "event": event}
+    for key in _HUMAN_FIELD_KEYS:
+        value = merged.get(key)
+        if value is None or value == "":
+            continue
+        if key == "elapsed_seconds" and isinstance(value, (int, float)):
+            parts.append(f"{key}={value:.3f}")
+        else:
+            parts.append(f"{key}={value}")
+    return " ".join(parts)
+
+
+def _emit_human(event: str, message: str, *, level: str, fields: dict[str, Any]) -> None:
+    try:
+        # run_rounds 在 flow/__init__.py → openjiuwen.rsi.ppt_opt.flow __init__.py run_rounds
+        logger = get_human_logger(_resolve_module_leaf(fields))
+        text = _human_message(event, message, fields)
+        log_fn = getattr(logger, level.lower(), None)
+        if callable(log_fn):
+            log_fn("%s", text)
+        else:
+            logger.log(getattr(std_logging, level, std_logging.INFO), "%s", text)
+    except Exception:
+        pass
+
+
 def _sanitize(value: Any, config: PptLoggingConfig, secrets: tuple[str, ...], depth: int = 0) -> Any:
     if depth > 12:
         return "[depth limited]"
@@ -258,12 +410,13 @@ def log_event(
                 ],
             )
         known = context.secrets + tuple(v for k, v in os.environ.items() if _SENSITIVE.search(k) and len(v) >= 8)
+        meta = {**context.fields, "event": event, **fields}
         record = create_log_event(
             "ppt_opt.flow",
             message=message,
             timestamp=datetime.now(_CST),
             log_level=LogLevel[level],
-            metadata={**context.fields, "event": event, **fields},
+            metadata=meta,
         )
         payload = json.dumps(_sanitize(sanitize_event_for_logging(record), config, known), ensure_ascii=False)
         token = _PAYLOAD.set(payload)
@@ -274,6 +427,8 @@ def log_event(
                 _logger().log(getattr(std_logging, level), "%s", payload)
         finally:
             _PAYLOAD.reset(token)
+        # 额外写一份 program_opt 风格可读日志到 ~/.jiuwenswarm/rsi/logs/ppt_opt.log
+        _emit_human(event, message, level=level, fields=meta)
     except Exception:
         context.sink.fail()
 
@@ -380,6 +535,10 @@ def task_entry(function: _TaskEntry) -> _TaskEntry:
             secrets=(key,) if isinstance(key, str) else (),
             invocation_id=uuid4().hex,
             operation=name,
+            function=name,
+            module=function.__module__,
+            source_file=Path(inspect.getfile(function)).name,
+            caller=_caller_label(),
         ):
             started = time.monotonic()
             outcome: dict[str, Any] = {}
