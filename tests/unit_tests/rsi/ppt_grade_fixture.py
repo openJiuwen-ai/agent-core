@@ -19,7 +19,7 @@ class GradeJudge:
         self.omit = omit
         monkeypatch.setattr(grade, "_judge", self.reply)
 
-    def reply(self, model, prompt, content):
+    def reply(self, model, prompt, content, **kwargs):
         visual = isinstance(content, list)
         payload = json.loads(content[0]["text"] if visual else content)
         if "probes" not in payload:

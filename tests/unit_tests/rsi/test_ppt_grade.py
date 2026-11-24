@@ -3,13 +3,18 @@
 import json
 from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
+import httpx
 import pytest
+from openai import BadRequestError
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt import flow
 from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import Budget
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import grade, issue_tracking
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import FlowConfig, write_json
+from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import logging_scope
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import EvaluationReport, Issue
 from tests.unit_tests.rsi.ppt_grade_fixture import GradeJudge, fixed_records
 
@@ -100,6 +105,85 @@ def test_corrupt_probe_file_is_preserved(tmp_path, monkeypatch):
     assert result.total_score is None and "dynamic" in result.report.errors
     assert result.scores.fixed_probes == 10
     assert not judge.calls and path.read_text(encoding="utf-8") == "{invalid"
+
+
+@pytest.fixture
+def generation_client(monkeypatch):
+    parse_reply = grade._judge
+    judge = GradeJudge(monkeypatch)
+    monkeypatch.setattr(grade, "_judge", parse_reply)
+    requests = Mock()
+
+    def create(**kwargs):
+        prompt, content = (message["content"] for message in kwargs["messages"])
+        if "response_format" in kwargs or "visual_reference" in json.loads(
+            content[0]["text"] if isinstance(content, list) else content
+        ):
+            raw = requests(**kwargs)
+        else:
+            raw = json.dumps(judge.reply("model", prompt, content))
+        choice = SimpleNamespace(message=SimpleNamespace(content=raw), finish_reason="stop")
+        return SimpleNamespace(choices=[choice], usage=SimpleNamespace(prompt_tokens=50, completion_tokens=20))
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(grade, "get_client", lambda: nullcontext(client))
+    return requests, json.dumps(judge.reply("model", "", "{}"))
+
+
+def test_dynamic_generation_retries_invalid_json_and_validation(tmp_path, generation_client):
+    requests, valid = generation_client
+    requests.side_effect = ['{\nprobes: []}', '{"probes": []}', valid]
+    with logging_scope(tmp_path) as log_path:
+        result = _grade(tmp_path)
+
+    assert result.total_score == 100
+    assert (tmp_path / grade.probe_location(1)).is_file()
+    calls = [call.kwargs for call in requests.call_args_list]
+    assert [call["response_format"]["type"] for call in calls] == ["json_schema"] * 3
+    assert calls[0]["response_format"]["json_schema"]["strict"] is True
+    assert "line 2" in calls[1]["messages"][0]["content"]
+    assert "Invalid dynamic probe array" in calls[2]["messages"][0]["content"]
+    entries = [json.loads(line)["metadata"] for line in log_path.read_text(encoding="utf-8").splitlines()]
+    responses = [entry for entry in entries if entry["event"] == "grade.probe_generation.response"]
+    assert len(responses) == 3
+    assert responses[0]["finish_reason"] == "stop"
+    assert responses[0]["output_tokens"] == 20
+    assert responses[0]["response_chars"] == len('{\nprobes: []}')
+    failure = next(entry for entry in entries if entry["event"] == "grade.probe_generation.invalid")
+    assert (failure["line"], failure["column"], failure["position"]) == (2, 1, 2)
+
+
+def test_dynamic_generation_exhaustion_leaves_no_file_or_score(tmp_path, generation_client):
+    requests, _ = generation_client
+    requests.side_effect = ["", '{"probes": [', '{"probes": [']
+    result = _grade(tmp_path)
+
+    assert requests.call_count == 3
+    assert not (tmp_path / grade.probe_location(1)).exists()
+    assert result.total_score is None and result.report.status == "incomplete"
+    assert result.report.errors["dynamic"].startswith("JSONDecodeError")
+    assert result.scores.fixed_probes == 10
+
+
+@pytest.mark.parametrize("unsupported_format", [True, False])
+def test_dynamic_generation_falls_back_only_for_unsupported_schema(tmp_path, generation_client, unsupported_format):
+    requests, valid = generation_client
+    message = "response_format type json_schema is not supported" if unsupported_format else "Unknown model"
+    param = "response_format" if unsupported_format else "model"
+    error = BadRequestError(
+        message, body={"param": param, "message": message},
+        response=httpx.Response(400, request=httpx.Request("POST", "https://example.invalid")),
+    )
+    requests.side_effect = [error, '{"probes": []}', valid]
+    result = _grade(tmp_path)
+
+    formats = [call.kwargs["response_format"]["type"] for call in requests.call_args_list]
+    if unsupported_format:
+        assert result.total_score == 100
+        assert formats == ["json_schema", "json_object", "json_object"]
+    else:
+        assert result.total_score is None and result.report.status == "incomplete"
+        assert formats == ["json_schema"]
 
 
 def _issue(source, key, description, pages=(2,)):

@@ -13,13 +13,15 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from filelock import FileLock
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from openai import APIStatusError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import BudgetExceeded
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import digest
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import DEFAULT_PROBES
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.model_client import call_llm, get_client
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import write_json
+from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import log_event
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import (
     GradeScores, Issue, ProbeGradeReport, ProbeJudgment, ProbeTally, ScoredProbe,
 )
@@ -32,6 +34,7 @@ FIXED_DIMENSION = "fixed_probes"
 PROMPTS = Path(__file__).parent / "_source" / "prompts" / "probes"
 VISUAL_RUBRIC = Path(__file__).with_name("grade_visual_rubric.json")
 _Nonempty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+_GENERATION_ATTEMPTS = 3
 
 
 class ProbeDefinition(BaseModel):
@@ -51,6 +54,12 @@ class ProbeSet(BaseModel):
     version: Literal[1]
     brief_revision: int
     probes: dict[str, ProbeDefinition] = Field(min_length=len(DIMENSIONS))
+
+
+class _GeneratedProbes(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    probes: list[ProbeDefinition]
 
 
 @dataclass(frozen=True)
@@ -82,9 +91,10 @@ def scoring_identity(file_hash: str | None) -> str | None:
                    {path.relative_to(PROMPTS).as_posix(): probe_hash(path) for path in templates}])
 
 
-def _judge(model: str, prompt: str, content: str | list) -> dict:
+def _judge(model: str, prompt: str, content: str | list, *, response_format: dict | None = None) -> dict:
+    options = {"response_format": response_format} if response_format is not None else {}
     with get_client() as client:
-        raw, *_ = call_llm(client, model, prompt, content)
+        raw, *_ = call_llm(client, model, prompt, content, **options)
     raw = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
     result = json.loads(raw)
     if not isinstance(result, dict):
@@ -106,6 +116,71 @@ def _validate_definitions(probes: dict[str, ProbeDefinition]) -> None:
         raise ValueError("Probe focuses must be distinct")
 
 
+def _schema_unsupported(error: APIStatusError) -> bool:
+    message = error.message.lower()
+    format_parameter = str(error.param or "").lower().startswith(("response_format", "json_schema"))
+    mentions_format = format_parameter or "json_schema" in message or "response_format" in message
+    unsupported = any(hint in message for hint in (
+        "not supported", "does not support", "unsupported", "not permitted", "unknown parameter",
+        "only supports", "supported values",
+    ))
+    return error.status_code in {400, 422} and mentions_format and (
+        unsupported or (format_parameter and error.code in {"unsupported_value", "unsupported_parameter"})
+    )
+
+
+def _generate_probes(revision: int, model: str, content: str) -> ProbeSet:
+    prompt = (PROMPTS / "_shared" / "dynamic_generation.md").read_text(encoding="utf-8")
+    response_format = {
+        "type": "json_schema",
+        "json_schema": {"name": "ppt_probe_definitions", "strict": True, "schema": _GeneratedProbes.model_json_schema()},
+    }
+    correction = ""
+    for attempt in range(1, _GENERATION_ATTEMPTS + 1):
+        log_event("grade.probe_generation.start", "开始生成动态 probe", revision=revision, attempt=attempt)
+        try:
+            try:
+                generated = _judge(model, prompt + correction, content, response_format=response_format)
+            except APIStatusError as error:
+                if response_format["type"] != "json_schema" or not _schema_unsupported(error):
+                    raise
+                response_format = {"type": "json_object"}
+                log_event(
+                    "grade.probe_generation.fallback", "端点不支持 JSON Schema，改用 JSON 模式",
+                    revision=revision, attempt=attempt, status_code=error.status_code,
+                )
+                generated = _judge(model, prompt + correction, content, response_format=response_format)
+            definitions = generated.get("probes")
+            if not isinstance(definitions, list) or not 6 <= len(definitions) <= 48:
+                raise ValueError("Invalid dynamic probe array (expected 6 to 48 probes)")
+            parsed = _GeneratedProbes.model_validate(generated)
+            probe_set = ProbeSet(version=VERSION, brief_revision=revision, probes={
+                f"PPT{number:02d}": item for number, item in enumerate(parsed.probes, 1)
+            })
+            _validate_definitions(probe_set.probes)
+        except ValueError as error:
+            location = {}
+            if isinstance(error, json.JSONDecodeError):
+                location = {"line": error.lineno, "column": error.colno, "position": error.pos}
+                reason = str(error)
+            elif isinstance(error, ValidationError):
+                violations = error.errors(include_input=False, include_context=False, include_url=False)
+                reason = "Probe schema validation failed: " + violations[0]["msg"]
+            else:
+                reason = str(error)
+            log_event(
+                "grade.probe_generation.invalid", "动态 probe 生成结果校验失败", level="WARNING",
+                revision=revision, attempt=attempt, exception_type=type(error).__name__, reason=reason, **location,
+            )
+            if attempt == _GENERATION_ATTEMPTS:
+                if isinstance(error, ValidationError):
+                    raise ValueError(reason) from None
+                raise
+            correction = f"\n\nThe previous response was invalid: {reason}. Return a complete, corrected JSON object."
+        else:
+            return probe_set
+
+
 def _load_probes(path: Path, revision: int, task_input: dict, model: str) -> tuple[ProbeSet, str]:
     path.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(path.with_suffix(".lock")), timeout=120):
@@ -117,18 +192,10 @@ def _load_probes(path: Path, revision: int, task_input: dict, model: str) -> tup
                 dimension.pop("dimension_weight")
                 for criterion in dimension["criterions"]:
                     criterion.pop("weight")
-            generated = _judge(
-                model, (PROMPTS / "_shared" / "dynamic_generation.md").read_text(encoding="utf-8"),
+            probe_set = _generate_probes(
+                revision, model,
                 json.dumps({**task_input, "visual_reference": references}, ensure_ascii=False),
             )
-            definitions = generated.get("probes")
-            if not isinstance(definitions, list) or not 6 <= len(definitions) <= 48:
-                raise ValueError("Invalid dynamic probe array")
-            probe_set = ProbeSet(version=VERSION, brief_revision=revision, probes={
-                f"PPT{number:02d}": ProbeDefinition.model_validate(item)
-                for number, item in enumerate(definitions, 1)
-            })
-            _validate_definitions(probe_set.probes)
             write_json(path, probe_set.model_dump())
             data = path.read_bytes()
     probe_set = ProbeSet.model_validate_json(data)

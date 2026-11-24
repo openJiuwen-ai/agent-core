@@ -5,6 +5,7 @@ import time
 from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import current_budget
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.reporting import invalid
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.runtime import request_slot
+from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import log_event
 
 
 def get_client(api="openai"):
@@ -16,10 +17,14 @@ def get_client(api="openai"):
     return OpenAI(timeout=120, max_retries=0)
 
 
-def call_llm(client, model, system_prompt, content, max_output_tokens=8192, log_prefix=None):
+def call_llm(
+    client, model, system_prompt, content, max_output_tokens=8192, log_prefix=None, *,
+    response_format: dict | None = None,
+):
     """Return text, input tokens, output tokens and elapsed seconds."""
     started = time.monotonic()
     budget = current_budget()
+    options = {"response_format": response_format} if response_format is not None else {}
     with request_slot():
         call_id = budget.begin() if budget else None
         try:
@@ -27,6 +32,7 @@ def call_llm(client, model, system_prompt, content, max_output_tokens=8192, log_
                 model=model,
                 messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": content}],
                 max_tokens=max_output_tokens,
+                **options,
             )
         except BaseException:
             if budget:
@@ -34,11 +40,19 @@ def call_llm(client, model, system_prompt, content, max_output_tokens=8192, log_
             raise
         if budget:
             budget.finish(call_id, response.usage)
-    if not response.choices or not response.choices[0].message.content:
-        raise invalid("Model returned no review content")
+    choice = response.choices[0] if response.choices else None
+    raw = choice.message.content if choice else None
     usage = response.usage
+    if response_format is not None:
+        log_event(
+            "grade.probe_generation.response", "收到动态 probe 生成响应",
+            response_format=response_format["type"], finish_reason=choice.finish_reason if choice else None,
+            output_tokens=usage.completion_tokens if usage else None, response_chars=len(raw or ""),
+        )
+    elif not raw:
+        raise invalid("Model returned no review content")
     return (
-        response.choices[0].message.content,
+        raw or "",
         usage.prompt_tokens if usage else 0,
         usage.completion_tokens if usage else 0,
         time.monotonic() - started,
