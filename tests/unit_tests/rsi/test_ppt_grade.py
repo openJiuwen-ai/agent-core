@@ -153,6 +153,26 @@ def test_dynamic_generation_retries_invalid_json_and_validation(tmp_path, genera
     assert (failure["line"], failure["column"], failure["position"]) == (2, 1, 2)
 
 
+def test_dynamic_generation_keeps_top_three_in_each_dimension(tmp_path, generation_client):
+    requests, valid = generation_client
+    examples = {item["dimension"]: item for item in json.loads(valid)["probes"]}
+    requests.return_value = json.dumps({"probes": [
+        {**examples[dimension], "focus": f"{dimension} priority {rank}"}
+        for rank in range(1, 10) for dimension in grade.DIMENSIONS
+    ]})
+
+    result = _grade(tmp_path)
+
+    assert requests.call_count == 1
+    assert result.report.dynamic.total == 18 and result.total_score == 100
+    saved = json.loads((tmp_path / grade.probe_location(1)).read_text(encoding="utf-8"))["probes"]
+    assert list(saved) == [f"PPT{number:02d}" for number in range(1, 19)]
+    for dimension in grade.DIMENSIONS:
+        assert [item["focus"] for item in saved.values() if item["dimension"] == dimension] == [
+            f"{dimension} priority {rank}" for rank in range(1, 4)
+        ]
+
+
 def test_dynamic_generation_exhaustion_leaves_no_file_or_score(tmp_path, generation_client):
     requests, _ = generation_client
     requests.side_effect = ["", '{"probes": [', '{"probes": [']

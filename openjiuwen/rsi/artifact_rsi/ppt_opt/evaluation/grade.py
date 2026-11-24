@@ -35,6 +35,7 @@ PROMPTS = Path(__file__).parent / "_source" / "prompts" / "probes"
 VISUAL_RUBRIC = Path(__file__).with_name("grade_visual_rubric.json")
 _Nonempty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _GENERATION_ATTEMPTS = 3
+_MAX_GENERATED_PROBES_PER_DIMENSION = 3
 
 
 class ProbeDefinition(BaseModel):
@@ -151,9 +152,18 @@ def _generate_probes(revision: int, model: str, content: str) -> ProbeSet:
                 )
                 generated = _judge(model, prompt + correction, content, response_format=response_format)
             definitions = generated.get("probes")
-            if not isinstance(definitions, list) or not 6 <= len(definitions) <= 48:
-                raise ValueError("Invalid dynamic probe array (expected 6 to 48 probes)")
-            parsed = _GeneratedProbes.model_validate(generated)
+            if not isinstance(definitions, list) or len(definitions) < len(DIMENSIONS):
+                raise ValueError("Invalid dynamic probe array (expected at least one probe per dimension)")
+            counts: Counter[str] = Counter()
+            retained = []
+            for item in definitions:
+                dimension = item.get("dimension") if isinstance(item, dict) else None
+                if isinstance(dimension, str) and dimension in DIMENSIONS:
+                    counts[dimension] += 1
+                    if counts[dimension] > _MAX_GENERATED_PROBES_PER_DIMENSION:
+                        continue
+                retained.append(item)
+            parsed = _GeneratedProbes.model_validate({**generated, "probes": retained})
             probe_set = ProbeSet(version=VERSION, brief_revision=revision, probes={
                 f"PPT{number:02d}": item for number, item in enumerate(parsed.probes, 1)
             })

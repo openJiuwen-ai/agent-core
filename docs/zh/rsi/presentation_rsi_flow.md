@@ -74,6 +74,7 @@ usage 缺失或中断后存在未完成记账时标记统计不完整，已知�
 `task.json` 保存配置、状态历史、确认凭据、预算摘要、版本和评估索引；
 `briefs/revision-N.json` 保存各版 Brief，`budget/calls/` 保存调用消耗。
 默认评估器在每版已确认的 Brief 首次评分时生成 `briefs/revision-N.probes.json`。
+每个维度按重要性保留最多 3 条动态探针，六个维度合计最多 18 条。
 该版 Brief 的后续轮次、候选版、回滚复评和任务恢复共用这份动态探针定义。
 `rounds/N/` 保存正式 `evaluation_report.json` 和需要修改时的 `edit_plan.json`；原始 `review/report.json` 和 `visual_report.json` 保存在对应的候选评估目录。
 合并后的 `evaluation_report.json` 使用同一个 `issues` 列表保存内容、指令、视觉和评分发现的问题。
