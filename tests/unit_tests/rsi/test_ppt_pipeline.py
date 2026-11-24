@@ -96,3 +96,20 @@ async def test_answers_outline_and_content_reach_design(tmp_path, monkeypatch):
     assert seen == ["国庆", "evaluate"]
     assert result.status == "COMPLETED"
     assert json.loads((tmp_path / "brief.json").read_text(encoding="utf-8"))["presentation_goal"] == "给小学生讲"
+
+
+@pytest.mark.asyncio
+async def test_agent_reasoning_is_written_for_the_workbench(tmp_path):
+    from types import SimpleNamespace
+
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.thought import invoke_with_thought
+
+    class Agent:
+        async def stream(self, inputs):
+            assert inputs["conversation_id"] == "ppt-outline"
+            yield SimpleNamespace(type="llm_reasoning", payload={"content": "先按"})
+            yield SimpleNamespace(type="llm_output", payload={"content": "忽略"})
+            yield SimpleNamespace(type="llm_reasoning", payload={"content": "问卷分页"})
+
+    await invoke_with_thought(Agent(), {"conversation_id": "ppt-outline"}, tmp_path)
+    assert (tmp_path / "stage_thought.txt").read_text(encoding="utf-8") == "先按问卷分页"

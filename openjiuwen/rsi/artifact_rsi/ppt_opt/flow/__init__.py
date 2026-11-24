@@ -722,12 +722,16 @@ async def _invoke_outline(root: Path, path: Path, model: Any) -> None:
 
     if model is None:
         raise RuntimeError("没有可执行的模型")
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.thought import invoke_with_thought
+
     agent = create_ppt_outline_agent(workspace=root / "outline-agent", model=model)
-    await agent.invoke(
+    await invoke_with_thought(
+        agent,
         {
             "query": build_outline_instruction(brief_path=root / "brief.json", output_path=path),
             "conversation_id": "ppt-outline",
-        }
+        },
+        root,
     )
 
 
@@ -736,8 +740,11 @@ async def _invoke_content(root: Path, path: Path, model: Any) -> None:
 
     if model is None:
         raise RuntimeError("没有可执行的模型")
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.thought import invoke_with_thought
+
     agent = create_ppt_content_agent(workspace=root / "content-agent", model=model)
-    await agent.invoke(
+    await invoke_with_thought(
+        agent,
         {
             "query": build_content_instruction(
                 outline_path=root / "outline.json",
@@ -745,7 +752,8 @@ async def _invoke_content(root: Path, path: Path, model: Any) -> None:
                 output_path=path,
             ),
             "conversation_id": "ppt-content",
-        }
+        },
+        root,
     )
 
 

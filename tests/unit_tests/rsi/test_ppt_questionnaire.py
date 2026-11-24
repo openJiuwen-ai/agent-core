@@ -143,6 +143,27 @@ async def test_collection_is_one_agent_turn_with_questionnaire_mode(tmp_path, mo
     assert len(result.questions[0].options) == 3
 
 
+@pytest.mark.asyncio
+async def test_question_reasoning_is_kept_for_the_workbench(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.pipeline import collect_questions
+
+    class Agent:
+        async def stream(self, inputs):
+            assert inputs["conversation_id"] == "ppt-questions"
+            yield SimpleNamespace(type="llm_reasoning", payload={"content": "先确认受众"})
+            yield SimpleNamespace(type="llm_output", payload={"content": sheet().model_dump_json()})
+
+    monkeypatch.setattr(
+        "openjiuwen.rsi.artifact_rsi.ppt_opt.agents.brief.create_ppt_brief_agent",
+        lambda **kwargs: Agent(),
+    )
+    result = await collect_questions("完整的用户请求", tmp_path, object())
+    assert result.questions[0].id == "goal"
+    assert (tmp_path / "stage_thought.txt").read_text(encoding="utf-8") == "先确认受众"
+
+
 def test_sdk_poll_lock_is_nonblocking(tmp_path):
     from filelock import Timeout
     with task_lock(tmp_path):

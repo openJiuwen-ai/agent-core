@@ -107,7 +107,7 @@ class EvaluationReport(BaseModel):
 class PlanTarget(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    slide: int = Field(ge=1)
+    slide: int | None = Field(default=None, ge=1)
     element_ids: list[str] = Field(default_factory=list)
 
 
@@ -120,6 +120,7 @@ class OptimizerEdit(BaseModel):
     instruction: str
     acceptance_criteria: list[str] = Field(min_length=1)
     priority: IssueSeverity = "medium"
+    source_issue_ids: list[str] = Field(default_factory=list)
 
     @field_validator("edit_id", "action", "instruction")
     @classmethod
@@ -133,6 +134,11 @@ class OptimizerEdit(BaseModel):
         if not cleaned:
             raise ValueError("acceptance_criteria is required")
         return cleaned
+
+    @field_validator("source_issue_ids")
+    @classmethod
+    def _issue_ids(cls, value: list[str]) -> list[str]:
+        return _clean_items(value)
 
 
 class PlanValidation(BaseModel):

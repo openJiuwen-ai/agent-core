@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import yaml
@@ -112,6 +113,8 @@ def test_design_agent_uses_the_same_assembler(monkeypatch, tmp_path: Path) -> No
     assert "read_file" in prompt
     assert "不给文件正文" in prompt
     assert "page-1.pptx.html" in prompt
+    assert 'class="slide"' in prompt
+    assert "1920px" in prompt
     instruction = agents_package.build_design_instruction(
         brief_path=tmp_path / "spec.json",
         outline_path=tmp_path / "outline.md",
@@ -121,6 +124,7 @@ def test_design_agent_uses_the_same_assembler(monkeypatch, tmp_path: Path) -> No
     )
     assert "read_file" in instruction
     assert "page-1.pptx.html" in instruction
+    assert "1920px" in instruction
     assert "任务说明：" in instruction
     assert "outline.md" in instruction
     assert "content.md" in instruction
@@ -197,6 +201,46 @@ def test_edit_plan_agent_reads_unresolved_issues(monkeypatch, tmp_path: Path) ->
     assert "问题清单：" in instruction
     assert "issues.json" in instruction
     assert "edit_plan.json" in instruction
+    assert "`target.slide` 写 `null`" in prompt
+    assert "每条修改再写自己的 `source_issue_ids`" in prompt
+
+
+def test_edit_plan_accepts_whole_deck_edit(tmp_path: Path) -> None:
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.pipeline import load_edit_plan
+
+    path = tmp_path / "edit_plan.json"
+    path.write_text(json.dumps({
+        "plan_id": "plan-eval-v2",
+        "base_artifact_id": "ppt-v0",
+        "optimization_scope": "global",
+        "objective": "统一红金配色",
+        "source_issue_ids": ["instruction:visual", "spatial.low_contrast-1"],
+        "execution_mode": "modify_existing",
+        "edits": [
+            {
+                "edit_id": "EDIT-001",
+                "target": {"slide": None, "element_ids": ["page-1", "page-2"]},
+                "action": "visual_design",
+                "instruction": "全书改为红金",
+                "acceptance_criteria": ["出现红色主色"],
+                "priority": "high",
+                "source_issue_ids": ["instruction:visual"],
+            },
+            {
+                "edit_id": "EDIT-002",
+                "target": {"slide": 1, "element_ids": ["h1"]},
+                "action": "visual_fix",
+                "instruction": "封面标题改为可见金色",
+                "acceptance_criteria": ["标题可见"],
+                "priority": "high",
+                "source_issue_ids": ["spatial.low_contrast-1"],
+            },
+        ],
+    }, ensure_ascii=False), encoding="utf-8")
+    plan = load_edit_plan(path)
+    assert plan.edits[0].target.slide is None
+    assert plan.edits[0].source_issue_ids == ["instruction:visual"]
+    assert plan.edits[1].target.slide == 1
 
 
 def test_edit_agent_uses_the_same_assembler(monkeypatch, tmp_path: Path) -> None:
@@ -224,6 +268,8 @@ def test_edit_agent_uses_the_same_assembler(monkeypatch, tmp_path: Path) -> None
     assert "list_skill" in prompt
     assert "read_file" in prompt
     assert "不给文件正文" in prompt
+    assert "`target.slide` 是页码时只改这一页" in prompt
+    assert "为 `null` 时这条修改作用于整份文稿" in prompt
     instruction = agents_package.build_edit_instruction(
         edit_plan_path=tmp_path / "edit_plan.json",
         artifact_path=tmp_path / "deck",

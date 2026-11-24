@@ -12,11 +12,12 @@
 
 # 计划
 
-- 同一页的多条未解决问题合成一条修改。页码用问题里的 `affected_slides`，不要另编页码。
+- 同一页的多条未解决问题合成一条修改。页码用问题里的 `affected_slides`，从 1 开始，不要另编页码。
 - 一条修改写清要改什么和怎样算改完。改什么优先用 `suggestion`，没有再用 `description`。
+- 一条修改只改一页时，`target.slide` 写这一页的页码。一条修改覆盖全书、没有单独页码时，`target.slide` 写 `null`。
 - 整份文稿都要动，或问题范围是 `global`，`optimization_scope` 写 `global`。否则写 `local`。
 - `execution_mode` 固定为 `modify_existing`。没有未解决问题时，`edits` 为空数组。
-- `source_issue_ids` 列出本计划覆盖的问题编号，每个编号只出现一次。
+- 计划顶层的 `source_issue_ids` 列出本计划覆盖的问题编号，每个编号只出现一次。每条修改再写自己的 `source_issue_ids`，只放这条修改对应的编号。
 
 # 输出
 
@@ -37,7 +38,8 @@
       "action": "visual_design",
       "instruction": "重新组织为分层架构图",
       "acceptance_criteria": ["降低架构的可理解性问题已消除"],
-      "priority": "high"
+      "priority": "high",
+      "source_issue_ids": ["ISSUE-005"]
     }
   ]
 }

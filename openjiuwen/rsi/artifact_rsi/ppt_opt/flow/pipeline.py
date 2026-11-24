@@ -102,8 +102,14 @@ async def collect_questions(requirement: str, workspace: Path, model: Any) -> Br
         raise RuntimeError("没有可执行的模型")
     from openjiuwen.rsi.artifact_rsi.ppt_opt.agents.brief import create_ppt_brief_agent
 
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.thought import invoke_with_thought
+
     agent = create_ppt_brief_agent(workspace=workspace / "brief-agent", model=model)
-    result = await agent.invoke({"query": requirement, "conversation_id": "ppt-questions"})
+    result = await invoke_with_thought(
+        agent,
+        {"query": requirement, "conversation_id": "ppt-questions"},
+        workspace,
+    )
     output = result.get("output", result.get("content", "")) if isinstance(result, dict) else str(result)
     if isinstance(output, dict):
         output = output.get("output", output.get("content", ""))
