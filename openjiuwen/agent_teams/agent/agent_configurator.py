@@ -828,6 +828,7 @@ class AgentConfigurator:
 
         reliability_cfg = spec.reliability
         reliability_components = None
+        reliability_pending = None
         if reliability_cfg and reliability_cfg.enabled and member_name:
             role_value = ctx.role.value
             is_leader = role_value == "leader"
@@ -837,18 +838,69 @@ class AgentConfigurator:
                 from openjiuwen.agent_teams.reliability.factory import (
                     build_reliability_components,
                 )
+                from openjiuwen.agent_teams.rails.team_context import (
+                    TeamHandleKey,
+                    get_extension_bus,
+                )
 
+                extension_bus = (
+                    get_extension_bus(spec.build_context)
+                    if spec.build_context is not None
+                    else None
+                )
                 # Build the stateful core once here (single writer of extras) and
                 # inject it below; each native rebuild wraps it in a fresh rail so
                 # detector windows / the leader sink survive across run cycles.
-                reliability_components = build_reliability_components(
-                    reliability_cfg,
-                    member_name=member_name,
-                    messager=self.messager,
-                    team_name=resolved_team_name,
-                    sender_id=member_name,
-                    is_leader=is_leader,
-                )
+                # With a host extension bus the build defers: the rail factory
+                # gets a pending plan and completes it on first invoke — the
+                # synchronous build chain cannot await the event chain.
+                if extension_bus is None:
+                    reliability_components = build_reliability_components(
+                        reliability_cfg,
+                        member_name=member_name,
+                        messager=self.messager,
+                        team_name=resolved_team_name,
+                        sender_id=member_name,
+                        is_leader=is_leader,
+                    )
+                else:
+                    from openjiuwen.agent_teams.extensions.models import (
+                        TeamReliabilityBuildInput,
+                        TeamReliabilityContext,
+                    )
+                    from openjiuwen.agent_teams.reliability.pending_rail import (
+                        PendingReliabilityPlan,
+                    )
+
+                    extras_target = (
+                        spec.build_context.extras
+                        if spec.build_context is not None
+                        else {}
+                    )
+                    reliability_pending = PendingReliabilityPlan(
+                        build_input=TeamReliabilityBuildInput(
+                            team_name=resolved_team_name,
+                            role=ctx.role,
+                            member_name=member_name,
+                        ),
+                        context=TeamReliabilityContext(
+                            enabled=reliability_cfg.enabled,
+                            monitor_roles=tuple(reliability_cfg.monitor_roles),
+                            detectors=reliability_cfg.detectors,
+                            restart_intensity=reliability_cfg.restart_intensity,
+                        ),
+                        bus=extension_bus,
+                        factory_kwargs={
+                            "messager": self.messager,
+                            "team_name": resolved_team_name,
+                            "sender_id": member_name,
+                            "is_leader": is_leader,
+                        },
+                        publish=lambda components: extras_target.__setitem__(
+                            TeamHandleKey.RELIABILITY_COMPONENTS,
+                            components,
+                        ),
+                    )
                 team_rail_specs.append(
                     RailSpec(
                         type=TEAM_RELIABILITY,
@@ -962,6 +1014,7 @@ class AgentConfigurator:
             swarmflow_external_cli_agents=swarmflow_external_cli_agents,
             swarmflow_expert_specs=swarmflow_expert_specs,
             reliability_components=reliability_components,
+            reliability_pending=reliability_pending,
             permissions_override=ctx.permissions_override,
             worktree_manager=self.worktree_manager,
             expert_catalog=expert_catalog,

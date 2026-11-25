@@ -8,20 +8,27 @@ aliases, so these models are self-contained frozen dataclasses: the bus hands
 them to matchers and handlers as-is, and business entries validate the final
 output type after the chain returns.
 
-Two events are covered here: ``team.monitor_event`` (public monitor
-notifications) and ``team.build_policy`` (policy section assembly). The
-read-only config snapshot ``TeamPolicyContext`` is not an event input — the
-build entry binds it per call and handlers read it through
-``ops.team.policy_context()``.
+Three events are covered here: ``team.monitor_event`` (public monitor
+notifications), ``team.build_policy`` (policy section assembly) and
+``team.build_reliability`` (detector factory set assembly). The read-only
+config snapshots ``TeamPolicyContext`` / ``TeamReliabilityContext`` are not
+event inputs — the build entry binds them per call and handlers read them
+through ``ops.team.policy_context()`` / ``ops.team.reliability_context()``.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable
 
 from openjiuwen.agent_teams.monitor.models import MonitorEvent
 from openjiuwen.agent_teams.schema.team import TeamRole
 from openjiuwen.core.single_agent.prompts.builder import PromptSection
+
+if TYPE_CHECKING:
+    from openjiuwen.agent_teams.reliability.config import DetectorsConfig, RestartIntensityConfig
+    from openjiuwen.agent_teams.reliability.detectors.base import Detector
+    from openjiuwen.agent_teams.reliability.signals import SignalKind
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,10 +115,88 @@ class TeamPolicyContext:
     bound_group_name: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class TeamReliabilityBuildInput:
+    """The build target of one reliability build.
+
+    A matching key, not a config carrier: it names the team, the role and
+    the member whose detector set is being built. The effective reliability
+    config is bound separately as a :class:`TeamReliabilityContext` at the
+    build entry.
+    """
+
+    team_name: str
+    role: TeamRole
+    member_name: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TeamDetectorContext:
+    """Per-member facts a detector factory instantiates against.
+
+    ``signal_kinds`` lists the signal kinds this member's runtime actually
+    produces — the reliability rail emits the lifecycle kinds, coordination
+    supplies ``message``; other harnesses declare only what they really
+    wire. Factories pick and instantiate detectors from it; they never
+    assume the full native set.
+    """
+
+    member_name: str
+    signal_kinds: frozenset["SignalKind"]
+
+
+@dataclass(frozen=True, slots=True)
+class TeamReliabilityFactoryContribution:
+    """One detector factory contributed to a reliability build.
+
+    ``create`` returns a fresh detector instance per member — detectors are
+    stateful (windows / histories), so a shared instance is a contract
+    violation, not an optimization. ``name`` is the contribution's stable
+    identifier (plugin-namespace-prefixed when a plugin contributes it);
+    it must be unique within one build's output.
+    """
+
+    name: str
+    create: Callable[["TeamDetectorContext"], "Detector"]
+
+
+@dataclass(frozen=True, slots=True)
+class TeamReliabilityBuildOutput:
+    """The detector factory set of one reliability build.
+
+    The build entry validates the set (types, name uniqueness) and then
+    instantiates one detector per contribution for this member; anomaly
+    handling (monitor / remediation / reporting) stays the existing
+    reliability path and is not part of this output.
+    """
+
+    factories: tuple[TeamReliabilityFactoryContribution, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TeamReliabilityContext:
+    """Read-only snapshot of the effective reliability config for one build.
+
+    The effective values the detectors were configured from: the default
+    CORE factory set and any handler read the same snapshot so both build
+    from one truth; nothing here is mutable by a handler.
+    """
+
+    enabled: bool = False
+    monitor_roles: tuple[str, ...] = ("leader", "teammate")
+    detectors: "DetectorsConfig | None" = None
+    restart_intensity: "RestartIntensityConfig | None" = None
+
+
 __all__ = [
     "TeamMonitorEventInput",
     "TeamMonitorEventOutput",
     "TeamPolicyBuildInput",
     "TeamPolicyBuildOutput",
     "TeamPolicyContext",
+    "TeamDetectorContext",
+    "TeamReliabilityBuildInput",
+    "TeamReliabilityBuildOutput",
+    "TeamReliabilityContext",
+    "TeamReliabilityFactoryContribution",
 ]

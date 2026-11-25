@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Final
 
 from openjiuwen.agent_teams.extensions.matching import (
     match_team_build_policy,
+    match_team_build_reliability,
     match_team_monitor_event,
 )
 from openjiuwen.agent_teams.extensions.models import (
@@ -37,14 +38,20 @@ from openjiuwen.agent_teams.extensions.models import (
     TeamPolicyBuildInput,
     TeamPolicyBuildOutput,
     TeamPolicyContext,
+    TeamReliabilityBuildInput,
+    TeamReliabilityBuildOutput,
+    TeamReliabilityContext,
+    TeamReliabilityFactoryContribution,
 )
 from openjiuwen.agent_teams.extensions.monitor_event_bridge import MonitorEventDispatcher
 from openjiuwen.agent_teams.extensions.ops import (
     bind_policy_context_scope,
     bind_policy_loader_scope,
+    bind_reliability_context_scope,
     bind_team_scope,
     current_policy_context,
     current_policy_loader,
+    current_reliability_context,
 )
 from openjiuwen.agent_teams.extensions.policy import build_default_policy_sections
 from openjiuwen.agent_teams.monitor.models import MonitorEvent
@@ -65,6 +72,9 @@ TEAM_MONITOR_EVENT: Final[EventType] = "team.monitor_event"
 TEAM_BUILD_POLICY: Final[EventType] = "team.build_policy"
 """Policy section assembly for one member build target."""
 
+TEAM_BUILD_RELIABILITY: Final[EventType] = "team.build_reliability"
+"""Detector factory set assembly for one member build target."""
+
 
 def _monitor_event_input_validator(event_input: object) -> bool:
     """Accept only a typed monitor-event input — an empty pattern cannot bypass this."""
@@ -84,6 +94,16 @@ def _build_policy_input_validator(event_input: object) -> bool:
 def _build_policy_output_validator(event_output: object | None) -> bool:
     """Accept only a typed policy build output."""
     return isinstance(event_output, TeamPolicyBuildOutput)
+
+
+def _build_reliability_input_validator(event_input: object) -> bool:
+    """Accept only a typed reliability build target."""
+    return isinstance(event_input, TeamReliabilityBuildInput)
+
+
+def _build_reliability_output_validator(event_output: object | None) -> bool:
+    """Accept only a typed reliability build output."""
+    return isinstance(event_output, TeamReliabilityBuildOutput)
 
 
 async def team_monitor_event_core(
@@ -134,6 +154,61 @@ async def _team_build_policy_core(
     return TeamPolicyBuildOutput(sections=sections)
 
 
+async def _team_build_reliability_core(
+    event: Event,
+    _ops: EventHandlerOps | None,
+    _event_next: EventNext,
+) -> TeamReliabilityBuildOutput:
+    """Wrap the configured detectors as the default factory contributions.
+
+    The effective reliability config comes from the build entry's binding
+    (``current_reliability_context``); a missing binding is an explicit
+    error, never a silent fallback — the same contract as the policy CORE.
+    """
+    context = current_reliability_context()
+    if context is None:
+        raise_error(
+            StatusCode.AGENT_TEAM_STATE_INVALID,
+            reason="team.build_reliability requires a bound reliability context",
+        )
+    return _default_reliability_factories(context)
+
+
+def _default_reliability_factories(context: TeamReliabilityContext) -> TeamReliabilityBuildOutput:
+    """Build the configured default factory contributions.
+
+    Each configured detector is wrapped one-to-one: the default set and a
+    handler's append land in the same contribution shape, so validation and
+    instantiation treat both identically. Shared by the CORE (chain tail)
+    and the build entry's no-bus fast path.
+    """
+    from openjiuwen.agent_teams.reliability.factory import build_member_detectors
+
+    detectors = build_member_detectors(context.detectors) if context.detectors is not None else []
+    return TeamReliabilityBuildOutput(
+        factories=tuple(
+            TeamReliabilityFactoryContribution(name=detector.name, create=_factory_for(detector))
+            for detector in detectors
+        ),
+    )
+
+
+def _factory_for(detector: "Detector") -> "Callable[[TeamDetectorContext], Detector]":
+    """Bind one built detector instance behind the per-member factory contract.
+
+    The default CORE path instantiates from config once and hands the
+    instance out per member: the config-driven set has no per-member
+    variance, so the factory returns the pre-built instance. Plugin
+    contributions build fresh instances per call; this wrapper keeps the
+    default set inside the same contract shape.
+    """
+
+    def create(_context: "TeamDetectorContext") -> "Detector":
+        return detector
+
+    return create
+
+
 def register_team_event_types(bus: "ExtensionEventBusProtocol") -> None:
     """Register the team event types and their CORE handlers.
 
@@ -153,6 +228,13 @@ def register_team_event_types(bus: "ExtensionEventBusProtocol") -> None:
         _team_build_policy_core,
         input_validator=_build_policy_input_validator,
         output_validator=_build_policy_output_validator,
+    )
+    bus.register_event_type(
+        TEAM_BUILD_RELIABILITY,
+        match_team_build_reliability,
+        _team_build_reliability_core,
+        input_validator=_build_reliability_input_validator,
+        output_validator=_build_reliability_output_validator,
     )
 
 
@@ -256,11 +338,66 @@ async def build_team_policy_sections(
     return output
 
 
+async def build_team_reliability_factories(
+    build_input: TeamReliabilityBuildInput,
+    context: TeamReliabilityContext,
+    *,
+    bus: "ExtensionEventBusProtocol | None" = None,
+    session_id: str | None = None,
+) -> TeamReliabilityBuildOutput:
+    """Assemble one member's detector factory set through the extension boundary.
+
+    With ``bus`` set this is the build entry: it binds the build target's
+    team and the effective-config snapshot for the call, triggers
+    ``team.build_reliability`` and validates the final output (contribution
+    types and name uniqueness). Without a bus the default factory set runs
+    locally — the no-extension fast path.
+
+    Args:
+        build_input: The build target (team / role / member).
+        context: Read-only snapshot of the effective reliability config.
+        bus: Optional host-initialized bus; None builds the default set.
+        session_id: Session the build runs under, handed to the trigger.
+
+    Returns:
+        The validated reliability build output.
+
+    Raises:
+        BaseError: ``AGENT_TEAM_STATE_INVALID`` when the triggered chain
+            returned an invalid output or a duplicate contribution name.
+    """
+    if bus is None:
+        return _default_reliability_factories(context)
+    session = SessionContext(session_id=session_id) if session_id else None
+    # Same binding discipline as the policy build entry: the target and the
+    # snapshot derive from the caller, and nothing a handler rewrites flows
+    # back into them.
+    with (
+        bind_team_scope(build_input.team_name),
+        bind_reliability_context_scope(context),
+    ):
+        output = await bus.trigger(Event(TEAM_BUILD_RELIABILITY, build_input), session)
+    if not isinstance(output, TeamReliabilityBuildOutput):
+        raise_error(
+            StatusCode.AGENT_TEAM_STATE_INVALID,
+            reason="team.build_reliability returned an invalid output",
+        )
+    names = [contribution.name for contribution in output.factories]
+    if len(names) != len(set(names)):
+        raise_error(
+            StatusCode.AGENT_TEAM_STATE_INVALID,
+            reason="team.build_reliability returned duplicate contribution names",
+        )
+    return output
+
+
 __all__ = [
     "TEAM_BUILD_POLICY",
+    "TEAM_BUILD_RELIABILITY",
     "TEAM_MONITOR_EVENT",
     "build_monitor_event_dispatcher",
     "build_team_policy_sections",
+    "build_team_reliability_factories",
     "register_team_event_types",
     "team_monitor_event_core",
 ]
