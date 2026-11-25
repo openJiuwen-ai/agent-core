@@ -126,6 +126,64 @@ async def test_probe_triage_closes_a_rechecked_issue_only_with_complete_coverage
 
 
 @pytest.mark.asyncio
+async def test_incomplete_round_still_closes_a_resolved_issue(tmp_path, monkeypatch):
+    content, visual, blueprint = [tmp_path / name for name in ("content.json", "visual.json", "outline.json")]
+    write_json(content, {"probes": [], "model": "model", "endpoint_hash": flow.digest("https://example.invalid")})
+    write_json(visual, {"pages": {}, "model": "model", "endpoint_hash": flow.digest("https://example.invalid")})
+    write_json(blueprint, {"slides": [{"slide_id": 1, "primary_proposition": "Stable"}]})
+    original = merge_issues([], [_issue("A")], {}, "r1")
+    baseline = _report("ppt-v0", original, native_reports={
+        "content": str(content), "visual": str(visual), "blueprint": str(blueprint),
+    })
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://example.invalid")
+    monkeypatch.setattr(flow, "_slide_texts", lambda pptx: [(1, "Changed title")])
+    png = tmp_path / "slide.png"
+    png.write_bytes(b"mock render")
+    monkeypatch.setattr(artifact_visual, "capture_artifact", lambda *args: ([{"slide_id": 1, "png": str(png)}], {}))
+    GradeJudge(monkeypatch)
+    monkeypatch.setattr(evaluation, "review_run", lambda *args, **kwargs: {
+        "status": "incomplete", "coverage_complete": False, "probes": fixed_records(slides=[1]),
+        "issue_triage": [{"issue_id": original[0].issue_id, "verdict": "resolved", "evidence": "探针复核已消失"}],
+    })
+    monkeypatch.setattr(artifact_visual, "review_artifact_visual", lambda *args, **kwargs: {
+        "coverage_complete": False, "issues": [], "pages": {},
+    })
+    monkeypatch.setattr(flow, "requirements_from_brief", lambda brief: [])
+    report = await flow._evaluate(
+        Path("deck.pptx"), PptTaskSpec(topic="Topic"), "Topic", tmp_path / "current", "ppt-v1", "r2", "model", baseline=baseline,
+    )
+    assert report.issues[0].status == "resolved"
+    assert not report.coverage_complete and not report.ready_for_delivery
+
+
+@pytest.mark.asyncio
+async def test_incomplete_coverage_keeps_the_candidate(tmp_path, monkeypatch):
+    accepted = _artifact(0)
+    candidate = _artifact(1)
+    original = merge_issues([], [_issue("A")], {}, "r1")
+    closed = merge_issues(original, [], {original[0].issue_id: ("resolved", "Evidence")}, "r2")
+    baseline_path = tmp_path / "rounds/1/evaluation_report.json"
+    write_json(baseline_path, _report(accepted["artifact_id"], original).model_dump())
+    task = {
+        "accepted_artifact": accepted, "current_artifact": candidate,
+        "accepted_report_path": str(baseline_path.relative_to(tmp_path)),
+        "status": "EVALUATE", "pending_target_slides": [1], "current_iteration": 1, "requirement": "Req",
+    }
+
+    async def assess(root, task, settings, budget, stage, key, callback, *args):
+        return _report(args[4], closed, coverage_complete=False, score_is_measured=False)
+
+    monkeypatch.setattr(flow, "_call", assess)
+    budget = Budget(tmp_path / "budget")
+    budget.initialize(None, 60)
+    selected, report = await flow._tracked_round(
+        tmp_path, task, None, None, budget, None, "model", tmp_path / "rounds/2", candidate,
+    )
+    assert selected == candidate
+    assert report.artifact_id == "ppt-v1" and report.issues[0].status == "resolved"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("repair", [True, False])
 async def test_candidate_does_not_close_official_issue_before_acceptance(tmp_path, monkeypatch, repair):
     accepted = _artifact(0)

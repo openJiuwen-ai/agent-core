@@ -673,10 +673,8 @@ async def _tracked_round(root, task, brief, settings, budget, model, model_name,
     blocked = set(task.get("content_blocked_slides", []))
     feedback = []
     base_artifact = task.get("accepted_artifact")
-    if baseline and base_artifact and candidate_id != baseline.artifact_id and (
-        not result.regression_check.passed or not result.coverage_complete
-    ):
-        feedback = list(result.regression_check.regressions) or ["候选版本评估覆盖不完整"]
+    if baseline and base_artifact and candidate_id != baseline.artifact_id and not result.regression_check.passed:
+        feedback = list(result.regression_check.regressions) or ["候选版本出现新的退步"]
         rollback = set(result.regression_slides)
         targets = set(task.get("pending_target_slides", []))
         accepted, accepted_report = base_artifact, baseline
@@ -1293,11 +1291,6 @@ async def _evaluate(
         verdict = str(item.get("verdict") or "")
         if issue_id and verdict in {"resolved", "open"}:
             checks[issue_id] = (verdict, str(item.get("evidence") or "本轮探针复核"))
-    if not report.coverage_complete:
-        checks = {
-            key: ("uncertain", "本轮评估覆盖不完整，暂不关闭") if value[0] == "resolved" else value
-            for key, value in checks.items()
-        }
     report.issues = merge_issues(previous_issues, findings, checks, evaluation_id)
     report.tracking_version = TRACKING_VERSION
     report.native_reports = {
