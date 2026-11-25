@@ -15,7 +15,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import Budget, BudgetExceeded
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import grade, issue_tracking
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import FlowConfig, write_json
 from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import logging_scope
-from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import EvaluationReport, Issue
+from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import EvaluationReport, Issue, ProbeJudgment
 from tests.unit_tests.rsi.ppt_grade_fixture import GradeJudge, fixed_records
 
 
@@ -117,24 +117,54 @@ def test_one_dynamic_probe_failure_leaves_the_others_running(tmp_path, monkeypat
     result = _grade(tmp_path)
     insight = next(item for item in result.report.probes if item.probe_id == "PPT02")
     other = next(item for item in result.report.probes if item.probe_id == "PPT01")
-    assert insight.status == "incomplete" and "BudgetExceeded" in insight.reason
+    assert insight.status == "passed" and "Counted as passed" in insight.reason
+    assert insight.parts[0].status == "incomplete" and "BudgetExceeded" in insight.parts[0].reason
     assert other.status == "passed"
-    assert result.total_score == pytest.approx(100 * 21 / 22)
-    assert result.report.status == "incomplete"
+    assert result.total_score == 100 and result.report.status == "incomplete"
 
 
-def test_incomplete_groups_preserve_other_results(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("statuses", "expected", "reason"), [
+    (["passed", "incomplete"], "passed", "passed"),
+    (["failed", "incomplete", "passed"], "failed", "failed"),
+    (["incomplete", "incomplete"], "passed", "All judgments are incomplete. Counted as passed."),
+    ([], "passed", "No judgments available. Counted as passed."),
+])
+def test_probe_aggregation_uses_completed_judgments(statuses, expected, reason):
+    parts = [ProbeJudgment(status=status, reason=status) for status in statuses]
+    result = grade._aggregate("PPT01", "comprehensiveness", parts)
+    assert result.status == expected
+    assert result.reason == reason
+    assert result.parts == parts
+
+
+def test_incomplete_parts_contribute_scores_but_leave_coverage_incomplete(tmp_path, monkeypatch):
     GradeJudge(monkeypatch, omit="PPT04")
     fixed = fixed_records(missing=["C01"])
     result = _grade(tmp_path, omit_slide=True, fixed=fixed)
-    assert result.total_score == pytest.approx(100 * 18 / 22)
+    assert result.total_score == 100
     assert result.report.status == "incomplete"
     assert result.scores.comprehensiveness == 10
-    assert result.scores.readability is None
-    assert result.scores.layout_aesthetics is None
-    assert result.scores.fixed_probes is None
-    assert result.report.fixed.total == 15
+    assert result.scores.readability == 10
+    assert result.scores.layout_aesthetics == 10
+    assert result.scores.fixed_probes == 10
+    assert result.report.fixed.passed == result.report.fixed.total == 15
     assert not flow._passed(_report(result), FlowConfig(quality_target=0))
+
+
+def test_empty_parts_contribute_scores_but_leave_coverage_incomplete(tmp_path, monkeypatch):
+    judge = GradeJudge(monkeypatch)
+
+    def slide_only(model, prompt, content, **kwargs):
+        result = judge.reply(model, prompt, content, **kwargs)
+        for probe in result["probes"]:
+            probe["scope"] = "slide"
+        return result
+
+    monkeypatch.setattr(grade, "_judge", slide_only)
+    result = grade.grade_deck(tmp_path, 1, {}, [], ([], {}), "model", fixed_records=fixed_records(slides=[]))
+    assert result.total_score == 100 and result.report.status == "incomplete"
+    dynamic = [probe for probe in result.report.probes if probe.dimension != grade.FIXED_DIMENSION]
+    assert dynamic and all(probe.status == "passed" and not probe.parts for probe in dynamic)
 
 
 def test_fixed_probe_counts_all_required_parts_once(tmp_path, monkeypatch):
@@ -151,7 +181,7 @@ def test_fixed_probe_counts_all_required_parts_once(tmp_path, monkeypatch):
     fixed[0]["parts"][0]["status"] = "skipped"
     result = _grade(tmp_path, fixed=fixed)
     assert result.total_score == pytest.approx(100 * 21 / 22)
-    assert result.report.status == "incomplete" and result.scores.fixed_probes is None
+    assert result.report.status == "incomplete" and result.scores.fixed_probes == pytest.approx(10 * 14 / 15)
 
 
 def test_corrupt_probe_file_is_preserved(tmp_path, monkeypatch):
@@ -258,7 +288,7 @@ def test_empty_deck_judgment_logs_diagnostics(tmp_path, monkeypatch, generation_
         result = _grade(tmp_path)
 
     assert result.report.status == "incomplete"
-    assert result.scores.comprehensiveness is None
+    assert result.scores.comprehensiveness == 10
     assert result.scores.insight == 10
     assert result.scores.layout_aesthetics == 10
     log_text = log_path.read_text(encoding="utf-8")

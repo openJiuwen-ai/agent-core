@@ -118,7 +118,7 @@ async def test_probe_triage_closes_a_rechecked_issue(tmp_path, monkeypatch, omit
     assert report.issues[0].issue_id == original[0].issue_id
     assert report.visual_coverage_complete and report.score_is_measured
     if omit_probe:
-        assert report.total_score == pytest.approx(100 * 21 / 22)
+        assert report.total_score == 100
         assert not report.coverage_complete and not report.ready_for_delivery
     assert report.issues[0].status == "resolved"
     if not omit_probe:

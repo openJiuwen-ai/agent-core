@@ -110,8 +110,8 @@ async def test_exported_deck_reports_visual_issues(tmp_path, monkeypatch, chromi
     incomplete = await flow._evaluate(base, _brief(), "做文稿", tmp_path / "missing", "ppt-v0", "eval-2", "model")
     assert incomplete.visual_coverage_complete is False
     assert not incomplete.coverage_complete and not incomplete.ready_for_delivery
-    assert incomplete.total_score == pytest.approx(100 * 20 / 22)
-    assert incomplete.overall.layout_aesthetics is None
+    assert incomplete.total_score == 100
+    assert incomplete.overall.layout_aesthetics == 10
     assert grader.calls == ["generate"] + ["text"] * 5 + [1, 1, 2, 2] + ["text"] * 5 + [1, 1]
 
 

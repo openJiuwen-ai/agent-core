@@ -381,12 +381,14 @@ def _assess(
 
 
 def _aggregate(key: str, dimension: str, parts: list[ProbeJudgment]) -> ScoredProbe:
-    statuses = {part.status for part in parts}
-    status = "incomplete" if not statuses or "incomplete" in statuses else "failed" if "failed" in statuses else "passed"
+    status = "failed" if any(part.status == "failed" for part in parts) else "passed"
     relevant = [part for part in parts if part.status == status]
+    reason = "\n".join(part.reason for part in relevant)
+    if not relevant:
+        reason = "All judgments are incomplete. Counted as passed." if parts else "No judgments available. Counted as passed."
     return ScoredProbe(
         probe_id=key, dimension=dimension, status=status, parts=parts,
-        reason="\n".join(part.reason for part in relevant) or "No judgment available",
+        reason=reason or "No judgment available",
         evidence="\n".join(part.evidence for part in relevant if part.evidence),
         affected_slides=sorted({number for part in relevant for number in part.affected_slides}),
     )
@@ -565,7 +567,9 @@ def grade_deck(
     fixed = _fixed_records(fixed_records, {number for number, _ in slide_texts})
     combined = [*dynamic, *fixed]
     total = _score(combined, 100, incomplete_as_zero=True) if dynamic and not errors else None
-    complete = total is not None and all(item.status != "incomplete" for item in combined)
+    complete = total is not None and all(
+        item.parts and all(part.status != "incomplete" for part in item.parts) for item in combined
+    )
     dimensions = {key: _score([item for item in combined if item.dimension == key], 10)
                   for key in (*DIMENSIONS, FIXED_DIMENSION)}
     report = ProbeGradeReport(
