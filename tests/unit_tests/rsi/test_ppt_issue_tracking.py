@@ -77,7 +77,7 @@ def test_deterministic_verification_requires_metric_and_scope():
 
 
 @pytest.mark.asyncio
-async def test_default_evaluator_verifies_before_discovery_and_uses_native_baselines(tmp_path, monkeypatch):
+async def test_probe_triage_closes_a_rechecked_issue(tmp_path, monkeypatch):
     content, visual, blueprint = [tmp_path / name for name in ("content.json", "visual.json", "outline.json")]
     write_json(content, {"probes": [], "model": "model", "endpoint_hash": flow.digest("https://example.invalid")})
     write_json(visual, {"pages": {}, "model": "model", "endpoint_hash": flow.digest("https://example.invalid")})
@@ -86,7 +86,6 @@ async def test_default_evaluator_verifies_before_discovery_and_uses_native_basel
     baseline = _report("ppt-v0", original, native_reports={
         "content": str(content), "visual": str(visual), "blueprint": str(blueprint),
     })
-    order = []
     monkeypatch.setenv("OPENAI_BASE_URL", "https://example.invalid")
     monkeypatch.setattr(flow, "_slide_texts", lambda pptx: [(1, "Changed title")])
     png = tmp_path / "slide.png"
@@ -94,27 +93,28 @@ async def test_default_evaluator_verifies_before_discovery_and_uses_native_basel
     monkeypatch.setattr(artifact_visual, "capture_artifact", lambda *args: ([{"slide_id": 1, "png": str(png)}], {}))
     GradeJudge(monkeypatch)
 
-    def verify(*args):
-        order.append("verify")
-        return {original[0].issue_id: ("resolved", "Corrected claim")}
-
-    def discover(source, *args, **kwargs):
-        order.append("discover")
+    def discover(source, output, options, **kwargs):
         assert kwargs["baseline"]["probes"] == []
         assert "Stable" in (source / "blueprint.json").read_text(encoding="utf-8")
-        return {"status": "passed", "probes": fixed_records(slides=[1])}
+        assert options["turn_index"] == 1
+        assert options["open_issues"][0]["issue_id"] == original[0].issue_id
+        assert options["open_issues"][0]["source_probe"] == "D04"
+        return {
+            "status": "passed", "probes": fixed_records(slides=[1]),
+            "issue_triage": [{"issue_id": original[0].issue_id, "verdict": "resolved", "evidence": "探针复核已消失"}],
+        }
 
     def vision(*args, **kwargs):
         assert kwargs["baseline"]["pages"] == {}
         return {"coverage_complete": True, "issues": [], "pages": {}}
 
-    monkeypatch.setattr(flow, "verify_open", verify)
     monkeypatch.setattr(evaluation, "review_run", discover)
     monkeypatch.setattr(artifact_visual, "review_artifact_visual", vision)
-    brief = PptTaskSpec(topic="Topic")
     monkeypatch.setattr(flow, "requirements_from_brief", lambda brief: [])
-    report = await flow._evaluate(Path("deck.pptx"), brief, "Topic", tmp_path / "current", "ppt-v1", "r2", "model", baseline=baseline)
-    assert order == ["verify", "discover"]
+    report = await flow._evaluate(
+        Path("deck.pptx"), PptTaskSpec(topic="Topic"), "Topic", tmp_path / "current", "ppt-v1", "r2", "model", baseline=baseline,
+    )
+    assert report.issues[0].issue_id == original[0].issue_id
     assert report.issues[0].status == "resolved" and report.ready_for_delivery
 
 

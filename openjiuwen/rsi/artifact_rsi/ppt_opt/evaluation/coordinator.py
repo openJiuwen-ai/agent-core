@@ -192,6 +192,8 @@ def review_pages(pages, output_dir, options=None, baseline=None):
                 "probe_root": str(probe_root),
                 "api": options.get("api", "openai"),
                 "baseline": baseline,
+                "open_issues": options.get("open_issues") or [],
+                "turn_index": int(options.get("turn_index") or 0),
                 "content_workers": options.get("content_workers", 3),
                 "request_limit": options.get("request_limit", 4),
                 "request_limit_dir": str(options.get("request_limit_dir") or output_dir / "request_slots"),

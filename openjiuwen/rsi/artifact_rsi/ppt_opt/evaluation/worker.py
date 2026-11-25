@@ -3,6 +3,7 @@
 
 import copy
 import json
+import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -30,6 +31,115 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.runtime import request_scope
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.snapshot import file_hash
 
 ROOT = Path(__file__).resolve().parent
+_VERDICTS = {"RESOLVED", "PERSISTED", "WORSENED", "PARTIALLY_MITIGATED"}
+_SEVERITY = {"critical": "critical", "high": "major", "medium": "minor", "low": "minor", "major": "major", "minor": "minor"}
+
+
+def _message_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(part.get("text", "") for part in content if isinstance(part, dict))
+    return ""
+
+
+def _json_object(raw):
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip())
+    data = json.loads(cleaned)
+    if not isinstance(data, dict):
+        raise invalid("Probe response must be a JSON object")
+    return data
+
+
+def validate_verdict_output(raw):
+    """Accept the verdict-only payload returned before a probe looks for new issues."""
+    data = _json_object(raw)
+    verdicts = data.get("previous_issue_verdicts")
+    if not isinstance(verdicts, list) or not verdicts:
+        raise invalid("Triage response must list previous_issue_verdicts")
+    for item in verdicts:
+        verdict = str(item.get("verdict") or "").upper() if isinstance(item, dict) else ""
+        if (
+            not isinstance(item, dict)
+            or not str(item.get("issue_id") or "").strip()
+            or (verdict not in _VERDICTS and "PARTIAL" not in verdict)
+        ):
+            raise invalid("Triage verdict requires an issue_id and a known verdict")
+    return data
+
+
+def _probe_payload(raw):
+    """Let a differential reply use new_issues where the fresh schema says issues."""
+    data = _json_object(raw)
+    if not isinstance(data.get("issues"), list) and isinstance(data.get("new_issues"), list):
+        return json.dumps({**data, "issues": data["new_issues"]}, ensure_ascii=False)
+    return raw
+
+
+def _probe_labels(raw) -> set[str]:
+    labels = set()
+    for key in ("source_probe", "category", "probe_id", "rubric_id"):
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            labels.add(value.strip())
+    for value in raw.get("source_probes") or []:
+        if isinstance(value, str) and value.strip():
+            labels.add(value.strip())
+    return labels
+
+
+def issues_for_probe(raw_issues, probe_id, definition, scope) -> list:
+    """Issues of this probe whose pages are covered by the current invocation."""
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.common import IssueStatus, Severity
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.issue import Issue, IssueEvidence
+
+    selected = []
+    pages = set(scope)
+    for raw in raw_issues or []:
+        if not isinstance(raw, dict) or probe_id not in _probe_labels(raw):
+            continue
+        slides = [value for value in (raw.get("affected_slides") or []) if isinstance(value, int) and value >= 1]
+        if slides and not set(slides) <= pages:
+            continue
+        if not slides and not (definition.is_deck_level or definition.is_cross_slide):
+            continue
+        target = raw.get("verification_target") if isinstance(raw.get("verification_target"), dict) else {}
+        evidence = raw.get("evidence")
+        description = evidence if isinstance(evidence, str) else ""
+        if isinstance(evidence, dict):
+            description = str(evidence.get("description") or "")
+        description = description or str(raw.get("description") or "")
+        selected.append(Issue(
+            issue_id=str(raw.get("issue_id") or "").strip() or f"{probe_id}-previous",
+            rubric_id=probe_id,
+            issue_type=definition.name,
+            severity=Severity(_SEVERITY.get(str(raw.get("severity") or ""), "major")),
+            affected_slides=slides,
+            evidence=IssueEvidence(
+                description=description,
+                object_refs=[str(ref) for ref in (target.get("object_refs") or []) if isinstance(ref, str)],
+            ),
+            status=IssueStatus.OPEN,
+            source_probe_id=f"probe_{probe_id}",
+        ))
+    return selected
+
+
+def partition_probe_issues(issues, prior_ids):
+    """Keep a triage verdict only after this turn actually rechecked that issue."""
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.common import IssueStatus
+
+    fresh, triage = [], []
+    for issue in issues:
+        if issue.issue_id not in prior_ids:
+            fresh.append(issue)
+            continue
+        if issue.last_triaged_turn is None:
+            continue
+        verdict = "resolved" if issue.status == IssueStatus.RESOLVED else "open"
+        evidence = issue.planned_fix or (issue.evidence.description if issue.evidence else "")
+        triage.append({"issue_id": issue.issue_id, "verdict": verdict, "evidence": evidence.strip()})
+    return fresh, triage
 
 
 class LoggedProbeClient:
@@ -73,10 +183,14 @@ class LoggedProbeClient:
             raw, tokens_in, tokens_out, elapsed = call_llm(self.client, self.model, system_prompt, content)
             prefix.with_suffix(".response.txt").write_text(raw, encoding="utf-8")
             record.update(input_tokens=tokens_in, output_tokens=tokens_out, elapsed_seconds=elapsed)
-            parsed = validate_probe_output(raw, self.probe_id, self.slide_ids)
-            if self.pages:
-                validate_observation_refs(parsed, self.pages)
-            record["unresolved_observations"] = parsed.get("unresolved_observations", [])
+            if "Verdict-Only Mode" in _message_text(content):
+                validate_verdict_output(raw)
+                record["unresolved_observations"] = []
+            else:
+                parsed = validate_probe_output(_probe_payload(raw), self.probe_id, self.slide_ids)
+                if self.pages:
+                    validate_observation_refs(parsed, self.pages)
+                record["unresolved_observations"] = parsed.get("unresolved_observations", [])
             record["status"] = "completed"
             return raw
         except Exception as error:
@@ -279,6 +393,7 @@ def run(request):
                     + json.dumps([item for item in obligations if item["slide_id"] in scope], ensure_ascii=False)
                 )
                 task_suffix += reading_prompt(selected_pages)
+                ledger = issues_for_probe(request.get("open_issues"), probe_id, definition, scope)
                 with (
                     budget_scope(request.get("budget_dir")),
                     request_scope(request.get("request_limit_dir"), request.get("request_limit", 4)),
@@ -294,15 +409,22 @@ def run(request):
                         evidence=copy.deepcopy(evidence),
                         source_store=copy.deepcopy(store),
                         system_prompt_suffix=task_suffix,
+                        previous_issues=ledger or None,
+                        turn_index=int(request.get("turn_index") or 0) if ledger else 0,
                     )
                 if not calls or calls[-1]["status"] != "completed":
                     raise invalid("Probe request failed or returned invalid output; not a pass")
-                findings = ground_findings([issue.model_dump(mode="json") for issue in issues], selected_pages)
+                fresh, triage = partition_probe_issues(issues, {item.issue_id for item in ledger})
+                findings = ground_findings([issue.model_dump(mode="json") for issue in fresh], selected_pages)
+                for finding in findings:
+                    finding["probe_id"] = probe_id
                 unresolved = calls[-1].get("unresolved_observations", [])
                 incomplete = bool(unresolved) or any(issue["observation_status"] == "unconfirmed" for issue in findings)
+                carried = any(item["verdict"] == "open" for item in triage)
                 record.update(
-                    status="incomplete" if incomplete else "failed" if findings else "passed",
+                    status="incomplete" if incomplete else "failed" if findings or carried else "passed",
                     issues=findings,
+                    triage=triage,
                     unresolved_observations=unresolved,
                     reason="Evidence observation unresolved or finding lacks actual object anchors"
                     if incomplete
@@ -339,9 +461,10 @@ def run(request):
                 else "incomplete"
                 if any(part["status"] == "incomplete" for part in parts)
                 else "failed"
-                if any(part["issues"] for part in parts)
+                if any(part["issues"] or any(item.get("verdict") == "open" for item in part.get("triage", [])) for part in parts)
                 else "passed",
                 "issues": [issue for part in parts for issue in part["issues"]],
+                "triage": [item for part in parts for item in part.get("triage", [])],
                 "execution": "reused" if all(part["execution"] == "reused" for part in parts) else "executed",
                 "elapsed_seconds": sum(part["elapsed_seconds"] for part in parts),
                 "parts": parts,
@@ -360,6 +483,7 @@ def run(request):
         input_tokens=sum(item.get("input_tokens", 0) for item in all_calls),
         output_tokens=sum(item.get("output_tokens", 0) for item in all_calls),
         model_calls=len(all_calls),
+        issue_triage=[item for record in records for item in record.get("triage", [])],
         bridge_policy="source-probe-bridge-v3-reading",
         content_workers=workers,
         elapsed_seconds=time.monotonic() - started,

@@ -19,7 +19,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import EvaluationReport, 
 from tests.unit_tests.rsi.ppt_grade_fixture import GradeJudge, fixed_records
 
 
-def _grade(workspace: Path, revision=1, *, omit_slide=False, fixed=None):
+def _grade(workspace: Path, revision=1, *, omit_slide=False, fixed=None, previous=None):
     image = workspace / "mock.png"
     image.write_bytes(b"mock PNG")
     available = [1] if omit_slide else [1, 2]
@@ -27,7 +27,7 @@ def _grade(workspace: Path, revision=1, *, omit_slide=False, fixed=None):
     return grade.grade_deck(
         workspace, revision, {"requirement": "Summarize KPIs", "brief": {"topic": "KPIs"}},
         [(1, "Title"), (2, "KPI cards")], (snapshots, {}), "model",
-        fixed_records=fixed_records() if fixed is None else fixed,
+        fixed_records=fixed_records() if fixed is None else fixed, previous_issues=previous,
     )
 
 
@@ -65,6 +65,30 @@ def test_equal_probe_scores_and_saved_definitions(tmp_path, monkeypatch):
     serialized = _report(first).model_dump()
     assert set(serialized["overall"]) == {*grade.DIMENSIONS, "fixed_probes"}
     assert EvaluationReport.model_validate(serialized).model_dump() == serialized
+
+
+def test_open_dynamic_issue_stays_on_its_id_and_fails_the_probe(tmp_path, monkeypatch):
+    GradeJudge(monkeypatch)
+    _grade(tmp_path)
+    saved = json.loads((tmp_path / grade.probe_location(1)).read_text(encoding="utf-8"))["probes"]
+    layout_id = next(key for key, item in saved.items() if item["dimension"] == "layout_aesthetics")
+    old = Issue(
+        issue_id="old-layout", tracking_key="layout-key", source_probe=layout_id, category="quality",
+        severity="low", description="图表挤在一起", evidence="两块重叠", affected_slides=[2], status="open",
+        verification_target={"requires_vision": True},
+    )
+    result = _grade(tmp_path, previous=[old])
+    layout = next(item for item in result.report.probes if item.probe_id == layout_id)
+    assert result.triage == [{
+        "issue_id": "old-layout", "verdict": "open", "evidence": "rechecked against the current slide",
+    }]
+    assert layout.status == "failed" and layout.affected_slides == [2]
+    assert all(issue.tracking_key != "layout-key" for issue in result.issues)
+
+    GradeJudge(monkeypatch, verdicts={"old-layout": "RESOLVED"})
+    resolved = _grade(tmp_path, previous=[old])
+    layout = next(item for item in resolved.report.probes if item.probe_id == layout_id)
+    assert resolved.triage[0]["verdict"] == "resolved" and layout.status == "passed"
 
 
 def test_incomplete_groups_preserve_other_results(tmp_path, monkeypatch):

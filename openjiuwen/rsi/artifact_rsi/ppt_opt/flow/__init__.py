@@ -27,7 +27,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import Budget, BudgetExceeded, b
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import digest
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import grade
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.issue_tracking import (
-    TRACKING_VERSION, compare_regressions, deduplicate_probe_issues, finding_key, merge_issues, verify_open,
+    TRACKING_VERSION, compare_regressions, deduplicate_probe_issues, finding_key, merge_issues,
 )
 from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import bind_context, log_event, log_issues, task_entry
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import (
@@ -1238,14 +1238,18 @@ async def _evaluate(
         if prior_blueprint and [s["slide_id"] for s in prior_blueprint["slides"]] == [s["slide_id"] for s in fresh_blueprint["slides"]]:
             write_json(run_path / "blueprint.json", prior_blueprint)
         captured = await asyncio.to_thread(capture_artifact, pptx, review_dir / "visual", len(slide_texts))
-        checks = await asyncio.to_thread(
-            verify_open, baseline.issues if baseline else [], slide_texts, captured[0],
-            _source(brief, requirement), review_model, cached_visual,
-        )
-        write_json(review_dir / "issue_verification.json", checks)
+        checks = {}
         kwargs = {"baseline": cached_content} if cached_content else {}
+        open_issues = [
+            issue.model_dump(mode="json")
+            for issue in (baseline.issues if baseline else [])
+            if issue.status in {"open", "planned", "regressed"}
+        ]
         raw = await asyncio.to_thread(
-            review_run, run_path, review_dir / "review", {"model": review_model, "cache_enabled": True},
+            review_run, run_path, review_dir / "review", {
+                "model": review_model, "cache_enabled": True,
+                "turn_index": 1 if open_issues else 0, "open_issues": open_issues,
+            },
             requirements=requirements or None, **kwargs,
         )
         visual = await asyncio.to_thread(
@@ -1261,6 +1265,7 @@ async def _evaluate(
         grading = await asyncio.to_thread(
             grade.grade_deck, workspace, brief_revision, {"requirement": requirement, "brief": brief.model_dump(mode="json")},
             slide_texts, captured, review_model, fixed_records=raw.get("probes", []),
+            previous_issues=baseline.issues if baseline else [],
         )
         previous_issues = baseline.issues if baseline else []
         findings, dedup_status, dedup_error = await asyncio.to_thread(
@@ -1281,6 +1286,11 @@ async def _evaluate(
     report.score_is_measured = grading.total_score is not None
     report.visual_coverage_complete = visual["coverage_complete"]
     report.coverage_complete = report.coverage_complete and report.visual_coverage_complete and report.score_is_measured
+    for item in [*(raw.get("issue_triage") or []), *grading.triage]:
+        issue_id = str(item.get("issue_id") or "")
+        verdict = str(item.get("verdict") or "")
+        if issue_id and verdict in {"resolved", "open"}:
+            checks[issue_id] = (verdict, str(item.get("evidence") or "本轮探针复核"))
     if not report.coverage_complete:
         checks = {
             key: ("uncertain", "本轮评估覆盖不完整，暂不关闭") if value[0] == "resolved" else value

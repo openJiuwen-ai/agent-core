@@ -13,15 +13,23 @@ def fixed_records(*, failed=(), missing=(), slides=(1, 2)):
 
 
 class GradeJudge:
-    def __init__(self, monkeypatch, *, failures=(), omit=None):
+    def __init__(self, monkeypatch, *, failures=(), omit=None, verdicts=None):
         self.calls = []
         self.failures = set(failures)
         self.omit = omit
+        self.verdicts = verdicts or {}
         monkeypatch.setattr(grade, "_judge", self.reply)
 
     def reply(self, model, prompt, content, **kwargs):
         visual = isinstance(content, list)
         payload = json.loads(content[0]["text"] if visual else content)
+        if "previous_issues" in payload and "probes" not in payload:
+            self.calls.append("triage")
+            return {"previous_issue_verdicts": [
+                {"issue_id": item["issue_id"], "verdict": self.verdicts.get(item["issue_id"], "PERSISTED"),
+                 "reasoning": "rechecked against the current slide"}
+                for item in payload["previous_issues"]
+            ]}
         if "probes" not in payload:
             self.calls.append("generate")
             dimensions = [*grade.DIMENSIONS, "comprehensiveness"]
@@ -34,9 +42,10 @@ class GradeJudge:
         pages = [int(page) for page in payload["slides"]]
         self.calls.append(pages[0] if visual else "text")
         return {"results": [
-            {"probe_id": key, "status": "failed" if (key, pages[-1]) in self.failures else "passed",
-             "affected_slides": pages, "reason": f"Judgment from slide {pages[-1]}",
-             "evidence": f"Visible KPI card on slide {pages[-1]}", "anchor": f"KPI card {pages[-1]}",
-             "severity": "low", "impact": "The label is hidden", "suggestion": "Increase spacing"}
+            {"probe_id": key, "issues": [{
+                "affected_slides": pages, "reason": f"Judgment from slide {pages[-1]}",
+                "evidence": f"Visible KPI card on slide {pages[-1]}", "anchor": f"KPI card {pages[-1]}",
+                "severity": "low", "impact": "The label is hidden", "suggestion": "Increase spacing",
+            }] if (key, pages[-1]) in self.failures else []}
             for key in payload["probes"] if key != self.omit
         ]}
