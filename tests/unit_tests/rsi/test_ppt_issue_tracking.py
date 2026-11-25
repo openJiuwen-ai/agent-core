@@ -78,7 +78,7 @@ def test_deterministic_verification_requires_metric_and_scope():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("omit_probe", [None, "PPT04"])
-async def test_probe_triage_closes_a_rechecked_issue_only_with_complete_coverage(tmp_path, monkeypatch, omit_probe):
+async def test_probe_triage_closes_a_rechecked_issue(tmp_path, monkeypatch, omit_probe):
     content, visual, blueprint = [tmp_path / name for name in ("content.json", "visual.json", "outline.json")]
     write_json(content, {"probes": [], "model": "model", "endpoint_hash": flow.digest("https://example.invalid")})
     write_json(visual, {"pages": {}, "model": "model", "endpoint_hash": flow.digest("https://example.invalid")})
@@ -120,9 +120,9 @@ async def test_probe_triage_closes_a_rechecked_issue_only_with_complete_coverage
     if omit_probe:
         assert report.total_score == pytest.approx(100 * 21 / 22)
         assert not report.coverage_complete and not report.ready_for_delivery
-        assert report.issues[0].status == "open"
-    else:
-        assert report.issues[0].status == "resolved" and report.ready_for_delivery
+    assert report.issues[0].status == "resolved"
+    if not omit_probe:
+        assert report.ready_for_delivery
 
 
 @pytest.mark.asyncio

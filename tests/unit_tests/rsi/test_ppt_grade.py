@@ -119,7 +119,8 @@ def test_one_dynamic_probe_failure_leaves_the_others_running(tmp_path, monkeypat
     other = next(item for item in result.report.probes if item.probe_id == "PPT01")
     assert insight.status == "incomplete" and "BudgetExceeded" in insight.reason
     assert other.status == "passed"
-    assert result.total_score is None
+    assert result.total_score == pytest.approx(100 * 21 / 22)
+    assert result.report.status == "incomplete"
 
 
 def test_incomplete_groups_preserve_other_results(tmp_path, monkeypatch):
