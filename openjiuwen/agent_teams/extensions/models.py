@@ -19,7 +19,7 @@ through ``ops.team.policy_context()`` / ``ops.team.reliability_context()``.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from openjiuwen.agent_teams.monitor.models import MonitorEvent
 from openjiuwen.agent_teams.schema.team import TeamRole
@@ -188,6 +188,36 @@ class TeamReliabilityContext:
     restart_intensity: "RestartIntensityConfig | None" = None
 
 
+@dataclass(frozen=True, slots=True)
+class TeamHarnessCreateInput:
+    """The creation target of one member harness build.
+
+    ``config`` is the creation config in mapping form — the generic keys
+    (cwd / env / inherit_process_env / skills / skill_conflict, plus
+    cli_path / system_prompt_mode when configured). Handlers on the chain
+    may rewrite the values of keys already present or add new ones; the
+    supplying handler decides what it consumes. Team identity, host
+    permissions, sessions, credentials and checkpoints never appear here.
+    """
+
+    team_name: str
+    member_name: str | None
+    provider: str
+    config: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class TeamHarnessCreateOutput:
+    """The unstarted harness instance of one member harness build.
+
+    The returned instance satisfies the public harness protocol and is
+    validated by the build entry before the member assembly adopts it:
+    the team keeps owning identity, tool wiring, start, resume and stop.
+    """
+
+    harness: Any
+
+
 __all__ = [
     "TeamMonitorEventInput",
     "TeamMonitorEventOutput",
@@ -195,6 +225,8 @@ __all__ = [
     "TeamPolicyBuildOutput",
     "TeamPolicyContext",
     "TeamDetectorContext",
+    "TeamHarnessCreateInput",
+    "TeamHarnessCreateOutput",
     "TeamReliabilityBuildInput",
     "TeamReliabilityBuildOutput",
     "TeamReliabilityContext",

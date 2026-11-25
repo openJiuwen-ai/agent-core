@@ -3668,13 +3668,15 @@ class TeamBackend:
                 the member resident.
 
         Returns:
-            ``MemberOpResult`` — failure if the backend name is unknown, its
-            optional SDK is not installed, or the underlying ``spawn_member``
-            rejects the registration.
+            ``MemberOpResult`` — failure if the kind is not declared on the
+            spec, its optional SDK is not installed, or the underlying
+            ``spawn_member`` rejects the registration. A declared name the
+            known backends do not recognize is deferred, not rejected here:
+            it resolves through the ``team.create_harness`` extension chain
+            at creation time and fails explicitly there when no plugin
+            supplies a harness.
         """
         from openjiuwen.agent_teams.external.cli_agent.backends import (
-            available_backends,
-            is_known_backend,
             missing_sdk_requirement,
         )
 
@@ -3687,8 +3689,6 @@ class TeamBackend:
                 f"cli_agent '{cli_agent}' is not declared in TeamAgentSpec.external_cli_agents "
                 f"(declared: {declared}); add a static config entry for it first"
             )
-        if not is_known_backend(cli_agent):
-            return MemberOpResult.fail(f"Unknown cli_agent '{cli_agent}'; known: {', '.join(available_backends())}")
         # Fail at registration rather than at the lazy startup triggered by the
         # first message: the SDK is only imported when the member process is
         # spawned, which would otherwise surface as an opaque send failure.

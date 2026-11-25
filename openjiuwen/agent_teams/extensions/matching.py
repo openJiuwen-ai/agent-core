@@ -30,6 +30,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from openjiuwen.agent_teams.extensions.models import (
+    TeamHarnessCreateInput,
     TeamMonitorEventInput,
     TeamPolicyBuildInput,
     TeamReliabilityBuildInput,
@@ -140,8 +141,30 @@ def match_team_build_reliability(event_input: EventInput, match_pattern: MatchPa
     )
 
 
+def match_team_create_harness(event_input: EventInput, match_pattern: MatchPattern) -> bool:
+    """Match a ``team.create_harness`` pattern against one creation target.
+
+    ``provider`` matches the plugin agent name of the creation target — a
+    spec-declared name no known backend resolves (only plugin-sourced
+    members trigger the event); the field has no enum domain — plugin
+    names are open.
+    """
+    if not isinstance(event_input, TeamHarnessCreateInput):
+        return False
+    return _match_all_specified(
+        match_pattern,
+        enum_domains={},
+        input_fields={
+            "provider": event_input.provider,
+            "team_name": event_input.team_name,
+            "member_name": event_input.member_name,
+        },
+    )
+
+
 __all__ = [
     "match_team_build_policy",
     "match_team_build_reliability",
+    "match_team_create_harness",
     "match_team_monitor_event",
 ]

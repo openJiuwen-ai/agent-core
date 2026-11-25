@@ -30,9 +30,12 @@ from typing import TYPE_CHECKING, Final
 from openjiuwen.agent_teams.extensions.matching import (
     match_team_build_policy,
     match_team_build_reliability,
+    match_team_create_harness,
     match_team_monitor_event,
 )
 from openjiuwen.agent_teams.extensions.models import (
+    TeamHarnessCreateInput,
+    TeamHarnessCreateOutput,
     TeamMonitorEventInput,
     TeamMonitorEventOutput,
     TeamPolicyBuildInput,
@@ -75,6 +78,9 @@ TEAM_BUILD_POLICY: Final[EventType] = "team.build_policy"
 TEAM_BUILD_RELIABILITY: Final[EventType] = "team.build_reliability"
 """Detector factory set assembly for one member build target."""
 
+TEAM_CREATE_HARNESS: Final[EventType] = "team.create_harness"
+"""Unstarted harness instance creation for one member build target."""
+
 
 def _monitor_event_input_validator(event_input: object) -> bool:
     """Accept only a typed monitor-event input — an empty pattern cannot bypass this."""
@@ -104,6 +110,16 @@ def _build_reliability_input_validator(event_input: object) -> bool:
 def _build_reliability_output_validator(event_output: object | None) -> bool:
     """Accept only a typed reliability build output."""
     return isinstance(event_output, TeamReliabilityBuildOutput)
+
+
+def _create_harness_input_validator(event_input: object) -> bool:
+    """Accept only a typed harness creation target."""
+    return isinstance(event_input, TeamHarnessCreateInput)
+
+
+def _create_harness_output_validator(event_output: object | None) -> bool:
+    """Accept only a typed harness creation output."""
+    return isinstance(event_output, TeamHarnessCreateOutput)
 
 
 async def team_monitor_event_core(
@@ -235,6 +251,13 @@ def register_team_event_types(bus: "ExtensionEventBusProtocol") -> None:
         _team_build_reliability_core,
         input_validator=_build_reliability_input_validator,
         output_validator=_build_reliability_output_validator,
+    )
+    bus.register_event_type(
+        TEAM_CREATE_HARNESS,
+        match_team_create_harness,
+        _team_create_harness_core,
+        input_validator=_create_harness_input_validator,
+        output_validator=_create_harness_output_validator,
     )
 
 
@@ -391,11 +414,88 @@ async def build_team_reliability_factories(
     return output
 
 
+async def _team_create_harness_core(
+    event: Event,
+    _ops: EventHandlerOps | None,
+    _event_next: EventNext,
+) -> TeamHarnessCreateOutput:
+    """The chain end: no handler supplied a harness — an explicit failure.
+
+    ``team.create_harness`` serves plugin-sourced members only (a declared
+    ``cli_agent`` no known backend resolves): there is no default creator,
+    so a chain that reaches the CORE means no plugin supplied an instance —
+    the plugin is missing, not loaded, or was uninstalled. Never a silent
+    fallback — the same contract as the other team build COREs.
+    """
+    input_ = event.event_input
+    provider = input_.provider if isinstance(input_, TeamHarnessCreateInput) else "unknown"
+    raise_error(
+        StatusCode.AGENT_TEAM_STATE_INVALID,
+        reason=f"team.create_harness for provider '{provider}': no handler supplied a harness",
+    )
+    return None  # unreachable; raise_error always raises
+
+
+async def build_team_harness(
+    create_input: TeamHarnessCreateInput,
+    *,
+    bus: "ExtensionEventBusProtocol | None" = None,
+    session_id: str | None = None,
+) -> TeamHarnessCreateOutput:
+    """Assemble one member's harness through the extension boundary.
+
+    With ``bus`` set this is the build entry: it binds the creation target's
+    team, triggers ``team.create_harness`` and validates the final output.
+    The event serves plugin-sourced members (a declared ``cli_agent`` no
+    known backend resolves): a matching handler must supply the unstarted
+    harness; the chain reaching its CORE end is the explicit no-supply
+    failure. No bus is an explicit error too — plugin agents never
+    silently fall back.
+
+    Args:
+        create_input: The creation target (team / member / provider /
+            config mapping).
+        bus: The host-initialized bus.
+        session_id: Session the build runs under, handed to the trigger.
+
+    Returns:
+        The validated harness build output — the instance is unstarted and
+        carries a ``card`` (the member assembly reads it before mounting
+        the team MCP server).
+
+    Raises:
+        BaseError: ``AGENT_TEAM_STATE_INVALID`` when no bus is wired, the
+            triggered chain returned an invalid output, or the returned
+            harness is missing or exposes no ``card``.
+    """
+    if bus is None:
+        raise_error(
+            StatusCode.AGENT_TEAM_STATE_INVALID,
+            reason="team.create_harness requires the extension bus",
+        )
+    session = SessionContext(session_id=session_id) if session_id else None
+    with bind_team_scope(create_input.team_name):
+        output = await bus.trigger(Event(TEAM_CREATE_HARNESS, create_input), session)
+    if not isinstance(output, TeamHarnessCreateOutput):
+        raise_error(
+            StatusCode.AGENT_TEAM_STATE_INVALID,
+            reason="team.create_harness returned an invalid output",
+        )
+    if output.harness is None or not hasattr(output.harness, "card"):
+        raise_error(
+            StatusCode.AGENT_TEAM_STATE_INVALID,
+            reason="team.create_harness returned a harness without a card",
+        )
+    return output
+
+
 __all__ = [
     "TEAM_BUILD_POLICY",
     "TEAM_BUILD_RELIABILITY",
+    "TEAM_CREATE_HARNESS",
     "TEAM_MONITOR_EVENT",
     "build_monitor_event_dispatcher",
+    "build_team_harness",
     "build_team_policy_sections",
     "build_team_reliability_factories",
     "register_team_event_types",
