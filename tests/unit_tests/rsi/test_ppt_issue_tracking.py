@@ -77,7 +77,8 @@ def test_deterministic_verification_requires_metric_and_scope():
 
 
 @pytest.mark.asyncio
-async def test_probe_triage_closes_a_rechecked_issue(tmp_path, monkeypatch):
+@pytest.mark.parametrize("omit_probe", [None, "PPT04"])
+async def test_probe_triage_closes_a_rechecked_issue_only_with_complete_coverage(tmp_path, monkeypatch, omit_probe):
     content, visual, blueprint = [tmp_path / name for name in ("content.json", "visual.json", "outline.json")]
     write_json(content, {"probes": [], "model": "model", "endpoint_hash": flow.digest("https://example.invalid")})
     write_json(visual, {"pages": {}, "model": "model", "endpoint_hash": flow.digest("https://example.invalid")})
@@ -91,7 +92,7 @@ async def test_probe_triage_closes_a_rechecked_issue(tmp_path, monkeypatch):
     png = tmp_path / "slide.png"
     png.write_bytes(b"mock render")
     monkeypatch.setattr(artifact_visual, "capture_artifact", lambda *args: ([{"slide_id": 1, "png": str(png)}], {}))
-    GradeJudge(monkeypatch)
+    GradeJudge(monkeypatch, omit=omit_probe)
 
     def discover(source, output, options, **kwargs):
         assert kwargs["baseline"]["probes"] == []
@@ -115,7 +116,13 @@ async def test_probe_triage_closes_a_rechecked_issue(tmp_path, monkeypatch):
         Path("deck.pptx"), PptTaskSpec(topic="Topic"), "Topic", tmp_path / "current", "ppt-v1", "r2", "model", baseline=baseline,
     )
     assert report.issues[0].issue_id == original[0].issue_id
-    assert report.issues[0].status == "resolved" and report.ready_for_delivery
+    assert report.visual_coverage_complete and report.score_is_measured
+    if omit_probe:
+        assert report.total_score == pytest.approx(100 * 21 / 22)
+        assert not report.coverage_complete and not report.ready_for_delivery
+        assert report.issues[0].status == "open"
+    else:
+        assert report.issues[0].status == "resolved" and report.ready_for_delivery
 
 
 @pytest.mark.asyncio

@@ -436,8 +436,8 @@ def _fixed_records(records: list[dict], slide_ids: set[int]) -> list[ScoredProbe
     return results
 
 
-def _score(probes: list[ScoredProbe], scale: int) -> float | None:
-    if not probes or any(item.status == "incomplete" for item in probes):
+def _score(probes: list[ScoredProbe], scale: int, *, incomplete_as_zero: bool = False) -> float | None:
+    if not probes or (not incomplete_as_zero and any(item.status == "incomplete" for item in probes)):
         return None
     return round(sum(item.status == "passed" for item in probes) * scale / len(probes), 6)
 
@@ -564,11 +564,12 @@ def grade_deck(
         ]
     fixed = _fixed_records(fixed_records, {number for number, _ in slide_texts})
     combined = [*dynamic, *fixed]
-    total = _score(combined, 100) if dynamic and not errors else None
+    total = _score(combined, 100, incomplete_as_zero=True) if dynamic and not errors else None
+    complete = total is not None and all(item.status != "incomplete" for item in combined)
     dimensions = {key: _score([item for item in combined if item.dimension == key], 10)
                   for key in (*DIMENSIONS, FIXED_DIMENSION)}
     report = ProbeGradeReport(
-        status="complete" if total is not None else "incomplete",
+        status="complete" if complete else "incomplete",
         probe_file=relative_path.as_posix(), probe_sha256=file_hash, scoring_sha256=scoring_identity(file_hash),
         dynamic=ProbeTally(passed=sum(item.status == "passed" for item in dynamic), total=len(dynamic)),
         fixed=ProbeTally(passed=sum(item.status == "passed" for item in fixed), total=len(fixed)),

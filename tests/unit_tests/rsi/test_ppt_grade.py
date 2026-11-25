@@ -32,11 +32,12 @@ def _grade(workspace: Path, revision=1, *, omit_slide=False, fixed=None, previou
 
 
 def _report(result, artifact_id="v1"):
+    complete = result.report.status == "complete"
     return EvaluationReport(
         artifact_id=artifact_id, evaluation_id=f"eval-{artifact_id}", overall=result.scores,
-        total_score=result.total_score, ready_for_delivery=result.total_score is not None,
+        total_score=result.total_score, ready_for_delivery=complete,
         ppt_bench=result.report, tracking_version=issue_tracking.TRACKING_VERSION,
-        score_is_measured=result.total_score is not None, coverage_complete=result.total_score is not None,
+        score_is_measured=result.total_score is not None, coverage_complete=complete,
         issues=result.issues,
     )
 
@@ -125,7 +126,8 @@ def test_incomplete_groups_preserve_other_results(tmp_path, monkeypatch):
     GradeJudge(monkeypatch, omit="PPT04")
     fixed = fixed_records(missing=["C01"])
     result = _grade(tmp_path, omit_slide=True, fixed=fixed)
-    assert result.total_score is None
+    assert result.total_score == pytest.approx(100 * 18 / 22)
+    assert result.report.status == "incomplete"
     assert result.scores.comprehensiveness == 10
     assert result.scores.readability is None
     assert result.scores.layout_aesthetics is None
@@ -147,7 +149,8 @@ def test_fixed_probe_counts_all_required_parts_once(tmp_path, monkeypatch):
     assert result.report.probes[7].reason == "Missing a key chart"
     fixed[0]["parts"][0]["status"] = "skipped"
     result = _grade(tmp_path, fixed=fixed)
-    assert result.total_score is None and result.scores.fixed_probes is None
+    assert result.total_score == pytest.approx(100 * 21 / 22)
+    assert result.report.status == "incomplete" and result.scores.fixed_probes is None
 
 
 def test_corrupt_probe_file_is_preserved(tmp_path, monkeypatch):

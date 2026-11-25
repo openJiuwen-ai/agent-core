@@ -1285,7 +1285,9 @@ async def _evaluate(
     report.ppt_bench = grading.report
     report.score_is_measured = grading.total_score is not None
     report.visual_coverage_complete = visual["coverage_complete"]
-    report.coverage_complete = report.coverage_complete and report.visual_coverage_complete and report.score_is_measured
+    report.coverage_complete = (
+        report.coverage_complete and report.visual_coverage_complete and grading.report.status == "complete"
+    )
     for item in [*(raw.get("issue_triage") or []), *grading.triage]:
         issue_id = str(item.get("issue_id") or "")
         verdict = str(item.get("verdict") or "")
