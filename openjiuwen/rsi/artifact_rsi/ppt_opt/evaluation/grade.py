@@ -8,6 +8,8 @@ import base64
 import hashlib
 import json
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal
@@ -16,10 +18,12 @@ from filelock import FileLock
 from openai import APIStatusError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
+from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import BudgetExceeded
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import digest
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import DEFAULT_PROBES
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.model_client import call_llm, get_client
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.runtime import request_scope
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import write_json
 from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import log_event, logging_scope
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import (
@@ -36,6 +40,9 @@ VISUAL_RUBRIC = Path(__file__).with_name("grade_visual_rubric.json")
 _Nonempty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _GENERATION_ATTEMPTS = 3
 _MAX_GENERATED_PROBES_PER_DIMENSION = 3
+# Same fan-out as the fixed CDE worker: one probe per request, three at a time.
+_JUDGMENT_WORKERS = 3
+_REQUEST_LIMIT = 4
 
 
 class ProbeDefinition(BaseModel):
@@ -492,42 +499,60 @@ def grade_deck(
         prior_keys = {issue.tracking_key for issue in carried if issue.tracking_key}
 
         def assess(
-            key: str, definition: ProbeDefinition, texts: dict[int, str], image: Path | None = None, missing: str = "",
-        ) -> None:
-            try:
-                if missing:
-                    raise ValueError(missing)
-                with logging_scope(
-                    workspace, operation="grade.dynamic_judgment", brief_revision=revision,
-                    probe_scope=definition.scope, probe_ids=[key], slide_ids=list(texts),
-                ):
-                    results, findings = _assess(
-                        model, prompt, task_input, {key: definition}, texts, image,
-                        known=carried, prior_keys=prior_keys,
-                    )
-            except BudgetExceeded:
-                raise
-            except Exception as error:
-                result = ProbeJudgment(
-                    status="incomplete", reason=f"{type(error).__name__}: {error}", affected_slides=list(texts),
-                )
-            else:
-                issues.extend(findings)
-                result = results[key]
-            observations[key].append(result)
-            scopes[key].append(tuple(sorted(texts)))
+            key: str, definition: ProbeDefinition, texts: dict[int, str], image: Path | None, missing: str,
+        ) -> tuple[str, ProbeJudgment, list[Issue], tuple[int, ...]]:
+            """One probe, one request. A failed call stays on this probe and does not stop the others."""
+            scope = tuple(sorted(texts))
+            error: BaseException | None = None
+            for attempt in range(2):
+                try:
+                    if missing:
+                        raise ValueError(missing)
+                    with request_scope(workspace / "request_slots", _REQUEST_LIMIT):
+                        with logging_scope(
+                            workspace, operation="grade.dynamic_judgment", brief_revision=revision,
+                            probe_scope=definition.scope, probe_ids=[key], slide_ids=list(texts),
+                        ):
+                            results, findings = _assess(
+                                model, prompt, task_input, {key: definition}, texts, image,
+                                known=carried, prior_keys=prior_keys,
+                            )
+                    return key, results[key], findings, scope
+                except (BaseError, ValueError, TypeError) as caught:
+                    error = caught
+                    if attempt:
+                        break
+                except Exception as caught:
+                    error = caught
+                    break
+            return key, ProbeJudgment(
+                status="incomplete", reason=f"{type(error).__name__}: {error}", affected_slides=list(texts),
+            ), [], scope
 
+        tasks: list[tuple[str, ProbeDefinition, dict[int, str], Path | None, str]] = []
         for key, definition in deck.items():
-            assess(key, definition, slides, missing="" if slides else "No PPT slides available")
+            tasks.append((key, definition, slides, None, "" if slides else "No PPT slides available"))
         for number, label in sorted(slides.items()):
             texts = {number: label}
             capture_error = capture_errors.get(str(number))
             image = images.get(number) if str(number) not in capture_errors else None
             for key, definition in page.items():
                 if image is None and definition.dimension in VISUAL_DIMENSIONS:
-                    assess(key, definition, texts, missing=capture_error or "No slide render is available")
+                    tasks.append((key, definition, texts, None, capture_error or "No slide render is available"))
                 else:
-                    assess(key, definition, texts, image)
+                    tasks.append((key, definition, texts, image, ""))
+        completed: dict[int, tuple[str, ProbeJudgment, list[Issue], tuple[int, ...]]] = {}
+        with ThreadPoolExecutor(max_workers=_JUDGMENT_WORKERS) as pool:
+            futures = {
+                pool.submit(copy_context().run, assess, *task): index for index, task in enumerate(tasks)
+            }
+            for future in as_completed(futures):
+                completed[futures[future]] = future.result()
+        for index in range(len(tasks)):
+            key, result, findings, scope = completed[index]
+            issues.extend(findings)
+            observations[key].append(result)
+            scopes[key].append(scope)
         if carried:
             pending = defaultdict(list)
             for issue in carried:

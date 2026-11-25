@@ -11,7 +11,7 @@ import pytest
 from openai import BadRequestError
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt import flow
-from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import Budget
+from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import Budget, BudgetExceeded
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import grade, issue_tracking
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import FlowConfig, write_json
 from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import logging_scope
@@ -45,7 +45,7 @@ def test_equal_probe_scores_and_saved_definitions(tmp_path, monkeypatch):
     judge = GradeJudge(monkeypatch, failures=[("PPT01", 2), ("PPT05", 2)])
     fixed = fixed_records(failed=["C01", "D03", "E04"])
     first = _grade(tmp_path, fixed=fixed)
-    assert judge.requests == [
+    assert sorted(judge.requests) == sorted([
         ([1, 2], ["PPT01"]),
         ([1, 2], ["PPT02"]),
         ([1, 2], ["PPT03"]),
@@ -55,7 +55,7 @@ def test_equal_probe_scores_and_saved_definitions(tmp_path, monkeypatch):
         ([1], ["PPT06"]),
         ([2], ["PPT05"]),
         ([2], ["PPT06"]),
-    ]
+    ])
     assert first.scores.comprehensiveness == 5
     assert first.scores.layout_aesthetics == 0
     assert first.scores.fixed_probes == 8
@@ -100,6 +100,25 @@ def test_open_dynamic_issue_stays_on_its_id_and_fails_the_probe(tmp_path, monkey
     resolved = _grade(tmp_path, previous=[old])
     layout = next(item for item in resolved.report.probes if item.probe_id == layout_id)
     assert resolved.triage[0]["verdict"] == "resolved" and layout.status == "passed"
+
+
+def test_one_dynamic_probe_failure_leaves_the_others_running(tmp_path, monkeypatch):
+    judge = GradeJudge(monkeypatch)
+    original = judge.reply
+
+    def fail_second_probe(model, prompt, content, **kwargs):
+        payload = json.loads(content[0]["text"] if isinstance(content, list) else content)
+        if "PPT02" in (payload.get("probes") or {}):
+            raise BudgetExceeded("停")
+        return original(model, prompt, content, **kwargs)
+
+    monkeypatch.setattr(grade, "_judge", fail_second_probe)
+    result = _grade(tmp_path)
+    insight = next(item for item in result.report.probes if item.probe_id == "PPT02")
+    other = next(item for item in result.report.probes if item.probe_id == "PPT01")
+    assert insight.status == "incomplete" and "BudgetExceeded" in insight.reason
+    assert other.status == "passed"
+    assert result.total_score is None
 
 
 def test_incomplete_groups_preserve_other_results(tmp_path, monkeypatch):
@@ -242,7 +261,7 @@ def test_empty_deck_judgment_logs_diagnostics(tmp_path, monkeypatch, generation_
     assert "private reasoning" not in log_text
     entries = [json.loads(line)["metadata"] for line in log_text.splitlines()]
     diagnostics = [entry for entry in entries if entry["event"] == "evaluation.model.empty_response"]
-    assert len(diagnostics) == 1
+    assert len(diagnostics) == 2
     event = diagnostics[0]
     assert (event["task_id"], event["artifact_id"], event["request_id"]) == ("test-task", "ppt-v2", "req-test")
     assert (event["probe_scope"], event["slide_ids"], event["brief_revision"]) == ("deck", [1, 2], 1)
