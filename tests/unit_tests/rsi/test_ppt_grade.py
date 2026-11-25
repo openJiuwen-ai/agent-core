@@ -45,6 +45,17 @@ def test_equal_probe_scores_and_saved_definitions(tmp_path, monkeypatch):
     judge = GradeJudge(monkeypatch, failures=[("PPT01", 2), ("PPT05", 2)])
     fixed = fixed_records(failed=["C01", "D03", "E04"])
     first = _grade(tmp_path, fixed=fixed)
+    assert judge.requests == [
+        ([1, 2], ["PPT01"]),
+        ([1, 2], ["PPT02"]),
+        ([1, 2], ["PPT03"]),
+        ([1, 2], ["PPT04"]),
+        ([1, 2], ["PPT07"]),
+        ([1], ["PPT05"]),
+        ([1], ["PPT06"]),
+        ([2], ["PPT05"]),
+        ([2], ["PPT06"]),
+    ]
     assert first.scores.comprehensiveness == 5
     assert first.scores.layout_aesthetics == 0
     assert first.scores.fixed_probes == 8
@@ -195,6 +206,52 @@ def test_dynamic_generation_keeps_top_three_in_each_dimension(tmp_path, generati
         assert [item["focus"] for item in saved.values() if item["dimension"] == dimension] == [
             f"{dimension} priority {rank}" for rank in range(1, 4)
         ]
+
+
+@pytest.mark.parametrize("has_choice", [True, False])
+def test_empty_deck_judgment_logs_diagnostics(tmp_path, monkeypatch, generation_client, has_choice):
+    requests, valid = generation_client
+    requests.return_value = valid
+    assert _grade(tmp_path).total_score == 100
+
+    with grade.get_client() as client:
+        create = client.chat.completions.create
+
+    def create_reply(**kwargs):
+        content = kwargs["messages"][1]["content"]
+        if not isinstance(content, str) or list(json.loads(content)["probes"]) != ["PPT01"]:
+            return create(**kwargs)
+        message = SimpleNamespace(content=None, reasoning_content="private reasoning")
+        choice = SimpleNamespace(message=message, finish_reason="length")
+        usage = SimpleNamespace(
+            prompt_tokens=120, completion_tokens=8192,
+            completion_tokens_details=SimpleNamespace(reasoning_tokens=8192),
+        )
+        return SimpleNamespace(choices=[choice] if has_choice else [], usage=usage, _request_id="req-test")
+
+    client.chat.completions.create = create_reply
+    monkeypatch.setattr(grade, "get_client", lambda: nullcontext(client))
+    with logging_scope(tmp_path, task_id="test-task", artifact_id="ppt-v2") as log_path:
+        result = _grade(tmp_path)
+
+    assert result.report.status == "incomplete"
+    assert result.scores.comprehensiveness is None
+    assert result.scores.insight == 10
+    assert result.scores.layout_aesthetics == 10
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "private reasoning" not in log_text
+    entries = [json.loads(line)["metadata"] for line in log_text.splitlines()]
+    diagnostics = [entry for entry in entries if entry["event"] == "evaluation.model.empty_response"]
+    assert len(diagnostics) == 1
+    event = diagnostics[0]
+    assert (event["task_id"], event["artifact_id"], event["request_id"]) == ("test-task", "ppt-v2", "req-test")
+    assert (event["probe_scope"], event["slide_ids"], event["brief_revision"]) == ("deck", [1, 2], 1)
+    assert event["probe_ids"] == ["PPT01"]
+    assert event["choice_count"] == int(has_choice)
+    assert event.get("finish_reason") == ("length" if has_choice else None)
+    assert event["response_chars"] == 0
+    assert event["has_reasoning_content"] is has_choice
+    assert event["output_tokens"] == event["reasoning_tokens"] == event["max_output_tokens"] == 8192
 
 
 def test_dynamic_generation_exhaustion_leaves_no_file_or_score(tmp_path, generation_client):

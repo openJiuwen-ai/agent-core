@@ -15,6 +15,7 @@ def fixed_records(*, failed=(), missing=(), slides=(1, 2)):
 class GradeJudge:
     def __init__(self, monkeypatch, *, failures=(), omit=None, verdicts=None):
         self.calls = []
+        self.requests = []
         self.failures = set(failures)
         self.omit = omit
         self.verdicts = verdicts or {}
@@ -41,6 +42,7 @@ class GradeJudge:
             ]}
         pages = [int(page) for page in payload["slides"]]
         self.calls.append(pages[0] if visual else "text")
+        self.requests.append((pages, list(payload["probes"])))
         return {"results": [
             {"probe_id": key, "issues": [{
                 "affected_slides": pages, "reason": f"Judgment from slide {pages[-1]}",

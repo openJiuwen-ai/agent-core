@@ -50,6 +50,23 @@ def call_llm(
             output_tokens=usage.completion_tokens if usage else None, response_chars=len(raw or ""),
         )
     elif not raw:
+        message = choice.message if choice else None
+        completion_details = getattr(usage, "completion_tokens_details", None)
+        log_event(
+            "evaluation.model.empty_response", "评审模型未返回正文", level="WARNING",
+            requested_model=model, response_model=getattr(response, "model", None),
+            request_id=getattr(response, "_request_id", None), response_id=getattr(response, "id", None),
+            choice_count=len(response.choices or ()), finish_reason=choice.finish_reason if choice else None,
+            response_chars=len(raw or ""), has_refusal=bool(getattr(message, "refusal", None)),
+            has_tool_calls=bool(getattr(message, "tool_calls", None)),
+            has_reasoning_content=bool(
+                getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None)
+            ),
+            input_tokens=usage.prompt_tokens if usage else None,
+            output_tokens=usage.completion_tokens if usage else None,
+            reasoning_tokens=getattr(completion_details, "reasoning_tokens", None),
+            max_output_tokens=max_output_tokens, elapsed_seconds=time.monotonic() - started,
+        )
         raise invalid("Model returned no review content")
     return (
         raw or "",

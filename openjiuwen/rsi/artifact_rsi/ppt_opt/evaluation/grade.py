@@ -21,7 +21,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import digest
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import DEFAULT_PROBES
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.model_client import call_llm, get_client
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import write_json
-from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import log_event
+from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import log_event, logging_scope
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import (
     GradeScores, Issue, ProbeGradeReport, ProbeJudgment, ProbeTally, ScoredProbe,
 )
@@ -473,8 +473,6 @@ def grade_deck(
         images = {page["slide_id"]: Path(page["png"]) for page in snapshots}
         deck = {key: item for key, item in probe_set.probes.items() if item.scope == "deck"}
         page = {key: item for key, item in probe_set.probes.items() if item.scope == "slide"}
-        text = {key: item for key, item in page.items() if item.dimension in TEXT_DIMENSIONS}
-        visual = {key: item for key, item in page.items() if item.dimension in VISUAL_DIMENSIONS}
         observations = defaultdict(list)
         scopes = defaultdict(list)
         carried = []
@@ -493,36 +491,43 @@ def grade_deck(
             carried = [issue for issue in open_dynamic if issue.issue_id in open_ids]
         prior_keys = {issue.tracking_key for issue in carried if issue.tracking_key}
 
-        def assess(definitions, texts, image=None, missing=""):
-            if not definitions:
-                return
+        def assess(
+            key: str, definition: ProbeDefinition, texts: dict[int, str], image: Path | None = None, missing: str = "",
+        ) -> None:
             try:
                 if missing:
                     raise ValueError(missing)
-                results, findings = _assess(
-                    model, prompt, task_input, definitions, texts, image, known=carried, prior_keys=prior_keys,
-                )
+                with logging_scope(
+                    workspace, operation="grade.dynamic_judgment", brief_revision=revision,
+                    probe_scope=definition.scope, probe_ids=[key], slide_ids=list(texts),
+                ):
+                    results, findings = _assess(
+                        model, prompt, task_input, {key: definition}, texts, image,
+                        known=carried, prior_keys=prior_keys,
+                    )
             except BudgetExceeded:
                 raise
             except Exception as error:
-                results = {key: ProbeJudgment(
+                result = ProbeJudgment(
                     status="incomplete", reason=f"{type(error).__name__}: {error}", affected_slides=list(texts),
-                ) for key in definitions}
-                findings = []
-            issues.extend(findings)
-            scope = tuple(sorted(texts))
-            for key, result in results.items():
-                observations[key].append(result)
-                scopes[key].append(scope)
+                )
+            else:
+                issues.extend(findings)
+                result = results[key]
+            observations[key].append(result)
+            scopes[key].append(tuple(sorted(texts)))
 
-        assess(deck, slides, missing="" if slides else "No PPT slides available")
+        for key, definition in deck.items():
+            assess(key, definition, slides, missing="" if slides else "No PPT slides available")
         for number, label in sorted(slides.items()):
             texts = {number: label}
-            if number in images and str(number) not in capture_errors:
-                assess(page, texts, images[number])
-            else:
-                assess(text, texts)
-                assess(visual, texts, missing=capture_errors.get(str(number)) or "No slide render is available")
+            capture_error = capture_errors.get(str(number))
+            image = images.get(number) if str(number) not in capture_errors else None
+            for key, definition in page.items():
+                if image is None and definition.dimension in VISUAL_DIMENSIONS:
+                    assess(key, definition, texts, missing=capture_error or "No slide render is available")
+                else:
+                    assess(key, definition, texts, image)
         if carried:
             pending = defaultdict(list)
             for issue in carried:
