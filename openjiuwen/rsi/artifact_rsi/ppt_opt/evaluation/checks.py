@@ -110,6 +110,8 @@ def _options(options):
         "python",
         "probes",
         "instruction_model",
+        "open_issues",
+        "turn_index",
     }
     if set(result) - allowed:
         raise invalid(f"Unknown options: {sorted(set(result) - allowed)}")
@@ -133,6 +135,10 @@ def _options(options):
         not isinstance(result["instruction_model"], str) or not result["instruction_model"].strip()
     ):
         raise invalid("instruction_model must be a nonempty model name")
+    if "turn_index" in result and (type(result["turn_index"]) is not int or result["turn_index"] < 0):
+        raise invalid("turn_index must be a nonnegative integer")
+    if "open_issues" in result and not isinstance(result["open_issues"], list):
+        raise invalid("open_issues must be a list")
     selected = result.get("probes") or DEFAULT_PROBES
     if (
         not isinstance(selected, (list, tuple))
