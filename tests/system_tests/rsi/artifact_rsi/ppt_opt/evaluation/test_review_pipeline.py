@@ -252,6 +252,49 @@ def test_invalid_model_evidence_cannot_pass(deck, tmp_path, browser_available, p
     assert not result["coverage_complete"]
 
 
+def test_approved_reference_reaches_scoped_probes_and_invalidates_cache(
+    deck, tmp_path, browser_available, passing_content, monkeypatch,
+):
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import worker
+
+    approved_file = deck / "source_pack" / "approved_content.json"
+    approved = {
+        "outline": {"revision": 2, "slides": [{"index": 1, "title": "Approved outline"}]},
+        "content": {"revision": 3, "pages": [
+            {"index": 1, "title": "Approved cover", "body": "First page claim"},
+            {"index": 2, "title": "Approved missing section", "body": "Second page claim"},
+        ]},
+    }
+    approved_file.write_text(json.dumps(approved), encoding="utf-8")
+    calls = {}
+    respond = worker.LoggedProbeClient._call_once
+
+    def capture(client, system, content):
+        calls[client.probe_id] = (system, worker._message_text(content))
+        return respond(client, system, content)
+
+    monkeypatch.setattr(worker.LoggedProbeClient, "_call_once", capture)
+    options = {"probes": ["C01", "C02", "D01"]}
+    first = review_run(deck, tmp_path / "first", options)
+    for probe in options["probes"]:
+        assert "Approved outline" in calls[probe][0]
+        assert "First page claim" in calls[probe][0]
+    assert "Approved missing section" in calls["C01"][0]
+    assert "Approved missing section" not in calls["C02"][0]
+    assert "First page claim" not in calls["D01"][1]
+
+    calls.clear()
+    same = review_run(deck, tmp_path / "same", options, baseline=first)
+    assert not calls
+    assert same["context_sha256"] == first["context_sha256"]
+
+    approved["content"]["pages"][0]["body"] = "Updated claim"
+    approved_file.write_text(json.dumps(approved), encoding="utf-8")
+    changed = review_run(deck, tmp_path / "changed", options, baseline=first)
+    assert changed["context_sha256"] != first["context_sha256"]
+    assert "Updated claim" in calls["C02"][0]
+
+
 def test_real_worker_starts_without_redeck_checkout(deck, tmp_path, browser_available, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-not-a-real-key")
     monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:1/v1")

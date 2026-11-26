@@ -61,9 +61,11 @@ async def test_answers_outline_and_content_reach_design(tmp_path, monkeypatch):
 
     outlined = await run_rounds("做一份国庆介绍", workspace=tmp_path, outline_deck=outline_deck)
     assert outlined.wait_reason == "outline"
+    assert "confirmed_outline" not in outlined.task
     saved = json.loads((tmp_path / "outline.json").read_text(encoding="utf-8"))
     saved["slides"][1]["title"] = "开国"
-    confirm_outline(tmp_path, outlined.brief_revision, saved["slides"])
+    confirmed_outline = confirm_outline(tmp_path, outlined.brief_revision, saved["slides"])["confirmed_outline"]
+    assert confirmed_outline == {"revision": outlined.brief_revision, "slides": saved["slides"]}
 
     async def content_deck(root, model):
         write_json(root / "content.json", {"pages": [
@@ -73,9 +75,12 @@ async def test_answers_outline_and_content_reach_design(tmp_path, monkeypatch):
 
     filled = await run_rounds("做一份国庆介绍", workspace=tmp_path, content_deck=content_deck)
     assert filled.wait_reason == "content"
+    assert "confirmed_content" not in filled.task
     pages = json.loads((tmp_path / "content.json").read_text(encoding="utf-8"))["pages"]
     pages[1]["body"] = "1949年10月1日，新中国成立。"
-    confirm_content(tmp_path, filled.brief_revision, pages)
+    confirmed = confirm_content(tmp_path, filled.brief_revision, pages)
+    assert confirmed["confirmed_outline"] == confirmed_outline
+    assert confirmed["confirmed_content"] == {"revision": filled.brief_revision, "pages": pages}
 
     seen: list[str] = []
 

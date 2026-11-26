@@ -94,14 +94,17 @@ def probe_hash(path: Path) -> str | None:
         return None
 
 
-def scoring_identity(file_hash: str | None) -> str | None:
+def scoring_identity(file_hash: str | None, *, coverage_reference_sha256: str | None = None) -> str | None:
     if not file_hash:
         return None
     templates = [path for path in PROMPTS.glob("*.md") if path.name.split("_")[0] in DEFAULT_PROBES]
     templates.extend((PROMPTS / "_shared").glob("*.md"))
     templates.append(PROMPTS / "probe_registry.json")
-    return digest(["probe_pass_rate", VERSION, "artifact_html_dynamic_instruction", file_hash, DEFAULT_PROBES,
-                   {path.relative_to(PROMPTS).as_posix(): probe_hash(path) for path in templates}])
+    identity = ["probe_pass_rate", VERSION, "artifact_html_dynamic_instruction", file_hash, DEFAULT_PROBES,
+                {path.relative_to(PROMPTS).as_posix(): probe_hash(path) for path in templates}]
+    if coverage_reference_sha256 is not None:
+        identity.append(coverage_reference_sha256)
+    return digest(identity)
 
 
 def _judge(model: str, prompt: str, content: str | list, *, response_format: dict | None = None) -> dict:
@@ -505,6 +508,7 @@ def _review_dynamic_history(model, previous_issues, definitions, slides, images)
 def grade_deck(
     workspace: Path, revision: int, task_input: dict, slide_texts: list[tuple[int, str]],
     captured: tuple[list, dict], model: str, *, fixed_records: list[dict], previous_issues: list[Issue] | None = None,
+    coverage_reference_sha256: str | None = None,
 ) -> GradeResult:
     relative_path = probe_location(revision)
     errors, issues, triage = {}, [], []
@@ -602,7 +606,8 @@ def grade_deck(
                   for key in (*DIMENSIONS, FIXED_DIMENSION)}
     report = ProbeGradeReport(
         status="complete" if complete else "incomplete",
-        probe_file=relative_path.as_posix(), probe_sha256=file_hash, scoring_sha256=scoring_identity(file_hash),
+        probe_file=relative_path.as_posix(), probe_sha256=file_hash,
+        scoring_sha256=scoring_identity(file_hash, coverage_reference_sha256=coverage_reference_sha256),
         dynamic=ProbeTally(passed=sum(item.status == "passed" for item in dynamic), total=len(dynamic)),
         fixed=ProbeTally(passed=sum(item.status == "passed" for item in fixed), total=len(fixed)),
         probes=combined, errors=errors,

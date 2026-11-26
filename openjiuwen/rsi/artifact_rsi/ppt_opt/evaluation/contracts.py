@@ -7,6 +7,9 @@ import re
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.reporting import invalid
 
 
+APPROVED_CONTEXT_FILE = "approved_content.json"
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 

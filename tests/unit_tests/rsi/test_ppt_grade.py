@@ -19,7 +19,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import EvaluationReport, 
 from tests.unit_tests.rsi.ppt_grade_fixture import GradeJudge, fixed_records
 
 
-def _grade(workspace: Path, revision=1, *, omit_slide=False, fixed=None, previous=None):
+def _grade(workspace: Path, revision=1, *, omit_slide=False, fixed=None, previous=None, coverage_reference_sha256=None):
     image = workspace / "mock.png"
     image.write_bytes(b"mock PNG")
     available = [1] if omit_slide else [1, 2]
@@ -28,6 +28,7 @@ def _grade(workspace: Path, revision=1, *, omit_slide=False, fixed=None, previou
         workspace, revision, {"requirement": "Summarize KPIs", "brief": {"topic": "KPIs"}},
         [(1, "Title"), (2, "KPI cards")], (snapshots, {}), "model",
         fixed_records=fixed_records() if fixed is None else fixed, previous_issues=previous,
+        coverage_reference_sha256=coverage_reference_sha256,
     )
 
 
@@ -71,6 +72,9 @@ def test_equal_probe_scores_and_saved_definitions(tmp_path, monkeypatch):
     path = tmp_path / "briefs/revision-1.probes.json"
     assert first.report.probe_sha256 == grade.probe_hash(path)
     assert _grade(tmp_path, fixed=fixed).report.scoring_sha256 == first.report.scoring_sha256
+    approved = _grade(tmp_path, fixed=fixed, coverage_reference_sha256="approved").report
+    assert approved.probe_sha256 == first.report.probe_sha256
+    assert approved.scoring_sha256 != first.report.scoring_sha256
     assert _grade(tmp_path, 2, fixed=fixed).report.scoring_sha256 != first.report.scoring_sha256
     assert judge.calls.count("generate") == 2
 
@@ -433,21 +437,27 @@ def test_old_report_and_new_score_ordering(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stale", [False, True])
-async def test_candidate_report_reuse_checks_probe_identity(tmp_path, monkeypatch, stale):
+async def test_candidate_report_reuse_checks_probe_and_approved_context(tmp_path, monkeypatch, stale):
     GradeJudge(monkeypatch)
-    result = _grade(tmp_path)
+    approved = {"content": {"revision": 1, "pages": [{"index": 1, "title": "KPIs", "body": "Show risks"}]}}
+    result = _grade(tmp_path, coverage_reference_sha256=flow.digest(approved))
     candidate = {"artifact_id": "v1", "file_uri": "artifact://v1"}
-    task = {"status": "EVALUATE", "brief_revision": 1, "current_iteration": 0, "requirement": "KPIs"}
+    task = {
+        "status": "EVALUATE", "brief_revision": 1, "current_iteration": 0, "requirement": "KPIs",
+        "confirmed_content": approved["content"],
+    }
     directory = tmp_path / "rounds/1"
     saved = _report(result)
     if stale:
-        saved.ppt_bench = saved.ppt_bench.model_copy(update={"scoring_sha256": "stale"})
+        without_approved = grade.scoring_identity(result.report.probe_sha256)
+        saved.ppt_bench = saved.ppt_bench.model_copy(update={"scoring_sha256": without_approved})
     write_json(directory / "trials/v1/evaluation_report.json", saved.model_dump())
     monkeypatch.setattr(flow, "resolve_artifact", lambda *_: tmp_path / "v1.pptx")
     calls = []
 
     async def assess(root, task, settings, budget, stage, key, callback, *args):
         calls.append(callback.keywords["brief_revision"])
+        assert callback.keywords["approved_context"] == approved
         return _report(result)
 
     monkeypatch.setattr(flow, "_call", assess)

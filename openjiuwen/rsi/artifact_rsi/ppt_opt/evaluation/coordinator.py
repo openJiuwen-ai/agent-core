@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import current_budget
-from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import summarize_records
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import APPROVED_CONTEXT_FILE, summarize_records
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.editorial import (
     EDITORIAL_PROBE_ID,
     content_remediation,
@@ -88,6 +88,9 @@ def source_context(run_path, probe_root):
 def source_hashes(source_dir):
     source_dir = Path(source_dir)
     files = [source_dir / "paper_full.md"]
+    approved = source_dir / APPROVED_CONTEXT_FILE
+    if approved.is_file():
+        files.append(approved)
     for directory in ("figures", "tables"):
         files.extend(path for path in (source_dir / directory).glob("*") if path.is_file())
     return {str(path.relative_to(source_dir)): file_hash(path) for path in sorted(files)}

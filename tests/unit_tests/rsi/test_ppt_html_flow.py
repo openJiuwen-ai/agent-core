@@ -59,7 +59,8 @@ async def test_fixed_review_uses_generated_html_with_local_assets(tmp_path, monk
         encoding="utf-8",
     )
     await export_deck(pages, pptx)
-    run = flow.prepare_review_input(pptx, _brief(), "Review", tmp_path / "input")
+    approved = {"outline": {"revision": 2, "slides": [{"index": 1, "title": "Approved title"}]}}
+    run = flow.prepare_review_input(pptx, _brief(), "Review", tmp_path / "input", approved_context=approved)
     assert not (run / "slide_code").exists()
     snapshots, errors = await asyncio.to_thread(artifact_visual.capture_artifact, pptx, tmp_path / "visual", 1)
     assert not errors
@@ -72,6 +73,9 @@ async def test_fixed_review_uses_generated_html_with_local_assets(tmp_path, monk
     def run_worker(command, **kwargs):
         request = json.loads(Path(command[-1]).read_text(encoding="utf-8"))
         assert_shared_snapshot(request["pages"][0])
+        frozen_source = Path(request["source_dir"]) / "approved_content.json"
+        assert json.loads(frozen_source.read_text(encoding="utf-8")) == approved
+        assert "Approved title" not in frozen_source.with_name("paper_full.md").read_text(encoding="utf-8")
         Path(request["output_dir"], "result.json").write_text(
             json.dumps({"probes": [{"probe_id": "D04", "status": "passed", "issues": []}]}), encoding="utf-8",
         )

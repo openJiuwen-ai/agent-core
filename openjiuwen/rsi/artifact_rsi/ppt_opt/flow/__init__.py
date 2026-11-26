@@ -24,7 +24,7 @@ from uuid import uuid4
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.brief import PptTaskSpec, load_saved_brief
 from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import Budget, BudgetExceeded, budget_scope
-from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import digest
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import APPROVED_CONTEXT_FILE, digest
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import grade
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.issue_tracking import (
     TRACKING_VERSION, compare_regressions, deduplicate_probe_issues, finding_key, merge_issues, verify_open,
@@ -621,14 +621,19 @@ def _accepted_report(root: Path, task: dict, round_dir: Path, artifact_id: str) 
 
 async def _tracked_round(root, task, brief, settings, budget, model, model_name, directory, candidate):
     """Select an evaluated candidate before committing the official issue list."""
+    approved_context = {
+        name: task[f"confirmed_{name}"] for name in ("outline", "content") if task.get(f"confirmed_{name}")
+    }
+    coverage_reference_sha256 = digest(approved_context) if approved_context else None
     report_path = directory / "evaluation_report.json"
     decision_path = directory / "selection.json"
     if decision_path.is_file():
         decision = json.loads(decision_path.read_text(encoding="utf-8"))
-        report = _read_round_report(root / decision["report"])
-        if report is None or report.artifact_id != decision["artifact"]["artifact_id"]:
-            raise ValueError("已保存的评估决策与报告不匹配")
-        return _apply_selection(root, task, report_path, decision, report)
+        if decision.get("coverage_reference_sha256") == coverage_reference_sha256:
+            report = _read_round_report(root / decision["report"])
+            if report is None or report.artifact_id != decision["artifact"]["artifact_id"]:
+                raise ValueError("已保存的评估决策与报告不匹配")
+            return _apply_selection(root, task, report_path, decision, report)
 
     candidate_id = candidate["artifact_id"]
     baseline = _accepted_report(root, task, directory, candidate_id)
@@ -641,7 +646,9 @@ async def _tracked_round(root, task, brief, settings, budget, model, model_name,
         artifact_id = artifact["artifact_id"]
         trial = directory / "trials" / artifact_id / "evaluation_report.json"
         report = _read_round_report(trial)
-        scoring_identity = grade.scoring_identity(grade.probe_hash(probe_path))
+        scoring_identity = grade.scoring_identity(
+            grade.probe_hash(probe_path), coverage_reference_sha256=coverage_reference_sha256,
+        )
         if (
             report and report.tracking_version == TRACKING_VERSION and report.artifact_id == artifact_id
             and report.ppt_bench and report.ppt_bench.status == "complete"
@@ -655,6 +662,7 @@ async def _tracked_round(root, task, brief, settings, budget, model, model_name,
             partial(
                 _evaluate, baseline=baseline, cache=prior_cache, workspace=root, brief_revision=revision,
                 quality_target=settings.quality_target if settings else None,
+                approved_context=approved_context,
             ),
             resolve_artifact(root, artifact["file_uri"]),
             brief, task["requirement"], attempt, artifact_id, f"eval-{artifact_id}-r{directory.name}", model_name, model,
@@ -708,6 +716,7 @@ async def _tracked_round(root, task, brief, settings, budget, model, model_name,
         write_json(accepted_trial, accepted_report.model_dump())
     decision = {
         "artifact": accepted, "report": accepted_trial.relative_to(root).as_posix(),
+        "coverage_reference_sha256": coverage_reference_sha256,
         "last_trial_report": latest_trial.relative_to(root).as_posix(),
         "content_blocked_slides": sorted(blocked), "regression_feedback": feedback,
     }
@@ -849,7 +858,9 @@ def _better_review(candidate, current):
     )
 
 
-def prepare_review_input(pptx: Path, brief: PptTaskSpec, requirement: str, run_path: Path) -> Path:
+def prepare_review_input(
+    pptx: Path, brief: PptTaskSpec, requirement: str, run_path: Path, *, approved_context: dict | None = None,
+) -> Path:
     """Write the deck inventory and source context for the HTML review."""
     run_path.mkdir(parents=True, exist_ok=True)
     slides = _slide_texts(pptx)
@@ -863,6 +874,8 @@ def prepare_review_input(pptx: Path, brief: PptTaskSpec, requirement: str, run_p
             (code / f"slide_{number:02d}.html").write_text(_fallback_page(number, text), encoding="utf-8")
     source = _fresh_dir(run_path / "source_pack")
     (source / "paper_full.md").write_text(_source(brief, requirement), encoding="utf-8")
+    if approved_context:
+        write_json(source / APPROVED_CONTEXT_FILE, approved_context)
     (run_path / "blueprint.json").write_text(
         json.dumps({"slides": blueprint_slides}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -1191,11 +1204,12 @@ async def _evaluate(
     workspace: Path | None = None,
     brief_revision: int = 0,
     quality_target: float | None = None,
+    approved_context: dict | None = None,
 ) -> EvaluationReport:
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import review_run
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.artifact_visual import capture_artifact, review_artifact_visual
 
-    run_path = prepare_review_input(pptx, brief, requirement, review_dir / "input")
+    run_path = prepare_review_input(pptx, brief, requirement, review_dir / "input", approved_context=approved_context)
     review_model = resolve_model_name(model, model_name)
     slide_texts = _slide_texts(pptx)
     cache = cache or baseline
@@ -1242,6 +1256,7 @@ async def _evaluate(
             grade.grade_deck, workspace, brief_revision, {"requirement": requirement, "brief": brief.model_dump(mode="json")},
             slide_texts, captured, review_model, fixed_records=raw.get("probes", []),
             previous_issues=previous_issues,
+            coverage_reference_sha256=digest(approved_context) if approved_context else None,
         )
         findings, dedup_status, dedup_error = await asyncio.to_thread(
             deduplicate_probe_issues, [*report.issues, *visual_issues], grading.issues, previous_issues, review_model,

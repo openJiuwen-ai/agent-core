@@ -85,6 +85,8 @@ def start_outline(root: Path, task: dict, spec) -> dict:
     payload = spec.model_dump()
     write_json(root / "briefs" / f"revision-{task['brief_revision']}.json", payload)
     write_json(root / "brief.json", payload)
+    task.pop("confirmed_outline", None)
+    task.pop("confirmed_content", None)
     task.update(
         brief_confirmation={
             "revision": task["brief_revision"],
@@ -242,6 +244,8 @@ def confirm_outline(workspace: str | Path, revision: int, slides: Any) -> dict:
         _revision(task, revision)
         normalized = _slides(slides)
         write_json(root / "outline.json", {"slides": normalized})
+        task["confirmed_outline"] = {"revision": revision, "slides": normalized}
+        task.pop("confirmed_content", None)
         task.update(outline=normalized, wait_reason=None, question="")
         transition(root, task, "CONTENT", "大纲已确认，开始写内容")
         return task
@@ -256,6 +260,7 @@ def confirm_content(workspace: str | Path, revision: int, pages: Any) -> dict:
         _revision(task, revision)
         normalized = _pages(pages)
         write_json(root / "content.json", {"pages": normalized})
+        task["confirmed_content"] = {"revision": revision, "pages": normalized}
         task.update(content_pages=normalized, wait_reason=None, question="")
         transition(root, task, "GENERATE", "内容已确认，开始生成文稿")
         return task
