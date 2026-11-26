@@ -228,3 +228,208 @@ async def test_model_stream_consumer_time_does_not_count_against_idle_budget():
         await asyncio.sleep(0.1)
 
     assert received == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_model_invoke_applies_compaction_timeout_inside_compaction_scope():
+    from openjiuwen.core.context_engine.context.compression_scope import context_compression_operation
+    from openjiuwen.core.foundation.llm import AssistantMessage
+
+    captured: list[dict] = []
+
+    async def fake_invoke(**kwargs):
+        captured.append(kwargs)
+        return AssistantMessage(content="summary")
+
+    model = Model(
+        model_client_config=ModelClientConfig(
+            client_provider=ProviderType.OpenAI,
+            api_key="sk-test",
+            api_base="https://api.openai.com/v1",
+            verify_ssl=False,
+            timeout=1800.0,
+            compaction_timeout=300.0,
+        ),
+        model_config=ModelRequestConfig(model="mock-model"),
+    )
+    model._client.invoke = fake_invoke
+
+    with context_compression_operation("op-compaction-1"):
+        await model.invoke(messages=[])
+
+    assert len(captured) == 1
+    assert captured[0]["request_purpose"] == "compaction"
+    assert captured[0]["timeout"] == 300.0
+
+
+@pytest.mark.asyncio
+async def test_model_invoke_does_not_apply_compaction_timeout_for_ordinary_calls():
+    from openjiuwen.core.foundation.llm import AssistantMessage
+
+    captured: list[dict] = []
+
+    async def fake_invoke(**kwargs):
+        captured.append(kwargs)
+        return AssistantMessage(content="ok")
+
+    model = Model(
+        model_client_config=ModelClientConfig(
+            client_provider=ProviderType.OpenAI,
+            api_key="sk-test",
+            api_base="https://api.openai.com/v1",
+            verify_ssl=False,
+            timeout=1800.0,
+            compaction_timeout=300.0,
+        ),
+        model_config=ModelRequestConfig(model="mock-model"),
+    )
+    model._client.invoke = fake_invoke
+
+    await model.invoke(messages=[])
+
+    assert len(captured) == 1
+    assert "request_purpose" not in captured[0]
+    assert captured[0]["timeout"] is None
+
+
+@pytest.mark.asyncio
+async def test_model_invoke_respects_explicit_timeout_over_compaction_timeout():
+    from openjiuwen.core.context_engine.context.compression_scope import context_compression_operation
+    from openjiuwen.core.foundation.llm import AssistantMessage
+
+    captured: list[dict] = []
+
+    async def fake_invoke(**kwargs):
+        captured.append(kwargs)
+        return AssistantMessage(content="summary")
+
+    model = Model(
+        model_client_config=ModelClientConfig(
+            client_provider=ProviderType.OpenAI,
+            api_key="sk-test",
+            api_base="https://api.openai.com/v1",
+            verify_ssl=False,
+            timeout=1800.0,
+            compaction_timeout=300.0,
+        ),
+        model_config=ModelRequestConfig(model="mock-model"),
+    )
+    model._client.invoke = fake_invoke
+
+    with context_compression_operation("op-compaction-2"):
+        await model.invoke(messages=[], timeout=45.0)
+
+    assert len(captured) == 1
+    assert captured[0]["timeout"] == 45.0
+
+
+@pytest.mark.asyncio
+async def test_model_invoke_inherits_global_timeout_when_compaction_timeout_is_none():
+    from openjiuwen.core.context_engine.context.compression_scope import context_compression_operation
+    from openjiuwen.core.foundation.llm import AssistantMessage
+
+    captured: list[dict] = []
+
+    async def fake_invoke(**kwargs):
+        captured.append(kwargs)
+        return AssistantMessage(content="summary")
+
+    model = Model(
+        model_client_config=ModelClientConfig(
+            client_provider=ProviderType.OpenAI,
+            api_key="sk-test",
+            api_base="https://api.openai.com/v1",
+            verify_ssl=False,
+            timeout=1800.0,
+        ),
+        model_config=ModelRequestConfig(model="mock-model"),
+    )
+    model._client.invoke = fake_invoke
+
+    with context_compression_operation("op-compaction-3"):
+        await model.invoke(messages=[])
+
+    assert len(captured) == 1
+    assert captured[0]["request_purpose"] == "compaction"
+    assert captured[0]["timeout"] is None
+
+
+@pytest.mark.asyncio
+async def test_model_stream_does_not_apply_compaction_timeout_inside_compaction_scope():
+    from openjiuwen.core.context_engine.context.compression_scope import context_compression_operation
+
+    captured: list[dict] = []
+
+    async def fake_stream(**kwargs):
+        captured.append(kwargs)
+        yield AssistantMessageChunk(content="summary")
+
+    model = Model(
+        model_client_config=ModelClientConfig(
+            client_provider=ProviderType.OpenAI,
+            api_key="sk-test",
+            api_base="https://api.openai.com/v1",
+            verify_ssl=False,
+            timeout=1800.0,
+            compaction_timeout=300.0,
+            stream_first_chunk_timeout=300.0,
+            stream_idle_timeout=60.0,
+        ),
+        model_config=ModelRequestConfig(model="mock-model"),
+    )
+    model._client.stream = fake_stream
+
+    with context_compression_operation("op-compaction-stream"):
+        chunks = [chunk.content async for chunk in model.stream(messages=[])]
+
+    assert chunks == ["summary"]
+    assert len(captured) == 1
+    assert captured[0]["request_purpose"] == "compaction"
+    assert captured[0]["timeout"] is None
+
+
+@pytest.mark.asyncio
+async def test_model_invoke_compaction_timeout_reaches_real_openai_adapter():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    from openjiuwen.core.context_engine.context.compression_scope import context_compression_operation
+    from openjiuwen.core.foundation.llm import UserMessage
+
+    sdk_calls: list[dict] = []
+
+    async def fake_create(**kwargs):
+        sdk_calls.append(kwargs)
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="ok", tool_calls=None),
+                    finish_reason="stop",
+                )
+            ],
+            usage=None,
+        )
+
+    fake_sdk_client = AsyncMock()
+    fake_sdk_client.chat.completions.create = AsyncMock(side_effect=fake_create)
+
+    model = Model(
+        model_client_config=ModelClientConfig(
+            client_provider=ProviderType.OpenAI,
+            api_key="sk-test",
+            api_base="https://api.openai.com/v1",
+            verify_ssl=False,
+            timeout=1800.0,
+            compaction_timeout=300.0,
+        ),
+        model_config=ModelRequestConfig(model="mock-model"),
+    )
+
+    with patch.object(model._client, "_create_async_openai_client", return_value=fake_sdk_client):
+        await model.invoke(messages=[UserMessage(content="ordinary chat")])
+        with context_compression_operation("op-openai-adapter"):
+            await model.invoke(messages=[UserMessage(content="compact history")])
+
+    assert len(sdk_calls) == 2
+    assert "timeout" not in sdk_calls[0]
+    assert sdk_calls[1]["timeout"] == 300.0

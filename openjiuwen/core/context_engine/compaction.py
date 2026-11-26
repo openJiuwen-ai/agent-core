@@ -323,7 +323,12 @@ class CompactionCoordinator:
                     prepared = CompactionCandidate(native)
                 return copy.deepcopy(prepared)
 
-            decision = await self.hook(request, default) if self.hook is not None else await default(request)
+            from openjiuwen.core.context_engine.context.compression_scope import (
+                context_compression_operation,
+            )
+
+            with context_compression_operation(operation_id):
+                decision = await self.hook(request, default) if self.hook is not None else await default(request)
             if isinstance(decision, CompactionSkipped):
                 if not isinstance(decision.skip, str) or not 1 <= len(decision.skip.strip()) <= 512:
                     raise CompactionError("COMPACT_INVALID_RESULT")

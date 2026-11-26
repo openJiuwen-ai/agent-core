@@ -122,6 +122,11 @@ class Model:
         """Resolve a stream timeout option from the client config."""
         return getattr(self.model_client_config, name, None) if self.model_client_config is not None else None
 
+    def _resolve_compaction_timeout(self) -> Optional[float]:
+        """Resolve the non-streaming compaction timeout option from the client config."""
+        client_config = getattr(self, "model_client_config", None)
+        return getattr(client_config, "compaction_timeout", None) if client_config is not None else None
+
     async def invoke(
             self,
             messages: Union[str, List[BaseMessage], List[dict]],
@@ -158,6 +163,8 @@ class Model:
         )
 
         stamp_context_compression_model_kwargs(kwargs)
+        if timeout is None and kwargs.get("request_purpose") == "compaction":
+            timeout = self._resolve_compaction_timeout()
 
         # Identify this request for the whole callback chain (input event,
         # the client's own LLM_OUTPUT trigger, output event, error event) so
