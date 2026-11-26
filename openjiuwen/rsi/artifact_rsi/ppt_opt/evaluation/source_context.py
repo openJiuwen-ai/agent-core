@@ -94,6 +94,15 @@ class FrozenInputs:
                 self.hashes[path] = file_hash(path)
         return destination
 
+    def track_snapshot(self, snapshot):
+        """Verify captured artifact files without re-rendering them."""
+        for name, key in (("source", "html_sha256"), ("png", "png_sha256")):
+            path = Path(snapshot[name])
+            expected = snapshot[key]
+            if file_hash(path) != expected:
+                raise invalid(f"Evaluation input changed: {path}")
+            self.hashes[path] = expected
+
     def verify(self):
         for path, expected in self.hashes.items():
             if file_hash(path) != expected:

@@ -100,7 +100,7 @@ def scoring_identity(file_hash: str | None) -> str | None:
     templates = [path for path in PROMPTS.glob("*.md") if path.name.split("_")[0] in DEFAULT_PROBES]
     templates.extend((PROMPTS / "_shared").glob("*.md"))
     templates.append(PROMPTS / "probe_registry.json")
-    return digest(["probe_pass_rate", VERSION, file_hash, DEFAULT_PROBES,
+    return digest(["probe_pass_rate", VERSION, "artifact_html_dynamic_instruction", file_hash, DEFAULT_PROBES,
                    {path.relative_to(PROMPTS).as_posix(): probe_hash(path) for path in templates}])
 
 

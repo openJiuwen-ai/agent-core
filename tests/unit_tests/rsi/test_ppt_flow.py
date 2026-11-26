@@ -120,7 +120,6 @@ def _review(slide: int = 2) -> dict:
                 "suggestion": "拉开标题和正文",
             }
         ],
-        "instruction_issues": [],
     }
 
 
@@ -185,7 +184,7 @@ def test_a_passing_report_stops_before_modify(tmp_path: Path) -> None:
 
     async def evaluate_deck(*args: object):
         calls.append("evaluate")
-        return report_from_review({"status": "passed", "issues": [], "instruction_issues": []}, "ppt-v0", "eval-1")
+        return report_from_review({"status": "passed", "issues": []}, "ppt-v0", "eval-1")
 
     async def modify_deck(*args: object) -> SkillResult:
         calls.append("modify")
@@ -266,7 +265,7 @@ def test_an_open_question_does_not_generate(tmp_path: Path) -> None:
     assert result.question == "这份给谁看？"
 
 
-def test_prepare_review_input_writes_the_evaluator_run(tmp_path: Path) -> None:
+def test_prepare_review_input_rebuilds_pages_without_generated_html(tmp_path: Path) -> None:
     pptx = tmp_path / "deck.pptx"
     slide = '<?xml version="1.0" encoding="UTF-8"?><p:sld><a:t>国庆从何而来</a:t><a:t>开国大典</a:t></p:sld>'
     with zipfile.ZipFile(pptx, "w") as package:
@@ -293,7 +292,7 @@ def test_evaluate_uses_the_configured_model_endpoint(monkeypatch, tmp_path: Path
         del args, kwargs
         seen["key"] = os.environ.get("OPENAI_API_KEY")
         seen["base"] = os.environ.get("OPENAI_BASE_URL")
-        return {"status": "passed", "quality_status": "passed", "issues": [], "instruction_issues": []}
+        return {"status": "passed", "issues": []}
 
     monkeypatch.setattr("openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.review_run", review_run)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -352,7 +351,7 @@ def test_an_incomplete_review_resumes_the_existing_deck(tmp_path: Path) -> None:
     async def evaluate_deck(*args: object):
         seen.append("evaluate")
         return report_from_review(
-            {"status": "passed", "quality_status": "passed", "issues": [], "instruction_issues": []},
+            {"status": "passed", "issues": []},
             "ppt-v2",
             "eval-ppt-v2-r1",
         )

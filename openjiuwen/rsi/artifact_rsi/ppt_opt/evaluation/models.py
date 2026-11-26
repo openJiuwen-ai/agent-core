@@ -4,8 +4,6 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 
-from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.schema.instruction import Requirement
-
 SlideId = Annotated[StrictInt, Field(gt=0)]
 Identifier = Annotated[StrictStr, Field(min_length=1)]
 
@@ -42,8 +40,6 @@ class TurnInput(CheckInput):
     source_run: Identifier | None = None
     baseline_report_path: Identifier | None = None
     options: dict
-    requirements: list[Requirement] | None = None
-    deck_slide_ids: list[SlideId] | None = None
 
 
 class SubmissionInput(CheckInput):
@@ -52,4 +48,3 @@ class SubmissionInput(CheckInput):
     source_run: Identifier
     baseline_report_path: Identifier | None = None
     options: dict
-    requirements: list[Requirement] | None = None

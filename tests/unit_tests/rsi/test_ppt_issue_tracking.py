@@ -86,9 +86,14 @@ async def test_probe_triage_closes_a_rechecked_issue(tmp_path, monkeypatch, omit
     write_json(visual, {"pages": {}, "model": "model", "endpoint_hash": flow.digest("https://example.invalid")})
     write_json(blueprint, {"slides": [{"slide_id": 1, "primary_proposition": "Stable"}]})
     original = merge_issues([], [_issue("A")], {}, "r1")
-    baseline = _report("ppt-v0", original, native_reports={
-        "content": str(content), "visual": str(visual), "blueprint": str(blueprint),
-    })
+    legacy_instruction = Issue(
+        issue_id="instruction:topic", source_probe="instruction", category="content",
+        severity="high", description="Wrong topic",
+    )
+    baseline = _report(
+        "ppt-v0", [*original, legacy_instruction],
+        native_reports={"content": str(content), "visual": str(visual), "blueprint": str(blueprint)},
+    )
     monkeypatch.setenv("OPENAI_BASE_URL", "https://example.invalid")
     monkeypatch.setattr(flow, "_slide_texts", lambda pptx: [(1, "Changed title")])
     png = tmp_path / "slide.png"
@@ -97,9 +102,11 @@ async def test_probe_triage_closes_a_rechecked_issue(tmp_path, monkeypatch, omit
     GradeJudge(monkeypatch, omit=omit_probe)
 
     def discover(source, output, options, **kwargs):
+        assert "requirements" not in kwargs
         assert kwargs["baseline"]["probes"] == []
         assert "Stable" in (source / "blueprint.json").read_text(encoding="utf-8")
         assert options["turn_index"] == 1
+        assert len(options["open_issues"]) == 1
         assert options["open_issues"][0]["issue_id"] == original[0].issue_id
         assert options["open_issues"][0]["source_probe"] == "D04"
         return {
@@ -113,11 +120,13 @@ async def test_probe_triage_closes_a_rechecked_issue(tmp_path, monkeypatch, omit
 
     monkeypatch.setattr(evaluation, "review_run", discover)
     monkeypatch.setattr(artifact_visual, "review_artifact_visual", vision)
-    monkeypatch.setattr(flow, "requirements_from_brief", lambda brief: [])
     report = await flow._evaluate(
         Path("deck.pptx"), PptTaskSpec(topic="Topic"), "Topic", tmp_path / "current", "ppt-v1", "r2", "model", baseline=baseline,
     )
-    assert report.issues[0].issue_id == original[0].issue_id
+    assert [issue.issue_id for issue in report.issues] == [original[0].issue_id]
+    assert not report.hard_constraints
+    assert report.overall.instruction_following == 10
+    assert baseline.issues[-1].source_probe == "instruction"
     assert report.visual_coverage_complete and report.score_is_measured
     if omit_probe:
         assert report.total_score == 100
@@ -150,7 +159,6 @@ async def test_incomplete_round_still_closes_a_resolved_issue(tmp_path, monkeypa
     monkeypatch.setattr(artifact_visual, "review_artifact_visual", lambda *args, **kwargs: {
         "coverage_complete": False, "issues": [], "pages": {},
     })
-    monkeypatch.setattr(flow, "requirements_from_brief", lambda brief: [])
     report = await flow._evaluate(
         Path("deck.pptx"), PptTaskSpec(topic="Topic"), "Topic", tmp_path / "current", "ppt-v1", "r2", "model", baseline=baseline,
     )
@@ -238,14 +246,10 @@ def test_edit_plan_issue_list_preserves_verified_status(tmp_path):
     assert third["issues"][0]["resolved_at_turn"] == 3
 
 @pytest.mark.asyncio
-async def test_visual_instruction_and_editorial_rechecks_reach_round_ledger(tmp_path, monkeypatch):
+async def test_visual_and_editorial_rechecks_reach_round_ledger(tmp_path, monkeypatch):
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import issue_tracking
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.editorial import EDITORIAL_PROBE_ID
 
-    key = "red-gold"
-    definition = {"requirement_id": key, "requirement": "Use red and gold"}
-    instruction = flow._instruction_issue({"requirement_id": key, "category": "style", "affected_slides": [1]})
-    instruction.verification_target["requirement"] = definition
     old = [
         flow._quality_issue({"probe_id": probe, "selector": selector, "affected_slides": [1]}, 1)
         for probe, selector in [("spatial.overflow", ""), ("spatial.visual", ".heading"), ("spatial.visual", ".quote")]
@@ -254,15 +258,11 @@ async def test_visual_instruction_and_editorial_rechecks_reach_round_ledger(tmp_
         "rubric_id": EDITORIAL_PROBE_ID, "sub_type": "internal-obligation", "affected_slides": [1],
         "evidence": {"observed_text": "must_cover", "object_refs": ["original"]},
     }, 1)
-    previous = merge_issues([], [*old, instruction, editorial], {}, "first")
-    first, heading, quote, style, copy = [i.issue_id for i in previous]
-    instruction_path = tmp_path / "instruction.json"
-    write_json(instruction_path, {"requirements": [definition], "requirement_results": [
-        {"requirement_id": key, "status": "error", "reason": "PermissionError"},
-    ]})
+    previous = merge_issues([], [*old, editorial], {}, "first")
+    first, heading, quote, copy = [i.issue_id for i in previous]
     record = {"probe_id": EDITORIAL_PROBE_ID, "scope_slide_ids": [1], "status": "passed", "issues": []}
     monkeypatch.setattr(evaluation, "review_run", lambda *args, **kw: {
-        "status": "incomplete", "instruction_report_path": str(instruction_path), "probes": [record],
+        "status": "incomplete", "probes": [record],
     })
     image = tmp_path / "slide.png"
     image.write_bytes(b"mock")
@@ -283,9 +283,8 @@ async def test_visual_instruction_and_editorial_rechecks_reach_round_ledger(tmp_
     )
     rows = json.loads(Path(report.native_reports["verification"]).read_text(encoding="utf8"))["issues"]
     assert {r["issue_id"]: r["verdict"] for r in rows} == {
-        first: "resolved", heading: "resolved", quote: "open", style: "uncertain", copy: "resolved",
+        first: "resolved", heading: "resolved", quote: "open", copy: "resolved",
     }
-    assert any(i.issue_id == style and i.status == "open" and "PermissionError" in i.verification for i in report.issues)
 
 
 def test_missing_probe_and_conflicting_sources_preserve_old_issue():
@@ -305,24 +304,6 @@ def test_missing_probe_and_conflicting_sources_preserve_old_issue():
         assert audit[0]["verdict"] == expected
         assert merged[0].status == ("resolved" if expected == "resolved" else "open")
 
-def test_instruction_pass_requires_same_definition_and_page_coverage():
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.issue_tracking import _instruction
-    definition = {"requirement_id": "visual", "requirement": "Use red and gold"}
-    issue = flow._instruction_issue({"requirement_id": "visual", "affected_slides": [1, 2]})
-    issue.verification_target["requirement"] = definition
-    result = {"requirement_id": "visual", "status": "passed", "reason": "Both pages use red and gold",
-              "evidence": {"inspected_slide_ids": [1, 2]}}
-    current = {"requirements": [definition], "requirement_results": [result]}
-    def verdict():
-        return _instruction(issue, current, {}, [(1, ""), (2, "")], [], "unused")[0]
-    assert verdict() == "resolved"
-    current["requirements"] = [{**definition, "requirement": "Use green"}]
-    assert verdict() == "uncertain"
-    current["requirements"] = [definition]
-    result["evidence"] = {"inspected_slide_ids": [1]}
-    assert verdict() == "uncertain"
-
-
 def test_editorial_match_survives_changed_object_id():
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.editorial import EDITORIAL_PROBE_ID
     def finding(ref):
@@ -333,35 +314,3 @@ def test_editorial_match_survives_changed_object_id():
     old = merge_issues([], [finding("a")], {}, "r1")
     ledger = merge_issues(old, [finding("b")], {}, "r2")
     assert [(i.issue_id, i.change) for i in ledger] == [(old[0].issue_id, "continued")]
-
-def test_instruction_fallback_reviews_entire_requirement_scope(tmp_path, monkeypatch):
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import issue_tracking
-
-    key = "visual"
-    issue = flow._instruction_issue({"requirement_id": key, "affected_slides": [1]})
-    definition = {"requirement_id": key, "requirement": "Use red and gold", "scope_slide_ids": [1, 2]}
-    issue.verification_target["requirement"] = definition
-    result = {"requirement_id": key, "status": "failed", "reason": "Footer has the wrong color",
-              "evidence": {"inspected_slide_ids": [1, 2]}}
-    current = {"requirements": [definition], "requirement_results": [result]}
-    png = tmp_path / "slide.png"
-    png.write_bytes(b"mock")
-    snapshots = [{"slide_id": number, "png": str(png)} for number in (1, 2)]
-
-    def judge(issues, numbers, texts, snapshots, reference, model, *, vision):
-        assert numbers == (1, 2) and vision
-        return {issue.issue_id: ("open", "Title still has the wrong color")}
-
-    monkeypatch.setattr(issue_tracking, "_judge", judge)
-    assert issue_tracking._instruction(issue, current, {}, [(1, ""), (2, "")], snapshots, "model")[0] == "open"
-
-
-def test_reworded_instruction_keeps_its_id_when_verification_is_uncertain():
-    def finding(description):
-        return flow._instruction_issue({"requirement_id": "visual", "affected_slides": [1],
-                                        "description": description})
-    old = merge_issues([], [finding("No red and gold on cover")], {}, "r1")
-    key = old[0].issue_id
-    merged = merge_issues(old, [finding("Cover lacks the red and gold palette")],
-                          {key: ("uncertain", "Timeout")}, "r2")
-    assert [(row.issue_id, row.status, row.change) for row in merged] == [(key, "open", "continued")]

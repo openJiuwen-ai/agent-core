@@ -10,7 +10,6 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import BudgetExceeded
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import digest
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import DEFAULT_PROBES
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.editorial import EDITORIAL_PROBE_ID, verify_editorial
-from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.instruction.reporting import instruction_report
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.model_client import call_llm, get_client
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.probes import SPATIAL_CHECKS, spatial_input_hash
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.regression import content_finding_key
@@ -20,10 +19,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import EvaluationReport, 
 TRACKING_VERSION = 2
 
 
-def finding_key(item: dict, probe: str, slides: list[int], *, requirement: bool = False) -> str:
-    if requirement:
-        anchor = item.get("requirement_id") or item.get("issue_id") or item.get("description")
-        return digest(["instruction", anchor, sorted(slides)])
+def finding_key(item: dict, probe: str, slides: list[int]) -> str:
     if probe.startswith("spatial."):
         return digest([probe, sorted(slides), item.get("kind"), item.get("selector")])
     return digest(content_finding_key({**item, "affected_slides": slides}))
@@ -258,7 +254,7 @@ def _verify_against_slides(issues, slide_texts, snapshots, reference, model: str
             continue
         numbers = tuple(sorted(set(issue.verification_target.get("scope_slide_ids") or issue.affected_slides or texts)))
         spatial = issue.category.startswith("spatial.")
-        vision = spatial or issue.source_probe == "instruction" or issue.verification_target.get("requires_vision", False)
+        vision = spatial or issue.verification_target.get("requires_vision", False)
         if not numbers or not set(numbers) <= texts.keys() or vision and not set(numbers) <= pages.keys():
             checks[issue.issue_id] = ("uncertain", f"当前版本缺少复核所需页面：{sorted(set(numbers) - texts.keys() | (set(numbers) - pages.keys() if vision else set()))}")
             continue
@@ -299,45 +295,6 @@ def _verify_against_slides(issues, slide_texts, snapshots, reference, model: str
     return checks
 
 
-def _requirement(report, key):
-    return next((item for item in report.get("requirements", []) if item.get("requirement_id") == key), None)
-
-
-def _instruction(issue, current, previous, texts, snapshots, model):
-    key = issue.verification_target.get("requirement_id")
-    result = next((r for r in current.get("requirement_results", []) if r.get("requirement_id") == key), {})
-    status = result.get("status", "missing")
-    reason = str(result.get("reason") or "").strip()
-    if status not in {"passed", "failed"}:
-        return "uncertain", f"指令 {key} 评审状态 {status}：{reason}"
-    definition = _requirement(current, key)
-    original = issue.verification_target.get("requirement") or _requirement(previous, key)
-    if not definition or definition != original:
-        return "uncertain", f"指令 {key} 缺少原定义或要求已变更"
-    scope = set(definition.get("scope_slide_ids") or dict(texts))
-    evidence = result.get("evidence") or {}
-    if not scope or not set(issue.affected_slides) <= scope or not scope <= set(evidence.get("inspected_slide_ids", [])) or not reason:
-        return "uncertain", f"指令 {key} 缺少覆盖目标页的证据"
-    if status == "passed":
-        return "resolved", f"指令 {key} 已通过：{reason}"
-    context = {"requirement": definition, "current_result": result}
-    if definition.get("requires_source"):
-        if not current.get("report_path"):
-            return "uncertain", f"指令 {key} 缺少当前冻结参考材料"
-        source = Path(current["report_path"]).parent / "frozen/source_run/source_pack/paper_full.md"
-        try:
-            context["source_materials"] = source.read_text(encoding="utf-8").strip()
-        except (OSError, ValueError) as error:
-            return "uncertain", f"指令 {key} 冻结参考材料不可读：{type(error).__name__}"
-        if not context["source_materials"]:
-            return "uncertain", f"指令 {key} 冻结参考材料为空"
-    reference = json.dumps(context, ensure_ascii=False)
-    scoped = issue.model_copy(update={
-        "verification_target": {**issue.verification_target, "scope_slide_ids": sorted(scope)},
-    })
-    return _verify_against_slides([scoped], texts, snapshots, reference, model)[issue.issue_id]
-
-
 VERDICTS = ("open", "uncertain", "resolved")
 
 
@@ -358,20 +315,12 @@ def _probe_verdict(rows, source, issue, records, report):
 
 
 def verify_open(issues, slide_texts, snapshots, reference, model: str, baseline_visual=None, *,
-                content_report=None, prior_content_report=None, grading=None, workspace=None,
-                findings=(), audit=None) -> dict:
+                content_report=None, grading=None, audit=None) -> dict:
     """Verify active issues using existing reviewers and the current evaluation reports."""
     if content_report is None:
         return _verify_against_slides(issues, slide_texts, snapshots, reference, model, baseline_visual)
 
     raw = content_report
-    current_instruction = instruction_report(raw, workspace) if workspace is not None else {}
-    prior_instruction = instruction_report(prior_content_report or {}, workspace) if workspace is not None else {}
-    for finding in findings:
-        definition = _requirement(current_instruction, finding.verification_target.get("requirement_id"))
-        if finding.source_probe == "instruction" and definition:
-            finding.verification_target["requirement"] = definition
-
     previous = issues
     records = {r["probe_id"]: r for r in raw.get("probes", [])}
     triage = defaultdict(list)
@@ -403,8 +352,6 @@ def verify_open(issues, slide_texts, snapshots, reference, model: str, baseline_
         for source in sources:
             if source.startswith("spatial.") and key in visual_checks:
                 verdict, reason = visual_checks[key]
-            elif source == "instruction":
-                verdict, reason = _instruction(issue, current_instruction, prior_instruction, slide_texts, snapshots, model)
             elif source == EDITORIAL_PROBE_ID or (source == "quality" and issue.verification_target.get("observed_text")):
                 verdict, reason = verify_editorial(issue, records.get(EDITORIAL_PROBE_ID, {}))
             else:
@@ -414,8 +361,7 @@ def verify_open(issues, slide_texts, snapshots, reference, model: str, baseline_
         evidence = "；".join(f"{source} {reason}" for source, _, reason in details)
         checks[key] = (verdict, evidence)
         if audit is not None:
-            audit.append(dict(issue_id=key, sources=sources, affected_slides=issue.affected_slides,
-                              requirement_id=issue.verification_target.get("requirement_id"), verdict=verdict,
+            audit.append(dict(issue_id=key, sources=sources, affected_slides=issue.affected_slides, verdict=verdict,
                               evidence=evidence, checks=[dict(method=s, verdict=v, evidence=r) for s, v, r in details]))
     return checks
 

@@ -11,7 +11,6 @@ import pytest
 from openjiuwen.rsi.artifact_rsi.ppt_opt import (
     FlowConfig,
     PptLoggingConfig,
-    check_instructions,
     check_step,
     check_submission,
     check_turn,
@@ -128,7 +127,6 @@ def test_findings_are_not_dropped_and_are_redacted(monkeypatch, tmp_path):
                     }
                     for i in range(40)
                 ],
-                "instruction_issues": [{"requirement_id": "pages", "blocking": True, "description": "need 5"}],
             }
         )
         log_event("test", "safe", nested={"api_key": secret, "password": "hidden"}, prompt="private prompt")
@@ -138,9 +136,8 @@ def test_findings_are_not_dropped_and_are_redacted(monkeypatch, tmp_path):
     assert "hidden" not in text and "private prompt" not in text
     rows = records(path)
     items = [row["metadata"] for row in rows if row["metadata"]["event"] == "issue.item"]
-    assert len(items) == 41
+    assert len(items) == 40
     assert items[0]["description"]["truncated"]
-    assert items[-1]["kind"] == "instruction"
     assert all(
         row["metadata"].get("report_path") == "/report.json" for row in rows if row["metadata"]["event"] == "issue.item"
     )
@@ -264,7 +261,6 @@ def test_console_switch_and_root_logger_unchanged(tmp_path, capsys):
         (check_step, "step_id"),
         (check_turn, "turn_id"),
         (check_submission, "submission_id"),
-        (check_instructions, "evaluation_id"),
     ],
 )
 def test_standalone_validation_error_has_sidecar(function, id_key, tmp_path):

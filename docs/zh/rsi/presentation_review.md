@@ -11,11 +11,6 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt import (
 )
 ```
 
-用户指令的逐项验收使用新增独立入口 `check_instructions`，详见
-[指令遵从性评估](presentation_instruction_review.md)。`review_run`、`check_turn`、
-`check_submission` 可接收结构化 requirements，并分别输出质量问题与指令问题；
-传入要求时使用 1.1 汇总报告，未传入时保持下文原有协议。`check_step` 的职责保持不变。
-
 ## 安装和模型配置
 
 安装 `openjiuwen[ppt-review]` 并运行 `python -m playwright install chromium`。

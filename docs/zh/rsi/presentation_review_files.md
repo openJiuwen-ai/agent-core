@@ -1,6 +1,6 @@
 # Presentation Review implementation file manifest
 
-Paths are relative to the repository root. Includes independent instruction evaluation and integrated summaries.
+Paths are relative to the repository root.
 
 ## Source files
 
@@ -83,12 +83,6 @@ openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/contracts.py
 openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/coordinator.py
 openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/editorial.py
 openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/guards.py
-openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/instruction/__init__.py
-openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/instruction/checks.py
-openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/instruction/evaluator.py
-openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/instruction/evidence.py
-openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/instruction/prompts/instruction_judge.md
-openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/instruction/reporting.py
 openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/model_client.py
 openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/models.py
 openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/paths.py
@@ -97,8 +91,6 @@ openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/reading.py
 openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/regression.py
 openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/reporting.py
 openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/runtime.py
-openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/schema/__init__.py
-openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/schema/instruction.py
 openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/snapshot.py
 openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/source_context.py
 openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/spatial.py
@@ -114,23 +106,16 @@ openjiuwen/rsi/artifact_rsi/ppt_opt/evaluation/worker.py
 ```text
 tests/unit_tests/rsi/artifact_rsi/ppt_opt/evaluation/test_contracts.py
 tests/unit_tests/rsi/artifact_rsi/ppt_opt/evaluation/test_guards.py
-tests/unit_tests/rsi/artifact_rsi/ppt_opt/evaluation/test_instruction_contracts.py
-tests/unit_tests/rsi/artifact_rsi/ppt_opt/evaluation/test_instruction_reporting.py
 tests/system_tests/rsi/artifact_rsi/ppt_opt/evaluation/conftest.py
-tests/system_tests/rsi/artifact_rsi/ppt_opt/evaluation/test_instruction_evaluation.py
 tests/system_tests/rsi/artifact_rsi/ppt_opt/evaluation/test_review_pipeline.py
 tests/system_tests/rsi/artifact_rsi/ppt_opt/evaluation/test_snapshot.py
 examples/rsi/ppt_review/demo_flow.py
-examples/rsi/ppt_review/instruction_review_example.py
 examples/rsi/ppt_review/README.md
 examples/rsi/ppt_review/review_example.py
 docs/zh/rsi/presentation_review.md
-docs/zh/rsi/presentation_instruction_review.md
 ```
 
 Modified existing configuration: `pyproject.toml` (optional dependencies and package resources).
 `openjiuwen/rsi/artifact_rsi/__init__.py` uses lazy provider exports.
 
 Native ReDeck evidence models and prompts retain their private `_source/` layout.
-Instruction requirements and decisions are in `evaluation/schema/instruction.py`;
-the independent judge, machine rules and reporting are in `evaluation/instruction/`.

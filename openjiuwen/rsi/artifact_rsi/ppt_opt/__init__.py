@@ -2,7 +2,6 @@
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.controller import cancel_task, confirm_brief, revise_brief
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import (
-    check_instructions,
     check_step,
     check_submission,
     check_turn,
@@ -17,7 +16,6 @@ __all__ = [
     "check_step",
     "check_turn",
     "check_submission",
-    "check_instructions",
     "run_rounds",
     "confirm_brief",
     "revise_brief",

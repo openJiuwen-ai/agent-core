@@ -29,10 +29,10 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import grade
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.issue_tracking import (
     TRACKING_VERSION, compare_regressions, deduplicate_probe_issues, finding_key, merge_issues, verify_open,
 )
+from openjiuwen.rsi.artifact_rsi.ppt_opt.html_pages import page_files, pages_directory
 from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import bind_context, log_event, log_issues, task_entry
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import (
     EvaluationReport,
-    HardConstraintResult,
     Issue,
     IssueSeverity,
     OverallScore,
@@ -850,15 +850,17 @@ def _better_review(candidate, current):
 
 
 def prepare_review_input(pptx: Path, brief: PptTaskSpec, requirement: str, run_path: Path) -> Path:
-    """Turn one pptx into the HTML run directory ``review_run`` reads."""
+    """Write the deck inventory and source context for the HTML review."""
     run_path.mkdir(parents=True, exist_ok=True)
     slides = _slide_texts(pptx)
-    code = _fresh_dir(run_path / "slide_code")
     blueprint_slides = []
     for number, text in slides:
         proposition = text.splitlines()[0].strip() if text.strip() else "本页"
-        (code / f"slide_{number:02d}.html").write_text(_page(number, text), encoding="utf-8")
         blueprint_slides.append({"slide_id": number, "role": "body", "primary_proposition": proposition[:200]})
+    if not page_files(pages_directory(pptx)):
+        code = _fresh_dir(run_path / "slide_code")
+        for number, text in slides:
+            (code / f"slide_{number:02d}.html").write_text(_fallback_page(number, text), encoding="utf-8")
     source = _fresh_dir(run_path / "source_pack")
     (source / "paper_full.md").write_text(_source(brief, requirement), encoding="utf-8")
     (run_path / "blueprint.json").write_text(
@@ -877,41 +879,20 @@ def prepare_review_input(pptx: Path, brief: PptTaskSpec, requirement: str, run_p
     return run_path
 
 
-def requirements_from_brief(brief: PptTaskSpec) -> list[dict[str, Any]]:
-    """Structured requirements the instruction check can score."""
-    return _requirements_from_spec(brief)
-
-
 def report_from_review(payload: dict[str, Any], artifact_id: str, evaluation_id: str) -> EvaluationReport:
     """Map one review_run payload onto the report carried into the issue list."""
-    quality = str(payload.get("quality_status") or payload.get("status") or "incomplete")
-    instruction = str(payload.get("instruction_status") or quality)
-    instruction_score = _status_score(instruction)
-    quality_score = _status_score(quality)
-    total = round(instruction_score * 0.3 + quality_score * 0.7, 1)
+    status = str(payload.get("status") or "incomplete")
+    score = _status_score(status)
     issues = [_quality_issue(item, index) for index, item in enumerate(payload.get("issues") or [], start=1)]
-    issues.extend(_instruction_issue(item) for item in payload.get("instruction_issues") or [])
-    constraints = [
-        HardConstraintResult(
-            requirement_id=str(item.get("requirement_id") or item.get("issue_id") or ""),
-            requirement=str(item.get("description") or ""),
-            status="fail",
-            evidence=_evidence_text(item.get("evidence")),
-            affected_slides=_slides(item),
-        )
-        for item in payload.get("instruction_issues") or []
-        if item.get("blocking")
-    ]
     return EvaluationReport(
         evaluation_id=evaluation_id,
         artifact_id=artifact_id,
         overall=OverallScore(
-            instruction_following=instruction_score,
-            presentation_quality=quality_score,
-            total_score=total,
+            instruction_following=score,
+            presentation_quality=score,
+            total_score=score,
             ready_for_delivery=payload.get("status") == "passed",
         ),
-        hard_constraints=constraints,
         issues=issues,
         coverage_complete=payload.get("coverage_complete", payload.get("status") != "incomplete"),
         score_is_measured=False,
@@ -1215,18 +1196,17 @@ async def _evaluate(
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.artifact_visual import capture_artifact, review_artifact_visual
 
     run_path = prepare_review_input(pptx, brief, requirement, review_dir / "input")
-    requirements = requirements_from_brief(brief)
     review_model = resolve_model_name(model, model_name)
     slide_texts = _slide_texts(pptx)
     cache = cache or baseline
+    previous_issues = [issue for issue in baseline.issues if issue.source_probe != "instruction"] if baseline else []
     workspace = workspace or next(
         (parent.parent for parent in review_dir.parents if parent.name == "rounds"), review_dir.parent
     )
     previous = _use_model_endpoint(model)
     try:
         endpoint_hash = digest(os.getenv("OPENAI_BASE_URL", ""))
-        prior_content = await asyncio.to_thread(_native_report, workspace, baseline, "content")
-        cached_content = prior_content if cache is baseline else _native_report(workspace, cache, "content")
+        cached_content = await asyncio.to_thread(_native_report, workspace, cache, "content")
         cached_visual = _native_report(workspace, cache, "visual")
         if cached_content.get("model") != review_model or cached_content.get("endpoint_hash") != endpoint_hash:
             cached_content = {}
@@ -1237,10 +1217,11 @@ async def _evaluate(
         if prior_blueprint and [s["slide_id"] for s in prior_blueprint["slides"]] == [s["slide_id"] for s in fresh_blueprint["slides"]]:
             write_json(run_path / "blueprint.json", prior_blueprint)
         captured = await asyncio.to_thread(capture_artifact, pptx, review_dir / "visual", len(slide_texts))
+        artifact_snapshots = captured[0] if page_files(pages_directory(pptx)) else None
         kwargs = {"baseline": cached_content} if cached_content else {}
         open_issues = [
             issue.model_dump(mode="json")
-            for issue in (baseline.issues if baseline else [])
+            for issue in previous_issues
             if issue.status in {"open", "planned", "regressed"}
         ]
         raw = await asyncio.to_thread(
@@ -1248,24 +1229,20 @@ async def _evaluate(
                 "model": review_model, "cache_enabled": True,
                 "turn_index": 1 if open_issues else 0, "open_issues": open_issues,
             },
-            requirements=requirements or None, **kwargs,
+            artifact_snapshots=artifact_snapshots, **kwargs,
         )
         visual = await asyncio.to_thread(
             review_artifact_visual, pptx, review_dir / "visual", len(slide_texts), review_model,
             captured=captured, baseline=cached_visual,
         )
-        review = raw
-        if visual["issues"] and raw.get("quality_status", raw.get("status")) == "passed":
-            review = {**raw, "instruction_status": raw.get("instruction_status") or "passed", "quality_status": "failed"}
-        report = report_from_review(review, artifact_id, evaluation_id)
+        report = report_from_review(raw, artifact_id, evaluation_id)
         _add_verification_context(report.issues, raw.get("probes", []))
         visual_issues = [_quality_issue(item, index) for index, item in enumerate(visual["issues"], start=1)]
         grading = await asyncio.to_thread(
             grade.grade_deck, workspace, brief_revision, {"requirement": requirement, "brief": brief.model_dump(mode="json")},
             slide_texts, captured, review_model, fixed_records=raw.get("probes", []),
-            previous_issues=baseline.issues if baseline else [],
+            previous_issues=previous_issues,
         )
-        previous_issues = baseline.issues if baseline else []
         findings, dedup_status, dedup_error = await asyncio.to_thread(
             deduplicate_probe_issues, [*report.issues, *visual_issues], grading.issues, previous_issues, review_model,
         )
@@ -1274,8 +1251,8 @@ async def _evaluate(
         audit = []
         checks = await asyncio.to_thread(
             verify_open, previous_issues, slide_texts, captured[0], "", review_model, cached_visual,
-            content_report=raw, prior_content_report=prior_content, grading=grading,
-            workspace=workspace, findings=findings, audit=audit,
+            content_report=raw, grading=grading,
+            audit=audit,
         )
         report.issues = merge_issues(previous_issues, findings, checks, evaluation_id)
         merged = {issue.issue_id: issue for issue in report.issues}
@@ -1371,7 +1348,7 @@ def _slide_texts(pptx: Path) -> list[tuple[int, str]]:
     return found
 
 
-def _page(number: int, text: str) -> str:
+def _fallback_page(number: int, text: str) -> str:
     body = html.escape(text.strip() or "（本页没有可提取的文字）")
     paragraphs = "".join(f"<p>{line}</p>" for line in body.splitlines() if line.strip())
     return (
@@ -1382,73 +1359,6 @@ def _page(number: int, text: str) -> str:
 
 def _source(brief: PptTaskSpec, requirement: str) -> str:
     return _spec_source(brief, requirement)
-
-
-def _requirements_from_spec(brief: PptTaskSpec) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    if brief.topic:
-        items.append(
-            {
-                "requirement_id": "topic",
-                "requirement": f"围绕主题：{brief.topic}",
-                "category": "content",
-                "enforcement": "hard",
-            }
-        )
-    rule = _slide_rule(brief.output_constraints.slide_count)
-    if rule is not None:
-        items.append(
-            {
-                "requirement_id": "slide-count",
-                "requirement": "页数符合任务说明",
-                "category": "structure",
-                "enforcement": "hard",
-                "rule": rule,
-            }
-        )
-    for index, item in enumerate(brief.outline_requirements, start=1):
-        items.append(
-            {
-                "requirement_id": f"outline-{index}",
-                "requirement": item,
-                "category": "structure",
-                "enforcement": "hard",
-            }
-        )
-    for index, item in enumerate([*brief.content_scope.emphasis, *brief.content_scope.exclude], start=1):
-        items.append(
-            {
-                "requirement_id": f"scope-{index}",
-                "requirement": item,
-                "category": "content",
-                "enforcement": "hard",
-            }
-        )
-    if brief.visual_style and brief.visual_style != "由 Agent 决定":
-        items.append(
-            {
-                "requirement_id": "visual",
-                "requirement": brief.visual_style,
-                "category": "style",
-                "enforcement": "soft",
-            }
-        )
-    return items
-
-
-def _slide_rule(text: str) -> dict[str, Any] | None:
-    raw = text.strip()
-    if not raw or raw == "由 Agent 决定":
-        return None
-    if raw.isdigit():
-        return {"type": "slide_count", "exact": int(raw)}
-    match = re.fullmatch(r"(\d+)\s*[-~到至]\s*(\d+)", raw)
-    if match is None:
-        return None
-    low, high = int(match.group(1)), int(match.group(2))
-    if low > high:
-        low, high = high, low
-    return {"type": "slide_count", "min": low, "max": high}
 
 
 def _spec_source(brief: PptTaskSpec, requirement: str) -> str:
@@ -1565,23 +1475,6 @@ def _quality_issue(item: dict[str, Any], index: int) -> Issue:
     )
 
 
-def _instruction_issue(item: dict[str, Any]) -> Issue:
-    return Issue(
-        issue_id=str(item.get("issue_id") or item.get("requirement_id") or "instruction"),
-        category=str(item.get("category") or "instruction"),
-        tracking_key=finding_key(item, "instruction", _slides(item), requirement=True),
-        source_probe="instruction",
-        verification_target={"requirement_id": item.get("requirement_id")},
-        severity="high" if item.get("blocking") else "medium",
-        scope="global" if not _slides(item) else "slide",
-        affected_slides=_slides(item),
-        description=str(item.get("description") or item.get("requirement_id") or "指令未满足"),
-        evidence=_evidence_text(item.get("evidence")),
-        suggestion=str(item.get("suggestion") or ""),
-        status="open",
-    )
-
-
 def _slides(item: dict[str, Any]) -> list[int]:
     evidence = item.get("evidence")
     raw = item.get("affected_slides")
@@ -1603,6 +1496,5 @@ __all__ = [
     "FlowResult",
     "prepare_review_input",
     "report_from_review",
-    "requirements_from_brief",
     "run_rounds",
 ]

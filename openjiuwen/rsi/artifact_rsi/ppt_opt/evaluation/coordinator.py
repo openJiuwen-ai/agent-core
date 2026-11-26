@@ -116,7 +116,7 @@ def summarize_review(records, requested_probes):
     return summarize_records(records, complete)
 
 
-def review_pages(pages, output_dir, options=None, baseline=None):
+def review_pages(pages, output_dir, options=None, baseline=None, *, reuse_artifact_snapshots=False):
     options = options or {}
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=False)
@@ -155,19 +155,25 @@ def review_pages(pages, output_dir, options=None, baseline=None):
         else:
             from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.source_context import FrozenInputs
 
+            if not pages:
+                raise invalid("No generated HTML snapshots available for content review")
             frozen = FrozenInputs(output_dir / "frozen")
             source_run = options.get("source_run") or find_source_run(pages[0]["source"])
             frozen_source = frozen.freeze_source(source_run)
-            pages = [
-                {**page, "source": str(frozen.copy_page(page["source"], f"slide_{page['slide_id']:02d}.html"))}
-                for page in pages
-            ]
+            if not reuse_artifact_snapshots:
+                pages = [
+                    {**page, "source": str(frozen.copy_page(page["source"], f"slide_{page['slide_id']:02d}.html"))}
+                    for page in pages
+                ]
             options = {**options, "source_run": str(frozen_source)}
             probe_root = resolve_probe_root(options.get("probe_root"))
             default_python = sys.executable
             python = Path(options.get("python") or os.environ.get("REDECK_JUDGE_PYTHON", default_python))
             for page in pages:
-                if (
+                if reuse_artifact_snapshots:
+                    frozen.track_snapshot(page)
+                    snapshot = page
+                elif (
                     page.get("schema_version") == SNAPSHOT_SCHEMA
                     and "objects" in page
                     and page.get("html_sha256") == file_hash(page["source"])
@@ -240,7 +246,8 @@ def review_pages(pages, output_dir, options=None, baseline=None):
 @public_boundary
 def review_run(
     run_path: str | Path, output_dir: str | Path, options: dict | None = None, *,
-    requirements: list[dict] | None = None, baseline: dict | None = None,
+    baseline: dict | None = None,
+    artifact_snapshots: list[dict] | None = None,
 ) -> dict:
     run_path = Path(run_path).resolve()
     options = {**(options or {}), "source_run": run_path}
@@ -252,11 +259,6 @@ def review_run(
         if key not in {"source_run", "mode", "model", "slides", "probe_root", "request_limit_dir"}
     }
     _options(shared)
-    parsed_requirements = None
-    if requirements is not None:
-        from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.schema.instruction import validate_requirements
-
-        parsed_requirements = validate_requirements(requirements)
     if options.get("mode", "content") not in {"off", "content"}:
         raise invalid("mode must be content or off")
     requested = options.get("probes") or DEFAULT_PROBES
@@ -271,6 +273,9 @@ def review_run(
         or any(type(value) is not int or value < 1 for value in selected)
     ):
         raise invalid("slides must contain unique positive integers")
+    if artifact_snapshots is not None:
+        pages = [page for page in artifact_snapshots if not selected or page["slide_id"] in selected]
+        return review_pages(pages, output_dir, options, baseline=baseline, reuse_artifact_snapshots=True)
     pages = []
     for source in sorted((run_path / "slide_code").glob("slide_*.html")):
         match = re.fullmatch(r"slide_(\d+)", source.stem)
@@ -301,8 +306,4 @@ def review_run(
         raise invalid("Some requested slide IDs have no generated HTML")
     if len({page["slide_id"] for page in pages}) != len(pages):
         raise invalid("Duplicate generated slide IDs")
-    if parsed_requirements is not None:
-        from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.instruction.evaluator import review_with_instructions
-
-        return review_with_instructions(pages, run_path, output_dir, options, parsed_requirements, baseline=baseline)
     return review_pages(pages, output_dir, options, baseline=baseline)

@@ -449,7 +449,7 @@ def _log_issues(report: dict[str, Any], *, report_path: str | Path | None = None
         "report_path": str(report_path or report.get("report_path") or ""),
         "evaluation_id": report.get("evaluation_id"),
     }
-    quality, instruction = report.get("issues") or [], report.get("instruction_issues") or []
+    quality = report.get("issues") or []
     tracked = {}
     if report.get("tracking_version") is not None:
         tracked = {
@@ -462,16 +462,15 @@ def _log_issues(report: dict[str, Any], *, report_path: str | Path | None = None
     log_event(
         "issue_list",
         "检查问题清单",
-        issue_count=len(quality) + len(instruction),
+        issue_count=len(quality),
         quality_issue_count=len(quality),
-        instruction_issue_count=len(instruction),
         coverage_complete=report.get("coverage_complete"),
         **common,
         **tracked,
     )
     if report.get("coverage_complete") is False:
         log_event("check.coverage_incomplete", "评估覆盖不完整，详见检查报告", level="WARNING", **common)
-        for collection in ("checks", "probes", "requirement_results"):
+        for collection in ("checks", "probes"):
             for check in report.get(collection) or []:
                 if check.get("status") in {"incomplete", "error", "not_run", "skipped", "uncertain"}:
                     log_event(
@@ -483,29 +482,26 @@ def _log_issues(report: dict[str, Any], *, report_path: str | Path | None = None
                         reason=check.get("reason"),
                         **common,
                     )
-    for kind, items in (("quality", quality), ("instruction", instruction)):
-        for index, issue in enumerate(items):
-            evidence = issue.get("evidence") or {}
-            log_event(
-                "issue.item",
-                "检查发现问题",
-                kind=kind,
-                index=index,
-                issue_id=issue.get("issue_id") or issue.get("requirement_id") or issue.get("probe_id"),
-                category=issue.get("category") or issue.get("probe_id"),
-                severity=issue.get("severity") or ("high" if issue.get("blocking") else "medium")
-                if kind == "instruction"
-                else issue.get("severity"),
-                affected_slides=issue.get("affected_slides")
-                or (evidence.get("affected_slides") if isinstance(evidence, dict) else []),
-                description=issue.get("description")
-                or (evidence.get("description") if isinstance(evidence, dict) else evidence),
-                suggestion=issue.get("suggestion"),
-                blocking=issue.get("blocking"),
-                status=issue.get("status"),
-                change=issue.get("change"),
-                **common,
-            )
+    for index, issue in enumerate(quality):
+        evidence = issue.get("evidence") or {}
+        log_event(
+            "issue.item",
+            "检查发现问题",
+            kind="quality",
+            index=index,
+            issue_id=issue.get("issue_id") or issue.get("requirement_id") or issue.get("probe_id"),
+            category=issue.get("category") or issue.get("probe_id"),
+            severity=issue.get("severity"),
+            affected_slides=issue.get("affected_slides")
+            or (evidence.get("affected_slides") if isinstance(evidence, dict) else []),
+            description=issue.get("description")
+            or (evidence.get("description") if isinstance(evidence, dict) else evidence),
+            suggestion=issue.get("suggestion"),
+            blocking=issue.get("blocking"),
+            status=issue.get("status"),
+            change=issue.get("change"),
+            **common,
+        )
 
 
 def task_entry(function: _TaskEntry) -> _TaskEntry:

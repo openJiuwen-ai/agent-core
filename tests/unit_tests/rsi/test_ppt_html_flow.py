@@ -11,7 +11,7 @@ from pptx import Presentation
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt import evaluation, flow
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.brief import PptTaskSpec
-from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import artifact_visual
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import artifact_visual, coordinator
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.rollback import restore_html_pages
 from openjiuwen.rsi.artifact_rsi.ppt_opt.versions import resolve_artifact
 from openjiuwen.rsi.artifact_rsi.ppt_opt.html_pages import export_deck, pages_directory
@@ -45,6 +45,42 @@ def _css(pages: Path) -> None:
 
 def _brief() -> PptTaskSpec:
     return PptTaskSpec(topic="示例文稿")
+
+
+@pytest.mark.asyncio
+async def test_fixed_review_uses_generated_html_with_local_assets(tmp_path, monkeypatch, chromium) -> None:
+    pptx = tmp_path / "deck.pptx"
+    pages = pages_directory(pptx)
+    pages.mkdir(parents=True)
+    _css(pages)
+    source = _page(pages, 1, "Generated slide", extra='<img src="chart.svg" alt="Chart">')
+    (pages / "chart.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="100" height="50"/></svg>',
+        encoding="utf-8",
+    )
+    await export_deck(pages, pptx)
+    run = flow.prepare_review_input(pptx, _brief(), "Review", tmp_path / "input")
+    assert not (run / "slide_code").exists()
+    snapshots, errors = await asyncio.to_thread(artifact_visual.capture_artifact, pptx, tmp_path / "visual", 1)
+    assert not errors
+
+    def assert_shared_snapshot(page):
+        assert Path(page["source"]) == source
+        assert page["png"] == snapshots[0]["png"]
+        assert any(item["has_image"] for item in page["objects"])
+
+    def run_worker(command, **kwargs):
+        request = json.loads(Path(command[-1]).read_text(encoding="utf-8"))
+        assert_shared_snapshot(request["pages"][0])
+        Path(request["output_dir"], "result.json").write_text(
+            json.dumps({"probes": [{"probe_id": "D04", "status": "passed", "issues": []}]}), encoding="utf-8",
+        )
+
+    monkeypatch.setattr(coordinator.subprocess, "run", run_worker)
+    report = evaluation.review_run(
+        run, tmp_path / "review", {"probes": ["D04"]}, artifact_snapshots=snapshots,
+    )
+    assert report["probes"][0]["status"] == "passed"
 
 
 @pytest.mark.asyncio
