@@ -7,6 +7,9 @@ from pathlib import Path
 from PIL import Image
 
 
+PROBE_IMAGE_MAX_SIZE = 1920
+
+
 def _pil_to_base64(img: Image.Image, max_size: int, fmt: str = "PNG") -> str:
     """Encode an in-memory image while preserving thin vector-rendered details."""
     if max(img.size) > max_size:

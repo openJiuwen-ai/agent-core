@@ -11,6 +11,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import copy_context
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -20,9 +21,16 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import BudgetExceeded
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.utils.image_ops import (
+    PROBE_IMAGE_MAX_SIZE, image_to_base64,
+)
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import digest
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import DEFAULT_PROBES
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.model_client import call_llm, get_client
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.probe_inputs import (
+    PROBE_INPUT_VERSION, coverage_obligations, read_sources, scoped_approved_context, verify_inputs,
+)
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.reading import content_objects, evidence_context, needs_visual_evidence
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.runtime import request_scope
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import write_json
 from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import log_event, logging_scope
@@ -100,7 +108,7 @@ def scoring_identity(file_hash: str | None, *, coverage_reference_sha256: str | 
     templates = [path for path in PROMPTS.glob("*.md") if path.name.split("_")[0] in DEFAULT_PROBES]
     templates.extend((PROMPTS / "_shared").glob("*.md"))
     templates.append(PROMPTS / "probe_registry.json")
-    identity = ["probe_pass_rate", VERSION, "artifact_html_dynamic_instruction", file_hash, DEFAULT_PROBES,
+    identity = ["probe_pass_rate", VERSION, PROBE_INPUT_VERSION, file_hash, DEFAULT_PROBES,
                 {path.relative_to(PROMPTS).as_posix(): probe_hash(path) for path in templates}]
     if coverage_reference_sha256 is not None:
         identity.append(coverage_reference_sha256)
@@ -323,7 +331,7 @@ def _triage_dynamic(model: str, issues: list[Issue], slides: dict[int, str], ima
 
 def _assess(
     model: str, prompt: str, task_input: dict, definitions: dict[str, ProbeDefinition],
-    slides: dict[int, str], image: Path | None = None, *, known: list[Issue] | None = None,
+    slides: dict[int, str], image_urls: dict[int, str], *, known: list[Issue] | None = None,
     prior_keys: set[str] | None = None,
 ) -> tuple[dict[str, ProbeJudgment], list[Issue]]:
     tracked = [
@@ -338,12 +346,13 @@ def _assess(
         "slides": slides, "previous_issues": tracked,
     }, ensure_ascii=False)
     content = payload
-    if image is not None:
-        encoded = base64.b64encode(image.read_bytes()).decode("ascii")
-        content = [
-            {"type": "text", "text": payload},
-            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
-        ]
+    if image_urls:
+        content = [{"type": "text", "text": payload}]
+        for number, url in image_urls.items():
+            content.extend([
+                {"type": "text", "text": f"Rendered slide {number}"},
+                {"type": "image_url", "image_url": {"url": url}},
+            ])
     rows = _judge(model, prompt, content).get("results")
     if not isinstance(rows, list):
         raise ValueError("Missing probe results array")
@@ -509,6 +518,7 @@ def grade_deck(
     workspace: Path, revision: int, task_input: dict, slide_texts: list[tuple[int, str]],
     captured: tuple[list, dict], model: str, *, fixed_records: list[dict], previous_issues: list[Issue] | None = None,
     coverage_reference_sha256: str | None = None,
+    review_request: Path | None = None,
 ) -> GradeResult:
     relative_path = probe_location(revision)
     errors, issues, triage = {}, [], []
@@ -525,12 +535,44 @@ def grade_deck(
         slides = dict(slide_texts)
         snapshots, capture_errors = captured
         images = {page["slide_id"]: Path(page["png"]) for page in snapshots}
+        shared = {}
+        shared_pages = {}
+        input_error = ""
+        if review_request is not None:
+            try:
+                shared = json.loads(review_request.read_text(encoding="utf-8"))
+                verify_inputs(shared)
+                *_, source, approved = read_sources(shared)
+                shared_pages = {snapshot["slide_id"]: snapshot for snapshot in shared["pages"]}
+            except (BaseError, OSError, ValueError, KeyError, TypeError) as error:
+                input_error = f"Shared review inputs unavailable: {error}"
         deck = {key: item for key, item in probe_set.probes.items() if item.scope == "deck"}
         page = {key: item for key, item in probe_set.probes.items() if item.scope == "slide"}
         observations = defaultdict(list)
         scopes = defaultdict(list)
         triage, carried = _review_dynamic_history(model, previous_issues, probe_set.probes, slides, images)
         prior_keys = {issue.tracking_key for issue in carried if issue.tracking_key}
+
+        @lru_cache(maxsize=None)
+        def scoped_inputs(scope, full_deck):
+            selected = [shared_pages[number] for number in scope]
+            texts = {
+                snapshot["slide_id"]: "\n".join(
+                    item["text_content"] for item in content_objects(snapshot) if item["text_content"].strip()
+                )
+                for snapshot in selected
+            }
+            inputs = {
+                "source_materials": source,
+                "coverage_obligations": coverage_obligations(shared["blueprint"], scope),
+                "approved_coverage": scoped_approved_context(approved, scope, full_deck),
+                "page_evidence": evidence_context(selected),
+            }
+            return texts, inputs
+
+        @lru_cache(maxsize=None)
+        def shared_image(number):
+            return image_to_base64(shared_pages[number]["png"], max_size=PROBE_IMAGE_MAX_SIZE)
 
         def assess(
             key: str, definition: ProbeDefinition, texts: dict[int, str], image: Path | None, missing: str,
@@ -542,13 +584,34 @@ def grade_deck(
                 try:
                     if missing:
                         raise ValueError(missing)
+                    inputs = task_input
+                    judgment_texts = texts
+                    image_urls = {}
+                    if review_request is not None:
+                        if input_error:
+                            raise ValueError(input_error)
+                        if set(scope) - shared_pages.keys():
+                            raise ValueError(f"Shared review pages unavailable: {sorted(set(scope) - shared_pages.keys())}")
+                        vision = definition.dimension in VISUAL_DIMENSIONS
+                        if vision and not shared.get("artifact_html"):
+                            raise ValueError("Generated HTML is required for visual probes")
+                        judgment_texts, inputs = scoped_inputs(scope, definition.scope == "deck")
+                        image_urls = {
+                            number: shared_image(number)
+                            for number in scope
+                            if vision or needs_visual_evidence(key, [shared_pages[number]])
+                            or shared_pages[number].get("reading_view", {}).get("charts")
+                        }
+                    elif image is not None:
+                        encoded = base64.b64encode(image.read_bytes()).decode("ascii")
+                        image_urls = {scope[0]: f"data:image/png;base64,{encoded}"}
                     with request_scope(workspace / "request_slots", _REQUEST_LIMIT):
                         with logging_scope(
                             workspace, operation="grade.dynamic_judgment", brief_revision=revision,
                             probe_scope=definition.scope, probe_ids=[key], slide_ids=list(texts),
                         ):
                             results, findings = _assess(
-                                model, prompt, task_input, {key: definition}, texts, image,
+                                model, prompt, inputs, {key: definition}, judgment_texts, image_urls,
                                 known=carried, prior_keys=prior_keys,
                             )
                     return key, results[key], findings, scope
@@ -571,7 +634,7 @@ def grade_deck(
             capture_error = capture_errors.get(str(number))
             image = images.get(number) if str(number) not in capture_errors else None
             for key, definition in page.items():
-                if image is None and definition.dimension in VISUAL_DIMENSIONS:
+                if review_request is None and image is None and definition.dimension in VISUAL_DIMENSIONS:
                     tasks.append((key, definition, texts, None, capture_error or "No slide render is available"))
                 else:
                     tasks.append((key, definition, texts, image, ""))

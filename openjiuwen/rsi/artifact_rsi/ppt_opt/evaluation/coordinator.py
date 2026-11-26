@@ -190,13 +190,13 @@ def review_pages(pages, output_dir, options=None, baseline=None, *, reuse_artifa
                         fallback_png=output_dir / "snapshots" / f"slide_{page['slide_id']:02d}.png",
                     )
                 snapshots.append({**snapshot, "slide_id": page["slide_id"]})
-            local_record = editorial_probe(snapshots)
             source_run = options.get("source_run") or find_source_run(pages[0]["source"])
             context = source_context(source_run, probe_root)
             request = {
                 **report,
                 **context,
                 "pages": snapshots,
+                "artifact_html": reuse_artifact_snapshots,
                 "budget_dir": str(current_budget().directory) if current_budget() else None,
                 "probe_root": str(probe_root),
                 "api": options.get("api", "openai"),
@@ -210,7 +210,8 @@ def review_pages(pages, output_dir, options=None, baseline=None, *, reuse_artifa
                 "output_dir": str(output_dir),
             }
             request_path = output_dir / "request.json"
-            request_path.write_text(json.dumps(request, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            write_json(request_path, request)
+            local_record = editorial_probe(snapshots)
             command = [str(python), "-m", "openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.worker", str(request_path)]
             with (output_dir / "worker.log").open("w") as log:
                 subprocess.run(

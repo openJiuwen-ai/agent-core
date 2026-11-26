@@ -5,10 +5,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt import evaluation, flow
 from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import Budget
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import artifact_visual
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import source_context
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.snapshot import file_hash
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.issue_tracking import (
     TRACKING_VERSION, compare_regressions, merge_issues, verify_open,
 )
@@ -84,7 +87,7 @@ async def test_probe_triage_closes_a_rechecked_issue(tmp_path, monkeypatch, omit
     content, visual, blueprint = [tmp_path / name for name in ("content.json", "visual.json", "outline.json")]
     write_json(content, {"probes": [], "model": "model", "endpoint_hash": flow.digest("https://example.invalid")})
     write_json(visual, {"pages": {}, "model": "model", "endpoint_hash": flow.digest("https://example.invalid")})
-    write_json(blueprint, {"slides": [{"slide_id": 1, "primary_proposition": "Stable"}]})
+    write_json(blueprint, {"slides": [{"slide_id": 1, "role": "body", "primary_proposition": "Stable"}]})
     original = merge_issues([], [_issue("A")], {}, "r1")
     legacy_instruction = Issue(
         issue_id="instruction:topic", source_probe="instruction", category="content",
@@ -97,7 +100,7 @@ async def test_probe_triage_closes_a_rechecked_issue(tmp_path, monkeypatch, omit
     monkeypatch.setenv("OPENAI_BASE_URL", "https://example.invalid")
     monkeypatch.setattr(flow, "_slide_texts", lambda pptx: [(1, "Changed title")])
     png = tmp_path / "slide.png"
-    png.write_bytes(b"mock render")
+    Image.new("RGB", (2, 2)).save(png)
     monkeypatch.setattr(artifact_visual, "capture_artifact", lambda *args: ([{"slide_id": 1, "png": str(png)}], {}))
     GradeJudge(monkeypatch, omit=omit_probe)
 
@@ -109,6 +112,15 @@ async def test_probe_triage_closes_a_rechecked_issue(tmp_path, monkeypatch, omit
         assert len(options["open_issues"]) == 1
         assert options["open_issues"][0]["issue_id"] == original[0].issue_id
         assert options["open_issues"][0]["source_probe"] == "D04"
+        html = source / "slide_code" / "slide_01.html"
+        write_json(output / "request.json", {
+            **source_context(source, source),
+            "artifact_html": True,
+            "pages": [{
+                "slide_id": 1, "source": str(html), "html_sha256": file_hash(html),
+                "png": str(png), "png_sha256": file_hash(png), "objects": [{"text_content": "Changed title"}],
+            }],
+        })
         return {
             "status": "passed", "probes": fixed_records(slides=[1]),
             "issue_triage": [{"issue_id": original[0].issue_id, "verdict": "resolved", "evidence": "探针复核已消失"}],

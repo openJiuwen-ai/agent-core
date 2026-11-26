@@ -13,7 +13,6 @@ from pathlib import Path
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import budget_scope
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import (
-    APPROVED_CONTEXT_FILE,
     GROUP_CONTENT_PROBES,
     digest,
     ground_findings,
@@ -22,6 +21,9 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import (
     validate_probe_output,
 )
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import summarize_review
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.probe_inputs import (
+    coverage_obligations, read_sources, scoped_approved_context, verify_inputs,
+)
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.reading import (
     content_objects,
     needs_visual_evidence,
@@ -214,24 +216,8 @@ class LoggedProbeClient:
         return self._call(system_prompt, content)
 
 
-def verify_inputs(request):
-    source_dir = Path(request["source_dir"])
-    for filename, expected in request["source_hashes"].items():
-        if file_hash(source_dir / filename) != expected:
-            raise invalid(f"Source hash mismatch: {filename}")
-    for page in request["pages"]:
-        if file_hash(page["source"]) != page["html_sha256"] or file_hash(page["png"]) != page["png_sha256"]:
-            raise invalid(f"Page changed during evaluation: {page['slide_id']}")
-
-
 def _approved_coverage_prompt(approved, scope, full_deck):
-    scoped = {}
-    for name, field in (("outline", "slides"), ("content", "pages")):
-        if name in approved:
-            document = approved[name]
-            entries = [item for item in document[field] if full_deck or item["index"] in scope]
-            if entries:
-                scoped[name] = {**document, field: entries}
+    scoped = scoped_approved_context(approved, scope, full_deck)
     if not scoped:
         return ""
     return (
@@ -253,9 +239,6 @@ def run(request):
     probe_root = Path(request["probe_root"]).resolve()
 
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.modules.evaluators.probe_runner import ProbeRunner
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.modules.source_store.anchored_doc import (
-        AnchoredDocumentBuilder,
-    )
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.modules.source_store.models import SourceStore
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.blueprint import DeckBlueprint
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.experiment_config import (
@@ -272,19 +255,9 @@ def run(request):
             requires_vision=(definition.requires_vision or needs_visual_evidence(probe_id, request["pages"])),
         )
     verify_inputs(request)
-    approved = {}
-    if APPROVED_CONTEXT_FILE in request["source_hashes"]:
-        approved = json.loads((Path(request["source_dir"]) / APPROVED_CONTEXT_FILE).read_text(encoding="utf-8"))
-    blocks, assets, tables, anchored = AnchoredDocumentBuilder().build(request["source_dir"])
+    blocks, assets, tables, anchored, source_materials, approved = read_sources(request)
     store = SourceStore(atomic_blocks=blocks, assets=assets, table_data=tables, anchored_doc=anchored)
     evidence = store.to_evidence_state()
-    metadata = {}
-    for directory in ("figures", "tables"):
-        for path in sorted((Path(request["source_dir"]) / directory).glob("*.json")):
-            metadata[f"{directory}/{path.name}"] = json.loads(path.read_text(encoding="utf-8"))
-    source_materials = (
-        anchored + "\n\nOriginal source asset metadata (not slide claims):\n" + json.dumps(metadata, ensure_ascii=False)
-    )
     raw_blueprint = request["blueprint"]
     blueprint = DeckBlueprint.model_validate(
         {
@@ -328,6 +301,7 @@ def run(request):
             "api": request["api"],
             "catalog": catalog_hash,
             "bridge": file_hash(__file__),
+            "probe_inputs": file_hash(ROOT / "probe_inputs.py"),
             "contracts": file_hash(ROOT / "contracts.py"),
             "reading": file_hash(ROOT / "reading.py"),
             "transport": file_hash(ROOT / "model_client.py"),
@@ -339,15 +313,6 @@ def run(request):
     baseline = request.get("baseline") or {}
     previous = {item["probe_id"]: item for item in baseline.get("probes", [])}
     records = []
-    obligations = [
-        {
-            "slide_id": slide.slide_id,
-            "primary_proposition": slide.primary_proposition,
-            "must_cover_subset": slide.must_cover_subset,
-        }
-        for slide in blueprint.slides
-        if slide.slide_id in slide_ids
-    ]
     suffix = (
         "The supplied deck outline is a coverage obligation, NOT factual ground truth. "
         "Use source_materials to verify claims even when they match the outline. "
@@ -413,7 +378,7 @@ def run(request):
                 runner = ProbeRunner(client, copy.deepcopy(config))
                 task_suffix = (
                     suffix + "\nCoverage obligations:\n"
-                    + json.dumps([item for item in obligations if item["slide_id"] in scope], ensure_ascii=False)
+                    + json.dumps(coverage_obligations(raw_blueprint, scope), ensure_ascii=False)
                 )
                 task_suffix += _approved_coverage_prompt(approved, scope, grouped and set(scope) == blueprint_ids)
                 task_suffix += reading_prompt(selected_pages)

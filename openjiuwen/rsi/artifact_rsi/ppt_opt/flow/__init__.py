@@ -29,6 +29,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import grade
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.issue_tracking import (
     TRACKING_VERSION, compare_regressions, deduplicate_probe_issues, finding_key, merge_issues, verify_open,
 )
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.probe_inputs import PROBE_INPUT_VERSION
 from openjiuwen.rsi.artifact_rsi.ppt_opt.html_pages import page_files, pages_directory
 from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import bind_context, log_event, log_issues, task_entry
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import (
@@ -629,7 +630,10 @@ async def _tracked_round(root, task, brief, settings, budget, model, model_name,
     decision_path = directory / "selection.json"
     if decision_path.is_file():
         decision = json.loads(decision_path.read_text(encoding="utf-8"))
-        if decision.get("coverage_reference_sha256") == coverage_reference_sha256:
+        if (
+            decision.get("probe_input_version") == PROBE_INPUT_VERSION
+            and decision.get("coverage_reference_sha256") == coverage_reference_sha256
+        ):
             report = _read_round_report(root / decision["report"])
             if report is None or report.artifact_id != decision["artifact"]["artifact_id"]:
                 raise ValueError("已保存的评估决策与报告不匹配")
@@ -717,6 +721,7 @@ async def _tracked_round(root, task, brief, settings, budget, model, model_name,
     decision = {
         "artifact": accepted, "report": accepted_trial.relative_to(root).as_posix(),
         "coverage_reference_sha256": coverage_reference_sha256,
+        "probe_input_version": PROBE_INPUT_VERSION,
         "last_trial_report": latest_trial.relative_to(root).as_posix(),
         "content_blocked_slides": sorted(blocked), "regression_feedback": feedback,
     }
@@ -1257,6 +1262,7 @@ async def _evaluate(
             slide_texts, captured, review_model, fixed_records=raw.get("probes", []),
             previous_issues=previous_issues,
             coverage_reference_sha256=digest(approved_context) if approved_context else None,
+            review_request=review_dir / "review" / "request.json",
         )
         findings, dedup_status, dedup_error = await asyncio.to_thread(
             deduplicate_probe_issues, [*report.issues, *visual_issues], grading.issues, previous_issues, review_model,

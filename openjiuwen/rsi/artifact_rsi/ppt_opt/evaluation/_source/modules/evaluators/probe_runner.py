@@ -33,6 +33,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.issue_types 
     get_atomic_check_details,
 )
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.utils.image_ops import (
+    PROBE_IMAGE_MAX_SIZE,
     get_image_dimensions,
     image_regions_to_base64,
     image_to_base64,
@@ -897,7 +898,7 @@ class ProbeRunner:
                     if probe_id == "B20" and regions:
                         image_urls.extend(image_regions_to_base64(png_path, regions))
                     else:
-                        image_urls.append(image_to_base64(png_path, max_size=1920))
+                        image_urls.append(image_to_base64(png_path, max_size=PROBE_IMAGE_MAX_SIZE))
                 except Exception as e:
                     logger.warning("Failed to encode slide %d: %s", ext.slide_id, e)
         return image_urls

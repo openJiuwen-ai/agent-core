@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from subprocess import CalledProcessError
 from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
@@ -11,7 +12,9 @@ from pptx import Presentation
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt import evaluation, flow
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.brief import PptTaskSpec
-from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import artifact_visual, coordinator
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import artifact_visual, coordinator, grade
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.utils.image_ops import PROBE_IMAGE_MAX_SIZE, image_to_base64
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.reading import evidence_context
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.rollback import restore_html_pages
 from openjiuwen.rsi.artifact_rsi.ppt_opt.versions import resolve_artifact
 from openjiuwen.rsi.artifact_rsi.ppt_opt.html_pages import export_deck, pages_directory
@@ -48,43 +51,93 @@ def _brief() -> PptTaskSpec:
 
 
 @pytest.mark.asyncio
-async def test_fixed_review_uses_generated_html_with_local_assets(tmp_path, monkeypatch, chromium) -> None:
+@pytest.mark.parametrize("scenario", ["generated", "fixed_failure", "fallback"])
+async def test_probes_share_page_snapshots_and_approved_reference(tmp_path, monkeypatch, chromium, scenario) -> None:
     pptx = tmp_path / "deck.pptx"
     pages = pages_directory(pptx)
     pages.mkdir(parents=True)
     _css(pages)
     source = _page(pages, 1, "Generated slide", extra='<img src="chart.svg" alt="Chart">')
+    second = _page(pages, 2, "Second slide")
     (pages / "chart.svg").write_text(
         '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="100" height="50"/></svg>',
         encoding="utf-8",
     )
     await export_deck(pages, pptx)
-    approved = {"outline": {"revision": 2, "slides": [{"index": 1, "title": "Approved title"}]}}
+    fallback = scenario == "fallback"
+    if fallback:
+        source.unlink()
+        second.unlink()
+    approved = {
+        "outline": {"revision": 2, "slides": [{"index": 1, "title": "Approved title"}]},
+        "content": {"revision": 3, "pages": [
+            {"index": 1, "title": "Opening", "body": "Approved claim"},
+            {"index": 2, "title": "Closing", "body": "Required closing"},
+        ]},
+    }
     run = flow.prepare_review_input(pptx, _brief(), "Review", tmp_path / "input", approved_context=approved)
-    assert not (run / "slide_code").exists()
-    snapshots, errors = await asyncio.to_thread(artifact_visual.capture_artifact, pptx, tmp_path / "visual", 1)
-    assert not errors
-
-    def assert_shared_snapshot(page):
-        assert Path(page["source"]) == source
-        assert page["png"] == snapshots[0]["png"]
-        assert any(item["has_image"] for item in page["objects"])
+    assert (run / "slide_code").exists() is fallback
+    captured = await asyncio.to_thread(artifact_visual.capture_artifact, pptx, tmp_path / "visual", 2)
+    snapshots, errors = captured
+    assert bool(errors) is fallback
+    fixed_pages = []
 
     def run_worker(command, **kwargs):
         request = json.loads(Path(command[-1]).read_text(encoding="utf-8"))
-        assert_shared_snapshot(request["pages"][0])
+        assert request["artifact_html"] is (not fallback)
+        fixed_pages.extend(request["pages"])
+        if not fallback:
+            assert Path(fixed_pages[0]["source"]) == source
+            assert fixed_pages[0]["png"] == snapshots[0]["png"]
+            assert any(item["has_image"] for item in fixed_pages[0]["objects"])
         frozen_source = Path(request["source_dir"]) / "approved_content.json"
         assert json.loads(frozen_source.read_text(encoding="utf-8")) == approved
         assert "Approved title" not in frozen_source.with_name("paper_full.md").read_text(encoding="utf-8")
+        if scenario == "fixed_failure":
+            raise CalledProcessError(1, command)
         Path(request["output_dir"], "result.json").write_text(
             json.dumps({"probes": [{"probe_id": "D04", "status": "passed", "issues": []}]}), encoding="utf-8",
         )
 
     monkeypatch.setattr(coordinator.subprocess, "run", run_worker)
-    report = evaluation.review_run(
-        run, tmp_path / "review", {"probes": ["D04"]}, artifact_snapshots=snapshots,
+    report = await asyncio.to_thread(
+        evaluation.review_run, run, tmp_path / "review", {"probes": ["D04"]},
+        artifact_snapshots=None if fallback else snapshots,
     )
-    assert report["probes"][0]["status"] == "passed"
+    assert report["probes"][0]["status"] == ("error" if scenario == "fixed_failure" else "passed")
+
+    judge = GradeJudge(monkeypatch, failures=[("PPT03", 2)])
+    sent = {}
+
+    def capture_judgment(model, prompt, content, **kwargs):
+        payload = json.loads(content[0]["text"] if isinstance(content, list) else content)
+        if "probes" in payload:
+            key = (next(iter(payload["probes"])), tuple(int(number) for number in payload["slides"]))
+            sent[key] = (payload, content if isinstance(content, list) else [])
+        return judge.reply(model, prompt, content, **kwargs)
+
+    monkeypatch.setattr(grade, "_judge", capture_judgment)
+    result = await asyncio.to_thread(
+        grade.grade_deck, tmp_path, 3, {"requirement": "Review"},
+        [(1, "PPTX-only text"), (2, "PPTX-only text")], captured, "model", fixed_records=report["probes"],
+        review_request=tmp_path / "review" / "request.json",
+    )
+    deck, media = sent["PPT03", (1, 2)]
+    assert deck["approved_coverage"] == approved
+    assert deck["page_evidence"] == evidence_context(fixed_pages)
+    assert "Generated slide" in deck["slides"]["1"] and "PPTX-only text" not in deck["slides"]["1"]
+    assert any(issue.source_probe == "PPT03" for issue in result.issues)
+    if fallback:
+        assert not media and ("PPT05", (1,)) not in sent
+        visual = next(probe for probe in result.report.probes if probe.probe_id == "PPT05")
+        assert all(part.status == "incomplete" for part in visual.parts)
+    else:
+        single, _ = sent["PPT05", (1,)]
+        assert single["approved_coverage"]["content"]["pages"] == approved["content"]["pages"][:1]
+        assert single["page_evidence"] == evidence_context(fixed_pages[:1])
+        assert [part["image_url"]["url"] for part in media if part["type"] == "image_url"] == [
+            image_to_base64(fixed_pages[0]["png"], max_size=PROBE_IMAGE_MAX_SIZE)
+        ]
 
 
 @pytest.mark.asyncio
@@ -100,9 +153,13 @@ async def test_exported_deck_reports_visual_issues(tmp_path, monkeypatch, chromi
     assert len(exported.slides) == 2
     assert any(shape.has_text_frame and "第一页" in shape.text for shape in exported.slides[0].shapes)
 
-    monkeypatch.setattr(evaluation, "review_run", lambda *args, **kw: {
-        "status": "passed", "coverage_complete": True, "probes": fixed_records(),
-    })
+    def run_worker(command, **kwargs):
+        request = json.loads(Path(command[-1]).read_text(encoding="utf-8"))
+        Path(request["output_dir"], "result.json").write_text(
+            json.dumps({"probes": fixed_records(slides=request["scope_slide_ids"])}), encoding="utf-8",
+        )
+
+    monkeypatch.setattr(coordinator.subprocess, "run", run_worker)
     monkeypatch.setattr(artifact_visual, "get_client", nullcontext)
     grader = GradeJudge(monkeypatch)
 
@@ -155,7 +212,14 @@ async def test_exported_deck_reports_visual_issues(tmp_path, monkeypatch, chromi
     assert incomplete.total_score == 100
     assert incomplete.overall.layout_aesthetics == 10
     assert grader.calls[0] == "generate"
-    assert Counter(grader.calls[1:]) == {"text": 10, 1: 4, 2: 2}
+    assert Counter(grader.calls[1:]) == {"text": 5, 1: 4, 2: 2}
+
+    (kept / "page-2.pptx.html").write_text("<main>Invalid slide</main>", encoding="utf-8")
+    failed_render = await flow._evaluate(base, _brief(), "Review", tmp_path / "render-error", "ppt-v0", "eval-3", "model")
+    assert not failed_render.coverage_complete
+    deck_probe = next(item for item in failed_render.ppt_bench.probes if item.probe_id == "PPT03")
+    assert deck_probe.parts[0].status == "incomplete"
+    assert "Shared review pages unavailable: [2]" in deck_probe.parts[0].reason
 
 
 @pytest.mark.asyncio
