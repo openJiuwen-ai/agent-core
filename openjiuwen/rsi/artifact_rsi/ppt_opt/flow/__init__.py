@@ -27,7 +27,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import Budget, BudgetExceeded, b
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import digest
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import grade
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.issue_tracking import (
-    TRACKING_VERSION, compare_regressions, deduplicate_probe_issues, finding_key, merge_issues,
+    TRACKING_VERSION, compare_regressions, deduplicate_probe_issues, finding_key, merge_issues, verify_open,
 )
 from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import bind_context, log_event, log_issues, task_entry
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import (
@@ -1225,7 +1225,8 @@ async def _evaluate(
     previous = _use_model_endpoint(model)
     try:
         endpoint_hash = digest(os.getenv("OPENAI_BASE_URL", ""))
-        cached_content = _native_report(workspace, cache, "content")
+        prior_content = await asyncio.to_thread(_native_report, workspace, baseline, "content")
+        cached_content = prior_content if cache is baseline else _native_report(workspace, cache, "content")
         cached_visual = _native_report(workspace, cache, "visual")
         if cached_content.get("model") != review_model or cached_content.get("endpoint_hash") != endpoint_hash:
             cached_content = {}
@@ -1236,7 +1237,6 @@ async def _evaluate(
         if prior_blueprint and [s["slide_id"] for s in prior_blueprint["slides"]] == [s["slide_id"] for s in fresh_blueprint["slides"]]:
             write_json(run_path / "blueprint.json", prior_blueprint)
         captured = await asyncio.to_thread(capture_artifact, pptx, review_dir / "visual", len(slide_texts))
-        checks = {}
         kwargs = {"baseline": cached_content} if cached_content else {}
         open_issues = [
             issue.model_dump(mode="json")
@@ -1271,6 +1271,21 @@ async def _evaluate(
         )
         grading.report.deduplication_status = dedup_status
         grading.report.deduplication_error = dedup_error
+        audit = []
+        checks = await asyncio.to_thread(
+            verify_open, previous_issues, slide_texts, captured[0], "", review_model, cached_visual,
+            content_report=raw, prior_content_report=prior_content, grading=grading,
+            workspace=workspace, findings=findings, audit=audit,
+        )
+        report.issues = merge_issues(previous_issues, findings, checks, evaluation_id)
+        merged = {issue.issue_id: issue for issue in report.issues}
+        for row in audit:
+            issue = merged.get(row["issue_id"])
+            if issue is None:
+                row.update(verdict="open", evidence="已并入本轮检出问题")
+            elif issue.verification != row["evidence"]:
+                verdict = "open" if issue.verification == "本轮检查仍检出该问题" else "uncertain"
+                row.update(verdict=verdict, evidence=issue.verification)
     finally:
         _restore_endpoint(previous)
     visual_path = review_dir / "visual_report.json"
@@ -1286,14 +1301,11 @@ async def _evaluate(
     report.coverage_complete = (
         report.coverage_complete and report.visual_coverage_complete and grading.report.status == "complete"
     )
-    for item in [*(raw.get("issue_triage") or []), *grading.triage]:
-        issue_id = str(item.get("issue_id") or "")
-        verdict = str(item.get("verdict") or "")
-        if issue_id and verdict in {"resolved", "open"}:
-            checks[issue_id] = (verdict, str(item.get("evidence") or "本轮探针复核"))
-    report.issues = merge_issues(previous_issues, findings, checks, evaluation_id)
+    verification_path = review_dir / "issue_verification.json"
+    write_json(verification_path, {"evaluation_id": evaluation_id, "issues": audit})
     report.tracking_version = TRACKING_VERSION
     report.native_reports = {
+        "verification": str(verification_path.resolve()),
         "visual": str(visual_path.resolve()), "content": str(content_path.resolve()),
         "blueprint": str((run_path / "blueprint.json").resolve()),
     }
@@ -1528,7 +1540,7 @@ def _native_report(root: Path, report: EvaluationReport | None, name: str) -> di
 
 
 def _quality_issue(item: dict[str, Any], index: int) -> Issue:
-    probe = str(item.get("probe_id") or "quality")
+    probe = str(item.get("probe_id") or item.get("rubric_id") or "quality")
     evidence = item.get("evidence")
     description = str(item.get("description") or _evidence_text(evidence) or probe)
     suggestion = str(item.get("suggestion") or "")
@@ -1541,7 +1553,7 @@ def _quality_issue(item: dict[str, Any], index: int) -> Issue:
         tracking_key=finding_key(item, probe, _slides(item)),
         source_probe=probe,
         confirmed=item.get("observation_status") != "unconfirmed",
-        verification_target={key: item[key] for key in ("selector", "kind", "fix_detail") if key in item}
+        verification_target={key: item[key] for key in ("selector", "kind", "fix_detail", "sub_type") if key in item}
         | ({key: evidence[key] for key in ("object_refs", "source_refs", "observed_text") if key in evidence}
            if isinstance(evidence, dict) else {}),
         severity=_SEVERITY.get(str(item.get("severity") or ""), "medium"),

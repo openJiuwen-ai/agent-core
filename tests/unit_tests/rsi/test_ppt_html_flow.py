@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -82,7 +83,8 @@ async def test_exported_deck_reports_visual_issues(tmp_path, monkeypatch, chromi
     assert report.visual_coverage_complete is True
     assert not report.ready_for_delivery
     assert report.total_score == 100
-    assert grader.calls == ["generate"] + ["text"] * 5 + [1, 1, 2, 2]
+    assert grader.calls[0] == "generate"
+    assert Counter(grader.calls[1:]) == {"text": 5, 1: 2, 2: 2}
     assert any(issue.category == "spatial.overflow" and issue.affected_slides == [2] for issue in report.issues)
     assert any(issue.category == "spatial.visual" and issue.affected_slides == [2] for issue in report.issues)
 
@@ -112,7 +114,8 @@ async def test_exported_deck_reports_visual_issues(tmp_path, monkeypatch, chromi
     assert not incomplete.coverage_complete and not incomplete.ready_for_delivery
     assert incomplete.total_score == 100
     assert incomplete.overall.layout_aesthetics == 10
-    assert grader.calls == ["generate"] + ["text"] * 5 + [1, 1, 2, 2] + ["text"] * 5 + [1, 1]
+    assert grader.calls[0] == "generate"
+    assert Counter(grader.calls[1:]) == {"text": 10, 1: 4, 2: 2}
 
 
 @pytest.mark.asyncio

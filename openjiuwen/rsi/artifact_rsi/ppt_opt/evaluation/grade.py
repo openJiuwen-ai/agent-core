@@ -282,7 +282,7 @@ def _triage_dynamic(model: str, issues: list[Issue], slides: dict[int, str], ima
     content: str | list = payload
     pages = sorted({
         number for issue in issues if issue.verification_target.get("requires_vision")
-        for number in issue.affected_slides if number in images
+        for number in (issue.affected_slides or issue.verification_target.get("scope_slide_ids") or slides) if number in images
     })
     if pages:
         content = [{"type": "text", "text": payload}]
@@ -296,10 +296,14 @@ def _triage_dynamic(model: str, issues: list[Issue], slides: dict[int, str], ima
     if not isinstance(raw, list):
         raise ValueError("Expected previous_issue_verdicts")
     expected = {issue.issue_id for issue in issues}
-    verdicts, seen = [], set()
+    verdicts, seen, duplicates = [], set(), set()
     for item in raw:
-        if not isinstance(item, dict) or item.get("issue_id") not in expected or item["issue_id"] in seen:
+        if not isinstance(item, dict) or item.get("issue_id") not in expected:
             continue
+        if item["issue_id"] in seen:
+            duplicates.add(item["issue_id"])
+            continue
+        seen.add(item["issue_id"])
         label = str(item.get("verdict") or "").upper()
         if label == "RESOLVED":
             verdict = "resolved"
@@ -307,12 +311,11 @@ def _triage_dynamic(model: str, issues: list[Issue], slides: dict[int, str], ima
             verdict = "open"
         else:
             continue
-        seen.add(item["issue_id"])
         verdicts.append({
             "issue_id": item["issue_id"], "verdict": verdict,
-            "evidence": str(item.get("reasoning") or item.get("evidence") or "").strip() or "本轮探针复核",
+            "evidence": str(item.get("reasoning") or item.get("evidence") or "").strip(),
         })
-    return verdicts
+    return [item for item in verdicts if item["evidence"] and item["issue_id"] not in duplicates]
 
 
 def _assess(
@@ -461,6 +464,44 @@ def _still_open(parts: list[ProbeJudgment], scopes: list[tuple[int, ...]], pendi
     return updated
 
 
+def _review_dynamic_history(model, previous_issues, definitions, slides, images):
+    triage = []
+    carried = []
+    groups = defaultdict(list)
+    for issue in previous_issues or []:
+        if issue.status not in {"open", "planned", "regressed"}:
+            continue
+        sources = set(issue.source_probes) | {issue.source_probe}
+        # Batch unrelated issues together; each request must have unique issue IDs.
+        for index, key in enumerate(sorted(sources.intersection(definitions))):
+            groups[index].append(issue.model_copy(update={"source_probe": key}))
+    for group in groups.values():
+        eligible = []
+        for issue in group:
+            scope = set(issue.affected_slides or issue.verification_target.get("scope_slide_ids") or slides)
+            if not scope or not scope <= slides.keys() or (
+                issue.verification_target.get("requires_vision") and not scope <= images.keys()
+            ):
+                triage.append({"issue_id": issue.issue_id, "probe_id": issue.source_probe, "verdict": "uncertain",
+                               "evidence": "缺少目标页文本或截图"})
+            else:
+                eligible.append(issue)
+        if not eligible:
+            continue
+        try:
+            results = _triage_dynamic(model, eligible, slides, images)
+        except BudgetExceeded:
+            raise
+        except Exception as error:
+            results = [{"issue_id": issue.issue_id, "verdict": "uncertain",
+                        "evidence": f"复核调用失败：{type(error).__name__}"} for issue in eligible]
+        owners = {issue.issue_id: issue.source_probe for issue in eligible}
+        triage.extend({**item, "probe_id": owners[item["issue_id"]]} for item in results)
+        open_ids = {item["issue_id"] for item in results if item["verdict"] == "open"}
+        carried.extend(issue for issue in eligible if issue.issue_id in open_ids)
+    return triage, carried
+
+
 def grade_deck(
     workspace: Path, revision: int, task_input: dict, slide_texts: list[tuple[int, str]],
     captured: tuple[list, dict], model: str, *, fixed_records: list[dict], previous_issues: list[Issue] | None = None,
@@ -484,20 +525,7 @@ def grade_deck(
         page = {key: item for key, item in probe_set.probes.items() if item.scope == "slide"}
         observations = defaultdict(list)
         scopes = defaultdict(list)
-        carried = []
-        open_dynamic = [
-            issue for issue in previous_issues or []
-            if issue.source_probe in probe_set.probes and issue.status in {"open", "planned", "regressed"}
-        ]
-        if open_dynamic:
-            try:
-                triage = _triage_dynamic(model, open_dynamic, slides, images)
-            except BudgetExceeded:
-                raise
-            except Exception:
-                triage = []
-            open_ids = {item["issue_id"] for item in triage if item["verdict"] == "open"}
-            carried = [issue for issue in open_dynamic if issue.issue_id in open_ids]
+        triage, carried = _review_dynamic_history(model, previous_issues, probe_set.probes, slides, images)
         prior_keys = {issue.tracking_key for issue in carried if issue.tracking_key}
 
         def assess(

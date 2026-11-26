@@ -1,5 +1,6 @@
 """Keep instruction findings separate from visual and content quality issues."""
 
+import json
 from copy import deepcopy
 from pathlib import Path
 
@@ -56,3 +57,16 @@ def combine_reports(quality, instruction, directory):
     )
     write_json(summary["report_path"], summary)
     return summary
+
+
+def instruction_report(content, workspace):
+    path = content.get("instruction_report_path")
+    if not path or not Path(path).resolve().is_relative_to(workspace.resolve()):
+        return {}
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {**data, "report_path": str(Path(path).resolve())}

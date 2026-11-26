@@ -9,13 +9,15 @@ from typing import Any
 from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import BudgetExceeded
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import digest
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import DEFAULT_PROBES
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.editorial import EDITORIAL_PROBE_ID, verify_editorial
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.instruction.reporting import instruction_report
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.model_client import call_llm, get_client
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.probes import SPATIAL_CHECKS, spatial_input_hash
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.regression import content_finding_key
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.visual import issue_regressions
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import EvaluationReport, Issue, RegressionCheck
 
-TRACKING_VERSION = 1
+TRACKING_VERSION = 2
 
 
 def finding_key(item: dict, probe: str, slides: list[int], *, requirement: bool = False) -> str:
@@ -152,6 +154,14 @@ def merge_issues(previous: list[Issue], current: list[Issue], checks: dict, eval
             matches = [i for i, item in enumerate(remaining) if item.tracking_key in old.tracking_aliases]
         if not matches and not old.tracking_key:
             matches = [i for i, item in enumerate(remaining) if _legacy_key(old) == _legacy_key(item)]
+        if not matches and old.source_probe in {"quality", "content.editorial_copy"}:
+            target = old.verification_target
+            matches = [
+                i for i, item in enumerate(remaining)
+                if item.source_probe == "content.editorial_copy" and old.affected_slides == item.affected_slides
+                and target.get("observed_text") and target["observed_text"] == item.verification_target.get("observed_text")
+                and (not target.get("sub_type") or target["sub_type"] == item.verification_target.get("sub_type"))
+            ]
         ambiguous = len(matches) > 1
         if ambiguous:
             matches = [i for i in matches if _legacy_key(old) == _legacy_key(remaining[i])]
@@ -237,7 +247,7 @@ def _judge(issues, numbers, texts, snapshots, reference, model: str, *, vision: 
     return {key: value for key, value in results.items() if key not in duplicates}
 
 
-def verify_open(issues, slide_texts, snapshots, reference, model: str, baseline_visual=None) -> dict:
+def _verify_against_slides(issues, slide_texts, snapshots, reference, model: str, baseline_visual=None) -> dict:
     texts = dict(slide_texts)
     pages = {item["slide_id"]: item for item in snapshots}
     cached = (baseline_visual or {}).get("pages", {})
@@ -250,19 +260,23 @@ def verify_open(issues, slide_texts, snapshots, reference, model: str, baseline_
         spatial = issue.category.startswith("spatial.")
         vision = spatial or issue.source_probe == "instruction" or issue.verification_target.get("requires_vision", False)
         if not numbers or not set(numbers) <= texts.keys() or vision and not set(numbers) <= pages.keys():
-            checks[issue.issue_id] = ("uncertain", "当前版本缺少复核所需页面")
+            checks[issue.issue_id] = ("uncertain", f"当前版本缺少复核所需页面：{sorted(set(numbers) - texts.keys() | (set(numbers) - pages.keys() if vision else set()))}")
             continue
         check = issue.category.removeprefix("spatial.")
         if spatial and check in SPATIAL_CHECKS:
-            counts = [pages[number]["validity"].get(f"{check}_count") for number in numbers]
-            if any(count is None for count in counts):
-                checks[issue.issue_id] = ("uncertain", "布局检查未提供明确结论")
+            counts = [pages[number].get("validity", {}).get(f"{check}_count") for number in numbers]
+            if any(type(count) is not int or count < 0 for count in counts):
+                checks[issue.issue_id] = ("uncertain", f"目标页 {numbers} 缺少有效的 {check}_count")
             elif any(counts):
-                checks[issue.issue_id] = ("open", "目标页仍存在同类布局问题")
+                checks[issue.issue_id] = ("open", f"目标页仍存在同类布局问题：{check} {dict(zip(numbers, counts))}")
             else:
-                checks[issue.issue_id] = ("resolved", f"针对目标页重新检测 {check}结果为零")
+                checks[issue.issue_id] = ("resolved", f"针对目标页重新检测 {check} 结果为零：{dict(zip(numbers, counts))}")
             continue
-        if spatial and all(
+        missing_images = [n for n in numbers if vision and not Path(pages[n].get("png") or "").is_file()]
+        if missing_images:
+            checks[issue.issue_id] = ("uncertain", f"目标页 {missing_images} 缺少渲染截图")
+            continue
+        if spatial and cached and all(
             cached.get(str(number), {}).get("input_sha256") == spatial_input_hash(pages[number], model)
             and any(probe.get("probe_id") == issue.category and probe.get("status") == "failed"
                     for probe in cached[str(number)].get("probes", []))
@@ -282,6 +296,127 @@ def verify_open(issues, slide_texts, snapshots, reference, model: str, baseline_
                 results = {issue.issue_id: ("uncertain", f"复核调用未完成：{type(exc).__name__}") for issue in batch}
             for issue in batch:
                 checks[issue.issue_id] = results.get(issue.issue_id, ("uncertain", "复核未返回有效证据"))
+    return checks
+
+
+def _requirement(report, key):
+    return next((item for item in report.get("requirements", []) if item.get("requirement_id") == key), None)
+
+
+def _instruction(issue, current, previous, texts, snapshots, model):
+    key = issue.verification_target.get("requirement_id")
+    result = next((r for r in current.get("requirement_results", []) if r.get("requirement_id") == key), {})
+    status = result.get("status", "missing")
+    reason = str(result.get("reason") or "").strip()
+    if status not in {"passed", "failed"}:
+        return "uncertain", f"指令 {key} 评审状态 {status}：{reason}"
+    definition = _requirement(current, key)
+    original = issue.verification_target.get("requirement") or _requirement(previous, key)
+    if not definition or definition != original:
+        return "uncertain", f"指令 {key} 缺少原定义或要求已变更"
+    scope = set(definition.get("scope_slide_ids") or dict(texts))
+    evidence = result.get("evidence") or {}
+    if not scope or not set(issue.affected_slides) <= scope or not scope <= set(evidence.get("inspected_slide_ids", [])) or not reason:
+        return "uncertain", f"指令 {key} 缺少覆盖目标页的证据"
+    if status == "passed":
+        return "resolved", f"指令 {key} 已通过：{reason}"
+    context = {"requirement": definition, "current_result": result}
+    if definition.get("requires_source"):
+        if not current.get("report_path"):
+            return "uncertain", f"指令 {key} 缺少当前冻结参考材料"
+        source = Path(current["report_path"]).parent / "frozen/source_run/source_pack/paper_full.md"
+        try:
+            context["source_materials"] = source.read_text(encoding="utf-8").strip()
+        except (OSError, ValueError) as error:
+            return "uncertain", f"指令 {key} 冻结参考材料不可读：{type(error).__name__}"
+        if not context["source_materials"]:
+            return "uncertain", f"指令 {key} 冻结参考材料为空"
+    reference = json.dumps(context, ensure_ascii=False)
+    scoped = issue.model_copy(update={
+        "verification_target": {**issue.verification_target, "scope_slide_ids": sorted(scope)},
+    })
+    return _verify_against_slides([scoped], texts, snapshots, reference, model)[issue.issue_id]
+
+
+VERDICTS = ("open", "uncertain", "resolved")
+
+
+def _probe_verdict(rows, source, issue, records, report):
+    valid = [r for r in rows if r.get("verdict") in VERDICTS and isinstance(r.get("evidence"), str) and r["evidence"].strip()]
+    if valid:
+        picked = min(valid, key=lambda r: VERDICTS.index(r["verdict"]))
+        return picked["verdict"], picked["evidence"]
+    record = records.get(source)
+    if record:
+        scopes = record.get("parts") or [record]
+        if not any(set(issue.affected_slides) <= set(p.get("scope_slide_ids", [])) for p in scopes):
+            return "uncertain", "探针范围未覆盖目标页"
+        return "uncertain", "未返回该旧 ID 的有效结论"
+    if report and any(p.probe_id == source for p in report.probes):
+        return "uncertain", "未返回该旧 ID 的有效结论"
+    return "uncertain", "探针缺失或来源未识别"
+
+
+def verify_open(issues, slide_texts, snapshots, reference, model: str, baseline_visual=None, *,
+                content_report=None, prior_content_report=None, grading=None, workspace=None,
+                findings=(), audit=None) -> dict:
+    """Verify active issues using existing reviewers and the current evaluation reports."""
+    if content_report is None:
+        return _verify_against_slides(issues, slide_texts, snapshots, reference, model, baseline_visual)
+
+    raw = content_report
+    current_instruction = instruction_report(raw, workspace) if workspace is not None else {}
+    prior_instruction = instruction_report(prior_content_report or {}, workspace) if workspace is not None else {}
+    for finding in findings:
+        definition = _requirement(current_instruction, finding.verification_target.get("requirement_id"))
+        if finding.source_probe == "instruction" and definition:
+            finding.verification_target["requirement"] = definition
+
+    previous = issues
+    records = {r["probe_id"]: r for r in raw.get("probes", [])}
+    triage = defaultdict(list)
+    for source, record in records.items():
+        for item in record.get("triage", []):
+            triage[item["issue_id"], source].append(item)
+    # Older content reports sometimes expose only the flattened fixed-probe ledger.
+    fixed_sources = {issue.issue_id: (set(issue.source_probes) | {issue.source_probe}) & records.keys()
+                     for issue in previous}
+    for item in raw.get("issue_triage", []):
+        key = item["issue_id"]
+        owners = fixed_sources.get(key, set())
+        if len(owners) == 1:
+            source = next(iter(owners))
+            if item not in triage[key, source]:
+                triage[key, source].append(item)
+    for item in grading.triage if grading else ():
+        triage[item["issue_id"], item["probe_id"]].append(item)
+
+    visual = [issue for issue in previous if issue.category.startswith("spatial.")]
+    visual_checks = _verify_against_slides(visual, slide_texts, snapshots, reference, model, baseline_visual)
+    checks = {}
+    for issue in previous:
+        if issue.status not in {"open", "planned", "regressed"}:
+            continue
+        key = issue.issue_id
+        sources = sorted(set(issue.source_probes) | {issue.source_probe or issue.category})
+        details = []
+        for source in sources:
+            if source.startswith("spatial.") and key in visual_checks:
+                verdict, reason = visual_checks[key]
+            elif source == "instruction":
+                verdict, reason = _instruction(issue, current_instruction, prior_instruction, slide_texts, snapshots, model)
+            elif source == EDITORIAL_PROBE_ID or (source == "quality" and issue.verification_target.get("observed_text")):
+                verdict, reason = verify_editorial(issue, records.get(EDITORIAL_PROBE_ID, {}))
+            else:
+                verdict, reason = _probe_verdict(triage[key, source], source, issue, records, grading.report if grading else None)
+            details.append((source, verdict, reason))
+        verdict = min((v for _, v, _ in details), key=VERDICTS.index)
+        evidence = "；".join(f"{source} {reason}" for source, _, reason in details)
+        checks[key] = (verdict, evidence)
+        if audit is not None:
+            audit.append(dict(issue_id=key, sources=sources, affected_slides=issue.affected_slides,
+                              requirement_id=issue.verification_target.get("requirement_id"), verdict=verdict,
+                              evidence=evidence, checks=[dict(method=s, verdict=v, evidence=r) for s, v, r in details]))
     return checks
 
 

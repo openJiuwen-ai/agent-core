@@ -178,3 +178,14 @@ python -m pytest tests/unit_tests/rsi/artifact_rsi/ppt_opt/evaluation tests/syst
 
 浏览器集成测试使用真实 Chromium 和模拟模型响应；真实模型效果及服务支持的模型名，
 需在部署环境中另行验收。
+
+## 优化轮次中的旧问题复核
+
+每个 trial 的本轮评估目录会生成 `issue_verification.json`，评估报告通过
+`native_reports.verification` 指向它。按 `issue_id` 查询即可看到该旧问题的检查来源、
+目标页、指令 ID、结论和证据。复核覆盖基线中状态为 `open`、`planned`、`regressed` 的问题。
+
+确定性布局检查使用本轮目标页的计数；视觉模型按旧问题查看目标页截图。指令检查关联
+`requirement_id`、要求定义和实际检查范围。本地文案检查复用目标页的规则扫描结果。
+固定和动态探针按旧 ID 回传结论；多个来源都确认修复才可关闭。证据缺失或调用失败时，
+复核记录保留 `uncertain` 和原因，问题继续显示为未关闭。

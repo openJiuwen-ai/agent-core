@@ -92,7 +92,7 @@ def test_open_dynamic_issue_stays_on_its_id_and_fails_the_probe(tmp_path, monkey
     result = _grade(tmp_path, previous=[old])
     layout = next(item for item in result.report.probes if item.probe_id == layout_id)
     assert result.triage == [{
-        "issue_id": "old-layout", "verdict": "open", "evidence": "rechecked against the current slide",
+        "issue_id": "old-layout", "probe_id": layout_id, "verdict": "open", "evidence": "rechecked against the current slide",
     }]
     assert layout.status == "failed" and layout.affected_slides == [2]
     assert all(issue.tracking_key != "layout-key" for issue in result.issues)
@@ -101,6 +101,11 @@ def test_open_dynamic_issue_stays_on_its_id_and_fails_the_probe(tmp_path, monkey
     resolved = _grade(tmp_path, previous=[old])
     layout = next(item for item in resolved.report.probes if item.probe_id == layout_id)
     assert resolved.triage[0]["verdict"] == "resolved" and layout.status == "passed"
+
+    merged = old.model_copy(update={"source_probe": "D04", "source_probes": ["D04", layout_id]})
+    alias = _grade(tmp_path, previous=[merged])
+    assert alias.triage == resolved.triage
+
 
 
 def test_one_dynamic_probe_failure_leaves_the_others_running(tmp_path, monkeypatch):

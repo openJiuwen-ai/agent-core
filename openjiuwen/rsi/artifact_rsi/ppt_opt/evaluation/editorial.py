@@ -135,3 +135,30 @@ def content_remediation(issues, coverage_complete, enabled=True, edit_state=None
         or "Source-bound content editing is available in the shared repair session; evaluation alone does not apply edits.",
         "next_action": "Repair supported findings against frozen sources and recheck both routes; unresolved or unsupported findings remain pending.",
     }
+
+
+def verify_editorial(issue, record):
+    pages = set(issue.affected_slides)
+    target = issue.verification_target
+    if (not pages or not pages <= set(record.get("scope_slide_ids", []))
+            or record.get("status") not in {"passed", "failed"} or not isinstance(record.get("issues"), list)):
+        return "uncertain", "文案检查未完成目标页扫描"
+    observed = target.get("observed_text", "")
+    rules = {kind for kind, pattern, _ in LEAK_PATTERNS if re.search(pattern, observed, re.I)}
+    kind = target.get("sub_type")
+    if kind:
+        rules &= {kind}
+    if len(rules) != 1:
+        return "uncertain", "无法定位旧文案的检查规则"
+    ambiguous = False
+    for item in record["issues"]:
+        if pages.isdisjoint(item.get("affected_slides", [])) or item.get("sub_type") not in rules:
+            continue
+        evidence = item.get("evidence", {})
+        if observed == evidence.get("observed_text") or set(target.get("object_refs", [])) & set(evidence.get("object_refs", [])):
+            return "open", f"目标页仍命中文案规则 {next(iter(rules))}：{evidence.get('observed_text')}"
+        # Text and object identity may both change after regenerating the page.
+        ambiguous = True
+    if ambiguous:
+        return "uncertain", f"目标页仍命中 {next(iter(rules))}，无法确认是否同一处文案"
+    return "resolved", f"已扫描目标页 {sorted(pages)}，原文案规则 {next(iter(rules))} 无命中"
