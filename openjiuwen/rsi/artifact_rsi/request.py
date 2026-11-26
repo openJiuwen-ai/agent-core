@@ -32,6 +32,8 @@ class ArtifactEngineRequest:
     web_proxy: str | None = None
     template_path: str | None = None
     materials_path: str | None = None
+    # Presentation wall-clock budget; maps to FlowConfig.max_runtime_seconds.
+    max_runtime_seconds: float | None = None
 
 
 def _error(code: str, message: str) -> dict[str, str]:
