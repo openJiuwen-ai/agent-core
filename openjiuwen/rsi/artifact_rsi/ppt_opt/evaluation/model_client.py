@@ -19,9 +19,9 @@ def get_client(api="openai"):
 
 def call_llm(
     client, model, system_prompt, content, max_output_tokens=8192, log_prefix=None, *,
-    response_format: dict | None = None,
+    response_format: dict | None = None, response_metadata: dict | None = None,
 ):
-    """Return text, input tokens, output tokens and elapsed seconds."""
+    """Return text and usage, optionally collecting metadata even when the body is empty."""
     started = time.monotonic()
     budget = current_budget()
     options = {"response_format": response_format} if response_format is not None else {}
@@ -43,7 +43,17 @@ def call_llm(
     choice = response.choices[0] if response.choices else None
     raw = choice.message.content if choice else None
     usage = response.usage
-    if response_format is not None:
+    if response_metadata is not None:
+        finish_reason = choice.finish_reason if choice else None
+        output_tokens = usage.completion_tokens if usage else None
+        response_metadata.update(
+            finish_reason=finish_reason,
+            output_tokens=output_tokens,
+            max_output_tokens=max_output_tokens,
+            response_chars=len(raw or ""),
+            output_limit_reached=finish_reason == "length" or (output_tokens or 0) >= max_output_tokens,
+        )
+    elif response_format is not None:
         log_event(
             "grade.probe_generation.response", "收到动态 probe 生成响应",
             response_format=response_format["type"], finish_reason=choice.finish_reason if choice else None,

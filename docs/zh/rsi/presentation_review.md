@@ -184,3 +184,7 @@ python -m pytest tests/unit_tests/rsi/artifact_rsi/ppt_opt/evaluation tests/syst
 `requirement_id`、要求定义和实际检查范围。本地文案检查复用目标页的规则扫描结果。
 固定和动态探针按旧 ID 回传结论；多个来源都确认修复才可关闭。证据缺失或调用失败时，
 复核记录保留 `uncertain` 和原因，问题继续显示为未关闭。
+
+动态探针的旧问题优先按受影响页集合分组，每批最多 10 条。单页复核使用该页文字和必要截图，
+整套探针保留整套文字。端点支持时启用 JSON 模式。复核保留有效结论，把缺失或无效的条目拆批重试，
+单条重试仍失败时记录为 `uncertain`。响应日志包含批内 issue ID、结束原因、输出 token 数和 JSON 解析错误位置。

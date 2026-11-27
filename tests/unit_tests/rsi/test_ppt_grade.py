@@ -111,6 +111,82 @@ def test_open_dynamic_issue_stays_on_its_id_and_fails_the_probe(tmp_path, monkey
     assert alias.triage == resolved.triage
 
 
+def test_dynamic_history_preserves_valid_rows_and_retries_only_failed_rows(tmp_path, monkeypatch):
+    def issue(number, *, slide=1, source="PPT01", vision=False):
+        return Issue(
+            issue_id=f"old-{number}", source_probe=source, category="quality", severity="low",
+            description="Needs review", affected_slides=[slide], status="open",
+            verification_target={"requires_vision": vision},
+        )
+
+    issues = [issue(i, vision=i == 0) for i in range(12)] + [issue(12, slide=2, source="PPT02")]
+    image = tmp_path / "slide.png"
+    image.write_bytes(b"mock PNG")
+    requests, events = [], []
+
+    def respond(**kwargs):
+        content = kwargs["messages"][1]["content"]
+        payload = json.loads(content[0]["text"] if isinstance(content, list) else content)
+        ids = [item["issue_id"] for item in payload["previous_issues"]]
+        requests.append((ids, list(payload["slides"]), isinstance(content, list)))
+        assert kwargs["response_format"] == {"type": "json_object"}
+        assert kwargs["max_tokens"] == 8192
+        rows = [{"issue_id": key, "verdict": "RESOLVED", "reasoning": "Rechecked"} for key in ids]
+        body = json.dumps({"previous_issue_verdicts": rows})
+        finish_reason = "stop"
+        if len(ids) == 10:
+            body = json.dumps({"previous_issue_verdicts": rows[:8]})[:-2] + ', {"issue_id":'
+            finish_reason = "length"
+        elif ids == ["old-8"]:
+            body = ""
+        elif ids == ["old-10", "old-11"]:
+            rows[1]["verdict"] = "INVALID"
+            body = json.dumps({"previous_issue_verdicts": rows})
+        return SimpleNamespace(
+            choices=[SimpleNamespace(finish_reason=finish_reason, message=SimpleNamespace(content=body))],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=8192 if finish_reason == "length" else 20),
+        )
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=respond)))
+    monkeypatch.setattr(grade, "get_client", lambda: nullcontext(client))
+    monkeypatch.setattr(grade, "log_event", lambda event, _message, **data: events.append((event, data)))
+    definitions = {"PPT01": SimpleNamespace(scope="slide"), "PPT02": SimpleNamespace(scope="deck")}
+    triage, carried = grade._review_dynamic_history("model", issues, definitions, {1: "first", 2: "second"}, {1: image})
+
+    assert requests == [
+        ([f"old-{i}" for i in range(10)], ["1"], True),
+        (["old-8"], ["1"], False),
+        (["old-8"], ["1"], False),
+        (["old-9"], ["1"], False),
+        (["old-10", "old-11"], ["1"], False),
+        (["old-11"], ["1"], False),
+        (["old-12"], ["1", "2"], False),
+    ]
+    assert [item["verdict"] for item in triage] == ["resolved"] * 8 + ["uncertain"] + ["resolved"] * 4
+    assert carried == []
+    event, metadata = events[0]
+    assert event == "grade.triage.response"
+    assert metadata["finish_reason"] == "length" and metadata["output_tokens"] == 8192
+    assert metadata["parse_position"] > 0 and metadata["missing_issue_ids"] == ["old-8", "old-9"]
+
+
+def test_dynamic_history_falls_back_only_when_json_mode_is_unsupported(monkeypatch):
+    issue = Issue(
+        issue_id="old", source_probe="PPT01", category="quality", severity="low",
+        description="Needs review", affected_slides=[1], status="open",
+    )
+    response = httpx.Response(400, request=httpx.Request("POST", "https://example.test"))
+    judge = Mock(side_effect=[
+        BadRequestError("json_object is not supported", response=response, body=None),
+        {"previous_issue_verdicts": [{"issue_id": "old", "verdict": "PERSISTED", "reasoning": "Still present"}]},
+    ])
+    monkeypatch.setattr(grade, "_judge", judge)
+    triage, carried = grade._review_dynamic_history(
+        "model", [issue], {"PPT01": SimpleNamespace(scope="slide")}, {1: "first"}, {},
+    )
+    assert [call.kwargs.get("response_format") for call in judge.call_args_list] == [{"type": "json_object"}, None]
+    assert triage[0]["verdict"] == "open" and carried == [issue]
+
 
 def test_one_dynamic_probe_failure_leaves_the_others_running(tmp_path, monkeypatch):
     judge = GradeJudge(monkeypatch)
