@@ -52,6 +52,13 @@ def _sys_operation_spec(tmp_path: Path, *, suffix: str) -> SysOperationSpec:
 class TestDeepAgentColdBuild:
     """DeepAgentSpec composition: resolve_parts + build + ensure_initialized."""
 
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_spec_controls_model_anomaly_rail(self, enabled: bool) -> None:
+        from openjiuwen.harness.rails.model_anomaly_detection_rail import ModelAnomalyDetectionRail
+        parts = DeepAgentSpec(auto_create_workspace=False,
+                              enable_model_anomaly_detection_rail=enabled).resolve_parts()
+        assert any(isinstance(rail, ModelAnomalyDetectionRail) for rail in parts.rails) is enabled
+
     def test_resolve_parts_materializes_tools_rails_and_task_loop(self) -> None:
         """resolve_parts materializes rails together and forwards enable_task_loop."""
         spec = DeepAgentSpec(

@@ -6,6 +6,7 @@ import os
 import base64
 import hashlib
 import json
+import io
 import shutil
 import tempfile
 import unittest
@@ -94,7 +95,7 @@ async def test_read_file_image_returns_multimodal_payload(sys_op, temp_dir):
     read_tool = ReadFileTool(sys_op)
     file_path = os.path.join(temp_dir, "one_pixel.png")
     raw = base64.b64decode(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII="
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
     )
     with open(file_path, "wb") as fh:
         fh.write(raw)
@@ -113,7 +114,7 @@ async def test_read_file_image_can_disable_multimodal_payload(sys_op, temp_dir):
     read_tool = ReadFileTool(sys_op, enable_image_multimodal=False)
     file_path = os.path.join(temp_dir, "one_pixel.png")
     raw = base64.b64decode(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII="
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
     )
     with open(file_path, "wb") as fh:
         fh.write(raw)
@@ -136,7 +137,7 @@ async def test_read_file_image_resolves_multimodal_policy_per_call(sys_op, temp_
     )
     file_path = os.path.join(temp_dir, "dynamic_one_pixel.png")
     raw = base64.b64decode(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII="
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
     )
     with open(file_path, "wb") as fh:
         fh.write(raw)
@@ -1094,14 +1095,14 @@ async def test_read_file_tool_text(sys_op, temp_dir):
 
     first = await read_tool.invoke({"file_path": file_path, "offset": 1, "limit": 2})
     assert first.success is True
-    assert first.data["content"].startswith("     1\tbeta")
-    assert "     2\tgamma" in first.data["content"]
+    assert first.data["content"].startswith("     2\tbeta")
+    assert "     3\tgamma" in first.data["content"]
 
     # Second read of the same range always returns full content (no dedup).
     second = await read_tool.invoke({"file_path": file_path, "offset": 1, "limit": 2})
     assert second.success is True
-    assert second.data["content"].startswith("     1\tbeta")
-    assert "     2\tgamma" in second.data["content"]
+    assert second.data["content"].startswith("     2\tbeta")
+    assert "     3\tgamma" in second.data["content"]
 
     # Relative paths resolve against get_cwd(); the file is not in the default cwd.
     relative_missing = await read_tool.invoke({"file_path": "max.txt"})
@@ -1140,6 +1141,140 @@ async def test_read_file_tool_allows_large_text_with_explicit_limit(sys_op, temp
     assert result.success is True
     assert "line-0" in result.data["content"]
     assert "line-1" in result.data["content"]
+
+
+@pytest.mark.asyncio
+async def test_read_file_pages_keep_source_line_numbers_and_coverage(sys_op, temp_dir):
+    file_path = os.path.join(temp_dir, "pages.txt")
+    with open(file_path, "w", encoding="utf-8", newline="") as stream:
+        stream.write("first\r\n\r\nthird\r\nfourth\r\nfifth\r\nsixth")
+    tool = ReadFileTool(sys_op)
+    for offset in (0, 2, 4):
+        result = await tool.invoke({"file_path": file_path, "offset": offset, "limit": 2})
+        assert result.success, result.error
+        rows = result.data["content"].splitlines()
+        assert rows[0].startswith(f"{offset + 1:>6}\t")
+        assert rows[1].startswith(f"{offset + 2:>6}\t")
+        assert len(rows) == result.data["line_count"] == 2
+        original_data = dict(result.data)
+        rendered = tool.render_for_llm(result)
+        assert f"Showing lines {offset + 1}-{offset + 2}." in rendered
+        assert f"use offset={offset + 2}." in rendered
+        assert result.data == original_data
+    assert _FILE_READ_REGISTRY[file_path].read_ranges == [(1, 6)] or (
+        _FILE_READ_REGISTRY[file_path].read_ranges == [[1, 6]]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("params", [
+    {"offset": -1}, {"offset": True}, {"offset": 1.5},
+    {"limit": 0}, {"limit": -1}, {"limit": True}, {"limit": 1.5},
+    {"offset": "-1"}, {"offset": "1.5"}, {"offset": ""}, {"offset": None},
+    {"offset": False}, {"offset": 2.0}, {"offset": []},
+    {"limit": "0"}, {"limit": "-1"}, {"limit": "1.5"}, {"limit": "two"},
+    {"limit": False}, {"limit": 2.0}, {"limit": {}},
+])
+async def test_read_file_invalid_windows_return_tool_errors(sys_op, temp_dir, params):
+    file_path = os.path.join(temp_dir, "window.txt")
+    with open(file_path, "w", encoding="utf-8") as stream:
+        stream.write("one\ntwo")
+    result = await ReadFileTool(sys_op).invoke({"file_path": file_path, **params})
+    assert not result.success
+    assert "integer" in result.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offset,limit", [("2", "2"), (" 2 ", " 2 "), (2, "2"), ("2", 2)])
+async def test_read_file_accepts_integer_strings_without_changing_pagination(sys_op, temp_dir, offset, limit):
+    file_path = os.path.join(temp_dir, "numeric_window.txt")
+    with open(file_path, "w", encoding="utf-8") as stream:
+        stream.write("one\ntwo\nthree\nfour\nfive")
+    result = await ReadFileTool(sys_op).invoke({"file_path": file_path, "offset": offset, "limit": limit})
+    assert result.success, result.error
+    assert result.data["content"].splitlines()[:2] == ["     3\tthree", "     4\tfour"]
+    assert result.data["start_line"] == 3
+    assert result.data["end_line"] == result.data["next_offset"] == 4
+    assert result.data["line_count"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [1, "1"])
+async def test_explicit_limit_cannot_bypass_selected_text_byte_cap(sys_op, temp_dir, limit):
+    file_path = os.path.join(temp_dir, "long_chinese_line.txt")
+    with open(file_path, "w", encoding="utf-8") as stream:
+        stream.write("汉" * 99999)
+    result = await ReadFileTool(sys_op).invoke({"file_path": file_path, "limit": limit})
+    assert not result.success
+    assert "maximum allowed size" in result.error
+
+
+@pytest.mark.asyncio
+async def test_read_image_rejects_corrupt_bytes(sys_op, temp_dir):
+    file_path = os.path.join(temp_dir, "corrupt.png")
+    with open(file_path, "wb") as stream:
+        stream.write(b"not an image")
+    result = await ReadFileTool(sys_op).invoke({"file_path": file_path})
+    assert not result.success
+    assert "decode image" in result.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,image_format,extension", [
+    ("CMYK", "TIFF", ".tiff"), ("F", "TIFF", ".tif"),
+    ("I;16", "TIFF", ".tiff"), ("I;16B", "TIFF", ".tif"),
+    ("RGB", "BMP", ".bmp"), ("P", "GIF", ".gif"),
+])
+async def test_read_image_normalizes_nonstandard_modes(sys_op, temp_dir, mode, image_format, extension):
+    file_path = os.path.join(temp_dir, "source" + extension)
+    Image.new(mode, (12, 8)).save(file_path, format=image_format)
+    result = await ReadFileTool(sys_op).invoke({"file_path": file_path})
+    assert result.success, result.error
+    payload = result.data["multimodal"][0]
+    assert payload["mime_type"] == "image/png"
+    assert payload["data_url"].startswith("data:image/png;base64,")
+    with Image.open(io.BytesIO(base64.b64decode(payload["data_url"].split(",", 1)[1]))) as image:
+        image.load()
+        assert image.format == "PNG"
+        assert image.size == (12, 8)
+
+
+@pytest.mark.asyncio
+async def test_read_image_encoding_failure_is_not_reported_as_decode_failure(sys_op, temp_dir, monkeypatch):
+    file_path = os.path.join(temp_dir, "valid.png")
+    Image.new("RGB", (4, 4), "red").save(file_path)
+
+    def fail_save(*args, **kwargs):
+        raise OSError("encoder unavailable")
+
+    monkeypatch.setattr(Image.Image, "save", fail_save)
+    result = await ReadFileTool(sys_op).invoke({"file_path": file_path})
+    assert not result.success
+    assert "encode image" in result.error
+    assert "decode image" not in result.error
+    assert result.data is None
+
+
+@pytest.mark.asyncio
+async def test_read_image_does_not_retain_small_oversized_original(sys_op, temp_dir):
+    file_path = os.path.join(temp_dir, "small_wide.jpg")
+    Image.new("RGB", (2000, 100), "white").save(file_path, quality=1, optimize=True)
+    result = await ReadFileTool(sys_op).invoke({"file_path": file_path})
+    assert result.success, result.error
+    encoded = result.data["multimodal"][0]["data_url"].split(",", 1)[1]
+    with Image.open(io.BytesIO(base64.b64decode(encoded))) as image:
+        assert max(image.size) <= ReadFileTool.IMAGE_MAX_EDGE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attribute,cap", [("MAX_IMAGE_SIZE_BYTES", 8), ("MAX_IMAGE_PIXELS", 10)])
+async def test_read_image_enforces_input_limits(sys_op, temp_dir, monkeypatch, attribute, cap):
+    file_path = os.path.join(temp_dir, "limited.png")
+    Image.new("RGB", (4, 4), "red").save(file_path)
+    monkeypatch.setattr(ReadFileTool, attribute, cap)
+    result = await ReadFileTool(sys_op).invoke({"file_path": file_path})
+    assert not result.success
+    assert "limit" in result.error
 
 
 def test_read_file_tool_capability_flags_keep_backward_compatibility():
