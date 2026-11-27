@@ -396,6 +396,40 @@ def test_invalid_llm_groups_keep_all_findings(monkeypatch, groups):
     assert issues == [native, dynamic] and status == "failed" and error
 
 
+@pytest.mark.parametrize("invalid_response", [False, True])
+def test_dedup_batches_by_page_set_and_preserves_successful_batches(monkeypatch, invalid_response):
+    native = [
+        _issue("D03", "native-1", "First defect", pages=(1,)),
+        _issue("D03", "native-2", "Second defect", pages=(2,)),
+        _issue("D03", "native-3", "Cross-page defect", pages=(3, 4)),
+    ]
+    dynamic = [
+        _issue("PPT05", "dynamic-1", "First defect", pages=(1,)),
+        _issue("PPT05", "dynamic-2", "Second defect", pages=(2,)),
+        _issue("PPT05", "dynamic-3", "Cross-page defect", pages=(4, 3, 3)),
+    ]
+    batches = []
+    monkeypatch.setattr(issue_tracking, "get_client", nullcontext)
+
+    def call(client, model, prompt, content, *, max_output_tokens):
+        assert max_output_tokens == 8192
+        fields = json.loads(content)
+        batches.append(list(fields))
+        if "current:1" in fields:
+            if invalid_response:
+                return ('{"groups":[["current:1","current:3"]]}',)
+            raise ValueError("Model returned no review content")
+        return (json.dumps({"groups": [list(fields)]}),)
+
+    monkeypatch.setattr(issue_tracking, "call_llm", call)
+    issues, status, error = issue_tracking.deduplicate_probe_issues(native, dynamic, [], "model")
+    assert batches == [["current:0", "current:3"], ["current:1", "current:4"], ["current:2", "current:5"]]
+    assert status == "failed" and error.startswith("affected_slides=[2]:")
+    assert [issue.issue_id for issue in issues] == ["native-1", "native-2", "native-3", "dynamic-2"]
+    assert issues[1] == native[1] and issues[-1] == dynamic[1]
+    assert issues[0].source_probes == issues[2].source_probes == ["D03", "PPT05"]
+
+
 def test_llm_reconciles_duplicates_from_an_earlier_round(monkeypatch):
     native = _issue("D03", "native", "Incorrect KPI label")
     dynamic = _issue("PPT05", "dynamic", "Label for revenue actually says profit")

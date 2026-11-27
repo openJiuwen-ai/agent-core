@@ -52,7 +52,7 @@ def _dedup_groups(issues: dict[str, Issue], model: str) -> list[list[str]]:
         "Historical items can match recurring defects. Never rewrite the evidence."
     )
     with get_client() as client:
-        raw, *_ = call_llm(client, model, prompt, json.dumps(data, ensure_ascii=False), max_output_tokens=4096)
+        raw, *_ = call_llm(client, model, prompt, json.dumps(data, ensure_ascii=False), max_output_tokens=8192)
     reply = json.loads(raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip())
     groups = reply.get("groups") if isinstance(reply, dict) else None
     if not isinstance(groups, list):
@@ -88,49 +88,61 @@ def deduplicate_probe_issues(
     scopes = defaultdict(list)
     for key, item in eligible.items():
         scopes[tuple(sorted(set(item.affected_slides)))].append(key)
-    candidates = {
-        key: eligible[key] for keys in scopes.values()
+    batches = {
+        scope: {key: eligible[key] for key in keys}
+        for scope, keys in scopes.items()
         if len(keys) > 1 and any(key in current for key in keys) and any(_dynamic_probe(eligible[key]) for key in keys)
-        for key in keys
     }
-    if not candidates:
+    if not batches:
         return raw, "not_needed", ""
 
+    replacements, removed, errors = {}, set(), []
+    for scope, candidates in batches.items():
+        try:
+            groups = _dedup_groups(candidates, model)
+            batch_replacements, batch_removed = _dedup_replacements(groups, current, history, previous)
+        except BudgetExceeded:
+            raise
+        except Exception as error:
+            errors.append(f"affected_slides={list(scope)}: {type(error).__name__}: {error}")
+            continue
+        replacements.update(batch_replacements)
+        removed.update(batch_removed)
+    merged = [replacements.get(index, item) for index, item in enumerate(raw) if index not in removed]
+    return merged, "failed" if errors else "completed", "\n".join(errors)
+
+
+def _dedup_replacements(groups, current, history, previous):
+    """Prepare all merges for one scope before applying any of them."""
     replacements, removed = {}, set()
-    try:
-        groups = _dedup_groups(candidates, model)
-        for group in groups:
-            indexes = sorted(int(key.split(":")[1]) for key in group if key in current)
-            items = [raw[index] for index in indexes]
-            representative = next((item for item in items if item.source_probe in DEFAULT_PROBES), items[0])
-            historical_keys = {history[key].tracking_key for key in group if key in history}
-            current_keys = {item.tracking_key for item in items if item.tracking_key}
-            if any(item.tracking_key in historical_keys for key, item in current.items() if key not in group):
-                raise ValueError("Deduplication group excludes a current finding with a matched historical key")
-            matching = [item for item in previous if item.tracking_key in historical_keys | current_keys]
-            existing = next((item for item in matching if item.status == "open"), matching[0] if matching else None)
-            identity = existing.tracking_key if existing else representative.tracking_key
-            members = [*items, *matching]
-            aliases = {key for item in members for key in (item.tracking_key, *item.tracking_aliases) if key}
-            evidence = {value for item in members for value in (item.evidence, *item.supporting_evidence) if value}
-            replacements[indexes[0]] = representative.model_copy(update={
-                "tracking_key": identity,
-                "tracking_aliases": sorted(aliases - {identity}),
-                "source_probes": sorted({key for item in members for key in _source_probes(item)}),
-                "supporting_evidence": sorted(evidence - {representative.evidence}),
-                "impact": next((item.impact for item in [representative, *items] if item.impact), ""),
-                "suggestion": next((item.suggestion for item in [representative, *items] if item.suggestion), ""),
-                "verification_target": {
-                    **representative.verification_target,
-                    "requires_vision": any(item.verification_target.get("requires_vision") for item in members),
-                },
-            })
-            removed.update(indexes[1:])
-    except BudgetExceeded:
-        raise
-    except Exception as error:
-        return raw, "failed", f"{type(error).__name__}: {error}"
-    return [replacements.get(index, item) for index, item in enumerate(raw) if index not in removed], "completed", ""
+    for group in groups:
+        indexes = sorted(int(key.split(":")[1]) for key in group if key in current)
+        items = [current[f"current:{index}"] for index in indexes]
+        representative = next((item for item in items if item.source_probe in DEFAULT_PROBES), items[0])
+        historical_keys = {history[key].tracking_key for key in group if key in history}
+        current_keys = {item.tracking_key for item in items if item.tracking_key}
+        if any(item.tracking_key in historical_keys for key, item in current.items() if key not in group):
+            raise ValueError("Deduplication group excludes a current finding with a matched historical key")
+        matching = [item for item in previous if item.tracking_key in historical_keys | current_keys]
+        existing = next((item for item in matching if item.status == "open"), matching[0] if matching else None)
+        identity = existing.tracking_key if existing else representative.tracking_key
+        members = [*items, *matching]
+        aliases = {key for item in members for key in (item.tracking_key, *item.tracking_aliases) if key}
+        evidence = {value for item in members for value in (item.evidence, *item.supporting_evidence) if value}
+        replacements[indexes[0]] = representative.model_copy(update={
+            "tracking_key": identity,
+            "tracking_aliases": sorted(aliases - {identity}),
+            "source_probes": sorted({key for item in members for key in _source_probes(item)}),
+            "supporting_evidence": sorted(evidence - {representative.evidence}),
+            "impact": next((item.impact for item in [representative, *items] if item.impact), ""),
+            "suggestion": next((item.suggestion for item in [representative, *items] if item.suggestion), ""),
+            "verification_target": {
+                **representative.verification_target,
+                "requires_vision": any(item.verification_target.get("requires_vision") for item in members),
+            },
+        })
+        removed.update(indexes[1:])
+    return replacements, removed
 
 
 def merge_issues(previous: list[Issue], current: list[Issue], checks: dict, evaluation_id: str) -> list[Issue]:
