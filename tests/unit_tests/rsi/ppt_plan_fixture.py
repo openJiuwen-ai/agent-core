@@ -1,4 +1,4 @@
-"""Deterministic edit plan for flow tests. The live path uses the edit-plan agent."""
+"""Deterministic edit plan for flow tests. The live path uses the edit agent."""
 
 from __future__ import annotations
 

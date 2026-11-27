@@ -528,10 +528,20 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, gene
             transition(root, task, "CONVERGED", "连续优化收益不足")
             return _result(task, brief)
         transition(root, task, "PLAN")
-        plan = await _call(
-            root, task, settings, budget, "PLAN", f"plan-{iteration}",
-            plan_deck or _edit_plan_stage, root, report, review_dir, pptx, model,
-        )
+        finished = None
+        if plan_deck is None:
+            task["inflight"] = "modify"
+            write_json(root / "task.json", task)
+            finished = await _call(
+                root, task, settings, budget, "EXECUTE", f"modify-{iteration}",
+                _edit_round, root, report, review_dir, pptx, model,
+            )
+            plan = finished.plan
+        else:
+            plan = await _call(
+                root, task, settings, budget, "PLAN", f"plan-{iteration}",
+                plan_deck, root, report, review_dir, pptx, model,
+            )
         log_event(
             "plan.created",
             "已生成修改计划",
@@ -541,6 +551,7 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, gene
             plan_path=str(review_dir / "edit_plan.json") if plan.edits else None,
         )
         if not plan.edits:
+            task["inflight"] = None
             transition(root, task, "STOPPED", "未达标且没有可执行的修改")
             return _result(task, brief)
         write_json(review_dir / "edit_plan.json", plan.model_dump())
@@ -553,7 +564,9 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, gene
         transition(root, task, "EXECUTE")
         task["inflight"] = "modify"
         write_json(root / "task.json", task)
-        if modify is None:
+        if finished is not None:
+            revised = finished.result
+        elif modify is None:
             revised = await _call(
                 root, task, settings, budget, "EXECUTE", f"modify-{iteration}",
                 _edit_stage, root, plan, pptx, review_dir, model,
@@ -951,11 +964,13 @@ _PLAN_FORMAT = (
     "execution_mode（modify_existing）、edits。"
     "每条修改包含 edit_id、target.slide（页码或 null）、action、instruction、"
     "至少一条 acceptance_criteria、priority、source_issue_ids。不要增加未定义字段。"
+    "跨页要用的色值和字号写进每条 instruction 的正文，不要新增字段。"
 )
 _STATUS_FORMAT = (
     "修复情况写成 JSON：包含 plan_id 和 items。"
     "每一项包含 issue_id、status、note。status 只能是 fixed 或 unresolved。"
     "计划里的每个问题编号都要有一条。"
+    "只有验收通过并留下修改稿的问题写成 fixed。放回原页的写成 unresolved。"
 )
 
 
@@ -1037,10 +1052,35 @@ async def _design(brief: PptTaskSpec, workspace: Path, model: Any) -> SkillResul
     return await _publish_pages(root, pages, "flow-generate", "generate", "设计稿已导出")
 
 
-async def _edit_plan_stage(root: Path, report: EvaluationReport, review_dir: Path, pptx: Path, model: Any):
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.agents.edit_plan import (
-        build_edit_plan_instruction,
-        create_ppt_edit_plan_agent,
+class _EditRoundResult:
+    """Plan plus the published repair from the one edit conversation."""
+
+    def __init__(self, plan: Any, result: SkillResult | None) -> None:
+        self.plan = plan
+        self.result = result
+
+    @property
+    def status(self) -> str | None:
+        return None if self.result is None else self.result.status
+
+    @property
+    def artifact(self) -> Any:
+        return None if self.result is None else self.result.artifact
+
+
+async def _edit_round(root: Path, report: EvaluationReport, review_dir: Path, pptx: Path, model: Any):
+    """One conversation: write the plan, dispatch pages, accept them, then publish."""
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.agents.edit import (
+        build_edit_instruction,
+        create_ppt_edit_agent,
+        plan_sources,
+    )
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.edit_rubrics import write_edit_rubrics
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.format_repair import (
+        file_text,
+        invoke_until_valid,
+        require_html_pages,
+        require_repair_status,
     )
     from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.pipeline import load_edit_plan
 
@@ -1048,6 +1088,9 @@ async def _edit_plan_stage(root: Path, report: EvaluationReport, review_dir: Pat
         raise RuntimeError("没有可执行的模型")
     issue_path = review_dir / "issue_list.json"
     plan_path = review_dir / "edit_plan.json"
+    rubric_path = review_dir / "edit_rubrics.json"
+    status_path = review_dir / "repair_status.json"
+    write_edit_rubrics(rubric_path, report, root)
     if not issue_path.is_file():
         from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.issue_list import update_issue_list
 
@@ -1059,23 +1102,60 @@ async def _edit_plan_stage(root: Path, report: EvaluationReport, review_dir: Pat
         )
         write_json(issue_path, carried)
     pages = pptx.with_suffix("") / "pages"
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.format_repair import file_text, invoke_until_valid
+    artifact = pages if pages.is_dir() else pptx
+    repaired = review_dir / "repaired-pages"
+    if repaired.exists():
+        shutil.rmtree(repaired)
+    repaired.mkdir(parents=True)
+    agent = create_ppt_edit_agent(workspace=root / "edit-agent", model=model)
 
-    agent = create_ppt_edit_plan_agent(workspace=root / "edit-plan-agent", model=model)
-    await invoke_until_valid(
+    def _check(_result: Any) -> Any:
+        plan = load_edit_plan(plan_path)
+        if not plan.edits:
+            return plan
+        errors: list[str] = []
+        try:
+            require_html_pages(repaired)
+        except ValueError as exc:
+            errors.append(str(exc))
+        issue_ids = set(plan.source_issue_ids)
+        for edit in plan.edits:
+            issue_ids.update(edit.source_issue_ids)
+        try:
+            require_repair_status(status_path, issue_ids)
+        except ValueError as exc:
+            errors.append(str(exc))
+        if errors:
+            raise ValueError("；".join(errors))
+        return plan
+
+    def _preview(_result: Any) -> str:
+        names = sorted(path.name for path in repaired.glob("page-*.pptx.html"))
+        return "\n".join([file_text(plan_path), *names, file_text(status_path)])
+
+    plan = await invoke_until_valid(
         agent=agent,
-        query=build_edit_plan_instruction(
+        query=build_edit_instruction(
             issue_list_path=issue_path,
-            artifact_path=pages if pages.is_dir() else pptx,
-            output_path=plan_path,
+            artifact_path=artifact,
+            plan_path=plan_path,
+            output_dir=repaired,
+            status_path=status_path,
+            rubric_path=rubric_path,
+            **plan_sources(root, artifact),
         ),
         workspace=root,
-        conversation_id="ppt-edit-plan",
-        validate=lambda _result: load_edit_plan(plan_path),
-        format_hint=_PLAN_FORMAT,
-        preview=lambda _result: file_text(plan_path),
+        conversation_id="ppt-edit",
+        validate=_check,
+        format_hint=_PLAN_FORMAT + _HTML_FORMAT + _STATUS_FORMAT,
+        preview=_preview,
     )
-    return load_edit_plan(plan_path)
+    if not plan.edits:
+        return _EditRoundResult(plan, None)
+    published = await _publish_pages(
+        root, repaired, f"flow-modify-{plan.plan_id}", "modify", "修复稿已导出", plan.plan_id,
+    )
+    return _EditRoundResult(plan, published)
 
 
 async def _edit_stage(root: Path, plan, pptx: Path, review_dir: Path, model: Any) -> SkillResult:
@@ -1096,6 +1176,7 @@ async def _edit_stage(root: Path, plan, pptx: Path, review_dir: Path, model: Any
     )
 
     status_path = review_dir / "repair_status.json"
+    rubric_path = review_dir / "edit_rubrics.json"
     issue_ids = set(plan.source_issue_ids)
     for edit in plan.edits:
         issue_ids.update(edit.source_issue_ids)
@@ -1121,10 +1202,12 @@ async def _edit_stage(root: Path, plan, pptx: Path, review_dir: Path, model: Any
     await invoke_until_valid(
         agent=agent,
         query=build_edit_instruction(
-            edit_plan_path=review_dir / "edit_plan.json",
+            plan_path=review_dir / "edit_plan.json",
             artifact_path=pages if pages.is_dir() else pptx,
             output_dir=repaired,
             status_path=status_path,
+            rubric_path=rubric_path if rubric_path.is_file() else None,
+            follow_existing_plan=True,
         ),
         workspace=root,
         conversation_id="ppt-edit",

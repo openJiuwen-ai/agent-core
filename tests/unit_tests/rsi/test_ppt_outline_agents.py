@@ -184,34 +184,57 @@ def test_edit_plan_agent_reads_unresolved_issues(monkeypatch, tmp_path: Path) ->
     config_path = tmp_path / "model.yaml"
     _write_model_config(config_path)
 
-    created = agents_package.create_ppt_edit_plan_agent(
+    created = agents_package.create_ppt_edit_agent(
         workspace=tmp_path / "workspace",
         model_config_ref=str(config_path),
     )
 
-    assert created["card"].name == "ppt_edit_plan"
+    assert created["card"].name == "ppt_edit"
     assert [type(rail).__name__ for rail in captured["rails"]] == ["SysOperationRail"]
-    assert captured["max_iterations"] == 12
+    assert captured["max_iterations"] == 100
     assert captured["restrict_to_work_dir"] is False
     assert captured["tools"] == []
+    assert captured["enable_subagent_runtime"] is True
+    assert len(captured["subagents"]) == 1
     prompt = str(captured["system_prompt"])
+    assert "同一次做完" in prompt
+    assert "先写修改计划，再派发，再验收" in prompt
+    assert "计划落盘后继续派发" in prompt
     assert "open" in prompt
     assert "read_file" in prompt
     assert "write_file" in prompt
     assert "不给文件正文" in prompt
-    assert "skill" not in prompt.lower()
-    instruction = agents_package.build_edit_plan_instruction(
+    assert "原材料" in prompt
+    assert "page-N.pptx.html" in prompt
+    assert "`target.slide` 写 `null`" in prompt
+    assert "每条修改再写自己的 `source_issue_ids`" in prompt
+    instruction = agents_package.build_edit_instruction(
         issue_list_path=tmp_path / "issues.json",
         artifact_path=tmp_path / "deck",
-        output_path=tmp_path / "edit_plan.json",
+        plan_path=tmp_path / "edit_plan.json",
+        output_dir=tmp_path / "repaired",
+        status_path=tmp_path / "repair_status.json",
+        rubric_path=tmp_path / "edit_rubrics.json",
+        brief_path=tmp_path / "brief.json",
+        content_path=tmp_path / "content.json",
+        page_paths=[tmp_path / "deck" / "page-2.pptx.html"],
+        material_paths=[tmp_path / "notes.md"],
     )
     assert "read_file" in instruction
     assert "write_file" in instruction
+    assert "这一次先写修改计划，再派发和验收" in instruction
+    assert "问题点到的页面文件" in instruction
     assert "问题清单：" in instruction
+    assert "探针 rubric：" in instruction
+    assert "任务说明：" in instruction
+    assert "内容卡片：" in instruction
+    assert "页面：" in instruction
+    assert "原材料：" in instruction
+    assert "page-2.pptx.html" in instruction
+    assert "notes.md" in instruction
     assert "issues.json" in instruction
     assert "edit_plan.json" in instruction
-    assert "`target.slide` 写 `null`" in prompt
-    assert "每条修改再写自己的 `source_issue_ids`" in prompt
+    assert "edit_rubrics.json" in instruction
 
 
 def test_edit_plan_accepts_whole_deck_edit(tmp_path: Path) -> None:
@@ -267,25 +290,60 @@ def test_edit_agent_uses_the_same_assembler(monkeypatch, tmp_path: Path) -> None
     assert captured["tools"] == []
     assert captured["max_iterations"] == 100
     assert captured["restrict_to_work_dir"] is False
-    rails = captured["rails"]
-    assert [type(rail).__name__ for rail in rails] == ["SysOperationRail", "SkillUseRail"]
-    assert rails[1].enabled_skills == set()
+    assert captured["enable_subagent_runtime"] is True
+    assert [type(rail).__name__ for rail in captured["rails"]] == ["SysOperationRail"]
+    subagents = captured["subagents"]
+    assert len(subagents) == 1
+    page_agent = subagents[0]
+    assert page_agent.agent_card.name == "ppt_page_edit"
+    assert page_agent.can_delegate is False
+    assert page_agent.restrict_to_work_dir is False
+    assert page_agent.max_iterations == 40
+    assert "不要自测" in page_agent.system_prompt
+    assert "list_skill" in page_agent.system_prompt
+    assert "1920px" in page_agent.system_prompt
+    forked = [rail.fork_for_agent() for rail in page_agent.rails]
+    assert [type(rail).__name__ for rail in forked] == ["SysOperationRail", "SkillUseRail"]
+    assert page_agent.rails[0].fork_for_agent() is not forked[0]
     prompt = str(captured["system_prompt"])
     assert "修改计划" in prompt
     assert "fixed" in prompt
     assert "unresolved" in prompt
-    assert "list_skill" in prompt
+    assert "subagent_spawn" in prompt
+    assert "subagent_wait" in prompt
+    assert "subagent_send_input" in prompt
+    assert "subagent_close" in prompt
+    assert "ppt_page_edit" in prompt
+    assert "2400000" in prompt
+    assert "同时在跑的子代理最多 4 个" in prompt
+    assert "要守" in prompt
+    assert "要修" in prompt
+    assert "list_skill" not in prompt
+    assert "不写 HTML" in prompt
     assert "read_file" in prompt
     assert "不给文件正文" in prompt
-    assert "`target.slide` 是页码时只改这一页" in prompt
-    assert "为 `null` 时这条修改作用于整份文稿" in prompt
+    assert "未点名的页必须与原页相同" in prompt
+    assert "`target.slide` 为 `null` 的修改拆进每一页的任务" in prompt
     instruction = agents_package.build_edit_instruction(
-        edit_plan_path=tmp_path / "edit_plan.json",
+        plan_path=tmp_path / "edit_plan.json",
         artifact_path=tmp_path / "deck",
         output_dir=tmp_path / "repaired",
         status_path=tmp_path / "repair_status.json",
     )
     assert "read_file" in instruction
+    assert "这一次先写修改计划，再派发和验收" in instruction
+    assert "ppt_page_edit" in instruction
+    assert "同时最多 4 个" in instruction
+    assert "要守的名单为空" in instruction
     assert "修改计划：" in instruction
     assert "修复情况：" in instruction
     assert "repair_status.json" in instruction
+    with_rubric = agents_package.build_edit_instruction(
+        plan_path=tmp_path / "edit_plan.json",
+        artifact_path=tmp_path / "deck",
+        output_dir=tmp_path / "repaired",
+        status_path=tmp_path / "repair_status.json",
+        rubric_path=tmp_path / "edit_rubrics.json",
+    )
+    assert "探针 rubric：" in with_rubric
+    assert "edit_rubrics.json" in with_rubric

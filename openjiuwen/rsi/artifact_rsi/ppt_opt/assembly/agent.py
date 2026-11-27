@@ -26,6 +26,8 @@ def assemble_ppt_agent(
     tools: list[Any] | None = None,
     rails: list[Any] | None = None,
     restrict_to_work_dir: bool = True,
+    subagents: list[Any] | None = None,
+    enable_subagent_runtime: bool = False,
 ) -> Any:
     """Create one deep agent. Callers choose the prompt, tools, and rails."""
     resolved = model if model is not None else load_ppt_model(model_config_ref or "")
@@ -38,6 +40,8 @@ def assemble_ppt_agent(
         system_prompt=system_prompt,
         tools=list(tools or []),
         rails=list(rails or []),
+        subagents=subagents,
+        enable_subagent_runtime=enable_subagent_runtime,
         language="cn",
         enable_task_loop=False,
         restrict_to_work_dir=restrict_to_work_dir,
