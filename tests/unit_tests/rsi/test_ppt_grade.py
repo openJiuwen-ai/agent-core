@@ -451,7 +451,12 @@ def test_llm_links_native_and_dynamic_findings_to_historical_id(monkeypatch):
     old = dynamic.model_copy(update={"status": "resolved", "issue_id": "prior-id"})
     inputs = _dedup_reply(monkeypatch, [["current:0", "current:1", "previous:0"]])
     issues, status, error = issue_tracking.deduplicate_probe_issues([native], [dynamic, other], [old], "model")
-    assert len(inputs) == 1 and len(inputs[0]) == 4
+    assert inputs == [{
+        "current:0": {"description": native.description, "affected_slides": [2], "source_probes": ["D03"]},
+        "current:1": {"description": dynamic.description, "affected_slides": [2], "source_probes": ["PPT05"]},
+        "current:2": {"description": other.description, "affected_slides": [2], "source_probes": ["PPT06"]},
+        "previous:0": {"description": old.description, "affected_slides": [2], "source_probes": ["PPT05"]},
+    }]
     assert status == "completed" and not error
     merged = issue_tracking.merge_issues([old], issues, {}, "eval-2")
     assert len(merged) == 2
@@ -472,12 +477,63 @@ def test_invalid_llm_groups_keep_all_findings(monkeypatch, groups):
     assert issues == [native, dynamic] and status == "failed" and error
 
 
+@pytest.mark.parametrize("use_unsent_id", [False, True])
+def test_dedup_caps_input_at_whole_candidate_boundary(monkeypatch, use_unsent_id):
+    native = _issue("D03", "native", "Incorrect KPI label")
+    dynamic = _issue("PPT05", "dynamic", "Incorrect KPI label")
+    oversized = _issue("PPT06", "oversized", " word" * 26_000)
+    later = _issue("PPT07", "later", "Short finding after the cutoff")
+    monkeypatch.setattr(issue_tracking, "get_client", nullcontext)
+
+    def call(client, model, prompt, content, **kwargs):
+        assert list(json.loads(content)) == ["current:0", "current:1"]
+        counter = issue_tracking.TiktokenCounter(model=model)
+        tokens = counter.count(f"<|start|>system\n{prompt}<|end|>")
+        tokens += counter.count(f"<|start|>user\n{content}<|end|>") + 3
+        assert tokens <= 25_000
+        key = "current:2" if use_unsent_id else "current:1"
+        return (json.dumps({"groups": [["current:0", key]]}),)
+
+    monkeypatch.setattr(issue_tracking, "call_llm", call)
+    issues, status, error = issue_tracking.deduplicate_probe_issues(
+        [native], [dynamic, oversized, later], [], "gpt-4",
+    )
+    if use_unsent_id:
+        assert status == "failed" and "unknown or reused ID" in error
+        assert issues == [native, dynamic, oversized, later]
+    else:
+        assert status == "completed" and not error
+        assert issues[0].source_probes == ["D03", "PPT05"]
+        assert issues[1:] == [oversized, later]
+
+
+@pytest.mark.parametrize("native_confirmed", [False, True])
+def test_dedup_merges_mixed_confirmation_using_confirmed_evidence(monkeypatch, native_confirmed):
+    native = _issue("D04", "native", "The headline omits Scope 1/2").model_copy(
+        update={"confirmed": native_confirmed}
+    )
+    dynamic = _issue("PPT17", "dynamic", "The headline broadens the scope of the reduction").model_copy(
+        update={"confirmed": not native_confirmed}
+    )
+    _dedup_reply(monkeypatch, [["current:0", "current:1"]])
+
+    issues, status, error = issue_tracking.deduplicate_probe_issues([native], [dynamic], [], "model")
+
+    confirmed_issue = native if native_confirmed else dynamic
+    assert status == "completed" and not error
+    assert len(issues) == 1 and issues[0].confirmed
+    assert issues[0].evidence == confirmed_issue.evidence
+    assert issues[0].source_probes == ["D04", "PPT17"]
+
+
 @pytest.mark.parametrize("invalid_response", [False, True])
 def test_dedup_batches_by_page_set_and_preserves_successful_batches(monkeypatch, invalid_response):
     native = [
         _issue("D03", "native-1", "First defect", pages=(1,)),
         _issue("D03", "native-2", "Second defect", pages=(2,)),
-        _issue("D03", "native-3", "Cross-page defect", pages=(3, 4)),
+        _issue("D03", "native-3", "Cross-page defect", pages=(3, 4)).model_copy(
+            update={"source_probes": ["PPT13", "D03", "PPT13"]}
+        ),
     ]
     dynamic = [
         _issue("PPT05", "dynamic-1", "First defect", pages=(1,)),
@@ -495,6 +551,9 @@ def test_dedup_batches_by_page_set_and_preserves_successful_batches(monkeypatch,
             if invalid_response:
                 return ('{"groups":[["current:1","current:3"]]}',)
             raise ValueError("Model returned no review content")
+        if "current:2" in fields:
+            assert fields["current:2"]["source_probes"] == ["D03", "PPT13"]
+            assert fields["current:5"]["affected_slides"] == [3, 4]
         return (json.dumps({"groups": [list(fields)]}),)
 
     monkeypatch.setattr(issue_tracking, "call_llm", call)
@@ -503,7 +562,8 @@ def test_dedup_batches_by_page_set_and_preserves_successful_batches(monkeypatch,
     assert status == "failed" and error.startswith("affected_slides=[2]:")
     assert [issue.issue_id for issue in issues] == ["native-1", "native-2", "native-3", "dynamic-2"]
     assert issues[1] == native[1] and issues[-1] == dynamic[1]
-    assert issues[0].source_probes == issues[2].source_probes == ["D03", "PPT05"]
+    assert issues[0].source_probes == ["D03", "PPT05"]
+    assert issues[2].source_probes == ["D03", "PPT05", "PPT13"]
 
 
 def test_llm_reconciles_duplicates_from_an_earlier_round(monkeypatch):
