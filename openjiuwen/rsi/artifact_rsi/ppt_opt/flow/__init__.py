@@ -957,6 +957,10 @@ _HTML_FORMAT = (
     "正确格式：在产物目录根下写从 page-1.pptx.html 起连续编号、非空的完整 HTML。"
     "不要放进子目录，不要用别的文件名，也不要留下空白或命名不规范的 page-*.pptx.html。"
     "每一页有且只有一个 class 为 slide 的元素，可见，位于 (0, 0)，宽 1920px、高 1080px。"
+    "若页内用 position:absolute，包住它们的容器（如 section）也必须有明确宽高，"
+    "例如 section{position:absolute;left:0;top:0;width:1920px;height:1080px}；"
+    "禁止外层高度为 0、内部全是 absolute，否则导出 PPT 会丢掉正文。"
+    "页面保持静态 HTML/CSS，不要 script 或外链 CDN。"
 )
 _PLAN_FORMAT = (
     "正确格式：用 write_file 把修改计划写成 JSON，写到原来的计划文件。不要把正文写进回复。"

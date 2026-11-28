@@ -62,7 +62,11 @@ def build_design_instruction(
     ]
     for label, path in (extra_paths or {}).items():
         lines.append(f"{label}：{path}")
-    lines.append("每一页只有一个 class 为 slide 的元素，可见，位于 (0, 0)，宽 1920px、高 1080px。做法从已挂载的技能里检索，只取这一页里面怎么排。不要自己转成 pptx。")
+    lines.append(
+        "每一页只有一个 class 为 slide 的元素，可见，位于 (0, 0)，宽 1920px、高 1080px。"
+        "若用 absolute 排版，包住内容的 section 等容器也必须有明确宽高（推荐铺满 1920×1080），"
+        "禁止外层高度为 0。做法从已挂载的技能里检索，只取这一页里面怎么排。不要自己转成 pptx。"
+    )
     return "\n".join(lines)
 
 

@@ -17,5 +17,6 @@
 4. 用 `write_file` 把这一页写到产物路径。
 
 页面是一份可单独打开的完整 HTML。`body` 边距为 0。有且只有一个 `class="slide"` 的元素，它必须可见，位于 `(0, 0)`，宽 `1920px`、高 `1080px`。内容写在这个元素里面。
+`.slide` 内若用 `position:absolute` 排版，包这些元素的容器（如 `section`、`.main`）也必须有明确宽高；推荐写成：`section{position:absolute;left:0;top:0;width:1920px;height:1080px}`。禁止外层高度为 0、内部全是 absolute——导出 PPT 时正文会被丢掉。内容保持静态 HTML/CSS，不要 `<script>` 或外链 CDN。
 
 改完回复产物路径。不要自测。
