@@ -17,6 +17,8 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.html_pages import page_files
 _ATTEMPTS = 3
 _EXCERPT = 8000
 _SLIDE_CLASS = re.compile(r"""class\s*=\s*["'][^"']*\bslide\b""", re.IGNORECASE)
+_SCRIPT = re.compile(r"<\s*script\b", re.IGNORECASE)
+_DISPLAY_CONTENTS = re.compile(r"display\s*:\s*contents\b", re.IGNORECASE)
 
 Validate = Callable[[Any], Any]
 
@@ -93,6 +95,10 @@ def require_html_pages(directory: Path) -> None:
             raise ValueError(f"{path.name}: 需要且只能有一个 class 为 slide 的元素")
         if "1920" not in text or "1080" not in text:
             raise ValueError(f"{path.name}: slide 必须是 1920×1080")
+        if _SCRIPT.search(text):
+            raise ValueError(f"{path.name}: 不要写 script")
+        if _DISPLAY_CONTENTS.search(text):
+            raise ValueError(f"{path.name}: 不要用 display:contents，零尺寸容器里的内容不会导出")
 
 
 def require_repair_status(path: Path, issue_ids: set[str]) -> None:

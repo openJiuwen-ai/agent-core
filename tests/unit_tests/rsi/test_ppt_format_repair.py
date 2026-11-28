@@ -2,7 +2,14 @@ import json
 
 import pytest
 
+from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import _HTML_FORMAT
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.format_repair import require_html_pages, require_repair_status
+from openjiuwen.rsi.artifact_rsi.ppt_opt.html_pages import SLIDE_AUTHORING_RULES
+
+
+def test_html_format_hint_includes_export_rules():
+    assert SLIDE_AUTHORING_RULES in _HTML_FORMAT
+    assert "嵌套不超过 15 层" in _HTML_FORMAT
 
 
 def test_html_pages_must_be_consecutive_slides(tmp_path):
@@ -17,6 +24,22 @@ def test_html_pages_must_be_consecutive_slides(tmp_path):
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="连续编号"):
+        require_html_pages(tmp_path)
+
+
+def test_html_pages_reject_script_and_display_contents(tmp_path):
+    page = tmp_path / "page-1.pptx.html"
+    page.write_text(
+        "<div class='slide' style='width:1920px;height:1080px'><script>bad()</script></div>",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="script"):
+        require_html_pages(tmp_path)
+    page.write_text(
+        "<div class='slide' style='width:1920px;height:1080px;display:contents'></div>",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="display:contents"):
         require_html_pages(tmp_path)
 
 

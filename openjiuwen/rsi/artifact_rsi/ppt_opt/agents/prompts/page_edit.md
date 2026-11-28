@@ -16,7 +16,16 @@
 3. 排版做法用 `list_skill` 和 `skill_tool` 检索编辑、修改、修复这一页的内容。技能里没有这部分时，仍按任务写这一页。
 4. 用 `write_file` 把这一页写到产物路径。
 
-页面是一份可单独打开的完整 HTML。`body` 边距为 0。有且只有一个 `class="slide"` 的元素，它必须可见，位于 `(0, 0)`，宽 `1920px`、高 `1080px`。内容写在这个元素里面。
-`.slide` 内若用 `position:absolute` 排版，包这些元素的容器（如 `section`、`.main`）也必须有明确宽高；推荐写成：`section{position:absolute;left:0;top:0;width:1920px;height:1080px}`。禁止外层高度为 0、内部全是 absolute——导出 PPT 时正文会被丢掉。内容保持静态 HTML/CSS，不要 `<script>` 或外链 CDN。
+页面是一份可单独打开的完整 HTML。内容写在唯一的 `.slide` 里面。
+
+导出规格：按每个元素测量后的盒子转成 PPT。宽或高为 0 的元素，连同里面的内容，都不会出现。
+
+- `body` 的 margin、padding 为 0。有且只有一个 `class="slide"` 的元素，它必须可见，贴在 `(0, 0)`，宽 `1920px`、高 `1080px`。不要靠 `.active` 才显示，不要再套一层居中画布，不要用 `1280×720`。
+- 要留在这一页上的元素，宽和高都大于 0，并且至少有一部分落在这张 1920×1080 里。完全画在画布外的元素不会导出。
+- 使用 `position:absolute` 时，从该元素到 `.slide` 的每一层容器都要有明确的非 0 宽高。包住内容的容器写成 `position:absolute;left:0;top:0;width:1920px;height:1080px`。禁止外层是高度为 0 的流式块、里面全是 absolute。用 left/top、flex 或 grid 定位，不要用 `transform` 的 scale 或 translate 摆位置，不要用 `position:fixed`。
+- 静止状态下就必须可见。`display:none`、`visibility:hidden`、`opacity:0`，以及 absolute 上的 `clip:rect(0,0,0,0)`，其中的内容不会导出。不要靠动画把正文从透明变成可见，不要用 `display:contents`。
+- `overflow` 不是 `visible` 时，盒子的宽和高都要大于 1px，否则里面的文字和子元素会被丢掉。
+- 从 `.slide` 数到最深的内容，嵌套不超过 15 层。
+- 只写静态 HTML/CSS。不要 `<script>`，不要外链 CDN。图片用产物目录里能打开的本地 `<img>` 或内联 `<svg>`。字体用本机已有字体，或同一目录下的本地字体文件。`aside.notes` 只会变成演讲者备注，正文不要写在里面。
 
 改完回复产物路径。不要自测。

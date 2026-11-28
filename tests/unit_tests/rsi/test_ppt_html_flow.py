@@ -242,6 +242,24 @@ async def test_export_blocks_invisible_changes_on_target_slides(tmp_path, chromi
 
 
 @pytest.mark.asyncio
+async def test_export_rejects_zero_size_wrapper(tmp_path, chromium) -> None:
+    _css(tmp_path)
+    source = _page(tmp_path, 1, "标题")
+    source.write_text(
+        '<!doctype html><meta charset="UTF-8"><link rel="stylesheet" href="slide.css">'
+        '<main class="slide"><section class="wrap"><h1 id="title">标题</h1></section></main>',
+        encoding="utf-8",
+    )
+    css = (tmp_path / "slide.css").read_text(encoding="utf-8")
+    (tmp_path / "slide.css").write_text(
+        css + ".wrap{position:relative} h1{position:absolute;left:80px;top:80px}",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="zero-size box drops its content"):
+        await export_deck(tmp_path, tmp_path / "out.pptx")
+
+
+@pytest.mark.asyncio
 async def test_export_rejects_remote_resource(tmp_path, chromium) -> None:
     _css(tmp_path)
     _page(tmp_path, 1, "Remote", extra='<img src="https://example.invalid/image.png">')

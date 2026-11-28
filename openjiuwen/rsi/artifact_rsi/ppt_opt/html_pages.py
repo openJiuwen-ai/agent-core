@@ -12,6 +12,18 @@ VIEWPORT = {"width": 1920, "height": 1080}
 _ORIGIN = "http://ppt-pages.invalid"
 _PAGE = re.compile(r"page-([1-9]\d*)\.pptx\.html")
 
+# Drop rules from html-to-pptx 0.4.1 measurement: a box with no area is skipped
+# together with its descendants, and so is hidden, clipped, or over-nested content.
+SLIDE_AUTHORING_RULES = """导出规格：按每个元素测量后的盒子转成 PPT。宽或高为 0 的元素，连同里面的内容，都不会出现。
+
+- `body` 的 margin、padding 为 0。有且只有一个 `class="slide"` 的元素，它必须可见，贴在 `(0, 0)`，宽 `1920px`、高 `1080px`。不要靠 `.active` 才显示，不要再套一层居中画布，不要用 `1280×720`。
+- 要留在这一页上的元素，宽和高都大于 0，并且至少有一部分落在这张 1920×1080 里。完全画在画布外的元素不会导出。
+- 使用 `position:absolute` 时，从该元素到 `.slide` 的每一层容器都要有明确的非 0 宽高。包住内容的容器写成 `position:absolute;left:0;top:0;width:1920px;height:1080px`。禁止外层是高度为 0 的流式块、里面全是 absolute。用 left/top、flex 或 grid 定位，不要用 `transform` 的 scale 或 translate 摆位置，不要用 `position:fixed`。
+- 静止状态下就必须可见。`display:none`、`visibility:hidden`、`opacity:0`，以及 absolute 上的 `clip:rect(0,0,0,0)`，其中的内容不会导出。不要靠动画把正文从透明变成可见，不要用 `display:contents`。
+- `overflow` 不是 `visible` 时，盒子的宽和高都要大于 1px，否则里面的文字和子元素会被丢掉。
+- 从 `.slide` 数到最深的内容，嵌套不超过 15 层。
+- 只写静态 HTML/CSS。不要 `<script>`，不要外链 CDN。图片用产物目录里能打开的本地 `<img>` 或内联 `<svg>`。字体用本机已有字体，或同一目录下的本地字体文件。`aside.notes` 只会变成演讲者备注，正文不要写在里面。"""
+
 
 def pages_directory(pptx: Path) -> Path:
     return pptx.with_suffix("") / "pages"
@@ -48,15 +60,40 @@ def local_resource(url: str, root: Path) -> dict | None:
 CHECK_SLIDE = """() => {
     const slides = document.querySelectorAll('.slide');
     if (slides.length !== 1) return 'expected one .slide';
-    const style = getComputedStyle(slides[0]);
-    const rect = slides[0].getBoundingClientRect();
+    const slide = slides[0];
+    const style = getComputedStyle(slide);
+    const rect = slide.getBoundingClientRect();
     if (style.visibility !== 'visible' || Number(style.opacity) === 0 ||
         rect.x !== 0 || rect.y !== 0 || rect.width !== 1920 || rect.height !== 1080)
         return 'expected a visible 1920×1080 .slide at (0, 0)';
     if (Array.from(document.images).some(img => !img.complete || !img.naturalWidth))
         return 'image failed to load';
     if (Array.from(document.fonts).some(font => font.status === 'error')) return 'font failed to load';
-    return '';
+    const skip = new Set(['script', 'style', 'link', 'meta', 'template', 'noscript', 'br', 'col', 'colgroup', 'wbr']);
+    const raster = new Set(['svg', 'canvas', 'video', 'iframe']);
+    const check = (el, depth) => {
+        for (const child of el.children) {
+            const tag = child.tagName.toLowerCase();
+            if (skip.has(tag) || (tag === 'aside' && child.classList.contains('notes'))) continue;
+            if (depth + 1 > 15) return 'nesting deeper than 15 drops the inner content';
+            const cs = getComputedStyle(child);
+            if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) continue;
+            const box = child.getBoundingClientRect();
+            const lost = box.width <= 0 || box.height <= 0;
+            const text = (child.textContent || '').trim();
+            const painted = tag === 'img' || tag === 'svg' || tag === 'canvas';
+            if (lost && (child.children.length || text || painted))
+                return 'zero-size box drops its content';
+            const clips = (cs.overflowX !== 'visible' && box.width <= 1)
+                || (cs.overflowY !== 'visible' && box.height <= 1);
+            if (clips && text) return 'clipped box drops its text';
+            if (raster.has(tag)) continue;
+            const nested = check(child, depth + 1);
+            if (nested) return nested;
+        }
+        return '';
+    };
+    return check(slide, 0);
 }"""
 
 

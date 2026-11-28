@@ -129,6 +129,9 @@ def test_design_agent_uses_the_same_assembler(monkeypatch, tmp_path: Path) -> No
     assert "read_file" in instruction
     assert "page-1.pptx.html" in instruction
     assert "1920px" in instruction
+    assert "嵌套不超过 15 层" in prompt
+    assert "嵌套不超过 15 层" in instruction
+    assert "display:contents" in prompt
     assert "任务说明：" in instruction
     assert "outline.md" in instruction
     assert "content.md" in instruction
@@ -302,6 +305,8 @@ def test_edit_agent_uses_the_same_assembler(monkeypatch, tmp_path: Path) -> None
     assert "不要自测" in page_agent.system_prompt
     assert "list_skill" in page_agent.system_prompt
     assert "1920px" in page_agent.system_prompt
+    assert "嵌套不超过 15 层" in page_agent.system_prompt
+    assert "display:contents" in page_agent.system_prompt
     forked = [rail.fork_for_agent() for rail in page_agent.rails]
     assert [type(rail).__name__ for rail in forked] == ["SysOperationRail", "SkillUseRail"]
     assert page_agent.rails[0].fork_for_agent() is not forked[0]
