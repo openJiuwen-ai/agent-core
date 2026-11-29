@@ -54,12 +54,12 @@ def test_invoke_captures_arguments():
     assert tool.captured == {"answer": "42"}
 
 
-@pytest.mark.parametrize("value, expected", [([1, 2], [1, 2]), ("[1, 2]", [1, 2]), ("[]", [])])
+@pytest.mark.parametrize("value, expected", [([1, 2], [1, 2]), ("[1.25, 2]", [1.25, 2]), ("[]", [])])
 def test_invoke_captures_array_fields(value, expected):
     schema = {
         "type": "object",
         "properties": {
-            "values": {"type": "array", "items": {"type": "integer"}},
+            "values": {"type": "array", "items": {"type": "number"}},
             "note": {"anyOf": [{"type": "string"}, {"type": "array"}]},
             "other": True,
         },
@@ -78,12 +78,18 @@ def test_invoke_captures_array_fields(value, expected):
 
 @pytest.mark.parametrize(
     "value, path",
-    [("[", ["values"]), ('{"a": 1}', ["values"]), ("[NaN]", ["values"]), ('["bad"]', ["values", 0])],
+    [
+        ("[", ["values"]),
+        ('{"a": 1}', ["values"]),
+        ("[NaN]", ["values"]),
+        ("[1e999]", ["values"]),
+        ('["bad"]', ["values", 0]),
+    ],
 )
 def test_invoke_still_rejects_invalid_array_fields(value, path):
     schema = {
         "type": "object",
-        "properties": {"values": {"type": "array", "items": {"type": "integer"}}},
+        "properties": {"values": {"type": "array", "items": {"type": "number"}}},
         "required": ["values"],
     }
     tool = StructuredOutputTool(schema)

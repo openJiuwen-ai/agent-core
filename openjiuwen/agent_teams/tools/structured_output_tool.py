@@ -19,6 +19,7 @@ single-use and lives on the instance.
 from __future__ import annotations
 
 import json
+import math
 from typing import Any, AsyncIterator
 
 import jsonschema
@@ -48,8 +49,11 @@ _DEFAULT_SCHEMA: dict[str, Any] = {
 }
 
 
-def _reject_non_json_constant(value: str) -> None:
-    raise ValueError(f"Invalid JSON constant: {value}")
+def _parse_finite_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"Non-finite JSON number: {value}")
+    return number
 
 
 def _decode_array_fields(inputs: dict[str, Any], properties: dict[str, Any]) -> dict[str, list[Any]]:
@@ -59,7 +63,7 @@ def _decode_array_fields(inputs: dict[str, Any], properties: dict[str, Any]) -> 
         if not isinstance(definition, dict) or definition.get("type") != "array" or not isinstance(value, str):
             continue
         try:
-            decoded = json.loads(value, parse_constant=_reject_non_json_constant)
+            decoded = json.loads(value, parse_float=_parse_finite_json_float, parse_constant=_parse_finite_json_float)
         except (ValueError, RecursionError):
             continue
         if isinstance(decoded, list):
