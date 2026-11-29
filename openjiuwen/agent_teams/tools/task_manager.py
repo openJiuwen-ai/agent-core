@@ -9,6 +9,7 @@ This module provides task management functionality for agent teams.
 import json
 import shutil
 from collections import defaultdict
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
 import re
@@ -23,6 +24,7 @@ from openjiuwen.agent_teams.messager import Messager
 from openjiuwen.agent_teams.paths import team_workspace_dir
 from openjiuwen.agent_teams.schema.events import (
     EventMessage,
+    TaskAcceptedEvent,
     TaskCancelledEvent,
     TaskClaimedEvent,
     TaskCompletedEvent,
@@ -42,8 +44,10 @@ from openjiuwen.agent_teams.schema.events import (
     TeamTopic,
 )
 from openjiuwen.agent_teams.schema.status import (
+    MEMBER_DEPARTED_STATUSES,
     TASK_TRANSITIONS,
     MemberMode,
+    MemberStatus,
     TaskStatus,
     is_valid_transition,
 )
@@ -58,7 +62,9 @@ from openjiuwen.agent_teams.schema.task import (
     TaskSummary,
 )
 from openjiuwen.agent_teams.context import get_session_id
+from openjiuwen.agent_teams.schema.team import TeamRole
 from openjiuwen.agent_teams.tools.database import (
+    TASK_TERMINAL_STATUSES,
     TeamDatabase,
     TeamTaskBase,
     TeamTaskDependencyBase,
@@ -67,6 +73,18 @@ from openjiuwen.agent_teams.tools.database.graph import TASK_TERMINAL_STATUSES, 
 from openjiuwen.agent_teams.tools.models import TeamTaskReviewVoteBase
 from openjiuwen.agent_teams.tools.message_manager import TeamMessageManager
 from openjiuwen.core.common.logging import team_logger
+
+
+def _open_assignee_status(task: TeamTaskBase, member_statuses: dict[str, str]) -> str | None:
+    """Status of the member holding an open task, or ``None``.
+
+    Only an open task has an owner worth chasing: once the task is terminal
+    the assignee is history, and reporting that member's current status next
+    to it would read as a problem on a task that needs nothing.
+    """
+    if not task.assignee or task.status in TASK_TERMINAL_STATUSES:
+        return None
+    return member_statuses.get(task.assignee)
 
 
 def _now_iso() -> str:
@@ -146,6 +164,47 @@ class TeamTaskManager:
         self.team_plan_id = _safe_token(team_plan_id or get_session_id() or team_name, "team_plan")
         self.leader_member_name = str(leader_member_name or "").strip()
         self._dispatch_mode = dispatch_mode
+        self._acceptance_listener: Callable[[TaskAcceptedEvent], Awaitable[None]] | None = None
+        self._delivery_listener: Callable[[str, str], None] | None = None
+
+    def set_task_acceptance_listener(
+        self, listener: Callable[[TaskAcceptedEvent], Awaitable[None]],
+        *, on_delivery: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self._acceptance_listener = listener
+        self._delivery_listener = on_delivery
+
+    @staticmethod
+    def _acceptance_version(task: TeamTaskBase) -> str:
+        return f"{task.revision}:{task.review_round}"
+
+    def _notify_task_delivered(self, task_id: str, version: str) -> None:
+        if self._delivery_listener is not None:
+            try:
+                self._delivery_listener(task_id, version)
+            except Exception as exc:
+                team_logger.warning("Task delivery listener failed: %s", type(exc).__name__)
+
+    async def _notify_task_accepted(self, task: TeamTaskBase) -> None:
+        listener = self._acceptance_listener
+        if listener is None or task.assignee != self.member_name:
+            return
+        try:
+            await listener(TaskAcceptedEvent(
+                task.task_id, self._acceptance_version(task), task.content or "",
+                task.summary or "", task.note or "",
+            ))
+        except Exception as exc:
+            team_logger.warning("Task acceptance listener failed: %s", type(exc).__name__)
+
+    async def notify_task_acceptance(self, task_id: str, version: str) -> None:
+        """Load authored delivery from its committed record when a peer accepts it."""
+        if self._acceptance_listener is None:
+            return
+        task = await self.db.task.get_task(task_id)
+        if task is not None and task.team_name == self.team_name and task.status == TaskStatus.COMPLETED.value:
+            if self._acceptance_version(task) == version:
+                await self._notify_task_accepted(task)
 
     @property
     def dispatch_mode(self) -> str:
@@ -165,7 +224,7 @@ class TeamTaskManager:
             self.team_plan_id = _safe_token(team_plan_id, "team_plan")
 
     async def _validate_task_owner(self, member_name: str) -> TaskOpResult:
-        """Validate that a task owner exists and is not the team leader."""
+        """Validate that the named member can own a team task."""
         owner = str(member_name or "").strip()
         if not owner:
             return TaskOpResult.success()
@@ -178,6 +237,8 @@ class TeamTaskManager:
         member = await self.db.member.get_member(owner, self.team_name)
         if not member:
             return TaskOpResult.fail(f"Member {owner} not found in team {self.team_name}")
+        if member.role == TeamRole.HOST_MANAGED.value:
+            return TaskOpResult.fail(f"Host-managed member {owner} cannot be assigned team tasks")
         return TaskOpResult.success()
 
     async def add_graph(self, specs: list[TaskGraphSpec], *, suspend_parent: str | None = None) -> TaskGraphResult:
@@ -376,6 +437,7 @@ class TeamTaskManager:
         # hundreds of per-task queries / connection checkouts.
         tasks = await self.list_tasks(status=status)
         all_deps = await self.db.task.get_team_dependencies(self.team_name)
+        member_statuses = await self._member_statuses()
         unresolved_by_task: dict[str, list[str]] = defaultdict(list)
         for dep in all_deps:
             if not dep.resolved:
@@ -391,6 +453,7 @@ class TeamTaskManager:
                 title=task.title,
                 status=task.status,
                 assignee=task.assignee,
+                assignee_status=_open_assignee_status(task, member_statuses),
                 blocked_by=unresolved_by_task.get(task.task_id, []),
                 parent_task_id=task.parent_task_id,
                 stale_against=stale_against(task, revisions.get(task.parent_task_id or "")),
@@ -423,6 +486,7 @@ class TeamTaskManager:
         subtask_rows = await self.db.task.get_subtasks(self.team_name, task_id)
         subtasks = [row.task_id for row in subtask_rows]
         stale_subtasks = [row.task_id for row in subtask_rows if stale_against(row, task.revision or 0) is not None]
+        member_statuses = await self._member_statuses()
 
         return TaskDetail(
             task_id=task.task_id,
@@ -430,6 +494,7 @@ class TeamTaskManager:
             content=task.content,
             status=task.status,
             assignee=task.assignee,
+            assignee_status=_open_assignee_status(task, member_statuses),
             reviewer=task.reviewers(),
             review_round=task.review_round,
             max_review_rounds=task.max_review_rounds,
@@ -443,6 +508,11 @@ class TeamTaskManager:
             revision=task.revision or 0,
             updated_at=task.updated_at,
         )
+
+    async def _member_statuses(self) -> dict[str, str]:
+        """Map every team member to its current status (one roster projection)."""
+        rows = await self.db.member.get_member_roster(self.team_name)
+        return {name: status for name, _display_name, status in rows}
 
     async def list_review_tasks(self, reviewer_name: str) -> TaskListResult:
         """List IN_REVIEW tasks awaiting ``reviewer_name`` (verify-gate view).
@@ -595,6 +665,8 @@ class TeamTaskManager:
         member = await self.db.member.get_member(member_name, self.team_name)
         if not member:
             return TaskOpResult.fail(f"Member {member_name} not found in team {self.team_name}")
+        if member.role == TeamRole.HOST_MANAGED.value:
+            return TaskOpResult.fail(f"Host-managed member {member_name} cannot claim team tasks")
         if member.mode == MemberMode.PLAN_MODE.value:
             return TaskOpResult.fail(
                 "PLAN_MODE members must call submit_plan first; "
@@ -728,11 +800,15 @@ class TeamTaskManager:
 
         team_logger.info(f"Task {task_id} completed")
 
+        self._notify_task_delivered(task_id, self._acceptance_version(completed_task))
+        await self._notify_task_accepted(completed_task)
+
         await self._publish_task_event(
             TaskCompletedEvent(
                 team_name=self.team_name,
                 task_id=task_id,
                 member_name=completed_task.assignee,
+                acceptance_version=self._acceptance_version(completed_task),
             ),
             error_label=f"Task completed event for {task_id}",
         )
@@ -771,12 +847,13 @@ class TeamTaskManager:
         framework to dispatch/notify.
         """
         submitted = await self.db.task.submit_for_review(task.task_id, summary=summary, note=note)
-        if not submitted:
+        if submitted is None:
             return TaskOpResult.fail(
                 f"Task {task.task_id} cannot be submitted for review from status "
                 f"'{task.status}' (must be in_progress)"
             )
         team_logger.info("Task %s submitted for review", task.task_id)
+        self._notify_task_delivered(task.task_id, self._acceptance_version(submitted))
         await self._publish_task_event(
             TaskSubmittedForReviewEvent(
                 team_name=self.team_name,
@@ -931,9 +1008,10 @@ class TeamTaskManager:
         """Snapshot the current-round vote tally of one IN_REVIEW task.
 
         Groups reviewers by type: verifier and challenger form the binary
-        (pass/fail) pool; inspector votes are scored floats (0~1). Latest
-        vote per reviewer wins; votes from members no longer on the task's
-        reviewer list are ignored.
+        (pass/fail) pool; inspector votes are scored floats (0~1) that carry
+        their feedback bodies alongside the scores. Latest vote per reviewer
+        wins; votes from members no longer on the task's reviewer list are
+        ignored.
         """
         votes = await self.db.task.get_review_votes(task.task_id, task.review_round)
         reviewers = task.reviewers()
@@ -961,6 +1039,7 @@ class TeamTaskManager:
 
         # Inspector pool: scored votes
         inspector_scores: dict[str, float] = {}
+        inspector_feedback: dict[str, str] = {}
         inspector_count = 0
         inspector_voted = 0
 
@@ -974,6 +1053,9 @@ class TeamTaskManager:
                         inspector_scores[name] = float(latest_decision[name])
                     except (ValueError, TypeError):
                         pass
+                    feedback = latest_feedback[name]
+                    if feedback:
+                        inspector_feedback[name] = feedback
             else:
                 # verifier or challenger
                 verdict_total += 1
@@ -1011,6 +1093,7 @@ class TeamTaskManager:
             "inspector_count": inspector_count,
             "inspector_voted": inspector_voted,
             "inspector_scores": inspector_scores,
+            "inspector_feedback": inspector_feedback,
             "inspector_avg": inspector_avg,
         }
 
@@ -1055,11 +1138,13 @@ class TeamTaskManager:
         completed_task = result.get("task")
         unblocked_tasks = result.get("unblocked_tasks", [])
         team_logger.info("Task %s verified (passed) and completed", task.task_id)
+        await self._notify_task_accepted(completed_task)
         await self._publish_task_event(
             TaskVerifiedEvent(
                 team_name=self.team_name,
                 task_id=task.task_id,
                 member_name=completed_task.assignee,
+                acceptance_version=self._acceptance_version(completed_task),
             ),
             error_label=f"Task verified event for {task.task_id}",
         )
@@ -1881,17 +1966,22 @@ class TeamTaskManager:
     async def reassign(self, task_id: str, new_assignee: str) -> TaskOpResult:
         """Hand an owned task from its current owner to another member.
 
-        Atomic assignee swap — **the task keeps whatever status it had** and
-        never bounces through PENDING, so no spurious ``TASK_RELEASED`` wakes
-        idle teammates and there is no claimable-pool window to race into.
-        Works across ``TASK_REASSIGNABLE_STATUSES``: an assigned-but-not-yet-
-        started task (``PENDING`` / ``BLOCKED`` — the scheduled mode's resting
-        state) is in fact the cheapest thing to hand over, since no reasoning
-        is in flight to discard. Fires exactly two targeted events:
-        ``TASK_REVOKED`` tells the former owner to steer off the now-foreign
-        task, ``TASK_CLAIMED`` tells the new owner it is theirs. The former
-        owner's other claims and in-flight round stay intact — this touches
-        only the one task.
+        Live-owner path: atomic assignee swap — **the task keeps whatever
+        status it had** and never bounces through PENDING, so no spurious
+        ``TASK_RELEASED`` wakes idle teammates and there is no claimable-pool
+        window to race into.
+
+        Departed-owner path (``SHUTDOWN_REQUESTED`` / ``SHUTDOWN``): an
+        ``IN_PROGRESS`` task is redirected to ``PENDING`` *with*
+        ``new_assignee`` already set. Keeping the assignee closes the public
+        claimable-pool race; landing on ``PENDING`` makes the new owner's
+        startup board survey see the work even if the transient
+        ``TASK_CLAIMED`` event was published before its runtime was up.
+
+        Works across ``TASK_REASSIGNABLE_STATUSES``. Fires exactly two
+        targeted events: ``TASK_REVOKED`` for the former owner,
+        ``TASK_CLAIMED`` for the new owner (never ``TASK_RELEASED`` on either
+        path — the task stays owned throughout).
 
         The new member is validated *before* the swap so a bad target never
         disturbs the task.
@@ -1925,12 +2015,31 @@ class TeamTaskManager:
                 "wait for the subtasks to finish, or cancel them first"
             )
 
-        swapped = await self.db.task.reassign_task(task_id, old_assignee, new_assignee)
-        if not swapped:
-            return TaskOpResult.fail(
-                f"Task {task_id} could not be reassigned; it is either no longer held by "
-                f"{old_assignee}, or its status ({task.status}) does not allow handing it over"
+        if (
+            task.status == TaskStatus.IN_PROGRESS.value
+            and await self._owner_is_departed(old_assignee)
+        ):
+            redirected = await self.db.task.redirect_working_task_to_pending(
+                task_id, old_assignee, new_assignee
             )
+            if not redirected:
+                return TaskOpResult.fail(
+                    f"Task {task_id} could not be redirected to pending under {new_assignee}; "
+                    f"it is either no longer held by {old_assignee}, or not in_progress"
+                )
+            team_logger.info(
+                "Task %s handed from departed %s to %s as directed pending",
+                task_id,
+                old_assignee,
+                new_assignee,
+            )
+        else:
+            swapped = await self.db.task.reassign_task(task_id, old_assignee, new_assignee)
+            if not swapped:
+                return TaskOpResult.fail(
+                    f"Task {task_id} could not be reassigned; it is either no longer held by "
+                    f"{old_assignee}, or its status ({task.status}) does not allow handing it over"
+                )
 
         await self._publish_task_event(
             TaskRevokedEvent(team_name=self.team_name, task_id=task_id, member_name=old_assignee),
@@ -1941,6 +2050,49 @@ class TeamTaskManager:
             error_label=f"Task claimed event for {task_id} (to {new_assignee})",
         )
         return TaskOpResult.success()
+
+    @staticmethod
+    def _parse_member_status(status: str | None) -> MemberStatus | None:
+        """Normalize a persisted member status into ``MemberStatus``.
+
+        Accepts the canonical enum value (``shut_down``), a lower-cased value
+        (``BUSY`` → ``busy``), and the enum *name* used by some fixtures /
+        legacy rows (``SHUTDOWN`` → ``MemberStatus.SHUTDOWN``). The last form
+        matters because ``"SHUTDOWN".lower()`` is ``"shutdown"``, which is
+        *not* the value ``"shut_down"``.
+        """
+        if status is None:
+            return None
+        raw = str(status).strip()
+        if not raw:
+            return None
+        for candidate in (raw, raw.lower()):
+            try:
+                return MemberStatus(candidate)
+            except ValueError:
+                pass
+        try:
+            return MemberStatus[raw.upper()]
+        except KeyError:
+            return None
+
+    async def _owner_is_departed(self, member_name: str) -> bool:
+        """Whether ``member_name`` has been released by the leader (shutdown)."""
+        status = await self.db.member.get_member_status(self.team_name, member_name)
+        if not status:
+            # Missing roster row: treat as gone so the task is not left on a ghost.
+            return True
+        member_status = self._parse_member_status(status)
+        if member_status is None:
+            team_logger.warning(
+                "Unrecognized member status %r for %s in team %s; "
+                "treating owner as still on the team (not departed)",
+                status,
+                member_name,
+                self.team_name,
+            )
+            return False
+        return member_status in MEMBER_DEPARTED_STATUSES
 
     async def approve_plan(
         self,

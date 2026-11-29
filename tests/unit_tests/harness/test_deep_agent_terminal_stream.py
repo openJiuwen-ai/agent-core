@@ -14,12 +14,13 @@ import pytest
 import pytest_asyncio
 
 from openjiuwen.core.common.constants.constant import INTERACTION
+from openjiuwen.core.events.builtins.event_types.turn import TURN_START, TurnStartOutput
 from openjiuwen.core.foundation.llm import AssistantMessage
 from openjiuwen.core.foundation.tool import ToolCard
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.session.stream.base import OutputSchema
-from openjiuwen.core.single_agent.rail.base import AgentRail
+from openjiuwen.core.single_agent.rail.base import AgentRail, reset_termination_reason
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.harness.deep_agent import DeepAgent
 from openjiuwen.harness.schema.config import DeepAgentConfig
@@ -153,7 +154,7 @@ async def test_text_only_stream_gets_one_finalized_answer():
 
 
 @pytest.mark.asyncio
-async def test_interrupt_does_not_turn_provisional_text_into_an_answer():
+async def test_interrupt_does_not_turn_provisional_text_into_an_answer(monkeypatch):
     class InterruptInner(AnswerInner):
         async def stream(self, inputs, session=None, stream_modes=None):
             yield OutputSchema(type="llm_output", index=0, payload={"content": "Need approval"})
@@ -162,8 +163,24 @@ async def test_interrupt_does_not_turn_provisional_text_into_an_answer():
     agent = make_agent(InterruptInner())
     rail = FinalizingRail()
     agent.add_rail(rail)
-    chunks = [chunk async for chunk in agent.stream("read")]
+    session = Session(session_id="interrupt-turn")
+    event_types = []
+
+    async def trigger(event, event_session):
+        assert event_session is session
+        event_types.append(event.event_type)
+        assert event.event_type == TURN_START
+        return TurnStartOutput(turn_id=event.event_input.turn_id)
+
+    monkeypatch.setattr(
+        Runner,
+        "get_extension_bus",
+        classmethod(lambda cls: SimpleNamespace(trigger=trigger)),
+    )
+
+    chunks = [chunk async for chunk in agent.stream("read", session=session)]
     assert [chunk.type for chunk in chunks] == ["llm_output", INTERACTION]
+    assert event_types == [TURN_START]
     assert rail.finished
 
 
@@ -342,10 +359,16 @@ async def test_react_emitter_preserves_result_extensions():
     browser = DeepAgent(AgentCard(id="emitter-test")).configure(
         DeepAgentConfig(model=_create_dummy_model(), enable_task_loop=False)
     )
+    reset_termination_reason()  # this test writes outside any invoke
     session = SimpleNamespace(write_stream=AsyncMock())
     result = {"output": "ok", "result_type": "answer", "rail_field": "kept"}
     await browser.react_agent.write_invoke_result_to_stream(result, session)
-    assert session.write_stream.call_args.args[0].payload == result
+    payload = session.write_stream.call_args.args[0].payload
+    # FEAT-127: the written frame always adds a termination reason (here the
+    # result-type mapping for an answer); every other field, including
+    # rail-added extensions, is carried through unchanged.
+    assert payload.pop("termination_reason") == "text_termination"
+    assert payload == result
 
 
 @pytest.mark.asyncio

@@ -6,11 +6,12 @@ import json
 import os
 import shutil
 import threading
+import time
 
 import pytest
 
 from openjiuwen.core.common.exception.errors import BaseError
-from openjiuwen.harness.personal_context import context_graph
+from openjiuwen.harness.personal_context import context_graph, context_pipeline
 from openjiuwen.harness.personal_context.config import PersonalContextConfig
 from openjiuwen.harness.personal_context.context_capacity import maintain_capacity
 from openjiuwen.harness.personal_context.context_usage import (
@@ -31,6 +32,14 @@ def _page(home, relative, text, stamp=100):
     path.write_text(text, encoding="utf-8")
     os.utime(path, (stamp, stamp))
     return path
+
+
+def _commit_without_process_scheduling(manifest, *, deadline, cancelled):
+    """Test deletion semantics with real writes, independent of child scheduling."""
+    from openjiuwen.harness.personal_context._capacity_commit import commit
+
+    assert not cancelled()
+    return commit(json.loads(manifest.read_text(encoding="utf-8")), seconds=max(0, deadline - time.monotonic()))
 
 
 @pytest.mark.parametrize("value", [9, 10001, 50.5, "50", True, None])
@@ -93,7 +102,8 @@ def test_accounting_failure_preserves_read_and_next_read_records_usage(tmp_path,
     assert read_with_usage(tmp_path, "description.md", allowed=lambda: True)["markdown"] == (
         tmp_path / "workspace/context/description.md"
     ).read_bytes().decode("utf-8")
-    assert maintain_capacity(tmp_path, limit_bytes=1000)["removed_count"] == 1
+    result = maintain_capacity(tmp_path, limit_bytes=1000, commit_candidate=_commit_without_process_scheduling)
+    assert result["removed_count"] == 1, result
     assert not page.exists()
 
 
@@ -108,7 +118,8 @@ def test_old_suspension_marker_does_not_affect_read_publication_or_eviction(tmp_
     (candidate / "topic/page.md").write_text("# Updated\n" + "x" * 20000, encoding="utf-8")
     publish_with_usage(tmp_path, candidate, {})
     assert page.read_text(encoding="utf-8").startswith("# Updated")
-    assert maintain_capacity(tmp_path, limit_bytes=1000)["removed_count"] == 1
+    result = maintain_capacity(tmp_path, limit_bytes=1000, commit_candidate=_commit_without_process_scheduling)
+    assert result["removed_count"] == 1, result
     assert not page.exists()
     assert marker.read_text(encoding="utf-8") == "legacy suspension"
 
@@ -185,7 +196,7 @@ def test_valid_ledger_allows_eviction_despite_persistent_usage_save_failure(tmp_
         patcher.setattr(context_usage, "_save_usage", fail)
         patcher.setattr(context_capacity, "_save_usage", fail_after_deletion)
         assert read_with_usage(tmp_path, "recent.md", allowed=lambda: True) == expected
-        result = maintain_capacity(tmp_path, limit_bytes=9000)
+        result = maintain_capacity(tmp_path, limit_bytes=9000, commit_candidate=_commit_without_process_scheduling)
     assert result["status"] == "succeeded" and result["removed_count"] == 1
     assert result["after_bytes"] <= 5400 and recent.exists() and not cold.exists()
     assert saved_after_deletion == [True]
@@ -193,7 +204,8 @@ def test_valid_ledger_allows_eviction_despite_persistent_usage_save_failure(tmp_
     context_pipeline._validate_description_coverage(tmp_path / "workspace/context")
     assert not (tmp_path / "context_usage.suspended").exists()
     assert read_with_usage(tmp_path, "recent.md", allowed=lambda: True) == expected
-    assert maintain_capacity(tmp_path, limit_bytes=1000)["removed_count"] == 1
+    result = maintain_capacity(tmp_path, limit_bytes=1000, commit_candidate=_commit_without_process_scheduling)
+    assert result["removed_count"] == 1, result
     assert not recent.exists()
 
 
@@ -264,13 +276,14 @@ def test_post_eviction_fingerprint_failure_preserves_success_and_next_reclamatio
         return original_pages(path)
 
     monkeypatch.setattr(context_capacity, "_pages", scan)
-    result = maintain_capacity(tmp_path, limit_bytes=9000)
-    assert result["status"] == "succeeded" and result["removed_count"] == 1
+    result = maintain_capacity(tmp_path, limit_bytes=9000, commit_candidate=_commit_without_process_scheduling)
+    assert result["status"] == "succeeded" and result["removed_count"] == 1, result
     assert result["after_bytes"] <= 5400
     assert not (tmp_path / "workspace/context/old.md").exists()
     assert (tmp_path / "workspace/context/new.md").exists()
     assert not (tmp_path / "context_usage.suspended").exists()
-    assert maintain_capacity(tmp_path, limit_bytes=1000)["removed_count"] == 1
+    result = maintain_capacity(tmp_path, limit_bytes=1000, commit_candidate=_commit_without_process_scheduling)
+    assert result["removed_count"] == 1, result
     assert not (tmp_path / "workspace/context/new.md").exists()
 
 
@@ -288,7 +301,8 @@ def test_capacity_publication_failure_is_not_swallowed(tmp_path, monkeypatch):
             maintain_capacity(tmp_path, limit_bytes=1000)
     assert page.exists()
     assert not (tmp_path / "context_usage.suspended").exists()
-    assert maintain_capacity(tmp_path, limit_bytes=1000)["removed_count"] == 1
+    result = maintain_capacity(tmp_path, limit_bytes=1000, commit_candidate=_commit_without_process_scheduling)
+    assert result["removed_count"] == 1, result
 
 
 def test_capacity_candidate_path_safety_rejection_is_not_swallowed(tmp_path, monkeypatch):
@@ -369,8 +383,8 @@ def test_lru_deletes_oldest_unread_and_repairs_links_but_preserves_sources(tmp_p
     cursor.parent.mkdir(exist_ok=True)
     cursor.write_text('{"version": 1}', encoding="utf-8")
     read_with_usage(tmp_path, "old/old.md", allowed=lambda: True)
-    result = maintain_capacity(tmp_path, limit_bytes=13_000)
-    assert result["removed_count"] == 1
+    result = maintain_capacity(tmp_path, limit_bytes=13_000, commit_candidate=_commit_without_process_scheduling)
+    assert result["removed_count"] == 1, result
     assert result["after_bytes"] <= 7_800
     assert old.exists() and recent.exists() and not cold.exists()
     assert not (root / "cold").exists()
@@ -396,9 +410,9 @@ def test_capacity_waits_for_limit_even_when_above_reclaim_target(tmp_path, total
 def test_over_limit_reclaims_to_sixty_percent_then_waits_for_limit_again(tmp_path):
     for number in range(7):
         _page(tmp_path, f"page-{number}.md", f"# Page {number}\n" + "x" * 1700, 100 + number)
-    result = maintain_capacity(tmp_path, limit_bytes=10_000)
+    result = maintain_capacity(tmp_path, limit_bytes=10_000, commit_candidate=_commit_without_process_scheduling)
     assert result["before_bytes"] > 10_000
-    assert 4_000 < result["after_bytes"] <= 6_000
+    assert 4_000 < result["after_bytes"] <= 6_000, result
     assert result["removed_count"] == 4 and result["oversized_count"] == 0
     root = tmp_path / "workspace/context"
     assert all(not (root / f"page-{number}.md").exists() for number in range(4))
@@ -413,7 +427,8 @@ def test_over_limit_reclaims_to_sixty_percent_then_waits_for_limit_again(tmp_pat
 def test_page_below_limit_but_above_target_uses_lru_reason(tmp_path):
     _page(tmp_path, "old.md", "# Old\n" + "a" * 3000, 100)
     _page(tmp_path, "new.md", "# New\n" + "b" * 7000, 200)
-    result = maintain_capacity(tmp_path, limit_bytes=10_000)
+    result = maintain_capacity(tmp_path, limit_bytes=10_000, commit_candidate=_commit_without_process_scheduling)
+    assert result["status"] == "succeeded", result
     assert result["after_bytes"] <= 6000
     assert result["removed_count"] == 2 and result["oversized_count"] == 0
     assert _load_usage(tmp_path)["pages"]["new.md"]["removal_reason"] == "least_recently_used"
@@ -423,7 +438,7 @@ def test_oversized_removal_still_reclaims_to_sixty_percent(tmp_path):
     old = _page(tmp_path, "old.md", "# Old\n" + "a" * 4000, 100)
     recent = _page(tmp_path, "recent.md", "# Recent\n" + "b" * 4500, 200)
     huge = _page(tmp_path, "huge.md", "# Huge\n" + "c" * 12000, 300)
-    result = maintain_capacity(tmp_path, limit_bytes=10_000)
+    result = maintain_capacity(tmp_path, limit_bytes=10_000, commit_candidate=_commit_without_process_scheduling)
     assert result["removed_count"] == 2 and result["oversized_count"] == 1
     assert result["after_bytes"] <= 6000
     assert recent.exists() and not old.exists() and not huge.exists()
@@ -456,7 +471,8 @@ def test_navigation_above_reclaim_target_does_not_clear_bodies(tmp_path):
 def test_oversized_singleton_does_not_evict_fitting_older_knowledge(tmp_path):
     old = _page(tmp_path, "old/old.md", "# Old\n" + "a" * 4000, 100)
     huge = _page(tmp_path, "huge/page.md", "# Huge\n" + "x" * 12000, 200)
-    result = maintain_capacity(tmp_path, limit_bytes=10_000)
+    result = maintain_capacity(tmp_path, limit_bytes=10_000, commit_candidate=_commit_without_process_scheduling)
+    assert result["status"] == "succeeded", result
     assert old.exists() and not huge.exists()
     assert result["removed_count"] == result["oversized_count"] == 1
     assert result["after_bytes"] <= 10_000
@@ -465,7 +481,8 @@ def test_oversized_singleton_does_not_evict_fitting_older_knowledge(tmp_path):
 def test_singleton_uses_body_size_without_exact_navigation_measurement(tmp_path):
     old = _page(tmp_path, "old/page.md", "# Old\n" + "a" * 1000, 100)
     huge = _page(tmp_path, "new/page.md", "# Huge\n" + "b" * 9500, 200)
-    result = maintain_capacity(tmp_path, limit_bytes=10_000)
+    result = maintain_capacity(tmp_path, limit_bytes=10_000, commit_candidate=_commit_without_process_scheduling)
+    assert result["status"] == "succeeded", result
     assert result["oversized_count"] == 0
     assert not old.exists() and not huge.exists()
     assert _load_usage(tmp_path)["pages"]["new/page.md"]["removal_reason"] == "least_recently_used"
@@ -474,7 +491,8 @@ def test_singleton_uses_body_size_without_exact_navigation_measurement(tmp_path)
 def test_deep_navigation_does_not_require_single_page_candidate_trees(tmp_path):
     old = _page(tmp_path, "old.md", "# Old\n" + "a" * 4000, 100)
     huge = _page(tmp_path, "/".join([f"d{i}" for i in range(12)]) + "/page.md", "# New\n" + "b" * 6000, 200)
-    result = maintain_capacity(tmp_path, limit_bytes=10_000)
+    result = maintain_capacity(tmp_path, limit_bytes=10_000, commit_candidate=_commit_without_process_scheduling)
+    assert result["status"] == "succeeded", result
     assert result["oversized_count"] == 0
     assert not old.exists() and not huge.exists()
 
@@ -502,10 +520,14 @@ def test_ledger_damage_recovers_but_disk_read_error_skips_only_current_deletion(
             with pytest.raises(OSError):
                 maintain_capacity(tmp_path, limit_bytes=1000)
         else:
-            assert maintain_capacity(tmp_path, limit_bytes=1000)["removed_count"] == 1
+            assert maintain_capacity(
+                tmp_path, limit_bytes=1000, commit_candidate=_commit_without_process_scheduling,
+            )["removed_count"] == 1
     if failure == "read":
         assert page.exists() and ledger.read_text(encoding="utf-8") == invalid
-        assert maintain_capacity(tmp_path, limit_bytes=1000)["removed_count"] == 1
+        assert maintain_capacity(
+            tmp_path, limit_bytes=1000, commit_candidate=_commit_without_process_scheduling,
+        )["removed_count"] == 1
     records = _load_usage(tmp_path)["pages"]
     assert records["topic/page.md"]["present"] is False
     assert not (tmp_path / "context_usage.suspended").exists()
@@ -536,7 +558,8 @@ async def test_busy_usage_ledger_skips_only_current_maintenance(tmp_path):
         result = await asyncio.wait_for(worker, 2)
         assert result["reason"] == "usage_busy" and result["removed_count"] == 0
         assert (tmp_path / "workspace/context/a/page.md").exists()
-    assert maintain_capacity(tmp_path, limit_bytes=8000)["removed_count"] > 0
+    result = maintain_capacity(tmp_path, limit_bytes=8000, commit_candidate=_commit_without_process_scheduling)
+    assert result["removed_count"] > 0, result
     assert not (tmp_path / "workspace/context/a/page.md").exists()
 
 
@@ -548,14 +571,15 @@ async def test_capacity_preparation_allows_reads_and_preserves_newly_used_candid
     _page(tmp_path, "b.md", "# B\n" + "b" * 2000, 200)
     preparing = threading.Event()
     proceed = threading.Event()
-    original_copy = context_capacity._copy_tree
+    original_prepare = context_capacity._prepare_capacity_candidate
 
-    def copy(source, destination):
-        original_copy(source, destination)
+    def prepare(*args):
+        prepared = original_prepare(*args)
         preparing.set()
         assert proceed.wait(5)
+        return prepared
 
-    monkeypatch.setattr(context_capacity, "_copy_tree", copy)
+    monkeypatch.setattr(context_capacity, "_prepare_capacity_candidate", prepare)
     worker = asyncio.create_task(asyncio.to_thread(maintain_capacity, tmp_path, limit_bytes=8000))
     try:
         assert await asyncio.to_thread(preparing.wait, 5)
@@ -578,22 +602,22 @@ def test_capacity_batch_repairs_navigation_once_and_reports_actual_size(tmp_path
         _page(tmp_path, f"page-{number}.md", f"# Page {number}\n" + "x" * 4000, 100 + number)
     render_calls = []
     size_calls = []
-    original_render = context_capacity._render_context_navigation
+    original_prepare = context_capacity._prepare_capacity_candidate
     original_sizes = context_capacity._markdown_sizes
 
-    def render(root):
-        render_calls.append(root)
-        return original_render(root)
+    def prepare(*args):
+        render_calls.append(args[0])
+        return original_prepare(*args)
 
     def sizes(root):
         size_calls.append(root)
         return original_sizes(root)
 
-    monkeypatch.setattr(context_capacity, "_render_context_navigation", render)
+    monkeypatch.setattr(context_capacity, "_prepare_capacity_candidate", prepare)
     monkeypatch.setattr(context_capacity, "_markdown_sizes", sizes)
-    result = maintain_capacity(tmp_path, limit_bytes=125_000)
-    assert result["removed_count"] > 1
-    assert len(render_calls) == 1 and len(size_calls) == 3
+    result = maintain_capacity(tmp_path, limit_bytes=125_000, commit_candidate=_commit_without_process_scheduling)
+    assert result["removed_count"] > 1, result
+    assert len(render_calls) == 1 and len(size_calls) == 1
     assert result["after_bytes"] == sum(original_sizes(tmp_path / "workspace/context").values())
     assert not hasattr(context_capacity, "_single_page_size")
 
@@ -606,7 +630,7 @@ def test_capacity_recreates_missing_navigation_while_preserving_retained_body(tm
     hot = _page(tmp_path, "hot/keep.md", "# Keep\n" + "b" * 5000, 200)
     root = tmp_path / "workspace/context"
     (root / missing).unlink()
-    result = maintain_capacity(tmp_path, limit_bytes=10_000)
+    result = maintain_capacity(tmp_path, limit_bytes=10_000, commit_candidate=_commit_without_process_scheduling)
     assert result["status"] == "succeeded" and result["removed_count"] == 1
     assert not old.exists() and hot.read_text(encoding="utf-8") == "# Keep\n" + "b" * 5000
     assert (root / missing).is_file()
@@ -614,18 +638,94 @@ def test_capacity_recreates_missing_navigation_while_preserving_retained_body(tm
     _validate_description_coverage(root)
 
 
+def test_sparse_capacity_candidate_changes_only_navigation_and_backlinks(tmp_path):
+    from openjiuwen.harness.personal_context import context_capacity
+
+    old = _page(tmp_path, "cold/old.md", "# Old\n" + "a" * 7000, 100)
+    keep = _page(tmp_path, "hot/keep.md", "# Keep\n" + "b" * 4000 +
+                 "\n[Old](../cold/old.md?query=1#anchor) [Topic](../cold/description.md)\n"
+                 "`[Example](../cold/old.md)`\n", 200)
+    untouched = _page(tmp_path, "hot/untouched.md", "# Untouched\nkeep exactly\n", 300)
+    untouched_before = untouched.read_bytes()
+    read_with_usage(tmp_path, "hot/keep.md", allowed=lambda: True)
+    record_before = dict(_load_usage(tmp_path)["pages"]["hot/keep.md"])
+    inspected = []
+
+    def inspect_and_commit(manifest, **kwargs):
+        plan = json.loads(manifest.read_text(encoding="utf-8"))
+        from pathlib import Path
+        candidate = Path(plan["candidate"])
+        assert not (candidate / "hot/untouched.md").exists()
+        assert not (candidate / "cold/old.md").exists()
+        assert (candidate / "hot/keep.md").exists()
+        assert set(plan["remove"]) == {"cold/old.md", "cold/description.md"}
+        inspected.append(True)
+        return _commit_without_process_scheduling(manifest, **kwargs)
+
+    result = maintain_capacity(tmp_path, limit_bytes=10_000, commit_candidate=inspect_and_commit)
+    assert inspected and result["removed_count"] == 1 and result["after_bytes"] <= 6000
+    assert not old.exists() and untouched.read_bytes() == untouched_before
+    assert "[Topic]" not in keep.read_text(encoding="utf-8")
+    assert "[Old]" not in keep.read_text(encoding="utf-8")
+    assert "`[Example](../cold/old.md)`" in keep.read_text(encoding="utf-8")
+    record_after = _load_usage(tmp_path)["pages"]["hot/keep.md"]
+    assert record_after["fingerprint"] != record_before["fingerprint"]
+    for stamp in ("created_at", "updated_at", "last_read_at"):
+        assert record_after[stamp] == record_before[stamp]
+    context_pipeline._validate_description_coverage(tmp_path / "workspace/context")
+    assert result["after_bytes"] == sum(context_capacity._markdown_sizes(tmp_path / "workspace/context").values())
+
+
+def test_sparse_capacity_keeps_topic_with_non_markdown_files(tmp_path):
+    from openjiuwen.harness.personal_context import context_capacity
+
+    page = _page(tmp_path, "topic/old.md", "# Old\n" + "x" * 7000)
+    unrelated = page.parent / "attachment.bin"
+    unrelated.write_bytes(b"not capacity-managed")
+    result = maintain_capacity(tmp_path, limit_bytes=1000, commit_candidate=_commit_without_process_scheduling)
+    assert result["removed_count"] == 1 and not page.exists()
+    assert unrelated.read_bytes() == b"not capacity-managed"
+    assert (page.parent / "description.md").is_file()
+    context_pipeline._validate_description_coverage(tmp_path / "workspace/context")
+
+
+def test_sparse_capacity_rejects_noncanonical_navigation(tmp_path):
+    page = _page(tmp_path, "old.md", "# Old\n" + "x" * 7000)
+    root = tmp_path / "workspace/context"
+    (root / "description.md").rename(root / "Description.md")
+    with pytest.raises(BaseError, match="canonical lowercase"):
+        maintain_capacity(tmp_path, limit_bytes=1000, commit_candidate=_commit_without_process_scheduling)
+    assert page.exists()
+
+
+def test_sparse_capacity_retires_empty_topics_even_without_description(tmp_path):
+    from openjiuwen.harness.personal_context import context_capacity
+
+    old = _page(tmp_path, "cold/nested/old.md", "# Old\n" + "x" * 7000)
+    (old.parent / "description.md").unlink()
+    (old.parent.parent / "description.md").unlink()
+    root = tmp_path / "workspace/context"
+    (root / "already-empty").mkdir()
+    result = maintain_capacity(tmp_path, limit_bytes=1000, commit_candidate=_commit_without_process_scheduling)
+    assert result["removed_count"] == 1
+    assert not (root / "cold").exists() and not (root / "already-empty").exists()
+    context_pipeline._validate_description_coverage(root)
+    assert result["after_bytes"] == sum(context_capacity._markdown_sizes(root).values())
+
+
 def test_capacity_final_usage_lock_contention_keeps_published_tree(tmp_path, monkeypatch):
     from openjiuwen.harness.personal_context import context_capacity
 
     page = _page(tmp_path, "page.md", "# Page\n" + "x" * 20000)
     held = usage_lock(tmp_path)
-    repair = context_capacity._repair_navigation
+    prepare = context_capacity._prepare_capacity_candidate
 
-    def repair_and_hold(root, removed):
-        repair(root, removed)
+    def prepare_and_hold(*args):
+        prepared = prepare(*args)
         held.acquire(timeout=0)
+        return prepared
 
-    monkeypatch.setattr(context_capacity, "_repair_navigation", repair_and_hold)
+    monkeypatch.setattr(context_capacity, "_prepare_capacity_candidate", prepare_and_hold)
     try:
         result = maintain_capacity(tmp_path, limit_bytes=1000)
     finally:
@@ -710,8 +810,16 @@ async def test_fast_empty_collection_defers_expensive_reclaim_and_keeps_progress
 
 @pytest.mark.asyncio
 async def test_usage_save_failure_keeps_completed_collection_and_cursor(tmp_path, monkeypatch):
-    from openjiuwen.harness.personal_context import PersonalContext, context_usage
+    from openjiuwen.harness.personal_context import PersonalContext, context_capacity, context_usage
     from tests.unit_tests.harness.personal_context.capacity_worker_helpers import ready_worker
+
+    run_maintenance = context_capacity.run_capacity_maintenance
+
+    async def run_with_fixed_budget(home, *, limit_bytes, timeout, cancelled):
+        # Isolate the usage-save regression from the duration of the tiny collection.
+        return await run_maintenance(home, limit_bytes=limit_bytes, timeout=2.0, cancelled=cancelled)
+
+    monkeypatch.setattr(context_capacity, "run_capacity_maintenance", run_with_fixed_budget)
 
     home = tmp_path / "home"
     source = tmp_path / "source"
@@ -737,12 +845,7 @@ async def test_usage_save_failure_keeps_completed_collection_and_cursor(tmp_path
         await core._manual_fetch_tasks["notes"]
         record = (await core.get_fetch_run_status("notes"))["runs"][0]
         assert record["run_state"] == "succeeded" and record["created_node_count"] > 0
-        # Capacity is optional after collect. A deferred time_budget skip must
-        # not roll back published pages or the cursor (this test breaks saves).
-        cap = record["capacity_maintenance"]
-        assert cap["status"] == "succeeded" or (
-            cap["status"] == "failed" and cap.get("reason") == "time_budget"
-        )
+        assert record["capacity_maintenance"]["status"] == "succeeded"
         assert core._read_cursor("notes") is not None
         assert any("Accounting failure" in page.read_text(encoding="utf-8")
                    for page in (home / "workspace/context").rglob("*.md"))
@@ -782,7 +885,8 @@ async def test_maintenance_failure_does_not_rollback_committed_cursor(tmp_path, 
 
 
 @pytest.mark.asyncio
-async def test_eviction_keeps_cursor_but_source_update_can_publish_again(tmp_path):
+@pytest.mark.parametrize("commit_candidate", [None, _commit_without_process_scheduling], ids=["optional", "completed"])
+async def test_eviction_keeps_cursor_but_source_update_can_publish_again(tmp_path, commit_candidate):
     from openjiuwen.harness.personal_context import PersonalContext
 
     source = tmp_path / "source"
@@ -808,16 +912,29 @@ async def test_eviction_keeps_cursor_but_source_update_can_publish_again(tmp_pat
         first = await collect()
         assert first["run_state"] == "succeeded" and first["created_node_count"] > 0
         cursor = core._read_cursor("notes")
-        removed = maintain_capacity(home, limit_bytes=1000)
-        assert removed["removed_count"] > 0
+        assert cursor
+        root = home / "workspace/context"
+        published = [
+            page for page in context_pipeline._context_ordinary_pages(root)
+            if "useful facts" in page.read_text(encoding="utf-8")
+        ]
+        assert published
+        result = maintain_capacity(home, limit_bytes=1000, commit_candidate=commit_candidate)
+        removed = [page for page in published if not page.exists()]
+        if commit_candidate is not None:
+            assert result["status"] == "succeeded" and result["removed_count"] > 0, result
+            assert removed
         assert core._read_cursor("notes") == cursor
         second = await collect()
-        assert second["no_new_content"] is True
-        assert second["created_node_count"] == 0
+        assert second["run_state"] == "succeeded" and second["no_new_content"] is True
+        assert second["completed_items"] == second["created_node_count"] == 0
+        assert all(not page.exists() for page in removed)
         original.write_text("# Knowledge\nNew version contains new facts", encoding="utf-8")
         third = await collect()
-        assert third["run_state"] == "succeeded" and third["created_node_count"] > 0
-        assert any("New version" in page.read_text(encoding="utf-8") for page in (home / "workspace/context").rglob("*.md"))
+        assert third["run_state"] == "succeeded" and third["completed_items"] > 0
+        assert any(
+            "New version" in page.read_text(encoding="utf-8") for page in context_pipeline._context_ordinary_pages(root)
+        )
     finally:
         await core.deactivate_runtime()
         core.shutdown()
