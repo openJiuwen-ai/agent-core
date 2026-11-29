@@ -31,7 +31,9 @@ pip install -U openjiuwen
 
 ### 样例
 
-让我们创建一个简单的WorkflowAgent，调用工作流生成一段文本:
+#### WorkflowAgent
+
+创建一个简单的 WorkflowAgent，调用工作流生成一段文本：
 
 ```python
 import os
@@ -138,6 +140,81 @@ asyncio.run(main())
 WorkflowAgent output result >>> 工作流输出文本: 冰箱罢工了，因为它觉得生活太冷了。
 ```
 
+#### ReActAgent
+
+创建一个最小可运行的 ReActAgent：注册一个本地加法工具，让模型按「思考 → 行动 → 观察」完成计算：
+
+```python
+import os
+import asyncio
+
+from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
+from openjiuwen.core.runner import Runner
+from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
+
+# TODO：请提供用户的大模型配置信息
+os.environ.setdefault("API_BASE", "your_api_base")
+os.environ.setdefault("API_KEY", "your_api_key")
+os.environ.setdefault("MODEL_PROVIDER", "your_provider")
+os.environ.setdefault("MODEL_NAME", "your_model_name")
+os.environ.setdefault("LLM_SSL_VERIFY", "false")
+
+# 注册本地工具：加法
+add_tool = LocalFunction(
+    card=ToolCard(
+        id="add",
+        name="add",
+        description="加法运算，计算两个数的和",
+        input_params={
+            "type": "object",
+            "properties": {
+                "a": {"type": "number", "description": "第一个加数"},
+                "b": {"type": "number", "description": "第二个加数"},
+            },
+            "required": ["a", "b"],
+        },
+    ),
+    func=lambda a, b: a + b,
+)
+Runner.resource_mgr.add_tool(add_tool)
+
+# 配置并创建 ReActAgent
+agent = ReActAgent(card=AgentCard(id="hello_react_agent", name="hello_react", description="最小 ReAct 示例"))
+config = (
+    ReActAgentConfig()
+    .configure_model_client(
+        provider=os.getenv("MODEL_PROVIDER"),
+        api_key=os.getenv("API_KEY"),
+        api_base=os.getenv("API_BASE"),
+        model_name=os.getenv("MODEL_NAME"),
+        verify_ssl=os.getenv("LLM_SSL_VERIFY", "false").lower() == "true",
+    )
+    .configure_prompt_template([
+        {"role": "system", "content": "你是一个AI助手。需要计算时请调用 add 工具，再根据工具结果回答。"},
+    ])
+    .configure_max_iterations(5)
+)
+agent.configure(config)
+agent.ability_manager.add(add_tool.card)
+
+
+async def main():
+    result = await Runner.run_agent(agent, {"query": "请用 add 工具计算 123 + 456"})
+    print(f"ReActAgent output result >>> {result.get('output')}")
+
+asyncio.run(main())
+```
+
+**预期输出：**
+```
+ReActAgent output result >>> 123 + 456 = 579
+```
+
+#### 如何选用 ReActAgent 与 WorkflowAgent
+
+- 需要多轮推理、动态决策和工具调用时，优先使用 **ReActAgent**。
+- 任务步骤固定、需严格按预设流程执行时，优先使用 **WorkflowAgent**。
+
 
 ## 架构设计
 
@@ -155,6 +232,8 @@ WorkflowAgent output result >>> 工作流输出文本: 冰箱罢工了，因为�
 
 - ReActAgent：遵循ReAct（Reasoning + Action）规划范式，以**思考→行动→观察**的循环迭代完成任务。凭借强大的多轮推理与自我修正能力，具备动态决策和环境适应特性，适用于需复杂推理、策略调整的多样化场景。
 - WorkflowAgent：专注多步骤任务导向的流程自动化，严格按照用户预定义流程高效执行复杂任务，也能够随着用户意图的变更灵活切换任务。其侧重于基于预设流程实现任务的规范化与高效化执行，适用于任务结构清晰、可拆解为多步骤的场景。
+
+选用建议：需要多轮推理、动态决策和工具调用时用 ReActAgent；多步骤流程固定、需严格按预设流程执行时用 WorkflowAgent。快速开始样例见上文。
 
 ### **高性能执行引擎**
 
