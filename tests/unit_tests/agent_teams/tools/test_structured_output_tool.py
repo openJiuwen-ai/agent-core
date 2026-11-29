@@ -54,6 +54,48 @@ def test_invoke_captures_arguments():
     assert tool.captured == {"answer": "42"}
 
 
+@pytest.mark.parametrize("value, expected", [([1, 2], [1, 2]), ("[1, 2]", [1, 2]), ("[]", [])])
+def test_invoke_captures_array_fields(value, expected):
+    schema = {
+        "type": "object",
+        "properties": {
+            "values": {"type": "array", "items": {"type": "integer"}},
+            "note": {"anyOf": [{"type": "string"}, {"type": "array"}]},
+            "other": True,
+        },
+        "required": ["values"],
+    }
+    tool = StructuredOutputTool(schema)
+    inputs = {"values": value, "note": "[3]", "other": "[4]"}
+
+    out = asyncio.run(tool.invoke(inputs))
+
+    assert out.success is True
+    assert tool.called is True
+    assert tool.captured == {"values": expected, "note": "[3]", "other": "[4]"}
+    assert inputs == {"values": value, "note": "[3]", "other": "[4]"}
+
+
+@pytest.mark.parametrize(
+    "value, path",
+    [("[", ["values"]), ('{"a": 1}', ["values"]), ("[NaN]", ["values"]), ('["bad"]', ["values", 0])],
+)
+def test_invoke_still_rejects_invalid_array_fields(value, path):
+    schema = {
+        "type": "object",
+        "properties": {"values": {"type": "array", "items": {"type": "integer"}}},
+        "required": ["values"],
+    }
+    tool = StructuredOutputTool(schema)
+
+    with pytest.raises(jsonschema.ValidationError) as error:
+        asyncio.run(tool.invoke({"values": value}))
+
+    assert list(error.value.path) == path
+    assert tool.called is False
+    assert tool.captured is None
+
+
 def test_invoke_raises_on_schema_violation():
     """A schema-violating submission raises instead of being acknowledged.
 

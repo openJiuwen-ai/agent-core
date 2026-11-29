@@ -18,6 +18,7 @@ single-use and lives on the instance.
 """
 from __future__ import annotations
 
+import json
 from typing import Any, AsyncIterator
 
 import jsonschema
@@ -45,6 +46,25 @@ _DEFAULT_SCHEMA: dict[str, Any] = {
     "properties": {"result": {"type": "string", "description": "The final result."}},
     "required": ["result"],
 }
+
+
+def _reject_non_json_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
+def _decode_array_fields(inputs: dict[str, Any], properties: dict[str, Any]) -> dict[str, list[Any]]:
+    arrays: dict[str, list[Any]] = {}
+    for name, definition in properties.items():
+        value = inputs.get(name)
+        if not isinstance(definition, dict) or definition.get("type") != "array" or not isinstance(value, str):
+            continue
+        try:
+            decoded = json.loads(value, parse_constant=_reject_non_json_constant)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(decoded, list):
+            arrays[name] = decoded
+    return arrays
 
 
 class StructuredOutputTool(Tool):
@@ -95,12 +115,24 @@ class StructuredOutputTool(Tool):
     async def invoke(self, inputs: dict[str, Any], **kwargs: Any) -> ToolOutput:
         """Validate the submission against the schema, then capture it.
 
+        If validation fails, try decoding JSON strings in top-level properties
+        explicitly typed as arrays, then validate the result against the schema.
         A schema violation raises ``jsonschema.ValidationError`` instead of
         acknowledging: the failed call leaves ``captured``/``called`` unset and
         the error tool_message flows back to the model, which can correct and
         resubmit within the same turn.
         """
-        jsonschema.validate(inputs, self.card.input_params)
+        schema = self.card.input_params
+        try:
+            jsonschema.validate(inputs, schema)
+        except jsonschema.ValidationError:
+            if not isinstance(inputs, dict):
+                raise
+            arrays = _decode_array_fields(inputs, schema.get("properties", {}))
+            if not arrays:
+                raise
+            inputs = {**inputs, **arrays}
+            jsonschema.validate(inputs, schema)
         self.captured = inputs
         self.called = True
         return ToolOutput(success=True, data={"accepted": True})
