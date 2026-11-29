@@ -51,6 +51,9 @@ os.environ.setdefault("API_BASE", "your_api_base")
 os.environ.setdefault("API_KEY", "your_api_key")
 os.environ.setdefault("MODEL_PROVIDER", "your_provider")
 os.environ.setdefault("MODEL_NAME", "your_model_name")
+# Enable certificate verification by default. Only set to "false" temporarily
+# for local debugging with self-signed certificates (disabling verification
+# skips peer identity checks and risks MITM / credential leakage).
 os.environ.setdefault("LLM_SSL_VERIFY", "true")
 
 # Create LLM configuration object
@@ -58,7 +61,7 @@ model_client_config = ModelClientConfig(
     client_provider=os.getenv("MODEL_PROVIDER"),
     api_key=os.getenv("API_KEY"),
     api_base=os.getenv("API_BASE"),
-    verify_ssl=os.getenv("LLM_SSL_VERIFY").lower() == "true"
+    verify_ssl=os.getenv("LLM_SSL_VERIFY", "true").lower() == "true"
 )
 model_config = ModelRequestConfig(
     model=os.getenv("MODEL_NAME")
@@ -157,7 +160,10 @@ os.environ.setdefault("API_BASE", "your_api_base")
 os.environ.setdefault("API_KEY", "your_api_key")
 os.environ.setdefault("MODEL_PROVIDER", "your_provider")
 os.environ.setdefault("MODEL_NAME", "your_model_name")
-os.environ.setdefault("LLM_SSL_VERIFY", "false")
+# Enable certificate verification by default. Only set to "false" temporarily
+# for local debugging with self-signed certificates (disabling verification
+# skips peer identity checks and risks MITM / credential leakage).
+os.environ.setdefault("LLM_SSL_VERIFY", "true")
 
 # Register a local add tool
 add_tool = LocalFunction(
@@ -187,7 +193,7 @@ config = (
         api_key=os.getenv("API_KEY"),
         api_base=os.getenv("API_BASE"),
         model_name=os.getenv("MODEL_NAME"),
-        verify_ssl=os.getenv("LLM_SSL_VERIFY", "false").lower() == "true",
+        verify_ssl=os.getenv("LLM_SSL_VERIFY", "true").lower() == "true",
     )
     .configure_prompt_template([
         {"role": "system", "content": "You are an AI assistant. Call the add tool for calculations, then answer from the tool result."},

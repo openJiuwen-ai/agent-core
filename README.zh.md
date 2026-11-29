@@ -51,6 +51,8 @@ os.environ.setdefault("API_BASE", "your_api_base")
 os.environ.setdefault("API_KEY", "your_api_key")
 os.environ.setdefault("MODEL_PROVIDER", "your_provider")
 os.environ.setdefault("MODEL_NAME", "your_model_name")
+# 默认开启证书校验。仅在本地使用自签证书调试时可临时设为 "false"
+# （关闭后无法验证对端身份，存在中间人攻击与密钥泄露风险）。
 os.environ.setdefault("LLM_SSL_VERIFY", "true")
 
 # 创建大模型配置对象
@@ -58,7 +60,7 @@ model_client_config = ModelClientConfig(
     client_provider=os.getenv("MODEL_PROVIDER"),
     api_key=os.getenv("API_KEY"),
     api_base=os.getenv("API_BASE"),
-    verify_ssl=os.getenv("LLM_SSL_VERIFY").lower() == "true"
+    verify_ssl=os.getenv("LLM_SSL_VERIFY", "true").lower() == "true"
 )
 model_config = ModelRequestConfig(
     model=os.getenv("MODEL_NAME")
@@ -157,7 +159,9 @@ os.environ.setdefault("API_BASE", "your_api_base")
 os.environ.setdefault("API_KEY", "your_api_key")
 os.environ.setdefault("MODEL_PROVIDER", "your_provider")
 os.environ.setdefault("MODEL_NAME", "your_model_name")
-os.environ.setdefault("LLM_SSL_VERIFY", "false")
+# 默认开启证书校验。仅在本地使用自签证书调试时可临时设为 "false"
+# （关闭后无法验证对端身份，存在中间人攻击与密钥泄露风险）。
+os.environ.setdefault("LLM_SSL_VERIFY", "true")
 
 # 注册本地工具：加法
 add_tool = LocalFunction(
@@ -187,7 +191,7 @@ config = (
         api_key=os.getenv("API_KEY"),
         api_base=os.getenv("API_BASE"),
         model_name=os.getenv("MODEL_NAME"),
-        verify_ssl=os.getenv("LLM_SSL_VERIFY", "false").lower() == "true",
+        verify_ssl=os.getenv("LLM_SSL_VERIFY", "true").lower() == "true",
     )
     .configure_prompt_template([
         {"role": "system", "content": "你是一个AI助手。需要计算时请调用 add 工具，再根据工具结果回答。"},
