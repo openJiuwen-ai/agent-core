@@ -254,10 +254,12 @@ async def _probe_and_cache(llm, key: tuple[str, str]) -> None:
 async def _invoke_probe(llm, *, extra_body: Optional[dict]):
     """Send the probe request, optionally carrying reasoning-off switches.
 
-    The request sets no sampling parameter. Naming one color does not need
-    one, and some models refuse any ``temperature`` with HTTP 400. Such a
+    The probe passes no ``temperature`` of its own. Naming one color does not
+    need one, and some models refuse any ``temperature`` with HTTP 400. Such a
     refusal is not an image rejection, so the verdict would stay unknown and
-    the model would be probed again by every agent that starts.
+    the model would be probed again by every agent that starts. A
+    ``temperature`` set in the model's configuration still applies, as the
+    model client adds it to every request.
     """
     kwargs = {"extra_body": extra_body} if extra_body else {}
     with LlmObservationSuppression():
