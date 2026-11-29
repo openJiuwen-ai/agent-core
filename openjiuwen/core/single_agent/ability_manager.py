@@ -703,6 +703,13 @@ class AbilityManager:
             ),
         )
 
+    def _format_available_tools_for_error(self) -> str:
+        """Format registered tool names so the model can recover from a hallucinated call."""
+        names = sorted(self._tools)
+        if not names:
+            return "(none)"
+        return ", ".join(names)
+
     @staticmethod
     def _resolve_call_timeout(
             tool_card: Optional[ToolCard],
@@ -2121,9 +2128,13 @@ class AbilityManager:
             from openjiuwen.core.runner import Runner
             tool = Runner.resource_mgr.get_tool(tool_id=tool_name, tag=tag, session=session)
             if not tool:
+                # Include the available tool list in the model-facing ToolMessage
+                # so ReAct can correct a hallucinated tool name.
+                available = self._format_available_tools_for_error()
                 raise self._build_execution_error(
                     tool_call,
-                    f"Ability not found in resource_mgr: {tool_name}",
+                    f"Ability not found in resource_mgr: {tool_name}. "
+                    f"Available tools: {available}",
                 )
             # Use the same card policy and input-aware budget as registered tools.
             call_timeout = self._resolve_call_timeout(tool.card)
