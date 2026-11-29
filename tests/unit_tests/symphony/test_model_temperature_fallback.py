@@ -21,7 +21,7 @@ from openjiuwen.core.foundation.llm import (
 from openjiuwen.core.foundation.llm.request_context import disabled_thinking_fallback_scope
 from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
 from openjiuwen.symphony import CapabilityDescriptor, FingerprintService, OrchestrationService, SourceSnapshot
-from openjiuwen.symphony.shared.fingerprint.settings import FingerprintSettings
+from openjiuwen.symphony.config import FingerprintExtractionConfig, FingerprintPolicyConfig
 
 
 _TEMPERATURE_ERROR = "invalid temperature: only 1 is allowed for this model"
@@ -115,7 +115,7 @@ async def make_model(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route, sends_temperature", [
-    ("chat", True), ("responses", True), ("responses_account", True), ("messages", True), ("responses", False),
+    ("chat", True), ("responses", True), ("responses_account", True), ("messages", True), ("responses_account", False),
 ])
 async def test_graph_build_uses_model_defaults_after_temperature_rejection(
         tmp_path, make_model, route, sends_temperature,
@@ -134,7 +134,7 @@ async def test_graph_build_uses_model_defaults_after_temperature_rejection(
     model = make_model(route, respond, temperature=1.0, extra_body=extra_body)
     fingerprints = FingerprintService(
         _Inventory(), tmp_path / "fingerprints", llm=model,
-        settings=FingerprintSettings(enable_llm_extraction=True),
+        config=FingerprintPolicyConfig(extraction=FingerprintExtractionConfig(llm_enabled=True)),
     )
     graph = OrchestrationService(
         graph_artifact_root=tmp_path / "graph", capability_provider=[], model=model, fingerprint_service=fingerprints,
@@ -217,10 +217,16 @@ async def test_temperature_cache_is_scoped_to_the_model_value_and_thinking(make_
         await model.invoke("extract", temperature=1, extra_body=disabled, **sampling)
         await model.invoke("extract", temperature=0, **sampling)
         await model.invoke("extract", temperature=0, extra_body=disabled, model="another-model", **sampling)
-    with pytest.raises(BaseError, match="does not support custom sampling"):
+    if route == "responses":
+        # The API-key Responses client also retries outside the scope, so it reuses the remembered rejection.
         await model.invoke("extract", temperature=0, extra_body=disabled, **sampling)
+        last_temperature = None
+    else:
+        with pytest.raises(BaseError, match="does not support custom sampling"):
+            await model.invoke("extract", temperature=0, extra_body=disabled, **sampling)
+        last_temperature = 0
 
-    assert temperatures == [0, None, None, 1, 0, 0, 0]
+    assert temperatures == [0, None, None, 1, 0, 0, last_temperature]
 
 
 @pytest.mark.asyncio

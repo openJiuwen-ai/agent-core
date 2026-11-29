@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 from types import SimpleNamespace
 from typing import Any
@@ -22,6 +23,7 @@ from openjiuwen.agent_teams.external.member_runtime import (
     _bind_harness_trajectory_recorder,
 )
 from openjiuwen.agent_teams.agent.team_agent import team_member_execution_subject
+from openjiuwen.core.sys_operation.execution_environment import ExecutionEnvironment
 from openjiuwen.extensions.observability.semconv import AT_MEMBER_NAME, AT_TEAM_NAME
 from openjiuwen.harness_protocol import (
     AbortMode,
@@ -1339,3 +1341,168 @@ async def test_a_failed_send_gives_the_notice_back() -> None:
     await runtime.stop()
 
     assert tracker.released == 1 and not tracker.claimed
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_pause_ends_the_turn_gracefully_when_the_provider_cannot_pause() -> None:
+    harness = _FakeHarness(
+        capabilities=frozenset({HarnessCapability.GRACEFUL_ABORT}),
+        state=HarnessState.RUNNING,
+    )
+    runtime = ExternalHarnessMemberRuntime(harness=harness, context=_context())
+
+    await runtime.pause()
+
+    assert harness.abort_calls == [AbortMode.GRACEFUL]
+    assert harness.pause_calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_pause_is_a_no_op_for_an_idle_provider_that_cannot_pause() -> None:
+    harness = _FakeHarness(capabilities=frozenset({HarnessCapability.GRACEFUL_ABORT}))
+    runtime = ExternalHarnessMemberRuntime(harness=harness, context=_context())
+
+    await runtime.pause()
+
+    assert harness.abort_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_startup_hook_sees_the_member_session_before_the_context_is_resolved() -> None:
+    harness = _FakeHarness()
+    team_session = _FakeTeamSession()
+    order: list[str] = []
+    runtime: ExternalHarnessMemberRuntime
+
+    async def context_factory(session: Any) -> HarnessContext:
+        order.append("context")
+        return _context()
+
+    async def hook(session: Any) -> None:
+        assert session is team_session
+        order.append(f"hook:checkpoint={runtime.has_stored_checkpoint()}")
+
+    runtime = ExternalHarnessMemberRuntime(
+        harness=harness,
+        context=context_factory,
+        member_agent_id="member-agent",
+    )
+    runtime.add_startup_hook(hook)
+
+    await runtime.start(team_session=team_session)
+    await runtime.stop()
+
+    assert order == ["hook:checkpoint=False", "context"]
+    assert team_session.created == [("member-agent", False)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_bound_execution_environment_reaches_each_provider_start() -> None:
+    """Policy overrides win over the context env and are re-read on every start."""
+    harness = _FakeHarness()
+    base = dataclasses.replace(_context(), env={"KEEP": "1", "GIT_AUTHOR_NAME": "host"})
+    runtime = ExternalHarnessMemberRuntime(harness=harness, context=base)
+    identities = iter(["alice", "bob"])
+
+    async def resolve() -> ExecutionEnvironment:
+        name = next(identities)
+        return ExecutionEnvironment(values={"DEFAULT": "d"}, overrides={"GIT_AUTHOR_NAME": name})
+
+    runtime.bind_execution_environment(resolve)
+    await runtime.start()
+    await runtime.stop()
+    await runtime.start()
+    await runtime.stop()
+
+    first, second = (dict(context.env) for context in harness.start_contexts)
+    assert first == {"DEFAULT": "d", "KEEP": "1", "GIT_AUTHOR_NAME": "alice"}
+    assert second["GIT_AUTHOR_NAME"] == "bob"
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_execution_environment_removals_cannot_reach_the_provider() -> None:
+    """A null value has no provider env form, so it is left out of the start env."""
+    harness = _FakeHarness()
+    runtime = ExternalHarnessMemberRuntime(harness=harness, context=_context())
+
+    async def resolve() -> ExecutionEnvironment:
+        return ExecutionEnvironment(values={"DROP": None, "SET": "v"})
+
+    runtime.bind_execution_environment(resolve)
+    await runtime.start()
+    await runtime.stop()
+
+    assert dict(harness.start_contexts[0].env) == {"SET": "v"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_failed_execution_environment_does_not_start_the_provider() -> None:
+    """A policy that cannot be resolved fails closed, like a native tool call."""
+    harness = _FakeHarness()
+    team_session = _FakeTeamSession()
+    runtime = ExternalHarnessMemberRuntime(harness=harness, context=_context())
+
+    async def resolve() -> ExecutionEnvironment:
+        raise RuntimeError("settings not initialized")
+
+    runtime.bind_execution_environment(resolve)
+    with pytest.raises(RuntimeError, match="settings not initialized"):
+        await runtime.start(team_session=team_session)
+
+    assert harness.start_contexts == []
+    assert team_session.member_session.post_run_calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_reset_tool_bindings_drops_what_the_previous_cycle_bound() -> None:
+    harness = _FakeHarness()
+    runtime = ExternalHarnessMemberRuntime(harness=harness, context=_context())
+    runtime.bind_tools(_FakeToolGateway())
+
+    runtime.reset_tool_bindings()
+    await runtime.start()
+    await runtime.stop()
+
+    assert harness.start_contexts[0].tools is None
+
+
+async def _failed_turn_outputs(*, surface_turn_failures: bool) -> list[Any]:
+    from openjiuwen.harness_protocol import TurnError
+
+    harness = _FakeHarness()
+    runtime = ExternalHarnessMemberRuntime(
+        harness=harness,
+        context=_context(),
+        surface_turn_failures=surface_turn_failures,
+    )
+    await runtime.start()
+    result = TurnResult(
+        status=TurnStatus.FAILED,
+        error=TurnError(message="model is not supported", code="other", category="sdk_error"),
+    )
+    await harness.emit(TurnLifecycleEvent(kind=TurnEventKind.FAILED, result=result), turn_id="turn-1")
+    await runtime.stop()
+    return await _all_outputs(runtime)
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_failed_turn_is_put_on_the_stream_when_nobody_else_is_told() -> None:
+    chunks = await _failed_turn_outputs(surface_turn_failures=True)
+
+    assert len(chunks) == 1
+    assert chunks[0].payload.type == "task_failed"
+    assert chunks[0].payload.data[0].text == "model is not supported"
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_failed_turn_stays_off_the_stream_by_default() -> None:
+    assert await _failed_turn_outputs(surface_turn_failures=False) == []

@@ -9,6 +9,7 @@ import inspect
 import json
 import os
 import traceback
+from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from typing import List, Any, Union, Optional, Tuple, Dict, Iterable, Callable, Set
 
@@ -16,6 +17,7 @@ import anyio
 import jsonschema
 from pydantic import BaseModel
 
+from openjiuwen.core.sys_operation.execution_environment import ExecutionEnvironment
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import AgentError
 from openjiuwen.core.common.logging import logger
@@ -37,7 +39,7 @@ from openjiuwen.core.foundation.tool.client import (
     is_client_tool,
 )
 from openjiuwen.core.foundation.tool import McpServerConfig
-from openjiuwen.core.foundation.tool.mcp.base import mcp_model_tool_name, mcp_model_tool_prefix
+from openjiuwen.core.foundation.tool.mcp.base import McpToolCard, mcp_model_tool_name, mcp_model_tool_prefix
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
@@ -63,6 +65,18 @@ from openjiuwen.core.single_agent.kv_cache import kv_cache_child_session
 
 # Ability type definition
 Ability = Union[ToolCard, WorkflowCard, AgentCard, McpServerConfig]
+
+# Tag namespace for ability-owned tool domain sweeps. Must stay distinct from
+# the card.id tag domain: DeepAgent MCP registration tags the MCP server and
+# every one of its tools with ``self.card.id``, and the default ability owner
+# id is also ``card.id``, so a bare owner tag in teardown_tools would sweep
+# shared/cross-cycle MCP tools out of the registry (dev-review CR-001).
+_ABILITY_OWNER_TAG_PREFIX = "ability-owner:"
+
+
+def _ability_owner_tag(owner_id: str) -> str:
+    """Build the namespaced tag isolating ability-owner sweeps from card.id."""
+    return f"{_ABILITY_OWNER_TAG_PREFIX}{owner_id}"
 
 
 @dataclass
@@ -246,6 +260,18 @@ MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT: float = float(
     os.getenv("MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT", "3600.0")
 )
 
+# Outer-ceiling slack for MCP tools (issue #1976 review). The card budget is
+# forwarded to the MCP client as its per-call deadline; the outer
+# ``anyio.fail_after`` starts earlier, so with the same budget it would always
+# expire first and cancel the client-side wait before it can report. The outer
+# ceiling therefore exceeds the forwarded budget by this slack, so the client
+# reports the precise timeout and the outer scope only guards a client that
+# ignores its budget. The slack is a share of the budget, clamped to a floor
+# (tiny budgets) and a ceiling (huge budgets), all in seconds.
+MCP_OUTER_TIMEOUT_GRACE_SHARE: float = 0.1
+MCP_OUTER_TIMEOUT_GRACE_MIN_SECONDS: float = 5.0
+MCP_OUTER_TIMEOUT_GRACE_MAX_SECONDS: float = 60.0
+
 
 class AbilityManager:
     """Agent Ability Manager
@@ -263,9 +289,11 @@ class AbilityManager:
     _FILE_PATH_TOOL_NAMES = frozenset({"read_file", "write_file", "edit_file"})
 
     def __init__(self, owner_id: Optional[str] = None):
+        self.execution_environment_resolver: Callable[[], Awaitable[ExecutionEnvironment]] | None = None
         self._tools: Dict[str, ToolCard] = {}
         self._workflows: Dict[str, WorkflowCard] = {}
         self._agents: Dict[str, AgentCard] = {}
+        self._hidden_agent_names: set[str] = set()
         self._mcp_servers: Dict[str, McpServerConfig] = {}
         self._mcp_tool_allowlists: Dict[str, frozenset[str]] = {}
         self._context_engine = None
@@ -729,6 +757,115 @@ class AbilityManager:
         return tool.get_call_timeout(tool_args, default_timeout=default_timeout)
 
     @staticmethod
+    def _build_tool_invoke_kwargs(
+            tool: Any,
+            call_timeout: float,
+            session: Session,
+            callback_context: Optional[AgentCallbackContext],
+    ) -> Dict[str, Any]:
+        """Build the shared ``tool.invoke`` kwargs for both execution paths.
+
+        Used by the registered-tool branch and the resource_mgr fallback
+        branch of ``_execute_single_tool_call_bound`` so both resolve the
+        budget identically (issue #1976): the resolved call timeout is
+        forwarded to MCP tools as the per-call ``timeout`` kwarg so the
+        client-side wait raises a precise error inside the outer
+        ``anyio.fail_after`` ceiling. Non-MCP tools keep their invocation
+        contract (no extra kwarg).
+        """
+        invoke_kwargs: Dict[str, Any] = {"session": session}
+        if isinstance(getattr(tool, "card", None), McpToolCard):
+            invoke_kwargs["timeout"] = call_timeout
+        # The fixed progressive ``tool_call`` wrapper needs the active
+        # callback context to dispatch its discovered target through this
+        # AbilityManager. Keep the extra kwarg opt-in so ordinary tools and
+        # third-party tools retain their existing invocation contract.
+        if (
+            callback_context is not None
+            and getattr(tool, "accepts_tool_callback_context", False)
+        ):
+            invoke_kwargs["_tool_callback_context"] = callback_context
+        return invoke_kwargs
+
+    @staticmethod
+    def _resolve_outer_timeout(
+            tool: Any,
+            call_timeout: float,
+            *,
+            budget_is_hard_limit: bool = False,
+    ) -> float:
+        """Return the outer ``fail_after`` ceiling for one tool call.
+
+        Ordinary tools keep the resolved budget unchanged. MCP tools, whose
+        budget is forwarded to the client as its per-call deadline, get
+        cleanup slack on top so the outer scope cannot cancel the client-side
+        wait first (see ``MCP_OUTER_TIMEOUT_GRACE_SHARE``).
+
+        ``budget_is_hard_limit`` marks an exempt tool bounded by
+        ``MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT``: that limit is absolute, so no
+        slack is added and the client gets the same budget as the outer scope.
+        """
+        if budget_is_hard_limit:
+            return call_timeout
+        if not isinstance(getattr(tool, "card", None), McpToolCard):
+            return call_timeout
+        slack = call_timeout * MCP_OUTER_TIMEOUT_GRACE_SHARE
+        slack = min(max(slack, MCP_OUTER_TIMEOUT_GRACE_MIN_SECONDS), MCP_OUTER_TIMEOUT_GRACE_MAX_SECONDS)
+        return call_timeout + slack
+
+    @staticmethod
+    def _wrapped_timeout_cause(
+            tool: Any,
+            error: BaseException,
+    ) -> Optional[TimeoutError]:
+        """Return the client-side ``TimeoutError`` that ``error`` wraps, if any.
+
+        ``MCPTool.invoke`` wraps every failure of the underlying client in an
+        error with status ``TOOL_MCP_EXECUTION_ERROR`` whose ``__cause__`` is
+        that failure, so a timeout reported by the client reaches the outer
+        ``except TimeoutError`` clause as a plain ``Exception``.
+
+        Only that explicit wrapper and its explicit ``__cause__`` are
+        accepted, and the client failure itself must be the ``TimeoutError``.
+        The implicit ``__context__`` is deliberately ignored: a client that
+        recovers from a transport timeout and then raises a business error
+        carries the stale timeout as ``__context__``, and that error must
+        keep its own text.
+
+        Only tools whose budget was forwarded (MCP tools) are unwrapped:
+        for them a ``TimeoutError`` from the client is a call-level timeout.
+        Other tools keep their error contract untouched.
+        """
+        if not isinstance(getattr(tool, "card", None), McpToolCard):
+            return None
+        if getattr(error, "status", None) is not StatusCode.TOOL_MCP_EXECUTION_ERROR:
+            return None
+        cause = error.__cause__
+        if not isinstance(cause, TimeoutError):
+            return None
+        return cause
+
+    @staticmethod
+    def _timeout_error_message(
+            tool_name: str,
+            call_timeout: float,
+            timeout: TimeoutError,
+    ) -> str:
+        """Build the model-facing text of a timeout reported by the MCP client.
+
+        The generic text always comes first and names the declared budget, so
+        callers that parse ``timed out after Ns`` and the retry rail's
+        "timed out" marker keep working. The client's own message, when it
+        has one, is appended as the precise cause; a bare ``TimeoutError``
+        (streamable-http, SSE) adds nothing rather than an empty fragment.
+        """
+        message = f"Tool '{tool_name}' timed out after {call_timeout}s"
+        client_message = str(timeout).strip()
+        if not client_message:
+            return message
+        return f"{message} ({client_message})"
+
+    @staticmethod
     def _get_stream_writer_manager(session: Session) -> Any:
         try:
             return session._inner.stream_writer_manager()  # pylint: disable=protected-access
@@ -737,12 +874,16 @@ class AbilityManager:
 
     def add(
             self,
-            ability: Union[Ability, List[Ability]]
+            ability: Union[Ability, List[Ability]],
+            *,
+            expose_agent_cards: bool = True,
     ) -> Union[AddAbilityResult, List[AddAbilityResult]]:
         """Add an ability
 
         Args:
             ability: Ability Card to add
+            expose_agent_cards: Whether newly added AgentCards should be
+                included in the model-facing tool list.
 
         Returns:
             AddAbilityResult for single ability input,
@@ -835,6 +976,10 @@ class AbilityManager:
                         reason="duplicate_agent",
                     )
                 self._agents[_ability.name] = _ability
+                if expose_agent_cards:
+                    self._hidden_agent_names.discard(_ability.name)
+                else:
+                    self._hidden_agent_names.add(_ability.name)
                 self._mark_registry_changed()
                 return AddAbilityResult(
                     name=_ability.name,
@@ -903,7 +1048,10 @@ class AbilityManager:
             ``f"{card.name}_{owner_id}"`` (derived from the name so a
             pre-qualified id is idempotently normalized) and the instance is
             (re)bound in the resource manager with ``refresh=True`` so a later
-            owner of the same id wins.
+            owner of the same id wins. When ``owner_id`` is set the registration
+            is also tagged ``ability-owner:{owner_id}`` so
+            :meth:`teardown_tools` can sweep the whole owner domain, including
+            session-suffixed ids that never left through exact-id removal.
         - Stateless (``card.stateless`` is True): the tool is a shared
             module-level singleton. The bare id is kept and the resource-manager
             add is an idempotent ``skip_if_exists`` no-op.
@@ -924,7 +1072,13 @@ class AbilityManager:
 
         if self._owner_id:
             card.id = self.qualify_tool_id(card, self._owner_id)
-        Runner.resource_mgr.add_tool(resource, refresh=True)
+            # Never the bare owner id: that equals card.id by default, which is
+            # also the MCP registration tag domain (CR-001).
+            Runner.resource_mgr.add_tool(
+                resource, refresh=True, tag=_ability_owner_tag(self._owner_id)
+            )
+        else:
+            Runner.resource_mgr.add_tool(resource, refresh=True)
         return self.add(card)
 
     def remove_ability(self, name: Union[str, List[str]]) -> None:
@@ -954,20 +1108,48 @@ class AbilityManager:
         and re-registers every tool over the stale id, and :meth:`add_ability`'s
         refresh path then logs a warning per residual id.
 
-        Only tools this manager qualified with its own owner id
-        (``card.id == f"{name}_{owner_id}"``) are removed; stateless shared
-        singletons and externally-scoped tools (e.g. MCP server-scoped ids) are
-        left in place for other agents still using them.
+        Exact-id removal covers tools this manager still lists
+        (``card.id == f"{name}_{owner_id}"``). A namespaced
+        ``ability-owner:{owner_id}`` tag sweep is the backstop for entries
+        registered with this owner's tag but not through this manager's
+        exact-id form (session-suffixed ids that otherwise never leave the
+        process-global registry). Stateless shared singletons and the
+        ``card.id`` tag domain used by MCP registration are left in place.
         """
         from openjiuwen.core.runner import Runner
 
         if not self._owner_id:
             return
+
+        def _warn_remove_failures(result: Any, *, what: str) -> None:
+            items = result if isinstance(result, list) else [result]
+            for item in items:
+                is_err = getattr(item, "is_err", None)
+                if not callable(is_err) or not is_err():
+                    continue
+                detail = getattr(item, "msg", None)
+                err = detail() if callable(detail) else item
+                logger.warning(
+                    "AbilityManager teardown: remove_tool failed for %s: %s",
+                    what,
+                    err,
+                )
+
         for name, card in list(self._tools.items()):
             if card.stateless or card.id != f"{name}_{self._owner_id}":
                 continue
             self.remove(name)
-            Runner.resource_mgr.remove_tool(card.id)
+            _warn_remove_failures(
+                Runner.resource_mgr.remove_tool(card.id),
+                what=card.id,
+            )
+        owner_tag = _ability_owner_tag(self._owner_id)
+        _warn_remove_failures(
+            Runner.resource_mgr.remove_tool(
+                tag=owner_tag, skip_if_tag_not_exists=True
+            ),
+            what=f"tag={owner_tag}",
+        )
 
     def remove(self, name: Union[str, List[str]]) -> Union[None, Ability, List[Ability]]:
         """Remove an ability by name
@@ -986,6 +1168,7 @@ class AbilityManager:
                 removed = self._workflows.pop(name, None)
             if name in self._agents:
                 removed = self._agents.pop(name, None)
+                self._hidden_agent_names.discard(name)
             if name in self._mcp_servers:
                 # Remove MCP server and its tools
                 mcp_server = self._mcp_servers.pop(name, None)
@@ -1013,6 +1196,7 @@ class AbilityManager:
                     removed = self._workflows.pop(item, None)
                 if item in self._agents:
                     removed = self._agents.pop(item, None)
+                    self._hidden_agent_names.discard(item)
                 if item in self._mcp_servers:
                     # Remove MCP server and its tools
                     mcp_server = self._mcp_servers.pop(item, None)
@@ -1081,6 +1265,27 @@ class AbilityManager:
         abilities.extend(self._mcp_servers.values())
         return abilities
 
+    def registered_mcp_tool_cards(self) -> list[tuple[McpServerConfig, ToolCard]]:
+        """Return locally registered MCP tools permitted for this agent, without a server refresh."""
+        from openjiuwen.core.runner import Runner
+
+        cards = []
+        for server in self._mcp_servers.values():
+            if not server.server_id:
+                continue
+            prefix = f"{server.server_id}.{server.server_name}."
+            allowed = self._mcp_tool_allowlists.get(server.server_id)
+            for tool_id in Runner.resource_mgr.get_mcp_tool_ids(server.server_id):
+                if not tool_id.startswith(prefix):
+                    continue
+                name = tool_id.removeprefix(prefix)
+                if allowed is not None and name not in allowed:
+                    continue
+                card = self._tools.get(mcp_model_tool_name(server.server_name, name))
+                if card is not None and card.id == tool_id:
+                    cards.append((server, card))
+        return cards
+
     @staticmethod
     def _prioritize_paid_search(
             tool_items: List[Tuple[str, ToolCard]]
@@ -1143,6 +1348,8 @@ class AbilityManager:
 
         # Convert AgentCards to ToolInfo
         for name, agent_card in self._agents.items():
+            if name in self._hidden_agent_names:
+                continue
             if names is None or name in names:
                 # Build parameters from input_params
                 # input_params can be: None, dict (JSON Schema), or Type[BaseModel]
@@ -1713,6 +1920,23 @@ class AbilityManager:
         return result, ToolMessage(content=str(result), tool_call_id=tool_call.id)
 
     async def _execute_single_tool_call(
+        self,
+        tool_call: ToolCall,
+        session: Session,
+        tag=None,
+        callback_context: AgentCallbackContext | None = None,
+    ) -> Tuple[Any, ToolMessage]:
+        """Execute with the owning agent's environment, never the caller's."""
+        from openjiuwen.core.sys_operation.execution_environment import execution_environment_scope
+
+        resolver = self.execution_environment_resolver
+        environment = await resolver() if resolver is not None else ExecutionEnvironment()
+        with execution_environment_scope(environment):
+            return await self._execute_single_tool_call_bound(
+                tool_call, session, tag, callback_context,
+            )
+
+    async def _execute_single_tool_call_bound(
             self,
             tool_call: ToolCall,
             session: Session,
@@ -1755,22 +1979,17 @@ class AbilityManager:
             call_timeout = self._resolve_call_timeout(tool_card)
             # Global hard limit: even exempt tools (None) get a ceiling so they
             # cannot hang the round indefinitely.
+            budget_is_hard_limit = call_timeout is None
             if call_timeout is None:
                 call_timeout = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
             try:
                 call_timeout = self._resolve_invocation_timeout(tool, tool_args, call_timeout)
-                invoke_kwargs = {"session": session}
-                # The fixed progressive ``tool_call`` wrapper needs the active
-                # callback context to dispatch its discovered target through
-                # this AbilityManager.  Keep the extra kwarg opt-in so ordinary
-                # tools and third-party tools retain their existing invocation
-                # contract.
-                if (
-                    callback_context is not None
-                    and getattr(tool, "accepts_tool_callback_context", False)
+                invoke_kwargs = self._build_tool_invoke_kwargs(
+                    tool, call_timeout, session, callback_context
+                )
+                with anyio.fail_after(
+                    self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
                 ):
-                    invoke_kwargs["_tool_callback_context"] = callback_context
-                with anyio.fail_after(call_timeout):
                     result = await tool.invoke(tool_args, **invoke_kwargs)
             except TimeoutError as e:
                 error_msg = f"Tool '{tool_name}' timed out after {call_timeout}s"
@@ -1789,8 +2008,17 @@ class AbilityManager:
                 # deferred tools can raise one from inside the tool_call wrapper.
                 raise
             except Exception as e:
-                error_msg = f"Tool execution error: {str(e)}"
-                logger.exception(error_msg)
+                # An MCP client that enforces its forwarded deadline raises a
+                # TimeoutError, which MCPTool.invoke wraps in an
+                # ExecutionError(TOOL_MCP_EXECUTION_ERROR): report it as the
+                # timeout it is instead of a generic execution error.
+                client_timeout = self._wrapped_timeout_cause(tool, e)
+                if client_timeout is not None:
+                    error_msg = self._timeout_error_message(tool_name, call_timeout, client_timeout)
+                    logger.exception(error_msg)
+                else:
+                    error_msg = f"Tool execution error: {str(e)}"
+                    logger.exception(error_msg)
                 raise self._build_execution_error(
                     tool_call,
                     error_msg,
@@ -1900,12 +2128,18 @@ class AbilityManager:
             # Use the same card policy and input-aware budget as registered tools.
             call_timeout = self._resolve_call_timeout(tool.card)
             # Global hard limit: even exempt tools (None) get a ceiling.
+            budget_is_hard_limit = call_timeout is None
             if call_timeout is None:
                 call_timeout = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
             try:
                 call_timeout = self._resolve_invocation_timeout(tool, tool_args, call_timeout)
-                with anyio.fail_after(call_timeout):
-                    result = await tool.invoke(tool_args, session=session)
+                invoke_kwargs = self._build_tool_invoke_kwargs(
+                    tool, call_timeout, session, callback_context
+                )
+                with anyio.fail_after(
+                    self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
+                ):
+                    result = await tool.invoke(tool_args, **invoke_kwargs)
             except TimeoutError as e:
                 error_msg = f"Tool '{tool_name}' timed out after {call_timeout}s"
                 logger.warning(error_msg)
@@ -1918,8 +2152,15 @@ class AbilityManager:
                 logger.warning("[AbilityManager] Task cancellation caught, re-raising CancelledError")
                 raise
             except Exception as e:
-                error_msg = f"Tool execution error: {str(e)}"
-                logger.exception(error_msg)
+                # Same contract as the registered-tool branch: a timeout reported
+                # by the MCP client is surfaced as a timeout, not a generic error.
+                client_timeout = self._wrapped_timeout_cause(tool, e)
+                if client_timeout is not None:
+                    error_msg = self._timeout_error_message(tool_name, call_timeout, client_timeout)
+                    logger.exception(error_msg)
+                else:
+                    error_msg = f"Tool execution error: {str(e)}"
+                    logger.exception(error_msg)
                 raise self._build_execution_error(
                     tool_call,
                     error_msg,

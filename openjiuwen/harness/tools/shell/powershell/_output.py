@@ -3,11 +3,24 @@
 """Smart output truncation and large-output persistence."""
 from __future__ import annotations
 
+import getpass
 import hashlib
+import os
 import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+from openjiuwen.core.common.logging import sys_operation_logger
+from openjiuwen.harness.tools.shell._output_directory import (
+    get_output_root,
+    open_output_directory,
+    write_output_file,
+)
+
+if TYPE_CHECKING:
+    from openjiuwen.core.sys_operation import SysOperation
 
 
 def truncate_output(text: str, max_chars: int, *, head_ratio: float = 0.8) -> str:
@@ -26,11 +39,56 @@ def truncate_output(text: str, max_chars: int, *, head_ratio: float = 0.8) -> st
     return f"{head}\n\n... [{omitted_lines} lines omitted] ...\n\n{tail}"
 
 
-_OUTPUT_DIR: Path = Path(tempfile.gettempdir()) / "openjiuwen_powershell_outputs"
+_OUTPUT_DIR_BASE_NAME = "openjiuwen_powershell_outputs"
 
 
-def persist_large_output(stdout: str, stderr: str) -> tuple[str, int]:
-    """Write raw command output to a temp file for later retrieval."""
+def _output_dir_name() -> str:
+    """Return the per-user directory name for persisted command output."""
+    getuid = getattr(os, "getuid", None)
+    if getuid is not None:
+        return f"{_OUTPUT_DIR_BASE_NAME}-{getuid()}"
+    # Windows has no getuid; fall back to the login name, sanitized for path use.
+    # getuser() raises where neither the environment nor the password database
+    # names an account, so the persisted output would be lost to an exception
+    # rather than to a permission error; one shared name is what this module
+    # used before the per-user suffix.
+    try:
+        user = getpass.getuser()
+    except (ImportError, KeyError, OSError):
+        user = ""
+    return f"{_OUTPUT_DIR_BASE_NAME}-{re.sub(r'[^A-Za-z0-9_.-]', '_', user or 'unknown')}"
+
+
+def _output_dir(operation: SysOperation | None = None) -> Path:
+    """Create or reuse the per-user directory holding persisted command output.
+
+    Restricted local operations use an allowed .outputs directory. Other
+    calls use the process temporary directory. The directory has a per-user
+    name, requests mode 0700, and is created lazily on each call.
+    """
+    output_root = get_output_root(operation)
+    directory = (output_root if output_root is not None else Path(tempfile.gettempdir()).resolve()) / _output_dir_name()
+    with open_output_directory(directory) as directory_fd:
+        try:
+            if directory_fd is None:
+                directory.chmod(0o700)
+            else:
+                os.fchmod(directory_fd, 0o700)
+        except OSError as exc:
+            sys_operation_logger.warning(
+                "Failed to restrict the command output directory, output_dir=%s, error=%s",
+                directory,
+                exc,
+            )
+    return directory
+
+
+def persist_large_output(
+    stdout: str,
+    stderr: str,
+    operation: SysOperation | None = None,
+) -> tuple[str, int]:
+    """Write raw command output to a file for later retrieval."""
     combined = stdout
     if stderr:
         combined += f"\n--- stderr ---\n{stderr}"
@@ -38,11 +96,7 @@ def persist_large_output(stdout: str, stderr: str) -> tuple[str, int]:
     content_bytes = combined.encode("utf-8", errors="replace")
     digest = hashlib.sha256(content_bytes).hexdigest()[:12]
 
-    _OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    path = _OUTPUT_DIR / f"powershell_{digest}.txt"
-
-    if not path.exists():
-        path.write_bytes(content_bytes)
+    path = write_output_file(_output_dir(operation), f"powershell_{digest}.txt", content_bytes)
 
     return str(path), len(content_bytes)
 
@@ -124,6 +178,7 @@ class CommandOutput:
     exit_code: int
     warning: str | None
     max_output_chars: int
+    operation: SysOperation | None = None
 
 
 def render_tool_content(
@@ -148,10 +203,18 @@ def render_tool_content(
     """
     merged = _merge(output.stdout, output.stderr)
     if output.max_output_chars > 0 and len(merged) > output.max_output_chars:
-        path, size = persist_large_output(output.stdout, output.stderr)
-        preview, has_more = _generate_preview(_LEADING_BLANK_LINES.sub("", merged).rstrip(), _PREVIEW_SIZE_BYTES)
-        stdout = _build_persisted_message(path, size, preview, has_more)
-        stderr = "(see persisted output)" if output.stderr else "(empty)"
+        try:
+            path, size = persist_large_output(output.stdout, output.stderr, output.operation)
+        except (OSError, RuntimeError, ValueError) as error:
+            stdout = (
+                f"Full output could not be saved ({type(error).__name__} {str(error)[:300]}).\n"
+                f"{truncate_output(merged, _PREVIEW_SIZE_BYTES)}"
+            )
+            stderr = "(included in truncated output)" if output.stderr else "(empty)"
+        else:
+            preview, has_more = _generate_preview(_LEADING_BLANK_LINES.sub("", merged).rstrip(), _PREVIEW_SIZE_BYTES)
+            stdout = _build_persisted_message(path, size, preview, has_more)
+            stderr = "(see persisted output)" if output.stderr else "(empty)"
     else:
         stdout = _LEADING_BLANK_LINES.sub("", output.stdout).rstrip() if output.stdout else "(empty)"
         stderr = output.stderr.rstrip() if output.stderr else "(empty)"
