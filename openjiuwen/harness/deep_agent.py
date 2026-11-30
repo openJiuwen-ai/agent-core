@@ -3857,7 +3857,8 @@ class DeepAgent(BaseAgent):
                 source=_EXPERT_ROLE_SOURCE,
             )
             previous = attachments[0].metadata if attachments else {}
-            previous_role = previous.get("role_name") if previous.get("active", True) else None
+            previous_role_name = previous.get("role_name")
+            previous_role = previous_role_name if previous.get("active", True) else None
             language = resolve_language(
                 self._deep_config.language if self._deep_config is not None else None
             )
@@ -3873,9 +3874,9 @@ class DeepAgent(BaseAgent):
                 )
                 content = _expert_role_load_content(role_name, language, replaces_previous=replaces_previous)
                 metadata = {"role_name": role_name, "active": True, "replaces_previous": replaces_previous}
-            elif role_name := previous.get("role_name"):
-                content = _expert_role_unload_content(role_name, language)
-                metadata = {"role_name": role_name, "active": False}
+            elif previous_role_name:
+                content = _expert_role_unload_content(previous_role_name, language)
+                metadata = {"role_name": previous_role_name, "active": False}
             else:
                 return
             await manager.add_section(
