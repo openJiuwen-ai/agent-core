@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-11-12 |
+| 最近一次修订日期 | 2026-11-30 |
 | 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
 
 ## 范围 / 边界
@@ -103,7 +103,10 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
      `Tool.get_call_timeout(inputs, default_timeout=...)` 是实例级调用预算扩展点：默认保留
      AbilityManager 从卡片或默认值解析的预算；Bash 前台覆写为执行期限加 30 秒清理窗口，
      供杀进程、收集已有输出和回传结果使用，执行本身不会延长。注册与资源回退两条调用路径
-     均使用该扩展点；后台启动继续使用原调用预算，不受命令 `timeout` 控制。
+     均使用该扩展点；启用调用追踪、资源返回代理对象时也必须保留该行为，不能因代理不是
+     `Tool` 子类而退回默认预算。未提供可调用扩展点，或返回值不是非布尔 int/float 的工具，保持卡片预算；
+     不能将动态代理生成的占位对象或字符串当作秒数传入超时控制。
+     后台启动继续使用原调用预算，不受命令 `timeout` 控制。
      `SysOperation.work_config` 只读属性提供实际生效的本地配置，远程沙箱模式返回 `None`。
      本地 `restrict_to_sandbox=True` 时，Bash / PowerShell 的超长输出保存到有效沙箱
      范围内的 `.outputs/` 子目录。优先选当前 workspace、cwd、project root 中可访问的位置，
@@ -866,3 +869,10 @@ See F_27 for replay boundaries and validation results.
    传输保留变量名大小写及覆盖顺序；只有实际 Windows 执行端合并基础环境时按大小写不敏感处理。
 5. 通用执行层不认识 Git 身份；平台通过 resolver 提供策略，不改共享工具实例和 os.environ。
 6. 进程级环境、外部服务或不经过此调用链的独立 CLI 不会被自动配置。
+
+## read_file 分页与图片边界
+
+1. 文本 offset 表示跳过的行数，从 0 开始；limit 为正整数，默认和最大 2000。运行时兼容整数字符串，归一化后按相同范围检查；布尔值、浮点数、小数字符串及其他无效类型返回工具错误，不截断小数。显示行号属于原文件，空行保持。结构化结果的 next_offset 等于实际 end_line，只有下一次读取才能确认是否到达 EOF。
+2. 选中正文同时受 256 KiB 与既有 token 上限约束，显式 limit 不豁免字节检查。失败不附加全文；继续提示仅由 render_for_llm 加入模型文本，不写入结构化 data.content，不计入 line_count 或读覆盖区间。依赖正文的 RSI 等消费者继续取得带原始行号的正文。
+3. 图片输入上限 50 MiB、6400 万像素、单边 65535；必须成功解码。按 EXIF 修正方向、等比规范化到长边 1536，仍超过输出预算才使用既有 800/400 档。原始编码更小不能绕过几何限制。
+4. 透明图片压缩保留透明度；重编码前将目标格式不支持的图像模式转换为 RGB/RGBA，兼容 CMYK、浮点等 TIFF。缺少 Pillow、损坏或超限输入返回工具失败，不发送未经检查的原始图；解码失败与编码失败分别报告。数据通过现有 ToolOutput 多模态通道交给支持图片的宿主。
