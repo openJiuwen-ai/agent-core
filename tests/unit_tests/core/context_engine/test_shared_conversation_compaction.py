@@ -88,13 +88,21 @@ class _Shared:
                 return AssistantMessage(content=SUMMARY)
 
         context._processors[0]._model = Model()
-        commit = binding.store.commit
+        commit, append = binding.store.commit, binding.store.append
 
-        async def counted(key, snapshot):
-            shared.commits.append(len(snapshot.messages))
-            return await commit(key, snapshot)
+        # ``commits`` records the record's message count after every write, a whole rewrite or an append.
+        async def counted_commit(key, snapshot):
+            version = await commit(key, snapshot)
+            shared.commits.append(version.messages)
+            return version
 
-        binding.store.commit = counted
+        async def counted_append(key, base, messages, offload_messages):
+            version = await append(key, base, messages, offload_messages)
+            shared.commits.append(version.messages)
+            return version
+
+        binding.store.commit = counted_commit
+        binding.store.append = counted_append
 
     async def record(self):
         return list((await self.binding.store.read(self.binding.key)).messages)

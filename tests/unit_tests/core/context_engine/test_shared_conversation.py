@@ -2,7 +2,6 @@
 """Shared windows through real ContextEngine, Session and storage entry points."""
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -13,7 +12,7 @@ from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.context_engine import (
     ContextEngine, ContextEngineConfig, ConversationBinding, ConversationKey, ConversationSnapshot, StringLengthCounter,
 )
-from openjiuwen.core.context_engine.context.context_utils import ContextUtils
+from openjiuwen.core.context_engine.context.context_utils import CONTEXT_USAGE_STALE_KEY, ContextUtils
 from openjiuwen.core.context_engine.processor.base import ContextEvent, ContextProcessor
 from openjiuwen.core.context_engine.processor.compressor.micro_compact_processor import (
     MICRO_COMPACT_CLEARED_MARKER, MicroCompactProcessorConfig,
@@ -77,6 +76,57 @@ async def write(ctx, messages):
     added = await ctx.add_messages(messages)
     await ctx.save_conversation()
     return added
+
+
+def wrap_writes(patch, store, wrapper):
+    """Route both kinds of record write, a whole rewrite and an append, through ``wrapper(call)``.
+
+    ``call`` has ``kind``, ``messages``, ``offload_messages`` and ``run()``, which performs the write.
+    """
+    real_commit, real_append = store.commit, store.append
+
+    async def commit(key, snapshot):
+        return await wrapper(SimpleNamespace(kind="commit", messages=snapshot.messages,
+                                             offload_messages=snapshot.offload_messages,
+                                             run=lambda: real_commit(key, snapshot)))
+
+    async def append(key, base, messages, offload_messages):
+        return await wrapper(SimpleNamespace(kind="append", messages=messages, offload_messages=offload_messages,
+                                             run=lambda: real_append(key, base, messages, offload_messages)))
+
+    patch.setattr(store, "commit", commit)
+    patch.setattr(store, "append", append)
+
+
+def record_writes(patch, store):
+    """Return a list that receives ``(kind, message contents)`` for every record write."""
+    writes = []
+
+    async def record(call):
+        writes.append((call.kind, contents(call.messages)))
+        return await call.run()
+
+    wrap_writes(patch, store, record)
+    return writes
+
+
+async def stored(binding):
+    return contents((await binding.store.read(binding.key)).messages)
+
+
+def without_stale_marks(messages):
+    """Usage stale marks are recomputed at every load and are not part of the record."""
+    copies = [message.model_copy(deep=True) for message in messages]
+    for message in copies:
+        if isinstance(message.metadata, dict):
+            message.metadata.pop(CONTEXT_USAGE_STALE_KEY, None)
+    return copies
+
+
+async def assert_record_matches(ctx, binding):
+    record = await binding.store.read(binding.key)
+    assert without_stale_marks(record.messages) == without_stale_marks(ctx.get_messages())
+    assert set(record.offload_messages) == set(ctx.save_state()["offload_messages"])
 
 
 def tool_rounds(count=3, content_size=30):
@@ -163,22 +213,26 @@ async def test_switch_between_engines_refreshes_cached_window_and_keeps_executor
 
 
 @pytest.mark.asyncio
-async def test_loading_copies_the_record_once_and_saving_does_not_copy_it(conversation, monkeypatch):
+async def test_loading_copies_the_record_once_and_a_save_copies_only_the_new_messages(conversation, monkeypatch):
     from openjiuwen.core.context_engine import conversation as loader
+    from openjiuwen.core.context_engine.context import context as context_module
     from openjiuwen.core.context_engine.schema import conversation as schema
 
     _, binding = conversation
     await binding.store.commit(binding.key, ConversationSnapshot(messages=tool_rounds()))
-    copies = []
+    whole_copies, copied = [], []
     for module in (loader, schema):
         monkeypatch.setattr(
-            module, "deepcopy", lambda value, real=module.deepcopy: copies.append(1) or real(value),
+            module, "deepcopy", lambda value, real=module.deepcopy: whole_copies.append(1) or real(value),
         )
+    real_copy = context_module._copy_messages
+    monkeypatch.setattr(context_module, "_copy_messages",
+                        lambda messages: copied.append(len(messages)) or real_copy(messages))
     ctx = await engine().create_context(session=await session(conversation))
     assert contents(ctx.get_messages()) == contents(tool_rounds())
-    assert len(copies) == 1
+    assert copied == [len(tool_rounds())] and whole_copies == []
     await write(ctx, UserMessage(content="next"))
-    assert len(copies) == 1
+    assert copied == [len(tool_rounds()), 1] and whole_copies == []
     assert contents((await binding.store.read(binding.key)).messages)[-1] == "next"
 
 
@@ -227,6 +281,7 @@ async def test_real_compression_is_shared_and_old_tool_results_do_not_reappear(c
     results = [message.content for message in snapshot.messages if isinstance(message, ToolMessage)]
     assert results[:2] == [MICRO_COMPACT_CLEARED_MARKER] * 2
     assert results[-1].startswith("result-2:")
+    await assert_record_matches(ctx, binding)
     restored = await engine().create_context(session=await session(conversation, "leader"),
                                              history_messages=tool_rounds())
     assert contents(restored.get_messages()) == contents(snapshot.messages)
@@ -255,6 +310,7 @@ async def test_real_offloader_uses_shared_buffers_and_survives_executor_eviction
     original = snapshot.offload_messages[placeholder.offload_handle][0]
     assert original.content == "result-0:" + "x" * 100
     assert not (tmp_path / "private-executor").exists()
+    await assert_record_matches(ctx, binding)
     await ctx_engine.clear_context(session_id=value.get_session_id())
     await conversation[0].release(value.get_session_id())
     restored = await engine().create_context(session=await session(conversation, "leader"))
@@ -311,16 +367,15 @@ async def test_failed_or_uncertain_commit_blocks_further_work_until_refresh(conv
     ctx_engine = engine()
     value = await session(conversation)
     ctx = await ctx_engine.create_context(session=value)
-    original_commit = binding.store.commit
     writes = []
 
-    async def commit_then_lose_ack(key, snapshot):
-        writes.append(contents(snapshot.messages))
-        await original_commit(key, snapshot)
+    async def write_then_lose_ack(call):
+        await call.run()
+        writes.append(await stored(binding))
         raise OSError("ack lost after durable write")
 
     with monkeypatch.context() as patch:
-        patch.setattr(binding.store, "commit", commit_then_lose_ack)
+        wrap_writes(patch, binding.store, write_then_lose_ack)
         await ctx.add_messages(UserMessage(content="side effect result"))
         assert writes == []
         with pytest.raises(BaseError) as failure:
@@ -345,11 +400,11 @@ async def test_failed_read_disables_cached_window_and_never_writes_it_back(conve
     ctx = await ctx_engine.create_context(session=value)
     await write(ctx, UserMessage(content="A"))
 
-    async def fail_read(key):
+    async def fail_read(key, version):
         raise OSError("provider unavailable")
 
     with monkeypatch.context() as patch:
-        patch.setattr(binding.store, "read", fail_read)
+        patch.setattr(binding.store, "read_since", fail_read)
         with pytest.raises(BaseError) as failure:
             await ctx_engine.create_context(session=value)
         assert isinstance(failure.value.cause, OSError)
@@ -416,25 +471,26 @@ async def test_appends_reach_the_record_at_a_model_request_or_the_final_save_onl
     value = await session(conversation)
     ctx_engine = engine()
     ctx = await ctx_engine.create_context(session=value)
-    commit = AsyncMock(wraps=binding.store.commit)
-    monkeypatch.setattr(binding.store, "commit", commit)
+    writes = record_writes(monkeypatch, binding.store)
     await ctx.add_messages(UserMessage(content="question"))
-    assert commit.await_count == 0
+    assert len(writes) == 0
     await ctx.get_context_window()
-    assert commit.await_count == 1
+    assert len(writes) == 1
     call, result = tool_rounds(1)[1:]
     await ctx.add_messages(call)
     # A process that dies here leaves a record another executor can still load.
     other = await engine().create_context(session=await session(conversation, "leader"))
     assert contents(other.get_messages()) == ["question"]
     await ctx.add_messages(result)
-    assert commit.await_count == 1
+    assert len(writes) == 1
     await ctx.get_context_window()
-    assert commit.await_count == 2
+    assert len(writes) == 2
     await ctx.add_messages(AssistantMessage(content="answer"))
-    assert commit.await_count == 2
+    assert len(writes) == 2
     await ctx_engine.save_contexts(value)
-    assert commit.await_count == 3
+    assert len(writes) == 3
+    # Each save wrote only what it added.
+    assert writes == [("append", ["question"]), ("append", [call.content, result.content]), ("append", ["answer"])]
     assert contents((await binding.store.read(binding.key)).messages)[-1] == "answer"
 
 
@@ -443,13 +499,13 @@ async def test_real_react_run_writes_before_its_model_request_and_at_the_end(con
     _, binding = conversation
     agent, llm = react_agent("agent", monkeypatch, ["answer-A"])
     writes = []
-    original_commit = binding.store.commit
 
-    async def record_commit(key, snapshot):
-        writes.append((llm.call_count, contents(snapshot.messages)))
-        await original_commit(key, snapshot)
+    async def record(call):
+        version = await call.run()
+        writes.append((llm.call_count, await stored(binding)))
+        return version
 
-    monkeypatch.setattr(binding.store, "commit", record_commit)
+    wrap_writes(monkeypatch, binding.store, record)
     assert (await agent.invoke({"query": "A"}, session=await session(conversation)))["result_type"] == "answer"
     assert writes == [(0, ["A"]), (1, ["A", "answer-A"])]
 
@@ -460,15 +516,14 @@ async def test_unchanged_reads_and_final_flushes_do_not_rewrite_the_shared_recor
     value = await session(conversation)
     ctx_engine = engine()
     ctx = await ctx_engine.create_context(session=value)
-    commit = AsyncMock(wraps=binding.store.commit)
-    monkeypatch.setattr(binding.store, "commit", commit)
+    writes = record_writes(monkeypatch, binding.store)
     await ctx.add_messages(UserMessage(content="saved once"))
     for _ in range(2):
         assert contents((await ctx.get_context_window()).context_messages) == ["saved once"]
         await ctx_engine.save_contexts(value)
         await ctx.save_conversation()
     assert await ctx.compress_context() == "noop"
-    assert commit.await_count == 1
+    assert writes == [("append", ["saved once"])]
     assert contents((await binding.store.read(binding.key)).messages) == ["saved once"]
 
 
@@ -476,17 +531,18 @@ async def test_unchanged_reads_and_final_flushes_do_not_rewrite_the_shared_recor
 async def test_offload_only_edits_and_clear_are_saved_once(conversation, monkeypatch):
     _, binding = conversation
     ctx = await engine().create_context(session=await session(conversation))
-    commit = AsyncMock(wraps=binding.store.commit)
-    monkeypatch.setattr(binding.store, "commit", commit)
+    writes = record_writes(monkeypatch, binding.store)
     ctx.offload_messages("original", [UserMessage(content="offloaded source")])
     await ctx.save_conversation()
     await ctx.save_conversation()
     assert contents((await binding.store.read(binding.key)).offload_messages["original"]) == ["offloaded source"]
-    assert commit.await_count == 1
+    # A new handle alone is appended.
+    assert writes == [("append", [])]
     await ctx.clear_messages()
     await ctx.save_conversation()
     assert (await binding.store.read(binding.key)).offload_messages == {}
-    assert commit.await_count == 2
+    # Dropping a stored handle rewrites the record.
+    assert writes == [("append", []), ("commit", [])]
 
 
 @pytest.mark.asyncio
@@ -504,15 +560,14 @@ async def test_offload_only_restore_is_flushed_without_a_second_message_authorit
 async def test_edits_during_a_save_are_not_marked_as_already_persisted(conversation, monkeypatch):
     _, binding = conversation
     ctx = await engine().create_context(session=await session(conversation))
-    original_commit = binding.store.commit
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def blocked_commit(key, snapshot):
+    async def blocked_write(call):
         entered.set()
         await release.wait()
-        await original_commit(key, snapshot)
+        return await call.run()
 
-    monkeypatch.setattr(binding.store, "commit", blocked_commit)
+    wrap_writes(monkeypatch, binding.store, blocked_write)
     ctx.set_messages([UserMessage(content="before save")])
     saving = asyncio.create_task(ctx.save_conversation())
     try:
@@ -552,17 +607,16 @@ async def test_append_during_compression_commit_waits_and_is_not_lost(conversati
         "MicroCompactProcessor", MicroCompactProcessorConfig(trigger_threshold=100, keep_recent_per_tool=1),
     )])
     await ctx.add_messages(tool_rounds())
-    original_commit = binding.store.commit
     committing, release = asyncio.Event(), asyncio.Event()
 
-    async def block_first_commit(key, snapshot):
+    async def block_first_write(call):
         if not committing.is_set():
             committing.set()
             await release.wait()
-        await original_commit(key, snapshot)
+        return await call.run()
 
     with monkeypatch.context() as patch:
-        patch.setattr(binding.store, "commit", block_first_commit)
+        wrap_writes(patch, binding.store, block_first_write)
         compression = asyncio.create_task(ctx.compress_context())
         append = None
         try:
@@ -588,12 +642,12 @@ async def test_cancelled_commit_requires_refresh_and_releases_processor_lock(con
     ctx = await ctx_engine.create_context(session=value)
     started = asyncio.Event()
 
-    async def cancelled_commit(key, snapshot):
+    async def never_finishing_write(call):
         started.set()
         await asyncio.Event().wait()
 
     with monkeypatch.context() as patch:
-        patch.setattr(binding.store, "commit", cancelled_commit)
+        wrap_writes(patch, binding.store, never_finishing_write)
         await ctx.add_messages(UserMessage(content="not committed"))
         save = asyncio.create_task(ctx.save_conversation())
         await asyncio.wait_for(started.wait(), 5)
@@ -762,17 +816,17 @@ async def test_smaller_model_compresses_before_its_first_request_and_larger_mode
 async def test_input_storage_failure_prevents_actual_react_model_call(conversation, monkeypatch):
     _, binding = conversation
     agent, llm = react_agent("agent", monkeypatch, ["must not be generated"])
-    commits = []
+    writes = []
 
-    async def fail_commit(key, snapshot):
-        commits.append(snapshot)
+    async def fail_write(call):
+        writes.append(call)
         raise OSError("storage unavailable before model")
 
     with monkeypatch.context() as patch:
-        patch.setattr(binding.store, "commit", fail_commit)
+        wrap_writes(patch, binding.store, fail_write)
         with pytest.raises(BaseError):
             await agent.invoke({"query": "A"}, session=await session(conversation))
-    assert llm.call_count == 0 and len(commits) == 1
+    assert llm.call_count == 0 and len(writes) == 1
     assert (await binding.store.read(binding.key)).messages == []
 
 
@@ -831,3 +885,155 @@ async def test_cached_refresh_preserves_real_offloader_idle_timer(conversation, 
     offloaded = next(message for message in saved.messages if isinstance(message, OffloadToolMessage))
     assert offloaded.offload_type == "in_memory"
     assert saved.offload_messages[offloaded.offload_handle][0].content == "result-0:" + "x" * 500
+
+
+@pytest.mark.asyncio
+async def test_each_save_of_a_run_appends_only_what_it_added(conversation, monkeypatch):
+    _, binding = conversation
+    agent, _ = react_agent("agent", monkeypatch, ["answer-A", "answer-B"])
+    writes = record_writes(monkeypatch, binding.store)
+    for query in ("A", "B"):
+        assert (await agent.invoke({"query": query}, session=await session(conversation)))["result_type"] == "answer"
+    assert writes == [("append", ["A"]), ("append", ["answer-A"]), ("append", ["B"]), ("append", ["answer-B"])]
+    assert await stored(binding) == ["A", "answer-A", "B", "answer-B"]
+
+
+@pytest.mark.asyncio
+async def test_an_in_place_edit_of_a_saved_message_rewrites_the_record(conversation, monkeypatch):
+    _, binding = conversation
+    ctx = await engine().create_context(session=await session(conversation))
+    await write(ctx, tool_rounds(1))
+    writes = record_writes(monkeypatch, binding.store)
+    # As a before-tool rail does with tool-call arguments: no method of the context is called.
+    ctx.get_messages()[1].tool_calls[0].arguments = '{"query": "edited"}'
+    await write(ctx, AssistantMessage(content="answer"))
+    assert [kind for kind, _ in writes] == ["commit"]
+    assert (await binding.store.read(binding.key)).messages[1].tool_calls[0].arguments == '{"query": "edited"}'
+    await assert_record_matches(ctx, binding)
+
+
+@pytest.mark.asyncio
+async def test_keeping_saved_messages_appends_and_removing_or_replacing_them_rewrites(conversation, monkeypatch):
+    _, binding = conversation
+    ctx = await engine().create_context(session=await session(conversation))
+    await write(ctx, [UserMessage(content="A"), AssistantMessage(content="B")])
+    writes = record_writes(monkeypatch, binding.store)
+    ctx.set_messages([*ctx.get_messages(), UserMessage(content="C")])
+    await ctx.save_conversation()
+    ctx.pop_messages(2)
+    await ctx.save_conversation()
+    ctx.set_messages([UserMessage(content="new A")])
+    await ctx.save_conversation()
+    assert writes == [("append", ["C"]), ("commit", ["A"]), ("commit", ["new A"])]
+    await assert_record_matches(ctx, binding)
+
+
+@pytest.mark.asyncio
+async def test_a_model_rebind_marks_usage_stale_without_rewriting_the_record(conversation, monkeypatch):
+    _, binding = conversation
+    ctx = await engine(context_window_tokens=1000).create_context(session=await session(conversation))
+    usage = UsageMetadata(input_tokens=10, output_tokens=1, total_tokens=11)
+    await write(ctx, [UserMessage(content="A"), AssistantMessage(content="B", usage_metadata=usage)])
+    assert ContextUtils.has_valid_usage_metadata(ctx.get_messages()[-1])
+    writes = record_writes(monkeypatch, binding.store)
+    assert ctx.rebind_model(ContextEngineConfig(enable_openrouter_model_context_window_tokens=False,
+                                                context_window_tokens=2000))
+    assert not ContextUtils.has_valid_usage_metadata(ctx.get_messages()[-1])
+    await write(ctx, UserMessage(content="C"))
+    assert writes == [("append", ["C"])]
+
+
+@pytest.mark.asyncio
+async def test_an_offload_is_appended_together_with_its_placeholder(conversation, monkeypatch):
+    _, binding = conversation
+    ctx = await engine().create_context(session=await session(conversation))
+    await write(ctx, UserMessage(content="question"))
+    writes = []
+
+    async def record(call):
+        writes.append((call.kind, contents(call.messages), sorted(call.offload_messages)))
+        return await call.run()
+
+    wrap_writes(monkeypatch, binding.store, record)
+    call = AssistantMessage(tool_calls=[ToolCall(id="0", name="web_search", type="function", arguments="{}")])
+    placeholder = OffloadToolMessage(tool_call_id="0", content="see buffer",
+                                     offload_type="in_memory", offload_handle="buffer")
+    await ctx.add_messages([call, placeholder])
+    ctx.offload_messages("buffer", [ToolMessage(tool_call_id="0", content="original result")])
+    await ctx.save_conversation()
+    assert writes == [("append", ["", "see buffer"], ["buffer"])]
+    restored = await engine().create_context(session=await session(conversation, "leader"))
+    assert contents(restored.save_state()["offload_messages"]["buffer"]) == ["original result"]
+
+
+@pytest.mark.asyncio
+async def test_a_cached_executor_reads_only_what_another_executor_appended(conversation, monkeypatch):
+    _, binding = conversation
+    agent_engine = engine()
+    agent = await agent_engine.create_context(session=await session(conversation))
+    await write(agent, UserMessage(content="A"))
+    leader = await engine().create_context(session=await session(conversation, "leader"))
+    await write(leader, [UserMessage(content="B"), AssistantMessage(content="D")])
+    reads, chunk_reads = [], []
+    real_read_since, real_mget = binding.store.read_since, binding.store._kv_store.mget
+
+    async def spy_read_since(key, version):
+        update = await real_read_since(key, version)
+        reads.append((version is not None, update.complete, contents(update.messages)))
+        return update
+
+    async def spy_mget(keys):
+        chunk_reads.append(len(keys))
+        return await real_mget(keys)
+
+    monkeypatch.setattr(binding.store, "read_since", spy_read_since)
+    monkeypatch.setattr(binding.store._kv_store, "mget", spy_mget)
+    again = await agent_engine.create_context(session=await session(conversation))
+    assert again is agent
+    assert reads == [(True, False, ["B", "D"])] and chunk_reads == [1]
+    assert contents(agent.get_messages()) == ["A", "B", "D"]
+    # As after a whole reload, everything retained is history for the next run.
+    assert agent.get_messages(with_history=False) == []
+    await assert_record_matches(agent, binding)
+    # Nothing new: only the header is read.
+    chunk_reads.clear()
+    await agent_engine.create_context(session=await session(conversation))
+    assert reads[-1] == (True, False, []) and chunk_reads == []
+
+
+@pytest.mark.asyncio
+async def test_a_record_rewritten_by_another_executor_is_read_whole(conversation, monkeypatch):
+    _, binding = conversation
+    agent_engine = engine()
+    agent = await agent_engine.create_context(session=await session(conversation))
+    await write(agent, UserMessage(content="A"))
+    leader = await engine().create_context(session=await session(conversation, "leader"))
+    leader.set_messages([UserMessage(content="summary")])
+    await leader.save_conversation()
+    reads = []
+    real_read_since = binding.store.read_since
+
+    async def spy_read_since(key, version):
+        update = await real_read_since(key, version)
+        reads.append((version is not None, update.complete))
+        return update
+
+    monkeypatch.setattr(binding.store, "read_since", spy_read_since)
+    await agent_engine.create_context(session=await session(conversation))
+    assert reads == [(True, True)] and contents(agent.get_messages()) == ["summary"]
+    await write(agent, UserMessage(content="after"))
+    assert await stored(binding) == ["summary", "after"]
+
+
+@pytest.mark.asyncio
+async def test_unclosed_tool_calls_are_refused_on_an_incremental_load_too(conversation):
+    agent_engine = engine()
+    agent = await agent_engine.create_context(session=await session(conversation))
+    await write(agent, UserMessage(content="question"))
+    leader = await engine().create_context(session=await session(conversation, "leader"))
+    await write(leader, tool_rounds(1)[1:2])
+    with pytest.raises(BaseError, match="conversation_tool_call_unclosed"):
+        await agent_engine.create_context(session=await session(conversation))
+    await write(leader, ToolMessage(tool_call_id="0", content="done"))
+    restored = await agent_engine.create_context(session=await session(conversation))
+    assert contents(restored.get_messages())[-1] == "done"

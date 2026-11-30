@@ -9,14 +9,16 @@ import pytest_asyncio
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.context_engine import (
-    ConversationBinding, ConversationKey, ConversationSnapshot, SessionConversationStore,
+    ConversationBinding, ConversationKey, ConversationSnapshot, ConversationVersion, SessionConversationStore,
 )
 from openjiuwen.core.foundation.llm import AssistantMessage, ToolMessage, UserMessage
 from openjiuwen.core.context_engine.schema.messages import OffloadToolMessage
 from openjiuwen.core.foundation.store.kv.in_memory_kv_store import InMemoryKVStore
 from openjiuwen.core.session.agent import create_agent_session
 from openjiuwen.core.session.checkpointer import NoopCheckpointer
-from openjiuwen.core.session.checkpointer.conversation_store import KVSessionConversationStore
+from openjiuwen.core.session.checkpointer.conversation_store import MAX_CHUNKS, KVSessionConversationStore
+
+HEADER_FIELDS = {"schema_version", "record", "generation", "chunks", "messages"}
 from openjiuwen.core.session.checkpointer.inmemory import InMemoryCheckpointer
 from openjiuwen.core.session.checkpointer.persistence import PersistenceCheckpointerProvider
 from openjiuwen.core.single_agent import AgentCard
@@ -261,17 +263,179 @@ async def test_corrupt_record_is_reported_and_kept_by_read_and_create(checkpoint
 
 
 @pytest.mark.asyncio
-async def test_commit_replaces_the_record_without_decoding_the_stored_one(checkpointer, monkeypatch):
+async def test_commit_decodes_only_the_small_header_not_the_stored_messages(checkpointer, monkeypatch):
     store = checkpointer.conversation_store()
     key = ConversationKey("product", "main")
     await store.create(key)
+    await store.commit(key, ConversationSnapshot(messages=[UserMessage(content="earlier")]))
     decoded = []
     original = store._serde.loads_typed
-    monkeypatch.setattr(store._serde, "loads_typed", lambda data: decoded.append(data) or original(data))
+    monkeypatch.setattr(store._serde, "loads_typed", lambda data: decoded.append(original(data)) or decoded[-1])
     await store.commit(key, ConversationSnapshot(messages=[UserMessage(content="saved")]))
-    assert decoded == []
+    assert [set(value) for value in decoded] == [HEADER_FIELDS]
     assert (await store.read(key)).messages[0].content == "saved"
-    assert len(decoded) == 1
+    assert [set(value) for value in decoded[1:]] == [HEADER_FIELDS, {"messages", "offload_messages"}]
+
+
+def texts(messages):
+    return [message.content for message in messages]
+
+
+async def first_version(store, key):
+    await store.create(key)
+    return (await store.read_since(key, None)).version
+
+
+@pytest.mark.asyncio
+async def test_append_writes_one_chunk_and_a_reader_gets_only_what_is_new(checkpointer):
+    store = checkpointer.conversation_store()
+    key = ConversationKey("product", "main")
+    created = await first_version(store, key)
+    assert (created.chunks, created.messages, created.appendable) == (0, 0, True)
+    first = await store.append(key, created, [UserMessage(content="A")], {})
+    second = await store.append(key, first, [AssistantMessage(content="B")], {})
+    assert (second.record, second.generation, second.chunks, second.messages) == (
+        created.record, created.generation, 2, 2)
+    later = await store.read_since(key, first)
+    assert not later.complete and texts(later.messages) == ["B"] and later.version.same_state(second)
+    unchanged = await store.read_since(key, second)
+    assert not unchanged.complete and unchanged.messages == [] and unchanged.offload_messages == {}
+    assert texts((await store.read(key)).messages) == ["A", "B"]
+
+
+@pytest.mark.asyncio
+async def test_appended_offload_handles_join_the_earlier_ones(checkpointer):
+    store = checkpointer.conversation_store()
+    key = ConversationKey("product", "main")
+    version = await first_version(store, key)
+    call = AssistantMessage(tool_calls=[{"id": "call", "type": "function", "name": "lookup", "arguments": "{}"}])
+    placeholder = OffloadToolMessage(tool_call_id="call", content="see buffer",
+                                     offload_type="in_memory", offload_handle="buffer")
+    version = await store.append(key, version, [UserMessage(content="A"), call, placeholder],
+                                 {"buffer": [ToolMessage(tool_call_id="call", content="original")]})
+    version = await store.append(key, version, [UserMessage(content="B")], {})
+    restored = await store.read(key)
+    assert texts(restored.messages) == ["A", "", "see buffer", "B"]
+    assert texts(restored.offload_messages["buffer"]) == ["original"]
+
+
+@pytest.mark.asyncio
+async def test_append_is_refused_when_the_record_moved_on_or_is_missing(checkpointer):
+    store = checkpointer.conversation_store()
+    key = ConversationKey("product", "main")
+    created = await first_version(store, key)
+    first = await store.append(key, created, [UserMessage(content="A")], {})
+    for stale in (created, first):
+        if stale is first:
+            await store.commit(key, ConversationSnapshot(messages=[UserMessage(content="rewritten")]))
+        with pytest.raises(BaseError) as error:
+            await store.append(key, stale, [UserMessage(content="stale")], {})
+        assert error.value.status == StatusCode.CONTEXT_EXECUTION_ERROR
+    with pytest.raises(BaseError) as error:
+        await store.append(ConversationKey("missing", "main"), first, [], {})
+    assert error.value.status == StatusCode.CONTEXT_CONVERSATION_NOT_FOUND
+    assert texts((await store.read(key)).messages) == ["rewritten"]
+
+
+@pytest.mark.asyncio
+async def test_a_rewrite_starts_the_next_generation_and_removes_the_old_chunks(checkpointer):
+    store = checkpointer.conversation_store()
+    key = ConversationKey("product", "main")
+    first = await store.append(key, await first_version(store, key), [UserMessage(content="A")], {})
+    rewritten = await store.commit(key, ConversationSnapshot(messages=[UserMessage(content="summary")]))
+    assert rewritten.record == first.record and rewritten.generation == first.generation + 1
+    assert (rewritten.chunks, rewritten.messages) == (1, 1)
+    whole = await store.read_since(key, first)
+    assert whole.complete and texts(whole.messages) == ["summary"] and whole.version.same_state(rewritten)
+    assert await store._kv_store.get_by_prefix(store._chunk_prefix(key, first.record, first.generation)) == {}
+
+
+@pytest.mark.asyncio
+async def test_a_full_generation_must_be_rewritten_before_more_appends(checkpointer):
+    store = checkpointer.conversation_store()
+    key = ConversationKey("product", "main")
+    version = await first_version(store, key)
+    for index in range(MAX_CHUNKS):
+        version = await store.append(key, version, [UserMessage(content=str(index))], {})
+    assert version.chunks == MAX_CHUNKS and not version.appendable
+    with pytest.raises(BaseError) as error:
+        await store.append(key, version, [UserMessage(content="one more")], {})
+    assert error.value.status == StatusCode.CONTEXT_EXECUTION_ERROR
+    rewritten = await store.commit(key, await store.read(key))
+    assert rewritten.appendable and (rewritten.chunks, rewritten.messages) == (1, MAX_CHUNKS)
+    assert texts((await store.read(key)).messages) == [str(index) for index in range(MAX_CHUNKS)]
+
+
+@pytest.mark.asyncio
+async def test_an_earlier_single_entry_record_is_read_and_its_first_commit_converts_it(checkpointer):
+    store = checkpointer.conversation_store()
+    key = ConversationKey("product", "main")
+    await store._kv_store.set(store._storage_key(key),
+                              store._encode(ConversationSnapshot(messages=[UserMessage(content="old format")])))
+    old = await store.read_since(key, None)
+    assert old.complete and old.version is None and texts(old.messages) == ["old format"]
+    with pytest.raises(BaseError) as error:
+        await store.append(key, ConversationVersion("unknown", 0, 0, 0), [UserMessage(content="A")], {})
+    assert error.value.status == StatusCode.CONTEXT_EXECUTION_ERROR
+    converted = await store.commit(key, ConversationSnapshot(messages=[*old.messages, UserMessage(content="new")]))
+    assert (converted.generation, converted.chunks, converted.messages) == (1, 1, 2)
+    assert texts((await store.read(key)).messages) == ["old format", "new"]
+
+
+@pytest.mark.asyncio
+async def test_a_write_cut_off_before_its_header_leaves_the_record_as_it_was(checkpointer, monkeypatch):
+    store = checkpointer.conversation_store()
+    kv = store._kv_store
+    key = ConversationKey("product", "main")
+    first = await store.append(key, await first_version(store, key), [UserMessage(content="A")], {})
+    real_set = kv.set
+    failure = OSError("lost before the header")
+
+    async def fail_header(storage_key, value):
+        if storage_key == store._storage_key(key):
+            raise failure
+        return await real_set(storage_key, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(kv, "set", fail_header)
+        for write in (lambda: store.append(key, first, [UserMessage(content="half appended")], {}),
+                      lambda: store.commit(key, ConversationSnapshot(messages=[UserMessage(content="half rewritten")]))):
+            with pytest.raises(BaseError) as error:
+                await write()
+            assert error.value.status == StatusCode.CONTEXT_EXECUTION_ERROR and error.value.cause is failure
+    assert texts((await store.read(key)).messages) == ["A"]
+    assert (await store.read_since(key, first)).messages == []
+    # The next writes of the same chunk positions replace what the cut-off writes left.
+    second = await store.append(key, first, [UserMessage(content="B")], {})
+    assert texts((await store.read(key)).messages) == ["A", "B"]
+    await store.commit(key, ConversationSnapshot(messages=[UserMessage(content="rewrite")]))
+    assert texts((await store.read(key)).messages) == ["rewrite"]
+    assert second.generation == first.generation
+
+
+@pytest.mark.asyncio
+async def test_a_recreated_record_is_not_taken_for_the_old_one(checkpointer):
+    store = checkpointer.conversation_store()
+    key = ConversationKey("product", "main")
+    old = await store.append(key, await first_version(store, key), [UserMessage(content="A")], {})
+    await store._kv_store.delete(store._storage_key(key))
+    new = await store.append(key, await first_version(store, key), [UserMessage(content="other A")], {})
+    assert (new.generation, new.chunks, new.messages) == (old.generation, old.chunks, old.messages)
+    update = await store.read_since(key, old)
+    assert update.complete and texts(update.messages) == ["other A"]
+
+
+@pytest.mark.asyncio
+async def test_a_missing_chunk_is_reported_not_skipped(checkpointer):
+    store = checkpointer.conversation_store()
+    key = ConversationKey("product", "main")
+    first = await store.append(key, await first_version(store, key), [UserMessage(content="A")], {})
+    await store.append(key, first, [UserMessage(content="B")], {})
+    await store._kv_store.delete(store._chunk_prefix(key, first.record, first.generation) + "0")
+    with pytest.raises(BaseError) as error:
+        await store.read(key)
+    assert error.value.status == StatusCode.CONTEXT_MESSAGE_INVALID
+    assert texts((await store.read_since(key, first)).messages) == ["B"]
 
 
 @pytest.mark.asyncio
