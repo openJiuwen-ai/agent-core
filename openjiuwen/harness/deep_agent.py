@@ -705,6 +705,7 @@ class DeepAgent(BaseAgent):
 
         self._queue_pending_rails(config)
         self._sync_prompt_builder_references()
+        self._refresh_pending_goal_tools()
         # SubagentRail is intentionally retained across partial hot reloads so
         # its task/session tools and running subagents survive. Refresh the
         # model-facing available-agents text after the parent registry and
@@ -750,6 +751,7 @@ class DeepAgent(BaseAgent):
                 rail for rail in self._pending_rails if type(rail) in replacing_types
             ]
             for rail in removed_pending:
+                self._remove_pending_goal_tools(rail)
                 self._event_initialized_rails.discard(id(rail))
             self._pending_rails = [
                 rail for rail in self._pending_rails
@@ -757,6 +759,8 @@ class DeepAgent(BaseAgent):
             ]
         else:
             # Full replacement: all existing rails become stale.
+            for rail in self._pending_rails:
+                self._remove_pending_goal_tools(rail)
             self._stale_rails.extend(self._registered_rails)
             self._registered_rails.clear()
             self._pending_rails.clear()
@@ -1148,18 +1152,18 @@ class DeepAgent(BaseAgent):
             if not any(isinstance(rail, MoARail) for rail in (*self._pending_rails, *self._registered_rails)):
                 self._pending_rails.append(MoARail(config.moa))
 
-        self._task_completion_rail = None
+        self._task_completion_rail = self._active_completion_rail() if self._interaction_started else None
 
         if config.progressive_tool_enabled:
             self._pending_rails.append(
                 ProgressiveToolRail(config=config)
             )
 
-        # Auto-inject a default TaskCompletionRail when the outer
-        # task loop is enabled.  Users can override it by passing
-        # their own TaskCompletionRail via add_rail() or the
-        # factory's rails= argument.
-        if config.enable_task_loop:
+        # A live interaction already has or is about to mount its completion rail.
+        has_interaction_completion = self._interaction_started and (
+            self._task_completion_rail is not None or bool(self.find_pending_rails_by_type(TaskCompletionRail))
+        )
+        if config.enable_task_loop and not has_interaction_completion:
             self._pending_rails.append(
                 TaskCompletionRail(
                     goal_language=self._goal_prompt_language(config),
@@ -1807,7 +1811,14 @@ class DeepAgent(BaseAgent):
         # Skip rails that are also in pending (same instance): they will be
         # re-initialized by the pending loop below without needing a full retire.
         for stale_rail in self._stale_rails:
-            if stale_rail not in self._pending_rails:
+            if isinstance(stale_rail, TaskCompletionRail):
+                if any(queued is stale_rail for queued in self._pending_rails):
+                    # Explicitly re-queued instances still own their callbacks.
+                    if not any(active is stale_rail for active in self._registered_rails):
+                        self._registered_rails.append(stale_rail)
+                else:
+                    await self.unregister_rail(stale_rail)
+            elif stale_rail not in self._pending_rails:
                 await self.unregister_rail(stale_rail)
         self._stale_rails.clear()
 
@@ -1853,7 +1864,12 @@ class DeepAgent(BaseAgent):
                 # A higher-priority rail may contribute tools needed by later
                 # rails. Keep event-mode ordering identical to legacy init order.
                 await self._flush_tool_registrations()
-                await self._register_rail_selective(rail_inst)
+                already_mounted = (
+                    isinstance(rail_inst, TaskCompletionRail)
+                    and any(active is rail_inst for active in self._registered_rails)
+                )
+                if not already_mounted:
+                    await self._register_rail_selective(rail_inst)
                 initializing_rail = None
             if moa_integration is not None:
                 await moa_integration.finalize(initialized_rails)
@@ -2444,14 +2460,76 @@ class DeepAgent(BaseAgent):
         previously queued one (default or user-provided).
         """
         if isinstance(rail, TaskCompletionRail):
-            # Remove any existing TaskCompletionRail (auto-default
-            # or a previously queued user rail).
-            self._pending_rails = [
-                r for r in self._pending_rails
-                if not isinstance(r, TaskCompletionRail)
-            ]
+            for pending in self.find_pending_rails_by_type(TaskCompletionRail):
+                if pending is not rail:
+                    self._remove_pending_goal_tools(pending)
+            self._pending_rails = [r for r in self._pending_rails if not isinstance(r, TaskCompletionRail)]
         self._pending_rails.append(rail)
+        if isinstance(rail, TaskCompletionRail):
+            self._refresh_pending_goal_tools()
         return self
+
+    def _active_completion_rail(self) -> Optional[TaskCompletionRail]:
+        for rail in reversed(self._registered_rails):
+            if isinstance(rail, TaskCompletionRail) and not any(stale is rail for stale in self._stale_rails):
+                return rail
+        return None
+
+    def _select_interaction_completion_rail(self) -> tuple[Optional[TaskCompletionRail], bool]:
+        """Find the completion rail and keep at most one queued occurrence."""
+        active = self._active_completion_rail()
+        pending = self.find_pending_rails_by_type(TaskCompletionRail)
+        selected = active
+        keep_pending = active is None and bool(pending)
+        if keep_pending:
+            configured = self._deep_config.rails if self._deep_config is not None else None
+            selected = next(
+                (rail for rail in reversed(configured or ()) if any(rail is queued for queued in pending)),
+                pending[0],
+            )
+
+        queued_selection = selected if keep_pending else None
+        retained = []
+        for rail in self._pending_rails:
+            if not isinstance(rail, TaskCompletionRail):
+                retained.append(rail)
+            elif rail is queued_selection:
+                retained.append(rail)
+                queued_selection = None
+            elif rail is not selected:
+                self._remove_pending_goal_tools(rail)
+                self._event_initialized_rails.discard(id(rail))
+        self._pending_rails = retained
+        return selected, keep_pending
+
+    def _remove_pending_goal_tools(self, rail: AgentRail) -> None:
+        if (
+            isinstance(rail, TaskCompletionRail)
+            and rail.owns_goal_tools(self)
+            and not any(mounted is rail for mounted in (*self._registered_rails, *self._stale_rails))
+        ):
+            rail.remove_goal_tools(self)
+
+    def _refresh_pending_goal_tools(self) -> None:
+        """Expose tools early unless a mounted rail still owns them."""
+        if not self._interaction_started or self._active_completion_rail() is not None or any(
+            isinstance(rail, TaskCompletionRail) and rail.owns_goal_tools(self)
+            for rail in (*self._registered_rails, *self._stale_rails)
+        ):
+            return
+        pending = self.find_pending_rails_by_type(TaskCompletionRail)
+        if pending:
+            self._initialized = False
+            self._bind_pending_goal_tools(pending[0])
+
+    def _bind_pending_goal_tools(self, rail: TaskCompletionRail) -> None:
+        """Expose queued goal tools early and leave failures to lazy initialization."""
+        try:
+            self._bind_live_goal_manager(rail)
+            rail.bind_goal_tools(self, early=True)
+        except Exception:
+            logger.exception("[DeepAgent] Failed to register pending goal tools")
+            rail.remove_goal_tools(self)
 
     def configured_rails(self) -> List[AgentRail]:
         """Return all queued + registered rails (pending first, then registered).
@@ -2497,6 +2575,8 @@ class DeepAgent(BaseAgent):
 
     def remove_pending_rail(self, rail: AgentRail) -> "DeepAgent":
         """Remove a specific rail from the pending queue by object identity."""
+        if any(queued is rail for queued in self._pending_rails):
+            self._remove_pending_goal_tools(rail)
         self._pending_rails = [queued for queued in self._pending_rails if queued is not rail]
         self._event_initialized_rails.discard(id(rail))
         return self
@@ -2514,6 +2594,7 @@ class DeepAgent(BaseAgent):
         before = len(self._pending_rails)
         removed_pending = [rail for rail in self._pending_rails if isinstance(rail, rail_types)]
         for rail in removed_pending:
+            self._remove_pending_goal_tools(rail)
             self._event_initialized_rails.discard(id(rail))
         self._pending_rails = [r for r in self._pending_rails if not isinstance(r, rail_types)]
         removed += before - len(self._pending_rails)
@@ -2559,6 +2640,17 @@ class DeepAgent(BaseAgent):
 
     async def unregister_rail(self, rail: AgentRail) -> "DeepAgent":
         """Unregister a rail from pending/outer/inner."""
+        is_pending_interaction_goal_rail = (
+            self._interaction_started
+            and isinstance(rail, TaskCompletionRail)
+            and any(queued is rail for queued in self._pending_rails)
+        )
+        if (
+            is_pending_interaction_goal_rail
+            and id(rail) not in self._event_initialized_rails
+            and not any(mounted is rail for mounted in (*self._registered_rails, *self._stale_rails))
+        ):
+            return self.remove_pending_rail(rail)
         if self._deep_config is not None and self._deep_config.moa is not None:
             from openjiuwen.harness.moa.integration import MoAIntegration
 
@@ -4548,8 +4640,14 @@ class DeepAgent(BaseAgent):
             self._bind_session_runtime(session)
             try:
                 goal_language = self._goal_prompt_language()
-                if self._task_completion_rail is None:
+                rail, keep_pending = self._select_interaction_completion_rail()
+                if keep_pending or any(isinstance(stale, TaskCompletionRail) for stale in self._stale_rails):
+                    self._initialized = False
+                if rail is None:
                     await self.register_rail(TaskCompletionRail(goal_language=goal_language))
+                    rail = self._task_completion_rail
+                elif not keep_pending:
+                    self._task_completion_rail = rail
 
                 from openjiuwen.harness.goal.store import SessionGoalStore
 
@@ -4568,13 +4666,16 @@ class DeepAgent(BaseAgent):
                     self._forward_session_stream(), name=f"interaction_forwarder[{sid}]"
                 )
 
-                rail = self._task_completion_rail
                 if isinstance(rail, TaskCompletionRail):
-                    self._bind_live_goal_manager(rail)
-                    try:
-                        init_rail(rail, self)
-                    except Exception:
-                        logger.exception("[DeepAgent] Failed to register goal tools")
+                    if keep_pending:
+                        # run_one_round() mounts the pending rail before BEFORE_INVOKE.
+                        self._bind_pending_goal_tools(rail)
+                    else:
+                        self._bind_live_goal_manager(rail)
+                        try:
+                            init_rail(rail, self)
+                        except Exception:
+                            logger.exception("[DeepAgent] Failed to register goal tools")
 
                 self._ensure_supervisor_running()
                 logger.info("[DeepAgent] Started for session %s", sid)
