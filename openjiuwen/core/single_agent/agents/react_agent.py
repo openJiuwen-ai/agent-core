@@ -737,6 +737,7 @@ class ReActAgent(BaseAgent):
                 config.context_engine_config,
                 workspace=config.workspace,
                 sys_operation=sys_operation,
+                history_flush=self.context_engine.get_history_flush(),
             )
             self._ability_manager.set_context_engine(self.context_engine)
         # Reset sys operation id if changed
