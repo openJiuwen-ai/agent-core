@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-11-05 |
+| 最近一次修订日期 | 2026-11-30 |
 | 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
 
 ## 范围 / 边界
@@ -83,8 +83,7 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
      不代表 SenseVoice 支持音频问答。
      Chat 音频编码将 `audio/wav`、`audio/wave` 和 `audio/x-wav` 统一为 `wav`，
      避免不同平台的 MIME 数据库把同一 WAV 文件误标为 `mp3`。
-   - todo：`create_todos_tool()`（`TodoCreateTool` / `TodoListTool` / `TodoGetTool` /
-     `TodoModifyTool`）+ `TodoLockManager`（session 级锁）。
+   - todo：`TodoWriteTool`（`todo_write` 整表写入），由 TaskPlanningRail 绑定运行时 SysOperation。
    - goal：`SubmitGoalReportTool` / `GetCurrentGoalTool` + `GoalReportSink`（接 `S_11`）。
    - 计划模式：`EnterPlanModeTool` / `ExitPlanModeTool` / `SwitchModeTool` +
      `resolve_plan_file_path` / `get_or_create_plan_slug` / `generate_word_slug`。
@@ -104,6 +103,20 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
      AbilityManager 从卡片或默认值解析的预算；Bash 前台覆写为执行期限加 30 秒清理窗口，
      供杀进程、收集已有输出和回传结果使用，执行本身不会延长。注册与资源回退两条调用路径
      均使用该扩展点；后台启动继续使用原调用预算，不受命令 `timeout` 控制。
+     `SysOperation.work_config` 只读属性提供实际生效的本地配置，远程沙箱模式返回 `None`。
+     本地 `restrict_to_sandbox=True` 时，Bash / PowerShell 的超长输出保存到有效沙箱
+     范围内的 `.outputs/` 子目录。优先选当前 workspace、cwd、project root 中可访问的位置，
+     显式 `sandbox_root` 是访问边界，也可作为保存位置的回退。输出目录按符号链接解析后
+     校验范围。写入逐级拒绝符号链接和 Windows reparse point，POSIX 使用目录描述符，
+     目录描述符的打开与关闭在同一上下文管理器中通过 `try/finally` 成对执行，
+     Windows 在写入期间持有仅允许读取共享的目录句柄，阻止原地设置 reparse point 及重命名替换。
+     Windows 目录保护和暂存文件发布通过同一上下文管理器取得文件句柄，
+     使用 Windows 调用约定绑定接口，并在正常及异常退出时通过 `finally` 关闭句柄。
+     完整内容先写入排他创建的暂存文件，
+     再原子发布，并核对发布后的路径与文件身份。普通、流式最终结果和超时已有输出
+     在保存成功时返回可回读路径，文件跨工具调用保留，供后续 `read_file` / 搜索调用使用。
+     保存遇到路径、权限或 I/O 错误时返回有长度限制的首尾预览及保存失败说明，工具的命令
+     成功状态与退出码由执行结果决定。受限模式找不到授权保存位置时通过该降级路径返回。
    - cron：`create_cron_tools()` + `CronToolContext` / `CronToolBackend`(Protocol)。
    - memory：`MemorySearchTool` / `MemoryGetTool` / `ReadMemoryTool` / `WriteMemoryTool` /
      `EditMemoryTool` + `CompressionRecallTool` + `CodingMemory{Read,Write,Edit}Tool`。
@@ -230,7 +243,7 @@ def render_fields(fields: Mapping[str, Any], *, separator: str = "\n") -> str: .
 def create_web_tools(...) -> list[Tool]
 def create_vision_tools(...) -> list[Tool]
 def create_audio_tools(...) -> list[Tool]
-def create_todos_tool(...) -> list[Tool]
+TodoWriteTool(workspace, language="cn", agent_id=None, *, operation=None)
 def create_cron_tools(...) -> list[Tool]
 def create_task_tool(...) -> Tool
 def resolve_subagent_task_timeout_s() -> float   # tools/subagent/task_tool.py
@@ -319,7 +332,7 @@ class WorktreeLifecyclePolicy(str, Enum): ...
 |---|---|---|
 | web | `create_web_tools` | `is_free/paid_search_enabled()` |
 | vision / audio | `create_vision_tools` / `create_audio_tools` | vision/audio config 完整 |
-| todo / task | `create_todos_tool` / `create_task_tool` | — |
+| todo / task | `TodoWriteTool` / `create_task_tool` | — |
 | goal | rail（`TaskCompletionRail` init 注册） | goal 启用 |
 | session | `build_session_tools` | session 工具启用 |
 | subagent | `SubagentRail` init 注册 | `enable_subagent_runtime` |
@@ -852,3 +865,19 @@ See F_27 for replay boundaries and validation results.
    传输保留变量名大小写及覆盖顺序；只有实际 Windows 执行端合并基础环境时按大小写不敏感处理。
 5. 通用执行层不认识 Git 身份；平台通过 resolver 提供策略，不改共享工具实例和 os.environ。
 6. 进程级环境、外部服务或不经过此调用链的独立 CLI 不会被自动配置。
+
+## 内置英文工具说明的维护
+
+内置说明和参数注释由各工具的 ToolMetadataProvider 直接提供。注册卡片、BM25 目录和模型声明使用同一来源，不在模型调用前按旧文本指纹替换。英文简写同步适用于各宿主；除下述 Todo 接口合并外，说明精简不改变工具名称、参数类型、必填项、枚举、执行校验或权限策略。外部 MCP 和注册的自定义 provider 仍拥有自己的说明。
+
+动态 Agent 目录来自当前配置。内置类型向英文父 Agent 展示用途与浏览器能力约束，省略重复的子工具清单；显式配置的工具和自定义类型仍展示工具信息。
+
+## Todo 整表写入
+
+1. 注册 TodoWriteTool（todo_write），替代 todo_create/list/get/modify。旧工具类、TodoTool 和 create_todos_tool 导出不再提供，宿主需同步迁移。
+2. 输入 todos 为完整有序列表，每项必填 id、content、status。沿用已有 ID；遗漏已有 ID 表示删除，[] 表示清空；同时最多一个 in_progress。已有条目的可选字段省略时保留原值。
+3. 首次建表可省略 revision；更新必须匹配最新版本。冲突时返回 conflict=true 和最新快照，调用方合并后用返回版本重试，不覆盖并发更新。
+4. TaskPlanningRail 通过运行时附件 todo_snapshot 提供当前列表和 revision，替代模型侧的独立读取工具。
+5. TaskPlanningRail 将运行时 SysOperation 传入 TodoWriteTool；全部持久化通过同一 FS 后端，沙箱路径不在宿主 resolve。直接构造时省略 operation 才采用本地默认。
+6. 存储后端必须真实支持并声明 supports_conditional_write。首次写入使用 create_if_absent，更新使用 expected_content_sha256；读取、版本检查和发布均作用于同一存储。未知/不支持后端明确拒绝，不回退到宿主或普通覆盖写。
+7. 本地条件写在既有写锁内暂存完整内容后原子发布，失败保留原版本。状态同步和取消按最新列表合并并有限重试，保留并发新增条目；超过重试限额明确报错。

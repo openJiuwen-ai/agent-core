@@ -7,7 +7,7 @@
 | 类型 | spec |
 | 编号 / slug | `S_01 / events-contract` |
 | 关联模块 | `openjiuwen/core/events/`；消费方包括 Core 业务模块、扩展运行时和 JiuwenSwarm 宿主 |
-| 最近一次修订日期 | 2026-11-11 |
+| 最近一次修订日期 | 2026-11-30 |
 | 关联 feature | [F_01 公共契约](../features/F_01_ev01-public-contract.md)、[F_06 包信息能力](../features/F_06_ops-package.md)、[F_11 tool.register](../features/F_11_ev11-tool-register-ops.md)、[F_14 store 持久化](../features/F_14_ops-store.md)、[F_16 prompt.attachment Agent Loop 事件](../features/F_16_prompt-attachment-event.md)、[F_17 prompt.section](../features/F_17_prompt-section-event.md)、[F_18 prompt.compose](../features/F_18_prompt-compose-event.md)；已撤回的限定派发提案见 [F_09](../features/F_09_handler-selection.md)，进度见[开发计划](../designs/events-development-plan.md) |
 | 设计依据 | [设计概览](../designs/events-overview.md)、[详细架构](../designs/events-architecture.md) |
 
@@ -80,6 +80,7 @@ class Event:
 @dataclass(frozen=True, slots=True)
 class SessionContext:
     session_id: str
+    agent_id: str | None = field(default=None, kw_only=True)
     cwd: str | None = None
     metadata: Mapping[str, object] = field(default_factory=dict)
 
@@ -89,6 +90,30 @@ class PackageMetadata:
     package_id: str
     package_version: str | None = None
     root: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HostPackageInstallRequest:
+    package_id: str
+    version: str
+    operation: str = "install"
+    container_id: str = ""
+    container_version: str = ""
+    event_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class PackageInstallOutcome:
+    event_id: str
+    operation: str
+    package_id: str
+    version: str
+    status: str
+    active: bool
+    enabled: bool
+    error: str = ""
+    container_id: str = ""
+    container_version: str = ""
 
 
 MatchPattern: TypeAlias = Mapping[str, object]
@@ -120,6 +145,9 @@ EventType 使用字符串，不使用枚举。业务平台可以在自己的仓�
 - EventType 必须匹配 `^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$`。`ops.` 前缀由 Core 保留，调用方不得登记、覆盖或注销该前缀下的事件。
 - HandlerId 是所属 Bus 实例内唯一的不透明字符串，用于注销和宿主追踪注册记录，不构成授权。
 - `PackageMetadata.package_id` 和 `SessionContext.session_id` 必须非空；缺失字段不得从 EventInput 推断。
+- `SessionContext.agent_id` 是可选成员身份，提供时必须为非空字符串。Bus 从真实 AgentSession 的
+  `get_agent_id()` 读取，并在上下文规范化、只读复制和嵌套调用中保留；无 Agent Card 的 Session 保持 `None`。
+  原有三个位置参数的含义不变，不从 EventInput 或 Runtime 猜测缺失身份。
 - `SessionContext.metadata` 和 MatchPattern 只允许 `None`、`bool`、`int`、`float`、`str`，以及由这些值递归组成的映射和序列。Bus 在边界复制并转成只读形态。
 - MatchPatternFunc 与 EventType 可选 Validator 必须同步、无阻塞、无业务副作用，并且返回严格的 `bool`。
 
@@ -130,6 +158,7 @@ EventType 使用字符串，不使用枚举。业务平台可以在自己的仓�
 - 标识与模型：EventType、EventInput、EventOutput、HandlerId、OPS_BUILD_EVENT_TYPE、HandlerLevel、Event、SessionContext、PackageMetadata、MatchPattern、MatchPatternFunc、EventInputValidator、EventOutputValidator。
 - 回调与协议：EventHandler、OpsMethod、ExtensionEventBusProtocol。
 - 运行时对象：EventNext（`openjiuwen/core/events/event_next.py`）、EventHandlerOpsBuilder 和 EventHandlerOps（`openjiuwen/core/events/ops.py`）、ExtensionEventBus。
+- 宿主包生命周期：`HostPackageInstallRequest`、`PackageInstallOutcome`、`register_host_package_lifecycle`（见 4.4.1）。
 
 事件专属 DTO 不提升到顶层公共导出；例如 `prompt.attachment` 的输入、输出和 matcher
 从其内置事件模块直接导入，具体业务契约见 [F_16](../features/F_16_prompt-attachment-event.md)。
@@ -241,6 +270,15 @@ Bus 按以下顺序处理普通调用：
 8. 将最外层合法结果交给调用方；CORE 或入口校验失败时 `trigger()` 失败。
 
 Validator 返回 `False` 表示业务值非法；Validator 抛异常或返回非 `bool` 时视为事件定义错误，原样传播，不适用扩展 Handler 的 skip。预置事件通过同一注册参数声明 Validator，不增加专用容错分支。
+
+#### 4.4.1 宿主包生命周期回调
+
+`package.install` 支持两种输入：Registry 使用的 `InstallRequest`，以及宿主加载自身成员使用的 `HostPackageInstallRequest`；只有后者进入宿主回调分支，普通管理请求仍转发给包的 Registry 编排。
+
+- `register_host_package_lifecycle(bus, *, install_handler, outcome_handler)` 按 Bus 注册回调，内部使用 `WeakKeyDictionary`，Bus 回收后自动清理；同一 Bus 再次注册会覆盖旧回调。
+- 收到 `HostPackageInstallRequest` 时，Core 调用 `install_handler`；结果必须是 `PackageInstallOutcome`。回调异常或返回非该类型时，Core 生成 failed outcome 并发布 `package.install_failed`，不让成员静默停留 pending。
+- 成功/失败结果分别以 `package.install_finish` / `package.install_failed` 发布，交给同一 Bus 的 `outcome_handler`。发布失败只记录日志，不改变已经得到的加载结果。
+- 没有注册宿主回调的 Bus 不处理该类输入；旧 Bus 不认识新增事件类型时按未知事件忽略。
 
 ### 4.5 EventNext
 
@@ -367,6 +405,21 @@ Core 预置 `prompt.section` 和 `prompt.compose` 两个提示词事件，详细
 - `ops.prompt.compose(input)` 是显式触发一条新的 `prompt.compose` 事件链的方法，使用当前 Ops 的 `SessionContext`，不推进调用方当前 EventNext；`prompt.section` 不提供同名方法。
 - Agent Loop 在所有 `BEFORE_MODEL_CALL` rail 完成后、最终 system message 渲染前触发 compose；无 Bus 时保留 native builder fallback。最终 SystemMessage、ContextWindow 和 usage report 复用同一 request-local section snapshot，不建立跨请求 prompt cache。
 
+### 4.6.5 Agent Runtime 与成员 Ops
+
+- `AgentRuntime` 使用 `(session_id, agent.card.id)` 保存弱引用。`bind(session_id, agent)` 和
+  `unbind(session_id, agent)` 保持原签名；相同复合键替换，解绑只移除仍指向该对象的绑定。
+- `get(session_id, *, agent_id=None)` 在指定身份时只查精确键；未命中返回 `None`，不回退其他成员。
+  旧单参数查询返回该会话最后绑定且仍存活的 Agent，无候选时返回 `None`，不因多绑定报错。
+  仅保留复合键弱引用表；重复绑定同一复合键先删除再插入，以更新绑定顺序。
+- `ops.tool.check`、`ops.tool.call`、`ops.agent.spawn` 使用当前 `SessionContext` 的复合身份解析 Agent。
+  工具执行和 spawn 在使用真实 Session 前，同时检查会话 ID 与已提供的成员 ID，归属不一致时拒绝执行。
+- `turn.start/step/complete`、`tool.check/call` 沿用当前真实 Session 与私有 TriggerContext；Bus 为其
+  Handler 保留成员身份。执行闭包不再通过 Runtime 重建；已有 `tool.check` 输入同步暴露当前 Agent ID。
+- 调用方负责注册和释放 Agent。本次身份契约不新增 Team 成员生命周期绑定，也不恢复 Team 的
+  `prompt.compose/section` 或 `prompt.attachment` 旁路；未迁移的 session-only 消费方保留最后绑定语义，
+  不保证成员隔离。
+
 ### 4.7 错误码与取消
 
 Events 不定义专属异常类。契约失败通过 Core `raise_error` 使用下列 StatusCode；均解析为不可自动重试的 ValidationError。
@@ -401,6 +454,7 @@ USER / BUILTIN Handler 在自身抛异常、返回非 awaitable、转发输入�
 - 嵌套深度、宿主并发限额、输入大小和 Handler 数量没有公共默认值。
 - 同进程回调、只读模型和受控注册入口不构成恶意代码沙箱。
 - 当前没有旧 Events 公共 API，S_01 是首版兼容基线。后续修改公共名称、参数、默认值、错误码或不变量时，必须同步本规约和契约测试。
+- 宿主包生命周期模型与事件为新增契约：未注册回调和未登记事件类型的旧 Bus 行为不变；`make_core_handler` 的 `bus` 为可选参数，旧调用签名保持可用。
 
 ## 7. 验证索引
 
@@ -413,3 +467,17 @@ Events 实现与专项测试已建立，以下按开发计划当前工作项编�
 - EV-16/EV-17 Prompt section/compose：事件 Validator、Matcher、AgentRuntime CORE、section 子链、PromptMode、显式 Ops 和 Agent Loop 最终 renderer → `tests/unit_tests/core/events/test_prompt_events.py`、`test_prompt_compose_ops.py`、`tests/unit_tests/agent/react_agent/test_prompt_event_integration.py`。
 
 完整场景、执行命令、版本环境和实际结果由对应 feature 及[开发计划](../designs/events-development-plan.md)记录。
+
+## 8. tool.check 自然触发与显式查询
+
+- 发布 ExtensionEventBus 后，每个首次进入 AbilityManager 单工具执行入口的调用触发一次自然
+  `tool.check`，位于 `BEFORE_TOOL_CALL` rails 之前。模型调用和 `ops.tool.call()` 使用相同入口。
+- 输入保留实际 `tool_call_id`、`tool_name`、`agent_id`；私有回调上下文包含 tool.call Handler 改写后的参数。
+- 自然 CORE 默认返回 allow。最终 allow 继续原有 SDK/Swarm 权限检查；最终 deny 返回带调用 ID 的
+  `[PERMISSION_DENIED]` 工具结果；最终 ask 进入本次确认，批准后继续检查，拒绝不执行，无效答复继续等待。
+- 事件不依赖权限 Rail 是否挂载；基类权限 Rail 不再发自然事件。最终 allow 不覆盖后续内置权限拒绝。
+- 普通审批恢复沿用已有答复上下文，客户端结果完成分支不重复检查，新调用仍触发。
+  本次不修改中断 Handler 或扩展嵌套恢复协议；没有自身恢复条目的外层包装调用可能再次触发。
+  不新增 session 级已检查注册表。tool.call 完全短路时没有执行尝试，也不补发自然检查。
+- 显式 ops.tool.check 保留独立查询行为、无真实调用 ID、原权限引擎 CORE 与重入保护；
+  同一自然调用的 Handler 可以主动发起独立查询，这不计入自然事件的一次触发限制。

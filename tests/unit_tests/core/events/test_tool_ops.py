@@ -49,6 +49,7 @@ def _react_agent() -> ReActAgent:
 
 def _deep_agent(react_agent: ReActAgent | None, rails: list | None = None) -> MagicMock:
     deep = MagicMock(spec=DeepAgent)
+    deep.card = react_agent.card if react_agent is not None else AgentCard(id="ops-tool-agent")
     deep.react_agent = react_agent
     deep.find_rails_by_type.return_value = rails or []
     return deep
@@ -71,10 +72,15 @@ async def _ops(session_context) -> tuple[ExtensionEventBus, EventHandlerOps]:
 @pytest.mark.asyncio
 async def test_ops_tool_call_runs_one_tool_through_single_item_batch() -> None:
     seen: list = []
+    checks: list = []
 
     async def capture(event: Event, ops: EventHandlerOps | None, event_next: EventNext) -> object:
         del ops
         seen.append(event.event_input)
+        return await event_next(event)
+
+    async def capture_check(event: Event, ops: EventHandlerOps | None, event_next: EventNext) -> object:
+        checks.append(event.event_input)
         return await event_next(event)
 
     session = create_agent_session(session_id="ops-tool-call-session")
@@ -84,7 +90,9 @@ async def test_ops_tool_call_runs_one_tool_through_single_item_batch() -> None:
     await Runner.start()
     try:
         bus, ops = await _ops(SessionContext(session.get_session_id()))
+        Runner.set_extension_bus(bus)
         bus.register_event_handler(TOOL_CALL, capture, {}, HandlerLevel.USER)
+        bus.register_event_handler(TOOL_CHECK, capture_check, {}, HandlerLevel.USER)
 
         @with_session(session)
         async def invoke() -> ToolCallEventOutput:
@@ -92,11 +100,13 @@ async def test_ops_tool_call_runs_one_tool_through_single_item_batch() -> None:
 
         output = await invoke()
     finally:
+        Runner.set_extension_bus(None)
         react_agent.ability_manager.teardown_tools()
         await Runner.stop()
 
     assert len(seen) == 1 and len(seen[0]) == 1
     item = seen[0][0]
+    assert len(checks) == 1 and checks[0].tool_call_id == item.tool_call_id
     assert item.tool_name == "echo" and item.tool_call_id
     assert isinstance(output, ToolCallEventOutput)
     assert output.tool_call_id == item.tool_call_id

@@ -19,6 +19,7 @@ from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.harness.personal_context import _capacity_commit as commit_worker
 from openjiuwen.harness.personal_context import context_capacity as capacity
 from openjiuwen.harness.personal_context import context_pipeline as pipeline
+from openjiuwen.harness.personal_context import context_retirement as retirement
 from openjiuwen.harness.personal_context import context_usage as usage
 from openjiuwen.harness.personal_context.config import PersonalContextConfig
 from openjiuwen.harness.personal_context.models import FetchBatch, RawChangeItem
@@ -129,9 +130,24 @@ def test_successful_capacity_removal_preserves_description_coverage(tmp_path):
     (root / "old.md").rename(topic / "old.md")
     (root / "description.md").write_text("# Context\n[Topic](topic/description.md)\n", encoding="utf-8")
     (topic / "description.md").write_text("# Topic\n[Old](old.md)\n", encoding="utf-8")
-    result = capacity.maintain_capacity(tmp_path, limit_bytes=1000)
-    assert result["removed_count"] == 1
-    capacity._validate_description_coverage(root)
+    leases = [retirement.register_sandbox(tmp_path) for _ in range(2)]
+    try:
+        result = capacity.maintain_capacity(tmp_path, limit_bytes=1000)
+        assert result["removed_count"] == 1
+        pipeline._validate_description_coverage(root)
+        records = [json.loads(path.read_text(encoding="utf-8"))
+                   for path in (tmp_path / "state/context-retired").glob("*.json")]
+        assert {record["kind"] for record in records} == {"page", "topic"}
+        assert all(set(record["sandbox_ids"]) == {lease[0] for lease in leases} for record in records)
+    finally:
+        for lease in leases:
+            retirement.release_sandbox(lease)
+    # Each optional cleanup is budgeted; later rounds finish leftover records.
+    for _ in range(8):
+        capacity.maintain_capacity(tmp_path, limit_bytes=1000)
+        if not list((tmp_path / "state/context-retired").iterdir()):
+            break
+    assert not list((tmp_path / "state/context-retired").iterdir())
 
 
 # Whole-job start failure, preparation timeout/cancellation, and subsequent
@@ -163,10 +179,8 @@ async def test_stuck_commit_child_is_killed_and_releases_its_real_lock(tmp_path,
         return child
 
     monkeypatch.setattr(capacity.subprocess, "Popen", slow_worker)
-    # Separate slow CI startup from the production ready/kill window. Keep the
-    # post-ready kill window short so this test still proves a sub-second kill.
+    # Separate slow CI startup from the production ready/kill window.
     monkeypatch.setattr(capacity, "_COMMIT_TIMEOUT_SECONDS", 5)
-    monkeypatch.setattr(capacity, "COMMIT_LOCK_SECONDS", 0.1)
     stop = threading.Event()
     began = time.monotonic()
     task = asyncio.create_task(asyncio.to_thread(
@@ -193,6 +207,49 @@ async def test_stuck_commit_child_is_killed_and_releases_its_real_lock(tmp_path,
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_kind", ["task", "callback"])
+async def test_cancelled_update_wait_releases_priority_lock(tmp_path, cancel_kind):
+    (tmp_path / "state").mkdir()
+    cancelled = False
+
+    async def publish():
+        async with usage.context_update_lock(tmp_path, cancelled=lambda: cancelled):
+            pytest.fail("the occupied update lock must not be acquired")
+
+    with FileLock(tmp_path / "state/context_update.lock", timeout=0):
+        task = asyncio.create_task(publish())
+        await _until(lambda: commit_worker._publication_waiting(tmp_path / "state"))
+        if cancel_kind == "task":
+            task.cancel()
+        else:
+            cancelled = True
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        with FileLock(tmp_path / "state/context_priority.lock", timeout=0):
+            pass
+    async with usage.context_update_lock(tmp_path):
+        pass
+
+
+def test_commit_child_uses_manifest_lock_instead_of_manifest_parent(tmp_path, monkeypatch):
+    root, plan_path, plan = _plan(tmp_path)
+    unrelated = tmp_path / "elsewhere/deep"
+    unrelated.mkdir(parents=True)
+    moved_plan = unrelated / plan_path.name
+    plan_path.replace(moved_plan)
+
+    def unexpected_launch(*_args, **_kwargs):
+        pytest.fail("publication intent must prevent launching an optional writer")
+
+    monkeypatch.setattr(capacity.subprocess, "Popen", unexpected_launch)
+    with FileLock(tmp_path / "state/context_priority.lock", timeout=0):
+        result = capacity._commit_candidate(moved_plan, deadline=time.monotonic() + 2, cancelled=lambda: False)
+    assert result["status"] != "succeeded"
+    assert (root / "old.md").exists()
+    assert "[Old]" in (root / "description.md").read_text(encoding="utf-8")
 
 
 @pytest.mark.asyncio
@@ -295,17 +352,16 @@ async def test_queued_publication_protects_its_reads_from_capacity_deletion(
         victim = next(path for path in root.rglob("*.md") if path.name != "description.md")
         relative = victim.relative_to(root).as_posix()
         candidate = tmp_path / "gc-candidate"
-        shutil.copytree(root, candidate)
-        (candidate / relative).unlink()
-        capacity._repair_navigation(candidate, {relative})
+        replacements, removed = capacity._prepare_capacity_candidate(
+            root, candidate, {relative}, capacity._markdown_sizes(root),
+        )
         before = {path.relative_to(root).as_posix(): path for path in root.rglob("*.md")}
-        after = {path.relative_to(candidate).as_posix(): path for path in candidate.rglob("*.md")}
         manifest = {
             "root": str(root), "candidate": str(candidate),
             "lock": str(tmp_path / "state/context_update.lock"),
             "baseline": {name: capacity._file_signature(path) for name, path in before.items()},
-            "replace": [name for name, path in after.items() if path.read_bytes() != before[name].read_bytes()],
-            "remove": sorted(before.keys() - after.keys()),
+            "replace": list(replacements),
+            "remove": sorted(removed),
         }
         attempts = []
         original_copytree = pipeline.shutil.copytree

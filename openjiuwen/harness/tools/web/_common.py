@@ -29,6 +29,14 @@ _USER_AGENT = (
 )
 _REQUEST_HEADERS = {"User-Agent": _USER_AGENT}
 
+# The reader proxy at r.jina.ai is fronted by Cloudflare, which answers a client
+# that claims desktop Chrome while presenting a Python TLS handshake with HTTP
+# 403. A neutral User-Agent is served normally. The search engines have the
+# opposite relationship: they challenge the neutral User-Agent and serve the
+# browser one, so the two request shapes must not share a header constant.
+_READER_USER_AGENT = "Mozilla/5.0"
+_READER_REQUEST_HEADERS = {"User-Agent": _READER_USER_AGENT}
+
 # Environment variable names (centralized so every module reads the same key).
 _FREE_SEARCH_DEBUG_ENV = "FREE_SEARCH_DEBUG"
 _FREE_SEARCH_DEBUG_DIR_ENV = "FREE_SEARCH_DEBUG_DIR"

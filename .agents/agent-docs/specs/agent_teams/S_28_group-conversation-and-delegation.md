@@ -12,7 +12,7 @@ author_email: cla@openjiuwen.com
 
 # S_28 群聊输入与文件归档
 
-最近修订：2026-10-22。关联特性：[F_112](../../features/agent_teams/F_112_group-conversation-and-delegation.md)。
+最近修订：2026-11-26。关联特性：[F_112](../../features/agent_teams/F_112_group-conversation-and-delegation.md)。
 
 ## 职责与入口
 
@@ -160,7 +160,23 @@ TeamMemberSpec 可预置该角色，也可通过 TeamBackend.spawn_host_managed_
 register_host_managed_inbound(member_name, callback) 独立注册或撤销通知。
 群 Leader 为被提及且非发送者自身的宿主后台投递 ConversationMessage。普通专家唤醒与消息处理独立进行。
 回调是进程内资源，运行时就绪后由宿主重建。后台通知有并发上限和超时，暂停、停止时取消等待；同步回调在线程中运行。
+取消通知时，已启动的消息查询及其 session 清理必须完成后才传播取消；重复取消和通知超时不能取消该查询。暂停、停止先停止事件分发，取消其他通知任务并等待框架读取清理，再释放会话；当前通知回调调用停止时跳过自身取消，不等待宿主回调退出。宿主回调仍可取消；查询沿用数据库 watchdog 与锁等待语义，通知超时不代表整个清理过程的时间上限。
 同一会话中，同一消息对同一成员的进行中通知和近期成功通知在进程内去重。失败的接收者可随事件重投重试。通知超时、取消、缺失或跨进程重启时，由宿主按已持久化群消息补扫和去重。
 群消息允许该角色发言或被提及。向该角色直发、批量直发或分配团队任务时返回明确失败，成员也不能自行认领任务。该角色不进入普通智能体的启动目标，也不计入私信、普通广播或群聊广播的 core 未读接收者。
 新团队在写库前校验预置宿主管理成员的身份，注册失败时清理本次创建的团队和名册行，允许修正配置或恢复数据库后再次建团。
 此角色不继承人类成员身份或任务控制语义，也不替代宿主的请求授权、排队、审批和投递。
+
+## 成员通知
+
+关联设计：`D-20261121-0832-group-member-notification`。宿主可在公开群消息写入之后请成员响应该消息，而不修改消息的 mentions。
+`TeamBackend.notify_group_member(member_name, message_id, *, notification_id)` 仅在群聊运行时可用，返回 `GroupNotificationResult(created, duplicate)`。
+成员必须存在、未离开、角色不是 passive_human / host_managed，且不是该消息的发送者；消息必须是本团队已持久化的群聊广播。任一条件不满足抛 ValueError，不产生记录。
+notification_id 由宿主提供并作为幂等键；重复提交返回 duplicate，不产生第二条记录，但会再次发布该消息的 BROADCAST 事件，供事件丢失后重试。成功只表示通知已持久化，不表示成员已读或已回复。
+
+通知保存在每会话动态表 `group_notification_<session>`，每条带独立的 consumed_at。该表与其他会话动态表一同创建和清理。
+“群消息是否寻址到成员”的条件为：成员在 mentions 中且消息高于其 read_at，或存在对（成员, 消息）的待消费通知。待消费通知不受 read_at 影响。
+`get_unread_group_members`、`get_broadcast_messages` 与未读接收者统计都按此条件；事件回调、轮询、退出前 drain、外部收件箱和团队完成判定因此得到相同行为。
+成员成功接收该消息并标记已读时，同一事务把对应通知标为已消费；read_at 仍只在消息时间更大时前进，不会后退。
+被通知的消息早于成员 read_at 时，摘录窗口只含触发消息本身，成员按需读取 history.jsonl。
+
+core 不提供撤回入口，暂停或停止时也不清除待消费通知；成员下次运行时仍会处理。通知不设过期，不承诺恰好一次投递，边界与群聊消息相同。

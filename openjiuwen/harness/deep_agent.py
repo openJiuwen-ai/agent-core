@@ -71,6 +71,7 @@ from openjiuwen.core.foundation.llm import BaseMessage, SystemMessage
 from openjiuwen.core.foundation.tool import Tool, ToolCard
 from openjiuwen.core.kv_cache.kv_cache_metadata import KV_CACHE_AFFINITY_PARENT_SESSION_ID_ENV
 from openjiuwen.core.runner import Runner
+from openjiuwen.core.session import with_session
 from openjiuwen.core.session.agent import Session, create_agent_session
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.session.stream.base import OutputSchema, StreamMode
@@ -249,10 +250,7 @@ _DEFAULT_DIRECT_TOOL_NAMES = frozenset(
         "subagent_close",
         "subagent_resume",
         "ask_user",
-        "todo_create",
-        "todo_list",
-        "todo_get",
-        "todo_modify",
+        "todo_write",
         "skill_tool",
         "memory_search",
         "memory_get",
@@ -2252,7 +2250,7 @@ class DeepAgent(BaseAgent):
             if raw_query:
                 if run_context is None:
                     run_context = RunContext(extra={"raw_query": raw_query})
-                else:
+                elif run_context.extra.get("raw_query_origin") != "human":
                     run_context.extra["raw_query"] = raw_query
         elif isinstance(inputs, str):
             query = inputs
@@ -2306,6 +2304,8 @@ class DeepAgent(BaseAgent):
     ) -> RunContext:
         """Return a per-round RunContext with refreshed raw_query."""
         extra = dict(run_context.extra)
+        # Follow-up text has no independently attested origin at this boundary.
+        extra.pop("raw_query_origin", None)
         extra["raw_query"] = raw_query
         return RunContext(
             reason=run_context.reason,
@@ -3133,6 +3133,7 @@ class DeepAgent(BaseAgent):
         state.turn_state = turn
         return turn
 
+    @with_session()
     async def _bind_turn_state(
         self,
         ctx: AgentCallbackContext,
@@ -3198,6 +3199,7 @@ class DeepAgent(BaseAgent):
             updated["usage"] = output.usage
         return updated
 
+    @with_session()
     async def _trigger_turn_complete(
         self,
         ctx: AgentCallbackContext,
@@ -4405,11 +4407,11 @@ class DeepAgent(BaseAgent):
             self.clear_state(session)
             proposal_succeeded = True
             return RoundOutcome(next_work=next_work)
-        except Exception:
+        except Exception as exc:
             logger.exception("[DeepAgent] interaction round execution failed")
             return RoundOutcome(
                 error_code="round_execution_error",
-                error_message="interaction round execution failed",
+                error_message=str(exc) or "interaction round execution failed",
             )
         finally:
             if proposal_binding is not None:

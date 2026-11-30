@@ -6,6 +6,7 @@ import datetime
 import hashlib
 import os
 import pathlib
+import tempfile
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from typing import Optional, Tuple, Dict, Any, Literal, List, AsyncIterator, Iterator
@@ -509,16 +510,30 @@ class FsOperation(BaseFsOperation):
                 else:
                     data_bytes = content if isinstance(content, (bytes, bytearray)) else bytes(content)
 
-                write_mode = "xb" if create_if_absent else "ab" if append else "wb"
-                try:
-                    async with aiofiles.open(file_path, mode=write_mode) as f:
+                if conditional_write_requested:
+                    # Preserve target write-permission checks before atomic publication.
+                    if expected_hash is not None and not os.access(file_path, os.W_OK):
+                        raise PermissionError(f"Permission denied: {file_path}")
+                    # Publish complete bytes under the same lock as the version check.
+                    with tempfile.NamedTemporaryFile(dir=file_path.parent, delete=False) as temporary:
+                        temporary_path = pathlib.Path(temporary.name)
+                    try:
+                        async with aiofiles.open(temporary_path, mode="wb") as f:
+                            await f.write(data_bytes)
+                        self._apply_permissions(temporary_path, permissions)
+                        if create_if_absent:
+                            try:
+                                os.link(temporary_path, file_path)
+                            except FileExistsError:
+                                return version_conflict()
+                        else:
+                            os.replace(temporary_path, file_path)
+                    finally:
+                        temporary_path.unlink(missing_ok=True)
+                else:
+                    async with aiofiles.open(file_path, mode="ab" if append else "wb") as f:
                         await f.write(data_bytes)
-                except FileExistsError:
-                    if create_if_absent:
-                        return version_conflict()
-                    raise
-
-                self._apply_permissions(file_path, permissions)
+                    self._apply_permissions(file_path, permissions)
 
             success_result = WriteFileResult(
                 code=StatusCode.SUCCESS.code,
