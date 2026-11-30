@@ -130,7 +130,9 @@ def _is_plain_variable(node: Any, source: bytes) -> bool:
 
 
 def _script_accesses(name: str, words: list[str]) -> tuple[tuple[str, FileAction], ...]:
-    if not is_script_interpreter(Path(name).name) or not words or not words[0] or words[0].startswith("-"):
+    if not is_script_interpreter(Path(name).name) or not words:
+        raise _UnsupportedSyntax
+    if not words[0] or words[0].startswith("-"):
         raise _UnsupportedSyntax
     return ((words[0], "exec"),)
 
