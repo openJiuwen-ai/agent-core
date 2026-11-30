@@ -41,6 +41,7 @@ from openjiuwen.extensions.tracer_otel.config import OtelTracerConfig
 from openjiuwen.extensions.tracer_otel.handler import OtelAgentHandler, OtelWorkflowHandler
 from openjiuwen.extensions.tracer_otel.semconv import (
     GEN_AI_OPERATION_NAME,
+    OJ_SESSION_ID,
     OJ_STATUS,
     OJ_WORKFLOW_COMPONENT_ID,
     OJ_WORKFLOW_COMPONENT_NAME,
@@ -177,6 +178,85 @@ class TestE2ESimpleWorkflow:
         assert next_spans
         assert {span.attributes[OJ_TRACE_ID] for span in next_spans} == {"next-run"}
         assert all(span.context.trace_id != cancelled_span.context.trace_id for span in next_spans)
+
+    @pytest.mark.parametrize("cancel_session", ["batch-session", "stream-session"])
+    async def test_cancellation_cleans_own_end_node_with_a_shared_id(self, cancel_session):
+        _register_otel_handlers()
+        handler = TracerHandlerRegistry.get_workflow_handlers()["otel_workflow"]
+        batch_started = asyncio.Event()
+        stream_started = asyncio.Event()
+
+        class WaitingEnd(WorkflowComponent):
+            async def invoke(self, inputs: Input, session: WFSession, context: ModelContext) -> Output:
+                batch_started.set()
+                await asyncio.Future()
+
+            async def transform(
+                self, inputs: Input, session: WFSession, context: ModelContext,
+            ) -> AsyncIterator[Output]:
+                value = await anext(inputs["value"])
+                stream_started.set()
+                await asyncio.Future()
+                yield {"value": value}
+
+        class SourceNode(WorkflowComponent):
+            async def stream(self, inputs: Input, session: WFSession, context: ModelContext) -> AsyncIterator[Output]:
+                yield {"value": 1}
+
+        streaming = Workflow()
+        streaming.set_start_comp("stream-start", Start())
+        streaming.add_workflow_comp("source", SourceNode(), comp_ability=[ComponentAbility.STREAM])
+        streaming.add_connection("stream-start", "source")
+        streaming.set_end_comp(
+            "end", WaitingEnd(), stream_inputs_schema={"value": "${source.value}"}, response_mode="streaming",
+        )
+        streaming.add_stream_connection("source", "end")
+
+        batch = Workflow()
+        batch.set_start_comp("batch-start", Start())
+        batch.set_end_comp("end", WaitingEnd())
+        batch.add_connection("batch-start", "end")
+
+        tasks = {"stream-session": asyncio.create_task(
+            streaming.invoke({}, create_workflow_session(session_id="stream-session"))
+        )}
+        try:
+            await asyncio.wait_for(stream_started.wait(), timeout=5)
+            tasks["batch-session"] = asyncio.create_task(
+                batch.invoke({}, create_workflow_session(session_id="batch-session"))
+            )
+            await asyncio.wait_for(batch_started.wait(), timeout=5)
+
+            active = handler._span_manager.get("end")
+            deferred = handler._deferred_end_starts["end"]
+            assert active.session_id == "batch-session"
+            assert deferred["session_id"] == "stream-session"
+
+            task = tasks[cancel_session]
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+
+            finished = [
+                span for span in _EXPORTER.get_finished_spans()
+                if span.attributes.get(OJ_WORKFLOW_COMPONENT_ID) == "end"
+            ]
+            if cancel_session == "batch-session":
+                assert handler._span_manager.get("end") is None
+                assert handler._deferred_end_starts["end"] is deferred
+                (span,) = finished
+                assert span.attributes[OJ_SESSION_ID] == cancel_session
+                assert span.attributes[OJ_STATUS] == "interrupted"
+            else:
+                assert "end" not in handler._deferred_end_starts
+                assert handler._span_manager.get("end") is active
+                assert active.span.is_recording()
+                assert not finished
+        finally:
+            for task in tasks.values():
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
 
     async def test_simple_workflow_invoke(self):
         _register_otel_handlers()

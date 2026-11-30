@@ -1653,20 +1653,29 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
             state = self._span_manager.get(invoke_id)
             deferred = self._deferred_end_starts.get(invoke_id)
             owner = (workflow_id, session_id)
-            if state is not None and (state.workflow_id, state.session_id) != owner:
+            owns_deferred = deferred is not None and (
+                deferred["metadata"].get("workflow_id"), deferred["session_id"]
+            ) == owner
+            if state is None:
+                if owns_deferred:
+                    self._finish_call(invoke_id, None, NodeStatus.INTERRUPTED)
                 return
-            if deferred is not None and (deferred["metadata"].get("workflow_id"), deferred["session_id"]) != owner:
-                return
-            self._finish_call(invoke_id, None, NodeStatus.INTERRUPTED)
+            if owns_deferred:
+                # Materializing here would overwrite the existing span for this invoke ID.
+                self._deferred_end_starts.pop(invoke_id)
+            if (state.workflow_id, state.session_id) == owner:
+                self._finish_call(invoke_id, None, NodeStatus.INTERRUPTED, materialize_deferred=False)
         except Exception as exc:
             session_logger.warning("otel workflow handler: on_call_cancel failed: %s", exc)
 
-    def _finish_call(self, invoke_id: str, outputs: Any, status: NodeStatus) -> None:
+    def _finish_call(
+        self, invoke_id: str, outputs: Any, status: NodeStatus, *, materialize_deferred: bool = True,
+    ) -> None:
         try:
             # Deferred end node whose finalize marker never arrived (stream
             # error / interrupt): fall back to the old [first-chunk, done]
             # window using the stashed begin timestamp.
-            deferred = self._deferred_end_starts.pop(invoke_id, None)
+            deferred = self._deferred_end_starts.pop(invoke_id, None) if materialize_deferred else None
             if deferred is not None:
                 self._materialize_deferred_span(
                     invoke_id, deferred, start_time=deferred["begin_time"]
