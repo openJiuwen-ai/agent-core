@@ -30,6 +30,7 @@ from uuid import uuid4
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.foundation.llm import Model
 from openjiuwen.core.foundation.store.base_embedding import EmbeddingConfig
 from openjiuwen.harness.personal_context._run_token_usage import RunUsage, run_usage_scope, summarize_run_usage
 from openjiuwen.harness.personal_context._run_token_usage_store import (
@@ -439,8 +440,10 @@ class PersonalContext:
 
         return getattr(StatusCode, name, StatusCode.CONTEXT_PROACTIVE_CONFIG_INVALID)
 
-    def __init__(self, *, home: str | Path) -> None:
+    def __init__(self, *, home: str | Path, model_factory: Callable[..., Model] | None = None) -> None:
+        """Use the host's model constructor with the validated model_client_config and model_config."""
         self._home = Path(home).expanduser().resolve()
+        self._model_factory = model_factory
         self._state = "CREATED"
         self._state_lock = asyncio.Lock()
         self._activation_task: asyncio.Task[None] | None = None
@@ -1029,6 +1032,7 @@ class PersonalContext:
                 home=self._home,
                 config=config,
                 input_queue=self._pipeline_queue,
+                model_factory=self._model_factory,
                 embedding_config=self._embedding_config,
                 progress_callback=report_pipeline_phase,
                 profile_callback=report_pipeline_profile,
