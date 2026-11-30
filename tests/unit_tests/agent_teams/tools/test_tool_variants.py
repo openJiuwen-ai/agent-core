@@ -170,8 +170,8 @@ async def test_create_task_variant_classes_and_schema(db):
 
     # Parameter descriptions are shared: same locale key, same string.
     assert (
-        node(autonomous)["properties"]["title"]["description"]
-        == node(scheduled)["properties"]["title"]["description"]
+            node(autonomous)["properties"]["title"]["description"]
+            == node(scheduled)["properties"]["title"]["description"]
     )
 
 
@@ -199,8 +199,8 @@ async def test_send_message_variant_narrows_to_enum(db):
 
     # content/summary descriptions are reused verbatim from send_message.*
     assert (
-        member_send.card.input_params["properties"]["content"]["description"]
-        == leader_send.card.input_params["properties"]["content"]["description"]
+            member_send.card.input_params["properties"]["content"]["description"]
+            == leader_send.card.input_params["properties"]["content"]["description"]
     )
 
 
@@ -717,10 +717,81 @@ async def test_update_task_rejects_malformed_reviewer(db):
 
     not_json = await update_task.invoke({"task_id": "r1", "reviewer": f"[{DEV_2}]"})
     assert not not_json.success
-    assert "array of member names" in not_json.error
+    assert "array of role labels" in not_json.error
 
     task = await backend.task_manager.get("r1")
     assert task.reviewers() == [DEV_2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_autonomous_create_task_rejects_review_fields(db):
+    """自主模式 create_task 没有验收字段：显式拒绝，不静默丢弃 reviewer。"""
+    backend = _backend(db, LEADER_NAME, True)
+    create_task = _by_name(
+        create_team_tools(role="leader", agent_team=backend), "create_task"
+    )
+
+    result = await create_task.invoke(
+        {"tasks": [{"title": "t", "content": "c", "reviewer": [DEV_2]}]}
+    )
+
+    assert not result.success
+    assert "update_task(reviewer=" in result.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_update_task_rejects_unusable_reviewers_in_autonomous(db):
+    """自认领模式没有调度器造临时验证者，reviewer 必须是当前成员且不是 leader。
+
+    非成员名（如模型产出的 "["）或 leader 都无法调用 verify_task：任务会
+    永挂 in_review。写入口直接拒绝，不落库。
+    """
+    from openjiuwen.agent_teams.schema.task import TaskGraphSpec
+
+    backend = _backend(db, LEADER_NAME, True)
+    await backend.task_manager.add_graph(
+        [TaskGraphSpec(title="t", content="c", task_id="r1", assignee=DEV_1)]
+    )
+    update_task = _by_name(
+        create_team_tools(role="leader", agent_team=backend), "update_task"
+    )
+
+    ghost = await update_task.invoke({"task_id": "r1", "reviewer": ["["]})
+    assert not ghost.success
+    assert "current team members" in ghost.error
+
+    leader = await update_task.invoke({"task_id": "r1", "reviewer": [LEADER_NAME]})
+    assert not leader.success
+    assert "cannot be the leader" in leader.error
+
+    assert (await backend.task_manager.get("r1")).reviewers() == []
+
+    ok = await update_task.invoke({"task_id": "r1", "reviewer": [DEV_2]})
+    assert ok.success, ok.error
+    assert (await backend.task_manager.get("r1")).reviewers() == [DEV_2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_autonomous_reviewer_assignment_starts_member(db):
+    """懒拉起成员被指派 reviewer 时要主动启动，否则送审事件没有订阅者。"""
+    from openjiuwen.agent_teams.schema.task import TaskGraphSpec
+
+    backend = _backend(db, LEADER_NAME, True)
+    backend.autostart_member = AsyncMock(return_value=True)
+    await backend.task_manager.add_graph(
+        [TaskGraphSpec(title="t", content="c", task_id="r1", assignee=DEV_1)]
+    )
+    update_task = _by_name(
+        create_team_tools(role="leader", agent_team=backend), "update_task"
+    )
+
+    result = await update_task.invoke({"task_id": "r1", "reviewer": [DEV_2]})
+
+    assert result.success, result.error
+    backend.autostart_member.assert_awaited_once_with(DEV_2)
 
 
 @pytest.mark.asyncio
