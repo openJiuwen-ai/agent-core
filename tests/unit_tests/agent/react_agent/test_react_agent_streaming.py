@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import pytest
 
-from openjiuwen.core.foundation.llm.schema.message import UsageMetadata
+from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, UsageMetadata
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
 from openjiuwen.core.session.agent import create_agent_session
 from openjiuwen.core.single_agent.agents.react_agent import ReActAgent, ReActAgentConfig
@@ -276,3 +276,91 @@ class TestReActAgentStreaming(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])
+
+
+class TestReActAgentStreamingReviewFixes(unittest.IsolatedAsyncioTestCase):
+    """Review-feedback regressions: probe-less stream items keep the legacy
+    window; degenerate single-output-chunk windows do not write a 0 TPOT."""
+
+    @pytest.mark.asyncio
+    async def test_plain_message_chunks_keep_legacy_window(self):
+        """set_llm() accepts any duck-typed stream. Fakes yielding plain
+        AssistantMessage (no carries_output_token probe) must keep working:
+        the every-item legacy window applies, no AttributeError."""
+        agent = _make_agent("agent_stream_plain_msg")
+        rail = _StreamingLatencyRail()
+        await agent.register_rail(rail)
+
+        async def plain_chunks(*args, **kwargs):
+            # AssistantMessage lacks carries_output_token entirely. Single
+            # item: the loop never reaches the `+` merge (chunk merging is a
+            # chunk-type contract predating this change), so the stream works
+            # end to end with a probe-less element.
+            yield AssistantMessage(
+                content="done",
+                usage_metadata=UsageMetadata(
+                    model_name="test-model", input_tokens=10, output_tokens=5
+                ),
+            )
+
+        ctx = AgentCallbackContext(
+            agent=agent,
+            session=_FakeSession(),
+            context=_FakeContext(),
+            inputs=ModelCallInputs(messages=[], tools=[]),
+            extra={"_streaming": True},
+        )
+        with patch(
+            "openjiuwen.core.foundation.llm.model.Model.stream",
+            side_effect=plain_chunks,
+        ):
+            result = await agent._railed_model_call(ctx)
+
+        usage = result.usage_metadata
+        self.assertIsNotNone(usage)
+        self.assertIsNotNone(usage.ttft_seconds)
+        self.assertGreater(usage.total_latency, 0.0)
+
+    @pytest.mark.asyncio
+    async def test_single_output_chunk_degenerate_window_no_zero_tpot(self):
+        """One output-bearing chunk followed by usage-only/finish-only frames:
+        the local window is degenerate (last == first), so TPOT must stay
+        unmeasured (None) instead of writing a 0.0 that reads as
+        "instant generation" downstream."""
+        agent = _make_agent("agent_stream_degenerate_tpot")
+        rail = _StreamingLatencyRail()
+        await agent.register_rail(rail)
+
+        async def single_output_chunk(*args, **kwargs):
+            yield AssistantMessageChunk(
+                content="all at once", finish_reason="null"
+            )
+            # Usage-only trailing frame (no content): would have pushed
+            # call_last_token_time forward under the old every-item window.
+            yield AssistantMessageChunk(
+                content="",
+                finish_reason="stop",
+                usage_metadata=UsageMetadata(
+                    model_name="test-model", input_tokens=3, output_tokens=9
+                ),
+            )
+
+        ctx = AgentCallbackContext(
+            agent=agent,
+            session=_FakeSession(),
+            context=_FakeContext(),
+            inputs=ModelCallInputs(messages=[], tools=[]),
+            extra={"_streaming": True},
+        )
+        with patch(
+            "openjiuwen.core.foundation.llm.model.Model.stream",
+            side_effect=single_output_chunk,
+        ):
+            result = await agent._railed_model_call(ctx)
+
+        usage = result.usage_metadata
+        self.assertIsNotNone(usage)
+        self.assertIsNone(
+            usage.inter_token_latency_ms,
+            "degenerate window must stay unmeasured, not written as 0.0",
+        )
