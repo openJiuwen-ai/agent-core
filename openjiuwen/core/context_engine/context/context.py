@@ -50,6 +50,8 @@ class SessionModelContext(ModelContext):
         processors: List[ContextProcessor] = None,
         token_counter: TokenCounter = None,
         session_ref=None,
+        history_flush: Callable[[], Awaitable[bool]] = None,
+        context_engine=None,
         workspace=None,
         sys_operation=None,
         window_mutators: List[Callable[[ModelContext, ContextWindow], Awaitable[ContextWindow]]] = None,
@@ -72,6 +74,8 @@ class SessionModelContext(ModelContext):
         self._sys_operation = sys_operation
         self._window_mutators = window_mutators if window_mutators is not None else []
         self._session_ref = session_ref
+        self.history_flush = history_flush
+        self._context_engine = context_engine
         self._default_dialogue_round = config.default_window_round_num
         self._compression_recall_config = config.compression_recall_config.model_copy(deep=True)
         self._token_counter = token_counter
@@ -149,6 +153,9 @@ class SessionModelContext(ModelContext):
 
     def set_session_ref(self, session_ref):
         self._session_ref = session_ref
+
+    def set_history_flush(self, history_flush: Callable[[], Awaitable[bool]] = None) -> None:
+        self.history_flush = history_flush
 
     def _resolve_context_model_name(self, kwargs: dict) -> Optional[str]:
         return kwargs.get("model_name") or self._model_name
@@ -524,6 +531,21 @@ class SessionModelContext(ModelContext):
                                 model_client_config=kwargs.get("model_client_config"),
                             )
                         )
+                        started_emitted = False
+                        if (
+                            event is not None
+                            and ContextUtils.is_compression_processor(processor)
+                            and self._session_ref is not None
+                        ):
+                            try:
+                                if not callable(self.history_flush) or not await self.history_flush():
+                                    continue
+                                if self._context_engine is not None:
+                                    await self._context_engine.save_contexts(self._session_ref)
+                                self._session_ref.update_state({"_last_committed_history_timestamp": time.time()})
+                                await self._session_ref.commit()
+                            except Exception as e:
+                                logger.warning(f"Failed to persist passive context processing, reason: {str(e)}")
                 except asyncio.CancelledError:
                     if started_emitted:
                         await self._build_and_emit_processor_cancelled_state(
