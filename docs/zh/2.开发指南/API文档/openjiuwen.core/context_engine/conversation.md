@@ -1,7 +1,7 @@
 # 共享对话数据与存储
 
 `openjiuwen.core.context_engine` 导出 `ConversationKey`、`ConversationSnapshot`、
-`ConversationBinding` 和 `SessionConversationStore`。
+`ConversationBinding`、`SessionConversationStore`、`ConversationVersion` 和 `ConversationUpdate`。
 
 ContextEngine 根据显式 binding 加载和保存共享窗口。调用者须在宿主 Session 操作锁内完成整个执行和最终保存。
 Swarm 宿主注入与共享生命周期尚未接线。
@@ -14,10 +14,16 @@ ConversationSnapshot(*, schema_version: int = 1,
                      messages: list[BaseMessage] = ...,
                      offload_messages: dict[str, list[BaseMessage]] = ...)
 ConversationBinding(key: ConversationKey, store: SessionConversationStore)
+ConversationVersion(record: str, generation: int, chunks: int, messages: int, appendable: bool = True)
+ConversationUpdate(*, version: ConversationVersion | None, messages: list[BaseMessage],
+                   offload_messages: dict[str, list[BaseMessage]], complete: bool)
 
 async def create(key: ConversationKey) -> ConversationSnapshot: ...
 async def read(key: ConversationKey) -> ConversationSnapshot: ...
-async def commit(key: ConversationKey, snapshot: ConversationSnapshot) -> None: ...
+async def read_since(key: ConversationKey, version: ConversationVersion | None) -> ConversationUpdate: ...
+async def commit(key: ConversationKey, snapshot: ConversationSnapshot) -> ConversationVersion: ...
+async def append(key: ConversationKey, base: ConversationVersion, messages: list[BaseMessage],
+                 offload_messages: dict[str, list[BaseMessage]]) -> ConversationVersion: ...
 ```
 
 两个 ID 都须显式提供；主对话可由宿主选择 `"main"`，子对话应使用独立 ID。
@@ -31,11 +37,20 @@ async def commit(key: ConversationKey, snapshot: ConversationSnapshot) -> None: 
 `commit` 整份替换记录，提交前只确认记录存在，不读取并解码已有内容；调用方应在 Session 操作锁内提交自己成功装载的窗口。
 提交失败不自动重试；确认丢失时不能假定写入未发生。
 
+记录按一个小的 header 加若干 chunk 存储。`commit` 把整个窗口写成新一代（generation）的唯一 chunk，并删除旧 chunk。
+`append` 在 `base` 所指状态之后追加一个 chunk，只含新增消息和新增 offload handle；记录已不同于 `base`，
+或 `base.appendable` 为 false（一代最多 64 个 chunk）时抛出 `CONTEXT_EXECUTION_ERROR`，调用方随后整份 `commit`。
+`read_since` 只返回 `version` 之后追加的内容（`complete=False`）；`version` 为 None，或记录在此之后被重写、重新创建时，
+返回整份记录（`complete=True`）。`commit` 和 `append` 返回写入后的版本。`append` 的版本检查用于发现绕过 Session 操作锁的写入方，
+不能替代该锁。旧版本以单条目保存的记录仍可读取（`version=None`），下一次保存时转换为新布局；不含此布局的版本会拒绝已转换的记录。
+
 ## Provider 与 Session 绑定
 
 `InMemoryCheckpointer.conversation_store()` 和 `PersistenceCheckpointer.conversation_store()`
 返回各自持有的 store。持久化实现复用已有 KV provider 和 pickle codec，支持原有 SQLite/shelve 配置。
 其他 checkpointer 默认抛出 `CHECKPOINTER_CONFIG_ERROR`，不会因此增加新的抽象方法实现要求。
+自定义 `SessionConversationStore` 须提供全部五个方法。不支持部分读写的实现可让 `read_since` 返回整份记录（`complete=True`），
+并让版本的 `appendable` 为 False，此时每次保存都是 `commit`。
 
 ```python
 from openjiuwen.core.context_engine import ConversationBinding, ConversationKey
@@ -77,11 +92,13 @@ async def append_input(engine, session):
 ```
 
 `create_context` 在缓存命中时也重新读取共享记录，忽略旧 checkpoint context 和 `history_messages`，不会自动建空记录。
+缓存的 context 若窗口仍与其上次装载或保存的内容一致，只读取此后追加的部分（`read_since`）；记录被重写、新建 context 或存在未保存的本地修改时整份读取。
 当前引擎的 processors、模型预算、系统提示和工具保持独立；usage 按当前模型重新计算。
 
 写回共享记录的时点固定为：每次模型请求之前（`get_context_window`，含窗口处理和压缩结果）、主动压缩正常结束，
 以及运行结束时的最终保存。`add_messages` 只修改内存工作副本，不按每条消息写回；在运行之外追加消息的宿主须像上例那样显式保存。
 进程在两次模型请求之间异常退出时，上一次请求之后的回复和工具结果不在记录中。只读窗口、无变化压缩和重复 flush 不重写未变化记录。
+只在已保存消息之后新增消息的保存按追加写入；删除、替换或修改了已保存消息的保存（如压缩、回退、清空）整份重写记录。
 复用既有本地 message revision 追踪消息及 offload 的修改、清空和恢复；成功保存的位置不是持久化版本或 CAS。活跃压缩期间按原有语义入队的输入，由持有既有 processor 锁的
 压缩操作收尾保存；提交阶段的新追加等待该锁。`add_messages` 与同步 `set_messages/pop_messages/offload_messages` 都只暂存修改，
 须由下一次模型请求或 `await engine.save_contexts(session)` / `await context.save_conversation()` 完成保存，不启动后台写入。

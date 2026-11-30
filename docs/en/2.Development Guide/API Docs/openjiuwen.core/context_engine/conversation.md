@@ -1,7 +1,7 @@
 # Shared conversation data and storage
 
 `openjiuwen.core.context_engine` exports `ConversationKey`, `ConversationSnapshot`,
-`ConversationBinding`, and `SessionConversationStore`.
+`ConversationBinding`, `SessionConversationStore`, `ConversationVersion`, and `ConversationUpdate`.
 
 ContextEngine loads and saves shared windows through an explicit binding. The host must hold its Session operation
 lock across execution and final persistence.
@@ -15,10 +15,16 @@ ConversationSnapshot(*, schema_version: int = 1,
                      messages: list[BaseMessage] = ...,
                      offload_messages: dict[str, list[BaseMessage]] = ...)
 ConversationBinding(key: ConversationKey, store: SessionConversationStore)
+ConversationVersion(record: str, generation: int, chunks: int, messages: int, appendable: bool = True)
+ConversationUpdate(*, version: ConversationVersion | None, messages: list[BaseMessage],
+                   offload_messages: dict[str, list[BaseMessage]], complete: bool)
 
 async def create(key: ConversationKey) -> ConversationSnapshot: ...
 async def read(key: ConversationKey) -> ConversationSnapshot: ...
-async def commit(key: ConversationKey, snapshot: ConversationSnapshot) -> None: ...
+async def read_since(key: ConversationKey, version: ConversationVersion | None) -> ConversationUpdate: ...
+async def commit(key: ConversationKey, snapshot: ConversationSnapshot) -> ConversationVersion: ...
+async def append(key: ConversationKey, base: ConversationVersion, messages: list[BaseMessage],
+                 offload_messages: dict[str, list[BaseMessage]]) -> ConversationVersion: ...
 ```
 
 Both IDs are required. A host may choose `"main"` for its main conversation and separate IDs for children.
@@ -33,11 +39,24 @@ Use `create` at the host's new conversation boundary. Existing records are read 
 does not read and decode the stored content, so callers commit a window they loaded themselves under the Session
 operation lock. There is no automatic retry; a failed acknowledgement does not prove that the write failed.
 
+A record is stored as a small header plus chunks. `commit` writes the whole window as the single chunk of a new
+generation and removes the earlier chunks. `append` adds one chunk holding only the new messages and new offload
+handles after the state `base` names. It raises `CONTEXT_EXECUTION_ERROR` when the record no longer matches `base`, or
+when `base.appendable` is false because the generation already holds 64 chunks; the caller then commits the whole
+window. `read_since` returns only what was appended after `version` (`complete=False`), or the whole record
+(`complete=True`) when `version` is None or the record was rewritten or created again since. `commit` and `append`
+return the version of the stored state. The version check on `append` detects a writer outside the Session operation
+lock; it does not replace that lock. A record that an earlier release stored as one entry is still read
+(`version=None`), and its next save converts it. A release without this layout refuses a converted record.
+
 ## Provider and Session binding
 
 `InMemoryCheckpointer.conversation_store()` and `PersistenceCheckpointer.conversation_store()` return their owned store.
 Persistence reuses the configured KV provider and pickle codec, including existing SQLite/shelve configuration.
 Other checkpointers default to `CHECKPOINTER_CONFIG_ERROR`; no new abstract method is required of custom implementations.
+A custom `SessionConversationStore` provides all five methods. One that cannot read or write a part of a record
+returns the whole record from `read_since` with `complete=True` and versions with `appendable=False`; every save is
+then a `commit`.
 
 ```python
 from openjiuwen.core.context_engine import ConversationBinding, ConversationKey
@@ -80,6 +99,8 @@ async def append_input(engine, session):
 ```
 
 `create_context` reads the current shared record even on a cache hit, ignoring checkpoint context and `history_messages`.
+A cached context whose window still equals what it last loaded or saved reads only what was appended since
+(`read_since`); a rewritten record, a new context or unsaved local changes lead to a whole read.
 It never creates a missing record. Processors, model budgets, system prompts, and tools remain owned by the current
 executor, and usage is recomputed for its model.
 
@@ -88,7 +109,9 @@ processing and compression results), when active compression completes, and at t
 `add_messages` changes only the in-memory working copy and does not write per message; a host that appends outside a
 run saves explicitly, as in the example above. If the process dies between two model requests, the reply and tool
 results produced after the last request are not in the record.
-Read-only windows, no-op compression and repeated flushes do not rewrite an unchanged record. The existing local
+Read-only windows, no-op compression and repeated flushes do not rewrite an unchanged record. A save that only added
+messages after the stored ones appends them; a save that removed, replaced or edited a stored message, such as
+compression, rewind or clear, rewrites the whole record. The existing local
 message revision also tracks offload edits, clear and restore; its saved position is not a persistent version or CAS. Inputs enqueued during
 active compression retain the existing batching behavior and are saved by the compression operation holding the
 existing processor lock. New appends during the commit phase wait for that lock. `add_messages` and the synchronous
