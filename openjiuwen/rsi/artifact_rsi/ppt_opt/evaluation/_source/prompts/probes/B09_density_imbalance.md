@@ -9,6 +9,8 @@ and whether the visible content appears complete for the slide's stated task.
 Whitespace is not automatically a defect, and density is not automatically a
 defect. Report B09 only when the amount or distribution of content visibly harms
 how the slide is read or inspected.
+Assess whether large blank regions are intentional and support hierarchy, pacing,
+or emphasis, or instead indicate weak, lopsided space use.
 
 ## Evaluation calibration
 Use rendered evidence and relative comparisons, not fixed coverage thresholds.
@@ -53,10 +55,8 @@ Before reporting B09, all of the following must be true:
    wrapping, contrast, separation, and hierarchy still support scanning.
 5. Unequal column heights, panel sizes, or whitespace regions are explained by
    visible hierarchy, labels, source content length, or different semantic roles.
-   **Exception**: if one column ends more than 200px above the other and the short
-   column has empty dark/colored background visible, this IS a density failure even
-   if the columns have different semantic roles. The short column's content should
-   be enlarged, redistributed, or the layout should be restructured.
+   A height difference over 200px with exposed background calls for inspection:
+   identify the roles of both columns and any visible harm to reading or comparison.
 6. A sparse cover, quote, transition, roadmap, or single-message slide has a
    complete visual idea even when most of the canvas is empty.
 
@@ -64,8 +64,8 @@ Before reporting B09, all of the following must be true:
 Use for a content slide that is visibly under-composed. Require at least two
 concrete rendered signals:
 1. Substantive content is clustered in a corner, edge, or narrow band while a
-   contiguous blank region of comparable or larger visual weight has no framing,
-   counterweight, directional role, or hierarchy function.
+   contiguous blank region of comparable or larger visual weight has no visible
+   role in hierarchy, pacing, or emphasis and leaves the composition lopsided.
 2. The element implied by the title or claim as focal is smaller, less central,
    or lower contrast than secondary notes, decorations, or blank space, and its
    details are not comfortably inspectable.

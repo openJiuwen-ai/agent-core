@@ -44,8 +44,8 @@ class GradeScores(BaseModel):
     insight: DimensionScore | None
     instruction_following: DimensionScore | None
     readability: DimensionScore | None
-    layout_aesthetics: DimensionScore | None
-    visual_text_consistency: DimensionScore | None
+    layout_aesthetics: DimensionScore | None = None
+    visual_text_consistency: DimensionScore | None = None
     fixed_probes: DimensionScore | None = None
 
 
@@ -215,6 +215,10 @@ class EvaluationReport(BaseModel):
                 result.pop(field, None)
         elif not isinstance(self.ppt_bench, ProbeGradeReport) and self.overall.fixed_probes is None:
             result["overall"].pop("fixed_probes", None)
+        if isinstance(self.overall, GradeScores):
+            for field in ("layout_aesthetics", "visual_text_consistency"):
+                if field not in self.overall.model_fields_set:
+                    result["overall"].pop(field, None)
         return result
 
     @field_validator("evaluation_id", "artifact_id", "recommended_next_action")

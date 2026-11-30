@@ -35,7 +35,7 @@ def content_coverage_gate(report, slide_id):
         return False, "Full configured content probe coverage is required for content edits"
     for record in records:
         if (
-            record["probe_id"] in {"C01", "C05"}
+            record["probe_id"] in {"A01", "A02", "A03", "A06", "B01", "C01", "C05"}
             and record["status"] == "skipped"
             and record.get("reason") == "Full-deck probe requires every blueprint slide"
         ):

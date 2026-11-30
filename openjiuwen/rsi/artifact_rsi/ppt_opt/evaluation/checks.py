@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import probes
-from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import DEFAULT_PROBES, source_context
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import DEFAULT_PROBES, SUPPORTED_PROBES, source_context
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.guards import issue_counts, validate_repair
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.models import StepInput, SubmissionInput, TurnInput
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.regression import (
@@ -138,7 +138,7 @@ def _options(options):
     if (
         not isinstance(selected, (list, tuple))
         or len(set(selected)) != len(selected)
-        or set(selected) - set(DEFAULT_PROBES)
+        or set(selected) - SUPPORTED_PROBES
     ):
         raise invalid("probes must contain unique known content probe IDs")
     probes.probe_config(result)

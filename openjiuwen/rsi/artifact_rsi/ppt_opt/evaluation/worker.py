@@ -358,7 +358,7 @@ def run(request):
             None,
         )
         calls = []
-        if definition.is_deck_level and set(slide_ids) != blueprint_ids:
+        if (definition.is_deck_level or definition.is_cross_slide) and set(slide_ids) != blueprint_ids:
             record.update(
                 status="skipped", reason="Full-deck probe requires every blueprint slide", execution="not_run"
             )

@@ -10,7 +10,7 @@ from openjiuwen.core.context_engine.token.encode_guard import is_pathological
 from openjiuwen.core.context_engine.token.tiktoken_counter import TiktokenCounter
 from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import BudgetExceeded
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import digest
-from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import DEFAULT_PROBES
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import SUPPORTED_PROBES
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.editorial import EDITORIAL_PROBE_ID, verify_editorial
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.model_client import call_llm, get_client
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.probes import SPATIAL_CHECKS, spatial_input_hash
@@ -139,9 +139,9 @@ def deduplicate_probe_issues(
     """Ask the judge to link matching findings without changing any probe verdicts."""
     raw = [*native, *dynamic]
     current = {f"current:{index}": item for index, item in enumerate(raw)
-               if item.source_probe in DEFAULT_PROBES or _dynamic_probe(item)}
+               if item.source_probe in SUPPORTED_PROBES or _dynamic_probe(item)}
     history = {f"previous:{index}": item for index, item in enumerate(previous)
-               if item.tracking_key and (item.source_probe in DEFAULT_PROBES or _dynamic_probe(item))}
+               if item.tracking_key and (item.source_probe in SUPPORTED_PROBES or _dynamic_probe(item))}
     eligible = {**current, **history}
     scopes = defaultdict(list)
     for key, item in eligible.items():
@@ -176,7 +176,7 @@ def _dedup_replacements(groups, current, history, previous):
     for group in groups:
         indexes = sorted(int(key.split(":")[1]) for key in group if key in current)
         items = [current[f"current:{index}"] for index in indexes]
-        representative = max(items, key=lambda item: (item.confirmed, item.source_probe in DEFAULT_PROBES))
+        representative = max(items, key=lambda item: (item.confirmed, item.source_probe in SUPPORTED_PROBES))
         historical_keys = {history[key].tracking_key for key in group if key in history}
         current_keys = {item.tracking_key for item in items if item.tracking_key}
         if any(item.tracking_key in historical_keys for key, item in current.items() if key not in group):

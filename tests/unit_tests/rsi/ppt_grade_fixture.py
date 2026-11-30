@@ -36,9 +36,9 @@ class GradeJudge:
                 ]}
             if "probes" not in payload:
                 self.calls.append("generate")
-                dimensions = [*grade.DIMENSIONS, "comprehensiveness"]
+                dimensions = [*grade.DIMENSIONS, "readability", "insight", "comprehensiveness"]
                 return {"probes": [
-                    {"dimension": key, "scope": "slide" if key in grade.VISUAL_DIMENSIONS else "deck",
+                    {"dimension": key, "scope": "slide" if index in (5, 6) else "deck",
                      "focus": f"Condition {index}", "pass_if": f"Condition {index} is met",
                      "fail_if": f"Condition {index} is violated", "evidence_required": "Visible slide evidence"}
                     for index, key in enumerate(dimensions, 1)

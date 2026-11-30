@@ -1,6 +1,6 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Generate task-specific PPT probes and combine their results with fixed CDE probes."""
+"""Generate task-specific PPT probes and combine their results with fixed probes."""
 
 from __future__ import annotations
 
@@ -40,16 +40,14 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import (
 )
 
 VERSION = 1
-TEXT_DIMENSIONS = ("comprehensiveness", "insight", "instruction_following", "readability")
-VISUAL_DIMENSIONS = ("layout_aesthetics", "visual_text_consistency")
-DIMENSIONS = TEXT_DIMENSIONS + VISUAL_DIMENSIONS
+DIMENSIONS = ("comprehensiveness", "insight", "instruction_following", "readability")
+LEGACY_VISUAL_DIMENSIONS = ("layout_aesthetics", "visual_text_consistency")
 FIXED_DIMENSION = "fixed_probes"
 PROMPTS = Path(__file__).parent / "_source" / "prompts" / "probes"
-VISUAL_RUBRIC = Path(__file__).with_name("grade_visual_rubric.json")
 _Nonempty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _GENERATION_ATTEMPTS = 3
 _MAX_GENERATED_PROBES_PER_DIMENSION = 3
-# Same fan-out as the fixed CDE worker: one probe per request, three at a time.
+# Same fan-out as the fixed worker: one probe per request, three at a time.
 _JUDGMENT_WORKERS = 3
 _REQUEST_LIMIT = 4
 _TRIAGE_BATCH_SIZE = 10
@@ -135,14 +133,17 @@ def _judge(
     return result
 
 
-def _validate_definitions(probes: dict[str, ProbeDefinition]) -> None:
+def _validate_definitions(probes: dict[str, ProbeDefinition], *, saved: bool = False) -> None:
     counts = Counter(item.dimension for item in probes.values())
-    if set(counts) != set(DIMENSIONS) or any(count > 8 for count in counts.values()):
-        raise ValueError("Expect one to eight probes in each of the six dimensions")
+    expected = set(DIMENSIONS)
+    if saved and set(counts) == expected.union(LEGACY_VISUAL_DIMENSIONS):
+        expected.update(LEGACY_VISUAL_DIMENSIONS)
+    if set(counts) != expected or max(counts.values()) > (8 if saved else _MAX_GENERATED_PROBES_PER_DIMENSION):
+        raise ValueError("Invalid dynamic probe dimensions or per-dimension count")
     for number, (probe_id, probe) in enumerate(probes.items(), 1):
         if probe_id != f"PPT{number:02d}":
             raise ValueError("Invalid dynamic probe ID or order")
-        if probe.dimension in VISUAL_DIMENSIONS and probe.scope != "slide":
+        if probe.dimension in LEGACY_VISUAL_DIMENSIONS and probe.scope != "slide":
             raise ValueError("Visual probes require slide scope")
     focuses = {" ".join(item.focus.casefold().split()) for item in probes.values()}
     if len(focuses) != len(probes):
@@ -229,21 +230,15 @@ def _load_probes(path: Path, revision: int, task_input: dict, model: str) -> tup
         try:
             data = path.read_bytes()
         except FileNotFoundError:
-            references = json.loads(VISUAL_RUBRIC.read_text(encoding="utf-8"))
-            for dimension in references:
-                dimension.pop("dimension_weight")
-                for criterion in dimension["criterions"]:
-                    criterion.pop("weight")
-            probe_set = _generate_probes(
-                revision, model,
-                json.dumps({**task_input, "visual_reference": references}, ensure_ascii=False),
-            )
+            probe_set = _generate_probes(revision, model, json.dumps(task_input, ensure_ascii=False))
             write_json(path, probe_set.model_dump())
             data = path.read_bytes()
     probe_set = ProbeSet.model_validate_json(data)
     if probe_set.brief_revision != revision:
         raise ValueError("Saved probe set belongs to a different Brief revision")
-    _validate_definitions(probe_set.probes)
+    _validate_definitions(probe_set.probes, saved=True)
+    # Preserve original IDs for issue tracking when resuming a six-dimension task.
+    probe_set.probes = {key: item for key, item in probe_set.probes.items() if item.dimension in DIMENSIONS}
     return probe_set, hashlib.sha256(data).hexdigest()
 
 
@@ -274,7 +269,7 @@ def _finding(
         affected_slides=pages, description=reason, evidence=evidence,
         impact=row.get("impact", ""), suggestion=row.get("suggestion", ""),
         confidence=row.get("confidence"), tracking_key=key, source_probe=probe_id,
-        verification_target={"requires_vision": definition.dimension in VISUAL_DIMENSIONS},
+        verification_target={"requires_vision": False},
     )
 
 
@@ -481,8 +476,8 @@ def _fixed_part(record: dict) -> ProbeJudgment:
     return ProbeJudgment(
         status=raw_status if raw_status in {"passed", "failed"} else "incomplete",
         reason=record.get("reason") or "\n".join(evidence) or (
-            "CDE probe found no violation in the checked scope" if raw_status == "passed"
-            else "CDE probe reported a violation" if raw_status == "failed" else "No valid CDE judgment"
+            "Fixed probe found no violation in the checked scope" if raw_status == "passed"
+            else "Fixed probe reported a violation" if raw_status == "failed" else "No valid fixed-probe judgment"
         ),
         evidence="\n".join(evidence), affected_slides=record.get("scope_slide_ids") or [],
     )
@@ -496,14 +491,14 @@ def _fixed_records(records: list[dict], slide_ids: set[int]) -> list[ScoredProbe
     for key in DEFAULT_PROBES:
         matches = by_id[key]
         if len(matches) != 1:
-            parts = [ProbeJudgment(status="incomplete", reason="Expected exactly one CDE probe record")]
+            parts = [ProbeJudgment(status="incomplete", reason="Expected exactly one fixed probe record")]
         else:
             record = matches[0]
             parts = [_fixed_part(part) for part in (record.get("parts") or [record])]
             checked = {number for part in parts for number in part.affected_slides}
             if checked != slide_ids:
                 parts.append(ProbeJudgment(
-                    status="incomplete", reason="CDE probe scope does not match the assessed deck",
+                    status="incomplete", reason="Fixed probe scope does not match the assessed deck",
                     affected_slides=sorted(slide_ids - checked),
                 ))
             if record.get("parts") and record.get("status") not in {"passed", "failed"}:
@@ -680,14 +675,11 @@ def grade_deck(
                             raise ValueError(input_error)
                         if set(scope) - shared_pages.keys():
                             raise ValueError(f"Shared review pages unavailable: {sorted(set(scope) - shared_pages.keys())}")
-                        vision = definition.dimension in VISUAL_DIMENSIONS
-                        if vision and not shared.get("artifact_html"):
-                            raise ValueError("Generated HTML is required for visual probes")
                         judgment_texts, inputs = scoped_inputs(scope, definition.scope == "deck")
                         image_urls = {
                             number: shared_image(number)
                             for number in scope
-                            if vision or needs_visual_evidence(key, [shared_pages[number]])
+                            if needs_visual_evidence(key, [shared_pages[number]])
                             or shared_pages[number].get("reading_view", {}).get("charts")
                         }
                     elif image is not None:
@@ -719,13 +711,9 @@ def grade_deck(
             tasks.append((key, definition, slides, None, "" if slides else "No PPT slides available"))
         for number, label in sorted(slides.items()):
             texts = {number: label}
-            capture_error = capture_errors.get(str(number))
             image = images.get(number) if str(number) not in capture_errors else None
             for key, definition in page.items():
-                if review_request is None and image is None and definition.dimension in VISUAL_DIMENSIONS:
-                    tasks.append((key, definition, texts, None, capture_error or "No slide render is available"))
-                else:
-                    tasks.append((key, definition, texts, image, ""))
+                tasks.append((key, definition, texts, image, ""))
         completed: dict[int, tuple[str, ProbeJudgment, list[Issue], tuple[int, ...]]] = {}
         with ThreadPoolExecutor(max_workers=_JUDGMENT_WORKERS) as pool:
             futures = {

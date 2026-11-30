@@ -671,7 +671,7 @@
     "checks": [
       {
         "id": "B09.1",
-        "text": "Substantive content is clustered in a corner, edge, or narrow band while a contiguous blank region of comparable or larger visual weight has no framing, counterweight, directional role, or hierarchy function.",
+        "text": "Substantive content is clustered in a corner, edge, or narrow band while a contiguous blank region of comparable or larger visual weight has no visible role in hierarchy, pacing, or emphasis and leaves the composition lopsided.",
         "source": "fail_if"
       },
       {

@@ -66,7 +66,7 @@ report = review_run(run_path, output_dir, options={
 })
 ```
 
-执行 C01～C05、D01～D06、E01～E04 和 `content.editorial_copy`。
+默认执行 A01、A02、A03、A04、A06、B01、B07、B09、B10、C01、C02、C05、D02、D04、D05、D06 和 `content.editorial_copy`。
 `slides` 可选择页码，`probes` 可选择内容检查项；缩减覆盖不能成为完整通过。
 `mode="off"` 不运行内容检查，返回 incomplete。
 `source_run` 始终绑定 run_path。

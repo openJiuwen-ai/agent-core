@@ -19,11 +19,11 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.reporting import invalid, pu
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.snapshot import SNAPSHOT_SCHEMA, file_hash, load_snapshot
 
 ROOT = Path(__file__).resolve().parent
-DEFAULT_PROBES = tuple(
-    [f"C{index:02d}" for index in range(1, 6)]
-    + [f"D{index:02d}" for index in range(1, 7)]
-    + [f"E{index:02d}" for index in range(1, 5)]
+DEFAULT_PROBES = (
+    "A01", "A02", "A03", "A04", "A06", "B01", "B07", "B09", "B10",
+    "C01", "C02", "C05", "D02", "D04", "D05", "D06",
 )
+SUPPORTED_PROBES = frozenset(DEFAULT_PROBES) | {"C03", "C04", "D01", "D03", "E01", "E02", "E03", "E04"}
 
 
 def find_source_run(source):
@@ -124,7 +124,7 @@ def review_pages(pages, output_dir, options=None, baseline=None, *, reuse_artifa
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=False)
     requested = tuple(options.get("probes") or DEFAULT_PROBES)
-    if len(set(requested)) != len(requested) or set(requested) - set(DEFAULT_PROBES):
+    if len(set(requested)) != len(requested) or set(requested) - SUPPORTED_PROBES:
         raise invalid("Unknown or duplicate content probe IDs")
     report = {
         "schema_version": "1.0",
@@ -266,7 +266,7 @@ def review_run(
     if options.get("mode", "content") not in {"off", "content"}:
         raise invalid("mode must be content or off")
     requested = options.get("probes") or DEFAULT_PROBES
-    if len(set(requested)) != len(requested) or set(requested) - set(DEFAULT_PROBES):
+    if len(set(requested)) != len(requested) or set(requested) - SUPPORTED_PROBES:
         raise invalid("Unknown or duplicate probe IDs")
     if options.get("mode", "content") != "off":
         source_context(run_path, ROOT)

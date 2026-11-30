@@ -1326,11 +1326,15 @@ async def _evaluate(
             for issue in previous_issues
             if issue.status in {"open", "planned", "regressed"}
         ]
+        review_options = {
+            "model": review_model, "cache_enabled": True,
+            "turn_index": 1 if open_issues else 0, "open_issues": open_issues,
+        }
+        if artifact_snapshots is None:
+            # Text-reconstructed pages cannot supply rendered layout evidence.
+            review_options["probes"] = [probe for probe in grade.DEFAULT_PROBES if probe not in {"B01", "B07", "B09", "B10"}]
         raw = await asyncio.to_thread(
-            review_run, run_path, review_dir / "review", {
-                "model": review_model, "cache_enabled": True,
-                "turn_index": 1 if open_issues else 0, "open_issues": open_issues,
-            },
+            review_run, run_path, review_dir / "review", review_options,
             artifact_snapshots=artifact_snapshots, **kwargs,
         )
         visual = await asyncio.to_thread(

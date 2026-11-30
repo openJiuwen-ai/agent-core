@@ -1,4 +1,4 @@
-"""Dynamic probe scores, CDE aggregation, and issue deduplication."""
+"""Dynamic probe scores, fixed-probe aggregation, and issue deduplication."""
 
 import json
 from contextlib import nullcontext
@@ -45,7 +45,7 @@ def _report(result, artifact_id="v1"):
 
 def test_equal_probe_scores_and_saved_definitions(tmp_path, monkeypatch):
     judge = GradeJudge(monkeypatch, failures=[("PPT01", 2), ("PPT05", 2)])
-    fixed = fixed_records(failed=["C01", "D03", "E04"])
+    fixed = fixed_records(failed=["C01", "A04", "B01"])
     first = _grade(tmp_path, fixed=fixed)
     assert sorted(judge.requests) == sorted([
         ([1, 2], ["PPT01"]),
@@ -59,15 +59,18 @@ def test_equal_probe_scores_and_saved_definitions(tmp_path, monkeypatch):
         ([2], ["PPT06"]),
     ])
     assert first.scores.comprehensiveness == 5
-    assert first.scores.layout_aesthetics == 0
-    assert first.scores.fixed_probes == 8
+    assert first.scores.readability == 5
+    assert first.scores.fixed_probes == pytest.approx(10 * 13 / 16)
     assert first.report.dynamic.model_dump() == {"passed": 5, "total": 7}
-    assert first.report.fixed.model_dump() == {"passed": 12, "total": 15}
-    assert first.total_score == pytest.approx(100 * 17 / 22)
+    assert {probe.probe_id for probe in first.report.probes if probe.dimension == grade.FIXED_DIMENSION} == {
+        "A01", "A02", "A03", "A04", "A06", "B01", "B07", "B09", "B10", "C01", "C02", "C05", "D02", "D04", "D05", "D06",
+    }
+    assert first.report.fixed.model_dump() == {"passed": 13, "total": 16}
+    assert first.total_score == pytest.approx(100 * 18 / 23)
     layout = next(item for item in first.report.probes if item.probe_id == "PPT05")
     assert [item.status for item in layout.parts] == ["passed", "failed"]
     assert layout.affected_slides == [2] and "slide 2" in layout.evidence
-    assert first.issues[1].verification_target["requires_vision"]
+    assert not first.issues[1].verification_target["requires_vision"]
 
     path = tmp_path / "briefs/revision-1.probes.json"
     assert first.report.probe_sha256 == grade.probe_hash(path)
@@ -83,11 +86,28 @@ def test_equal_probe_scores_and_saved_definitions(tmp_path, monkeypatch):
     assert EvaluationReport.model_validate(serialized).model_dump() == serialized
 
 
+def test_saved_six_dimension_set_keeps_only_content_probes_and_their_ids(tmp_path, monkeypatch):
+    judge = GradeJudge(monkeypatch)
+    _grade(tmp_path)
+    path = tmp_path / grade.probe_location(1)
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    for probe_id, dimension in zip(("PPT05", "PPT06"), grade.LEGACY_VISUAL_DIMENSIONS):
+        saved["probes"][probe_id]["dimension"] = dimension
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    original_hash = grade.probe_hash(path)
+    judge.requests.clear()
+    result = _grade(tmp_path)
+    assert result.report.status == "complete"
+    assert result.report.dynamic.total == 5
+    assert {keys[0] for _, keys in judge.requests} == {"PPT01", "PPT02", "PPT03", "PPT04", "PPT07"}
+    assert result.report.probe_sha256 == grade.probe_hash(path) == original_hash
+
+
 def test_open_dynamic_issue_stays_on_its_id_and_fails_the_probe(tmp_path, monkeypatch):
     GradeJudge(monkeypatch)
     _grade(tmp_path)
     saved = json.loads((tmp_path / grade.probe_location(1)).read_text(encoding="utf-8"))["probes"]
-    layout_id = next(key for key, item in saved.items() if item["dimension"] == "layout_aesthetics")
+    layout_id = next(key for key, item in saved.items() if item["dimension"] == "readability" and item["scope"] == "slide")
     old = Issue(
         issue_id="old-layout", tracking_key="layout-key", source_probe=layout_id, category="quality",
         severity="low", description="图表挤在一起", evidence="两块重叠", affected_slides=[2], status="open",
@@ -230,9 +250,9 @@ def test_incomplete_parts_contribute_scores_but_leave_coverage_incomplete(tmp_pa
     assert result.report.status == "incomplete"
     assert result.scores.comprehensiveness == 10
     assert result.scores.readability == 10
-    assert result.scores.layout_aesthetics == 10
+    assert result.scores.layout_aesthetics is None
     assert result.scores.fixed_probes == 10
-    assert result.report.fixed.passed == result.report.fixed.total == 15
+    assert result.report.fixed.passed == result.report.fixed.total == 16
     assert not flow._passed(_report(result), FlowConfig(quality_target=0))
 
 
@@ -252,21 +272,23 @@ def test_empty_parts_contribute_scores_but_leave_coverage_incomplete(tmp_path, m
     assert dynamic and all(probe.status == "passed" and not probe.parts for probe in dynamic)
 
 
-def test_fixed_probe_counts_all_required_parts_once(tmp_path, monkeypatch):
+@pytest.mark.parametrize("probe_id", ["B07", "B09", "B10"])
+def test_fixed_probe_counts_all_required_parts_once(tmp_path, monkeypatch, probe_id):
     GradeJudge(monkeypatch)
     fixed = fixed_records()
-    fixed[0].update(status="failed", parts=[
+    record = next(item for item in fixed if item["probe_id"] == probe_id)
+    record.update(status="failed", parts=[
         {"status": "passed", "scope_slide_ids": [1]},
         {"status": "failed", "scope_slide_ids": [2],
          "issues": [{"evidence": {"description": "Missing a key chart"}}]},
     ])
     result = _grade(tmp_path, fixed=fixed)
-    assert result.total_score == pytest.approx(100 * 21 / 22)
-    assert result.report.probes[7].reason == "Missing a key chart"
-    fixed[0]["parts"][0]["status"] = "skipped"
+    assert result.total_score == pytest.approx(100 * 22 / 23)
+    assert next(item for item in result.report.probes if item.probe_id == probe_id).reason == "Missing a key chart"
+    record["parts"][0]["status"] = "skipped"
     result = _grade(tmp_path, fixed=fixed)
-    assert result.total_score == pytest.approx(100 * 21 / 22)
-    assert result.report.status == "incomplete" and result.scores.fixed_probes == pytest.approx(10 * 14 / 15)
+    assert result.total_score == pytest.approx(100 * 22 / 23)
+    assert result.report.status == "incomplete" and result.scores.fixed_probes == pytest.approx(10 * 15 / 16)
 
 
 def test_corrupt_probe_file_is_preserved(tmp_path, monkeypatch):
@@ -289,9 +311,7 @@ def generation_client(monkeypatch):
 
     def create(**kwargs):
         prompt, content = (message["content"] for message in kwargs["messages"])
-        if "response_format" in kwargs or "visual_reference" in json.loads(
-            content[0]["text"] if isinstance(content, list) else content
-        ):
+        if "response_format" in kwargs:
             raw = requests(**kwargs)
         else:
             raw = json.dumps(judge.reply("model", prompt, content))
@@ -314,6 +334,7 @@ def test_dynamic_generation_retries_invalid_json_and_validation(tmp_path, genera
     calls = [call.kwargs for call in requests.call_args_list]
     assert [call["response_format"]["type"] for call in calls] == ["json_schema"] * 3
     assert calls[0]["response_format"]["json_schema"]["strict"] is True
+    assert "visual_reference" not in json.loads(calls[0]["messages"][1]["content"])
     assert "line 2" in calls[1]["messages"][0]["content"]
     assert "Invalid dynamic probe array" in calls[2]["messages"][0]["content"]
     entries = [json.loads(line)["metadata"] for line in log_path.read_text(encoding="utf-8").splitlines()]
@@ -337,9 +358,9 @@ def test_dynamic_generation_keeps_top_three_in_each_dimension(tmp_path, generati
     result = _grade(tmp_path)
 
     assert requests.call_count == 1
-    assert result.report.dynamic.total == 18 and result.total_score == 100
+    assert result.report.dynamic.total == 12 and result.total_score == 100
     saved = json.loads((tmp_path / grade.probe_location(1)).read_text(encoding="utf-8"))["probes"]
-    assert list(saved) == [f"PPT{number:02d}" for number in range(1, 19)]
+    assert list(saved) == [f"PPT{number:02d}" for number in range(1, 13)]
     for dimension in grade.DIMENSIONS:
         assert [item["focus"] for item in saved.values() if item["dimension"] == dimension] == [
             f"{dimension} priority {rank}" for rank in range(1, 4)
@@ -375,7 +396,7 @@ def test_empty_deck_judgment_logs_diagnostics(tmp_path, monkeypatch, generation_
     assert result.report.status == "incomplete"
     assert result.scores.comprehensiveness == 10
     assert result.scores.insight == 10
-    assert result.scores.layout_aesthetics == 10
+    assert result.scores.layout_aesthetics is None
     log_text = log_path.read_text(encoding="utf-8")
     assert "private reasoning" not in log_text
     entries = [json.loads(line)["metadata"] for line in log_text.splitlines()]
@@ -582,7 +603,7 @@ def test_old_report_and_new_score_ordering(tmp_path, monkeypatch):
     legacy = flow.report_from_review({"status": "passed"}, "v0", "eval-v0")
     assert EvaluationReport.model_validate(legacy.model_dump()).comparison_score == 100
     old_six = EvaluationReport(
-        artifact_id="v0", evaluation_id="eval-v0", overall=dict.fromkeys(grade.DIMENSIONS, 8),
+        artifact_id="v0", evaluation_id="eval-v0", overall=dict.fromkeys((*grade.DIMENSIONS, *grade.LEGACY_VISUAL_DIMENSIONS), 8),
         total_score=80, ready_for_delivery=True, ppt_bench={
             "status": "complete", "rubric_version": "1", "rubric_path": "old.json", "rubric_sha256": "old",
         },

@@ -128,9 +128,9 @@ async def test_probes_share_page_snapshots_and_approved_reference(tmp_path, monk
     assert "Generated slide" in deck["slides"]["1"] and "PPTX-only text" not in deck["slides"]["1"]
     assert any(issue.source_probe == "PPT03" for issue in result.issues)
     if fallback:
-        assert not media and ("PPT05", (1,)) not in sent
-        visual = next(probe for probe in result.report.probes if probe.probe_id == "PPT05")
-        assert all(part.status == "incomplete" for part in visual.parts)
+        assert not media
+        single, images = sent["PPT05", (1,)]
+        assert not images and single["page_evidence"] == evidence_context(fixed_pages[:1])
     else:
         single, _ = sent["PPT05", (1,)]
         assert single["approved_coverage"]["content"]["pages"] == approved["content"]["pages"][:1]
@@ -181,7 +181,7 @@ async def test_exported_deck_reports_visual_issues(tmp_path, monkeypatch, chromi
     assert not report.ready_for_delivery
     assert report.total_score == 100
     assert grader.calls[0] == "generate"
-    assert Counter(grader.calls[1:]) == {"text": 5, 1: 2, 2: 2}
+    assert Counter(grader.calls[1:]) == {"text": 9}
     assert any(issue.category == "spatial.overflow" and issue.affected_slides == [2] for issue in report.issues)
     assert any(issue.category == "spatial.visual" and issue.affected_slides == [2] for issue in report.issues)
 
@@ -210,9 +210,9 @@ async def test_exported_deck_reports_visual_issues(tmp_path, monkeypatch, chromi
     assert incomplete.visual_coverage_complete is False
     assert not incomplete.coverage_complete and not incomplete.ready_for_delivery
     assert incomplete.total_score == 100
-    assert incomplete.overall.layout_aesthetics == 10
+    assert incomplete.overall.layout_aesthetics is None
     assert grader.calls[0] == "generate"
-    assert Counter(grader.calls[1:]) == {"text": 5, 1: 4, 2: 2}
+    assert Counter(grader.calls[1:]) == {"text": 11}
 
     (kept / "page-2.pptx.html").write_text("<main>Invalid slide</main>", encoding="utf-8")
     failed_render = await flow._evaluate(base, _brief(), "Review", tmp_path / "render-error", "ppt-v0", "eval-3", "model")

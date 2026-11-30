@@ -289,7 +289,8 @@ def test_evaluate_uses_the_configured_model_endpoint(monkeypatch, tmp_path: Path
     seen: dict[str, str | None] = {}
 
     def review_run(*args, **kwargs):
-        del args, kwargs
+        assert kwargs["artifact_snapshots"] is None
+        assert {"B01", "B07", "B09", "B10"}.isdisjoint(args[2]["probes"])
         seen["key"] = os.environ.get("OPENAI_API_KEY")
         seen["base"] = os.environ.get("OPENAI_BASE_URL")
         return {"status": "passed", "issues": []}
