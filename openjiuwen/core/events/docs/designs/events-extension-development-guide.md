@@ -571,16 +571,16 @@ spawned = await ops.agent.spawn(
 
 `tool.check` 的自然触发与显式 Ops 调用需要区分：
 
-- **自然触发：** 模型调用工具时，宿主须已发布 `ExtensionEventBus`，当前 Agent 须挂载 `PermissionInterruptRail`，
-  并进入其首次权限检查分支。SDK 默认通过以下宿主配置自动挂载该 Rail：
-
-  ```yaml
-  permissions:
-    enabled: true
-  ```
-
-  权限结果为 `allow`、`ask` 或 `deny` 都可以触发事件；仅注册 Handler 不会自动挂载 Rail。
-  宿主自行实现权限检查时，还需确认该路径是否接入 `tool.check`。
+- **自然触发：** 宿主发布 `ExtensionEventBus` 后，`AbilityManager.execute()` 在单工具首次执行前、
+  `BEFORE_TOOL_CALL` rails 之前触发一次。模型工具调用和 `ops.tool.call()` 共用此入口，
+  不依赖 `permissions.enabled` 或是否进入 SDK 基类权限轨。检查使用 `tool.call` Handler 改写后的实际调用。
+  自然事件 CORE 默认返回 `allow`：这是扩展准入结果，不代表后续内置权限检查已全部通过。
+  Handler 返回 `deny` 时直接生成 `[PERMISSION_DENIED]` 工具结果；返回 `ask` 时通过现有工具中断机制
+  请求本次确认，仅提供“本次允许 / 拒绝”。schema 仅包含 `approved`、`feedback`，并显式声明这两个 UI 选项。
+  批准后继续原有宿主权限检查，拒绝则不执行；无效答复继续等待确认。
+  沿用现有答复上下文识别审批恢复，客户端工具结果完成分支不重复检查。
+  本次不扩展嵌套恢复协议：外层包装调用没有自身恢复条目时，可能再次触发；新工具调用仍须检查。
+  基类权限轨不再单独触发自然事件。外层 `tool.call` 完全短路、未进入执行入口时不触发。
 - **显式调用：** Handler 中的 `await ops.tool.check(tool_name, arguments)` 会主动触发 `tool.check`，
   不以 `permissions.enabled: true` 为前提，但仍要求 Ops 已构建、当前会话对应已初始化并绑定的 `DeepAgent`。
   返回 `ToolCheckOutput`（`decision`、`reason`）；没有权限 Rail 时，默认 CORE 返回 `decision="allow"`。

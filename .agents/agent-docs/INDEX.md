@@ -27,6 +27,7 @@ generated: true
 | [core.session.tracer](#module-core-session-tracer) |
 | [core/context_engine](#module-core-context_engine) |
 | [core/controller](#module-core-controller) |
+| [core/events](#module-core-events) |
 | [core/foundation/llm](#module-core-foundation-llm) |
 | [core/foundation/llm/model_clients](#module-core-foundation-llm-model_clients) |
 | [core/runner/drunner/dmessage_queue](#module-core-runner-drunner-dmessage_queue) |
@@ -45,6 +46,7 @@ generated: true
 | [harness/rails](#module-harness-rails) |
 | [harness/rails/evolution](#module-harness-rails-evolution) |
 | [harness/rails/memory](#module-harness-rails-memory) |
+| [harness/rails/security](#module-harness-rails-security) |
 | [harness/subagents](#module-harness-subagents) |
 | [harness/tools/browser_move](#module-harness-tools-browser_move) |
 | [harness/tools/browser_move/decision](#module-harness-tools-browser_move-decision) |
@@ -407,6 +409,14 @@ generated: true
 | [B_20261103_1050_grandocean-review-feedback](bugfix/core_runtime/B_20261103_1050_grandocean-review-feedback.md) | B | grandocean 七项检视意见的兼容性修复 | alan_cheng | 无独立 D：用户明确要求按已有七条检视意见直接开发并补测试，无独立设计文档。 |
 | [S_01_runtime-data-compatibility](specs/core_runtime/S_01_runtime-data-compatibility.md) | S | 运行时身份、持久化与流式结束兼容规约 | alan_cheng | — |
 
+<a id="module-core-events"></a>
+
+## core/events
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261130_1226_tool-check-execution-entry](features/F_20261130_1226_tool-check-execution-entry.md) | F | 单工具执行入口统一触发 tool.check | zhangyaomaggie | 无独立 D：用户在本轮明确授权单工具入口的扩展准入方案；没有单独创建 D 文档。 |
+
 <a id="module-core-foundation-llm"></a>
 
 ## core/foundation/llm
@@ -461,6 +471,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [F_20261130_1226_tool-check-execution-entry](features/F_20261130_1226_tool-check-execution-entry.md) | F | 单工具执行入口统一触发 tool.check | zhangyaomaggie | 无独立 D：用户在本轮明确授权单工具入口的扩展准入方案；没有单独创建 D 文档。 |
 | [B_20261117_1727_anthropic-output-limit-errors](bugfix/openjiuwen/core/B_20261117_1727_anthropic-output-limit-errors.md) | B | 模型输出上限截断可见错误修复 | lizhiyuan | 无独立 D：用户在本轮会话确认的 Anthropic 输出上限错误处理范围，未形成独立设计文档。 |
 | [B_20261127_1737_traced-tool-timeout](bugfix/core_runtime/B_20261127_1737_traced-tool-timeout.md) | B | 调用追踪导致 Bash 自定义超时失效 | MengHan18 | 无独立 D：修复已有工具调用预算契约，无新增 API 或独立设计。 |
 
@@ -651,6 +662,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261127_1458_jiuwen-memory-uninit-event-loop](bugfix/harness/B_20261127_1458_jiuwen-memory-uninit-event-loop.md) | B | JiuwenMemoryRail 卸载阻塞事件循环修复 | Wang Tao | 无独立 D：按已确认的最小方案修复卸载实现，补充 Work Rail 的等待收尾入口，不改变通用生命周期机制。 |
+
+<a id="module-harness-rails-security"></a>
+
+## harness/rails/security
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261130_1226_tool-check-execution-entry](features/F_20261130_1226_tool-check-execution-entry.md) | F | 单工具执行入口统一触发 tool.check | zhangyaomaggie | 无独立 D：用户在本轮明确授权单工具入口的扩展准入方案；没有单独创建 D 文档。 |
 
 <a id="module-harness-subagents"></a>
 
