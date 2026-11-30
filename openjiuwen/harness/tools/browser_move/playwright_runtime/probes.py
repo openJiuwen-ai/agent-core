@@ -1216,7 +1216,7 @@ async (page) => {
       return raw.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
     };
 
-    const isVisible = (el, rect) => {
+    const isRendered = (el, rect) => {
       if (!el || !rect) return false;
       if (rect.width < 20 || rect.height < 20) return false;
 
@@ -1225,6 +1225,12 @@ async (page) => {
       if (style.display === 'none') return false;
       if (style.visibility === 'hidden') return false;
       if (Number(style.opacity) === 0) return false;
+
+      return true;
+    };
+
+    const isVisible = (el, rect) => {
+      if (!isRendered(el, rect)) return false;
 
       if (viewportOnly) {
         if (rect.bottom < 0) return false;
@@ -3315,6 +3321,64 @@ async (page) => {
       };
     });
 
+    // viewport_only drops off-window cards while candidates are collected, so the counts
+    // above never see them. Group the returned cards by list, tag and depth, then count the
+    // rendered elements of the same shape and size that sit above or below the window, so
+    // the reply can say the list continues there.
+    const outsideViewport = {above: 0, below: 0};
+    if (viewportOnly) {
+      const depthBelow = (el, region) => {
+        let depth = 0;
+        for (let node = el; node && node !== region; node = node.parentElement) depth += 1;
+        return depth;
+      };
+      const groups = [];
+      for (const item of resultItems) {
+        const region = itemRegions.get(item);
+        if (!region || (primaryRegion && region !== primaryRegion)) continue;
+        const tag = item.el.tagName;
+        const depth = depthBelow(item.el, region);
+        let group = groups.find((g) => g.region === region && g.tag === tag && g.depth === depth);
+        if (!group) {
+          group = {region, tag, depth, els: []};
+          groups.push(group);
+        }
+        group.els.push(item.el);
+      }
+      const returnedEls = new Set(resultItems.map((item) => item.el));
+      const counted = new Set();
+      for (const group of groups) {
+        const first = group.els[0];
+        // Several cards: require the class tokens they all share (none when each has its own).
+        // One card: any shared token will do, since it may carry a modifier such as "first".
+        const sharedTokens = Array.from(first.classList).filter((token) =>
+          group.els.every((el) => el.classList.contains(token)));
+        const sameShape = (el) => {
+          if (group.els.length > 1) return sharedTokens.every((token) => el.classList.contains(token));
+          if (!first.classList.length) return !el.classList.length;
+          return sharedTokens.some((token) => el.classList.contains(token));
+        };
+        const areas = group.els.map((el) => {
+          const rect = el.getBoundingClientRect();
+          return rect.width * rect.height;
+        }).sort((x, y) => x - y);
+        const typicalArea = areas[Math.floor(areas.length / 2)] || 1;
+        for (const el of group.region.getElementsByTagName(group.tag)) {
+          if (counted.has(el) || returnedEls.has(el)) continue;
+          if (depthBelow(el, group.region) !== group.depth || !sameShape(el)) continue;
+          counted.add(el);
+          const rect = el.getBoundingClientRect();
+          if (!isRendered(el, rect)) continue;
+          const area = rect.width * rect.height;
+          if (area * 3 < typicalArea || area > typicalArea * 3) continue;
+          if (query && !directText(el).toLowerCase().includes(query)) continue;
+          if (rect.bottom < 0) outsideViewport.above += 1;
+          else if (rect.top > window.innerHeight) outsideViewport.below += 1;
+        }
+      }
+    }
+    const outsideViewportCount = outsideViewport.above + outsideViewport.below;
+
     return {
       ok: true,
       url: window.location.href,
@@ -3327,6 +3391,7 @@ async (page) => {
       },
       query,
       viewport_only: viewportOnly,
+      outside_viewport: viewportOnly ? outsideViewport : null,
       generation_id: generationId,
       profile_ids: activeProfiles.map((profile) => profile.id || '').filter(Boolean),
       cache_records_used: activeCacheRecords.length,
@@ -3348,7 +3413,7 @@ async (page) => {
       ),
       returned: cards.length,
       observed_count: resultItems.length,
-      truncated: resultItems.length > cards.length,
+      truncated: resultItems.length > cards.length || outsideViewportCount > 0,
       read_scope: {viewport_only: viewportOnly, query, max_cards: maxCards},
       recurring_signatures: recurringSignatures,
       cards,

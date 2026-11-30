@@ -130,6 +130,8 @@ _PROBE_CARDS_DESC = (
     "Return up to 12 compact cards from the selected page range. viewport_only=true reads the current "
     "viewport after scrolling; false reads from the start across the page, not the next batch or all results. "
     "read_scope, truncated and limit_reached describe coverage, not business completion. "
+    "With viewport_only=true, outside_viewport counts the cards of the same list above and below the "
+    "window that this read left out, and truncated is true when there are any. "
     "Use this first on product pages, marketplace pages, search-result pages, catalog pages, "
     "article-list pages, table/list-row result pages, or any page with repeated visible cards/listings. "
     "The result includes compact PageState with generation-scoped card/control target_id values, "

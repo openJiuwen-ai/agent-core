@@ -302,6 +302,41 @@ def test_runtime_probe_cards_uses_code_executor_and_parses_json() -> None:
     assert result["audit"]["raw_size_bytes"] > 0
 
 
+def test_build_card_probe_js_counts_cards_outside_viewport() -> None:
+    js = build_card_probe_js(max_cards=10, viewport_only=True)
+
+    assert "const outsideViewport = {above: 0, below: 0};" in js
+    assert "if (rect.bottom < 0) outsideViewport.above += 1;" in js
+    assert "else if (rect.top > window.innerHeight) outsideViewport.below += 1;" in js
+    assert "outside_viewport: viewportOnly ? outsideViewport : null," in js
+    assert "truncated: resultItems.length > cards.length || outsideViewportCount > 0," in js
+
+
+@pytest.mark.parametrize(
+    "viewport_only, expected",
+    [(True, {"above": 0, "below": 11}), (False, None)],
+)
+def test_runtime_probe_cards_reports_cards_outside_viewport(viewport_only, expected) -> None:
+    runtime = _make_runtime()
+    runtime.ensure_runtime_ready = AsyncMock()
+    runtime._code_executor = AsyncMock(
+        return_value={
+            "ok": True,
+            "url": "https://shop.example/search?q=tee",
+            "cards": [{"id": "card_1", "title": "Cotton Tee 1", "price": "$11.00"}],
+            "observed_count": 1,
+            "truncated": True,
+            "outside_viewport": {"above": 0, "below": 11},
+        }
+    )
+
+    result = _run(runtime.probe_cards(viewport_only=viewport_only))
+
+    assert result["read_scope"]["viewport_only"] is viewport_only
+    assert result["outside_viewport"] == expected
+    assert result["truncated"] is True
+
+
 def test_runtime_probe_cards_handles_missing_code_executor() -> None:
     runtime = _make_runtime()
     runtime.ensure_runtime_ready = AsyncMock()
