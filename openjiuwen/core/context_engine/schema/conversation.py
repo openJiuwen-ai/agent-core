@@ -59,6 +59,42 @@ class ConversationSnapshot:
         return deepcopy(state) if copy else state
 
 
+@dataclass(frozen=True)
+class ConversationVersion:
+    """Which stored state of a record a reader or writer has.
+
+    ``record`` identifies one creation of the record, ``generation`` changes at
+    every whole rewrite, and ``chunks`` / ``messages`` count what the current
+    generation holds. ``appendable`` is the store's answer to whether the next
+    save may append to this generation instead of rewriting the record.
+    """
+    record: str
+    generation: int
+    chunks: int
+    messages: int
+    appendable: bool = True
+
+    def same_state(self, other: "ConversationVersion | None") -> bool:
+        """Return whether both describe the same stored state (``appendable`` aside)."""
+        return other is not None and (self.record, self.generation, self.chunks, self.messages) == (
+            other.record, other.generation, other.chunks, other.messages)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConversationUpdate:
+    """The result of reading a record after a known version.
+
+    ``complete`` means ``messages`` / ``offload_messages`` are the whole record;
+    otherwise they are only what was appended after the given version, in order.
+    ``version`` is None for a record in the old single-entry format, which the
+    next save rewrites.
+    """
+    version: ConversationVersion | None
+    messages: list[BaseMessage]
+    offload_messages: dict[str, list[BaseMessage]]
+    complete: bool
+
+
 class SessionConversationStore(Protocol):
     """The host holds its Session operation lock across read, work and commit."""
 
@@ -66,9 +102,26 @@ class SessionConversationStore(Protocol):
         ...
 
     async def read(self, key: ConversationKey) -> ConversationSnapshot:
+        """Return the whole record."""
         ...
 
-    async def commit(self, key: ConversationKey, snapshot: ConversationSnapshot) -> None:
+    async def read_since(self, key: ConversationKey, version: ConversationVersion | None) -> ConversationUpdate:
+        """Return what was appended after ``version``, or the whole record when that is not possible."""
+        ...
+
+    async def commit(self, key: ConversationKey, snapshot: ConversationSnapshot) -> ConversationVersion:
+        """Replace the whole record."""
+        ...
+
+    async def append(
+        self, key: ConversationKey, base: ConversationVersion, messages: list[BaseMessage],
+        offload_messages: dict[str, list[BaseMessage]],
+    ) -> ConversationVersion:
+        """Add messages and new offload handles after ``base``; refused if the record moved on.
+
+        The caller has checked that offload handles referenced by ``messages``
+        exist in the record after this append.
+        """
         ...
 
 

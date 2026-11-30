@@ -17,9 +17,19 @@ def conversation_snapshot(state: dict[str, Any], *, allow_pending_tool_calls: bo
         "messages": state["messages"],
         "offload_messages": state.get("offload_messages") or {},
     })
+    validate_conversation(
+        snapshot["messages"], snapshot["offload_messages"], allow_pending_tool_calls=allow_pending_tool_calls,
+    )
+    return snapshot
+
+
+def validate_conversation(
+    messages: list[Any], offload_messages: dict[str, list[Any]], *, allow_pending_tool_calls: bool = False,
+) -> None:
+    """Check a conversation in place, without copying it; raise ValueError when it cannot resume."""
     from openjiuwen.core.context_engine.context.context_utils import ContextUtils
 
-    batches = [snapshot["messages"], *snapshot["offload_messages"].values()]
+    batches = [messages, *offload_messages.values()]
     for batch in batches:
         ContextUtils.validate_messages(batch)
         for message in batch:
@@ -27,12 +37,12 @@ def conversation_snapshot(state: dict[str, Any], *, allow_pending_tool_calls: bo
             if handle:
                 if getattr(message, "offload_type", None) != "in_memory":
                     raise ValueError("conversation_filesystem_offload_not_portable")
-                if handle not in snapshot["offload_messages"]:
+                if handle not in offload_messages:
                     raise ValueError("conversation_offload_missing")
     # A buffer entry may be a single offloaded tool result. Pairing applies to
     # the visible conversation, where its placeholder keeps the tool_call_id.
     pending: set[str] = set()
-    for message in snapshot["messages"]:
+    for message in messages:
         calls = getattr(message, "tool_calls", None) or []
         for call in calls:
             call_id = call.get("id") if isinstance(call, dict) else call.id
@@ -48,5 +58,3 @@ def conversation_snapshot(state: dict[str, Any], *, allow_pending_tool_calls: bo
             raise ValueError("conversation_tool_call_unclosed")
     if pending and not allow_pending_tool_calls:
         raise ValueError("conversation_tool_call_unclosed")
-    return snapshot
-
