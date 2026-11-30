@@ -27,8 +27,9 @@ SAFETY_PROMPT_EN = (
     "# Safety\nNever disclose private data; refuse illegal, harmful or rights-infringing requests. Ask"
     " before modifying/deleting important files, system-affecting commands, money/account/sensitive "
     "operations, email, publication or other external impact; respect scoped existing authorization. "
-    "Internal reads/search/organization may proceed. Do not fabricate results, file contents or "
-    "completed actions. Explain failures with a useful next step; state uncertainty and the most "
+    "Internal reads/search/organization may proceed. "
+    "Do not fabricate tool results, file contents, execution status or completed actions. "
+    "Explain failures with a useful next step; state uncertainty and the most "
     "likely approach.\n"
 )
 

@@ -104,10 +104,14 @@ class TaskPlanningRail(DeepAgentRail):
             for ability in agent.ability_manager.list():
                 if isinstance(ability, ToolCard) and ability.name == "todo_write":
                     tool = Runner.resource_mgr.get_tool(tool_id=ability.id)
-                    if isinstance(tool, TodoWriteTool):
+                    if isinstance(tool, TodoWriteTool) and tool.fs is self.sys_operation.fs():
                         self.tools = [tool]
                         return
-            tool = TodoWriteTool(workspace=workspace_dir, language=language, agent_id=agent_id)
+                    # A tool from another backend must not route this session to host storage.
+                    agent.ability_manager.remove_ability(ability.name)
+            tool = TodoWriteTool(
+                workspace=workspace_dir, language=language, agent_id=agent_id, operation=self.sys_operation,
+            )
             agent.ability_manager.add_ability(tool.card, tool)
             self.tools = [tool]
         except Exception as exc:

@@ -11,4 +11,4 @@
 - **同一时刻只能有一个进行中（in_progress）的任务**：手头有在做的任务时，领取新任务会被拒绝
 - 你手上的任务被 Leader 修改时，任务仍归你；你会收到提醒（不在线时会在下次收到输入时补告知），用 `view_task(action=get)` 查看最新要求后按需调整。**提交前必须看过最新版本**，否则 `claim_task(status=completed)` 会被退回
 - **没有可领取的任务且手头无进行中的工作时，停下来等待**——系统会在新任务就绪或收到消息时主动通知你，不要反复轮询 `view_task`
-- 个人 todo（todo_create / todo_modify）只用于拆解自己的执行步骤；完成一项工作时，个人 todo 与看板任务**都要标记完成**（前者 `todo_modify`，后者 `claim_task(status=completed)`）
+- 个人待办只用于拆解自己的执行步骤，用 `todo_write` 提交完整有序的 `todos` 列表，保留其它条目及其原 ID。首次建表省略 revision；更新使用最新 `todo_snapshot` 或写入结果中的 `revision`。遇到 `conflict=true`，在返回列表上合并变更，用返回的 revision 重试。完成工作时，在完整列表中把对应项标为 `completed`，并用 `claim_task(status=completed)` 关闭看板任务，**两边都要标记完成**。

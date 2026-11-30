@@ -157,8 +157,9 @@ class FetchWebpageMetadataProvider(ToolMetadataProvider):
                 "证据足够即停止，阅读仓库源码优先用 git clone。"
             ),
             "en": (
-                "Fetch a known URL's status/title/text. Challenges, auth and empty shells are not "
-                "evidence; HTTP/content status differ. Read relevant sources fully; preserve links "
+                "Fetch a known URL's status/title/text. Content status is distinct from HTTP status: "
+                "challenges, authentication and empty shells are not evidence. "
+                "Read relevant sources fully; preserve links "
                 "and field associations. Never invent missing fields or substitute adjacent numbers "
                 "or present stale data as live. Stop when evidence suffices; prefer git clone for "
                 "repository sources."

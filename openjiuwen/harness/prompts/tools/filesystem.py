@@ -19,16 +19,17 @@ _LEGACY_READ_FILE_DESCRIPTION: Dict[str, str] = {
 
 READ_FILE_DESCRIPTION: Dict[str, str] = {
     "cn": (
-        "按绝对路径读取文件。文本默认最多返回 2000 行并带行号。"
+        "读取文件内容，file_path 必须是绝对路径。文本默认最多返回 2000 行并带行号。"
         "已知位置时用 offset/limit 读取所需范围，未知位置先用 grep 定位。"
         "需要通读长文件时分段读取，复核时只回读待核对的部分及必要上下文。"
         "支持 PDF 和 Jupyter Notebook，启用图片能力时可读图片。不支持读取目录。"
     ),
     "en": (
-        "Read an absolute file path. Text defaults to up to 2,000 numbered lines. "
+        "Read a file; file_path must be an absolute path. Text defaults to up to 2,000 numbered lines. "
         "Use offset/limit for known ranges and use grep to locate text first if its position is unknown. "
-        "Read long files in sections when full coverage is needed. For verification, reread only the parts being checked "
-        "and their necessary context. Supports PDF and Jupyter notebooks, and images when image input is enabled. "
+        "Read long files in sections when full coverage is needed. "
+        "For verification, reread only the parts being checked and their necessary context. "
+        "Supports PDF and Jupyter notebooks, and images when image input is enabled. "
         "Does not read directories."
     ),
 }
@@ -58,11 +59,13 @@ EDIT_FILE_DESCRIPTION: Dict[str, str] = {
     ),
     "en": (
         "Replace exact text. Before editing an existing file, use read_file for the target text and necessary context. "
-        "If the file changed since the read, check the scope and impact of the changes, then refresh the relevant content "
+        "If the file changed since the read, check the scope and impact of the changes, "
+        "then refresh the relevant content "
         "before editing the latest version. Reread only the target text if the changes are confirmed to be "
         "unrelated to the edit. "
         "By default, old_string must match exactly once. Add context to distinguish matches. "
-        "Use replace_all only when every match should change. An empty old_string can create a missing file or write to "
+        "Use replace_all only when every match should change. "
+        "An empty old_string can create a missing file or write to "
         "an existing empty file. It cannot clear a non-empty file. No .ipynb edits."
     ),
 }

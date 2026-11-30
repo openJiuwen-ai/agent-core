@@ -83,8 +83,7 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
      不代表 SenseVoice 支持音频问答。
      Chat 音频编码将 `audio/wav`、`audio/wave` 和 `audio/x-wav` 统一为 `wav`，
      避免不同平台的 MIME 数据库把同一 WAV 文件误标为 `mp3`。
-   - todo：`create_todos_tool()`（`TodoCreateTool` / `TodoListTool` / `TodoGetTool` /
-     `TodoModifyTool`）+ `TodoLockManager`（session 级锁）。
+   - todo：`TodoWriteTool`（`todo_write` 整表写入），由 TaskPlanningRail 绑定运行时 SysOperation。
    - goal：`SubmitGoalReportTool` / `GetCurrentGoalTool` + `GoalReportSink`（接 `S_11`）。
    - 计划模式：`EnterPlanModeTool` / `ExitPlanModeTool` / `SwitchModeTool` +
      `resolve_plan_file_path` / `get_or_create_plan_slug` / `generate_word_slug`。
@@ -244,7 +243,7 @@ def render_fields(fields: Mapping[str, Any], *, separator: str = "\n") -> str: .
 def create_web_tools(...) -> list[Tool]
 def create_vision_tools(...) -> list[Tool]
 def create_audio_tools(...) -> list[Tool]
-def create_todos_tool(...) -> list[Tool]
+TodoWriteTool(workspace, language="cn", agent_id=None, *, operation=None)
 def create_cron_tools(...) -> list[Tool]
 def create_task_tool(...) -> Tool
 def resolve_subagent_task_timeout_s() -> float   # tools/subagent/task_tool.py
@@ -333,7 +332,7 @@ class WorktreeLifecyclePolicy(str, Enum): ...
 |---|---|---|
 | web | `create_web_tools` | `is_free/paid_search_enabled()` |
 | vision / audio | `create_vision_tools` / `create_audio_tools` | vision/audio config 完整 |
-| todo / task | `create_todos_tool` / `create_task_tool` | — |
+| todo / task | `TodoWriteTool` / `create_task_tool` | — |
 | goal | rail（`TaskCompletionRail` init 注册） | goal 启用 |
 | session | `build_session_tools` | session 工具启用 |
 | subagent | `SubagentRail` init 注册 | `enable_subagent_runtime` |
@@ -879,4 +878,6 @@ See F_27 for replay boundaries and validation results.
 2. 输入 todos 为完整有序列表，每项必填 id、content、status。沿用已有 ID；遗漏已有 ID 表示删除，[] 表示清空；同时最多一个 in_progress。已有条目的可选字段省略时保留原值。
 3. 首次建表可省略 revision；更新必须匹配最新版本。冲突时返回 conflict=true 和最新快照，调用方合并后用返回版本重试，不覆盖并发更新。
 4. TaskPlanningRail 通过运行时附件 todo_snapshot 提供当前列表和 revision，替代模型侧的独立读取工具。
-5. 会话待办使用文件锁和临时文件原子替换持久化；取消未完成项的内部调用与任务循环共用同一状态。
+5. TaskPlanningRail 将运行时 SysOperation 传入 TodoWriteTool；全部持久化通过同一 FS 后端，沙箱路径不在宿主 resolve。直接构造时省略 operation 才采用本地默认。
+6. 存储后端必须真实支持并声明 supports_conditional_write。首次写入使用 create_if_absent，更新使用 expected_content_sha256；读取、版本检查和发布均作用于同一存储。未知/不支持后端明确拒绝，不回退到宿主或普通覆盖写。
+7. 本地条件写在既有写锁内暂存完整内容后原子发布，失败保留原版本。状态同步和取消按最新列表合并并有限重试，保留并发新增条目；超过重试限额明确报错。

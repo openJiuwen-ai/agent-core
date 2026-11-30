@@ -255,7 +255,11 @@ class ActivityProjector:
             tool_name=tool_name,
             tool_call_id=tool_call_id,
             ok=ok if isinstance(ok, bool) else None,
-            todo_snapshot=_parse_todo_snapshot(_pick_str(info, "rendered_result")) if tool_name == "todo_write" else None,
+            todo_snapshot=(
+                _parse_todo_snapshot(_pick_str(info, "rendered_result"))
+                if tool_name == "todo_write"
+                else None
+            ),
         )
 
     def _project_error(self, payload: dict[str, Any], task_id: str) -> SubagentActivity:
