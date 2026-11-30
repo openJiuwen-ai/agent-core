@@ -780,7 +780,10 @@ class Vertex(AsyncAtomicNode, StreamConsumer):
                 ability_name = call_ability[idx].name if idx < len(call_ability) else f"task_{idx}"
                 if task.cancelled() or not task.done():
                     cancelled_tasks.append(ability_name)
-                elif (task_error := task.exception()) is not None:
+                    continue
+
+                task_error = task.exception()
+                if task_error is not None:
                     error_tasks[ability_name] = str(task_error)
                 else:
                     finished_tasks.append(ability_name)
