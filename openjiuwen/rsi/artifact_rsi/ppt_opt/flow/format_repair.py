@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import re
+from inspect import isawaitable
 from pathlib import Path
 from typing import Any, Callable
 
@@ -62,7 +63,8 @@ async def invoke_until_valid(
             workspace,
         )
         try:
-            return validate(result)
+            validated = validate(result)
+            return await validated if isawaitable(validated) else validated
         except (ValueError, ValidationError, json.JSONDecodeError) as exc:
             last_error = str(exc)
             if attempt + 1 >= attempts:

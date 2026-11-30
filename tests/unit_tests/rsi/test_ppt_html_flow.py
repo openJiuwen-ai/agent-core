@@ -262,6 +262,43 @@ async def test_export_rejects_zero_size_wrapper(tmp_path, chromium) -> None:
 
 
 @pytest.mark.asyncio
+async def test_design_repairs_zero_width_container_before_publishing(tmp_path, monkeypatch, chromium) -> None:
+    monkeypatch.setattr(
+        "openjiuwen.rsi.artifact_rsi.ppt_opt.agents.design.create_ppt_design_agent", lambda **kwargs: object(),
+    )
+    prompts = []
+
+    async def invoke(_agent, inputs, root):
+        pages = root / "design-pages"
+        prompts.append(inputs["query"])
+        if len(prompts) == 1:
+            _css(pages)
+            _page(pages, 1, "Cover").write_text(
+                '<!doctype html><link rel="stylesheet" href="slide.css">'
+                '<main class="slide" style="width:1920px;height:1080px">'
+                '<section class="toc-item" style="position:absolute;height:56px">'
+                '<h1>Agenda</h1></section></main>',
+                encoding="utf-8",
+            )
+        else:
+            with (pages / "slide.css").open("a", encoding="utf-8") as stylesheet:
+                stylesheet.write(".toc-item{width:580px}")
+        return {}
+
+    monkeypatch.setattr("openjiuwen.rsi.artifact_rsi.ppt_opt.flow.format_repair.invoke_with_thought", invoke)
+    result = await flow._design(_brief(), tmp_path, object())
+
+    assert result.status == "success"
+    assert result.artifact.version == "V0"
+    assert len(prompts) == 2
+    assert "page-1.pptx.html: zero-size box drops its content" in prompts[1]
+    assert "section.toc-item" in prompts[1]
+    assert "0×56" in prompts[1]
+    deck = Presentation(tmp_path / "artifacts" / "ppt-v0.pptx")
+    assert any(shape.has_text_frame and shape.text == "Agenda" for shape in deck.slides[0].shapes)
+
+
+@pytest.mark.asyncio
 async def test_export_rejects_remote_resource(tmp_path, chromium) -> None:
     _css(tmp_path)
     _page(tmp_path, 1, "Remote", extra='<img src="https://example.invalid/image.png">')

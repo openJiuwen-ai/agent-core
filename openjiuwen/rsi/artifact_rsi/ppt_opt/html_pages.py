@@ -12,6 +12,11 @@ VIEWPORT = {"width": 1920, "height": 1080}
 _ORIGIN = "http://ppt-pages.invalid"
 _PAGE = re.compile(r"page-([1-9]\d*)\.pptx\.html")
 
+
+class SlideRenderError(ValueError):
+    """The authored HTML failed browser validation before PPTX export."""
+
+
 # Drop rules from html-to-pptx 0.4.1 measurement: a box with no area is skipped
 # together with its descendants, and so is hidden, clipped, or over-nested content.
 SLIDE_AUTHORING_RULES = """导出规格：按每个元素测量后的盒子转成 PPT。宽或高为 0 的元素，连同里面的内容，都不会出现。
@@ -82,8 +87,12 @@ CHECK_SLIDE = """() => {
             const lost = box.width <= 0 || box.height <= 0;
             const text = (child.textContent || '').trim();
             const painted = tag === 'img' || tag === 'svg' || tag === 'canvas';
-            if (lost && (child.children.length || text || painted))
-                return 'zero-size box drops its content';
+            if (lost && (child.children.length || text || painted)) {
+                const classes = Array.from(child.classList).map(name => '.' + CSS.escape(name)).join('');
+                const element = (tag + (child.id ? '#' + CSS.escape(child.id) : '') + classes).slice(0, 160);
+                return `zero-size box drops its content: ${element} (${box.width}×${box.height}px). ` +
+                    'Give the wrapper a non-zero width and height, especially with absolutely positioned children.';
+            }
             const clips = (cs.overflowX !== 'visible' && box.width <= 1)
                 || (cs.overflowY !== 'visible' && box.height <= 1);
             if (clips && text) return 'clipped box drops its text';
@@ -99,9 +108,9 @@ CHECK_SLIDE = """() => {
 
 def verify_render(source: Path, errors: list[str], slide_error: str) -> None:
     if errors:
-        raise ValueError(f"{source.name}: resource unavailable: {errors[0]}")
+        raise SlideRenderError(f"{source.name}: resource unavailable: {errors[0]}")
     if slide_error:
-        raise ValueError(f"{source.name}: {slide_error}")
+        raise SlideRenderError(f"{source.name}: {slide_error}")
 
 
 @asynccontextmanager

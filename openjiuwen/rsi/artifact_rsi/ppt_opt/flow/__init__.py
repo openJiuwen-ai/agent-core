@@ -1037,12 +1037,18 @@ async def _design(brief: PptTaskSpec, workspace: Path, model: Any) -> SkillResul
 
     agent = create_ppt_design_agent(workspace=root / "design-agent", model=model)
 
+    async def _validate(_result: Any) -> SkillResult:
+        require_html_pages(pages)
+        return await _publish_pages(
+            root, pages, "flow-generate", "generate", "设计稿已导出", retry_render_error=True,
+        )
+
     def _preview(_result: Any) -> str:
         names = sorted(path.name for path in pages.glob("page-*.pptx.html"))
         bodies = [file_text(pages / name) for name in names]
         return "\n".join(names + bodies)
 
-    await invoke_until_valid(
+    return await invoke_until_valid(
         agent=agent,
         query=build_design_instruction(
             brief_path=root / "brief.json",
@@ -1052,11 +1058,10 @@ async def _design(brief: PptTaskSpec, workspace: Path, model: Any) -> SkillResul
         ),
         workspace=root,
         conversation_id="ppt-design",
-        validate=lambda _result: require_html_pages(pages),
+        validate=_validate,
         format_hint=_HTML_FORMAT,
         preview=_preview,
     )
-    return await _publish_pages(root, pages, "flow-generate", "generate", "设计稿已导出")
 
 
 class _EditRoundResult:
@@ -1232,8 +1237,10 @@ async def _publish_pages(
     operation: str,
     summary: str,
     plan_id: str = "",
+    *,
+    retry_render_error: bool = False,
 ) -> SkillResult:
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.html_pages import export_deck
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.html_pages import SlideRenderError, export_deck
     from openjiuwen.rsi.artifact_rsi.ppt_opt.versions import assign_artifact, commit_run
 
     started = time.monotonic()
@@ -1249,6 +1256,8 @@ async def _publish_pages(
             raise ValueError("页面目录已存在")
         shutil.copytree(pages, kept)
     except Exception as exc:
+        if retry_render_error and isinstance(exc, SlideRenderError):
+            raise
         commit_run(root, request_id=request_id, operation=operation, status="failed", plan_id=plan_id)
         reason = str(exc).strip() or type(exc).__name__
         return _failed_result(request_id, f"HTML 生成或转换失败：{reason}", int(time.monotonic() - started))
