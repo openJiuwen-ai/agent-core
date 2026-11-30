@@ -411,9 +411,11 @@ class SessionModelContext(ModelContext):
     def _refreshable_sync(self, binding: ConversationBinding) -> _ConversationSync | None:
         """Return the record state this context still holds unchanged, if any."""
         sync = self._conversation_sync
-        if (sync is None or sync.version is None or sync.key != binding.key or sync.store is not binding.store
-                or self._compaction_uncertain or self._message_buffer.is_bounded()
-                or self._message_revision != self._conversation_saved_revision):
+        if (sync is None or sync.version is None or sync.key != binding.key):
+            return None
+        if (sync.store is not binding.store or self._compaction_uncertain or self._message_buffer.is_bounded()):
+            return None
+        if (self._message_revision != self._conversation_saved_revision):
             return None
         offload_messages = self._offload_message_buffer.get_all()
         if (len(offload_messages) != len(sync.handles)
