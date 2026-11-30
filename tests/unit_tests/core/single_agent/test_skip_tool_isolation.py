@@ -31,10 +31,14 @@ from openjiuwen.core.foundation.llm import ToolMessage
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.foundation.tool import Tool, ToolCard
 from openjiuwen.core.runner import Runner
-from openjiuwen.core.single_agent.ability_manager import AbilityManager
+from openjiuwen.core.single_agent.ability_manager import (
+    TOOL_SKIPPED_PREFIX,
+    AbilityManager,
+)
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     AgentCallbackEvent,
+    ToolCallInputs,
     tool_call_skipped,
 )
 
@@ -283,3 +287,188 @@ def test_legacy_write_stays_visible_while_marker_write_is_not_mirrored():
     assert ctx.tool_skipped is True
     assert "_skip_tool" not in ctx.extra, "marker veto is not mirrored into the shared dict"
     assert tool_call_skipped(ctx) is True
+
+
+# ---------------------------------------------------------------------------
+# A veto must never reach the model as an empty result.
+#
+# In the field a rail marked a call but stored no message, so the executor
+# answered with ``tool_result=None``. That is indistinguishable from "the tool
+# ran and printed nothing", and it drove a six-minute loop of blind re-probes
+# before the operator noticed. These cases pin the disambiguation.
+# ---------------------------------------------------------------------------
+
+
+def _skipped_context(tool_name: str = "bash", call_id: str = "call-skip"):
+    """Context for a call whose body will be vetoed."""
+
+    call = ToolCall(
+        id=call_id, type="function", name=tool_name, arguments='{"command": "echo hi"}'
+    )
+    return AgentCallbackContext(
+        agent=object(),
+        inputs=ToolCallInputs(
+            tool_call=call, tool_name=tool_name, tool_args=call.arguments
+        ),
+        extra={},
+    )
+
+
+def test_veto_without_message_produces_readable_placeholder():
+    """A marked call with no stored message must not come back empty."""
+
+    ctx = _skipped_context()
+    ctx.mark_tool_skipped("read_file_validation")
+
+    manager = AbilityManager()
+    result, tool_msg = manager._answer_skipped_tool_call(ctx, ctx.inputs.tool_call)
+
+    assert result, "a skipped call must never yield an empty result"
+    assert TOOL_SKIPPED_PREFIX in str(result)
+    assert "read_file_validation" in str(result), "the veto source must be reported"
+    assert tool_msg is not None
+    assert TOOL_SKIPPED_PREFIX in str(tool_msg.content)
+    assert tool_msg.tool_call_id == "call-skip"
+
+
+def test_veto_with_explicit_message_is_preserved():
+    """A rail that already explained the veto keeps its exact wording."""
+
+    ctx = _skipped_context()
+    ctx.inputs.tool_result = "[PERMISSION_DENIED] Unsupported shell group"
+    ctx.inputs.tool_msg = ToolMessage(
+        content="[PERMISSION_DENIED] Unsupported shell group",
+        tool_call_id="call-skip",
+    )
+    ctx.mark_tool_skipped("permission_rail")
+
+    manager = AbilityManager()
+    result, tool_msg = manager._answer_skipped_tool_call(ctx, ctx.inputs.tool_call)
+
+    assert result == "[PERMISSION_DENIED] Unsupported shell group"
+    assert tool_msg.content == "[PERMISSION_DENIED] Unsupported shell group"
+
+
+def test_skip_source_round_trip():
+    """The recorded source survives until the context is cleared."""
+
+    ctx = AgentCallbackContext(agent=object())
+    ctx.mark_tool_skipped("workspace_quota_rail")
+    assert ctx.tool_skip_source == "workspace_quota_rail"
+    assert ctx.consume_tool_skip() is True
+    assert ctx.tool_skip_source == "workspace_quota_rail", "read does not clear it"
+
+    ctx.clear_tool_skip()
+    assert ctx.tool_skipped is False
+    assert ctx.tool_skip_source == ""
+
+
+def test_veto_on_one_call_does_not_skip_the_next():
+    """The regression this whole module exists for, restated end to end."""
+
+    first = _skipped_context("bash", "call-a")
+    first.inputs.tool_result = "[PERMISSION_DENIED] Unsupported shell group"
+    first.mark_tool_skipped("permission_rail")
+
+    manager = AbilityManager()
+    result, _ = manager._answer_skipped_tool_call(first, first.inputs.tool_call)
+    assert result == "[PERMISSION_DENIED] Unsupported shell group", (
+        "a rail-supplied reason must survive untouched"
+    )
+
+    second = _skipped_context("bash", "call-b")   # fresh context, shared extra
+    assert tool_call_skipped(second) is False, "the veto must not leak to the next call"
+
+
+def test_empty_rail_message_is_replaced_on_the_context_too():
+    """An empty rail-supplied ToolMessage must not shadow the placeholder.
+
+    Result aggregation prefers ``ctx.inputs.tool_msg`` whenever it is not
+    ``None``, so a veto that carried an empty message (rather than no message)
+    would hand the model an empty turn even though a placeholder was returned.
+    The context must therefore be written back as well.
+    """
+
+    ctx = _skipped_context()
+    ctx.inputs.tool_result = ""
+    ctx.inputs.tool_msg = ToolMessage(content="", tool_call_id="call-skip")
+    ctx.mark_tool_skipped("interrupt_base")
+
+    manager = AbilityManager()
+    result, tool_msg = manager._answer_skipped_tool_call(ctx, ctx.inputs.tool_call)
+
+    assert TOOL_SKIPPED_PREFIX in str(result)
+    assert ctx.inputs.tool_result == result, "result must be written back"
+    assert ctx.inputs.tool_msg is tool_msg, "context must not keep the empty message"
+    assert TOOL_SKIPPED_PREFIX in str(ctx.inputs.tool_msg.content)
+    assert ctx.inputs.tool_msg.tool_call_id == "call-skip"
+
+
+def test_placeholder_is_a_single_shared_object():
+    """The returned message and the context must not diverge."""
+
+    ctx = _skipped_context()
+    ctx.mark_tool_skipped("some_rail")
+
+    manager = AbilityManager()
+    result, tool_msg = manager._answer_skipped_tool_call(ctx, ctx.inputs.tool_call)
+
+    assert ctx.inputs.tool_msg is tool_msg
+    assert ctx.inputs.tool_result == result
+
+
+def test_result_only_veto_still_produces_a_message():
+    """A rail that fills tool_result but no message must still get a reply.
+
+    Returning (reason, None) would leave the assistant's tool_calls entry
+    without a matching tool message, breaking the next request's pairing.
+    """
+
+    ctx = _skipped_context()
+    ctx.inputs.tool_result = "[PERMISSION_DENIED] Unsupported shell group"
+    ctx.mark_tool_skipped("permission_rail")
+
+    manager = AbilityManager()
+    result, tool_msg = manager._answer_skipped_tool_call(ctx, ctx.inputs.tool_call)
+
+    assert result == "[PERMISSION_DENIED] Unsupported shell group", "reason preserved"
+    assert tool_msg is not None, "a vetoed call must always carry a message"
+    assert tool_msg.content == "[PERMISSION_DENIED] Unsupported shell group"
+    assert ctx.inputs.tool_msg is tool_msg
+    assert tool_msg.tool_call_id == "call-skip"
+
+
+def test_structured_result_is_reduced_to_display_text():
+    """The unified schema dict must not leak a repr into the message."""
+
+    ctx = _skipped_context()
+    ctx.inputs.tool_result = {
+        "status": "error",
+        "success": False,
+        "error_code": "tool_not_available",
+        "error_message": "Tool 'x' is not available.",
+        "display": "Tool 'x' is not available.",
+    }
+    ctx.mark_tool_skipped("progressive_tool_rail")
+
+    manager = AbilityManager()
+    result, tool_msg = manager._answer_skipped_tool_call(ctx, ctx.inputs.tool_call)
+
+    assert result == "Tool 'x' is not available."
+    assert tool_msg.content == "Tool 'x' is not available."
+    assert "{" not in tool_msg.content, "no dict repr in the reply text"
+
+
+def test_bare_veto_produces_placeholder_message():
+    """Neither field written: placeholder text plus a message."""
+
+    ctx = _skipped_context()
+    ctx.mark_tool_skipped("user_hook_rail")
+
+    manager = AbilityManager()
+    result, tool_msg = manager._answer_skipped_tool_call(ctx, ctx.inputs.tool_call)
+
+    assert TOOL_SKIPPED_PREFIX in result
+    assert "user_hook_rail" in result
+    assert tool_msg is not None
+    assert ctx.inputs.tool_msg is tool_msg
