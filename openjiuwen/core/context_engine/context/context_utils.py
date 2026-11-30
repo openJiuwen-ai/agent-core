@@ -96,8 +96,8 @@ MODEL_DEFAULT_CONTEXT_WINDOW_TOKENS: Dict[str, int] = {
     "deepseek-r1": 163840,
     "deepseek-v3": 128000,
     "deepseek-chat": 163840,
-    "deepseek-r1-0528": 128000,
-    "deepseek-r1-250528": 128000,
+    "deepseek-r1-0528": 163840,  # date suffix, not capacity: native window (same as deepseek-r1; OpenRouter/models.dev record 163,840)
+    "deepseek-r1-250528": 163840,  # alias of deepseek-r1-0528, native window per header policy
     "deepseek-v3.1-128k": 128000,
     "deepseek-v3.1-64k": 64000,
     "deepseek-v3-64k": 64000,

@@ -29,6 +29,8 @@
 
 `ContextUtils.resolve_context_max` 的优先级：显式 `context_window_tokens`（作为 fallback）> `model_context_window_tokens` 配置映射 > 内置模型窗口表（`context_utils.py`，含 `glm-5.3-flash`、`deepseek-v4.1-flash-1017`）> OpenRouter 缓存 > `DEFAULT_CONTEXT_MAX_TOKENS`（200000）。
 
+内置窗口表只录**原生窗口**；目录 SKU 标签（如 "4K"/"32K"）是平台服务上限，不是模型窗口，不得抄到 bare 名上——bare 名未经核实原生窗口一律不收录（落 200K 兜底 + OpenRouter 路径），仅当名字自带容量后缀（如 `qwen2.5-72b-32k`；日期后缀如 `-0528` 不算）才可携带该 cap。表命中会遮蔽 OpenRouter 元数据且无运行时纠正，故补条目前必须核实原生窗口（多源公开数据或官方文档）。
+
 ## 接口契约
 
 | 操作 | 契约 |

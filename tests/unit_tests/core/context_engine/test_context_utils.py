@@ -73,6 +73,15 @@ def test_qwen3_bare_names_resolve_to_yarn_extended_window():
         assert _lookup(name) == 131072
 
 
+def test_deepseek_r1_date_suffix_names_carry_native_window():
+    # -0528/-250528 是日期后缀而非容量后缀，按表头策略携带原生窗口
+    # 163,840（OpenRouter/models.dev 多源一致），与同表 deepseek-r1 对齐；
+    # 防止再次退回目录 SKU 限流值 128000 导致约 78% 真实窗口处提前压缩。
+    for name in ("deepseek-r1-0528", "deepseek-r1-250528"):
+        assert _lookup(name) == 163840
+    assert _lookup("deepseek-r1") == 163840
+
+
 def test_builtin_table_shadows_openrouter_metadata():
     # 内置表(优先级3) 遮蔽 OpenRouter 元数据(优先级4)，无运行时纠正：
     # 元数据报原生 32768 时，裸键 131072 仍生效。
