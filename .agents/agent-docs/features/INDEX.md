@@ -22,7 +22,9 @@ generated: true
 | [agent_teams/observability](#module-agent_teams-observability) |
 | [core.runner.resources_manager](#module-core-runner-resources_manager) |
 | [core.session.tracer](#module-core-session-tracer) |
+| [core/events](#module-core-events) |
 | [core/foundation/llm](#module-core-foundation-llm) |
+| [core/single_agent](#module-core-single_agent) |
 | [core/sys_operation](#module-core-sys_operation) |
 | [extensions.tracer_otel](#module-extensions-tracer_otel) |
 | [extensions/observability](#module-extensions-observability) |
@@ -31,6 +33,7 @@ generated: true
 | [harness/observability](#module-harness-observability) |
 | [harness/rails](#module-harness-rails) |
 | [harness/rails/evolution](#module-harness-rails-evolution) |
+| [harness/rails/security](#module-harness-rails-security) |
 | [harness/subagents](#module-harness-subagents) |
 | [harness/tools/browser_move](#module-harness-tools-browser_move) |
 | [harness_providers](#module-harness_providers) |
@@ -258,6 +261,14 @@ generated: true
 |---|---|---|---|---|
 | [F_20261105_1405_otel-decorator-llm-telemetry](F_20261105_1405_otel-decorator-llm-telemetry.md) | F | 装饰器 llm span 遥测纯新增（弃外保内） | yidaaichixia | 无独立 D：方案在遥测重构评审讨论与 GitCode PR 线程（!3570/!3571 撤回后重做为纯新增线）中确认，无独立 D 文档。 |
 
+<a id="module-core-events"></a>
+
+## core/events
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261130_1226_tool-check-execution-entry](F_20261130_1226_tool-check-execution-entry.md) | F | 单工具执行入口统一触发 tool.check | zhangyaomaggie | 无独立 D：用户在本轮明确授权单工具入口的扩展准入方案；没有单独创建 D 文档。 |
+
 <a id="module-core-foundation-llm"></a>
 
 ## core/foundation/llm
@@ -266,6 +277,14 @@ generated: true
 |---|---|---|---|---|
 | [F_20261103_0928_model-group-routed-model](F_20261103_0928_model-group-routed-model.md) | F | 模型组路由模型的全程命名与可观测 | hh0205 | 无独立 D：issue |
 | [F_20261112_1120_goal-assessment-isolation](F_20261112_1120_goal-assessment-isolation.md) | F | Goal 评估调用的观测隔离实施 | alan_cheng | [D-20261112-1120-goal-assessment-isolation](../designs/active/D-20261112-1120-goal-assessment-isolation/design.md) |
+
+<a id="module-core-single_agent"></a>
+
+## core/single_agent
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261130_1226_tool-check-execution-entry](F_20261130_1226_tool-check-execution-entry.md) | F | 单工具执行入口统一触发 tool.check | zhangyaomaggie | 无独立 D：用户在本轮明确授权单工具入口的扩展准入方案；没有单独创建 D 文档。 |
 
 <a id="module-core-sys_operation"></a>
 
@@ -388,6 +407,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261123_1139_trajectory-sequence-store](F_20261123_1139_trajectory-sequence-store.md) | F | 演进轨迹消息序列共享 | zhangzhongteng | 无独立 D：依据用户在本次任务中提供并要求执行的方案，无独立 D 文件。 |
+
+<a id="module-harness-rails-security"></a>
+
+## harness/rails/security
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261130_1226_tool-check-execution-entry](F_20261130_1226_tool-check-execution-entry.md) | F | 单工具执行入口统一触发 tool.check | zhangyaomaggie | 无独立 D：用户在本轮明确授权单工具入口的扩展准入方案；没有单独创建 D 文档。 |
 
 <a id="module-harness-subagents"></a>
 
