@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-11-24 |
+| 最近一次修订日期 | 2026-11-30 |
 | 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
 
 ## 范围 / 边界
@@ -869,6 +869,14 @@ See F_27 for replay boundaries and validation results.
 
 ## 内置英文工具说明的维护
 
-内置说明和参数注释由各工具的 ToolMetadataProvider 直接提供。注册卡片、BM25 目录和模型声明使用同一来源，不在模型调用前按旧文本指纹替换。英文简写同步适用于各宿主；不改变工具名称、参数类型、必填项、枚举、执行校验或权限策略。外部 MCP 和注册的自定义 provider 仍拥有自己的说明。
+内置说明和参数注释由各工具的 ToolMetadataProvider 直接提供。注册卡片、BM25 目录和模型声明使用同一来源，不在模型调用前按旧文本指纹替换。英文简写同步适用于各宿主；除下述 Todo 接口合并外，说明精简不改变工具名称、参数类型、必填项、枚举、执行校验或权限策略。外部 MCP 和注册的自定义 provider 仍拥有自己的说明。
 
 动态 Agent 目录来自当前配置。内置类型向英文父 Agent 展示用途与浏览器能力约束，省略重复的子工具清单；显式配置的工具和自定义类型仍展示工具信息。
+
+## Todo 整表写入
+
+1. 注册 TodoWriteTool（todo_write），替代 todo_create/list/get/modify。旧工具类、TodoTool 和 create_todos_tool 导出不再提供，宿主需同步迁移。
+2. 输入 todos 为完整有序列表，每项必填 id、content、status。沿用已有 ID；遗漏已有 ID 表示删除，[] 表示清空；同时最多一个 in_progress。已有条目的可选字段省略时保留原值。
+3. 首次建表可省略 revision；更新必须匹配最新版本。冲突时返回 conflict=true 和最新快照，调用方合并后用返回版本重试，不覆盖并发更新。
+4. TaskPlanningRail 通过运行时附件 todo_snapshot 提供当前列表和 revision，替代模型侧的独立读取工具。
+5. 会话待办使用文件锁和临时文件原子替换持久化；取消未完成项的内部调用与任务循环共用同一状态。
