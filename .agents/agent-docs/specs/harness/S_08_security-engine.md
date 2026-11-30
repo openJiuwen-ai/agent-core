@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/security/`（14 文件）、`openjiuwen/harness/rails/security/` |
-| 最近一次修订日期 | 2026-10-14 |
+| 最近一次修订日期 | 2026-11-30 |
 | 关联 feature | F_21_cua-desktop-subagent |
 
 ## 范围 / 边界
@@ -170,6 +170,17 @@ def write_permissions_section_to_agent_config_yaml(...) -> None
 权限引擎。它们以用户层规则合入，不标 `layer: builtin`：带 builtin 层规则的配置会被引擎视为已内联
 包内置规则，从而跳过包内置的 shell 规则。用户层 DENY 先于 `approval_overrides` 与 `tools` /
 `defaults` 判定，所以调用方的 allow 配置无法放开 `kill_app`。
+
+## 自然 tool.check 与权限轨
+
+自然 `tool.check` 由 `AbilityManager.execute()` 的单工具入口统一触发，位于所有 `BEFORE_TOOL_CALL`
+rails 之前，不以权限轨启用为前提。CORE 默认 `allow`，表示扩展准入；扩展拒绝不执行工具，扩展
+`ask` 通过现有工具中断/答复机制请求本次确认。批准仍须经过原有 SDK/Swarm 权限检查，不能覆盖内置拒绝。
+`PermissionInterruptRail.resolve_interrupt()` 只执行原有权限判断与确认流程，不再触发自然事件。
+显式 `ops.tool.check()` 继续通过事件执行独立的只读权限查询，不执行工具或请求审批。
+普通审批恢复沿用现有答复上下文；本次不修改中断 Handler。
+外层包装调用没有自身恢复条目时，可能再次触发事件，不为此新增空答复条目或恢复状态。
+实施与验证见 `F_20261130_1226_tool-check-execution-entry`。
 
 ## 与其它 spec 的关系
 

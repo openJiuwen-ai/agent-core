@@ -7,7 +7,7 @@
 | 类型 | spec |
 | 编号 / slug | `S_01 / events-contract` |
 | 关联模块 | `openjiuwen/core/events/`；消费方包括 Core 业务模块、扩展运行时和 JiuwenSwarm 宿主 |
-| 最近一次修订日期 | 2026-11-24 |
+| 最近一次修订日期 | 2026-11-30 |
 | 关联 feature | [F_01 公共契约](../features/F_01_ev01-public-contract.md)、[F_06 包信息能力](../features/F_06_ops-package.md)、[F_11 tool.register](../features/F_11_ev11-tool-register-ops.md)、[F_14 store 持久化](../features/F_14_ops-store.md)、[F_16 prompt.attachment Agent Loop 事件](../features/F_16_prompt-attachment-event.md)、[F_17 prompt.section](../features/F_17_prompt-section-event.md)、[F_18 prompt.compose](../features/F_18_prompt-compose-event.md)；已撤回的限定派发提案见 [F_09](../features/F_09_handler-selection.md)，进度见[开发计划](../designs/events-development-plan.md) |
 | 设计依据 | [设计概览](../designs/events-overview.md)、[详细架构](../designs/events-architecture.md) |
 
@@ -467,3 +467,17 @@ Events 实现与专项测试已建立，以下按开发计划当前工作项编�
 - EV-16/EV-17 Prompt section/compose：事件 Validator、Matcher、AgentRuntime CORE、section 子链、PromptMode、显式 Ops 和 Agent Loop 最终 renderer → `tests/unit_tests/core/events/test_prompt_events.py`、`test_prompt_compose_ops.py`、`tests/unit_tests/agent/react_agent/test_prompt_event_integration.py`。
 
 完整场景、执行命令、版本环境和实际结果由对应 feature 及[开发计划](../designs/events-development-plan.md)记录。
+
+## 8. tool.check 自然触发与显式查询
+
+- 发布 ExtensionEventBus 后，每个首次进入 AbilityManager 单工具执行入口的调用触发一次自然
+  `tool.check`，位于 `BEFORE_TOOL_CALL` rails 之前。模型调用和 `ops.tool.call()` 使用相同入口。
+- 输入保留实际 `tool_call_id`、`tool_name`、`agent_id`；私有回调上下文包含 tool.call Handler 改写后的参数。
+- 自然 CORE 默认返回 allow。最终 allow 继续原有 SDK/Swarm 权限检查；最终 deny 返回带调用 ID 的
+  `[PERMISSION_DENIED]` 工具结果；最终 ask 进入本次确认，批准后继续检查，拒绝不执行，无效答复继续等待。
+- 事件不依赖权限 Rail 是否挂载；基类权限 Rail 不再发自然事件。最终 allow 不覆盖后续内置权限拒绝。
+- 普通审批恢复沿用已有答复上下文，客户端结果完成分支不重复检查，新调用仍触发。
+  本次不修改中断 Handler 或扩展嵌套恢复协议；没有自身恢复条目的外层包装调用可能再次触发。
+  不新增 session 级已检查注册表。tool.call 完全短路时没有执行尝试，也不补发自然检查。
+- 显式 ops.tool.check 保留独立查询行为、无真实调用 ID、原权限引擎 CORE 与重入保护；
+  同一自然调用的 Handler 可以主动发起独立查询，这不计入自然事件的一次触发限制。

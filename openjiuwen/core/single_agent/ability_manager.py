@@ -54,7 +54,12 @@ from openjiuwen.core.single_agent.rail.base import (
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.core.workflow import WorkflowCard
 from openjiuwen.core.single_agent.interrupt.exception import ToolInterruptException
-from openjiuwen.core.single_agent.interrupt.response import CLIENT_TOOL_INTERRUPT_OWNER, ClientToolRequest
+from openjiuwen.core.single_agent.interrupt.response import (
+    CLIENT_TOOL_INTERRUPT_OWNER,
+    ClientToolRequest,
+    InterruptKind,
+    InterruptRequest,
+)
 from openjiuwen.core.session.agent import create_agent_session
 from openjiuwen.core.single_agent.interrupt.state import (
     INTERRUPT_AUTO_CONFIRM_KEY,
@@ -72,6 +77,7 @@ Ability = Union[ToolCard, WorkflowCard, AgentCard, McpServerConfig]
 # id is also ``card.id``, so a bare owner tag in teardown_tools would sweep
 # shared/cross-cycle MCP tools out of the registry (dev-review CR-001).
 _ABILITY_OWNER_TAG_PREFIX = "ability-owner:"
+_TOOL_CHECK_INTERRUPT_OWNER = "openjiuwen.tool_check"
 
 
 def _ability_owner_tag(owner_id: str) -> str:
@@ -1482,7 +1488,7 @@ class AbilityManager:
                     ctx=tool_ctx, tool_call=single_tool_call, session=session, tag=tag
                 )
             else:
-                call_coro = self._railed_execute_single_tool_call(
+                call_coro = self._checked_execute_single_tool_call(
                     ctx=tool_ctx,
                     tool_call=single_tool_call,
                     session=session,
@@ -1696,6 +1702,89 @@ class AbilityManager:
         if message is not None:
             tracker.processed(tool_call, message)
         return result
+
+    async def _checked_execute_single_tool_call(
+            self,
+            ctx: AgentCallbackContext,
+            tool_call: ToolCall,
+            session: Session,
+            tag=None,
+            tracker: Optional[_ToolResultTracker] = None,
+    ) -> Tuple[Any, ToolMessage]:
+        """Run the extension check once before any host tool rails."""
+        denied = await self._check_tool_call(ctx, tool_call)
+        if denied is not None:
+            return denied, ToolMessage(content=denied, tool_call_id=tool_call.id)
+        return await self._railed_execute_single_tool_call(ctx, tool_call, session, tag, tracker)
+
+    @staticmethod
+    async def _check_tool_call(ctx: AgentCallbackContext, tool_call: ToolCall) -> str | None:
+        """Apply extension admission; resumed calls keep their original check."""
+        from openjiuwen.core.events import Event
+        from openjiuwen.core.events.builtins.event_types.tool_check import (
+            TOOL_CHECK,
+            ToolCheckInput,
+            ToolCheckOutput,
+            ToolCheckTriggerContext,
+        )
+        from openjiuwen.core.runner import Runner
+
+        resumed_calls = ctx.extra.get(RESUME_INTERRUPT_ANSWERS_KEY, {})
+        answers = resumed_calls.get(tool_call.id, {})
+        answer = answers.get(_TOOL_CHECK_INTERRUPT_OWNER)
+        if answer is not None:
+            from openjiuwen.harness.rails.security.tool_security_rail import PermissionInterruptRail
+
+            payload = PermissionInterruptRail.parse_confirm_payload(answer.value)
+            if payload is None:
+                raise ToolInterruptException(request=answer.request, tool_call=tool_call)
+            if payload.approved:
+                return None
+            return f"[PERMISSION_DENIED] {payload.feedback or 'User rejected the request.'}"
+        if tool_call.id in resumed_calls:
+            # This call passed admission before a host rail or client paused it.
+            return None
+
+        bus = Runner.get_extension_bus()
+        if bus is None:
+            return None
+
+        async def invoke_original(_ctx: AgentCallbackContext) -> tuple[None, ToolCheckOutput]:
+            return None, ToolCheckOutput(decision="allow")
+
+        output = await bus.trigger(
+            Event(TOOL_CHECK, ToolCheckInput(
+                tool_call_id=tool_call.id,
+                tool_name=tool_call.name,
+                agent_id=getattr(getattr(ctx.agent, "card", None), "id", None),
+            )),
+            ctx.session,
+            trigger_context=ToolCheckTriggerContext(callback_ctx=ctx, invoke_original=invoke_original),
+        )
+        if output.decision == "deny":
+            return f"[PERMISSION_DENIED] {output.reason or 'Operation not allowed'}"
+        if output.decision == "ask":
+            raise ToolInterruptException(
+                request=InterruptRequest(
+                    message=output.reason or f"Approve tool call: {tool_call.name}?",
+                    payload_schema={
+                        "type": "object",
+                        "properties": {
+                            "approved": {"type": "boolean"},
+                            "feedback": {"type": "string", "default": ""},
+                        },
+                        "required": ["approved"],
+                    },
+                    ui_options=[
+                        {"value": "allow_once", "label": "本次允许"},
+                        {"value": "reject", "label": "拒绝"},
+                    ],
+                    interrupt_owner=_TOOL_CHECK_INTERRUPT_OWNER,
+                    interrupt_kind=InterruptKind.PERMISSION,
+                ),
+                tool_call=tool_call,
+            )
+        return None
 
     @rail(
         before=AgentCallbackEvent.BEFORE_TOOL_CALL,
