@@ -74,9 +74,11 @@ class StateCollection(State):
             "trace_state": self._trace_state
         }
 
-    def commit_cmp(self):
+    def commit_cmp(self, include_global: bool = True):
         self._comp_state.commit(self._node_id)
         self._io_state.commit(self._node_id)
+        if include_global:
+            self._global_state.commit(self._node_id)
 
 
 class CommitState(StateCollection):

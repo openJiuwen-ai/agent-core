@@ -41,7 +41,10 @@ class WorkflowInteraction(BaseInteraction):
         res = self._get_next_interactive_input()
         if res is not None:
             return res
-        self._session.state().commit_cmp()
+        # Commit comp/io but keep global_state staged before interrupting: the node
+        # re-runs from scratch after resume, so publishing global here would make a
+        # read-modify-write on global_state accumulate once per interrupt.
+        self._session.state().commit_cmp(include_global=False)
         payload = InteractionOutput(id=self._node_id, value=value)
         if self._session.stream_writer_manager():
             output_writer = self._session.stream_writer_manager().get_output_writer()
