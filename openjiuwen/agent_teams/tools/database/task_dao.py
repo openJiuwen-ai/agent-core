@@ -20,7 +20,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional
 
 from sqlalchemy import case, delete, func, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 if TYPE_CHECKING:
@@ -37,7 +37,12 @@ from openjiuwen.agent_teams.schema.task import (
     GraphMutationResult,
     NewTaskSpec,
 )
-from openjiuwen.agent_teams.tools.database.engine import DbSessions, get_current_time, retry_on_transient
+from openjiuwen.agent_teams.tools.database.engine import (
+    DbSessions,
+    _is_transient_db_error,
+    get_current_time,
+    retry_on_transient,
+)
 from openjiuwen.agent_teams.tools.database.graph import (
     TASK_DEPENDENCY_REJECT_STATUSES,
     TASK_TERMINAL_STATUSES,
@@ -1868,7 +1873,11 @@ class TaskDao:
         unaffected — the process-level write lock serialises the two paths
         and never deadlocks. Business-rule rejections (``_MutationFailure``)
         and integrity errors are caught inside the op and returned, never
-        surfaced to the retry layer.
+        surfaced to the retry layer. Transient ``OperationalError`` (contention
+        / deadlock) is re-raised past the op's catch-all so
+        ``retry_on_transient`` actually sees it; permanent
+        ``OperationalError`` (disk I/O, no such table) is degraded to a
+        ``fail`` result like the other non-transient branches.
         """
         new_tasks = list(new_tasks or [])
         add_edges = list(add_edges or [])
@@ -1954,6 +1963,20 @@ class TaskDao:
                     await session.rollback()
                     team_logger.error("mutate_dependency_graph integrity error: %s", e)
                     return GraphMutationResult.fail(f"Integrity error: {e}")
+                except OperationalError as e:
+                    # Transient contention / deadlock must escape to the
+                    # ``retry_on_transient`` wrapper below so its back-off can
+                    # let the survivor commit and release its row locks; the
+                    # retried mutation then acquires them cleanly (issue #115
+                    # review round 17). A permanent ``OperationalError`` (disk
+                    # I/O, malformed image, no such table) is not transient —
+                    # degrade to a ``fail`` result and keep the existing
+                    # ``mutate_dependency_graph`` contract of never raising.
+                    await session.rollback()
+                    if _is_transient_db_error(e):
+                        raise
+                    team_logger.error("mutate_dependency_graph operational error: %s", e)
+                    return GraphMutationResult.fail(f"Operational error: {e}")
                 except Exception as e:
                     await session.rollback()
                     team_logger.error("mutate_dependency_graph unexpected error: %s", e)
@@ -2113,20 +2136,38 @@ class TaskDao:
             return True
 
     async def cancel_task(self, task_id: str) -> Optional[Dict]:
-        """Cancel a task atomically and unblock dependent tasks."""
-        async with self._sessions.write() as session:
-            now = get_current_time()
-            outcome = await _terminate_task_in_session(
-                session,
-                task_id=task_id,
-                new_status=TaskStatus.CANCELLED,
-                now=now,
-            )
-            if outcome is None:
-                return None
-            task, unblocked = outcome
-            await session.commit()
-            return {"task": task, "unblocked_tasks": unblocked}
+        """Cancel a task atomically and unblock dependent tasks.
+
+        Wrapped in ``retry_on_transient`` so a deadlock between this path's
+        ``_terminate_task_in_session`` (locks the target task CAS, then its
+        downstream set ``order_by(task_id)`` for refresh) and a concurrent
+        ``mutate_dependency_graph`` / ``_apply_new_edges`` (locks upstream ∪
+        downstream endpoints ``order_by(task_id)`` in one query) is retried
+        instead of bubbling: the server backend aborts the victim, the
+        back-off lets the survivor commit and release its row locks, and the
+        retried terminate acquires them cleanly. ``_terminate_task_in_session``
+        is CAS-guarded (``status IN (terminable_predecessors)``) and idempotent
+        across retries — a retry that follows a committed attempt matches zero
+        rows and returns ``None``, so no events are double-fired. SQLite is
+        unaffected: the process-level write lock serialises the two paths.
+        """
+
+        async def _op() -> Optional[Dict]:
+            async with self._sessions.write() as session:
+                now = get_current_time()
+                outcome = await _terminate_task_in_session(
+                    session,
+                    task_id=task_id,
+                    new_status=TaskStatus.CANCELLED,
+                    now=now,
+                )
+                if outcome is None:
+                    return None
+                task, unblocked = outcome
+                await session.commit()
+                return {"task": task, "unblocked_tasks": unblocked}
+
+        return await retry_on_transient(_op, label=f"cancel_task({task_id})")
 
     async def cancel_all_tasks(
         self,
@@ -2202,26 +2243,45 @@ class TaskDao:
         ``summary`` / ``note`` (the author's completion summary and detail,
         F_118 / F_119) land in the same transaction as the status flip, each
         only when given.
+
+        Wrapped in ``retry_on_transient`` so a deadlock between this path's
+        ``_terminate_task_in_session`` (locks the target task CAS, then its
+        downstream set ``order_by(task_id)`` for refresh) and a concurrent
+        ``mutate_dependency_graph`` / ``_apply_new_edges`` (locks upstream ∪
+        downstream endpoints ``order_by(task_id)`` in one query) is retried
+        instead of bubbling: the server backend aborts the victim, the
+        back-off lets the survivor commit and release its row locks, and the
+        retried terminate acquires them cleanly. ``_terminate_task_in_session``
+        is CAS-guarded (``status IN (terminable_predecessors)``) and idempotent
+        across retries — a retry that follows a committed attempt matches zero
+        rows and returns ``None``, so no events are double-fired; ``summary``
+        / ``note`` are closure values re-applied on each attempt, so they are
+        not lost on retry. SQLite is unaffected: the process-level write lock
+        serialises the two paths.
         """
-        async with self._sessions.write() as session:
-            now = get_current_time()
-            outcome = await _terminate_task_in_session(
-                session,
-                task_id=task_id,
-                new_status=TaskStatus.COMPLETED,
-                now=now,
-            )
-            if outcome is None:
-                return None
-            task, unblocked = outcome
-            if summary is not None:
-                task.summary = summary
-            if note is not None:
-                task.note = note
-            if summary is not None or note is not None:
-                session.add(task)
-            await session.commit()
-            return {"task": task, "unblocked_tasks": unblocked}
+
+        async def _op() -> Optional[Dict]:
+            async with self._sessions.write() as session:
+                now = get_current_time()
+                outcome = await _terminate_task_in_session(
+                    session,
+                    task_id=task_id,
+                    new_status=TaskStatus.COMPLETED,
+                    now=now,
+                )
+                if outcome is None:
+                    return None
+                task, unblocked = outcome
+                if summary is not None:
+                    task.summary = summary
+                if note is not None:
+                    task.note = note
+                if summary is not None or note is not None:
+                    session.add(task)
+                await session.commit()
+                return {"task": task, "unblocked_tasks": unblocked}
+
+        return await retry_on_transient(_op, label=f"complete_task({task_id})")
 
     async def _verify_and_fix_blocked_tasks(self, team_name: str) -> List[TeamTaskBase]:
         """Recovery sweep: re-evaluate every BLOCKED task in the team."""

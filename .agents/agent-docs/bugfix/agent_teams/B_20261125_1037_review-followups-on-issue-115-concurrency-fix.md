@@ -153,6 +153,17 @@ PG/MySQL 检测到死锁 abort 一方。具体场景：给 C 同时加对 A、B 
 - `_apply_new_edges` docstring 说明残留死锁可能 + retry 兜底。
 - SQLite 不受影响（进程级写锁串行两条路径，不死锁）。
 
+> **第 17 轮检视订正**：上一段原描述「只有 `_TRANSIENT_DB_ERRORS` 冒泡到 retry 层」
+> 与实现不符——`_op` 的 `except Exception` catch-all 把死锁 `OperationalError` 也
+> 吞成了 `fail` 返回，`retry_on_transient` 收到正常返回值不重试，retry 兜底是空话。
+> 订正：`_op` 在 `except Exception` 前加 `except OperationalError`，对
+> `_is_transient_db_error(e)` 为真的 re-raise（让 retry 真正触发），permanent
+> `OperationalError` 仍降级为 `fail`（保持 `mutate_dependency_graph` 永不抛异常契约）。
+> 同时 `complete_task` / `cancel_task` 原本无 retry，死锁直接冒泡——这两条也包进
+> `retry_on_transient`（CAS 幂等，retry 不会重复发事件）。补 `test_mutate_dependency_
+> graph_retries_on_deadlock_inside_op`（死锁在 `commit()` 抛出，旧代码会被吞掉）
+> 与 `test_complete_task_retries_on_deadlock` 两条回归用例。
+
 ### #10 规约文档 S_04 未更新后端锁语义
 
 S_04 I-5 原文「DDL 在 `DbSessions` 进程级写锁内执行、与 DAO 写同锁串行」描述的是

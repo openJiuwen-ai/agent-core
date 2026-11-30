@@ -1133,3 +1133,99 @@ async def test_mutate_dependency_graph_retries_on_deadlock(file_db: TeamDatabase
     deps = await db.task.get_task_dependencies("B")
     assert len(deps) == 1
     assert deps[0].depends_on_task_id == "A"
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_mutate_dependency_graph_retries_on_deadlock_inside_op(
+    file_db: TeamDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deadlock raised *inside* the op's try block (e.g. at ``commit()``)
+    must escape the op's catch-all and reach ``retry_on_transient``.
+
+    Regression: the op's ``except Exception`` used to swallow the deadlock
+    ``OperationalError`` and return ``GraphMutationResult.fail(...)``, so
+    ``retry_on_transient`` saw a normal fail return and never retried — the
+    ``except OperationalError`` re-raise fix is what lets the retry fire
+    (issue #115 review round 17).
+    """
+    import openjiuwen.agent_teams.tools.database.engine as engine_module
+
+    monkeypatch.setattr(engine_module, "_DB_RETRY_BASE_DELAY", 0.0)
+
+    db = file_db
+    await db.team.create_team(team_name="t_dl_inop", display_name="DL", leader_member_name="leader")
+    await db.task.create_task("A", "t_dl_inop", "A", "c", "pending")
+    await db.task.create_task("B", "t_dl_inop", "B", "c", "pending")
+
+    real_write = db.sessions.write
+    attempts = {"n": 0}
+
+    @contextlib.asynccontextmanager
+    async def flaky_write(*args, **kwargs):
+        attempts["n"] += 1
+        async with real_write(*args, **kwargs) as session:
+            if attempts["n"] == 1:
+                # Raise the deadlock at commit() — INSIDE _op's try block, so
+                # the old ``except Exception`` catch-all swallowed it and
+                # returned fail; retry_on_transient never saw the exception.
+                async def flaky_commit():
+                    raise OperationalError("COMMIT", {}, Exception("deadlock detected"))
+
+                session.commit = flaky_commit
+            yield session
+
+    monkeypatch.setattr(db.sessions, "write", flaky_write)
+
+    result = await db.task.mutate_dependency_graph(team_name="t_dl_inop", add_edges=[("B", "A")])
+
+    assert attempts["n"] == 2, "the in-op deadlock must be retried, not swallowed as a fail"
+    assert result.ok is True, result.reason
+    deps = await db.task.get_task_dependencies("B")
+    assert len(deps) == 1
+    assert deps[0].depends_on_task_id == "A"
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_complete_task_retries_on_deadlock(
+    file_db: TeamDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``complete_task`` wraps its write transaction in ``retry_on_transient``
+    so a deadlock between ``_terminate_task_in_session`` and a concurrent
+    ``mutate_dependency_graph`` / ``_apply_new_edges`` is retried instead of
+    bubbling. ``_terminate_task_in_session`` is CAS-guarded, so a retry that
+    follows a rolled-back attempt still matches the predecessor status and
+    completes cleanly (issue #115 review round 17).
+    """
+    import openjiuwen.agent_teams.tools.database.engine as engine_module
+
+    monkeypatch.setattr(engine_module, "_DB_RETRY_BASE_DELAY", 0.0)
+
+    db = file_db
+    await db.team.create_team(team_name="t_dl_comp", display_name="DL", leader_member_name="leader")
+    await db.task.create_task("A", "t_dl_comp", "A", "c", "pending")
+    await db.task.update_task_status("A", TaskStatus.IN_PROGRESS.value)
+
+    real_write = db.sessions.write
+    attempts = {"n": 0}
+
+    @contextlib.asynccontextmanager
+    async def flaky_write(*args, **kwargs):
+        attempts["n"] += 1
+        async with real_write(*args, **kwargs) as session:
+            if attempts["n"] == 1:
+                async def flaky_commit():
+                    raise OperationalError("COMMIT", {}, Exception("deadlock detected"))
+
+                session.commit = flaky_commit
+            yield session
+
+    monkeypatch.setattr(db.sessions, "write", flaky_write)
+
+    result = await db.task.complete_task("A")
+
+    assert attempts["n"] == 2, "the deadlock must be retried, not bubbled"
+    assert result is not None, "complete_task should succeed after retry"
+    task = result["task"]
+    assert task.status == TaskStatus.COMPLETED.value
