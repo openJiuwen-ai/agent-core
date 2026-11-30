@@ -10,7 +10,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import APPROVED_CO
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.reporting import invalid
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.snapshot import file_hash
 
-PROBE_INPUT_VERSION = "shared_html_review_v1"
+PROBE_INPUT_VERSION = "shared_html_review_v2"
 
 
 def verify_inputs(request):

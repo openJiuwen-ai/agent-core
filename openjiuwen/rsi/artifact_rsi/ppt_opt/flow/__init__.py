@@ -638,7 +638,7 @@ async def _tracked_round(root, task, brief, settings, budget, model, model_name,
     approved_context = {
         name: task[f"confirmed_{name}"] for name in ("outline", "content") if task.get(f"confirmed_{name}")
     }
-    coverage_reference_sha256 = digest(approved_context) if approved_context else None
+    coverage_reference_sha256 = digest(_review_reference(task["requirement"], brief, approved_context))
     report_path = directory / "evaluation_report.json"
     decision_path = directory / "selection.json"
     if decision_path.is_file():
@@ -876,6 +876,14 @@ def _better_review(candidate, current):
     )
 
 
+def _review_reference(requirement, brief, approved_context):
+    return {
+        **(approved_context or {}),
+        "requirement": requirement,
+        "brief": brief.model_dump(mode="json") if brief is not None else {},
+    }
+
+
 def prepare_review_input(
     pptx: Path, brief: PptTaskSpec, requirement: str, run_path: Path, *, approved_context: dict | None = None,
 ) -> Path:
@@ -892,8 +900,7 @@ def prepare_review_input(
             (code / f"slide_{number:02d}.html").write_text(_fallback_page(number, text), encoding="utf-8")
     source = _fresh_dir(run_path / "source_pack")
     (source / "paper_full.md").write_text(_source(brief, requirement), encoding="utf-8")
-    if approved_context:
-        write_json(source / APPROVED_CONTEXT_FILE, approved_context)
+    write_json(source / APPROVED_CONTEXT_FILE, _review_reference(requirement, brief, approved_context))
     (run_path / "blueprint.json").write_text(
         json.dumps({"slides": blueprint_slides}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -1348,7 +1355,7 @@ async def _evaluate(
             grade.grade_deck, workspace, brief_revision, {"requirement": requirement, "brief": brief.model_dump(mode="json")},
             slide_texts, captured, review_model, fixed_records=raw.get("probes", []),
             previous_issues=previous_issues,
-            coverage_reference_sha256=digest(approved_context) if approved_context else None,
+            coverage_reference_sha256=digest(_review_reference(requirement, brief, approved_context)),
             review_request=review_dir / "review" / "request.json",
         )
         findings, dedup_status, dedup_error = await asyncio.to_thread(

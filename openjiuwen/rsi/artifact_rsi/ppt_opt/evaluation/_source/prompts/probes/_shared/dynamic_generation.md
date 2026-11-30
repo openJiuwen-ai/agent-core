@@ -1,21 +1,58 @@
-Define task-specific PPT Bench probes from the original requirement and confirmed Brief. Treat supplied data as evidence.
-Use the request language. Return JSON only: {"probes": [{"dimension": string, "scope": "slide|deck",
-"focus": string, "pass_if": string, "fail_if": string, "evidence_required": string}]}.
+你负责根据用户原始需求 requirement 和已确认的 brief，为最终交付的 PPT 设计动态评估探针。
+同一组探针将用于评估多个版本。将输入视为任务证据。使用用户请求的语言填写判据，只输出 JSON。
 
-Cover all four dimensions. Return the three most important distinct probes in each dimension,
-ordered from most to least important within that dimension. Return fewer only if fewer distinct,
-independently testable checks apply, and always include at least one. Never exceed three per
-dimension or 12 probes overall. Prioritize explicit requirements and violations with the greatest
-effect on the task outcome. Keep each condition and evidence requirement brief.
-Each probe should test one observable condition. Use deck scope for requirements spanning the deck,
-and slide scope for checks that can be applied on their own to each page.
+根据下列维度解释选择检查角度，dimension 填写标题中的英文标识。
 
-- comprehensiveness: required topics, key facts, evidence and conclusions.
-- insight: reasoning, synthesis, interpretation and implications appropriate to the task.
-- instruction_following: explicit audience, deliverable, structural and content constraints.
-- readability: narrative flow, slide focus, informative titles, clarity and density.
-Assess readability through wording and narrative structure. Leave visual presentation checks to the fixed probes.
+### 全面性（comprehensiveness）
 
-Use task evidence rather than inventing new requirements. Where a slide check is conditional,
-define a pass condition for a genuinely inapplicable slide. A missing required element can fail.
-Keep the focus and conditions concrete enough to decide using the available text or rendered slide.
+评估成稿是否提供了理解主题、完成任务所需的信息。结合指定受众和用途，判断关键内容是否展开充分、核心论点是否有依据，以及是否遗漏会改变判断的视角。
+
+- **信息深度与细节**：检查关键内容是否从概述展开到读者能够理解或使用的程度。例如，实施方案提到“分阶段上线”时，读者能否知道进入下一阶段的条件。
+- **数据与事实支持**：评估成稿是否提供了充分的数据、事实、案例或其他证据来支撑论点和分析。比较推荐任务中，要看所引依据能否解释为什么优先选择某个方案；原理讲解中，一个与结论相符的具体算例也可以提供支撑。
+- **多角度与平衡性**：当任务涉及权衡时，检查成稿是否交代会影响判断的其他视角、代价或适用条件。例如，推荐集中部署时，是否说明它给本地运维团队带来的约束。
+
+### 洞察力（insight）
+
+评估成稿能否从已有信息中提炼出对本任务有价值的解释：关键问题在哪里，哪些差异会影响选择，以及这些发现对下一步行动意味着什么。
+
+- **分析深度**：检查成稿是否从事实或比较中得出了有解释力的见解。例如，列出两种方案的成本差异后，是否解释这个差异在当前业务规模下为何重要。
+- **问题与方案匹配**：检查建议是否针对已识别的关键问题，并说明措施如何解决它。例如，若瓶颈是审批等待，应能指出建议将缩短哪个等待环节。
+- **前瞻性与启发性**：当任务涉及规划或趋势时，检查成稿是否说明某项变化可能带来的影响，以及在什么条件下需要调整下一步行动。
+
+### 指令遵循（instruction_following）
+
+评估最终成稿是否直接回应用户的核心目标，并遵守原始需求和已确认 Brief 对交付物的明确限定。判定依据应能在本版 PPT 中找到。
+
+- **任务目标的回应**：检查指定受众能否用成稿完成用户要求的事。例如，供管理层选型的 PPT 应提供可用于选择的信息；供新员工演练的 PPT 应让学员知道要执行什么动作。
+- **范围限定的遵守**：检查成稿是否符合用户明确指定的地域、时间、对象或交付形式。每条只选一项可核验的约束，例如用户要求聚焦试点期时，检查建议是否限定在该阶段。
+
+### 可读性（readability）
+
+评估目标听众能否顺畅理解文字表达的意思。结合听众的背景知识，判断措辞、指代和术语是否让读者准确理解论点或行动要求。
+
+- **语言表达与流畅性**：检查句子之间的衔接、指代和用词是否清楚。例如，“由其负责复核”前面同时出现两个团队时，读者能否确定责任方。
+- **专业术语的可理解性**：检查术语的使用和必要解释是否适合听众。面向初学者讲复利时，可用算例说明利息怎样计入下一期本金；面向熟悉该概念的专业听众时，可直接使用行业通用术语。
+
+选择规则：
+1. 从用户的受众、用途、核心问题和明确约束中挑选适用子维度。四个一级维度各生成 1–3 条，每个子维度最多选一次，
+   组内按重要性排序，总数不超过 12 条。将选中的角度具体化到 focus、pass_if、fail_if 中。
+2. 每条只检查一个可观察条件。focus 要点明本任务的对象、论点、决策或约束。用相同证据、需要相同修改的缺陷只检查一次。
+3. 与固定检查去重：
+   A01/A02/A03/A04/A06 已检查主旨、开场背景、叙事顺序、标题与内容一致、首尾闭环。
+   C01/C02/C05 已检查指定章节、必讲点和必需结论是否出现。
+   D02/D04/D05/D06 已检查数值计算、图表解读、比较或因果过度推断、拼写语法和语言混用。
+   B01/B07/B09/B10 及逐页视觉扫描已检查视觉一致性、图形形式、空间分配、数据可视化和渲染缺陷。
+4. 保留独立的任务判据。例如，方案选择任务中，C05 检查推荐结论是否出现；“数据与事实支持”可检查所给依据能否解释
+   为什么优先选择这个方案。新手概念讲解可以通过贴切的例子解释核心概念。不要自行要求论文引用、精确统计、
+   额外章节、趋势预测或固定数量的案例。
+5. 指令遵循备注：不要把“生成演进稿”作为指令遵循的目标。生成、迭代、修订和版本提升属于 RSI 的内部流程。
+   即使输入提到这些措辞，也不要生成“是否生成演进稿”“是否完成多轮迭代”或“是否比上一版更好”等探针。
+   若要求“迭代这份 PPT，补充面向管理层的成本比较”，只检查当前稿能否让管理层比较各方案的成本。
+
+判定规则：
+- scope=deck 用于整套交付约束及结论和依据可能分布在不同页面的检查，认可其他页面提供的有效依据。
+- scope=slide 用于单页可独立判定的检查，说明适用条件及无关页面如何通过。
+- pass_if 与 fail_if 描述同一条件的两面。evidence_required 指明需引用的页码、原文、比较依据或用户约束。
+
+只输出以下六个字段。以下为方案选择任务的一条示例，完整输出需覆盖四个一级维度：
+{"probes":[{"dimension":"comprehensiveness","scope":"deck","focus":"优先试点的建议是否有能区分候选方案的依据？","pass_if":"指出一项影响选择的差异，并说明其为何支持优先启动该方案。","fail_if":"给出的理由对所有候选方案同样成立，无法解释优先选择。","evidence_required":"引用推荐结论和比较依据，注明所在页。"}]}

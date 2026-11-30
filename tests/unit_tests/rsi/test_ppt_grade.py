@@ -627,11 +627,11 @@ def test_old_report_and_new_score_ordering(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stale", [False, True])
+@pytest.mark.parametrize("stale", [None, "approved", "requirement"])
 async def test_candidate_report_reuse_checks_probe_and_approved_context(tmp_path, monkeypatch, stale):
     GradeJudge(monkeypatch)
     approved = {"content": {"revision": 1, "pages": [{"index": 1, "title": "KPIs", "body": "Show risks"}]}}
-    result = _grade(tmp_path, coverage_reference_sha256=flow.digest(approved))
+    result = _grade(tmp_path, coverage_reference_sha256=flow.digest(flow._review_reference("KPIs", None, approved)))
     candidate = {"artifact_id": "v1", "file_uri": "artifact://v1"}
     task = {
         "status": "EVALUATE", "brief_revision": 1, "current_iteration": 0, "requirement": "KPIs",
@@ -640,8 +640,10 @@ async def test_candidate_report_reuse_checks_probe_and_approved_context(tmp_path
     directory = tmp_path / "rounds/1"
     saved = _report(result)
     if stale:
-        without_approved = grade.scoring_identity(result.report.probe_sha256)
-        saved.ppt_bench = saved.ppt_bench.model_copy(update={"scoring_sha256": without_approved})
+        prior = flow._review_reference("Old request" if stale == "requirement" else "KPIs", None,
+                                       approved if stale == "requirement" else {})
+        prior_identity = grade.scoring_identity(result.report.probe_sha256, coverage_reference_sha256=flow.digest(prior))
+        saved.ppt_bench = saved.ppt_bench.model_copy(update={"scoring_sha256": prior_identity})
     write_json(directory / "trials/v1/evaluation_report.json", saved.model_dump())
     monkeypatch.setattr(flow, "resolve_artifact", lambda *_: tmp_path / "v1.pptx")
     calls = []

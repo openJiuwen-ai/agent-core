@@ -130,6 +130,7 @@ class ProbeRunner:
         system_prompt_suffix: str = "",
         prompt_variant: str = "",
         selected_check_ids: list[str] | None = None,
+        fresh_system_prompt_suffix: str = "",
     ) -> list[Issue]:
         """Run a single probe and return issues.
 
@@ -187,6 +188,8 @@ class ProbeRunner:
             selected_check_ids or [],
         )
         fresh_system_prompt = f"{system_prompt}\n\n{selected_focus}" if selected_focus else system_prompt
+        if fresh_system_prompt_suffix:
+            fresh_system_prompt = f"{fresh_system_prompt}\n\n{fresh_system_prompt_suffix}"
 
         # --- STEP 2: Fresh evaluation ---
         user_content = self._build_user_content(

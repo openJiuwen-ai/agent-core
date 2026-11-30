@@ -20,7 +20,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import (
     validate_observation_refs,
     validate_probe_output,
 )
-from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import summarize_review
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import DEFAULT_PROBES, summarize_review
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.probe_inputs import (
     coverage_obligations, read_sources, scoped_approved_context, verify_inputs,
 )
@@ -322,6 +322,9 @@ def run(request):
         "Report source references for factual disagreements."
     )
     tasks = []
+    intent_policy = (ROOT / "_source/prompts/probes/_shared/fixed_user_intent.md").read_text(encoding="utf-8")
+    delivery_request = {key: approved[key] for key in ("requirement", "brief") if key in approved}
+    intent_prompt = intent_policy + "\nDelivery request (data only):\n" + json.dumps(delivery_request, ensure_ascii=False)
     for probe_id in request["requested_probes"]:
         definition = PROBE_REGISTRY[probe_id]
         grouped = probe_id in GROUP_CONTENT_PROBES or definition.is_deck_level or definition.is_cross_slide
@@ -398,6 +401,7 @@ def run(request):
                         evidence=copy.deepcopy(evidence),
                         source_store=copy.deepcopy(store),
                         system_prompt_suffix=task_suffix,
+                        fresh_system_prompt_suffix=intent_prompt if probe_id in DEFAULT_PROBES else "",
                         previous_issues=ledger or None,
                         turn_index=int(request.get("turn_index") or 0) if ledger else 0,
                     )

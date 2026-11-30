@@ -91,7 +91,9 @@ async def test_probes_share_page_snapshots_and_approved_reference(tmp_path, monk
             assert fixed_pages[0]["png"] == snapshots[0]["png"]
             assert any(item["has_image"] for item in fixed_pages[0]["objects"])
         frozen_source = Path(request["source_dir"]) / "approved_content.json"
-        assert json.loads(frozen_source.read_text(encoding="utf-8")) == approved
+        assert json.loads(frozen_source.read_text(encoding="utf-8")) == {
+            **approved, "requirement": "Review", "brief": _brief().model_dump(mode="json"),
+        }
         assert "Approved title" not in frozen_source.with_name("paper_full.md").read_text(encoding="utf-8")
         if scenario == "fixed_failure":
             raise CalledProcessError(1, command)

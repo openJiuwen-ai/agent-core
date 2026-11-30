@@ -1,10 +1,16 @@
 """Content probes recheck their own open issues before reporting new ones."""
 
 import json
+from unittest.mock import Mock
 
 import pytest
 
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.modules.evaluators.probe_runner import ProbeRunner
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.common import IssueStatus
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.experiment_config import (
+    ExperimentConfig,
+    ModelConfig,
+)
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.issue import Issue, IssueEvidence
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.issue_types import PROBE_REGISTRY
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.worker import (
@@ -12,6 +18,25 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.worker import (
     partition_probe_issues,
     validate_verdict_output,
 )
+
+
+def test_user_intent_prompt_only_applies_to_new_findings(monkeypatch):
+    client = Mock()
+    client.call_text.return_value = '{"issues": []}'
+    runner = ProbeRunner(client, ExperimentConfig(run_id="test", models=ModelConfig(default="model")))
+    triage = Mock(return_value=[])
+    monkeypatch.setattr(runner, "_triage_previous", triage)
+    monkeypatch.setattr(runner, "_build_user_content", lambda *args: "Slide evidence")
+    issue = Issue(
+        issue_id="old", rubric_id="B10", issue_type="missing_data_visualization", severity="major",
+        evidence=IssueEvidence(description="Missing chart"),
+    )
+    rule = "Honor explicit instructions before reporting a new issue."
+
+    runner.run_probe("B10", [1], [], previous_issues=[issue], turn_index=1, fresh_system_prompt_suffix=rule)
+
+    assert rule not in triage.call_args.args[1]
+    assert rule in client.call_text.call_args.kwargs["system_prompt"]
 
 
 def test_only_this_probe_and_these_pages_are_rechecked():
