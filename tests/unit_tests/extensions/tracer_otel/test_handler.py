@@ -1049,6 +1049,34 @@ class TestOtelWorkflowHandler:
         # Span should be popped from manager
         assert handler._span_manager.get("wf_root") is None
 
+    @pytest.mark.parametrize("deferred", [False, True], ids=["started", "deferred"])
+    async def test_cancel_only_ends_the_owning_workflow_component(self, deferred):
+        handler = OtelWorkflowHandler(_OTEL_TRACER, OtelTracerConfig())
+        await handler.on_call_start(
+            invoke_id="end",
+            session_id="owner",
+            metadata={
+                "workflow_id": "workflow",
+                "component_id": "end",
+                "defer_span_start": deferred,
+            },
+        )
+        await handler.on_pre_stream("end", {"value": "started"})
+
+        await handler.on_call_cancel("end", workflow_id="workflow", session_id="other")
+        assert not _EXPORTER.get_finished_spans()
+
+        await handler.on_call_cancel("end", workflow_id="workflow", session_id="owner")
+        await handler.on_call_cancel("end", workflow_id="workflow", session_id="owner")
+
+        (span,) = _EXPORTER.get_finished_spans()
+        assert span.attributes[OJ_STATUS] == NodeStatus.INTERRUPTED.value
+        assert "started" in span.attributes[OJ_STREAM_INPUTS]
+        assert handler._span_manager.get("end") is None
+        assert not handler._span_manager.get_stream_inputs("end")
+        assert "end" not in handler._deferred_end_starts
+        assert not handler._has_live_spans()
+
     async def test_workflow_component_type_mapping(self):
         """LLM component → CLIENT span kind, other → INTERNAL."""
         config = OtelTracerConfig(redaction_enabled=False)

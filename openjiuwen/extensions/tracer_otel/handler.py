@@ -1427,6 +1427,7 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
     ):
         try:
             parent_node_id = kwargs.get("parent_node_id", "")
+            session_id = kwargs.get("session_id") or self._session_id
             # Stream-consumer end nodes: on_call_start fires at the FIRST CHUNK
             # (passive stream consumption), so opening the span here makes the
             # end node appear before the upstream nodes still streaming in the
@@ -1439,7 +1440,7 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
                 self._deferred_end_starts[invoke_id] = {
                     "metadata": metadata,
                     "source_ids": source_ids,
-                    "session_id": kwargs.get("session_id"),
+                    "session_id": session_id,
                     "parent_node_id": parent_node_id,
                     "begin_time": datetime.now(tz=_CACHED_TZLOCAL).replace(tzinfo=None),
                     "stream_inputs": [],
@@ -1451,7 +1452,7 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
                 metadata=metadata,
                 inputs=inputs,
                 source_ids=source_ids,
-                session_id=kwargs.get("session_id"),
+                session_id=session_id,
                 parent_node_id=parent_node_id,
             )
         except Exception as exc:
@@ -1511,7 +1512,7 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
             state = OtelSpanState(
                 span=otel_span, context_token=None, invoke_id=invoke_id,
                 start_time=None,
-                workflow_id=metadata.get("workflow_id") if metadata else None,
+                workflow_id=metadata.get("workflow_id"), session_id=session_id,
             )
             self._span_manager.push(invoke_id, state)
             if is_workflow_root:
@@ -1528,7 +1529,6 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
         otel_span.set_attribute(OJ_TRACE_ID, self._trace_id)
         # Workflow events carry no TraceWorkflowSpan, so the session id arrives
         # per-event; fall back to the tracer-injected one for direct callers.
-        session_id = session_id or self._session_id
         if session_id:
             otel_span.set_attribute(OJ_SESSION_ID, session_id)
         otel_span.set_attribute(OJ_INVOKE_ID, invoke_id)
@@ -1579,7 +1579,7 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
         context_token = otel_context.attach(trace.set_span_in_context(otel_span))
         state = OtelSpanState(
             span=otel_span, context_token=context_token, invoke_id=invoke_id, start_time=start_time,
-            workflow_id=metadata.get("workflow_id") if metadata else None,
+            workflow_id=metadata.get("workflow_id"), session_id=session_id,
         )
         self._span_manager.push(invoke_id, state)
 
@@ -1646,6 +1646,22 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
             self._span_manager.append_stream_output(invoke_id, chunk)
 
     async def on_call_done(self, invoke_id: str, outputs: Any = None, **kwargs):
+        self._finish_call(invoke_id, outputs, NodeStatus.FINISH)
+
+    async def on_call_cancel(self, invoke_id: str, workflow_id: str, session_id: str, **kwargs):
+        try:
+            state = self._span_manager.get(invoke_id)
+            deferred = self._deferred_end_starts.get(invoke_id)
+            owner = (workflow_id, session_id)
+            if state is not None and (state.workflow_id, state.session_id) != owner:
+                return
+            if deferred is not None and (deferred["metadata"].get("workflow_id"), deferred["session_id"]) != owner:
+                return
+            self._finish_call(invoke_id, None, NodeStatus.INTERRUPTED)
+        except Exception as exc:
+            session_logger.warning("otel workflow handler: on_call_cancel failed: %s", exc)
+
+    def _finish_call(self, invoke_id: str, outputs: Any, status: NodeStatus) -> None:
         try:
             # Deferred end node whose finalize marker never arrived (stream
             # error / interrupt): fall back to the old [first-chunk, done]
@@ -1678,8 +1694,9 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
                             )
 
                 self._set_workflow_end_attrs(state)
-                state.span.set_attribute(OJ_STATUS, NodeStatus.FINISH.value)
-                state.span.set_status(Status(StatusCode.OK))
+                state.span.set_attribute(OJ_STATUS, status.value)
+                if status == NodeStatus.FINISH:
+                    state.span.set_status(Status(StatusCode.OK))
             state.span.end()
             self._detach_state(state)
 
@@ -1690,7 +1707,7 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
             if root_state is state:
                 self._layer_root_spans.pop("", None)
         except Exception as exc:
-            session_logger.warning("otel workflow handler: on_call_done failed: %s", exc)
+            session_logger.warning("otel workflow handler: finish call failed: %s", exc)
 
     # ================================================================
     # Input/output events
