@@ -19,6 +19,7 @@ from openjiuwen.core.sys_operation import (
     SysOperation,
     SysOperationCard,
 )
+from openjiuwen.core.sys_operation.local import shell_operation as shell_operation_module
 from openjiuwen.core.sys_operation.local.shell_operation import ShellOperation
 from openjiuwen.core.sys_operation.local.utils import AsyncProcessHandler, OperationUtils
 from openjiuwen.core.sys_operation.result import ExecuteCmdStreamResult
@@ -808,9 +809,9 @@ async def test_execute_cmd_rejected_by_sandbox(tmp_path):
 @pytest.fixture
 def sandbox_validators():
     """Restore the process-wide validator registry after each test."""
-    previous = ShellOperation._sandbox_validators
+    previous = shell_operation_module._SANDBOX_VALIDATORS
     yield ShellOperation
-    ShellOperation._sandbox_validators = previous
+    shell_operation_module._SANDBOX_VALIDATORS = previous
 
 
 def _make_sandbox_op(tmp_path):
@@ -829,8 +830,9 @@ def test_sandbox_validator_receives_context_and_can_deny(tmp_path, sandbox_valid
         return "relative path escapes sandbox"
 
     sandbox_validators.register_sandbox_validator(validator)
+    environment = OperationUtils.prepare_environment({"JW_SANDBOX_VISIBLE": "yes"})
     error = op._check_shell_sandbox_with_environment(
-        "cat ../secret.txt", sandbox, {"JW_SANDBOX_VISIBLE": "yes"},
+        "cat ../secret.txt", sandbox, environment,
     )
 
     assert error == "relative path escapes sandbox"
@@ -862,9 +864,10 @@ def test_sandbox_validator_sees_scope_and_call_environment(tmp_path, sandbox_val
     with execution_environment_scope(ExecutionEnvironment(
             values={"JW_SCOPE_ENV": "scope-value", "JW_PRECEDENCE": "scope"},
     )):
-        op._check_shell_sandbox_with_environment(
-            "echo hello", sandbox, {"JW_CALL_ENV": "call-value", "JW_PRECEDENCE": "call"},
+        environment = OperationUtils.prepare_environment(
+            {"JW_CALL_ENV": "call-value", "JW_PRECEDENCE": "call"},
         )
+        op._check_shell_sandbox_with_environment("echo hello", sandbox, environment)
 
     assert seen[0]["JW_SCOPE_ENV"] == "scope-value"
     assert seen[0]["JW_CALL_ENV"] == "call-value"
@@ -905,13 +908,16 @@ def test_sandbox_validator_error_fails_closed(tmp_path, sandbox_validators):
     ) == "shell sandbox validation failed"
 
 
-def test_sandbox_environment_resolution_error_fails_closed(tmp_path, sandbox_validators):
-    op, sandbox = _make_sandbox_op(tmp_path)
-    sandbox_validators.register_sandbox_validator(lambda *_args: None)
+def test_exec_environment_resolution_error_fails_closed(tmp_path):
+    op, _sandbox = _make_sandbox_op(tmp_path)
 
-    assert op._check_shell_sandbox_with_environment(
-        "echo hello", sandbox, "not-a-mapping",
-    ) == "shell sandbox validation failed"
+    exec_env, is_tui, warning = op._prepare_exec_environment(
+        "echo hello", "not-a-mapping",  # type: ignore[arg-type]
+    )
+
+    assert exec_env is None
+    assert is_tui is False
+    assert warning is None
 
 
 def test_sandbox_validator_registration_is_idempotent_and_reversible(tmp_path, sandbox_validators):
@@ -930,6 +936,83 @@ def test_sandbox_validator_registration_is_idempotent_and_reversible(tmp_path, s
     sandbox_validators.unregister_sandbox_validator(validator)
     assert op._check_shell_sandbox_with_environment("echo hello", sandbox) is None
     assert len(calls) == 1
+
+
+def test_sandbox_validator_registration_handles_bound_methods(tmp_path, sandbox_validators):
+    op, sandbox = _make_sandbox_op(tmp_path)
+    calls = []
+
+    class Host:
+        def validate(self, *_args):
+            calls.append(1)
+            return None
+
+    host = Host()
+    sandbox_validators.register_sandbox_validator(host.validate)
+    sandbox_validators.register_sandbox_validator(host.validate)
+    assert op._check_shell_sandbox_with_environment("echo hello", sandbox) is None
+    assert len(calls) == 1
+
+    sandbox_validators.unregister_sandbox_validator(host.validate)
+    assert op._check_shell_sandbox_with_environment("echo hello", sandbox) is None
+    assert len(calls) == 1
+
+
+def test_sandbox_validator_key_allows_lambda_unregister(tmp_path, sandbox_validators):
+    op, sandbox = _make_sandbox_op(tmp_path)
+    calls = []
+
+    for _ in range(2):
+        sandbox_validators.register_sandbox_validator(
+            lambda *_args: calls.append(1) or None, key="host-policy",
+        )
+
+    assert op._check_shell_sandbox_with_environment("echo hello", sandbox) is None
+    assert len(calls) == 1
+
+    sandbox_validators.unregister_sandbox_validator(key="host-policy")
+    assert op._check_shell_sandbox_with_environment("echo hello", sandbox) is None
+    assert len(calls) == 1
+
+
+def test_sandbox_validator_registration_is_process_wide_across_subclasses(tmp_path, sandbox_validators):
+    op, sandbox = _make_sandbox_op(tmp_path)
+    calls = []
+
+    class DerivedShellOperation(ShellOperation):
+        pass
+
+    def base_first(*_args):
+        calls.append("first")
+        return None
+
+    def derived(*_args):
+        calls.append("derived")
+        return None
+
+    def base_second(*_args):
+        calls.append("second")
+        return None
+
+    sandbox_validators.register_sandbox_validator(base_first)
+    DerivedShellOperation.register_sandbox_validator(derived)
+    sandbox_validators.register_sandbox_validator(base_second)
+
+    assert op._check_shell_sandbox_with_environment("echo hello", sandbox) is None
+    assert calls == ["first", "derived", "second"]
+    assert not hasattr(DerivedShellOperation, "_sandbox_validators")
+
+
+def test_sandbox_validator_receives_resolved_cwd(tmp_path, sandbox_validators):
+    op, sandbox = _make_sandbox_op(tmp_path)
+    seen = []
+    sandbox_validators.register_sandbox_validator(
+        lambda command, actual_cwd, roots, environment: seen.append(actual_cwd) or None,
+    )
+    (sandbox / "sub").mkdir()
+
+    assert op._check_shell_sandbox_with_environment("echo hello", sandbox / "sub" / "..") is None
+    assert seen == [sandbox.resolve()]
 
 
 def test_sandbox_validators_run_in_registration_order_and_stop_on_denial(tmp_path, sandbox_validators):
@@ -1017,3 +1100,35 @@ async def test_execute_cmd_background_invokes_sandbox_validator(sandboxed_sys_op
 
     assert result.code != 0
     assert "Access denied: host validator denied" in (result.message or "")
+
+
+@pytest.mark.asyncio
+async def test_execute_cmd_validator_sees_tui_mitigation_environment(
+        sandboxed_sys_op, sandbox_validators, monkeypatch,
+):
+    operation, _sandbox = sandboxed_sys_op
+    monkeypatch.delenv("JW_TUI_DETECTION_ENABLED", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    observed = []
+
+    def validator(command, actual_cwd, roots, environment):
+        observed.append(environment.get("CI"))
+        return "host validator denied"
+
+    sandbox_validators.register_sandbox_validator(validator)
+    result = await operation.shell().execute_cmd("npm test")
+
+    assert result.code != 0
+    assert observed == ["true"]
+
+
+@pytest.mark.asyncio
+async def test_execute_cmd_denies_when_environment_resolution_fails(sandboxed_sys_op):
+    operation, _sandbox = sandboxed_sys_op
+
+    result = await operation.shell().execute_cmd(
+        "echo hello", environment="not-a-mapping",  # type: ignore[arg-type]
+    )
+
+    assert result.code != 0
+    assert "Access denied: shell sandbox validation failed" in (result.message or "")
