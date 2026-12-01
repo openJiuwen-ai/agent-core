@@ -180,6 +180,33 @@ def _narrow_call(
     return narrowed_args, narrowed_kwargs
 
 
+def _resolve_filtered_args(
+    modified_args: Optional[tuple],
+    args: tuple,
+    modified_kwargs: Optional[dict[str, Any]],
+    kwargs: dict[str, Any],
+    copy_kwargs: bool = False,
+) -> tuple[tuple, dict[str, Any]]:
+    """Resolve the call arguments a filter produced.
+
+    ``None`` means the filter did not touch this argument, so the original is
+    used. An **empty** tuple/dict is a real value — e.g. a ``ParamModifyFilter``
+    modifier returning ``(args, {})`` clears every keyword argument — and must
+    not fall back to the originals. Testing with ``or`` conflates the two cases
+    and makes the same filter behave differently from ``_apply_filters``, which
+    already compares against ``None``.
+
+    ``copy_kwargs`` additionally detaches the dict from the caller's. Parallel
+    execution needs it: the session injection performed by each task would
+    otherwise be shared by, and leak into, sibling callbacks and the caller.
+    """
+    resolved_args = args if modified_args is None else tuple(modified_args)
+    resolved_kwargs = kwargs if modified_kwargs is None else modified_kwargs
+    if copy_kwargs:
+        resolved_kwargs = dict(resolved_kwargs)
+    return resolved_args, resolved_kwargs
+
+
 def _inject_session_if_needed(callback, narrowed_args, narrowed_kwargs):
     """
     Inject session parameter into narrowed_kwargs if the callback needs it
@@ -1109,8 +1136,10 @@ class AsyncCallbackFramework:
                         )
                     continue
 
-                final_args = filter_result.modified_args or args
-                final_kwargs = filter_result.modified_kwargs or kwargs
+                final_args, final_kwargs = _resolve_filtered_args(
+                    filter_result.modified_args, args,
+                    filter_result.modified_kwargs, kwargs,
+                )
 
                 # Execute callback with metrics
                 start_time = time.time()
@@ -1332,11 +1361,15 @@ class AsyncCallbackFramework:
                             )
                         return None
 
-                    final_args = filter_result.modified_args or args
-                    # Copy: without a filter ``modified_kwargs`` is the shared dict the
-                    # caller passed in, and session injection below mutates it. Copying
-                    # keeps each parallel callback's kwargs independent.
-                    final_kwargs = dict(filter_result.modified_kwargs or kwargs)
+                    # ``None`` means "filter left it alone"; an empty tuple/dict is a
+                    # real value and must be honoured. The kwargs are copied too:
+                    # without a filter they would alias the caller's dict, and the
+                    # session injection below would leak into siblings and the caller.
+                    final_args, final_kwargs = _resolve_filtered_args(
+                        filter_result.modified_args, args,
+                        filter_result.modified_kwargs, kwargs,
+                        copy_kwargs=True,
+                    )
                     # ``callback`` is the loop variable of the enclosing scope and is
                     # late-bound: by the time these tasks run it holds the last
                     # registered callback. Use the per-task default argument instead.
@@ -1428,8 +1461,10 @@ class AsyncCallbackFramework:
                 elif filter_result.action == FilterAction.SKIP:
                     continue
 
-                final_args = filter_result.modified_args or args
-                final_kwargs = filter_result.modified_kwargs or kwargs
+                final_args, final_kwargs = _resolve_filtered_args(
+                    filter_result.modified_args, args,
+                    filter_result.modified_kwargs, kwargs,
+                )
 
                 # Execute callback
                 narrowed_args, narrowed_kwargs = _narrow_call(callback, final_args, final_kwargs)
@@ -1612,8 +1647,10 @@ class AsyncCallbackFramework:
                             )
                         continue
 
-                    final_args = filter_result.modified_args or args
-                    final_kwargs = filter_result.modified_kwargs or kwargs
+                    final_args, final_kwargs = _resolve_filtered_args(
+                        filter_result.modified_args, args,
+                        filter_result.modified_kwargs, kwargs,
+                    )
 
                     # Execute callback
                     start_time = time.time()

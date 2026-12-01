@@ -271,6 +271,63 @@ async def test_trigger_parallel_injects_session_per_callback(framework, needs_se
     assert sorted(name for name, _ in calls) == ["needs_session", "plain"]
 
 
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.asyncio
+async def test_modify_filter_can_clear_args_and_kwargs(framework, parallel):
+    """An empty tuple/dict from a modifier must clear the arguments.
+
+    ``None`` means "the filter left this alone", an empty collection means "the
+    filter cleared it". Resolving with ``or`` conflates the two, so a modifier
+    returning ``((), {})`` was silently ignored and the callback still received
+    the original arguments.
+    """
+
+    calls = []
+
+    @framework.on("event")
+    async def callback(value=None):
+        calls.append(value)
+        return "ok"
+
+    framework.add_filter(
+        "event",
+        ParamModifyFilter(lambda *args, **kwargs: ((), {})),
+    )
+
+    if parallel:
+        results = await framework.trigger_parallel("event", value=5)
+    else:
+        results = await framework.trigger("event", value=5)
+
+    assert results == ["ok"]
+    assert calls == [None], "modifier clearing kwargs was ignored"
+
+
+@pytest.mark.asyncio
+async def test_trigger_parallel_does_not_mutate_caller_kwargs(framework):
+    """Parallel session injection must not write back into the caller's dict.
+
+    The serial path historically injects into the caller's dict (see
+    ``test_error_hook_receives_original_args``); parallel execution must not,
+    because one task's injection would otherwise be visible to its siblings.
+    """
+
+    seen = []
+
+    @framework.on("event")
+    async def needs_session(session):
+        seen.append(session)
+        return "ok"
+
+    call_kwargs = {}
+
+    results = await framework.trigger_parallel("event", **call_kwargs)
+
+    assert results == ["ok"]
+    assert len(seen) == 1
+    assert call_kwargs == {}, "caller kwargs were mutated by session injection"
+
+
 @pytest.mark.asyncio
 async def test_trigger_parallel_handles_errors(framework):
     """Test parallel execution handles errors gracefully."""
