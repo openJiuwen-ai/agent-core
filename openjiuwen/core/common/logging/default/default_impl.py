@@ -98,6 +98,8 @@ class SafeRotatingFileHandler(RotatingFileHandler):
 
         super().__init__(filename, *args, **kwargs)
         self.backup_file_pattern = backup_file_pattern or "{baseFilename}.{index}"
+        # If rollover leaves the active file oversized, retry after it doubles.
+        self._rollover_failed_size: Optional[int] = None
 
         # Set log file permissions
         try:
@@ -119,6 +121,23 @@ class SafeRotatingFileHandler(RotatingFileHandler):
         Uses copy + truncate for the active log to handle Windows file locks (WinError 32).
         Backup file permissions are set during rotation for security.
         """
+        # Throttle repeated attempts while a failed rollover leaves the file oversized:
+        # stdlib emit() calls doRollover for every record once the active
+        # file stays over maxBytes (it is no longer truncated on failure),
+        # which would turn each log line into a full copy attempt.
+        if self._rollover_failed_size is not None:
+            try:
+                current_size = os.path.getsize(self.baseFilename)
+            except OSError:
+                current_size = None
+            if current_size is not None and current_size <= self._rollover_failed_size * 2:
+                # The active file has not grown enough to justify another
+                # attempt; keep appending and reopen the stream.
+                if self.stream is None and not self.delay:
+                    self.stream = self._open()
+                return
+            self._rollover_failed_size = None
+
         if self.stream:
             self.stream.close()
             self.stream = None  # type: ignore[assignment]
@@ -170,19 +189,31 @@ class SafeRotatingFileHandler(RotatingFileHandler):
                     except OSError:  # File locked, skip
                         pass
 
+            copied = False
             if os.path.exists(self.baseFilename):
                 try:
                     shutil.copy2(self.baseFilename, dfn)
-                except OSError:  # Copy failed, continue
-                    pass
+                    copied = True
+                except OSError:  # Copy failed (e.g. ENOSPC): keep the active
+                    pass      # file intact or the only copy is destroyed.
 
-            # Truncate active log file
-            try:
-                with open(self.baseFilename, "r+b") as f:
-                    f.seek(0)
-                    f.truncate(0)
-            except OSError:  # Truncate failed, continue
-                pass
+                # Truncate active log file only when the backup copy exists.
+                if copied:
+                    try:
+                        with open(self.baseFilename, "r+b") as f:
+                            f.seek(0)
+                            f.truncate(0)
+                    except OSError:  # Truncate failed, continue
+                        pass
+
+            # Either copying or truncating can leave the active file oversized.
+            if self.maxBytes > 0:
+                try:
+                    active_size = os.path.getsize(self.baseFilename)
+                except OSError:
+                    active_size = 0
+                if active_size >= self.maxBytes:
+                    self._rollover_failed_size = active_size
 
         # Reopen stream
         if not self.delay:
