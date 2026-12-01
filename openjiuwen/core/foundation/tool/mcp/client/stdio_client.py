@@ -40,13 +40,34 @@ class StdioClient(McpClient):
         self._is_disconnected: bool = False
 
     def _resolve_timeout(self, timeout: float) -> float:
-        """Resolve an operation bound: explicit > config timeout_s > 60s."""
+        """Resolve an operation bound: explicit > config timeout_s > 60s.
+
+        Used by connect/list_tools, where a dead server must fail fast
+        instead of hanging the caller.
+        """
         if isinstance(timeout, (int, float)) and timeout > 0:
             return float(timeout)
         configured = self._params.get("timeout_s")
         if isinstance(configured, (int, float)) and configured > 0:
             return float(configured)
         return 60.0
+
+    def _resolve_call_bound(self, timeout: float) -> Optional[float]:
+        """Resolve the per-call bound for ``call_tool``: explicit > config, else unbounded.
+
+        Unlike connect/list_tools, a tool call may legitimately run minutes
+        (simulation solves, batch jobs), so ``NO_TIMEOUT`` without a
+        configured ``timeout_s`` keeps the SDK default of no per-call
+        ceiling — matching ``StreamableHttpClient`` and the pre-fix stdio
+        behavior (issue #1976 review). Pass an explicit ``timeout`` or set
+        ``params["timeout_s"]`` to bound the call.
+        """
+        if isinstance(timeout, (int, float)) and timeout > 0:
+            return float(timeout)
+        configured = self._params.get("timeout_s")
+        if isinstance(configured, (int, float)) and configured > 0:
+            return float(configured)
+        return None
 
     async def connect(self, *, timeout: float = NO_TIMEOUT) -> bool:
         """Establish Stdio connection to the tool server"""
@@ -173,12 +194,22 @@ class StdioClient(McpClient):
         if not self._session:
             raise RuntimeError("Not connected to Stdio server")
 
+        actual_timeout = self._resolve_call_bound(timeout)
+        deadline = asyncio.timeout(actual_timeout)
         try:
             logger.info(f"Calling tool '{tool_name}' via Stdio with arguments: {arguments}")
-            tool_result = await self._session.call_tool(tool_name, arguments=arguments)
+            async with deadline:
+                tool_result = await self._session.call_tool(tool_name, arguments=arguments)
             result_content, is_error = extract_mcp_tool_result(tool_result)
             logger.info(f"Tool '{tool_name}' call completed via Stdio is_error={is_error}")
             return result_content, is_error
+        except TimeoutError as exc:
+            if not deadline.expired():
+                raise
+            raise TimeoutError(
+                f"stdio call_tool '{tool_name}' did not complete within "
+                f"{actual_timeout:g}s"
+            ) from exc
         except Exception as e:
             logger.error(f"Tool call failed via Stdio: {e}")
             raise
