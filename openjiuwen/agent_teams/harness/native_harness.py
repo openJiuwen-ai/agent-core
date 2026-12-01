@@ -1115,6 +1115,14 @@ class NativeHarness(DeepAgent):
                 # Keep one FIFO for all deferred inputs so different contexts
                 # cannot overtake same-context messages queued before them.
                 self._st.pending_queue.append(msg)
+        elif phase is HarnessState.PAUSING:
+            # A cooperative pause is armed: the round ends at its next
+            # model-call boundary. Do not steer into a round the user asked to
+            # stop — the queue would outlive that round's settle, and the
+            # pause branch returns before the steer rescue runs. Queue instead:
+            # the round ``resume()`` continues first, and the settle after it
+            # admits the input as a follow-up round.
+            self._st.pending_queue.append(msg)
         elif phase is HarnessState.PAUSED:
             # Warm/interrupt resume via send bypasses resume(); the spent
             # PAUSE mark must not survive into the resumed round, or a later
@@ -1424,6 +1432,33 @@ class NativeHarness(DeepAgent):
         if result_type == "interrupt" or coordinator.is_aborted:
             await self._transition(HarnessState.IDLE)
             return
+
+        # Rescue steers that landed after the ReAct loop's final queue check
+        # but before this settle: the mailbox already marked them read, so no
+        # poll would ever re-deliver them, and without this hand-off nothing
+        # else starts a round. Follow-ups get the same rescue via
+        # ``_drain_pending_follow_ups``; this closes the symmetric hole on
+        # the steering queue, where a team relay would otherwise stall with
+        # the stranded baton message consumed but never delivered.
+        # Appended after whatever already queued: the steer arrived later than
+        # any earlier deferred input, and the follow-up admission below keeps
+        # the queue's own FIFO within one batch.
+        rescued = self._rescue_unconsumed_steers()
+        if rescued:
+            logger.info(
+                "[NativeHarness] round_id=%s rescued %s unconsumed steer(s) into follow-up admission",
+                cmd.round_id,
+                len(rescued),
+            )
+            for item in rescued:
+                content = item.content if isinstance(item, SteeringInput) else str(item)
+                run_context = item.run_context if isinstance(item, SteeringInput) else None
+                self._st.pending_queue.append(InboxMessage(
+                    seq=self._st.next_seq(),
+                    content=content,
+                    immediate=False,
+                    run_context=run_context,
+                ))
 
         # Decision priority (matches _run_task_loop):
         #   follow-up (external immediate=False sends) > remaining task-plan task.
@@ -1989,6 +2024,19 @@ class NativeHarness(DeepAgent):
                 )
             )
 
+    def _rescue_unconsumed_steers(self) -> list[str | SteeringInput]:
+        """Drain steers never delivered to a model call, oldest first.
+
+        Safe only on the supervisor task (round settle): ``_push_steer`` writes
+        from the same task, and the inner loop that drains the queue per model
+        call has already exited with the round. Used by ``_settle_round_done``
+        to hand late steers to the follow-up admission; the cooperative-pause
+        branch returns before that point, so steers queued under a pause stay
+        in the shared queue for the round ``resume()`` continues.
+        """
+        controller = self.loop_controller
+        return controller.drain_steering() if controller is not None else []
+
     def _drain_pending_follow_ups(self, session: Session) -> list[str] | None:
         """Drain every queued follow-up as the next round's batch of inputs.
 
@@ -2030,11 +2078,16 @@ class NativeHarness(DeepAgent):
         return batch
 
     def _drain_follow_ups_discard(self, session: Session) -> None:
-        """Drop all queued follow-ups (LoopQueues + state) on graceful stop."""
+        """Drop all queued follow-ups (LoopQueues + state) on graceful stop.
+
+        A steer stranded by the same stop is dropped with them: the user asked
+        to stop, so no unconsumed steering message may drive a later round.
+        """
         self._st.pending_queue.clear()
         controller = self.loop_controller
         if controller is not None:
             controller.drain_follow_up()
+            controller.drain_steering()
         st = self.load_state(session)
         if st.pending_follow_ups:
             st.pending_follow_ups.clear()
