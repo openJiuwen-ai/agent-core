@@ -38,6 +38,7 @@ generated: true
 | [extensions/tracer_otel](#module-extensions-tracer_otel) |
 | [harness](#module-harness) |
 | [harness/moa](#module-harness-moa) |
+| [harness/rails](#module-harness-rails) |
 | [harness/subagents](#module-harness-subagents) |
 | [harness/tools/browser_move/decision](#module-harness-tools-browser_move-decision) |
 | [harness/tools/subagent](#module-harness-tools-subagent) |
@@ -266,6 +267,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261117_1727_anthropic-output-limit-errors](openjiuwen/core/B_20261117_1727_anthropic-output-limit-errors.md) | B | 模型输出上限截断可见错误修复 | lizhiyuan | 无独立 D：用户在本轮会话确认的 Anthropic 输出上限错误处理范围，未形成独立设计文档。 |
+
+<a id="module-harness-rails"></a>
+
+## harness/rails
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261201_1604_progressive-tool-rejection-state](openjiuwen/harness/rails/B_20261201_1604_progressive-tool-rejection-state.md) | B | 渐进式工具拒绝结果显式报告失败 | ToNy_St4rk | 无独立 D：依据 jiuwenswarm Issue 7320 修复既有拒绝结果契约，无独立设计。 |
 
 <a id="module-harness-subagents"></a>
 

@@ -12,7 +12,7 @@ from openjiuwen.core.context_engine.context.context import SessionModelContext
 from openjiuwen.core.context_engine.schema.config import ContextEngineConfig
 from openjiuwen.core.foundation.llm.schema.message import SystemMessage
 from openjiuwen.core.foundation.tool import ToolCard, ToolExposure, ToolInfo
-from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ModelCallInputs
+from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ModelCallInputs, ToolCallInputs
 from openjiuwen.harness.prompts.builder import PromptSection, SystemPromptBuilder
 from openjiuwen.harness.prompts.prompt_attachment_manager import PromptAttachmentManager
 from openjiuwen.harness.rails.progressive_tool_rail import ProgressiveToolRail
@@ -447,6 +447,43 @@ class _ExecutableRegistry(_ToolRegistry):
                 SimpleNamespace(content="ok"),
             )
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("registered", [True, False], ids=["deferred", "unknown"])
+async def test_rejected_tool_call_has_explicit_failure(registered):
+    name = "agent_memory_conclude"
+    cards = [_deferred_card(name, "Remember a fact")] if registered else []
+    rail = ProgressiveToolRail(DeepAgentConfig(progressive_tool_enabled=True))
+    ctx = AgentCallbackContext(
+        agent=SimpleNamespace(ability_manager=_ExecutableRegistry(cards)),
+        inputs=ToolCallInputs(tool_name=name, tool_call=SimpleNamespace(id="rejected-1")),
+        session=_FakeSession(),
+    )
+
+    await rail.before_tool_call(ctx)
+
+    assert ctx.extra["_skip_tool"] is True
+    assert ctx.inputs.tool_result["success"] is False
+    assert name in ctx.inputs.tool_result["error"]
+    assert ctx.inputs.tool_msg.content == ctx.inputs.tool_result["error"]
+    assert ctx.inputs.tool_msg.tool_call_id == "rejected-1"
+
+
+@pytest.mark.asyncio
+async def test_direct_tool_call_is_not_rejected():
+    card = ToolCard(id="direct", name="direct", description="Direct tool")
+    rail = ProgressiveToolRail(DeepAgentConfig(progressive_tool_enabled=True))
+    ctx = AgentCallbackContext(
+        agent=SimpleNamespace(ability_manager=_ExecutableRegistry([card])),
+        inputs=ToolCallInputs(tool_name=card.name),
+        session=_FakeSession(),
+    )
+
+    await rail.before_tool_call(ctx)
+
+    assert not ctx.extra.get("_skip_tool")
+    assert ctx.inputs.tool_result is None
 
 
 def test_legacy_expanded_catalog_names_are_dropped():
