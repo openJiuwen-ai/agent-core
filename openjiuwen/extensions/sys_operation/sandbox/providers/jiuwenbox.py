@@ -417,7 +417,10 @@ class _JiuwenBoxClient:
         result = self.exec(
             sandbox_id,
             [
-                "bash",
+                # 沙箱 daemon 内执行：daemon 继承 server 的 PATH（sudo env 启动
+                # 可能不含 /bin），必须用绝对路径——与 execute_cmd 沙箱 exec 路径
+                # 的 /bin/bash 改造同口径（评审 #205655292 / CR-001）。
+                "/bin/bash",
                 "-lc",
                 (
                     "set -euo pipefail; "
@@ -1883,7 +1886,9 @@ class JiuwenBoxShellProvider(_JiuwenBoxProviderMixin, BaseShellProvider):
         result, pipeline_error = await self._run_exec_pipeline(
             sandbox_op=lambda sid: self._get_client().exec(
                 sid,
-                ["bash", "-lc", command],
+                # 沙箱 daemon 继承 jiuwenbox-server 的 PATH（sudo env 启动会重置 PATH，
+                # 可能不含 /bin），用绝对路径避免 `bash` 按名字找不到。
+                ["/bin/bash", "-lc", command],
                 cwd=workdir,
                 timeout=exec_timeout,
                 environment=environment,
@@ -1994,7 +1999,7 @@ class JiuwenBoxCodeProvider(_JiuwenBoxProviderMixin, BaseCodeProvider):
         encoded = base64.b64encode(code.encode("utf-8")).decode("ascii")
         if language == "python":
             if force_file:
-                return ["bash", "-lc", (
+                return ["/bin/bash", "-lc", (
                     "tmp=$(mktemp /tmp/ojw_code_XXXXXX.py) && "
                     f"printf %s {_quote_shell_value(encoded)} | base64 -d > \"$tmp\" && "
                     "python3 \"$tmp\"; status=$?; rm -f \"$tmp\"; exit $status"
@@ -2002,7 +2007,7 @@ class JiuwenBoxCodeProvider(_JiuwenBoxProviderMixin, BaseCodeProvider):
             return ["python3", "-c", code]
         if language == "javascript":
             if force_file:
-                return ["bash", "-lc", (
+                return ["/bin/bash", "-lc", (
                     "tmp=$(mktemp /tmp/ojw_code_XXXXXX.js) && "
                     f"printf %s {_quote_shell_value(encoded)} | base64 -d > \"$tmp\" && "
                     "node \"$tmp\"; status=$?; rm -f \"$tmp\"; exit $status"

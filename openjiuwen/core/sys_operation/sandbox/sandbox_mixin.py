@@ -44,9 +44,12 @@ class SandboxGatewayClientMixin:
 
     async def _get_gateway_client(self) -> SandboxGatewayClient:
         if not hasattr(self, '_gateway_client'):
+            # isolation key 经 resolver 动态解析（见 SandboxGatewayClient 注释）：
+            # SESSION 作用域下同一 op 实例被多会话复用，key 必须随当前会话
+            # ContextVar 的 session_id 变化，不能在 client 创建时钉死。
             self._gateway_client = SandboxGatewayClient(
                 config=self._config,
-                isolation_key=self._get_resolved_isolation_key(),
+                isolation_key_resolver=self._get_resolved_isolation_key,
             )
         return self._gateway_client
 
