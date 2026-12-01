@@ -1,9 +1,10 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+import logging
 import time
-from typing import Any, AsyncIterator, Dict, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from openjiuwen.core.sys_operation.sandbox.gateway.sandbox_store import (
     InMemorySandboxStore,
@@ -18,6 +19,8 @@ from openjiuwen.core.sys_operation.config import (
     SandboxCreateRequest,
 )
 from openjiuwen.core.common.exception.codes import StatusCode
+
+logger = logging.getLogger(__name__)
 
 
 def _compute_container_config_hash(config):
@@ -120,10 +123,35 @@ class SandboxGateway:
             isolation_key: Optional[str],
             op_type: str,
     ) -> Any:
-        """Get a cached provider or create one by resolving the sandbox endpoint first."""
+        """Get a cached provider or create one by resolving the sandbox endpoint first.
+
+        缓存命中也要与 ``SandboxRecord`` 生命周期同步（§4.7-1/2）：刷新
+        ``last_used_ts`` 以免活跃沙箱被空闲回收误删，并探测存活；沙箱已死则
+        失效该 key 的 provider 缓存、走 miss 路径重建，避免"缓存永久信任一个
+        已销毁的沙箱 / 钉死旧 endpoint"。
+        """
         cache_key = f"{isolation_key}:{op_type}"
         if cache_key in self._provider_cache:
-            return self._provider_cache[cache_key]
+            record = await self._store.get(isolation_key)
+            if record is not None:
+                try:
+                    endpoint = await self._probe_record(isolation_key, record, time.time())
+                except Exception as exc:  # noqa: BLE001
+                    # 探活抛异常 ≠ 沙箱已死：check_status 是瞬时探测，网络抖动 /
+                    # 载体短暂无响应都会抛。此时沿用已缓存 provider，真实调用
+                    # 自会给出权威结果；传播出去会把瞬时探测故障放大成整条请求
+                    # 失败（评审 #205582150）。KILLED/PAUSED 的失效/恢复分支
+                    # 只在探测明确返回状态时才走。
+                    logger.debug(
+                        "sandbox probe failed, keep cached provider (key=%s): %s",
+                        isolation_key,
+                        exc,
+                    )
+                    return self._provider_cache[cache_key]
+                if endpoint is not None:
+                    return self._provider_cache[cache_key]
+            # record 缺失或已死（_probe_record 内部已删除 record）→ 失效缓存后重建
+            self._evict_provider_cache(isolation_key)
 
         endpoint = await self._get_endpoint(config=config, isolation_key=isolation_key)
         provider = SandboxRegistry.create_provider(
@@ -171,9 +199,48 @@ class SandboxGateway:
         except Exception as e:
             return GatewayResponse(code=StatusCode.ERROR.code, message=str(e), data=False)
 
+    async def release_all_sandboxes(self) -> GatewayResponse:
+        """释放进程内全部沙箱（进程退出清理用）。
+
+        逐个经 launcher 销毁（含插件载体），并清空 store 与 provider 缓存。
+        与 ``release_sandbox`` 的区别是不依赖调用方逐个传 key——当前宿主退出
+        清理绕过 launcher，插件载体收不到删除通知；本入口让"释放全部"统一走
+        launcher 契约（§4.6-5 / §5.5-5）。删除失败不中断其余沙箱，汇总后返回。
+        """
+        records = await self._store.flushdb()
+        self._provider_cache.clear()
+        errors: List[str] = []
+        for record in records:
+            try:
+                await self.delete_sandbox(
+                    record,
+                    isolation_key=(record.metadata or {}).get("isolation_key"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                key = (record.metadata or {}).get("isolation_key") or record.sandbox_id or record.base_url
+                errors.append(f"{key}: {exc}")
+        if errors:
+            return GatewayResponse(
+                code=StatusCode.ERROR.code,
+                message=(
+                    f"released {len(records) - len(errors)}/{len(records)} sandboxes; errors: {'; '.join(errors)}"
+                ),
+                data=None,
+            )
+        return GatewayResponse(
+            code=StatusCode.SUCCESS.code,
+            message=StatusCode.SUCCESS.errmsg,
+            data=len(records),
+        )
+
     async def pause_sandbox(self, record: SandboxRecord):
         launcher = SandboxRegistry.create_launcher(record.launcher_type)
-        await launcher.pause(record.sandbox_id)
+        await launcher.pause(
+            record.sandbox_id,
+            base_url=record.base_url,
+            isolation_key=(record.metadata or {}).get("isolation_key"),
+            sandbox_type=record.sandbox_type,
+        )
 
     async def delete_sandbox(
             self,
@@ -194,23 +261,20 @@ class SandboxGateway:
             config: SandboxGatewayConfig,
             isolation_key: Optional[str] = None,
     ) -> SandboxEndpoint:
-        launcher_type = config.launcher_config.launcher_type
+        """解析该 isolation_key 的沙箱 endpoint：有 record 则刷新+探活，否则建新。
 
+        与旧实现的关键区别：不再因 ``record.status == RUNNING`` 直接短路返回——
+        那样会让 ``check_status`` 永不触发、死了的沙箱被缓存永久信任（§4.7-2）。
+        """
         key = isolation_key
         now = time.time()
 
         record = await self._store.get(key)
-        if record and record.status == SandboxStatus.RUNNING:
-            record.last_used_ts = now
-            return SandboxEndpoint(
-                base_url=record.base_url,
-                sandbox_id=record.sandbox_id,
-                isolation_key=isolation_key,
-            )
-
-        record = await self._store.get(key)
-
         if record is None:
+            # legacy get_sandbox() 路径不经过 _get_or_create_provider：record 没了
+            # 但 provider 缓存可能还在，重建前必须失效，否则下次 invoke 会复用
+            # 旧 endpoint 的 provider。
+            self._evict_provider_cache(key)
             launched = await self._create_new_sandbox(key, now, config)
             return SandboxEndpoint(
                 base_url=launched.base_url,
@@ -218,37 +282,62 @@ class SandboxGateway:
                 isolation_key=isolation_key,
             )
 
-        launcher = SandboxRegistry.create_launcher(launcher_type)
-        real_status = await launcher.check_status(record.sandbox_id)
+        endpoint = await self._probe_record(key, record, now)
+        if endpoint is not None:
+            return endpoint
 
-        if real_status == SandboxStatus.RUNNING:
-            record.status = SandboxStatus.RUNNING
-            record.last_used_ts = now
-            await self._store.set(key, record)
-            return SandboxEndpoint(
-                base_url=record.base_url,
-                sandbox_id=record.sandbox_id,
-                isolation_key=isolation_key,
-            )
-
-        if real_status == SandboxStatus.PAUSED:
-            await launcher.resume(record.sandbox_id)
-            record.status = SandboxStatus.RUNNING
-            record.last_used_ts = now
-            await self._store.set(key, record)
-            return SandboxEndpoint(
-                base_url=record.base_url,
-                sandbox_id=record.sandbox_id,
-                isolation_key=isolation_key,
-            )
-
-        await self._store.hdel(key)
+        # record 已死（_probe_record 内部已删除）→ 重建；同样先失效 provider 缓存。
+        self._evict_provider_cache(key)
         launched = await self._create_new_sandbox(key, now, config)
         return SandboxEndpoint(
             base_url=launched.base_url,
             sandbox_id=launched.sandbox_id,
             isolation_key=isolation_key,
         )
+
+    async def _probe_record(
+            self,
+            key: str,
+            record: SandboxRecord,
+            now: float,
+    ) -> Optional[SandboxEndpoint]:
+        """刷新 ``last_used_ts`` 并探测已有沙箱存活。
+
+        - RUNNING → 刷新时间戳并返回 endpoint；
+        - PAUSED → 先 ``resume`` 再返回 endpoint；
+        - 其它（KILLED 等）→ 删除 record 并返回 None（由调用方重建）。
+
+        用 ``record.launcher_type`` 选 launcher，与 ``delete_sandbox`` 一致：
+        载体由哪个 launcher 建的，就由它探活 / 恢复。``check_status`` /
+        ``resume`` 均透传 ``base_url`` / ``isolation_key`` / ``sandbox_type``，
+        以便 ``sandbox_id`` 为 None（契约 A）时插件仍能定位载体（§4.7-4）。
+        """
+        record.last_used_ts = now
+        launcher = SandboxRegistry.create_launcher(record.launcher_type)
+        real_status = await launcher.check_status(
+            record.sandbox_id,
+            base_url=record.base_url,
+            isolation_key=key,
+            sandbox_type=record.sandbox_type,
+        )
+        if real_status == SandboxStatus.PAUSED:
+            await launcher.resume(
+                record.sandbox_id,
+                base_url=record.base_url,
+                isolation_key=key,
+                sandbox_type=record.sandbox_type,
+            )
+            real_status = SandboxStatus.RUNNING
+        if real_status == SandboxStatus.RUNNING:
+            record.status = SandboxStatus.RUNNING
+            await self._store.set(key, record)
+            return SandboxEndpoint(
+                base_url=record.base_url,
+                sandbox_id=record.sandbox_id,
+                isolation_key=key,
+            )
+        await self._store.hdel(key)
+        return None
 
     async def _create_new_sandbox(self, key: str, now: float, config: SandboxGatewayConfig):
         await self._evict_idle(now, config)
@@ -287,3 +376,8 @@ class SandboxGateway:
                 isolation_key=(record.metadata or {}).get("isolation_key"),
                 sandbox_type=record.sandbox_type,
             )
+            # 同步失效该 key 的 provider 缓存（§4.7-3）：否则下次命中会复用
+            # 一个已销毁沙箱的旧 endpoint。
+            key = (record.metadata or {}).get("isolation_key")
+            if key:
+                self._evict_provider_cache(key)

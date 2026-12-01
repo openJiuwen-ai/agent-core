@@ -18,7 +18,7 @@ from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import sys_operation_logger
 from openjiuwen.core.foundation.tool.base import Tool
 from openjiuwen.core.session import get_current_session
-from openjiuwen.core.sys_operation import SysOperation
+from openjiuwen.core.sys_operation import OperationMode, SysOperation
 from openjiuwen.harness.prompts.tools import build_tool_card
 from openjiuwen.harness.tools.base_tool import ToolOutput
 from openjiuwen.harness.tools.filesystem import (
@@ -230,7 +230,19 @@ class BashTool(Tool):
         current_cwd = get_cwd()
         resolved_cwd = p.workdir or current_cwd
 
-        if p.workdir and not os.path.isdir(resolved_cwd):
+        # 远端工作区（E2B/WSL 载体）：workdir 是沙箱机器（Linux）上的 POSIX 绝对路径
+        # （如 /workspace），Windows 宿主上用 os.path.isdir 校验必然失败（宿主无该目录）。
+        # 跳过宿主 isdir 校验的判定必须感知执行 mode / 宿主平台：SANDBOX 模式的文件
+        # 在载体侧（含 Linux 宿主上的远端沙箱），宿主 isdir 一律不可靠；LOCAL 模式下
+        # POSIX 路径只在 Windows 宿主才可能是"远端残留"，Linux/macOS 宿主上它就是本地
+        # 路径，必须照常校验（否则本地不存在的 workdir 被静默放行）。
+        _cwd_str = str(resolved_cwd or "")
+        _posix = _cwd_str.startswith("/") and not _cwd_str.startswith("//")
+        _skip_host_isdir = (
+            getattr(self._operation, "mode", None) == OperationMode.SANDBOX
+            or (os.name == "nt" and _posix)
+        )
+        if p.workdir and not _skip_host_isdir and not os.path.isdir(resolved_cwd):
             return ToolOutput(success=False, error=f"workdir does not exist: {resolved_cwd}")
 
         if p.description:

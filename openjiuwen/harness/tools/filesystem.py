@@ -896,6 +896,12 @@ def _resolve_tool_file_path(operation: SysOperation, file_path: str) -> str:
     expanded = os.path.expanduser(file_path)
     if expanded.startswith("\\\\") or expanded.startswith("//") or os.path.isabs(expanded):
         return expanded
+    # 远端工作区（E2B/WSL 沙箱）：POSIX 绝对路径（如 /workspace/test.txt）在 Windows
+    # 上 ``os.path.isabs`` 返回 False（它要求盘符），会被误当相对路径拼成
+    # ``C:\\workspace\\test.txt``。这类路径应原样交给沙箱（Linux）侧，不做 Windows
+    # 路径解析。
+    if expanded.startswith("/"):
+        return expanded
 
     work_dir = get_cwd()
     return str((pathlib.Path(work_dir).expanduser().resolve() / expanded).resolve())
@@ -1873,6 +1879,11 @@ class WriteFileTool(Tool):
                 )
 
         is_unc = _is_unc_path(path)
+        # 沙箱模式（本地 jiuwenbox 与远端载体）：文件在载体侧。远端 POSIX 路径在
+        # Windows 宿主上被 os.path 解析成 <盘符>:\...，exists/stat 必然失真；
+        # 对齐 EditFileTool 的既有降级——存在性用沙箱 fs 探测，mtime/size 按
+        # 不可用处理，pre-read 覆盖守卫照常生效（否则远端文件可不读直接覆盖）。
+        in_sandbox = self.operation.mode == OperationMode.SANDBOX
 
         encoding = "utf-8"
         old_content: Optional[str] = None
@@ -1880,20 +1891,42 @@ class WriteFileTool(Tool):
 
         if not is_unc:
             try:
-                file_exists = os.path.exists(path)
-                if file_exists:
-                    if os.path.isdir(path):
-                        return ToolOutput(success=False, error=f"Target path is a directory: {path}")
-
-                    stat = os.stat(path)
-                    if stat.st_size > self.MAX_FILE_SIZE:
+                if in_sandbox:
+                    # 沙箱 fs 探测真实存在性（沙箱内文件宿主上未必可见）。
+                    # "不存在"由 provider 以结果码表达（read_file 内部兜底、
+                    # 不抛异常）；能抛到这里的是网关/传输级故障——按不存在
+                    # 处理会绕过下方 pre-read 覆盖守卫、直接整文件覆盖
+                    # （评审 #205582151），必须响亮失败而不是猜。
+                    try:
+                        _probe = await self.operation.fs().read_file(path, mode="bytes")
+                        file_exists = _probe.code == StatusCode.SUCCESS.code
+                    except Exception as exc:
+                        logger.warning(
+                            "[WriteFileTool] sandbox existence probe failed for %s: %s",
+                            path,
+                            exc,
+                        )
                         return ToolOutput(
                             success=False,
-                            error=(
-                                f"File is too large ({stat.st_size // (1024 ** 3)} GiB). "
-                                "Maximum allowed size is 1 GiB."
-                            ),
+                            error=f"Failed to probe file existence in sandbox for '{path}': {exc}",
                         )
+                else:
+                    file_exists = os.path.exists(path)
+                if file_exists:
+                    if not in_sandbox and os.path.isdir(path):
+                        return ToolOutput(success=False, error=f"Target path is a directory: {path}")
+
+                    stat = None
+                    if not in_sandbox:
+                        stat = os.stat(path)
+                        if stat.st_size > self.MAX_FILE_SIZE:
+                            return ToolOutput(
+                                success=False,
+                                error=(
+                                    f"File is too large ({stat.st_size // (1024 ** 3)} GiB). "
+                                    "Maximum allowed size is 1 GiB."
+                                ),
+                            )
 
                     read_state = _FILE_READ_REGISTRY.get(path)
                     # WriteFileTool overwrites the whole file, so the agent must
@@ -1941,7 +1974,17 @@ class WriteFileTool(Tool):
                         old_content, encoding = await self._read_existing_text(path)
                     old_content_lf = old_content.replace("\r\n", "\n")
 
-                    if read_state.mtime_ns != stat.st_mtime_ns or read_state.size_bytes != stat.st_size:
+                    # 外部修改检测依赖宿主 stat；沙箱模式下 mtime/size 不可用
+                    # （ReadFileTool 注册时同样为 0），跳过时间戳比对，信任
+                    # registry 内容快照（old_content 刚经沙箱 fs 重读）。
+                    stat_changed_since_read = (
+                        stat is not None
+                        and (
+                            read_state.mtime_ns != stat.st_mtime_ns
+                            or read_state.size_bytes != stat.st_size
+                        )
+                    )
+                    if not in_sandbox and stat_changed_since_read:
                         content_unchanged = read_state.content is not None and old_content_lf == read_state.content
                         if not content_unchanged:
                             _FILE_READ_REGISTRY.pop(path, None)
@@ -1974,28 +2017,44 @@ class WriteFileTool(Tool):
                 return ToolOutput(success=False, error=res.message)
 
         if not is_unc:
-            try:
-                stat_after = os.stat(path)
+            if in_sandbox:
+                # 沙箱模式：宿主 stat 不可用，用写入内容直接注册
+                # （mtime/size 按 0，与 ReadFileTool 的沙箱注册对齐）。
+                # 旧逻辑在 stat 失败时 pop registry，会把 ReadFileTool 刚注册的
+                # 读状态弹掉，导致"读 → 写 → 编辑"被强制多一轮重读。
                 written_text = content.replace("\r\n", "\n")
-                if is_office:
-                    try:
-                        written_text = (await _read_office_plain_text_async(path)).replace("\r\n", "\n")
-                    except Exception as exc:
-                        logger.warning(
-                            "[WriteFileTool] Failed to read back Office document %s for registry: %s",
-                            path, exc,
-                        )
                 line_count = len(written_text.splitlines()) if written_text else 0
                 _FILE_READ_REGISTRY[path] = _FileReadState(
-                    mtime_ns=stat_after.st_mtime_ns,
-                    size_bytes=stat_after.st_size,
+                    mtime_ns=0,
+                    size_bytes=0,
                     is_partial=False,
                     content=written_text,
                     total_lines=line_count,
                     read_ranges=[(1, line_count)] if line_count > 0 else [],
                 )
-            except OSError:
-                _FILE_READ_REGISTRY.pop(path, None)
+            else:
+                try:
+                    stat_after = os.stat(path)
+                    written_text = content.replace("\r\n", "\n")
+                    if is_office:
+                        try:
+                            written_text = (await _read_office_plain_text_async(path)).replace("\r\n", "\n")
+                        except Exception as exc:
+                            logger.warning(
+                                "[WriteFileTool] Failed to read back Office document %s for registry: %s",
+                                path, exc,
+                            )
+                    line_count = len(written_text.splitlines()) if written_text else 0
+                    _FILE_READ_REGISTRY[path] = _FileReadState(
+                        mtime_ns=stat_after.st_mtime_ns,
+                        size_bytes=stat_after.st_size,
+                        is_partial=False,
+                        content=written_text,
+                        total_lines=line_count,
+                        read_ranges=[(1, line_count)] if line_count > 0 else [],
+                    )
+                except OSError:
+                    _FILE_READ_REGISTRY.pop(path, None)
 
         _session = get_current_session()
         if _session is not None:
@@ -2406,28 +2465,45 @@ class EditFileTool(Tool):
                 if write_res.code != StatusCode.SUCCESS.code:
                     return ToolOutput(success=False, error=f"Create failed: {write_res.message}")
             # Register the new file as read so subsequent edits don't require a re-read.
-            try:
-                _st = os.stat(file_path)
+            if self.operation.mode == OperationMode.SANDBOX:
+                # 沙箱模式：宿主 os.stat 对载体侧路径必然失败，旧逻辑被
+                # except OSError: pass 静默吞掉 → 注册丢失，紧随的编辑/覆盖
+                # 仍被强制先 read_file。对齐 WriteFileTool 的沙箱注册分支：
+                # 直接以写入内容注册（mtime/size 按 0——沙箱下编辑路径的
+                # stat 降级同为 (0, 0)，外部修改检测天然对齐）（评审 #205655567）。
                 registered = new_str.replace("\r\n", "\n")
-                if is_office:
-                    try:
-                        registered = (await _read_office_plain_text_async(file_path)).replace("\r\n", "\n")
-                    except Exception as exc:
-                        logger.warning(
-                            "[EditFileTool] Failed to read back Office document %s for registry: %s",
-                            file_path, exc,
-                        )
                 line_count = len(registered.splitlines()) if registered else 0
                 _FILE_READ_REGISTRY[file_path] = _FileReadState(
-                    mtime_ns=_st.st_mtime_ns,
-                    size_bytes=_st.st_size,
+                    mtime_ns=0,
+                    size_bytes=0,
                     is_partial=False,
                     content=registered,
                     total_lines=line_count,
                     read_ranges=[(1, line_count)] if line_count > 0 else [],
                 )
-            except OSError:
-                pass
+            else:
+                try:
+                    _st = os.stat(file_path)
+                    registered = new_str.replace("\r\n", "\n")
+                    if is_office:
+                        try:
+                            registered = (await _read_office_plain_text_async(file_path)).replace("\r\n", "\n")
+                        except Exception as exc:
+                            logger.warning(
+                                "[EditFileTool] Failed to read back Office document %s for registry: %s",
+                                file_path, exc,
+                            )
+                    line_count = len(registered.splitlines()) if registered else 0
+                    _FILE_READ_REGISTRY[file_path] = _FileReadState(
+                        mtime_ns=_st.st_mtime_ns,
+                        size_bytes=_st.st_size,
+                        is_partial=False,
+                        content=registered,
+                        total_lines=line_count,
+                        read_ranges=[(1, line_count)] if line_count > 0 else [],
+                    )
+                except OSError:
+                    pass
             return ToolOutput(success=True, data={"file_path": file_path, "replacements": 0, "created": True})
 
         # ---- File must exist for non-empty old_string ----------------------------
@@ -2584,28 +2660,43 @@ class EditFileTool(Tool):
                 return ToolOutput(success=False, error=f"Write failed: {write_res.message}")
 
         # Update registry so the next edit doesn't require a re-read.
-        try:
-            _st2 = os.stat(file_path)
+        if self.operation.mode == OperationMode.SANDBOX:
+            # 沙箱模式：宿主 stat 不可用，以写入内容直接注册（mtime/size 按 0），
+            # 对齐 WriteFileTool 写后注册的沙箱分支；旧逻辑 stat 失败 pop 会把
+            # 注册弹掉，下一次编辑又被强制重读（评审 #205655567）。
             registered = new_content_lf
-            if is_office:
-                try:
-                    registered = (await _read_office_plain_text_async(file_path)).replace("\r\n", "\n")
-                except Exception as exc:
-                    logger.warning(
-                        "[EditFileTool] Failed to read back Office document %s for registry: %s",
-                        file_path, exc,
-                    )
             line_count = len(registered.splitlines()) if registered else 0
             _FILE_READ_REGISTRY[file_path] = _FileReadState(
-                mtime_ns=_st2.st_mtime_ns,
-                size_bytes=_st2.st_size,
+                mtime_ns=0,
+                size_bytes=0,
                 is_partial=False,
                 content=registered,
                 total_lines=line_count,
                 read_ranges=[(1, line_count)] if line_count > 0 else [],
             )
-        except OSError:
-            _FILE_READ_REGISTRY.pop(file_path, None)
+        else:
+            try:
+                _st2 = os.stat(file_path)
+                registered = new_content_lf
+                if is_office:
+                    try:
+                        registered = (await _read_office_plain_text_async(file_path)).replace("\r\n", "\n")
+                    except Exception as exc:
+                        logger.warning(
+                            "[EditFileTool] Failed to read back Office document %s for registry: %s",
+                            file_path, exc,
+                        )
+                line_count = len(registered.splitlines()) if registered else 0
+                _FILE_READ_REGISTRY[file_path] = _FileReadState(
+                    mtime_ns=_st2.st_mtime_ns,
+                    size_bytes=_st2.st_size,
+                    is_partial=False,
+                    content=registered,
+                    total_lines=line_count,
+                    read_ranges=[(1, line_count)] if line_count > 0 else [],
+                )
+            except OSError:
+                _FILE_READ_REGISTRY.pop(file_path, None)
 
         _session = get_current_session()
         if _session is not None:

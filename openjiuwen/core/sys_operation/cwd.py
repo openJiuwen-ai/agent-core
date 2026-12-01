@@ -58,12 +58,26 @@ class CwdState:
     project_root: str | None = None
     workspace: str | None = None
     team_workspace: str | None = None
+    # 远端工作区（模型 B）：cwd/workspace 指向沙箱机器上的路径（如 /workspace），
+    # 宿主机上不存在。本地执行类工具（宿主 Popen）据此拒绝"拿沙箱路径在宿主机
+    # 执行"——Linux 宿主上若恰有同名目录会静默写穿宿主文件系统。该标记随
+    # CwdState 的既有隔离机制（init_cwd 每次创建新实例）走，不引入新全局态。
+    remote: bool = False
 
 
 _cwd_state: ContextVar[CwdState | None] = ContextVar("cwd_state", default=None)
 
 
 def _resolve(path: str) -> str:
+    # 远端工作区（E2B/WSL 载体）：沙箱机器是 Linux，POSIX 绝对路径（如 /workspace）
+    # 不能被 Windows 的 Path.resolve() 加盘符（/workspace -> D:\workspace）。
+    # 这类路径原样保留，交由载体（Linux）侧解析；UNC（//）仍走本地 resolve。
+    # 注意短路条件限定 Windows 宿主：Linux/macOS 宿主上本地路径同样以 / 开头，
+    # 必须继续走 Path.resolve() 做规范化（折叠 .././ 与尾斜杠），否则 cwd 状态
+    # 会持有非规范路径，破坏 _same_path / is_relative_to 等比较语义。
+    s = str(path or "")
+    if os.name == "nt" and s.startswith("/") and not s.startswith("//"):
+        return s
     return str(Path(path).resolve())
 
 
@@ -145,6 +159,16 @@ def set_workspace(path: str) -> None:
     _state().workspace = _resolve(path)
 
 
+def get_cwd_remote() -> bool:
+    """当前 agent 上下文的 cwd 是否指向远端沙箱工作区（模型 B）。
+
+    只读入口：不惰性创建 CwdState（无绑定时返回 False = 宿主语义）。
+    本地执行类工具用它拒绝在宿主机上执行"沙箱路径的命令"。
+    """
+    s = _cwd_state.get()
+    return bool(s is not None and s.remote)
+
+
 # ---- Team workspace: shared across team members ---------------------------
 
 def get_team_workspace() -> str | None:
@@ -217,6 +241,7 @@ def init_cwd(
     *,
     workspace: str | None = None,
     team_workspace: str | None = None,
+    remote: bool = False,
 ) -> None:
     """Initialize all CWD layers with a NEW CwdState instance.
 
@@ -233,6 +258,8 @@ def init_cwd(
             agents without a workspace directory.
         team_workspace: Team shared workspace root.  Optional -- only
             set when the agent belongs to a team with a shared workspace.
+        remote: cwd 指向远端沙箱机器上的路径（模型 B）。置 True 后本地执行
+            类工具（宿主 Popen）会拒绝以该 cwd 运行（见 get_cwd_remote）。
     """
     resolved = _resolve(cwd)
     state = CwdState(
@@ -241,5 +268,6 @@ def init_cwd(
         project_root=_resolve(project_root) if project_root else resolved,
         workspace=_resolve(workspace) if workspace else None,
         team_workspace=_resolve(team_workspace) if team_workspace else None,
+        remote=remote,
     )
     _cwd_state.set(state)

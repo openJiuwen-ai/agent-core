@@ -57,19 +57,32 @@ class SandboxLauncher:
         """
         raise NotImplementedError
 
-    async def pause(self, sandbox_id: str) -> None:
-        """Suspend the sandbox to preserve state without consuming compute."""
+    async def pause(self, sandbox_id: str, **kwargs) -> None:
+        """Suspend the sandbox to preserve state without consuming compute.
+
+        ``sandbox_id`` may be ``None`` under contract A (carrier lifecycle is
+        external); ``kwargs`` carries ``base_url`` / ``isolation_key`` /
+        ``sandbox_type`` so the launcher can still locate the carrier.
+        """
         return None
 
-    async def resume(self, sandbox_id: str) -> None:
-        """Resume a previously paused sandbox."""
+    async def resume(self, sandbox_id: str, **kwargs) -> None:
+        """Resume a previously paused sandbox.
+
+        ``sandbox_id`` may be ``None``; ``kwargs`` carries ``base_url`` /
+        ``isolation_key`` / ``sandbox_type`` for carrier lookup (see ``pause``).
+        """
         return None
 
     async def delete(self, sandbox_id: str, **kwargs) -> None:
         """Permanently destroy the sandbox and release its resources."""
         return None
 
-    async def check_status(self, sandbox_id: str) -> "SandboxStatus":
-        """Check the current status of the sandbox."""
+    async def check_status(self, sandbox_id: str, **kwargs) -> "SandboxStatus":
+        """Check the current status of the sandbox.
+
+        ``sandbox_id`` may be ``None``; ``kwargs`` carries ``base_url`` /
+        ``isolation_key`` / ``sandbox_type`` for carrier lookup (see ``pause``).
+        """
         from openjiuwen.core.sys_operation.sandbox.gateway.sandbox_store import SandboxStatus
         return SandboxStatus.RUNNING
