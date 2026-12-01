@@ -754,13 +754,17 @@ class AbilityManager:
     ) -> float:
         """Apply the tool's input-aware ``get_call_timeout`` hook to the card budget.
 
-        ``Runner.resource_mgr`` may hand back any object exposing ``invoke``
-        (third-party or duck-typed tools); only ``Tool`` subclasses carry the
-        hook, so everything else keeps the card-level budget unchanged.
+        Resource lookup may return a tracing proxy rather than a ``Tool``
+        instance. Resolve the hook by capability so wrapping does not discard
+        the tool's budget; absent hooks and non-numeric results keep the card budget.
         """
-        if not isinstance(tool, Tool):
+        get_call_timeout = getattr(tool, "get_call_timeout", None)
+        if not callable(get_call_timeout):
             return default_timeout
-        return tool.get_call_timeout(tool_args, default_timeout=default_timeout)
+        timeout = get_call_timeout(tool_args, default_timeout=default_timeout)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            return default_timeout
+        return timeout
 
     @staticmethod
     def _build_tool_invoke_kwargs(
