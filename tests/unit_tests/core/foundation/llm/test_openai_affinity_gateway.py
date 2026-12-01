@@ -569,3 +569,195 @@ async def test_affinity_stream_keeps_plain_http_error_body(monkeypatch):
             chunk
             async for chunk in client._iter_affinity_gateway_stream({"model": "qwen"})
         ]
+
+
+@pytest.mark.asyncio
+async def test_affinity_gateway_stream_refusal_closes_http_and_falls_back_with_compaction_timeout(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from openjiuwen.core.context_engine.context.compression_scope import context_compression_operation
+    from openjiuwen.core.context_engine.processor.forked.compressor.support.compression_executor import (
+        CompressionError,
+        CompressionExecutor,
+        CompressionRequest,
+    )
+    from openjiuwen.core.foundation.llm.model import Model
+    from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ModelRequestConfig, ProviderType
+
+    lifecycle: list[str] = []
+
+    class _TrackedHttpResponse:
+        def __init__(self, *, status_code: int, body: bytes, headers: dict | None = None, fail_after_first: bool = False):
+            self.status_code = status_code
+            self._body = body
+            self.headers = headers or {"Content-Type": "application/json"}
+            self._fail_after_first = fail_after_first
+
+        async def __aenter__(self):
+            lifecycle.append("response_enter")
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            lifecycle.append("response_exit")
+
+        async def aread(self) -> bytes:
+            return self._body
+
+        async def aiter_lines(self):
+            if self._fail_after_first:
+                payload = json.dumps({"choices": [{"delta": {"content": "first"}, "finish_reason": None}]})
+                yield f"data: {payload}"
+                raise RuntimeError("mid-stream reset")
+            for line in self._body.decode("utf-8", errors="replace").splitlines():
+                yield line
+
+    def _make_tracked_client(responses: list[_TrackedHttpResponse], recorded_bodies: list[dict]):
+        class _Client:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                lifecycle.append("client_enter")
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                lifecycle.append("client_exit")
+
+            def stream(self, method, url, headers=None, json=None):
+                recorded_bodies.append(dict(json or {}))
+                return responses.pop(0)
+
+        return _Client
+
+    def _build_affinity_model():
+        cfg = ModelClientConfig(
+            client_provider=ProviderType.OpenAI,
+            api_key="sk-test",
+            api_base="https://api.example.com/v1",
+            verify_ssl=False,
+            timeout=1800.0,
+            compaction_timeout=123.0,
+            custom_headers={"x-custom": "1"},
+        )
+        m = Model(model_client_config=cfg, model_config=ModelRequestConfig(model="qwen-affinity"))
+        m._client._kv_cache_mode = lambda: "affinity"
+        return m
+
+    # 1. HTTP 400 rejecting `stream` -> closes HTTP before invoke fallback, passes compaction_timeout
+    lifecycle.clear()
+    recorded_bodies: list[dict] = []
+    stream_refusal_body = json.dumps({
+        "error": {
+            "message": "Unsupported parameter: stream",
+            "type": "invalid_request_error",
+            "param": "stream",
+            "code": "unsupported_parameter",
+        }
+    }).encode("utf-8")
+    monkeypatch.setattr(
+        "openjiuwen.core.foundation.llm.model_clients.openai_model_client.httpx.AsyncClient",
+        _make_tracked_client([_TrackedHttpResponse(status_code=400, body=stream_refusal_body)], recorded_bodies),
+    )
+    model = _build_affinity_model()
+    sdk_invoke_calls: list[dict] = []
+
+    async def fake_sdk_create(**kwargs):
+        lifecycle.append("fallback_sdk_create")
+        sdk_invoke_calls.append(kwargs)
+        return SimpleNamespace(
+            id="resp-fallback-1",
+            model="qwen-affinity",
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="bounded invoke fallback", tool_calls=None),
+                    finish_reason="stop",
+                )
+            ],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        )
+
+    fake_sdk_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=fake_sdk_create))
+    )
+    monkeypatch.setattr(model._client, "_create_async_openai_client", lambda **_: fake_sdk_client)
+    with context_compression_operation("op-affinity-stream-refusal"):
+        res = await CompressionExecutor(model, enable_streaming=True).invoke(
+            CompressionRequest(prompt="summarize")
+        )
+    assert res.response.content == "bounded invoke fallback"
+    assert len(sdk_invoke_calls) == 1
+    assert sdk_invoke_calls[0]["timeout"] == 123.0
+    assert lifecycle.index("response_exit") < lifecycle.index("fallback_sdk_create")
+    assert lifecycle.index("client_exit") < lifecycle.index("fallback_sdk_create")
+
+    # 2. HTTP 400 rejecting `stream_options` -> closes HTTP, retries streaming without stream_options, caches model
+    lifecycle.clear()
+    recorded_bodies.clear()
+    stream_opts_body = json.dumps({
+        "error": {
+            "message": "Unknown parameter: stream_options",
+            "type": "invalid_request_error",
+            "param": "stream_options",
+            "code": "unknown_parameter",
+        }
+    }).encode("utf-8")
+    sse_ok = f'data: {json.dumps({"choices": [{"delta": {"content": "streamed-ok"}, "finish_reason": "stop"}]})}\n\ndata: [DONE]\n'.encode("utf-8")
+    monkeypatch.setattr(
+        "openjiuwen.core.foundation.llm.model_clients.openai_model_client.httpx.AsyncClient",
+        _make_tracked_client(
+            [
+                _TrackedHttpResponse(status_code=400, body=stream_opts_body),
+                _TrackedHttpResponse(status_code=200, body=sse_ok, headers={"Content-Type": "text/event-stream"}),
+            ],
+            recorded_bodies,
+        ),
+    )
+    model2 = _build_affinity_model()
+    invoke_calls2: list[dict] = []
+
+    async def forbid_invoke(**kwargs):
+        invoke_calls2.append(kwargs)
+        raise AssertionError("invoke fallback must not run for stream_options rejection")
+
+    model2._client.invoke = forbid_invoke
+    with context_compression_operation("op-affinity-stream-options"):
+        res2 = await CompressionExecutor(model2, enable_streaming=True).invoke(
+            CompressionRequest(prompt="summarize")
+        )
+    assert res2.response.content == "streamed-ok"
+    assert invoke_calls2 == []
+    assert len(recorded_bodies) == 2
+    assert "stream_options" in recorded_bodies[0]
+    assert "stream_options" not in recorded_bodies[1]
+    assert lifecycle[:4] == ["client_enter", "response_enter", "response_exit", "client_exit"]
+    assert "qwen-affinity" in model2._client._chat_request_fallback._models_rejecting_stream_options
+
+    # 3. Narrow-fallback guards: unrelated 400 and mid-stream error both close HTTP and never fall back
+    lifecycle.clear()
+    unrelated_400 = json.dumps({
+        "error": {"message": "Invalid messages", "type": "invalid_request_error", "param": "messages"}
+    }).encode("utf-8")
+    monkeypatch.setattr(
+        "openjiuwen.core.foundation.llm.model_clients.openai_model_client.httpx.AsyncClient",
+        _make_tracked_client(
+            [
+                _TrackedHttpResponse(status_code=400, body=unrelated_400),
+                _TrackedHttpResponse(
+                    status_code=200,
+                    body=b"",
+                    headers={"Content-Type": "text/event-stream"},
+                    fail_after_first=True,
+                ),
+            ],
+            recorded_bodies,
+        ),
+    )
+    model3 = _build_affinity_model()
+    model3._client.invoke = forbid_invoke
+    with context_compression_operation("op-affinity-narrow-guards"):
+        with pytest.raises(CompressionError):
+            await CompressionExecutor(model3, enable_streaming=True).invoke(CompressionRequest(prompt="summarize"))
+        with pytest.raises(CompressionError):
+            await CompressionExecutor(model3, enable_streaming=True).invoke(CompressionRequest(prompt="summarize"))
+    assert lifecycle.count("response_exit") == 2
+    assert lifecycle.count("client_exit") == 2

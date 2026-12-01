@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import copy
 import hashlib
 import json
@@ -16,7 +18,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from openjiuwen.core.foundation.llm import BaseMessage, SystemMessage
 
@@ -111,6 +113,17 @@ class _DraftSession:
         self.updates.update(copy.deepcopy(values))
 
 
+class _OperationScope:
+    """Track errors recorded during one logical compression operation."""
+
+    def __init__(self) -> None:
+        self.errors: list[Exception] = []
+        self.succeeded: bool = False
+
+    def mark_succeeded(self) -> None:
+        self.succeeded = True
+
+
 class _InstructionModel:
     """Apply per-call instructions without mutating the shared model or prompt."""
 
@@ -118,11 +131,41 @@ class _InstructionModel:
         self.model = model
         self.instructions = instructions
         self.failures = failures
+        self._operation_scope: contextvars.ContextVar[_OperationScope | None] = contextvars.ContextVar(
+            "_instruction_model_operation",
+            default=None,
+        )
 
     def __getattr__(self, name):
         return getattr(self.model, name)
 
-    async def invoke(self, *args, **kwargs):
+    @contextlib.contextmanager
+    def compression_operation(self):
+        """Scope failure recovery to one logical compression operation."""
+        existing = self._operation_scope.get()
+        if existing is not None:
+            yield existing
+            return
+        scope = _OperationScope()
+        token = self._operation_scope.set(scope)
+        try:
+            yield scope
+        finally:
+            self._operation_scope.reset(token)
+            if scope.succeeded and scope.errors:
+                for err in scope.errors:
+                    for idx, item in enumerate(self.failures):
+                        if item is err:
+                            self.failures.pop(idx)
+                            break
+
+    def _record_failure(self, error: Exception) -> None:
+        self.failures.append(error)
+        scope = self._operation_scope.get()
+        if scope is not None:
+            scope.errors.append(error)
+
+    def _inject_instructions(self, args, kwargs) -> tuple[list[Any], dict[str, Any]]:
         positional = list(args)
         messages = positional[0] if positional else kwargs.get("messages")
         if messages is not None and self.instructions:
@@ -136,10 +179,24 @@ class _InstructionModel:
                 positional[0] = messages
             else:
                 kwargs["messages"] = messages
+        return positional, kwargs
+
+    async def invoke(self, *args, **kwargs):
+        positional, kwargs = self._inject_instructions(args, kwargs)
         try:
             return await self.model.invoke(*positional, **kwargs)
         except Exception as error:
-            self.failures.append(error)
+            self._record_failure(error)
+            raise error
+
+    async def stream(self, *args, **kwargs):
+        positional, kwargs = self._inject_instructions(args, kwargs)
+        try:
+            async with contextlib.aclosing(self.model.stream(*positional, **kwargs)) as stream_iterator:
+                async for chunk in stream_iterator:
+                    yield chunk
+        except Exception as error:
+            self._record_failure(error)
             raise error
 
 
