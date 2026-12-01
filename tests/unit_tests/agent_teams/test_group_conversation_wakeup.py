@@ -84,7 +84,6 @@ async def running_coordination(tmp_path, role):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("role,target", [
-    (TeamRole.LEADER, "team_leader"),
     (TeamRole.LEADER, "expert"),
     (TeamRole.TEAMMATE, "avatar"),
     (TeamRole.HUMAN_AGENT, "avatar"),

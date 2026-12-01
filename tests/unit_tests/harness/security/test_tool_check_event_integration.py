@@ -1,7 +1,7 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""PermissionInterruptRail first check: direct path baseline and ``tool.check`` event path."""
+"""Permission rails keep their checks; natural tool.check belongs to AbilityManager."""
 
 from __future__ import annotations
 
@@ -99,7 +99,7 @@ async def _published_bus() -> ExtensionEventBus:
     ],
     ids=["allow", "deny", "ask", "scene-reject"],
 )
-async def test_empty_extension_chain_matches_direct_first_check(scene_out, engine_result) -> None:
+async def test_permission_rail_does_not_emit_natural_tool_check(scene_out, engine_result) -> None:
     ctx, tool_call = _ctx()
     direct_rail = _rail(scene_out=scene_out, engine_result=engine_result)
     direct = await direct_rail.resolve_interrupt(ctx=ctx, tool_call=tool_call, user_input=None)
@@ -113,10 +113,7 @@ async def test_empty_extension_chain_matches_direct_first_check(scene_out, engin
         Runner.set_extension_bus(None)
 
     assert via_bus == direct
-    expected_trigger_count = 0 if scene_out is not None else 1
-    assert trigger.await_count == expected_trigger_count
-    if expected_trigger_count:
-        assert trigger.await_args.args[0].event_type == TOOL_CHECK
+    assert trigger.await_count == 0
     assert bus_rail._engine.check_permission.await_count == direct_rail._engine.check_permission.await_count
 
 
@@ -151,7 +148,7 @@ async def test_empty_extension_chain_preserves_engine_result_for_confirmation() 
 
 
 @pytest.mark.asyncio
-async def test_handler_output_changes_only_public_permission_fields() -> None:
+async def test_direct_rail_check_keeps_its_native_result() -> None:
     engine_result = PermissionResult(
         permission=PermissionLevel.ASK,
         matched_rule="r-ask",
@@ -183,9 +180,9 @@ async def test_handler_output_changes_only_public_permission_fields() -> None:
         Runner.set_extension_bus(None)
 
     assert len(captured) == 1
-    assert captured[0] is not engine_result
+    assert captured[0] is engine_result
     assert captured[0].permission == PermissionLevel.ASK
-    assert captured[0].reason == "rewritten"
+    assert captured[0].reason == "original"
     assert captured[0].matched_rule == "r-ask"
     assert captured[0].external_paths is engine_result.external_paths
 
@@ -206,7 +203,7 @@ async def test_resume_path_does_not_trigger_tool_check() -> None:
 
 
 @pytest.mark.asyncio
-async def test_handler_short_circuit_decides_without_engine() -> None:
+async def test_direct_rail_check_does_not_reenter_extension_handlers() -> None:
     async def deny(event: Event, ops: EventHandlerOps | None, event_next: EventNext) -> object:
         del event, ops, event_next
         return ToolCheckOutput(decision="deny", reason="blocked by extension")
@@ -220,5 +217,5 @@ async def test_handler_short_circuit_decides_without_engine() -> None:
     finally:
         Runner.set_extension_bus(None)
 
-    assert decision == RejectResult(tool_result="[PERMISSION_DENIED] blocked by extension")
-    assert rail._engine.check_permission.await_count == 0
+    assert decision == ApproveResult()
+    assert rail._engine.check_permission.await_count == 1

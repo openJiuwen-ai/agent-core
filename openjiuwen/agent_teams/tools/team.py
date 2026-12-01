@@ -651,7 +651,11 @@ class TeamBackend:
             member = await self.db.member.get_member(member_name, self.team_name)
             if member is None or member.status in MEMBER_DEPARTED_STATUSES:
                 raise ValueError(f"Unknown or departed group member: {member_name}")
-            if member.role in ("passive_human", TeamRole.HOST_MANAGED.value):
+            leader_name = await self.resolve_leader_member_name()
+            if (
+                member.role in ("passive_human", TeamRole.HOST_MANAGED.value, TeamRole.LEADER.value)
+                or (leader_name and member_name == leader_name)
+            ):
                 raise ValueError(f"Member cannot be notified: {member_name}")
             message = await self.db.message.get_message(message_id)
             if message is None or not message.broadcast:
@@ -1633,6 +1637,11 @@ class TeamBackend:
 
         # Publish shutdown event (for cross-process notification to member)
         await self._publish_member_shutdown(member_name, force, target_status)
+        # Ownership of active tasks is intentionally left alone: a subsequent
+        # leader reassign from a departed owner takes the directed-pending
+        # path (pending + new assignee) so the replacement is not raced by the
+        # claimable pool. Bare reset into the pool remains an explicit
+        # leader/cancel_member choice when there is no designated replacement.
         team_logger.info(f"Shutdown request sent to member {member_name}")
         return MemberOpResult.success()
 
@@ -2043,6 +2052,13 @@ class TeamBackend:
             A ``TeamCompletionSnapshot`` when the team is complete,
             otherwise ``None``.
         """
+        snapshot = await self.settled_completion_snapshot()
+        if snapshot is None or await self.message_manager.has_unread_messages(include_broadcast=True):
+            return None
+        return snapshot
+
+    async def settled_completion_snapshot(self) -> TeamCompletionSnapshot | None:
+        """Report settled tasks and members before checking pending mail."""
         tasks = await self.task_manager.list_tasks()
         if not tasks:
             return None
@@ -2053,9 +2069,6 @@ class TeamBackend:
         if not members:
             return None
         if any(member.status not in MEMBER_SETTLED_STATUSES for member in members):
-            return None
-
-        if await self.message_manager.has_unread_messages(include_broadcast=True):
             return None
 
         return TeamCompletionSnapshot(member_count=len(members), task_count=len(tasks))

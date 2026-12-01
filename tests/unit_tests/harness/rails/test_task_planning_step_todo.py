@@ -15,7 +15,7 @@ from openjiuwen.core.sys_operation import LocalWorkConfig, OperationMode
 from openjiuwen.core.sys_operation.local._rw_lock_manager import ReadWriteLockManager
 from openjiuwen.core.sys_operation.local.fs_operation import FsOperation
 from openjiuwen.harness.rails.task_planning_rail import STEP_TODO_SNAPSHOT_KEY, TaskPlanningRail
-from openjiuwen.harness.tools.todo import TodoListTool
+from openjiuwen.harness.tools.todo import TodoWriteTool
 
 
 @pytest_asyncio.fixture
@@ -23,8 +23,8 @@ async def env(tmp_path, monkeypatch):
     await ReadWriteLockManager.stop()
     monkeypatch.setattr(ReadWriteLockManager, "_lock_dir", tmp_path / "locks")
     fs = FsOperation("fs", OperationMode.LOCAL, "test", LocalWorkConfig())
-    operation = SimpleNamespace(fs=lambda: fs)
-    tool = TodoListTool(operation, str(tmp_path))
+    operation = SimpleNamespace(fs=lambda: fs, mode=OperationMode.LOCAL)
+    tool = TodoWriteTool(str(tmp_path), operation=operation)
     rail = TaskPlanningRail()
     rail.tools = [tool]
     session = Session("sess", card=AgentCard(id="todo-step", name="t"))
