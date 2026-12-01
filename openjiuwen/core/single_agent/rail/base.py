@@ -415,6 +415,7 @@ class AgentCallbackContext:
     context_usage_attribution: Dict[str, Any] = field(default_factory=dict)
     invoke_start_time: float = 0.0
     _tool_skip_marker: bool = field(default=False, init=False, repr=False, compare=False)
+    _tool_skip_source: str = field(default="", init=False, repr=False, compare=False)
     _retry_request: Optional[RetryRequest] = field(
         default=None, init=False, repr=False
     )
@@ -428,7 +429,7 @@ class AgentCallbackContext:
         default=None, init=False, repr=False
     )
 
-    def mark_tool_skipped(self) -> None:
+    def mark_tool_skipped(self, source: str = "") -> None:
         """Veto the tool call this context belongs to.
 
         Every tool call of a model turn gets its own ``AgentCallbackContext``,
@@ -439,8 +440,21 @@ class AgentCallbackContext:
 
         The executor answers a marked call with ``inputs.tool_result`` /
         ``inputs.tool_msg`` and never runs the tool body.
+
+        Args:
+            source: Optional human-readable rail/helper name. Recorded for
+                diagnostics: without it a skipped call is indistinguishable
+                from a call that ran and produced no output, and the operator
+                cannot tell *who* vetoed the call. Never used for decisions.
         """
         self._tool_skip_marker = True
+        if source:
+            self._tool_skip_source = str(source)
+
+    @property
+    def tool_skip_source(self) -> str:
+        """Rail/helper name recorded by the last :meth:`mark_tool_skipped`."""
+        return self._tool_skip_source
 
     @property
     def tool_skipped(self) -> bool:
@@ -459,6 +473,15 @@ class AgentCallbackContext:
         self._tool_skip_marker = False
         return skipped
 
+    def consume_tool_skip_source(self) -> str:
+        """Read the recorded veto source (does not clear it).
+
+        Kept separate from :meth:`consume_tool_skip` so the executor can log
+        the source *and* still answer the call with the stored result, without
+        depending on call order between the two reads.
+        """
+        return self._tool_skip_source
+
     def clear_tool_skip(self) -> None:
         """Drop a veto recorded on this context.
 
@@ -467,6 +490,7 @@ class AgentCallbackContext:
         whole call, so the marker naturally expires with it.
         """
         self._tool_skip_marker = False
+        self._tool_skip_source = ""
 
     async def fire(
         self, event: AgentCallbackEvent
@@ -690,20 +714,36 @@ EVENT_METHOD_MAP: Dict[AgentCallbackEvent, str] = {
 }
 
 
-def mark_tool_skipped(ctx: Any) -> None:
+def mark_tool_skipped(ctx: Any, source: str = "") -> None:
     """Veto the tool call *ctx* belongs to.
 
     ``AgentCallbackContext`` carries the marker itself. Duck-typed contexts
     (test fakes and out-of-tree hosts that build their own stand-in) keep the
     historical ``extra["_skip_tool"]`` flag, so a rail does not have to care
     which shape it was handed.
+
+    Args:
+        ctx: Callback context of the call being vetoed.
+        source: Optional rail/helper name, recorded for diagnostics only.
     """
     if isinstance(ctx, AgentCallbackContext):
-        ctx.mark_tool_skipped()
+        ctx.mark_tool_skipped(source)
         return
     extra = getattr(ctx, "extra", None)
     if isinstance(extra, dict):
         extra["_skip_tool"] = True
+
+
+def tool_call_skip_source(ctx: Any) -> str:
+    """Rail/helper name that vetoed *ctx*'s call, or ``""`` when unknown.
+
+    Out-of-tree and legacy writers cannot report a source (the legacy channel
+    is a bare boolean), so an empty result is normal and must not be treated
+    as an error.
+    """
+    return getattr(ctx, "tool_skip_source", "") if isinstance(
+        ctx, AgentCallbackContext
+    ) else ""
 
 
 def tool_call_skipped(ctx: Any) -> bool:

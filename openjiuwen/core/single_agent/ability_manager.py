@@ -46,6 +46,12 @@ from openjiuwen.core.single_agent.tool_batch_concurrency import ToolBatchConcurr
 # Ability type definition
 Ability = Union[ToolCard, WorkflowCard, AgentCard, McpServerConfig]
 
+# Marker prefix for a tool call a rail vetoed before its body ran. Kept as a
+# well-known literal so hosts and tests can recognise the placeholder instead
+# of parsing free-form text; registered with the harness plain-error-prefix
+# registry where that convention applies.
+TOOL_SKIPPED_PREFIX = "[TOOL_SKIPPED]"
+
 # Tag namespace for ability-owned tool domain sweeps. Must stay distinct from
 # the card.id tag domain: DeepAgent._register_pending_mcps tags the MCP server
 # and every one of its tools with ``self.card.id``, and the default ability
@@ -1667,6 +1673,125 @@ class AbilityManager:
             return await controller.run_with_slot(tool_call, _run_railed)
         return await _run_railed()
 
+    @staticmethod
+    def _skipped_reason_text(result: Any) -> str:
+        """Reduce a vetoed call's ``tool_result`` to model-readable text.
+
+        Rails emit either a plain string or the unified error schema dict
+        (``status`` / ``error_code`` / ``error_message`` / ``display``). A dict
+        repr is noise for the model, so read the human-facing fields first and
+        fall back to the string form only for unstructured values.
+        """
+        if result is None:
+            return ""
+        if isinstance(result, str):
+            return result.strip()
+        if isinstance(result, dict):
+            for key in ("display", "error_message", "error", "message"):
+                value = result.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+            return ""
+        return str(result).strip()
+
+    @staticmethod
+    def _answer_skipped_tool_call(
+        ctx: AgentCallbackContext, tool_call: ToolCall
+    ) -> Tuple[Any, ToolMessage]:
+        """Answer a vetoed call, guaranteeing a non-empty, attributable result.
+
+        A rail vetoes a call by marking its context and storing the rejection
+        reason in ``inputs.tool_result`` and/or ``inputs.tool_msg``. A skipped
+        call and a call that ran but produced no output are indistinguishable
+        on the model side, so a missing reason reads as an empty turn and
+        invites the model to retry the same call blindly.
+
+        Every vetoed call must also carry a ``ToolMessage``: the caller commits
+        one per call, and a tool call left without a reply breaks the next
+        request's message pairing (a ``tool_calls`` entry with no matching tool
+        result). This helper therefore guarantees both halves -- a readable
+        reason and a message -- and logs the veto source so the model and the
+        operator can tell what happened.
+
+        A rail-supplied reason is preserved unchanged (downstream code and the
+        wire schema may rely on its exact shape). Both fields are written back
+        to the context as well as returned: callers aggregate by preferring the
+        context's ``tool_msg`` when it is not ``None``, so returning a
+        placeholder while leaving an empty context message would let the latter
+        shadow it.
+        """
+        source = ""
+        try:
+            source = ctx.consume_tool_skip_source()
+        except AttributeError:  # pragma: no cover - duck-typed contexts
+            source = ""
+
+        tool_name = ""
+        tool_call_id = ""
+        if isinstance(ctx.inputs, ToolCallInputs):
+            tool_name = str(ctx.inputs.tool_name or "")
+            call = ctx.inputs.tool_call or tool_call
+            tool_call_id = str(getattr(call, "id", "") or "")
+        if not tool_name:
+            tool_name = str(getattr(tool_call, "name", "") or "")
+        if not tool_call_id:
+            tool_call_id = str(getattr(tool_call, "id", "") or "")
+
+        logger.warning(
+            "[ToolSkip] call vetoed tool=%s id=%s source=%s",
+            tool_name,
+            tool_call_id,
+            source or "unknown",
+        )
+
+        result = ctx.inputs.tool_result
+        tool_msg = ctx.inputs.tool_msg
+
+        # A call may only take the early return when the rail left a usable
+        # message. ``tool_result`` alone is not enough: the executor would hand
+        # callers (reason, None), the caller prefers the context's ``tool_msg``
+        # when not None but gets None, and ReAct then commits no tool message
+        # for a call the assistant already announced -- breaking the request's
+        # tool_call/tool pairing.
+        message_text = ""
+        if tool_msg is not None:
+            message_text = str(getattr(tool_msg, "content", "") or "")
+        if message_text.strip():
+            return result, tool_msg  # rail already explained the veto
+
+        # Build the reply text: reuse whatever reason the rail put in
+        # ``tool_result`` so its exact wording survives. Structured results
+        # (the unified schema dict rails emit) are reduced to their display
+        # text -- a dict repr would be noise for the model.
+        reason = AbilityManager._skipped_reason_text(result)
+        if not reason:
+            if source:
+                reason = (
+                    f"{TOOL_SKIPPED_PREFIX} 本次工具调用被安全策略跳过，"
+                    f"未执行工具本体。（来源：{source}）"
+                )
+            else:
+                reason = (
+                    f"{TOOL_SKIPPED_PREFIX} 本次工具调用被安全策略跳过，"
+                    "未执行工具本体。"
+                )
+        logger.warning(
+            "[ToolSkip] veto without message tool=%s id=%s source=%s "
+            "result_has_text=%s; substituting message",
+            tool_name,
+            tool_call_id,
+            source or "unknown",
+            bool(reason),
+        )
+        placeholder = ToolMessage(content=reason, tool_call_id=tool_call_id)
+        if isinstance(ctx.inputs, ToolCallInputs):
+            # Write both fields: result aggregation prefers this context's
+            # ``tool_msg`` when it is not None, and AFTER_TOOL_CALL rails read
+            # the context -- it must not disagree with what is returned.
+            ctx.inputs.tool_result = reason
+            ctx.inputs.tool_msg = placeholder
+        return reason, placeholder
+
     @rail(
         before=AgentCallbackEvent.BEFORE_TOOL_CALL,
         after=AgentCallbackEvent.AFTER_TOOL_CALL,
@@ -1692,7 +1817,12 @@ class AbilityManager:
         skip_result = ctx.consume_tool_skip() or legacy_skip
 
         if skip_result:
-            return ctx.inputs.tool_result, ctx.inputs.tool_msg
+            # A skipped call must never look like "the tool ran and produced
+            # nothing". A veto that left no message reaches the model as an
+            # empty turn and the UI as a blank tool result, which is
+            # indistinguishable from a real no-output run and invites the model
+            # to retry the same call. Always leave a readable reason behind.
+            return AbilityManager._answer_skipped_tool_call(ctx, tool_call)
 
         if isinstance(ctx.inputs, ToolCallInputs):
             if ctx.inputs.tool_name:
