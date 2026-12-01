@@ -882,7 +882,7 @@ class ProgressiveToolRail(DeepAgentRail):
         if hasattr(ctx, "extra"):
             ctx.extra["_skip_tool"] = True
         if inputs is not None:
-            inputs.tool_result = {"error": message}
+            inputs.tool_result = {"error": message, "success": False}
             inputs.tool_msg = ToolMessage(content=message, tool_call_id=tool_call_id)
 
     @staticmethod

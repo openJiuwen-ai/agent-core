@@ -465,6 +465,7 @@ class DeepAgentSpec(BaseModel):
     enable_subagent_runtime: bool = False
     add_general_purpose_agent: bool = False
     enable_security_rail: bool = True
+    enable_model_anomaly_detection_rail: bool = True
     enable_tool_resilience_rail: bool = True
     max_iterations: Optional[int] = None
     workspace: Optional[WorkspaceSpec] = None
@@ -662,6 +663,7 @@ class DeepAgentSpec(BaseModel):
             enable_subagent_runtime=self.enable_subagent_runtime,
             add_general_purpose_agent=self.add_general_purpose_agent,
             enable_security_rail=self.enable_security_rail,
+            enable_model_anomaly_detection_rail=self.enable_model_anomaly_detection_rail,
             enable_tool_resilience_rail=self.enable_tool_resilience_rail,
             max_iterations=self.max_iterations,
             workspace=workspace,

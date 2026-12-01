@@ -651,7 +651,11 @@ class TeamBackend:
             member = await self.db.member.get_member(member_name, self.team_name)
             if member is None or member.status in MEMBER_DEPARTED_STATUSES:
                 raise ValueError(f"Unknown or departed group member: {member_name}")
-            if member.role in ("passive_human", TeamRole.HOST_MANAGED.value):
+            leader_name = await self.resolve_leader_member_name()
+            if (
+                member.role in ("passive_human", TeamRole.HOST_MANAGED.value, TeamRole.LEADER.value)
+                or (leader_name and member_name == leader_name)
+            ):
                 raise ValueError(f"Member cannot be notified: {member_name}")
             message = await self.db.message.get_message(message_id)
             if message is None or not message.broadcast:
