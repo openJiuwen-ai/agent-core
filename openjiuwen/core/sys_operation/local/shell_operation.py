@@ -3,6 +3,7 @@
 
 import asyncio
 import codecs
+import inspect
 import locale
 import os
 import platform
@@ -10,6 +11,7 @@ import re
 import shlex
 import shutil
 import threading
+from types import MappingProxyType
 from typing import Optional, Dict, Any, AsyncIterator, Callable, List, Literal, Mapping, Tuple
 
 import pathlib
@@ -561,7 +563,7 @@ class ShellOperation(BaseShellOperation):
             exec_env, is_tui, tui_warning = self._prepare_exec_environment(command, environment)
             if exec_env is None:
                 return _create_exec_cmd_err(
-                    error_msg="Access denied: shell sandbox validation failed",
+                    error_msg="Access denied: shell environment resolution failed",
                     data=ExecuteCmdData(command=command, cwd=str(actual_cwd)),
                 )
 
@@ -710,7 +712,7 @@ class ShellOperation(BaseShellOperation):
             exec_env, is_tui, tui_warning = self._prepare_exec_environment(command, environment)
             if exec_env is None:
                 yield _create_exec_cmd_stream_err(
-                    error_msg="Access denied: shell sandbox validation failed",
+                    error_msg="Access denied: shell environment resolution failed",
                     data=ExecuteCmdChunkData(chunk_index=chunk_index, exit_code=-1),
                 )
                 return
@@ -899,7 +901,7 @@ class ShellOperation(BaseShellOperation):
             )
             if exec_env is None:
                 return _create_exec_cmd_background_err(
-                    error_msg="Access denied: shell sandbox validation failed",
+                    error_msg="Access denied: shell environment resolution failed",
                     data=ExecuteCmdBackgroundData(command=command, cwd=str(actual_cwd)),
                 )
 
@@ -1228,10 +1230,11 @@ class ShellOperation(BaseShellOperation):
                     exc_info=True,
                 )
                 return "shell sandbox validation failed"
+        readonly_environment = MappingProxyType(exec_environment)
         validator_cwd = self._resolve_sandbox_path(actual_cwd)
         for _key, validator in validators:
             try:
-                error = validator(command, validator_cwd, tuple(roots), exec_environment)
+                result = validator(command, validator_cwd, tuple(roots), readonly_environment)
             except Exception:  # noqa: BLE001 - validator failures must deny, never allow
                 sys_operation_logger.warning(
                     "shell sandbox validator failed; command denied",
@@ -1239,8 +1242,22 @@ class ShellOperation(BaseShellOperation):
                     exc_info=True,
                 )
                 return "shell sandbox validation failed"
-            if error:
-                return error
+            if inspect.iscoroutine(result):
+                result.close()
+                sys_operation_logger.warning(
+                    "sandbox validator returned a coroutine; validators must be synchronous",
+                    event_type=LogEventType.SYS_OP_ERROR,
+                )
+                return "shell sandbox validator must be synchronous"
+            if result is not None and not isinstance(result, str):
+                sys_operation_logger.warning(
+                    "sandbox validator returned a non-string result; command denied",
+                    event_type=LogEventType.SYS_OP_ERROR,
+                    metadata={"result_type": type(result).__name__},
+                )
+                return "shell sandbox validator returned an invalid result"
+            if result:
+                return result
         return None
 
     def _wrap_command_with_buffering(self, command: str) -> str:
