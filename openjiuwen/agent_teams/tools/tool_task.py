@@ -160,7 +160,10 @@ def _normalize_reviewer_arg(raw: Any) -> tuple[list[str] | None, str | None]:
     Reviewer entries are **role labels, not member-name tokens**: the shipped
     prompts/docs ask for values like ``"security review"`` / ``"安全性审查"``
     and the scheduler spawns a temporary harness per name, so whitespace and
-    non-ASCII labels are valid. Only blank entries are dropped.
+    non-ASCII labels are valid. Only blank entries are dropped. Whether a
+    label resolves to an executable verifier is enforced by the dispatch
+    mode's write path (autonomous members only; scheduled spawns a temp
+    harness for any label).
 
     Returns:
         ``(names, error)``. ``names`` is ``None`` only when the field was
@@ -177,18 +180,18 @@ def _normalize_reviewer_arg(raw: Any) -> tuple[list[str] | None, str | None]:
             parsed = json.loads(text)
         except json.JSONDecodeError:
             return None, (
-                "'reviewer' must be an array of member names "
+                "'reviewer' must be an array of role labels "
                 f"(got string {raw!r}); omit it to leave reviewers unchanged"
             )
         raw = parsed
     if not isinstance(raw, (list, tuple)):
         return None, (
-            f"'reviewer' must be an array of member names (got {type(raw).__name__})"
+            f"'reviewer' must be an array of role labels (got {type(raw).__name__})"
         )
     names: list[str] = []
     for item in raw:
         if not isinstance(item, str):
-            return None, f"'reviewer' entries must be member-name strings; got {item!r}"
+            return None, f"'reviewer' entries must be role-label strings; got {item!r}"
         name = item.strip()
         if not name:
             continue
@@ -269,6 +272,27 @@ class TaskCreateTool(TeamTool):
         tasks = inputs.get("tasks", [])
         if not tasks:
             return ToolOutput(success=False, error="'tasks' is required")
+
+        # This variant has no verify-gate fields in its card. Reject them
+        # explicitly instead of silently dropping the argument: the leader
+        # would otherwise believe a review gate was set when the task will
+        # complete directly. The gated entry point is update_task.
+        unsupported = [
+            _spec_label(spec)
+            for spec in tasks
+            if "reviewer" in spec or "max_review_rounds" in spec
+        ]
+        if unsupported:
+            return ToolOutput(
+                success=False,
+                error=(
+                        "create_task in autonomous dispatch does not accept "
+                        "'reviewer'/'max_review_rounds' (task(s): "
+                        + ", ".join(unsupported)
+                        + "). Create the task, then assign reviewers with "
+                          "update_task(reviewer=[...])."
+                ),
+            )
 
         error = _validate_task_batch(tasks)
         if error:
@@ -814,8 +838,9 @@ class UpdateTaskTool(TeamTool):
             await self._autostart_assignee(assignee)
 
         # Set / clear verify-gate reviewers. A leader may (re)assign reviewers
-        # at any status; an empty list clears the gate. Reviewers must be real
-        # members and none may be the task's author (no self-verification).
+        # at any status; an empty list clears the gate. The manager enforces
+        # mode-aware executability (autonomous: current member, not the leader)
+        # and the no-self-review rule.
         if reviewer_names is not None:
             current_assignee = (assignee or task.assignee or "").strip()
             for name in reviewer_names:
@@ -824,6 +849,22 @@ class UpdateTaskTool(TeamTool):
                         success=False,
                         error=f"Reviewer '{name}' cannot review their own task (they are the assignee)",
                     )
+            # A lazily-spawned reviewer has no coordination kernel yet, so the
+            # submit event would have no subscriber. Start it before the
+            # manager (re)publishes the event on an IN_REVIEW task; a no-op for
+            # members already running and for non-members (validated next).
+            if self.agent_team.dispatch_mode == "autonomous":
+                for name in reviewer_names:
+                    try:
+                        await self.agent_team.autostart_member(name)
+                    except Exception as exc:
+                        team_logger.error(
+                            "[UpdateTaskTool] reviewer auto-start failed: "
+                            "reviewer=%s error=%s",
+                            name,
+                            exc,
+                            exc_info=True,
+                        )
             reviewer_result = await self.task_manager.set_reviewer(task_id, reviewer_names)
             if not reviewer_result.ok:
                 return ToolOutput(success=False, error=reviewer_result.reason)

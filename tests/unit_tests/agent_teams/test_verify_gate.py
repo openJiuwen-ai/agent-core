@@ -107,6 +107,115 @@ async def test_no_reviewer_completes_directly(db, bus):
 
 @pytest.mark.asyncio
 @pytest.mark.level0
+async def test_complete_escalates_when_autonomous_reviewer_unusable(db, bus):
+    """无可用 reviewer 时任务仍进验收，但必须向 leader 发持久升级消息。
+
+    ``add_graph`` 是 SDK 直写路径，绕过 update_task 的写入门禁；这条用例
+    覆盖"成员在写入门禁之后消失 / SDK 直接写入"的残留形态。
+    """
+    leader = _mgr(db, bus, "leader")
+    graph = await leader.add_graph(
+        [TaskGraphSpec(title="w", content="c", task_id="t1", assignee="author", reviewer=("ghost",))]
+    )
+    assert graph.ok
+    assert (await leader.start_task("t1")).ok
+
+    message_manager = AsyncMock()
+    author = _mgr(db, bus, "author")
+    author.set_message_manager(message_manager)
+
+    assert (await author.complete("t1")).ok
+
+    assert (await db.task.get_task("t1")).status == TaskStatus.IN_REVIEW.value
+    message_manager.send_message.assert_awaited_once()
+    kwargs = message_manager.send_message.await_args.kwargs
+    assert kwargs["to_member_name"] == "leader"
+    assert kwargs["meta"]["template"] == "review_unverifiable"
+    assert kwargs["meta"]["refs"] == {"task": "t1"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_no_escalation_while_one_reviewer_is_usable(db, bus):
+    """多 reviewer 任务只要有活人可验，就不能向 leader 报"全部不可用"。"""
+    await _seed_reviewed_task(db, bus, reviewer=("reviewer", "ghost"))
+
+    message_manager = AsyncMock()
+    author = _mgr(db, bus, "author")
+    author.set_message_manager(message_manager)
+    assert (await author.complete("t1")).ok
+
+    message_manager.send_message.assert_not_awaited()
+    assert (await _mgr(db, bus, "reviewer").verify_task("t1", "pass")).ok
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_escalation_delivery_failure_does_not_fail_complete(db, bus):
+    """升级链路自身失败必须 fail-open：提交已成功，不能把回合炸掉。"""
+    leader = _mgr(db, bus, "leader")
+    graph = await leader.add_graph(
+        [TaskGraphSpec(title="w", content="c", task_id="t1", assignee="author", reviewer=("ghost",))]
+    )
+    assert graph.ok
+    assert (await leader.start_task("t1")).ok
+
+    message_manager = AsyncMock()
+    message_manager.send_message.side_effect = RuntimeError("mailbox down")
+    author = _mgr(db, bus, "author")
+    author.set_message_manager(message_manager)
+
+    assert (await author.complete("t1")).ok
+    assert (await db.task.get_task("t1")).status == TaskStatus.IN_REVIEW.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_autonomous_reviewer_error_does_not_suggest_clearing_in_review(db, bus):
+    """已 IN_REVIEW 时拒绝文案不能诱导清空 reviewer（清空会挂死）。"""
+    await _seed_reviewed_task(db, bus)
+    assert (await _mgr(db, bus, "author").complete("t1")).ok
+
+    result = await _mgr(db, bus, "leader").set_reviewer("t1", ["ghost"])
+
+    assert not result.ok
+    assert "stuck in review" in result.reason
+    assert "pass []" not in result.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_autonomous_reviewer_clear_on_in_review_rejected(db, bus):
+    """IN_REVIEW 清空 reviewer 在 autonomous 下无恢复路径，必须拒绝。"""
+    await _seed_reviewed_task(db, bus)
+    assert (await _mgr(db, bus, "author").complete("t1")).ok
+
+    result = await _mgr(db, bus, "leader").set_reviewer("t1", [])
+
+    assert not result.ok
+    assert "stuck in review" in result.reason
+    assert (await _mgr(db, bus, "leader").get("t1")).reviewers() == ["reviewer"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_reviewer_change_on_in_review_renotifies(db, bus):
+    """IN_REVIEW 改 reviewer 必须重发送审事件，否则新 reviewer 无人唤醒。"""
+    await _seed_reviewed_task(db, bus)
+    assert (await _mgr(db, bus, "author").complete("t1")).ok
+    assert (await db.task.get_task("t1")).status == TaskStatus.IN_REVIEW.value
+
+    bus.publish.reset_mock()
+    leader = _mgr(db, bus, "leader")
+    assert (await leader.set_reviewer("t1", ["reviewer2"])).ok
+
+    submitted = _published(bus, TeamEvent.TASK_SUBMITTED_FOR_REVIEW)
+    assert len(submitted) == 1
+    assert submitted[0].get_payload().reviewer == ["reviewer2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
 async def test_verify_pass_completes_and_unblocks(db, bus):
     leader = _mgr(db, bus, "leader")
     graph = await leader.add_graph(

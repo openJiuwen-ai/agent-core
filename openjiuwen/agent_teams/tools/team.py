@@ -404,6 +404,10 @@ class TeamBackend:
             messager,
             member_reviver=member_reviver,
         )
+        # Autonomous review rounds have no scheduler to flag a round whose
+        # reviewers all became unusable; the task manager escalates through
+        # the durable mailbox, which exists only after this point.
+        self.task_manager.set_message_manager(self.message_manager)
 
         # Filesystem paths to remove when the team is cleaned.
         # Populated by the hosting TeamAgent once the actual (possibly
