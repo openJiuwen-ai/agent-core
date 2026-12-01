@@ -160,6 +160,16 @@ class TracerWorkflowUtils:
                              metadata=TracerWorkflowUtils._get_workflow_metadata(session))
 
     @staticmethod
+    async def trace_component_cancelled(session):
+        await session.tracer().trigger(
+            TracerHandlerName.TRACER_WORKFLOW.value, "on_call_cancel",
+            invoke_id=session.executable_id(),
+            parent_node_id=session.parent_id(),
+            workflow_id=session.workflow_id(),
+            session_id=session.session_id(),
+        )
+
+    @staticmethod
     async def trace_component_done(session):
         tracer = session.tracer()
         if tracer is None or not tracer.workflow_handler_valid():
