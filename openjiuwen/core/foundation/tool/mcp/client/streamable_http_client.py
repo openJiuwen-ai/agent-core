@@ -201,7 +201,8 @@ class StreamableHttpClient(McpClient):
 
         try:
             logger.info(f"Calling tool '{tool_name}' via streamable-http with arguments: {arguments}")
-            async with asyncio.timeout(timeout if timeout > 0 else None):
+            deadline = timeout if isinstance(timeout, (int, float)) and timeout > 0 else None
+            async with asyncio.timeout(deadline):
                 tool_result = await self._session.call_tool(tool_name, arguments=arguments)
             result_content, is_error = extract_mcp_tool_result(tool_result)
             logger.info(f"Tool '{tool_name}' call completed via streamable-http is_error={is_error}")

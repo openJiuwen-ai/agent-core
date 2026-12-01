@@ -1,5 +1,6 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+import inspect
 import uuid
 from typing import Any, AsyncIterator, Dict
 
@@ -160,11 +161,31 @@ class MCPTool(Tool):
         ``call_tool``.
         """
         call_with_meta = getattr(self._mcp_client, "call_tool_with_meta", None)
-        call_kwargs = {"timeout": timeout} if timeout != NO_TIMEOUT else {}
-        if callable(call_with_meta) and _meta_pairs_with_call_tool(self._mcp_client):
-            return await call_with_meta(tool_name=tool_name, arguments=arguments, **call_kwargs)
-        result = await self._mcp_client.call_tool(tool_name=tool_name, arguments=arguments, **call_kwargs)
+        use_meta = callable(call_with_meta) and _meta_pairs_with_call_tool(self._mcp_client)
+        call = call_with_meta if use_meta else self._mcp_client.call_tool
+        call_kwargs = {}
+        if timeout != NO_TIMEOUT and _accepts_timeout_keyword(call):
+            call_kwargs["timeout"] = timeout
+        result = await call(tool_name=tool_name, arguments=arguments, **call_kwargs)
+        if use_meta:
+            return result
         return result, False
+
+
+def _accepts_timeout_keyword(call: Any) -> bool:
+    """Preserve the historical call contract when timeout support is unknown."""
+    try:
+        parameters = inspect.signature(call).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        or (
+            param.name == "timeout"
+            and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        for param in parameters
+    )
 
 
 def _meta_pairs_with_call_tool(client: Any) -> bool:
