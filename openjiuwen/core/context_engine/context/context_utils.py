@@ -96,8 +96,12 @@ MODEL_DEFAULT_CONTEXT_WINDOW_TOKENS: Dict[str, int] = {
     "deepseek-r1": 163840,
     "deepseek-v3": 128000,
     "deepseek-chat": 163840,
-    "deepseek-r1-0528": 163840,  # date suffix -> native window; catalog "128K" label (source of old 128000) is a serving cap, not the model window
-    "deepseek-r1-250528": 163840,  # catalog SKU id of DeepSeek-R1-0528, same native window; deployments on a 128K-capped SKU should override via model_context_window_tokens
+    # date suffix -> native window; catalog "128K" label (source of old 128000)
+    # is a serving cap, not the model window.
+    "deepseek-r1-0528": 163840,
+    # catalog SKU id of DeepSeek-R1-0528, same native window; deployments on a
+    # 128K-capped SKU should override via model_context_window_tokens.
+    "deepseek-r1-250528": 163840,
     "deepseek-v3.1-128k": 128000,
     "deepseek-v3.1-64k": 64000,
     "deepseek-v3-64k": 64000,
