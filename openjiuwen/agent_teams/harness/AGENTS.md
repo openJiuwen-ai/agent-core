@@ -44,6 +44,15 @@ harness/
 才拼成一条 user message。拼早了 rail 就只能对着正文做字符串解析——team 侧正是靠这个整条剔除
 被后来者覆盖的任务看板。
 
+**收尾时两条队列都要交接**（[[B_20261201_1222_steer-settle-race]]，jiuwenswarm#7296）：steer 落在
+ReAct 最后一次 `has_pending_steering()` 检查之后、`_settle_round_done` 之前就再无 model call
+可投递——mailbox 已标读，无人重投。follow-up 一直由 `_drain_pending_follow_ups` 交接；steering
+侧 settle 决策链在检查 `pending_queue` 之前用 `drain_steering()` 把残留转进去（immediate 降级、
+`run_context` 保留、FIFO append），由既有 FOLLOW_UP 分支接住。三个例外：协作暂停的 settle 走
+`pause_requested` 分支提前返回，残留留给 `resume()` 的 round 照常 drain；graceful abort 由
+`_drain_follow_ups_discard` 连同 follow-up 一起丢；`_on_send` 的 PAUSING 分支一律排队不 steer——
+用户已要求停，晚到消息等 resume 之后的收尾再进 FOLLOW_UP。
+
 ## Goal round
 
 `enable_goal(stop_config, ready=None)` 之后 harness 在 `start()` 里构造 `GoalManager`（状态仍独占于它，
