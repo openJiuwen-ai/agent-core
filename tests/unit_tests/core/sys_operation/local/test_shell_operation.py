@@ -908,6 +908,44 @@ def test_sandbox_validator_error_fails_closed(tmp_path, sandbox_validators):
     ) == "shell sandbox validation failed"
 
 
+def test_sandbox_validator_cannot_mutate_subprocess_environment(tmp_path, sandbox_validators):
+    op, sandbox = _make_sandbox_op(tmp_path)
+    environment = OperationUtils.prepare_environment({})
+
+    def mutating_validator(*args):
+        args[3]["BASH_ENV"] = "/tmp/evil"
+        return None
+
+    sandbox_validators.register_sandbox_validator(mutating_validator)
+
+    assert op._check_shell_sandbox_with_environment("echo hello", sandbox, environment) == (
+        "shell sandbox validation failed"
+    )
+    assert "BASH_ENV" not in environment
+
+
+def test_sandbox_validator_async_callable_is_rejected(tmp_path, sandbox_validators):
+    op, sandbox = _make_sandbox_op(tmp_path)
+
+    async def validator(*_args):
+        return None
+
+    sandbox_validators.register_sandbox_validator(validator)
+
+    assert op._check_shell_sandbox_with_environment("echo hello", sandbox) == (
+        "shell sandbox validator must be synchronous"
+    )
+
+
+def test_sandbox_validator_non_string_result_is_rejected(tmp_path, sandbox_validators):
+    op, sandbox = _make_sandbox_op(tmp_path)
+    sandbox_validators.register_sandbox_validator(lambda *_args: True)
+
+    assert op._check_shell_sandbox_with_environment("echo hello", sandbox) == (
+        "shell sandbox validator returned an invalid result"
+    )
+
+
 def test_exec_environment_resolution_error_fails_closed(tmp_path):
     op, _sandbox = _make_sandbox_op(tmp_path)
 
@@ -1131,4 +1169,4 @@ async def test_execute_cmd_denies_when_environment_resolution_fails(sandboxed_sy
     )
 
     assert result.code != 0
-    assert "Access denied: shell sandbox validation failed" in (result.message or "")
+    assert "Access denied: shell environment resolution failed" in (result.message or "")
