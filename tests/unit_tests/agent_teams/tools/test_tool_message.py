@@ -289,9 +289,14 @@ async def test_multicast_starts_only_valid_recipients(db):
 
 @pytest.mark.asyncio
 @pytest.mark.level0
-async def test_broadcast_still_starts_everyone(db):
-    """Broadcast semantics address the whole roster, so the full-roster
-    startup is retained there and only there."""
+async def test_broadcast_does_not_start_unstarted_members(db):
+    """a broadcast is a channel write, not a delivery trigger.
+
+    UNSTARTED members keep the mailbox row but are not launched; they read it
+    on their initial startup sweep once an assignment or direct message starts
+    them. Launching the whole roster for an announcement was the waste
+    removed.
+    """
     await _spawn_unstarted(db, DEV_3)
     await _spawn_unstarted(db, DEV_4)
     on_started = AsyncMock()
@@ -300,7 +305,16 @@ async def test_broadcast_still_starts_everyone(db):
     result = await send.invoke({"to": "*", "content": "global announcement"})
 
     assert result.success
-    assert {call.args[0] for call in on_started.await_args_list} == {DEV_3, DEV_4}
+    on_started.assert_not_awaited()
+    # The audience snapshot keeps the historical reachable count (non-SHUTDOWN)
+    # but reports how many of those are unstarted, so the leader cannot read
+    # "sent to N" as "N members are working".
+    assert result.data["roster_count"] == 4
+    assert result.data["recipient_count"] == 4
+    assert result.data["unstarted_count"] == 2
+    for name in (DEV_3, DEV_4):
+        member = await db.member.get_member(name, TEAM_NAME)
+        assert member.status == MemberStatus.UNSTARTED.value
 
 
 @pytest.mark.asyncio

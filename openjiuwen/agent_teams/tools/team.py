@@ -1293,10 +1293,11 @@ class TeamBackend:
                (``TASK_TERMINAL_STATUSES``).
             2. Every member -- including the leader -- is in a settled
                status (``MEMBER_SETTLED_STATUSES``).
-            3. No message is left unread by any member, broadcasts
-               included. Completion is judged strictly: any undelivered
-               message -- direct or fan-out broadcast -- blocks the team
-               from concluding.
+            3. No unread message is left for a reachable member,
+               broadcasts included. Messages addressed to members with no
+               runtime (``SHUTDOWN`` / ``UNSTARTED`` / ``STOPPED``) do not
+               block: those members cannot drain their mailbox, and waiting
+               on them would deadlock completion forever.
 
         Read-only; safe to call repeatedly. Queries the member DAO directly
         so the leader itself is part of the roster check (``list_members``
@@ -1318,7 +1319,13 @@ class TeamBackend:
         if any(member.status not in MEMBER_SETTLED_STATUSES for member in members):
             return None
 
-        if await self.message_manager.has_unread_messages(include_broadcast=True):
+        if await self.message_manager.has_blocking_unread_messages(
+                include_broadcast=True
+        ):
+            team_logger.debug(
+                "[TeamBackend] completion blocked by reachable unread messages: "
+                "team=%s", self.team_name,
+            )
             return None
 
         return TeamCompletionSnapshot(member_count=len(members), task_count=len(tasks))
@@ -1413,7 +1420,10 @@ class TeamBackend:
         """Cancel all tasks in team atomically
 
         Cancels all non-cancelled and non-completed tasks in a single transaction.
-        After cancellation, sends a broadcast message to all team members.
+        Each cancelled task emits a targeted ``TASK_CANCELLED`` event carrying
+        its assignee; no team-wide mailbox broadcast is sent. A broadcast would
+        be persisted for every roster member — including UNSTARTED/STOPPED
+        members with no consumer — and permanently block team completion.
 
         The cancel operation is atomic at the database level via task_manager.cancel_all_tasks().
 
@@ -1438,9 +1448,6 @@ class TeamBackend:
             team_logger.info(f"No tasks to cancel in team {self.team_name}")
             return 0
 
-        # Send broadcast message to all team members
-        broadcast_content = f"All tasks ({len(cancelled_tasks)}) have been cancelled by team leader."
-        await self.message_manager.broadcast_message(content=broadcast_content)
 
         team_logger.info(f"Cancelled {len(cancelled_tasks)} tasks in team {self.team_name}")
         return len(cancelled_tasks)

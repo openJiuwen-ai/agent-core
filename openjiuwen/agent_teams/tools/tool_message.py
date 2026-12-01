@@ -4,7 +4,7 @@
 """Messaging tool: send_message (point-to-point, multicast, and broadcast)."""
 
 from abc import ABC, abstractmethod
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, NamedTuple
 
 from openjiuwen.agent_teams.constants import USER_PSEUDO_MEMBER_NAME
 from openjiuwen.agent_teams.schema.status import MemberStatus
@@ -32,6 +32,21 @@ LEADER_ROLE_RECIPIENT = "leader"
 MAX_CONTENT_CHARS = 2000
 
 
+class _BroadcastAudience(NamedTuple):
+    """Roster snapshot behind a broadcast result.
+
+    ``roster_count`` distinguishes an empty team from an all-shut-down one;
+    ``reachable_count`` is the historical ``recipient_count`` (non-SHUTDOWN);
+    ``unstarted_count`` highlights members a broadcast does NOT launch — they
+    read the stored row only after an assignment or direct message starts
+    them.
+    """
+
+    roster_count: int
+    reachable_count: int
+    unstarted_count: int
+
+
 # ========== Messaging ==========
 
 
@@ -47,14 +62,14 @@ class _SendMessageBase(TeamTool, ABC):
     """
 
     def __init__(
-        self,
-        message_manager: TeamMessageManager,
-        t: Translator,
-        team: TeamBackend | None = None,
-        on_teammate_created: Callable[[str], Awaitable[None]] | None = None,
-        *,
-        desc_key: str,
-        to_schema: dict,
+            self,
+            message_manager: TeamMessageManager,
+            t: Translator,
+            team: TeamBackend | None = None,
+            on_teammate_created: Callable[[str], Awaitable[None]] | None = None,
+            *,
+            desc_key: str,
+            to_schema: dict,
     ):
         super().__init__(
             ToolCard(
@@ -129,29 +144,41 @@ class _SendMessageBase(TeamTool, ABC):
         )
 
     async def _broadcast(self, content: str, summary: str) -> ToolOutput:
-        await self._auto_start_members(None)
+        # A broadcast is a channel write, NOT a delivery trigger: it must not
+        # launch UNSTARTED members. Those members keep the
+        # mailbox row and consume it on their initial startup sweep once an
+        # actual assignment or a direct message starts them. This requires
+        # reachable-recipient unread gating: an UNSTARTED member can
+        # never advance its broadcast watermark, so counting that unread would
+        # block ``is_team_completed`` forever.
         msg_id = await self.message_manager.broadcast_message(content=content)
         if not msg_id:
             return ToolOutput(success=False, error="Failed to broadcast message")
         # A broadcast row is always written, even when the roster is empty.
         # Report how many members can actually read it: a bare "Success"
         # convinced the leader that members existed and would start working.
-        recipient_count = await self._broadcast_recipient_count()
+        audience = await self._broadcast_audience()
         return ToolOutput(
             success=True,
             data={
                 "type": "broadcast",
                 "from": self.message_manager.member_name,
                 "summary": summary or None,
-                "recipient_count": recipient_count,
+                "recipient_count": audience.reachable_count if audience else None,
+                "roster_count": audience.roster_count if audience else None,
+                "unstarted_count": audience.unstarted_count if audience else None,
             },
         )
 
-    async def _broadcast_recipient_count(self) -> int | None:
-        """Reachable roster size a broadcast reaches; ``None`` when unreadable.
+    async def _broadcast_audience(self) -> _BroadcastAudience | None:
+        """Roster snapshot behind a broadcast; ``None`` when unreadable.
 
         Mirrors ``_send``'s "unreachable => not delivered" rule: SHUTDOWN
-        members can never read the row, so they must not inflate the count.
+        members can never read the row, so they do not inflate
+        ``reachable_count``. ``unstarted_count`` is reported separately
+        because a broadcast no longer launches members: those
+        rows are read only after a real assignment / direct message starts
+        the member.
         """
         if not self._team:
             return None
@@ -162,10 +189,15 @@ class _SendMessageBase(TeamTool, ABC):
                 "[SendMessageTool] broadcast: roster read failed: %s", e
             )
             return None
-        return sum(
-            1
-            for member in roster
-            if str(getattr(member, "status", "")) != MemberStatus.SHUTDOWN.value
+        statuses = [str(getattr(member, "status", "")) for member in roster]
+        return _BroadcastAudience(
+            roster_count=len(statuses),
+            reachable_count=sum(
+                1 for s in statuses if s != MemberStatus.SHUTDOWN.value
+            ),
+            unstarted_count=sum(
+                1 for s in statuses if s == MemberStatus.UNSTARTED.value
+            ),
         )
 
     async def _send(self, to: str, content: str, summary: str) -> ToolOutput:
@@ -199,10 +231,10 @@ class _SendMessageBase(TeamTool, ABC):
         )
 
     async def _multicast(
-        self,
-        targets: list[str],
-        content: str,
-        summary: str,
+            self,
+            targets: list[str],
+            content: str,
+            summary: str,
     ) -> ToolOutput:
         """Send identical content to multiple members as independent point-to-point messages.
 
@@ -293,25 +325,19 @@ class _SendMessageBase(TeamTool, ABC):
             },
         )
 
-    async def _auto_start_members(self, targets: list[str] | None) -> None:
-        """Auto-start the members a message is addressed to (leader only).
+    async def _auto_start_members(self, targets: list[str]) -> None:
+        """Auto-start the addressed recipients of a direct/multicast message.
 
-        ``targets=None`` is the broadcast case: the message goes to the
-        whole roster, so every unstarted member is brought up via
-        ``startup()``. A concrete list starts only those members, one
-        ``autostart_member`` per name — a direct message to one member
-        must not launch teammates the leader never addressed. The
-        ``user`` pseudo-member is filtered out: it represents the human
-        caller and has no agent process to start. Per-member best-effort:
-        a spawn failure is logged and the remaining targets still start,
-        so one broken member never silences the team's channel.
+        Only explicit recipients are started, one ``autostart_member`` per
+        name — a message to one member must not launch teammates the leader
+        never addressed, and a broadcast is a pure channel write that starts
+        nobody. The ``user`` pseudo-member is filtered out: it
+        represents the human caller and has no agent process to start.
+        Per-member best-effort: a spawn failure is logged and the remaining
+        targets still start, so one broken member never silences the team's
+        channel.
         """
         if not self._team or not self._on_teammate_created or not self._team.is_leader:
-            return
-        if targets is None:
-            started = await self._team.startup(on_created=self._on_teammate_created)
-            if started:
-                team_logger.info(f"Auto-started members: {started}")
             return
         started = []
         for name in dict.fromkeys(n for n in targets if n and n != USER_PSEUDO_MEMBER_NAME):
@@ -336,10 +362,23 @@ class _SendMessageBase(TeamTool, ABC):
             count = d.get("recipient_count")
             if count is None:
                 return f"Broadcast sent from {d['from']} (recipient count unavailable)"
+            roster = d.get("roster_count")
+            unstarted = d.get("unstarted_count") or 0
             if count == 0:
+                if roster == 0:
+                    return (
+                        f"Broadcast from {d['from']} was stored but the roster is empty — "
+                        "nobody will read it"
+                    )
                 return (
-                    f"Broadcast from {d['from']} was stored but reached 0 members — "
-                    "no teammates are registered, nobody will read it"
+                    f"Broadcast from {d['from']} was stored but no reachable members remain "
+                    "(all teammates are shut down) — nobody will read it"
+                )
+            if unstarted:
+                return (
+                    f"Broadcast stored from {d['from']} for {count} member(s); "
+                    f"{unstarted} are not started — a broadcast does NOT launch members; "
+                    "they read it only after an assignment or direct message starts them"
                 )
             return f"Broadcast sent from {d['from']} to {count} member(s)"
         if d["type"] == "multicast":
@@ -373,11 +412,11 @@ class SendMessageTool(_SendMessageBase):
     """Full-reach ``send_message``: point-to-point, multicast, or broadcast."""
 
     def __init__(
-        self,
-        message_manager: TeamMessageManager,
-        t: Translator,
-        team: TeamBackend | None = None,
-        on_teammate_created: Callable[[str], Awaitable[None]] | None = None,
+            self,
+            message_manager: TeamMessageManager,
+            t: Translator,
+            team: TeamBackend | None = None,
+            on_teammate_created: Callable[[str], Awaitable[None]] | None = None,
     ):
         super().__init__(
             message_manager,
@@ -428,11 +467,11 @@ class ReportToLeaderTool(_SendMessageBase):
     _ALLOWED = (LEADER_ROLE_RECIPIENT, USER_PSEUDO_MEMBER_NAME)
 
     def __init__(
-        self,
-        message_manager: TeamMessageManager,
-        t: Translator,
-        team: TeamBackend | None = None,
-        on_teammate_created: Callable[[str], Awaitable[None]] | None = None,
+            self,
+            message_manager: TeamMessageManager,
+            t: Translator,
+            team: TeamBackend | None = None,
+            on_teammate_created: Callable[[str], Awaitable[None]] | None = None,
     ):
         super().__init__(
             message_manager,
