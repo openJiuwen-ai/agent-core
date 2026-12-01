@@ -1842,12 +1842,14 @@ class TestWorkflowIsolation:
 
         await self.handler.on_call_done(invoke_id="wf2_root", outputs={})
 
-    async def test_many_interrupted_workflows_do_not_grow_span_manager(self):
+    @pytest.mark.parametrize("session_id", [None, "sess-s"], ids=["no-session", "same-session"])
+    async def test_many_interrupted_workflows_do_not_grow_span_manager(self, session_id):
         """Switching workflow_id across many cancelled runs must not accumulate state."""
         for i in range(20):
             await self.handler.on_call_start(
                 invoke_id=f"wf{i}_root",
                 metadata={"workflow_id": f"wf{i}", "workflow_name": f"Workflow {i}"},
+                session_id=session_id,
             )
             await self.handler.on_call_start(
                 invoke_id=f"wf{i}_comp",
@@ -1858,6 +1860,7 @@ class TestWorkflowIsolation:
                     "component_name": "llm-node",
                 },
                 parent_node_id=f"wf{i}_root",
+                session_id=session_id,
             )
         # Only the latest execution should remain in the manager (root + component).
         assert len(self.handler._span_manager) == 2
@@ -1884,6 +1887,169 @@ class TestWorkflowIsolation:
         assert len(self.handler._span_manager) == 0
         finished = _EXPORTER.get_finished_spans()
         assert len(finished) >= 2
+
+    async def test_other_session_run_keeps_recording_across_workflow_switch(self):
+        """会话 A 在途时会话 B 启动另一 workflow_id：A 的 span 不得被结束或摘掉。
+
+        OtelWorkflowHandler 是进程级单例。切换 workflow_id 的清理若不限定范围，
+        会把会话 A 仍在 ``_span_manager`` 里 recording 的 span 直接 end 掉，
+        A 之后就无法再以 OK + outputs 正常收尾。
+        """
+        self.handler = OtelWorkflowHandler(_OTEL_TRACER, OtelTracerConfig(redaction_enabled=False))
+        await self.handler.on_call_start(
+            invoke_id="wfA_root",
+            metadata={"workflow_id": "wfA", "workflow_name": "Workflow A"},
+            session_id="sess-a",
+        )
+        await self.handler.on_call_start(
+            invoke_id="wfA_comp",
+            metadata={
+                "workflow_id": "wfA",
+                "component_id": "node_a",
+                "component_type": "llm",
+                "component_name": "llm-node",
+            },
+            parent_node_id="wfA_root",
+            session_id="sess-a",
+        )
+        session_a = (
+            self.handler._span_manager.get("wfA_root"),
+            self.handler._span_manager.get("wfA_comp"),
+        )
+
+        # 会话 B 在同一 handler 上启动另一个 workflow_id
+        await self.handler.on_call_start(
+            invoke_id="wfB_root",
+            metadata={"workflow_id": "wfB", "workflow_name": "Workflow B"},
+            session_id="sess-b",
+        )
+
+        # B 自己的 span 正常创建并占住根槽位
+        assert self.handler._span_manager.get("wfB_root") is not None
+        assert self.handler._layer_root_spans[""].invoke_id == "wfB_root"
+        # A 的 span 既没被结束，也没被摘掉
+        assert self.handler._span_manager.get("wfA_root") is session_a[0]
+        assert self.handler._span_manager.get("wfA_comp") is session_a[1]
+        assert all(state.span.is_recording() for state in session_a)
+        assert not _EXPORTER.get_finished_spans()
+
+        # A 按原路径收尾：OK + outputs
+        await self.handler.on_call_done(invoke_id="wfA_comp", outputs={"answer": "comp-out"})
+        await self.handler.on_call_done(invoke_id="wfA_root", outputs={"answer": "root-out"})
+
+        finished = _EXPORTER.get_finished_spans()
+        assert {s.attributes[OJ_INVOKE_ID] for s in finished} == {"wfA_root", "wfA_comp"}
+        outputs = {s.attributes[OJ_INVOKE_ID]: s.attributes[OJ_WORKFLOW_OUTPUTS] for s in finished}
+        assert "root-out" in outputs["wfA_root"]
+        assert "comp-out" in outputs["wfA_comp"]
+        for s in finished:
+            assert s.status.status_code == trace.StatusCode.OK
+            assert s.attributes[OJ_STATUS] == NodeStatus.FINISH.value
+            assert "oj.span.dropped" not in [e.name for e in s.events]
+        # B 的 span 仍在途
+        assert self.handler._span_manager.invoke_ids() == ["wfB_root"]
+        assert self.handler._span_manager.get("wfB_root").span.is_recording()
+
+    async def test_same_session_switch_ends_only_its_own_previous_run(self):
+        """同一会话切换 workflow_id 仍要结束并摘掉自己的旧执行，且不波及别的会话。"""
+        # 会话 A 的执行在途
+        await self.handler.on_call_start(
+            invoke_id="wfA_root",
+            metadata={"workflow_id": "wfA", "workflow_name": "Workflow A"},
+            session_id="sess-a",
+        )
+        session_a_root = self.handler._span_manager.get("wfA_root")
+
+        # 会话 S 先跑 wf1
+        await self.handler.on_call_start(
+            invoke_id="wf1_root",
+            metadata={"workflow_id": "wf1", "workflow_name": "Workflow 1"},
+            session_id="sess-s",
+        )
+        await self.handler.on_call_start(
+            invoke_id="wf1_comp",
+            metadata={
+                "workflow_id": "wf1",
+                "component_id": "node_a",
+                "component_type": "llm",
+                "component_name": "llm-node",
+            },
+            parent_node_id="wf1_root",
+            session_id="sess-s",
+        )
+        # 会话 S 再启动 wf2：wf1 这次执行被弃用，残留 span 要结束并从 manager 摘掉
+        await self.handler.on_call_start(
+            invoke_id="wf2_root",
+            metadata={"workflow_id": "wf2", "workflow_name": "Workflow 2"},
+            session_id="sess-s",
+        )
+
+        assert set(self.handler._span_manager.invoke_ids()) == {"wfA_root", "wf2_root"}
+        assert self.handler._span_manager.get("wfA_root") is session_a_root
+        assert session_a_root.span.is_recording()
+
+        finished = _EXPORTER.get_finished_spans()
+        assert {s.attributes[OJ_INVOKE_ID] for s in finished} == {"wf1_root", "wf1_comp"}
+        for s in finished:
+            dropped = [e for e in s.events if e.name == "oj.span.dropped"]
+            # root 同时挂在 "" 和 invoke_id 两个 key 下，会打两次标记
+            assert dropped
+            assert {e.attributes["reason"] for e in dropped} == {"different workflow_id"}
+
+    @pytest.mark.parametrize("rebind", ["set_trace_id", "set_session_id"])
+    async def test_rebind_cleanup_spares_other_session_manager_spans(self, rebind):
+        """无 live map span 时的重绑清理不得误伤别的会话仍在 manager 中的在途 span。"""
+        # 会话 A 在途；会话 B 的根把 A 的节点映射挤出去，A 的 span 只留在 manager 里
+        await self.handler.on_call_start(
+            invoke_id="wfA_root",
+            metadata={"workflow_id": "wfA", "workflow_name": "Workflow A"},
+            session_id="sess-a",
+        )
+        await self.handler.on_call_start(
+            invoke_id="wfB_root",
+            metadata={"workflow_id": "wfB", "workflow_name": "Workflow B"},
+            session_id="sess-b",
+        )
+        await self.handler.on_call_done(invoke_id="wfB_root", outputs={})
+        assert not self.handler._has_live_spans()
+        session_a_root = self.handler._span_manager.get("wfA_root")
+        assert session_a_root.span.is_recording()
+
+        getattr(self.handler, rebind)("another-tracer-binding")
+
+        assert self.handler._span_manager.get("wfA_root") is session_a_root
+        assert session_a_root.span.is_recording()
+        await self.handler.on_call_done(invoke_id="wfA_root", outputs={"answer": "done"})
+        (span_a,) = [
+            s for s in _EXPORTER.get_finished_spans()
+            if s.attributes[OJ_INVOKE_ID] == "wfA_root"
+        ]
+        assert span_a.status.status_code == trace.StatusCode.OK
+        assert OJ_WORKFLOW_OUTPUTS in span_a.attributes
+
+    async def test_drop_workflow_spans_spares_other_session_manager_spans(self):
+        """drop_workflow_spans 只强关当前跟踪的映射，不碰别的会话留在 manager 里的在途 span。"""
+        await self.handler.on_call_start(
+            invoke_id="wfA_root",
+            metadata={"workflow_id": "wfA", "workflow_name": "Workflow A"},
+            session_id="sess-a",
+        )
+        await self.handler.on_call_start(
+            invoke_id="wfB_root",
+            metadata={"workflow_id": "wfB", "workflow_name": "Workflow B"},
+            session_id="sess-b",
+        )
+        session_a_root = self.handler._span_manager.get("wfA_root")
+
+        self.handler.drop_workflow_spans()
+
+        dropped = _EXPORTER.get_finished_spans()
+        assert [s.attributes[OJ_INVOKE_ID] for s in dropped] == ["wfB_root"]
+        assert "oj.span.dropped" in [e.name for e in dropped[0].events]
+        assert self.handler._layer_root_spans == {}
+        assert self.handler._component_spans == {}
+        assert self.handler._span_manager.get("wfA_root") is session_a_root
+        assert session_a_root.span.is_recording()
 
 
 class TestSessionRebindDuringLiveRun:

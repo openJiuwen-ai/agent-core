@@ -1232,17 +1232,22 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
             self._cleanup_stale_spans()
         super().set_session_id(session_id)
 
-    def _release_unfinished_spans(self, reason: str) -> None:
-        """End every unfinished workflow span and drop the handler's copies.
+    def _release_unfinished_spans(self, reason: str, owner: tuple[str | None, str | None]) -> None:
+        """End the unfinished spans of one execution and drop the handler's copies.
 
-        Switching to a new workflow_id used to only clear ``_layer_root_spans``
-        and ``_component_spans``. The same states stayed in ``_span_manager``
+        ``owner`` is the ``(workflow_id, session_id)`` pair of the superseded
+        execution, the same key on_call_cancel uses. Switching to a new
+        workflow_id used to only clear ``_layer_root_spans`` and
+        ``_component_spans``. The same states stayed in ``_span_manager``
         still recording, so memory grew with every interrupted execution and
-        later cleanup could not see those orphans.
+        later cleanup could not see those orphans. Spans of other sessions
+        in flight on this global handler are left alone.
         """
         try:
             tracked = list(self._layer_root_spans.values()) + list(self._component_spans.values())
             for state in tracked:
+                if (state.workflow_id, state.session_id) != owner:
+                    continue
                 try:
                     if state.span.is_recording():
                         state.span.add_event(
@@ -1253,33 +1258,49 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
                     session_logger.warning(
                         "otel workflow handler: mark dropped event failed: %s", exc
                     )
-            self._cleanup_stale_spans()
+            self._cleanup_stale_spans(owner=owner)
         except Exception as exc:
             session_logger.warning("otel workflow handler: release unfinished spans failed: %s", exc)
 
-    def _cleanup_stale_spans(self) -> None:
-        for state in list(self._layer_root_spans.values()):
+    def _cleanup_stale_spans(self, *, owner: tuple[str | None, str | None] | None = None) -> None:
+        """End tracked spans and drop them from the node maps and the manager.
+
+        ``owner`` is a ``(workflow_id, session_id)`` pair. With it, only the
+        spans of that execution are touched, in the node maps and in
+        ``_span_manager`` alike, so a superseded run is fully released.
+        Without it only the node maps are cleaned, as before. Manager-only
+        states are left alone: they belong to other runs, which may still be
+        in flight on this global handler.
+        """
+        for key, state in list(self._layer_root_spans.items()):
+            if owner is not None and (state.workflow_id, state.session_id) != owner:
+                continue
             try:
                 state.span.end()
                 self._span_manager.pop(state.invoke_id)
                 self._detach_state(state)
             except Exception as exc:
                 session_logger.warning("otel workflow handler: cleanup layer root span failed: %s", exc)
-        for state in list(self._component_spans.values()):
+            self._layer_root_spans.pop(key, None)
+        for key, state in list(self._component_spans.items()):
+            if owner is not None and (state.workflow_id, state.session_id) != owner:
+                continue
             try:
                 state.span.end()
                 self._span_manager.pop(state.invoke_id)
                 self._detach_state(state)
             except Exception as exc:
                 session_logger.warning("otel workflow handler: cleanup component span failed: %s", exc)
-        self._layer_root_spans.clear()
-        self._component_spans.clear()
-        # States removed only from the node maps (or never inserted there)
-        # would otherwise stay recording in the manager for the process lifetime.
+            self._component_spans.pop(key, None)
+        if owner is None:
+            return
+        # States removed only from the node maps would otherwise stay recording
+        # in the manager for the process lifetime. Same execution only.
         for invoke_id in list(self._span_manager.invoke_ids()):
-            state = self._span_manager.pop(invoke_id)
-            if state is None:
+            state = self._span_manager.get(invoke_id)
+            if state is None or (state.workflow_id, state.session_id) != owner:
                 continue
+            self._span_manager.pop(invoke_id)
             try:
                 if state.span.is_recording():
                     state.span.end()
@@ -1290,6 +1311,20 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
                     invoke_id,
                     exc,
                 )
+
+    def _vacate_node_maps(self, owner: tuple[str | None, str | None]) -> None:
+        """Drop the node-map entries of one execution without ending its spans.
+
+        The node maps are keyed by node id and cannot hold two executions
+        under the same key, so the run being replaced gives up its slots when
+        another session's root takes over. Its states stay in
+        ``_span_manager`` and keep recording until their own end events
+        arrive.
+        """
+        for mapping in (self._layer_root_spans, self._component_spans):
+            for key, state in list(mapping.items()):
+                if (state.workflow_id, state.session_id) == owner:
+                    mapping.pop(key, None)
 
     def drop_workflow_spans(self) -> None:
         """Best-effort close of tracked workflow spans whose end never arrived.
@@ -1342,6 +1377,7 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
         self,
         parent_node_id: str,
         metadata: dict | None,
+        session_id: str | None = None,
     ) -> otel_context.Context | None:
         is_workflow_root = metadata and "workflow_id" in metadata and "component_id" not in metadata
 
@@ -1356,7 +1392,16 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
             # Isolate different workflows: clean stale context from another workflow
             current_workflow_id = metadata.get("workflow_id") if metadata else None
             if current_workflow_id and existing_root.workflow_id != current_workflow_id:
-                self._release_unfinished_spans(reason="different workflow_id")
+                owner = (existing_root.workflow_id, existing_root.session_id)
+                if session_id == existing_root.session_id:
+                    # Same execution context moving to another workflow: the
+                    # previous run is superseded, end its leftover spans.
+                    self._release_unfinished_spans(reason="different workflow_id", owner=owner)
+                else:
+                    # Another session's run is still in flight on this global
+                    # handler. Only vacate its node-map entries; its spans keep
+                    # recording in _span_manager until their own end events.
+                    self._vacate_node_maps(owner)
                 return None
             else:
                 # This is a sub-workflow triggered in a new conversation round
@@ -1514,7 +1559,7 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
         passes the stashed first-chunk timestamp to reproduce the pre-deferral
         [begin, done] window.
         """
-        parent_ctx = self._resolve_parent_context(parent_node_id, metadata)
+        parent_ctx = self._resolve_parent_context(parent_node_id, metadata, session_id)
 
         if metadata is None:
             metadata = {}
