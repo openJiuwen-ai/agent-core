@@ -98,11 +98,7 @@ class SafeRotatingFileHandler(RotatingFileHandler):
 
         super().__init__(filename, *args, **kwargs)
         self.backup_file_pattern = backup_file_pattern or "{baseFilename}.{index}"
-        # Rollover throttle: when the backup copy keeps failing (ENOSPC, file
-        # lock), the active file is never truncated and stdlib
-        # RotatingFileHandler.emit would re-run doRollover for every record
-        # (O(file) copy attempt per log line). Skip rollover attempts until
-        # the active file has grown past this size again; reset on success.
+        # If rollover leaves the active file oversized, retry after it doubles.
         self._rollover_failed_size: Optional[int] = None
 
         # Set log file permissions
@@ -125,7 +121,7 @@ class SafeRotatingFileHandler(RotatingFileHandler):
         Uses copy + truncate for the active log to handle Windows file locks (WinError 32).
         Backup file permissions are set during rotation for security.
         """
-        # Throttle repeated attempts while the backup copy keeps failing:
+        # Throttle repeated attempts while a failed rollover leaves the file oversized:
         # stdlib emit() calls doRollover for every record once the active
         # file stays over maxBytes (it is no longer truncated on failure),
         # which would turn each log line into a full copy attempt.
@@ -137,7 +133,7 @@ class SafeRotatingFileHandler(RotatingFileHandler):
             if current_size is not None and current_size <= self._rollover_failed_size * 2:
                 # The active file has not grown enough to justify another
                 # attempt; keep appending and reopen the stream.
-                if not self.delay:
+                if self.stream is None and not self.delay:
                     self.stream = self._open()
                 return
             self._rollover_failed_size = None
@@ -210,14 +206,14 @@ class SafeRotatingFileHandler(RotatingFileHandler):
                     except OSError:  # Truncate failed, continue
                         pass
 
-            # Record the failure so the next doRollover (which stdlib emit()
-            # re-triggers on every record while the file stays over maxBytes)
-            # is throttled until the active file grows past the recorded size.
-            if not copied:
+            # Either copying or truncating can leave the active file oversized.
+            if self.maxBytes > 0:
                 try:
-                    self._rollover_failed_size = os.path.getsize(self.baseFilename)
+                    active_size = os.path.getsize(self.baseFilename)
                 except OSError:
-                    self._rollover_failed_size = None
+                    active_size = 0
+                if active_size >= self.maxBytes:
+                    self._rollover_failed_size = active_size
 
         # Reopen stream
         if not self.delay:

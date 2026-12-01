@@ -8,6 +8,7 @@ that segment (e.g. ENOSPC while copying).
 
 import logging
 import os
+import shutil
 from unittest.mock import patch
 
 import pytest
@@ -106,7 +107,7 @@ class TestRolloverRetryThrottle:
         handler = _make_handler(log_file)
         try:
             with open(log_file, "a", encoding="utf-8") as f:
-                f.write("x" * 100)
+                f.write("x" * handler.maxBytes)
 
             with patch("shutil.copy2", side_effect=OSError(28, "No space left on device")) as mock_copy:
                 handler.doRollover()
@@ -118,7 +119,7 @@ class TestRolloverRetryThrottle:
                 )
                 # Growing past the recorded failure size re-arms the attempt.
                 with open(log_file, "a", encoding="utf-8") as f:
-                    f.write("y" * 500)
+                    f.write("y" * (handler.maxBytes + 1))
                 handler.doRollover()
                 assert mock_copy.call_count == first_calls + 1
         finally:
@@ -128,7 +129,7 @@ class TestRolloverRetryThrottle:
         handler = _make_handler(log_file)
         try:
             with open(log_file, "a", encoding="utf-8") as f:
-                f.write("x" * 100)
+                f.write("x" * handler.maxBytes)
 
             with patch("shutil.copy2", side_effect=OSError(28, "No space left on device")):
                 handler.doRollover()
@@ -137,11 +138,38 @@ class TestRolloverRetryThrottle:
             # Growing past 2x the failed size re-arms the attempt; the copy
             # now succeeds and the throttle state must reset.
             with open(log_file, "a", encoding="utf-8") as f:
-                f.write("y" * 300)
+                f.write("y" * (handler.maxBytes + 1))
             handler.doRollover()
             assert handler._rollover_failed_size is None
 
             with open(log_file, "r", encoding="utf-8") as f:
                 assert f.read() == ""
+        finally:
+            handler.close()
+
+    def test_truncation_failure_after_successful_copy_is_throttled(self, log_file):
+        handler = _make_handler(log_file)
+        payload = "x" * handler.maxBytes
+        record = logging.LogRecord("rollover_test", logging.INFO, __file__, 0, "still logging", (), None)
+        try:
+            with open(log_file, "a", encoding="utf-8") as active:
+                active.write(payload)
+            with (
+                patch("shutil.copy2", wraps=shutil.copy2) as copy,
+                patch(
+                    "openjiuwen.core.common.logging.default.default_impl.open",
+                    side_effect=OSError(13, "Active log is locked"),
+                    create=True,
+                ),
+            ):
+                handler.doRollover()
+                handler.emit(record)
+                handler.emit(record)
+
+            assert copy.call_count == 1
+            with open(log_file, encoding="utf-8") as active:
+                assert active.read() == payload + "still logging\nstill logging\n"
+            with open(log_file + ".1", encoding="utf-8") as backup:
+                assert backup.read() == payload
         finally:
             handler.close()
