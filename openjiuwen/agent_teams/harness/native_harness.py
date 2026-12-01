@@ -611,16 +611,17 @@ class NativeHarness(DeepAgent):
             Runner.resource_mgr.remove_sys_operation(sys_op.id)
 
     async def close_team_memory(self) -> None:
-        """Drain this responder's memory rails and return their runtime leases.
+        """Retire this responder's Rails; background cleanup returns their leases.
 
         Also used before replacing a terminated native; unlike dispose, this
         preserves sys_operation and other resources reused by the next cycle.
+        Pending memory writes never delay this caller or the next native.
         """
         from openjiuwen.harness.rails.memory.jiuwen_team_memory_rail import JiuwenTeamMemoryRail
 
         for rail in self.find_rails_by_type((JiuwenTeamMemoryRail,)):
             try:
-                await rail.aclose()
+                rail.close_in_background()
             except Exception:
                 logger.exception("[NativeHarness] closing team memory failed")
 

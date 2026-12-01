@@ -774,15 +774,39 @@ async def test_start_subscription_failure_leaves_pending_buffer_for_retry():
 
 
 @pytest.mark.asyncio
-async def test_jiuwen_writes_drain_before_session_release():
+@pytest.mark.level0
+@pytest.mark.parametrize("operation", ["pause", "stop"])
+@pytest.mark.parametrize("role", [TeamRole.LEADER, TeamRole.TEAMMATE])
+async def test_jiuwen_pending_write_does_not_delay_session_release(operation, role):
+    from openjiuwen.harness.rails import JiuwenTeamMemoryRail
+    from tests.unit_tests.harness.rails.test_jiuwen_memory_rail import MockAgent, MockMemoryProvider
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def write(*_args, **_kwargs):
+        started.set()
+        await release.wait()
+
+    provider = MockMemoryProvider()
+    provider.sync_turn = AsyncMock(side_effect=write)
+    provider.shutdown = AsyncMock()
+    rail = JiuwenTeamMemoryRail(provider)
+    rail.init(MockAgent())
+    rail._submit_sources([{"id": "turn", "role": "user", "text": "remember"}])
     host = _make_kernel_host()
-    events = []
-    rail = SimpleNamespace(drain=AsyncMock(side_effect=lambda: events.append("drain")))
+    host.role = role
     host.resources.harness.find_rails = MagicMock(return_value=[rail])
-    host.session_manager.release_session.side_effect = lambda: events.append("release")
+    host.resources.harness.dispose.side_effect = rail.close_in_background
     kernel = CoordinationKernel(host)
     kernel._lifecycle_state = "running"
-    await kernel.pause()
-    await kernel.stop()
-    rail.drain.assert_awaited_once()
-    assert events[0] == "drain" and "release" in events
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(getattr(kernel, operation)(), 2)
+        host.session_manager.release_session.assert_called_once()
+        provider.shutdown.assert_not_awaited()
+        assert rail._writes
+    finally:
+        release.set()
+        await asyncio.wait_for(rail.aclose(), 2)
+    provider.sync_turn.assert_awaited_once()
+    provider.shutdown.assert_awaited_once()
