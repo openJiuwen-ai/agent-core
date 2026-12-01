@@ -969,10 +969,13 @@ class TestCancelAllTasks:
         assert task2.status == "cancelled"
         assert task3.status == "cancelled"
 
-        # Verify broadcast message was sent
-        messages = await db.message.get_team_messages(team_name="test_team", broadcast=True)
-        assert len(messages) == 1
-        assert "All tasks (3) have been cancelled" in messages[0].content
+        # No team-wide broadcast: targeted TASK_CANCELLED events already
+        # notify assignees. A broadcast would be persisted for every roster
+        # member and deadlock completion when some have no runtime.
+        messages = await db.message.get_team_messages(
+            team_name="test_team", broadcast=True
+        )
+        assert messages == []
 
     @pytest.mark.asyncio
     @pytest.mark.level1
@@ -1196,6 +1199,107 @@ async def test_is_team_completed_blocks_on_unread_broadcast(agent_team, db):
     await agent_team.message_manager.broadcast_message(content="announce")
 
     assert await agent_team.is_team_completed() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_has_blocking_unread_ignores_unstarted_direct(agent_team, db):
+    """an unread direct message to an UNSTARTED member has no
+    consumer and must not block completion."""
+    await _seed_member(db, "leader1", MemberStatus.READY.value)
+    await _seed_member(db, "member1", MemberStatus.UNSTARTED.value)
+    await _drain_one_task(agent_team)
+    await agent_team.message_manager.send_message(
+        content="cancel notice", to_member_name="member1"
+    )
+
+    assert await agent_team.message_manager.has_unread_messages() is True
+    assert (
+            await agent_team.message_manager.has_blocking_unread_messages() is False
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_has_blocking_unread_ignores_unstarted_broadcast(agent_team, db):
+    """a broadcast unread by only UNSTARTED members is not blocking."""
+    await _seed_member(db, "leader1", MemberStatus.READY.value)
+    await _seed_member(db, "member1", MemberStatus.UNSTARTED.value)
+    await _drain_one_task(agent_team)
+    await agent_team.message_manager.broadcast_message(content="announce")
+
+    assert await agent_team.message_manager.has_unread_messages() is True
+    assert (
+            await agent_team.message_manager.has_blocking_unread_messages() is False
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_has_blocking_unread_blocks_ready_broadcast(agent_team, db):
+    """A broadcast unread by a reachable READY member still blocks."""
+    await _seed_member(db, "leader1", MemberStatus.READY.value)
+    await _seed_member(db, "member1", MemberStatus.READY.value)
+    await _drain_one_task(agent_team)
+    await agent_team.message_manager.broadcast_message(content="announce")
+
+    assert await agent_team.message_manager.has_unread_messages() is True
+    assert (
+            await agent_team.message_manager.has_blocking_unread_messages() is True
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_has_blocking_unread_ignores_missing_direct_recipient(
+        agent_team, db
+):
+    """A direct message whose recipient row does not exist has no reader."""
+    await _seed_member(db, "leader1", MemberStatus.READY.value)
+    await _drain_one_task(agent_team)
+    await agent_team.message_manager.send_message(
+        content="orphan", to_member_name="ghost"
+    )
+
+    assert await agent_team.message_manager.has_unread_messages() is True
+    assert (
+            await agent_team.message_manager.has_blocking_unread_messages() is False
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_is_team_completed_ignores_unread_to_unstarted_members(
+        agent_team, db
+):
+    """regression: cancel-all broadcast consumed only by the two
+    started members must not keep the team incomplete.
+
+    This is the production shape: leader + 6 roster members, only route and
+    weather spawned; budget/visa/safety/insurance stay UNSTARTED. The
+    broadcast has no watermark for the four unstarted members.
+    """
+    await _seed_member(db, "leader1", MemberStatus.READY.value)
+    await _seed_member(db, "route", MemberStatus.READY.value)
+    await _seed_member(db, "weather", MemberStatus.READY.value)
+    for name in ("budget", "visa", "safety", "insurance"):
+        await _seed_member(db, name, MemberStatus.UNSTARTED.value)
+    await _drain_one_task(agent_team)
+
+    message_id = await agent_team.message_manager.broadcast_message(
+        content="All tasks (3) have been cancelled by team leader."
+    )
+    assert message_id is not None
+    await agent_team.message_manager.mark_message_read(message_id, "route")
+    await agent_team.message_manager.mark_message_read(message_id, "weather")
+
+    # Strict unread still sees the four unstarted members...
+    assert await agent_team.message_manager.has_unread_messages() is True
+    # ...but completion is no longer blocked by them.
+    snapshot = await agent_team.is_team_completed()
+    assert snapshot is not None
+    assert snapshot.member_count == 7
+    assert snapshot.task_count == 1
 
 
 @pytest.mark.asyncio

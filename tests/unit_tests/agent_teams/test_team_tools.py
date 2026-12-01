@@ -2358,8 +2358,8 @@ class TestMappedToolOutput:
 
     @pytest.mark.asyncio
     @pytest.mark.level1
-    async def test_broadcast_recipient_count_excludes_shutdown_members(self, t):
-        """广播接收人数与 _send 的"不可达不投递"口径一致：SHUTDOWN 不计入。"""
+    async def test_broadcast_audience_reports_reachable_and_unstarted(self, t):
+        """广播受众与 _send 的"不可达不投递"口径一致，并单列未启动人数。"""
         from types import SimpleNamespace as _NS
 
         class _Team:
@@ -2368,11 +2368,47 @@ class TestMappedToolOutput:
                     _NS(status=MemberStatus.READY.value),
                     _NS(status=MemberStatus.SHUTDOWN.value),
                     _NS(status=MemberStatus.BUSY.value),
+                    _NS(status=MemberStatus.UNSTARTED.value),
                 ]
 
         tool = SendMessageTool(AsyncMock(), t, team=_Team())
 
-        assert await tool._broadcast_recipient_count() == 2
+        audience = await tool._broadcast_audience()
+        assert audience is not None
+        assert audience.roster_count == 4
+        # SHUTDOWN is the only unreachable status; UNSTARTED stays reachable
+        # (it reads the stored row when a real assignment starts it).
+        assert audience.reachable_count == 3
+        assert audience.unstarted_count == 1
+
+    @pytest.mark.level1
+    def test_send_message_map_result_broadcast_explains_unstarted(self, agent_team, t):
+        """Zero branches distinguish empty vs all-shutdown rosters; a non-zero
+        count with unstarted members must say the broadcast does not launch."""
+        tool = SendMessageTool(agent_team.message_manager, t)
+
+        empty = ToolOutput(
+            success=True,
+            data={"type": "broadcast", "from": "leader", "recipient_count": 0,
+                  "roster_count": 0, "unstarted_count": 0},
+        )
+        assert "roster is empty" in tool.map_result(empty)
+
+        all_shutdown = ToolOutput(
+            success=True,
+            data={"type": "broadcast", "from": "leader", "recipient_count": 0,
+                  "roster_count": 2, "unstarted_count": 0},
+        )
+        assert "no reachable members remain" in tool.map_result(all_shutdown)
+
+        with_unstarted = ToolOutput(
+            success=True,
+            data={"type": "broadcast", "from": "leader", "recipient_count": 3,
+                  "roster_count": 3, "unstarted_count": 2},
+        )
+        text = tool.map_result(with_unstarted)
+        assert "2 are not started" in text
+        assert "does NOT launch members" in text
 
     @pytest.mark.level1
     def test_default_map_result_json(self, agent_team, t):

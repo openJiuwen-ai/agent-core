@@ -40,12 +40,12 @@ class TeamMessageManager:
     """
 
     def __init__(
-        self,
-        team_name: str,
-        member_name: str,
-        db: TeamDatabase,
-        messager: Messager,
-        member_reviver=None,
+            self,
+            team_name: str,
+            member_name: str,
+            db: TeamDatabase,
+            messager: Messager,
+            member_reviver=None,
     ):
         """Initialize team messaging manager
 
@@ -66,12 +66,12 @@ class TeamMessageManager:
         self._member_reviver = member_reviver
 
     async def send_message(
-        self,
-        content: str,
-        to_member_name: str,
-        from_member_name: str | None = None,
-        protocol: str = "plain",
-        meta: dict | None = None,
+            self,
+            content: str,
+            to_member_name: str,
+            from_member_name: str | None = None,
+            protocol: str = "plain",
+            meta: dict | None = None,
     ) -> Optional[str]:
         """Send a point-to-point message.
 
@@ -149,9 +149,9 @@ class TeamMessageManager:
             team_logger.error("Member revive hook failed for {}: {}", member_name, e)
 
     async def broadcast_message(
-        self,
-        content: str,
-        from_member_name: str | None = None,
+            self,
+            content: str,
+            from_member_name: str | None = None,
     ) -> Optional[str]:
         """Send a broadcast message.
 
@@ -194,11 +194,11 @@ class TeamMessageManager:
         return message_id
 
     async def multicast_message(
-        self,
-        content: str,
-        to_member_names: List[str],
-        from_member_name: str | None = None,
-        protocol: str = "plain",
+            self,
+            content: str,
+            to_member_names: List[str],
+            from_member_name: str | None = None,
+            protocol: str = "plain",
     ) -> List[str]:
         """Send identical content to several members as N point-to-point messages.
 
@@ -258,10 +258,10 @@ class TeamMessageManager:
         return [message_id for message_id, _ in pairs]
 
     async def get_messages(
-        self,
-        to_member_name: str,
-        unread_only: bool = False,
-        from_member_name: Optional[str] = None,
+            self,
+            to_member_name: str,
+            unread_only: bool = False,
+            from_member_name: Optional[str] = None,
     ) -> List[TeamMessageBase]:
         """Get direct (point-to-point) messages for a member
 
@@ -291,10 +291,10 @@ class TeamMessageManager:
         )
 
     async def get_broadcast_messages(
-        self,
-        member_name: str,
-        unread_only: bool = False,
-        from_member_name: Optional[str] = None,
+            self,
+            member_name: str,
+            unread_only: bool = False,
+            from_member_name: Optional[str] = None,
     ) -> List[TeamMessageBase]:
         """Get broadcast messages for a member, with read status
 
@@ -335,7 +335,7 @@ class TeamMessageManager:
         return await self.db.message.get_team_messages(team_name=team_name)
 
     async def latest_timestamps_by_sender(
-        self, *, since_timestamp: int = 0
+            self, *, since_timestamp: int = 0
     ) -> dict[str, tuple[int, int]]:
         """Per-sender (latest message timestamp, message count) in this team.
 
@@ -361,6 +361,23 @@ class TeamMessageManager:
             intended reader.
         """
         return await self.db.message.has_unread_messages(self.team_name, include_broadcast=include_broadcast)
+
+    async def has_blocking_unread_messages(self, *, include_broadcast: bool = True) -> bool:
+        """Whether any unread message has a reachable consumer.
+
+        Completion uses this variant: unread rows addressed to members with
+        no runtime (SHUTDOWN / UNSTARTED / STOPPED) must not block team
+        completion forever. See ``MessageDao.has_blocking_unread_messages``.
+
+        Args:
+            include_broadcast: When False, only direct messages count.
+
+        Returns:
+            True if at least one unread message has a reachable recipient.
+        """
+        return await self.db.message.has_blocking_unread_messages(
+            self.team_name, include_broadcast=include_broadcast
+        )
 
     async def mark_message_read(self, message_id: str, member_name: str) -> bool:
         """Mark a message as read by a member
