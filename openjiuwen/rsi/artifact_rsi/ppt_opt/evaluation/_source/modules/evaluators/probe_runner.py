@@ -12,7 +12,7 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.blueprint import DeckBlueprint
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.common import (
@@ -131,6 +131,7 @@ class ProbeRunner:
         prompt_variant: str = "",
         selected_check_ids: list[str] | None = None,
         fresh_system_prompt_suffix: str = "",
+        on_triaged: Callable[[list[Issue]], None] | None = None,
     ) -> list[Issue]:
         """Run a single probe and return issues.
 
@@ -182,6 +183,8 @@ class ProbeRunner:
                     source_store,
                     turn_index,
                 )
+                if on_triaged is not None:
+                    on_triaged(triaged_issues)
 
         selected_focus = self._format_selected_check_focus(
             probe_id,

@@ -14,6 +14,8 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.experiment_c
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.issue import Issue, IssueEvidence
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.issue_types import PROBE_REGISTRY
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.worker import (
+    abandon_fresh_scan,
+    commit_probe_triage,
     issues_for_probe,
     partition_probe_issues,
     validate_verdict_output,
@@ -68,6 +70,65 @@ def test_unconfirmed_triage_does_not_invent_a_verdict():
     found, triage = partition_probe_issues([checked, skipped, fresh], {"old", "missed"})
     assert [item.issue_id for item in found] == ["new"]
     assert triage == [{"issue_id": "old", "verdict": "resolved", "evidence": "还在"}]
+
+
+def test_acceptance_is_committed_before_the_fresh_scan(monkeypatch):
+    client = Mock()
+    order = []
+
+    def call_text(**kwargs):
+        order.append("fresh")
+        raise RuntimeError("bad object_refs")
+
+    client.call_text.side_effect = call_text
+    runner = ProbeRunner(client, ExperimentConfig(run_id="test", models=ModelConfig(default="model")))
+    issue = Issue(
+        issue_id="old", rubric_id="B10", issue_type="missing_data_visualization", severity="major",
+        evidence=IssueEvidence(description="Missing chart"),
+    )
+    resolved = Issue(
+        issue_id="old", rubric_id="B10", issue_type="missing_data_visualization", severity="major",
+        evidence=IssueEvidence(description="Missing chart"), status=IssueStatus.RESOLVED, last_triaged_turn=1,
+    )
+
+    def triage(*args, **kwargs):
+        order.append("triage")
+        return [resolved]
+
+    committed = {}
+
+    def on_triaged(issues):
+        order.append("commit")
+        committed["ids"] = [item.issue_id for item in issues]
+
+    monkeypatch.setattr(runner, "_triage_previous", triage)
+    monkeypatch.setattr(runner, "_build_user_content", lambda *args: "Slide evidence")
+
+    returned = runner.run_probe(
+        "B10", [1], [], previous_issues=[issue], turn_index=1, on_triaged=on_triaged,
+    )
+
+    assert order == ["triage", "commit", "fresh"]
+    assert committed["ids"] == ["old"]
+    assert [item.issue_id for item in returned] == ["old"]
+
+
+def test_failed_fresh_scan_keeps_the_committed_acceptance():
+    record = {"issues": [{"issue_id": "untrusted"}]}
+    resolved = Issue(
+        issue_id="old", rubric_id="B07", issue_type="form_misfit", severity="minor",
+        evidence=IssueEvidence(description="numbered badges"), status=IssueStatus.RESOLVED, last_triaged_turn=2,
+    )
+    commit_probe_triage(record, [resolved], {"old"})
+    try:
+        raise RuntimeError("Probe request failed or returned invalid output; not a pass")
+    except Exception as error:
+        abandon_fresh_scan(record, error)
+
+    assert record["issues"] == []
+    assert record["status"] == "error"
+    assert "not a pass" in record["reason"]
+    assert record["triage"] == [{"issue_id": "old", "verdict": "resolved", "evidence": "numbered badges"}]
 
 
 def test_verdict_payload_is_separate_from_a_fresh_probe_reply():

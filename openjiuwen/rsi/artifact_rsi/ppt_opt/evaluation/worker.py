@@ -145,6 +145,22 @@ def partition_probe_issues(issues, prior_ids):
     return fresh, triage
 
 
+def commit_probe_triage(record, issues, prior_ids):
+    """Store rechecked verdicts as soon as acceptance finishes."""
+    _, triage = partition_probe_issues(issues, prior_ids)
+    if triage:
+        record["triage"] = triage
+    return triage
+
+
+def abandon_fresh_scan(record, error):
+    """Mark the new-issue scan failed and keep acceptance already stored on the record."""
+    accepted = record.get("triage")
+    record.update(status="error", issues=[], reason=f"{type(error).__name__}: {error}")
+    if accepted:
+        record["triage"] = accepted
+
+
 class LoggedProbeClient:
     def __init__(self, api, output_dir, model):
         from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.model_client import get_client
@@ -386,6 +402,7 @@ def run(request):
                 task_suffix += _approved_coverage_prompt(approved, scope, grouped and set(scope) == blueprint_ids)
                 task_suffix += reading_prompt(selected_pages)
                 ledger = issues_for_probe(request.get("open_issues"), probe_id, definition, scope)
+                prior_ids = {item.issue_id for item in ledger}
                 with (
                     budget_scope(request.get("budget_dir")),
                     request_scope(request.get("request_limit_dir"), request.get("request_limit", 4)),
@@ -404,10 +421,12 @@ def run(request):
                         fresh_system_prompt_suffix=intent_prompt if probe_id in DEFAULT_PROBES else "",
                         previous_issues=ledger or None,
                         turn_index=int(request.get("turn_index") or 0) if ledger else 0,
+                        on_triaged=lambda triaged: commit_probe_triage(record, triaged, prior_ids),
                     )
+                commit_probe_triage(record, issues, prior_ids)
                 if not calls or calls[-1]["status"] != "completed":
                     raise invalid("Probe request failed or returned invalid output; not a pass")
-                fresh, triage = partition_probe_issues(issues, {item.issue_id for item in ledger})
+                fresh, triage = partition_probe_issues(issues, prior_ids)
                 findings = ground_findings([issue.model_dump(mode="json") for issue in fresh], selected_pages)
                 for finding in findings:
                     finding["probe_id"] = probe_id
@@ -424,7 +443,7 @@ def run(request):
                     else "",
                 )
             except Exception as error:
-                record.update(status="error", reason=f"{type(error).__name__}: {error}")
+                abandon_fresh_scan(record, error)
         record["elapsed_seconds"] = time.monotonic() - task_started
         return record, calls
 
