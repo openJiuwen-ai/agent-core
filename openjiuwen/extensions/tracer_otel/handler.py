@@ -1232,6 +1232,31 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
             self._cleanup_stale_spans()
         super().set_session_id(session_id)
 
+    def _release_unfinished_spans(self, reason: str) -> None:
+        """End every unfinished workflow span and drop the handler's copies.
+
+        Switching to a new workflow_id used to only clear ``_layer_root_spans``
+        and ``_component_spans``. The same states stayed in ``_span_manager``
+        still recording, so memory grew with every interrupted execution and
+        later cleanup could not see those orphans.
+        """
+        try:
+            tracked = list(self._layer_root_spans.values()) + list(self._component_spans.values())
+            for state in tracked:
+                try:
+                    if state.span.is_recording():
+                        state.span.add_event(
+                            "oj.span.dropped",
+                            attributes={"reason": reason},
+                        )
+                except Exception as exc:
+                    session_logger.warning(
+                        "otel workflow handler: mark dropped event failed: %s", exc
+                    )
+            self._cleanup_stale_spans()
+        except Exception as exc:
+            session_logger.warning("otel workflow handler: release unfinished spans failed: %s", exc)
+
     def _cleanup_stale_spans(self) -> None:
         for state in list(self._layer_root_spans.values()):
             try:
@@ -1249,6 +1274,22 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
                 session_logger.warning("otel workflow handler: cleanup component span failed: %s", exc)
         self._layer_root_spans.clear()
         self._component_spans.clear()
+        # States removed only from the node maps (or never inserted there)
+        # would otherwise stay recording in the manager for the process lifetime.
+        for invoke_id in list(self._span_manager.invoke_ids()):
+            state = self._span_manager.pop(invoke_id)
+            if state is None:
+                continue
+            try:
+                if state.span.is_recording():
+                    state.span.end()
+                self._detach_state(state)
+            except Exception as exc:
+                session_logger.warning(
+                    "otel workflow handler: cleanup leftover span %s failed: %s",
+                    invoke_id,
+                    exc,
+                )
 
     def drop_workflow_spans(self) -> None:
         """Best-effort close of tracked workflow spans whose end never arrived.
@@ -1315,8 +1356,7 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
             # Isolate different workflows: clean stale context from another workflow
             current_workflow_id = metadata.get("workflow_id") if metadata else None
             if current_workflow_id and existing_root.workflow_id != current_workflow_id:
-                self._layer_root_spans.clear()
-                self._component_spans.clear()
+                self._release_unfinished_spans(reason="different workflow_id")
                 return None
             else:
                 # This is a sub-workflow triggered in a new conversation round
@@ -1665,8 +1705,18 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
                 self._deferred_end_starts.pop(invoke_id)
             if (state.workflow_id, state.session_id) == owner:
                 self._finish_call(invoke_id, None, NodeStatus.INTERRUPTED, materialize_deferred=False)
+            self._finish_remaining_for_workflow(workflow_id, session_id)
         except Exception as exc:
             session_logger.warning("otel workflow handler: on_call_cancel failed: %s", exc)
+
+    def _finish_remaining_for_workflow(self, workflow_id: str, session_id: str) -> None:
+        """Close leftover spans of a cancelled workflow execution."""
+        for leftover_id in list(self._span_manager.invoke_ids()):
+            leftover = self._span_manager.get(leftover_id)
+            if leftover is None:
+                continue
+            if (leftover.workflow_id, leftover.session_id) == (workflow_id, session_id):
+                self._finish_call(leftover_id, None, NodeStatus.INTERRUPTED, materialize_deferred=False)
 
     def _finish_call(
         self, invoke_id: str, outputs: Any, status: NodeStatus, *, materialize_deferred: bool = True,

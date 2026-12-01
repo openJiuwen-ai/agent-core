@@ -132,6 +132,12 @@ class OtelWorkflowSpanManager:
     def get(self, invoke_id: str) -> OtelSpanState | None:
         return self._spans.get(invoke_id)
 
+    def invoke_ids(self) -> list[str]:
+        return list(self._spans.keys())
+
+    def __len__(self) -> int:
+        return len(self._spans)
+
     # --- Incremental data buffers ---
 
     def append_on_invoke_data(self, invoke_id: str, data: dict) -> None:

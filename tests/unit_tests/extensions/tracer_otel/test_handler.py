@@ -1789,6 +1789,102 @@ class TestWorkflowIsolation:
         finished = _EXPORTER.get_finished_spans()
         assert len(finished) == 2
 
+    async def test_interrupted_workflow_switch_ends_orphan_spans(self):
+        """A new workflow_id must end the previous run, including span_manager copies.
+
+        Clearing only the node maps used to leave recording spans in
+        ``_span_manager``. Consecutive interrupted workflows then leaked
+        linearly with each new workflow_id.
+        """
+        await self.handler.on_call_start(
+            invoke_id="wf1_root",
+            metadata={"workflow_id": "wf1", "workflow_name": "Workflow 1"},
+        )
+        await self.handler.on_call_start(
+            invoke_id="wf1_comp",
+            metadata={
+                "workflow_id": "wf1",
+                "component_id": "node_a",
+                "component_type": "llm",
+                "component_name": "llm-node",
+            },
+            parent_node_id="wf1_root",
+        )
+        assert len(self.handler._span_manager) == 2
+        assert all(
+            state.span.is_recording()
+            for state in (
+                self.handler._span_manager.get("wf1_root"),
+                self.handler._span_manager.get("wf1_comp"),
+            )
+        )
+
+        await self.handler.on_call_start(
+            invoke_id="wf2_root",
+            metadata={"workflow_id": "wf2", "workflow_name": "Workflow 2"},
+        )
+
+        assert self.handler._span_manager.get("wf1_root") is None
+        assert self.handler._span_manager.get("wf1_comp") is None
+        assert len(self.handler._span_manager) == 1
+        assert self.handler._span_manager.get("wf2_root") is not None
+        assert self.handler._span_manager.get("wf2_root").span.is_recording()
+
+        finished = _EXPORTER.get_finished_spans()
+        assert len(finished) >= 2
+        # Previous run's spans must have been ended, not left recording.
+        recording_ids = [
+            invoke_id
+            for invoke_id in self.handler._span_manager.invoke_ids()
+            if self.handler._span_manager.get(invoke_id).span.is_recording()
+        ]
+        assert recording_ids == ["wf2_root"], recording_ids
+
+        await self.handler.on_call_done(invoke_id="wf2_root", outputs={})
+
+    async def test_many_interrupted_workflows_do_not_grow_span_manager(self):
+        """Switching workflow_id across many cancelled runs must not accumulate state."""
+        for i in range(20):
+            await self.handler.on_call_start(
+                invoke_id=f"wf{i}_root",
+                metadata={"workflow_id": f"wf{i}", "workflow_name": f"Workflow {i}"},
+            )
+            await self.handler.on_call_start(
+                invoke_id=f"wf{i}_comp",
+                metadata={
+                    "workflow_id": f"wf{i}",
+                    "component_id": "node_a",
+                    "component_type": "llm",
+                    "component_name": "llm-node",
+                },
+                parent_node_id=f"wf{i}_root",
+            )
+        # Only the latest execution should remain in the manager (root + component).
+        assert len(self.handler._span_manager) == 2
+        assert set(self.handler._span_manager.invoke_ids()) == {"wf19_root", "wf19_comp"}
+
+    async def test_on_call_cancel_finishes_remaining_spans_of_workflow(self):
+        await self.handler.on_call_start(
+            invoke_id="wf1_root",
+            metadata={"workflow_id": "wf1", "workflow_name": "Workflow 1"},
+            session_id="sess-1",
+        )
+        await self.handler.on_call_start(
+            invoke_id="wf1_comp",
+            metadata={
+                "workflow_id": "wf1",
+                "component_id": "node_a",
+                "component_type": "llm",
+                "component_name": "llm-node",
+            },
+            parent_node_id="wf1_root",
+            session_id="sess-1",
+        )
+        await self.handler.on_call_cancel("wf1_root", workflow_id="wf1", session_id="sess-1")
+        assert len(self.handler._span_manager) == 0
+        finished = _EXPORTER.get_finished_spans()
+        assert len(finished) >= 2
+
 
 class TestSessionRebindDuringLiveRun:
     """Foreign session/trace rebind mid-run must not wipe the live run's maps.
