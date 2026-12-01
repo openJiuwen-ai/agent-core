@@ -13,11 +13,13 @@ from types import SimpleNamespace
 
 import jsonschema
 import pytest
+from pydantic import BaseModel
 
 from openjiuwen.agent_teams.tools.structured_output_tool import (
     StructuredOutputFinishRail,
     StructuredOutputTool,
 )
+from openjiuwen.agent_teams.workflow.engine.schema import resolve_schema
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     ToolCallInputs,
@@ -61,7 +63,7 @@ def test_invoke_captures_array_fields(value, expected):
         "properties": {
             "values": {"type": "array", "items": {"type": "number"}},
             "note": {"anyOf": [{"type": "string"}, {"type": "array"}]},
-            "other": True,
+            "other": {"anyOf": [{"type": "array"}, {"type": "null"}, True]},
         },
         "required": ["values"],
     }
@@ -74,6 +76,46 @@ def test_invoke_captures_array_fields(value, expected):
     assert tool.called is True
     assert tool.captured == {"values": expected, "note": "[3]", "other": "[4]"}
     assert inputs == {"values": value, "note": "[3]", "other": "[4]"}
+
+
+class _NullableArrayOutput(BaseModel):
+    values: list[str] | None = None
+
+
+@pytest.mark.parametrize(
+    "inputs, expected",
+    [
+        ({"values": ["one"]}, {"values": ["one"]}),
+        ({"values": ' ["one"] '}, {"values": ["one"]}),
+        ({"values": "[]"}, {"values": []}),
+        ({"values": None}, {"values": None}),
+        ({}, {}),
+    ],
+)
+def test_invoke_captures_nullable_array_from_pydantic(inputs, expected):
+    schema, _ = resolve_schema(_NullableArrayOutput)
+    tool = StructuredOutputTool(schema)
+    original = inputs.copy()
+
+    out = asyncio.run(tool.invoke(inputs))
+
+    assert out.success is True
+    assert tool.called is True
+    assert tool.captured == expected
+    assert inputs == original
+
+
+def test_invoke_validates_decoded_nullable_array_items():
+    schema, _ = resolve_schema(_NullableArrayOutput)
+    tool = StructuredOutputTool(schema)
+
+    with pytest.raises(jsonschema.ValidationError) as error:
+        asyncio.run(tool.invoke({"values": '["one", 2]'}))
+
+    item_errors = error.value.context or [error.value]
+    assert any(list(item.absolute_path) == ["values", 1] for item in item_errors)
+    assert tool.called is False
+    assert tool.captured is None
 
 
 @pytest.mark.parametrize(
