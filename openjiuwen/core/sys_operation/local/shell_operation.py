@@ -9,7 +9,7 @@ import platform
 import re
 import shlex
 import shutil
-from typing import Optional, Dict, Any, AsyncIterator, Callable, List, Literal, Tuple
+from typing import Optional, Dict, Any, AsyncIterator, Callable, List, Literal, Mapping, Tuple
 
 import pathlib
 from openjiuwen.core.common.exception.codes import StatusCode
@@ -294,6 +294,13 @@ async def _reap_despite_cancellation(process: asyncio.subprocess.Process) -> Non
         reap.exception()  # Retrieve a failed wait so it is not reported as unhandled.
 
 
+# Host-supplied sandbox validator: (command, cwd, sandbox roots, effective environment).
+# Returning an error string denies the command; raising an exception also denies it.
+SandboxCommandValidator = Callable[
+    [str, pathlib.Path, tuple[pathlib.Path, ...], Mapping[str, str]], str | None
+]
+
+
 @operation(name="shell", mode=OperationMode.LOCAL, description="local shell operation")
 class ShellOperation(BaseShellOperation):
     """Shell operation"""
@@ -321,6 +328,11 @@ class ShellOperation(BaseShellOperation):
         "linux": lambda cmd: f"stdbuf -oL -eL /bin/sh -c {shlex.quote(cmd)}",
         "darwin": lambda cmd: f"script -q /dev/null /bin/sh -c {shlex.quote(cmd)}",
     }
+
+    # Additional fail-closed validators registered by hosts that extend the
+    # built-in sandbox checks (relative paths, variables, inline ``cd``...).
+    # They run process-wide for every sandboxed LOCAL shell invocation.
+    _sandbox_validators: tuple[SandboxCommandValidator, ...] = ()
 
     @staticmethod
     def _resolve_execution_plan(command: str, shell_type: ShellType) -> tuple[list[str] | str, bool, str]:
@@ -573,7 +585,7 @@ class ShellOperation(BaseShellOperation):
                 return _create_exec_cmd_err(error_msg="command not allowed by allowlist",
                                             data=ExecuteCmdData(command=command, cwd=str(actual_cwd)))
 
-            sandbox_err = self._check_shell_sandbox(command, actual_cwd)
+            sandbox_err = self._check_shell_sandbox_with_environment(command, actual_cwd, environment)
             if sandbox_err:
                 return _create_exec_cmd_err(
                     error_msg=f"Access denied: {sandbox_err}",
@@ -723,7 +735,7 @@ class ShellOperation(BaseShellOperation):
                     data=ExecuteCmdChunkData(chunk_index=chunk_index, exit_code=-1))
                 return
 
-            sandbox_err = self._check_shell_sandbox(command, actual_cwd)
+            sandbox_err = self._check_shell_sandbox_with_environment(command, actual_cwd, environment)
             if sandbox_err:
                 yield _create_exec_cmd_stream_err(
                     error_msg=f"Access denied: {sandbox_err}",
@@ -909,7 +921,7 @@ class ShellOperation(BaseShellOperation):
                     error_msg="command not allowed by allowlist",
                     data=ExecuteCmdBackgroundData(command=command, cwd=str(actual_cwd)))
 
-            sandbox_err = self._check_shell_sandbox(command, actual_cwd)
+            sandbox_err = self._check_shell_sandbox_with_environment(command, actual_cwd, environment)
             if sandbox_err:
                 return _create_exec_cmd_background_err(
                     error_msg=f"Access denied: {sandbox_err}",
@@ -1118,6 +1130,26 @@ class ShellOperation(BaseShellOperation):
 
     # ── sandbox helpers ───────────────────────────────────────
 
+    @classmethod
+    def register_sandbox_validator(cls, validator: SandboxCommandValidator) -> None:
+        """Register an extra fail-closed validator for sandboxed local shells.
+
+        Validators run after the built-in working-directory and absolute-path
+        checks whenever ``restrict_to_sandbox`` is active. A non-empty return
+        value denies the command; an exception also denies it (fail closed).
+        Registration is process-wide and idempotent.
+        """
+        if any(item is validator for item in cls._sandbox_validators):
+            return
+        cls._sandbox_validators = (*cls._sandbox_validators, validator)
+
+    @classmethod
+    def unregister_sandbox_validator(cls, validator: SandboxCommandValidator) -> None:
+        """Remove a previously registered sandbox validator, if present."""
+        cls._sandbox_validators = tuple(
+            item for item in cls._sandbox_validators if item is not validator
+        )
+
     @staticmethod
     def _is_within(path: pathlib.Path, root: pathlib.Path) -> bool:
         """Return True when path is equal to or nested under root."""
@@ -1193,6 +1225,49 @@ class ShellOperation(BaseShellOperation):
                     f"{[str(r) for r in roots]}"
                 )
 
+        return None
+
+    def _check_shell_sandbox_with_environment(
+            self,
+            command: str,
+            actual_cwd: pathlib.Path,
+            environment: dict[str, str | None] | None = None,
+    ) -> str | None:
+        """Run built-in sandbox checks plus host-registered validators.
+
+        The environment is resolved from the same layers as the subprocess
+        environment (host, execution scope, per-call overrides), so a
+        validator sees the values the command will observe.
+        """
+        error = self._check_shell_sandbox(command, actual_cwd)
+        if error:
+            return error
+        if not self._sandbox_validators:
+            return None
+        roots = self._get_sandbox_roots()
+        if not roots:
+            return None
+        try:
+            sandbox_environment = OperationUtils.prepare_environment(environment)
+        except Exception:  # noqa: BLE001 - analysis failures must deny, never allow
+            sys_operation_logger.warning(
+                "shell sandbox environment resolution failed; command denied",
+                event_type=LogEventType.SYS_OP_ERROR,
+                exc_info=True,
+            )
+            return "shell sandbox validation failed"
+        for validator in self._sandbox_validators:
+            try:
+                error = validator(command, actual_cwd, tuple(roots), sandbox_environment)
+            except Exception:  # noqa: BLE001 - validator failures must deny, never allow
+                sys_operation_logger.warning(
+                    "shell sandbox validator failed; command denied",
+                    event_type=LogEventType.SYS_OP_ERROR,
+                    exc_info=True,
+                )
+                return "shell sandbox validation failed"
+            if error:
+                return error
         return None
 
     def _wrap_command_with_buffering(self, command: str) -> str:
