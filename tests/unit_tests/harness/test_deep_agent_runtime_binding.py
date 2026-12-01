@@ -100,7 +100,6 @@ async def test_start_binds_session_stop_unbinds_and_failure_rolls_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     agent = DeepAgent(AgentCard(name="deep", description="test"))
-    agent._task_completion_rail = object()  # type: ignore[assignment]
     session = MagicMock()
     session.get_session_id.return_value = "runtime-start"
     session.close_stream = AsyncMock()
@@ -113,6 +112,7 @@ async def test_start_binds_session_stop_unbinds_and_failure_rolls_back(
     )
     monkeypatch.setattr(agent, "_forward_session_stream", AsyncMock())
     monkeypatch.setattr(agent, "_ensure_supervisor_running", MagicMock())
+    monkeypatch.setattr(agent, "register_rail", AsyncMock())
 
     try:
         await agent.start(session=session)
@@ -131,11 +131,11 @@ async def test_start_binds_session_stop_unbinds_and_failure_rolls_back(
         "prepare_interaction_task_loop",
         AsyncMock(return_value=(MagicMock(), MagicMock())),
     )
-    monkeypatch.setattr(
-        failing_agent,
-        "register_rail",
-        AsyncMock(side_effect=RuntimeError("start failed")),
-    )
+    async def fail_goal_registration(_rail):
+        assert runtime.get("runtime-start-failure") is failing_agent
+        raise RuntimeError("start failed")
+
+    monkeypatch.setattr(failing_agent, "register_rail", fail_goal_registration)
 
     with pytest.raises(RuntimeError, match="start failed"):
         await failing_agent.start(session=failing_session)
