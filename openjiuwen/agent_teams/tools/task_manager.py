@@ -42,9 +42,12 @@ from openjiuwen.agent_teams.schema.events import (
     TaskVerifiedEvent,
     TeamTopic,
 )
+from openjiuwen.agent_teams.message_template import build_meta
 from openjiuwen.agent_teams.schema.status import (
+    MEMBER_DEPARTED_STATUSES,
     TASK_TRANSITIONS,
     MemberMode,
+    MemberStatus,
     TaskStatus,
     is_valid_transition,
 )
@@ -147,12 +150,24 @@ class TeamTaskManager:
         # 回合级耗尽闸：由 coordination kernel 注入（leader 侧=名册，
         # 成员侧=自己的上报闸）。None = 无闸（非团队/未接线）。
         self._member_exhausted_gate = member_exhausted_gate
+        # Durable escalation channel for an autonomous review round whose
+        # reviewers all became unusable. Wired by TeamBackend after its
+        # message manager exists; None in standalone/unit constructions.
+        self._message_manager: Any = None
 
     def set_member_exhausted_gate(
             self, gate: Callable[[str], bool] | None,
     ) -> None:
         """Install the round-scoped member-exhaustion gate."""
         self._member_exhausted_gate = gate
+
+    def set_message_manager(self, message_manager: Any) -> None:
+        """Install the durable escalation channel.
+
+        Called by ``TeamBackend`` once its ``TeamMessageManager`` exists.
+        Without it an unverifiable autonomous review round is only logged.
+        """
+        self._message_manager = message_manager
 
     def _is_member_round_exhausted(self, member_name: str) -> bool:
         """Whether ``member_name`` exhausted its budget this round.
@@ -790,6 +805,11 @@ class TeamTaskManager:
             ),
             error_label=f"Task submitted-for-review event for {task.task_id}",
         )
+        # The task stays IN_REVIEW (the author did the work), but with no
+        # executable reviewer the submit event matches nobody and autonomous
+        # dispatch has no stall timer. Escalate durably so the leader can
+        # reassign the gate or cancel the task.
+        await self._escalate_unverifiable_review(task)
         return TaskOpResult.success()
 
     async def verify_task(self, task_id: str, decision: str, feedback: str = "") -> TaskOpResult:
@@ -1508,17 +1528,125 @@ class TeamTaskManager:
 
         return TaskOpResult.success()
 
+    async def _unusable_autonomous_reviewers(
+            self, reviewer_names: list[str], *, at_submit: bool = False,
+    ) -> list[str]:
+        """Reviewers that cannot execute a verdict under autonomous dispatch.
+
+        Autonomous teams have no scheduler to spawn a temporary verifier, so
+        a reviewer only works if it is a current team member whose runtime can
+        receive the submit event and call the member-side ``verify_task``.
+        The leader is excluded: its tool set omits ``verify_task``.
+
+        ``at_submit=False`` is the write-time gate: departed members
+        (``MEMBER_DEPARTED_STATUSES`` — the contract's "leader released it")
+        and the leader are rejected; UNSTARTED is allowed because the update
+        path auto-starts a newly assigned reviewer. STOPPED / ERROR stay
+        admissible here because ``status.py`` treats them as members expected
+        back (they can be revived), so a new assignment is not fatal by
+        itself.
+
+        ``at_submit=True`` is the completion-time check: the submit event is
+        transient and reaches no runtime for UNSTARTED / STOPPED / ERROR
+        members, so those are unusable by then and the leader is escalated.
+        PAUSED / RESTARTING keep receiving events and stay usable.
+        Scheduled dispatch intentionally treats reviewer entries as role
+        labels and does not use this check.
+        """
+        if not reviewer_names or self._dispatch_mode != "autonomous":
+            return []
+        roster = await self.db.member.get_member_roster(self.team_name)
+        blocked = {status.value for status in MEMBER_DEPARTED_STATUSES}
+        if at_submit:
+            blocked.update(
+                {
+                    MemberStatus.UNSTARTED.value,
+                    MemberStatus.STOPPED.value,
+                    MemberStatus.ERROR.value,
+                }
+            )
+        live = {name for name, _display, status in roster if status not in blocked}
+        leader = await self._resolve_leader_member_name()
+        return [
+            name
+            for name in reviewer_names
+            if name not in live or (leader and name == leader)
+        ]
+
+    async def _escalate_unverifiable_review(self, task: Any) -> None:
+        """Warn the leader when an autonomous review round has no verifier.
+
+        Escalation fires only when **every** reviewer is unusable; as long as
+        one live reviewer remains the normal verify path still works and a
+        cancellation warning would be wrong. The task stays ``IN_REVIEW`` (the
+        author did the work; it is not a completion failure), but without any
+        verifier nobody would ever call ``verify_task``: the submit event
+        matches no member handler and autonomous dispatch has no scheduler
+        stall timer. The message is delivered through the durable mailbox, so
+        an offline leader drains it on its next sweep.
+        """
+        reviewers = task.reviewers()
+        if not reviewers:
+            return
+        try:
+            unusable = await self._unusable_autonomous_reviewers(
+                reviewers, at_submit=True
+            )
+        except Exception:
+            # The task already entered IN_REVIEW; a roster read failure must
+            # not turn a successful submit into a tool error. Log and let the
+            # normal leader/board observation paths apply.
+            team_logger.warning(
+                "[TaskManager] reviewer roster probe failed after submit: "
+                "task_id=%s; escalation check skipped",
+                task.task_id,
+                exc_info=True,
+            )
+            return
+        if set(reviewers) - set(unusable):
+            return
+        team_logger.warning(
+            "[TaskManager] review has no executable reviewer: task_id=%s "
+            "reviewers=%s unusable=%s dispatch=%s; escalating to the leader",
+            task.task_id,
+            reviewers,
+            unusable,
+            self._dispatch_mode,
+        )
+        try:
+            leader = await self._resolve_leader_member_name()
+            if not leader or self._message_manager is None:
+                return
+            await self._message_manager.send_message(
+                content="",
+                to_member_name=leader,
+                meta=build_meta("review_unverifiable", refs={"task": task.task_id}),
+            )
+        except Exception:
+            # Fail-open: the submit already succeeded; escalation is a
+            # best-effort safety net, never a reason to raise into the author.
+            team_logger.error(
+                "[TaskManager] unverifiable-review escalation failed: "
+                "task_id=%s",
+                task.task_id,
+                exc_info=True,
+            )
+
     async def set_reviewer(self, task_id: str, reviewer_names: list[str]) -> TaskOpResult:
         """Set a task's verify-gate reviewers (Leader only).
 
-        Persists the reviewer member-name list (empty clears the gate). Caller
-        (the tool boundary) validates that reviewers are real members and none
-        is the task's author. Independent of status — reviewers may be attached
-        before or during execution; the list is consulted at completion time.
+        Persists the reviewer list (empty clears the gate). Under autonomous
+        dispatch every reviewer must be a current team member and none may be
+        the author or the leader — no scheduler exists there to spawn a
+        temporary verifier, so an unresolvable name would strand the task in
+        ``IN_REVIEW`` forever. Scheduled dispatch keeps the role-label
+        semantics (any label gets a one-shot harness). Independent of status —
+        reviewers may be attached before or during execution; the list is
+        consulted at completion time.
 
         Args:
             task_id: Task to (re)assign reviewers on.
-            reviewer_names: Reviewer member names; empty list clears reviewers.
+            reviewer_names: Reviewer names; empty list clears reviewers.
 
         Returns:
             ``TaskOpResult`` describing the outcome.
@@ -1527,12 +1655,98 @@ class TeamTaskManager:
         if not task:
             return TaskOpResult.fail(f"Task {task_id} not found")
 
+        in_review = task.status == TaskStatus.IN_REVIEW.value
+        if self._dispatch_mode == "autonomous" and in_review:
+            # Clearing the gate on an open round has no recovery path in
+            # autonomous dispatch: the scheduler warning/escalation does not
+            # exist there, so the task would sit in IN_REVIEW forever.
+            if not reviewer_names:
+                return TaskOpResult.fail(
+                    "Clearing reviewers would leave the task stuck in review; "
+                    "cancel it or assign a live member."
+                )
+
+        if reviewer_names and self._dispatch_mode == "autonomous":
+            try:
+                # A write into an already-open review round re-dispatches the
+                # submit event immediately (no future submit will run), so it
+                # must meet the stricter reachability rule used at submit.
+                unusable = await self._unusable_autonomous_reviewers(
+                    reviewer_names,
+                    at_submit=task.status == TaskStatus.IN_REVIEW.value,
+                )
+            except Exception as exc:
+                # Fail closed: writing an unverified gate risks the exact
+                # permanent-IN_REVIEW hang this check exists to prevent.
+                return TaskOpResult.fail(
+                    "Could not verify the reviewer roster for autonomous "
+                    f"dispatch ({type(exc).__name__}: {exc}); retry the update"
+                )
+            if unusable:
+                if task.status == TaskStatus.IN_REVIEW.value:
+                    remedy = (
+                        "Clearing reviewers would leave the task stuck in "
+                        "review; cancel it or assign a live member."
+                    )
+                else:
+                    remedy = (
+                        "Assign a live member, or pass [] to clear the verify "
+                        "gate."
+                    )
+                return TaskOpResult.fail(
+                    "Autonomous-dispatch reviewers must be current team members "
+                    "and cannot be the leader: "
+                    + ", ".join(repr(name) for name in unusable)
+                    + ". "
+                    + remedy
+                )
+        if task.assignee and task.assignee in reviewer_names:
+            return TaskOpResult.fail(
+                f"Reviewer {task.assignee!r} cannot review their own task"
+            )
+
         reviewer_json = json.dumps(list(reviewer_names)) if reviewer_names else None
         ok = await self.db.task.set_reviewer(task_id, reviewer_json)
         if not ok:
             return TaskOpResult.fail(f"Task {task_id} reviewer could not be set")
-        team_logger.info("Task %s reviewers set to %s", task_id, reviewer_names or "[]")
+        team_logger.info(
+            "[TaskManager] reviewers set: task_id=%s reviewers=%s",
+            task_id,
+            reviewer_names or "[]",
+        )
+
+        # A reviewer change on a task already waiting for a verdict must
+        # re-notify the (new) reviewers: the submit event fired before they
+        # were on the list. Scheduled teams have the scheduler's scan; the
+        # autonomous path has only this event.
+        if self._should_renotify_reviewers(task, reviewer_names):
+            await self._publish_task_event(
+                TaskSubmittedForReviewEvent(
+                    team_name=self.team_name,
+                    task_id=task_id,
+                    member_name=task.assignee,
+                    reviewer=list(reviewer_names),
+                ),
+                error_label=f"Task reviewer-change event for {task_id}",
+            )
         return TaskOpResult.success()
+
+    def _should_renotify_reviewers(
+            self, task: Any, reviewer_names: list[str],
+    ) -> bool:
+        """Whether a reviewer update must re-publish the submit event.
+
+        Only the autonomous path needs it: scheduled teams re-dispatch from
+        the scheduler's scan. The event is re-sent only when the task is
+        already waiting for a verdict and the reviewer list actually changed.
+        """
+        if self._dispatch_mode != "autonomous":
+            return False
+        if task.status != TaskStatus.IN_REVIEW.value:
+            return False
+        if not reviewer_names:
+            return False
+        return list(reviewer_names) != task.reviewers()
 
     async def set_max_review_rounds(self, task_id: str, max_review_rounds: int) -> TaskOpResult:
         """Set a task's review-round ceiling (Leader only, F_62).
