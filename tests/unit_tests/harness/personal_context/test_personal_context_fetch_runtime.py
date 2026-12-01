@@ -2784,7 +2784,7 @@ async def test_public_lifecycle_publishes_deduplicated_atomic_sources_without_so
         released_lease_paths = {path.relative_to(home).as_posix() for path in lease_files}
         # The run has finished. An independent maintenance pass can now remove
         # private arrangement copies, even if the collection's own budget expired.
-        await asyncio.to_thread(maintain_capacity, home, limit_bytes=100_000_000)
+        await asyncio.to_thread(maintain_capacity, home, limit_bytes=100_000_000, deadline=float("inf"))
         persistent_files = {path.relative_to(home).as_posix() for path in home.rglob("*") if path.is_file()}
         assert all(
             path.startswith(("workspace/context/", "workspace/source-meta/", "state/cursors/", "state/run-history/",

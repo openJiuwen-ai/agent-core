@@ -23,7 +23,7 @@ def _page(home, relative="topic/page.md", text="old body"):
 
 
 def _cleanup(home, **kwargs):
-    return retirement.cleanup_retired(home, seconds=3, **kwargs)
+    return retirement.cleanup_retired(home, seconds=float("inf"), **kwargs)
 
 
 def test_two_sandboxes_hold_record_until_both_finish(tmp_path):

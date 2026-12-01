@@ -4915,12 +4915,15 @@ async def test_agent_success_validates_pages_and_does_not_serialize_raw_snapshot
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     queue: asyncio.Queue[object] = asyncio.Queue(maxsize=4)
-    service = ContextPipelineService(home=tmp_path, config=_config("agent"), input_queue=queue)
+    service = ContextPipelineService(
+        home=tmp_path, config=_config("agent"), input_queue=queue, model_factory=_FakeDirectModel,
+    )
     calls: list[tuple[str, str]] = []
     route_projections: list[tuple[bool, bool]] = []
 
     async def successful_agent(*, messages: list[object], **kwargs: object) -> str:
         content = str(getattr(messages[0], "content", ""))
+        assert kwargs.pop("model_factory") is _FakeDirectModel
         assert set(kwargs) == {
             "model_client",
             "model_request",

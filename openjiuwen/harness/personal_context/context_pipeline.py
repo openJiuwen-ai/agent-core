@@ -7816,6 +7816,7 @@ class ContextPipelineService:
         home: Path,
         config: PersonalContextConfig,
         input_queue: asyncio.Queue[object],
+        model_factory: Callable[..., Model] | None = None,
         embedding_config: EmbeddingConfig | None = None,
         progress_callback: Callable[[str, str, str, int], None] | None = None,
         profile_callback: Callable[[str, str, str], None] | None = None,
@@ -7825,6 +7826,7 @@ class ContextPipelineService:
         self._home = home.expanduser().resolve()
         self._config = config
         self._input_queue = input_queue
+        self._model_factory = model_factory
         self._context_root = self._home / "workspace" / "context"
         self._source_meta_root = self._home / "workspace" / "source-meta"
         self._sandboxes_root = self._home / "workspace" / "sandboxes"
@@ -9422,6 +9424,7 @@ class ContextPipelineService:
                         report_progress(30 + min(55, turn_count * 55 // expected_turns))
 
                     output = await run_personal_context_agent(
+                        model_factory=self._model_factory,
                         model_client=self._config.model_client,
                         model_request=self._config.model_request,
                         sandbox_path=sandbox,
@@ -9581,7 +9584,8 @@ class ContextPipelineService:
         """Summarize run inputs, let Rules own structure, then describe the final tree."""
         if self._config.model_client is None or self._config.model_request is None:
             raise build_error(StatusCode.CONTEXT_PROACTIVE_CONFIG_INVALID, error_msg="model configuration is missing")
-        model = Model(model_client_config=self._config.model_client, model_config=self._config.model_request)
+        build_model = Model if self._model_factory is None else self._model_factory
+        model = build_model(model_client_config=self._config.model_client, model_config=self._config.model_request)
         context_root = sandbox / "context"
         documents = _processed_documents(processed)
         changed_ids = processed.get("changed_source_ids")

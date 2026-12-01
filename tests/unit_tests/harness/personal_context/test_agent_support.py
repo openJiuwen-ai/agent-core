@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 
@@ -1304,10 +1305,14 @@ async def test_real_inner_callback_manager_registers_named_callbacks_and_cleans_
 
     try:
         try:
-            callbacks, state = await agent_support._register_agent_callbacks(agent, tmp_path)
+            callbacks, state = await agent_support._register_agent_callbacks(agent, tmp_path, compression_model=model)
         except BaseException as exc:
             registration_error = exc
         if registration_error is None:
+            processor = RoundLevelCompressor(context_rail._user_processors[0][1])
+            bind = dict(callbacks)[AgentCallbackEvent.ON_USER_MESSAGE]
+            await bind(SimpleNamespace(context=SimpleNamespace(_processors=[processor])))
+            assert processor._get_model() is model
             for event, callback in callbacks:
                 event_name = manager._get_agent_event(event)
                 infos = Runner.callback_framework._callbacks[event_name]
@@ -1315,6 +1320,7 @@ async def test_real_inner_callback_manager_registers_named_callbacks_and_cleans_
                 registered_callbacks.append(callback)
         await agent_support._cleanup_runtime(agent, rails, None, callbacks, state)
         for event in (
+            AgentCallbackEvent.ON_USER_MESSAGE,
             AgentCallbackEvent.BEFORE_MODEL_CALL,
             AgentCallbackEvent.AFTER_MODEL_CALL,
             AgentCallbackEvent.AFTER_TOOL_CALL,
@@ -1335,6 +1341,7 @@ async def test_real_inner_callback_manager_registers_named_callbacks_and_cleans_
         "personal_context_after_model_call_callback",
         "personal_context_after_tool_call_callback",
         "personal_context_after_react_iteration_callback",
+        "bind_compression_model",
     ]
     assert all(asyncio.iscoroutinefunction(callback) for callback in registered_callbacks)
     assert leaked_callbacks == []
@@ -2430,7 +2437,9 @@ async def test_run_personal_context_agent_clean_redo_restores_baseline_after_sec
     errors = iter([["first"], ["second token=secret"], []])
     messages = [UserMessage(content="summarize")]
 
+    factory = Mock(side_effect=_FakeModel)
     output = await agent_support.run_personal_context_agent(
+        model_factory=factory,
         model_client=cast(Any, object()),
         model_request=cast(Any, object()),
         sandbox_path=sandbox,
@@ -2439,6 +2448,7 @@ async def test_run_personal_context_agent_clean_redo_restores_baseline_after_sec
     )
 
     assert output == "clean success"
+    assert factory.call_count == 2
     assert len(created["agents"]) == 2
     assert len(created["sessions"]) == 2
     assert created["agents"][0].invocations[1][1] is created["sessions"][0]

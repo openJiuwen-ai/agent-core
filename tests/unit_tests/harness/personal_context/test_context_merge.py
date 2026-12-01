@@ -459,7 +459,7 @@ async def test_finish_publishes_against_live_tree_and_cleans_baseline(
     pages = [page.read_text(encoding="utf-8") for page in pipeline._context_ordinary_pages(live)]
     assert any("Additional knowledge" in text for text in pages) is edit
     assert any("First paragraph." in text for text in pages) is edit
-    capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000)
+    capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000, deadline=float("inf"))
     assert not captured[0].exists()
     assert not list((tmp_path / "state").glob("context-baseline-*"))
     assert active_sandbox_ids(tmp_path) == ()
@@ -475,13 +475,13 @@ async def test_second_pipeline_preserves_active_sandbox_and_baseline(tmp_path: P
     second = pipeline.ContextPipelineService(home=tmp_path, config=_config("rules"), input_queue=asyncio.Queue())
     await second.start()
     try:
-        capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000)
+        capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000, deadline=float("inf"))
         assert state["sandbox"].is_dir()
         assert (baseline / "notes/page.md").is_file()
     finally:
         await second.stop(timeout_seconds=1)
         await service._cleanup_run_state(("local", "active"))
-    capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000)
+    capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000, deadline=float("inf"))
     assert not baseline.exists()
 
 
@@ -517,13 +517,13 @@ async def test_cancelled_arrangement_keeps_lease_for_retain_and_discards_baselin
         with pytest.raises(asyncio.CancelledError):
             await task
         assert active_sandbox_ids(tmp_path) == lease_ids
-        capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000)
+        capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000, deadline=float("inf"))
         assert old_copy.is_dir()
         monkeypatch.setattr(service, "_filesystem_with_fallback", retain)
         await service._finish_run_event("local", "active", retaining=True)
     assert active_sandbox_ids(tmp_path) == ()
     assert pipeline._context_ordinary_pages(tmp_path / "workspace/context")
-    capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000)
+    capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000, deadline=float("inf"))
     assert not list((tmp_path / "state").glob("*context-baseline-*"))
 
 
@@ -554,9 +554,10 @@ async def test_published_baseline_cleanup_failure_releases_lease_and_keeps_succe
 
     with monkeypatch.context() as locked:
         locked.setattr(capacity, "_remove_tree", deny_cleanup)
-        assert capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000)["status"] == "succeeded"
+        result = capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000, deadline=float("inf"))
+        assert result["status"] == "succeeded"
         assert stale.is_dir()
-    assert capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000)["status"] == "succeeded"
+    assert capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000, deadline=float("inf"))["status"] == "succeeded"
     assert not stale.exists()
 
 
@@ -650,18 +651,20 @@ async def test_slow_baseline_maintenance_does_not_block_second_startup_or_active
     def blocked_cleanup(path):
         if path == stale:
             entered.set()
-            assert resume.wait(5)
+            assert resume.wait(30)
         return remove_tree(path)
 
     monkeypatch.setattr(capacity, "_remove_tree", blocked_cleanup)
-    maintenance = asyncio.create_task(asyncio.to_thread(capacity.maintain_capacity, tmp_path, limit_bytes=1_000_000))
+    maintenance = asyncio.create_task(asyncio.to_thread(
+        capacity.maintain_capacity, tmp_path, limit_bytes=1_000_000, deadline=float("inf"),
+    ))
     try:
-        assert await asyncio.to_thread(entered.wait, 2)
-        await asyncio.wait_for(second.start(), timeout=2)
+        assert await asyncio.to_thread(entered.wait, 30)
+        await asyncio.wait_for(second.start(), timeout=30)
         completion = asyncio.get_running_loop().create_future()
         await first._input_queue.put(("finish", "local", "active", None, completion))
-        await asyncio.wait_for(asyncio.shield(completion), timeout=3)
-        assert not resume.is_set()
+        await asyncio.wait_for(asyncio.shield(completion), timeout=30)
+        assert not resume.is_set() and not maintenance.done()
         assert pipeline._context_ordinary_pages(tmp_path / "workspace/context")
     finally:
         resume.set()
@@ -707,7 +710,7 @@ async def test_agent_fallback_uses_same_snapshot_after_concurrent_retirement(
     assert not (live / old).exists()
     assert any("New fallback knowledge" in page.read_text(encoding="utf-8")
                for page in pipeline._context_ordinary_pages(live))
-    capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000)
+    capacity.maintain_capacity(tmp_path, limit_bytes=1_000_000, deadline=float("inf"))
     assert not list((tmp_path / "state").glob("context-baseline-*"))
 
 
