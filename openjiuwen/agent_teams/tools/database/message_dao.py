@@ -24,6 +24,17 @@ from openjiuwen.agent_teams.tools.models import (
 )
 from openjiuwen.core.common.logging import team_logger
 
+# 完成判定专用的“无消费者成员”状态：这些成员没有运行时去读邮箱，其未读
+# 消息不得永久阻塞团队完成。SHUTDOWN 原本就被严格未读检查排除；
+# UNSTARTED（懒拉起未启动）与 STOPPED（预算/手动停止）同样没有运行时。
+# PAUSED/ERROR/SHUTDOWN_REQUESTED 仍可能有
+# 运行时或即将恢复，保持阻塞，避免把真实业务未读吞掉。
+_NO_CONSUMER_MEMBER_STATUSES = frozenset({
+    MemberStatus.SHUTDOWN.value,
+    MemberStatus.UNSTARTED.value,
+    MemberStatus.STOPPED.value,
+})
+
 
 class MessageDao:
     """Data access object for message and message-read-status tables."""
@@ -40,17 +51,17 @@ class MessageDao:
             return result.scalar_one_or_none()
 
     async def create_message(
-        self,
-        message_id: str,
-        team_name: str,
-        from_member_name: str,
-        content: str,
-        *,
-        to_member_name: Optional[str] = None,
-        broadcast: bool = False,
-        is_read: bool = False,
-        protocol: str = "plain",
-        meta: Optional[dict] = None,
+            self,
+            message_id: str,
+            team_name: str,
+            from_member_name: str,
+            content: str,
+            *,
+            to_member_name: Optional[str] = None,
+            broadcast: bool = False,
+            is_read: bool = False,
+            protocol: str = "plain",
+            meta: Optional[dict] = None,
     ) -> bool:
         """Create a new team message.
 
@@ -95,13 +106,13 @@ class MessageDao:
         return await retry_on_locked(_op, on_locked_result=False, label=f"create_message {message_id}")
 
     async def create_direct_messages(
-        self,
-        *,
-        team_name: str,
-        from_member_name: str,
-        content: str,
-        recipients: List[tuple[str, str]],
-        protocol: str = "plain",
+            self,
+            *,
+            team_name: str,
+            from_member_name: str,
+            content: str,
+            recipients: List[tuple[str, str]],
+            protocol: str = "plain",
     ) -> int:
         """Insert N point-to-point messages (same content) in ONE transaction.
 
@@ -165,11 +176,11 @@ class MessageDao:
         )
 
     async def get_messages(
-        self,
-        team_name: str,
-        to_member_name: str,
-        unread_only: bool = False,
-        from_member_name: Optional[str] = None,
+            self,
+            team_name: str,
+            to_member_name: str,
+            unread_only: bool = False,
+            from_member_name: Optional[str] = None,
     ) -> List[TeamMessageBase]:
         """Get direct (point-to-point) messages for a specific member."""
         message_model = _get_message_model()
@@ -193,11 +204,11 @@ class MessageDao:
             return rows
 
     async def get_broadcast_messages(
-        self,
-        team_name: str,
-        member_name: str,
-        unread_only: bool = False,
-        from_member_name: Optional[str] = None,
+            self,
+            team_name: str,
+            member_name: str,
+            unread_only: bool = False,
+            from_member_name: Optional[str] = None,
     ) -> List[TeamMessageBase]:
         """Get broadcast messages for a specific member, with read status."""
         message_model = _get_message_model()
@@ -244,7 +255,7 @@ class MessageDao:
             return rows
 
     async def get_latest_timestamps_by_sender(
-        self, team_name: str, *, since_timestamp: int = 0
+            self, team_name: str, *, since_timestamp: int = 0
     ) -> dict[str, tuple[int, int]]:
         """Per-sender (latest timestamp, message count) since ``since_timestamp``.
 
@@ -363,11 +374,86 @@ class MessageDao:
             )
             return unread_broadcast.first() is not None
 
+    async def has_blocking_unread_messages(
+            self, team_name: str, *, include_broadcast: bool = True
+    ) -> bool:
+        """Return True if any unread message has a reachable consumer.
+
+        Unlike :meth:`has_unread_messages`, messages addressed to members
+        with no runtime are not counted: ``SHUTDOWN`` / ``UNSTARTED`` /
+        ``STOPPED`` members cannot drain their mailbox, so counting their
+        unread would deadlock team completion forever (the cancel-all
+        broadcast is persisted for every roster member, while unstarted
+        members have no consumer and never advance their read watermark).
+
+        Direct messages to a missing member row are also non-blocking (no
+        reader exists). Broadcasts still require a watermark from every
+        *reachable* member; a missing/NULL watermark for a reachable member
+        remains blocking.
+
+        Args:
+            team_name: Team identifier.
+            include_broadcast: When False, only direct messages count.
+
+        Returns:
+            True if at least one unread message has a reachable recipient.
+        """
+        message_model = _get_message_model()
+        read_status_model = _get_message_read_status_model()
+        async with self._sessions.read() as session:
+            recipient_is_blocking = (
+                select(TeamMember.member_name)
+                .where(
+                    TeamMember.team_name == message_model.team_name,
+                    TeamMember.member_name == message_model.to_member_name,
+                    TeamMember.status.notin_(_NO_CONSUMER_MEMBER_STATUSES),
+                )
+                .exists()
+            )
+            direct_unread = await session.execute(
+                select(message_model.message_id)
+                .where(
+                    message_model.team_name == team_name,
+                    message_model.broadcast.is_(False),
+                    message_model.is_read.is_(False),
+                    recipient_is_blocking,
+                )
+                .limit(1)
+            )
+            if direct_unread.first() is not None:
+                return True
+
+            if not include_broadcast:
+                return False
+
+            covered_by_watermark = (
+                select(read_status_model.member_name)
+                .where(
+                    read_status_model.member_name == TeamMember.member_name,
+                    read_status_model.team_name == team_name,
+                    read_status_model.read_at >= message_model.timestamp,
+                )
+                .exists()
+            )
+            unread_broadcast = await session.execute(
+                select(message_model.message_id)
+                .join(TeamMember, TeamMember.team_name == message_model.team_name)
+                .where(
+                    message_model.team_name == team_name,
+                    message_model.broadcast.is_(True),
+                    TeamMember.status.notin_(_NO_CONSUMER_MEMBER_STATUSES),
+                    TeamMember.member_name != message_model.from_member_name,
+                    ~covered_by_watermark,
+                )
+                .limit(1)
+            )
+            return unread_broadcast.first() is not None
+
     async def _mark_read_in_session(
-        self,
-        session: AsyncSession,
-        message_id: str,
-        member_name: str,
+            self,
+            session: AsyncSession,
+            message_id: str,
+            member_name: str,
     ) -> bool:
         """Apply read state for one message within an existing session.
 
@@ -507,10 +593,10 @@ class MessageDao:
         return await retry_on_locked(_op, on_locked_result=0, label=f"mark_messages_read ({len(message_ids)})")
 
     async def _eligible_direct_ids(
-        self,
-        session: AsyncSession,
-        direct_messages: List[TeamMessageBase],
-        member_name: str,
+            self,
+            session: AsyncSession,
+            direct_messages: List[TeamMessageBase],
+            member_name: str,
     ) -> List[str]:
         """Return the direct-message ids ``member_name`` is allowed to ack.
 
