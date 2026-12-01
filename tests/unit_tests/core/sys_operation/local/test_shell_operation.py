@@ -707,3 +707,219 @@ async def test_execute_cmd_rejected_by_sandbox(tmp_path):
     finally:
         Runner.resource_mgr.remove_sys_operation(sys_operation_id=card_id)
         await Runner.stop()
+
+
+# ── host-supplied sandbox validators ───────────────────────────────────────
+
+@pytest.fixture
+def sandbox_validators():
+    """Restore the process-wide validator registry after each test."""
+    previous = ShellOperation._sandbox_validators
+    yield ShellOperation
+    ShellOperation._sandbox_validators = previous
+
+
+def _make_sandbox_op(tmp_path):
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    return _make_shell_op(restrict=True, roots=[str(sandbox)]), sandbox
+
+
+def test_sandbox_validator_receives_context_and_can_deny(tmp_path, sandbox_validators):
+    """Validators see the command, resolved cwd, roots and effective environment."""
+    op, sandbox = _make_sandbox_op(tmp_path)
+    seen = []
+
+    def validator(command, actual_cwd, roots, environment):
+        seen.append((command, actual_cwd, roots, environment))
+        return "relative path escapes sandbox"
+
+    sandbox_validators.register_sandbox_validator(validator)
+    error = op._check_shell_sandbox_with_environment(
+        "cat ../secret.txt", sandbox, {"JW_SANDBOX_VISIBLE": "yes"},
+    )
+
+    assert error == "relative path escapes sandbox"
+    assert len(seen) == 1
+    command, actual_cwd, roots, environment = seen[0]
+    assert command == "cat ../secret.txt"
+    assert actual_cwd == sandbox
+    assert roots == tuple(op._get_sandbox_roots())
+    assert environment["JW_SANDBOX_VISIBLE"] == "yes"
+
+
+def test_sandbox_validator_can_allow(tmp_path, sandbox_validators):
+    op, sandbox = _make_sandbox_op(tmp_path)
+    sandbox_validators.register_sandbox_validator(lambda *_args: None)
+    assert op._check_shell_sandbox_with_environment("echo hello", sandbox) is None
+
+
+def test_sandbox_validator_sees_scope_and_call_environment(tmp_path, sandbox_validators):
+    """Validators must see the same overlay the spawned process would receive."""
+    from openjiuwen.core.sys_operation.execution_environment import (
+        ExecutionEnvironment,
+        execution_environment_scope,
+    )
+
+    op, sandbox = _make_sandbox_op(tmp_path)
+    seen = []
+    sandbox_validators.register_sandbox_validator(lambda *args: seen.append(args[3]) or None)
+
+    with execution_environment_scope(ExecutionEnvironment(
+            values={"JW_SCOPE_ENV": "scope-value", "JW_PRECEDENCE": "scope"},
+    )):
+        op._check_shell_sandbox_with_environment(
+            "echo hello", sandbox, {"JW_CALL_ENV": "call-value", "JW_PRECEDENCE": "call"},
+        )
+
+    assert seen[0]["JW_SCOPE_ENV"] == "scope-value"
+    assert seen[0]["JW_CALL_ENV"] == "call-value"
+    assert seen[0]["JW_PRECEDENCE"] == "call"
+
+
+def test_sandbox_validator_skipped_without_restrict_to_sandbox(tmp_path, sandbox_validators):
+    calls = []
+    sandbox_validators.register_sandbox_validator(lambda *args: calls.append(args) or None)
+    op = _make_shell_op(restrict=False)
+
+    assert op._check_shell_sandbox_with_environment("cat ../secret.txt", tmp_path) is None
+    assert calls == []
+
+
+def test_sandbox_validator_skipped_when_builtin_check_rejects(tmp_path, sandbox_validators):
+    op, _sandbox = _make_sandbox_op(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    calls = []
+    sandbox_validators.register_sandbox_validator(lambda *args: calls.append(args) or None)
+
+    error = op._check_shell_sandbox_with_environment("echo hello", outside)
+
+    assert error is not None and "outside sandbox" in error
+    assert calls == []
+
+
+def test_sandbox_validator_error_fails_closed(tmp_path, sandbox_validators):
+    op, sandbox = _make_sandbox_op(tmp_path)
+
+    def validator(*_args):
+        raise RuntimeError("parser unavailable")
+
+    sandbox_validators.register_sandbox_validator(validator)
+    assert op._check_shell_sandbox_with_environment(
+        "echo hello", sandbox,
+    ) == "shell sandbox validation failed"
+
+
+def test_sandbox_environment_resolution_error_fails_closed(tmp_path, sandbox_validators):
+    op, sandbox = _make_sandbox_op(tmp_path)
+    sandbox_validators.register_sandbox_validator(lambda *_args: None)
+
+    assert op._check_shell_sandbox_with_environment(
+        "echo hello", sandbox, "not-a-mapping",
+    ) == "shell sandbox validation failed"
+
+
+def test_sandbox_validator_registration_is_idempotent_and_reversible(tmp_path, sandbox_validators):
+    op, sandbox = _make_sandbox_op(tmp_path)
+    calls = []
+
+    def validator(*_args):
+        calls.append(1)
+        return None
+
+    sandbox_validators.register_sandbox_validator(validator)
+    sandbox_validators.register_sandbox_validator(validator)
+    assert op._check_shell_sandbox_with_environment("echo hello", sandbox) is None
+    assert len(calls) == 1
+
+    sandbox_validators.unregister_sandbox_validator(validator)
+    assert op._check_shell_sandbox_with_environment("echo hello", sandbox) is None
+    assert len(calls) == 1
+
+
+def test_sandbox_validators_run_in_registration_order_and_stop_on_denial(tmp_path, sandbox_validators):
+    op, sandbox = _make_sandbox_op(tmp_path)
+    calls = []
+
+    def first(*_args):
+        calls.append("first")
+        return None
+
+    def second(*_args):
+        calls.append("second")
+        return "denied by second"
+
+    def third(*_args):
+        calls.append("third")
+        return None
+
+    for validator in (first, second, third):
+        sandbox_validators.register_sandbox_validator(validator)
+
+    assert op._check_shell_sandbox_with_environment("echo hello", sandbox) == "denied by second"
+    assert calls == ["first", "second"]
+
+
+@pytest_asyncio.fixture(name="sandboxed_sys_op")
+async def sandboxed_sys_op_fixture(tmp_path):
+    """Real LOCAL shell with an explicit sandbox root."""
+    from openjiuwen.core.sys_operation.cwd import init_cwd
+
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    init_cwd(str(sandbox))
+    await Runner.start()
+    card_id = "test_sandbox_validator_shell"
+    config = LocalWorkConfig(restrict_to_sandbox=True, sandbox_root=[str(sandbox)])
+    card = SysOperationCard(id=card_id, mode=OperationMode.LOCAL, work_config=config)
+    Runner.resource_mgr.add_sys_operation(card)
+    operation = Runner.resource_mgr.get_sys_operation(card_id)
+    try:
+        yield operation, sandbox
+    finally:
+        Runner.resource_mgr.remove_sys_operation(sys_operation_id=card_id)
+        await Runner.stop()
+
+
+@pytest.mark.asyncio
+async def test_execute_cmd_invokes_sandbox_validator_with_environment(
+        sandboxed_sys_op, sandbox_validators,
+):
+    operation, _sandbox = sandboxed_sys_op
+    observed = []
+
+    def validator(command, actual_cwd, roots, environment):
+        observed.append((command, environment.get("JW_SANDBOX_OVERRIDE")))
+        return "host validator denied"
+
+    sandbox_validators.register_sandbox_validator(validator)
+    result = await operation.shell().execute_cmd(
+        "echo hello", environment={"JW_SANDBOX_OVERRIDE": "per-call"},
+    )
+
+    assert result.code != 0
+    assert "Access denied: host validator denied" in (result.message or "")
+    assert observed == [("echo hello", "per-call")]
+
+
+@pytest.mark.asyncio
+async def test_execute_cmd_stream_invokes_sandbox_validator(sandboxed_sys_op, sandbox_validators):
+    operation, _sandbox = sandboxed_sys_op
+    sandbox_validators.register_sandbox_validator(lambda *_args: "host validator denied")
+
+    results = [item async for item in operation.shell().execute_cmd_stream("echo hello")]
+
+    assert results
+    assert any("Access denied: host validator denied" in (item.message or "") for item in results)
+
+
+@pytest.mark.asyncio
+async def test_execute_cmd_background_invokes_sandbox_validator(sandboxed_sys_op, sandbox_validators):
+    operation, _sandbox = sandboxed_sys_op
+    sandbox_validators.register_sandbox_validator(lambda *_args: "host validator denied")
+
+    result = await operation.shell().execute_cmd_background("echo hello")
+
+    assert result.code != 0
+    assert "Access denied: host validator denied" in (result.message or "")
