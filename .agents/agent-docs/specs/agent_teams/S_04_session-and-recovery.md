@@ -35,7 +35,7 @@ present it writes `pending_create`. `TeamAgent._mark_team_built` and
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/agent/session_manager.py`、`openjiuwen/agent_teams/agent/recovery_manager.py`、`openjiuwen/agent_teams/runtime/metadata.py`、`openjiuwen/agent_teams/context.py` |
-| 最近一次修订日期 | 2026-10-26 |
+| 最近一次修订日期 | 2026-11-30 |
 | 关联 feature | `F_01_coordination-protocol-cleanup.md`、`F_05_lifecycle-finalize-relocation.md`、`F_83_session-ddl-under-write-lock.md`、`B_07_team-interrupt-resume-entry-and-leader-ready.md` |
 
 ## 范围 / 边界
@@ -124,8 +124,20 @@ reset** contextvar——故意为之：
 `team_backend.db.create_cur_session_tables()`。该调用必须幂等：同一 session
 重复 `bind_session`（如 stop 后又 resume）不允许产生重复建表副作用。
 `SessionManager` 自身不缓存"已建表"标记，幂等性由 backend 实现保证。
-DDL 在 `DbSessions` 进程级写锁内执行、与 DAO 写同锁串行——不允许经
-`engine.begin()` 直连绕过锁（并发 bind 耗尽写池的修复，见 F_83）。
+DDL 与 DAO 写的串行化按后端不同分两档：
+
+- **SQLite（file / `:memory:`）**：DDL 在 `DbSessions` 进程级写锁内执行、
+  与 DAO 写同锁串行——不允许经 `engine.begin()` 直连绕过锁（并发 bind 耗尽写池
+  的修复，见 F_83）。进程级写锁是 SQLite 的唯一写仲裁者。
+- **PostgreSQL / MySQL（client/server 后端）**：`DbSessions.write()` **跳过**
+  进程级写锁——这些后端的原生写并发（行锁 + MVCC）才是写仲裁者，进程内串行化
+  只会拖吞吐（issue #115）。DDL 改走 `ddl_lock()`（进程级 `asyncio.Lock`，DDL
+  与 DDL 互斥）；DDL 与写由 DB 自身的表级 DDL 锁守护（PG `AccessExclusiveLock`
+  / MySQL metadata lock），并经 `_run_ddl_idempotent` / `_add_column_idempotent`
+  跨进程吞「already exists」保证幂等。DAO 写的正确性由「CAS + 行锁」三件套保证
+  （状态翻转走 CAS、整行 read-modify-write 走 `SELECT ... FOR UPDATE`），DDL-vs-DDL
+  与 DDL-vs-write 的跨进程竞态由 DB 自身 DDL 锁 + 应用层幂等包装兜底，不经进程级写锁。
+
 `create_cur_session_tables()` 返回 `True` 表示当前 session 的动态表已就绪，
 返回 `False` 表示无 session 上下文或重试耗尽；`bind_session` 必须检查结果。
 失败时清除本次 session contextvar token 与 live `team_session`，并抛出带
