@@ -1341,10 +1341,16 @@ async def test_real_openai_sdk_stream_closes_http_body_on_early_aclose_and_cance
             self.closed = False
 
         async def __aiter__(self):
-            yield b'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"first"},"finish_reason":null}]}\n\n'
+            yield (
+                b'data: {"id":"c1","object":"chat.completion.chunk",'
+                b'"choices":[{"index":0,"delta":{"content":"first"},"finish_reason":null}]}\n\n'
+            )
             if self.hang_after_first:
                 await asyncio.sleep(30)
-            yield b'data: {"id":"c2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"second"},"finish_reason":"stop"}]}\n\n'
+            yield (
+                b'data: {"id":"c2","object":"chat.completion.chunk",'
+                b'"choices":[{"index":0,"delta":{"content":"second"},"finish_reason":"stop"}]}\n\n'
+            )
             yield b"data: [DONE]\n\n"
 
         async def aclose(self) -> None:

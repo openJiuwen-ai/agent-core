@@ -587,7 +587,14 @@ async def test_affinity_gateway_stream_refusal_closes_http_and_falls_back_with_c
     lifecycle: list[str] = []
 
     class _TrackedHttpResponse:
-        def __init__(self, *, status_code: int, body: bytes, headers: dict | None = None, fail_after_first: bool = False):
+        def __init__(
+            self,
+            *,
+            status_code: int,
+            body: bytes,
+            headers: dict | None = None,
+            fail_after_first: bool = False,
+        ):
             self.status_code = status_code
             self._body = body
             self.headers = headers or {"Content-Type": "application/json"}
@@ -701,7 +708,8 @@ async def test_affinity_gateway_stream_refusal_closes_http_and_falls_back_with_c
             "code": "unknown_parameter",
         }
     }).encode("utf-8")
-    sse_ok = f'data: {json.dumps({"choices": [{"delta": {"content": "streamed-ok"}, "finish_reason": "stop"}]})}\n\ndata: [DONE]\n'.encode("utf-8")
+    sse_chunk = json.dumps({"choices": [{"delta": {"content": "streamed-ok"}, "finish_reason": "stop"}]})
+    sse_ok = f"data: {sse_chunk}\n\ndata: [DONE]\n".encode("utf-8")
     monkeypatch.setattr(
         "openjiuwen.core.foundation.llm.model_clients.openai_model_client.httpx.AsyncClient",
         _make_tracked_client(

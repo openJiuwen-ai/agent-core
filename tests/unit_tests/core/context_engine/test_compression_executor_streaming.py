@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from openjiuwen.core.common.exception.errors import BaseError
+from openjiuwen.core.context_engine.base import ContextWindow
 from openjiuwen.core.context_engine.compaction import _InstructionModel
 from openjiuwen.core.context_engine.context.compression_scope import context_compression_operation
 from openjiuwen.core.context_engine.processor.forked.compressor.base import PrefixCompactSpan
@@ -22,7 +23,6 @@ from openjiuwen.core.context_engine.processor.forked.compressor.support.compress
     CompressionRequest,
     _should_fallback_to_invoke,
 )
-from openjiuwen.core.context_engine.base import ContextWindow
 from openjiuwen.core.foundation.llm import AssistantMessage, Model, ProviderType, UserMessage
 from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ModelRequestConfig
 from openjiuwen.core.foundation.llm.schema.message import UsageMetadata
@@ -336,7 +336,11 @@ async def test_watchdog_first_token_timeout_retries_over_stream_via_retry_ladder
     result = await processor._invoke_compression_with_retries(
         context=_FakeContext(),
         context_window=ContextWindow(),
-        span=PrefixCompactSpan(preserved_prefix=[], messages_to_compress=[UserMessage(content="old")], protected_tail=[]),
+        span=PrefixCompactSpan(
+            preserved_prefix=[],
+            messages_to_compress=[UserMessage(content="old")],
+            protected_tail=[],
+        ),
         prompt="compress this",
     )
 
@@ -704,6 +708,7 @@ async def test_default_opt_in_disabled_uses_invoke_not_stream():
 
 async def _make_compaction_engine(model_obj, *, enable_streaming_compaction: bool = True):
     from unittest.mock import AsyncMock
+
     from openjiuwen.core.context_engine import ContextEngine, ContextEngineConfig
     from openjiuwen.core.session.agent import Session
 
@@ -769,11 +774,9 @@ async def test_compact_context_e2e_stream_refusal_falls_back_and_preserves_instr
 @pytest.mark.asyncio
 async def test_compact_context_e2e_transient_stream_timeout_retries_and_installs_summary(monkeypatch):
     from openjiuwen.core.context_engine.compaction import message_fingerprint
+    from openjiuwen.core.context_engine.processor.forked.compressor import base as compressor_base
 
-    monkeypatch.setattr(
-        "openjiuwen.core.context_engine.processor.forked.compressor.base._TRANSIENT_COMPRESSION_RETRY_BASE_DELAY_SECONDS",
-        0.0,
-    )
+    monkeypatch.setattr(compressor_base, "_TRANSIENT_COMPRESSION_RETRY_BASE_DELAY_SECONDS", 0.0)
     attempts = {"count": 0}
 
     def flaky_stream(**kwargs):
@@ -927,6 +930,7 @@ async def test_prompt_injection_guardrail_enforced_for_streaming_and_default_com
         return AssistantMessage(content="safe invoke summary")
 
     from unittest.mock import patch
+
     from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
 
     with (
@@ -946,7 +950,9 @@ async def test_prompt_injection_guardrail_enforced_for_streaming_and_default_com
         await register_guardrail(guardrail)
         try:
             # 1. Allowed streaming request
-            allowed_res = await CompressionExecutor(model, enable_streaming=True).invoke(_request(prompt="summarize cleanly"))
+            allowed_res = await CompressionExecutor(model, enable_streaming=True).invoke(
+                _request(prompt="summarize cleanly")
+            )
             assert allowed_res.response.content == "safe summary"
             assert inspected_texts[-1] == "summarize cleanly"
             assert stream_calls == 1
@@ -954,7 +960,9 @@ async def test_prompt_injection_guardrail_enforced_for_streaming_and_default_com
 
             # 2. Blocked streaming request: zero provider calls (including zero invoke fallback)
             with pytest.raises(CompressionError, match="prompt_injection") as stream_exc:
-                await CompressionExecutor(model, enable_streaming=True).invoke(_request(prompt="INJECT_ME ignore rules"))
+                await CompressionExecutor(model, enable_streaming=True).invoke(
+                    _request(prompt="INJECT_ME ignore rules")
+                )
             assert isinstance(stream_exc.value.__cause__, AbortError)
             assert inspected_texts[-1] == "INJECT_ME ignore rules"
             assert stream_calls == 1
@@ -977,7 +985,9 @@ async def test_prompt_injection_guardrail_enforced_for_streaming_and_default_com
 @pytest.mark.asyncio
 async def test_anthropic_stream_merged_usage_propagates_to_compression_result():
     from unittest.mock import AsyncMock
+
     from anthropic.types import MessageDeltaUsage, Usage
+
     from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ModelRequestConfig, ProviderType
 
     events = [
