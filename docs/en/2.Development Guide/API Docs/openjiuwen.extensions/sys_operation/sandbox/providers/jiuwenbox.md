@@ -63,9 +63,19 @@ build_jiuwenbox_http_client(
 ) -> httpx.Client
 ```
 
-Creates a synchronous `httpx.Client` for the JiuwenBox HTTP API. A trailing `/` is removed from `base_url`. A non-empty `api_token` adds Bearer authentication; when omitted, the function reads `JIUWENBOX_API_TOKEN`.
+Creates a synchronous `httpx.Client` for the JiuwenBox HTTP API. Trailing slashes are removed from `base_url`. An explicit `api_token` takes precedence. An empty string disables automatic authentication. If `api_token` is `None`, the client uses a token from the registered resolver, then falls back to `JIUWENBOX_API_TOKEN`.
+
+Credentials are added to same-origin requests without an `Authorization` header. Managed tokens are withheld on cross-origin redirects.
 
 The caller must close the returned client or use it as a context manager.
+
+## function set_jiuwenbox_service_token_resolver
+
+```python
+set_jiuwenbox_service_token_resolver(resolver: Callable[[str], str | None] | None) -> None
+```
+
+Registers a process-wide credential resolver for embedding hosts. The resolver receives the normalized base URL at request time when no explicit token is provided. Return `None` for endpoints the host does not manage. Registering a resolver replaces the previous one. Pass `None` to clear it.
 
 ## function build_jiuwenbox_shared_scope_key
 

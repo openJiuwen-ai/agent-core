@@ -63,9 +63,19 @@ build_jiuwenbox_http_client(
 ) -> httpx.Client
 ```
 
-创建访问 JiuwenBox HTTP API 的同步 `httpx.Client`。`base_url` 末尾的 `/` 会被移除。`api_token` 非空时设置 Bearer 鉴权头；未传入时读取 `JIUWENBOX_API_TOKEN`。
+创建访问 JiuwenBox HTTP API 的同步 `httpx.Client`。`base_url` 末尾的斜杠会被移除。显式传入的 `api_token` 优先，空字符串关闭自动鉴权。`api_token` 为 `None` 时，优先使用已注册的解析器返回的令牌，解析器未提供令牌时回退到 `JIUWENBOX_API_TOKEN`。
+
+客户端只在与配置端点同源且未设置 `Authorization` 的请求上添加凭据。托管令牌不会随跨源重定向发送。
 
 调用方负责关闭返回的 Client，也可以将其作为上下文管理器使用。
+
+## function set_jiuwenbox_service_token_resolver
+
+```python
+set_jiuwenbox_service_token_resolver(resolver: Callable[[str], str | None] | None) -> None
+```
+
+为嵌入宿主注册进程级凭据解析器。调用方未显式提供令牌时，客户端在请求时将规范化后的基地址传给解析器。对于宿主未托管的端点，解析器返回 `None`。再次注册会替换之前的解析器，传入 `None` 可清除注册。
 
 ## function build_jiuwenbox_shared_scope_key
 
