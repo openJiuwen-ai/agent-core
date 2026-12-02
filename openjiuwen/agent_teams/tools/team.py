@@ -2524,7 +2524,13 @@ class TeamBackend:
         # desc (the prompt column is currently write-only, see build_team).
         self._write_team_identity(team_name, desc)
 
-        # Register leader as a member — starts busy/running immediately
+        # Register leader as a member — starts busy/running immediately. The
+        # row must carry role='leader': every DB-backed reader (MemberInfo /
+        # ops.team members / monitor views) echoes the stored role, and the
+        # leader identity is NOT derivable from the row alone (the team
+        # table's leader_member_name is the only other carrier). Missing the
+        # role= here used to persist 'teammate' and mislabel the leader in
+        # every consumer.
         leader_card_id = f"{team_name}_{leader_member_name}"
         leader_card = AgentCard(
             id=leader_card_id,
@@ -2541,6 +2547,7 @@ class TeamBackend:
             execution_status=ExecutionStatus.RUNNING,
             mode=MemberMode.BUILD_MODE,
             allocation=self.leader_allocation,
+            role=TeamRole.LEADER,
         )
 
         # Register predefined teammates (UNSTARTED, launched later via broadcast).
