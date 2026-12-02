@@ -76,11 +76,7 @@ def get_lsp_tool() -> dict[str, Any]:
 
 def get_lsp_status() -> LspStatus:
     """Get the current LSP subsystem status."""
-    instance = LSPServerManager.get_instance()
-    if instance is None:
-        return LspStatus(initialized=False, servers=[])
-    servers = instance.get_status()
-    return LspStatus(initialized=True, servers=servers)
+    return LSPServerManager.get_subsystem_status()
 
 
 __all__ = [

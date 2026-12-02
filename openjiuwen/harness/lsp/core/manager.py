@@ -146,8 +146,14 @@ class LSPServerManager:
         return cls._instance
 
     @classmethod
-    def get_status(cls) -> Any:  # noqa: ANN401
-        """Get the current LSP subsystem status."""
+    def get_subsystem_status(cls) -> Any:  # noqa: ANN401
+        """Get the current LSP subsystem status.
+
+        The instance method :meth:`get_status` lists the started server
+        instances, so this class-level accessor must use a distinct name;
+        defining both as ``get_status`` silently discarded this method and
+        made ``LSPServerManager.get_status()`` raise ``TypeError``.
+        """
         from openjiuwen.harness.lsp.types import LspStatus
 
         servers = cls._instance.get_status() if cls._instance else []
