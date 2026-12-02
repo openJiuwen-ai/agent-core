@@ -229,6 +229,9 @@ class TaskCompletionRail(DeepAgentRail):
         self._wrap_up_iterations = 0
         # 收尾轮回池任务清单（kernel 回调返回，注入收尾提示）
         self._wrap_up_repooled: List[str] = []
+        # 未完成但仍指派给成员的任务（PENDING/BLOCKED，不返回池但必须
+        # 进总结清单，）
+        self._wrap_up_assigned: List[Dict[str, Any]] = []
         # Agent 名只用于日志；init() 时填充，未初始化时回落 "?"
         self._agent_name: str = "?"
         # 周期重置采样计数：每 10 个周期打一条 reset 日志
@@ -765,7 +768,10 @@ class TaskCompletionRail(DeepAgentRail):
             return
         logger.warning(
             "[TaskCompletionRail] iteration budget wrap-up round: agent=%s "
-            "(iteration_cap=%s, total_exhausted=%s)",
+            "(iteration_cap=%s, total_exhausted=%s); entered in an existing "
+            "round via fallback — summary instruction attached via prompt "
+            "section only. The supervisor primary path should have granted "
+            "a dedicated budget-wrap-up event round instead",
             agent_name,
             self._iteration_cap_hit,
             self._budget_total_exhausted,
@@ -784,6 +790,7 @@ class TaskCompletionRail(DeepAgentRail):
                     wrap_up=True,
                     repooled_tasks=self._wrap_up_repooled,
                     task_counts=self._wrap_up_task_counts,
+                    assigned_tasks=self._wrap_up_assigned,
                 )
             )
 
@@ -806,6 +813,7 @@ class TaskCompletionRail(DeepAgentRail):
         # Team layer first: stop members and put unfinished tasks back to
         # the to-do list BEFORE the summary round runs.
         self._wrap_up_repooled = []
+        self._wrap_up_assigned = []
         self._wrap_up_task_counts = {}
         payload: Any = None
         if self.on_budget_wrap_up is not None:
@@ -817,9 +825,14 @@ class TaskCompletionRail(DeepAgentRail):
                     exc_info=True,
                 )
         self._consume_wrap_up_payload(payload)
+        # Both primary callers (supervisor grant / kernel idle wake) feed this
+        # dict straight into render_budget_wrap_up_event; assigned_tasks must
+        # be part of it, otherwise the event body says "none" on the main path
+        # while unfinished assigned tasks still sit on the board.
         return {
             "repooled": list(self._wrap_up_repooled),
             "counts": dict(self._wrap_up_task_counts),
+            "assigned_tasks": [dict(t) for t in self._wrap_up_assigned],
         }
 
     def _consume_wrap_up_payload(self, payload: Any) -> None:
@@ -833,6 +846,12 @@ class TaskCompletionRail(DeepAgentRail):
                 self._wrap_up_task_counts = {
                     str(k): int(v) for k, v in counts.items()
                 }
+            assigned = payload.get("assigned_tasks")
+            if isinstance(assigned, list):
+                self._wrap_up_assigned = [
+                    dict(item) for item in assigned
+                    if isinstance(item, dict)
+                ]
         elif isinstance(payload, (list, tuple)):
             self._wrap_up_repooled = [str(t) for t in payload]
 
