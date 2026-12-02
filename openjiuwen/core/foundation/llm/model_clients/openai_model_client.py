@@ -452,6 +452,14 @@ class OpenAIModelClient(BaseModelClient):
     # Process-wide: fixed-temperature OpenAI-compatible models reject sampling
     # params. Team rebuilds Model clients per request, so instance caches miss.
     # Key: (api_base.lower(), model).
+    #
+    # Two layers, because "rejected" endpoints differ in what they accept:
+    # - ``_SAMPLING_ALLOWED_VALUES``: the endpoint **demands one exact value**
+    #   (e.g. ``only 1 is allowed for this model``). Remembered after a 400 so
+    #   later requests send that value up front instead of paying a failed round.
+    # - ``_MODELS_REJECTING_SAMPLING``: the endpoint rejects the params but the
+    #   allowed value is unknown / omission is acceptable. Drop them entirely.
+    _SAMPLING_ALLOWED_VALUES: Dict[Tuple[str, str], float] = {}
     _MODELS_REJECTING_SAMPLING: set[Tuple[str, str]] = set()
 
     def __init__(self, model_config: ModelRequestConfig, model_client_config: ModelClientConfig):
@@ -696,6 +704,13 @@ class OpenAIModelClient(BaseModelClient):
             if retry_params is None:
                 retry_params = self._retry_params_without_sampling(request_params, exc)
                 recovered_sampling = retry_params is not None
+                # ``exc`` is unbound once this block exits (PEP 3110), so the
+                # allowed value must be parsed here, not after the retry.
+                recovered_temperature = (
+                    self._parse_allowed_temperature(exc) if recovered_sampling else None
+                )
+            else:
+                recovered_temperature = None
             if retry_params is None:
                 raise
 
@@ -704,14 +719,21 @@ class OpenAIModelClient(BaseModelClient):
 
         if recovered_sampling:
             cache_key = self._sampling_cache_key(request_params)
+            allowed = recovered_temperature
             if cache_key:
-                self._MODELS_REJECTING_SAMPLING.add(cache_key)
+                if allowed is not None:
+                    self._SAMPLING_ALLOWED_VALUES[cache_key] = allowed
+                else:
+                    self._MODELS_REJECTING_SAMPLING.add(cache_key)
             llm_logger.warning(
                 "OpenAI-compatible model rejected sampling params; "
+                "request recovered by pinning temperature." if allowed is not None
+                else "OpenAI-compatible model rejected sampling params; "
                 "request recovered without temperature/top_p.",
                 model_name=cache_key[1] if cache_key else None,
                 model_provider=self.model_client_config.client_provider,
                 is_stream=True,
+                recovered_temperature=allowed,
             )
         else:
             model_key = self._disabled_thinking_model_key(request_params)
@@ -1513,6 +1535,59 @@ class OpenAIModelClient(BaseModelClient):
         cleaned.pop("top_p", None)
         return cleaned
 
+    # A fixed-temperature endpoint usually states the one value it accepts in
+    # the 400 body, e.g. ``invalid temperature: only 1 is allowed for this
+    # model``. Replaying with that value recovers on the first retry; dropping
+    # the param does **not** (the endpoint requires it to be present and equal).
+    _ALLOWED_TEMPERATURE_PATTERNS = (
+        r"only\s+(-?\d+(?:\.\d+)?)\s+is\s+allowed",
+        r"temperature\s+must\s+(?:be\s+)?(?:equal(?:\s+to)?|be)\s+(-?\d+(?:\.\d+)?)",
+        r"temperature\s+must\s+be\s+(-?\d+(?:\.\d+)?)",
+        r"temperature\s+(?:should|has\s+to)\s+be\s+(-?\d+(?:\.\d+)?)",
+        r"(-?\d+(?:\.\d+)?)\s+is\s+the\s+only\s+(?:allowed\s+)?temperature",
+    )
+
+    @classmethod
+    def _parse_allowed_temperature(cls, exc: BaseException) -> Optional[float]:
+        """Extract the single accepted temperature from a 400 body, if stated.
+
+        Returns ``None`` when the endpoint does not spell out one exact value
+        (then omission is the only remaining strategy).
+        """
+        text = cls._exception_text(exc)
+        if not text:
+            return None
+        lowered = text.lower()
+        for pattern in cls._ALLOWED_TEMPERATURE_PATTERNS:
+            match = re.search(pattern, lowered)
+            if not match:
+                continue
+            try:
+                value = float(match.group(1))
+            except (TypeError, ValueError):
+                continue
+            # Guard against absurd values (e.g. a token count captured by a
+            # loose pattern): OpenAI-compatible sampling is 0..2.
+            if 0.0 <= value <= 2.0:
+                return value
+        return None
+
+    @classmethod
+    def _with_sampling_value(
+            cls,
+            params: Mapping[str, Any],
+            temperature: float,
+    ) -> dict[str, Any]:
+        """Return a copy with ``temperature`` pinned to the endpoint's value.
+
+        ``top_p`` is dropped: endpoints that pin temperature commonly validate
+        both together, so keeping it only earns another 400.
+        """
+        cleaned = dict(params)
+        cleaned["temperature"] = temperature
+        cleaned.pop("top_p", None)
+        return cleaned
+
     def _sampling_cache_key(self, params: Mapping[str, Any]) -> Optional[Tuple[str, str]]:
         model_key = self._disabled_thinking_model_key(params)
         if not model_key:
@@ -1522,7 +1597,16 @@ class OpenAIModelClient(BaseModelClient):
 
     def _apply_sampling_cache(self, params: dict[str, Any]) -> dict[str, Any]:
         cache_key = self._sampling_cache_key(params)
-        if cache_key is None or cache_key not in self._MODELS_REJECTING_SAMPLING:
+        if cache_key is None:
+            return params
+        # Learned exact value wins: the endpoint requires this one value, so
+        # send it up front instead of paying a guaranteed 400 first.
+        learned = self._SAMPLING_ALLOWED_VALUES.get(cache_key)
+        if learned is not None:
+            if params.get("temperature") == learned and "top_p" not in params:
+                return params
+            return self._with_sampling_value(params, learned)
+        if cache_key not in self._MODELS_REJECTING_SAMPLING:
             return params
         if not self._has_sampling_params(params):
             return params
@@ -1540,9 +1624,26 @@ class OpenAIModelClient(BaseModelClient):
             params: dict[str, Any],
             exc: BaseException,
     ) -> Optional[dict[str, Any]]:
-        if not self._has_sampling_params(params):
-            return None
+        """Build the recovery request for a 400 that rejected sampling params.
+
+        Preferred: the endpoint named the one value it accepts
+        (``only 1 is allowed``) — pin that value. This works **even when the
+        original request carried no sampling fields at all** (the default now
+        that ``temperature`` is ``None``): such endpoints require the field to
+        be present *and* equal, so omission alone would fail again.
+
+        Fallback: the allowed value is unknown, so omit the params entirely.
+        If the request already had no sampling fields there is nothing to omit
+        and no way to recover — return ``None``.
+        """
         if not self._is_sampling_param_rejection(exc):
+            return None
+        allowed = self._parse_allowed_temperature(exc)
+        if allowed is not None:
+            # 端点声明了唯一允许值：直接补上即可，不要求原请求带采样字段。
+            # 适用于 temperature 默认 None 的调用方（请求体里本来就没有该键）。
+            return self._with_sampling_value(params, allowed)
+        if not self._has_sampling_params(params):
             return None
         return self._without_sampling_params(params)
 
@@ -1574,14 +1675,21 @@ class OpenAIModelClient(BaseModelClient):
             response = await async_client.chat.completions.create(**retry_params)
             if recovered_sampling:
                 cache_key = self._sampling_cache_key(request_params)
+                allowed = self._parse_allowed_temperature(exc)
                 if cache_key:
-                    self._MODELS_REJECTING_SAMPLING.add(cache_key)
+                    if allowed is not None:
+                        self._SAMPLING_ALLOWED_VALUES[cache_key] = allowed
+                    else:
+                        self._MODELS_REJECTING_SAMPLING.add(cache_key)
                 llm_logger.warning(
                     "OpenAI-compatible model rejected sampling params; "
+                    "request recovered by pinning temperature." if allowed is not None
+                    else "OpenAI-compatible model rejected sampling params; "
                     "request recovered without temperature/top_p.",
                     model_name=cache_key[1] if cache_key else None,
                     model_provider=self.model_client_config.client_provider,
                     is_stream=is_stream,
+                    recovered_temperature=allowed,
                 )
             else:
                 model_key = self._disabled_thinking_model_key(request_params)

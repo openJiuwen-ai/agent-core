@@ -31,7 +31,9 @@ def _make_client() -> OpenAIModelClient:
         timeout=60.0,
         verify_ssl=False,
     )
-    request_config = ModelRequestConfig(model="MiniMax-M3")
+    # temperature 默认已改为 None（不下发采样参数）；采样兼容性用例需要显式给出，
+    # 否则请求里没有 temperature，重试逻辑不会被触发。
+    request_config = ModelRequestConfig(model="MiniMax-M3", temperature=0.95)
     return OpenAIModelClient(request_config, client_config)
 
 
@@ -752,9 +754,11 @@ class TestSamplingParamCompatibility:
 
     def setup_method(self) -> None:
         OpenAIModelClient._MODELS_REJECTING_SAMPLING.clear()
+        OpenAIModelClient._SAMPLING_ALLOWED_VALUES.clear()
 
     def teardown_method(self) -> None:
         OpenAIModelClient._MODELS_REJECTING_SAMPLING.clear()
+        OpenAIModelClient._SAMPLING_ALLOWED_VALUES.clear()
 
     @staticmethod
     def _expected_cache_key(client: OpenAIModelClient) -> tuple[str, str]:
@@ -784,11 +788,13 @@ class TestSamplingParamCompatibility:
         cached_call = sdk_client.chat.completions.create.call_args_list[2].kwargs
 
         assert first_call["temperature"] == 0.95
-        assert "temperature" not in retry_call
+        assert retry_call["temperature"] == 1.0
         assert "top_p" not in retry_call
-        assert "temperature" not in cached_call
+        assert cached_call["temperature"] == 1.0
         assert "top_p" not in cached_call
-        assert self._expected_cache_key(client) in OpenAIModelClient._MODELS_REJECTING_SAMPLING
+        assert (
+            OpenAIModelClient._SAMPLING_ALLOWED_VALUES[self._expected_cache_key(client)] == 1.0
+        )
 
     @pytest.mark.asyncio
     async def test_stream_retries_without_temperature(self):
@@ -804,7 +810,7 @@ class TestSamplingParamCompatibility:
         assert chunks == ["a", "b"]
         assert sdk_client.chat.completions.create.call_count == 2
         retry_call = sdk_client.chat.completions.create.call_args_list[1].kwargs
-        assert "temperature" not in retry_call
+        assert retry_call["temperature"] == 1.0
         assert "top_p" not in retry_call
 
     @pytest.mark.asyncio
@@ -821,7 +827,7 @@ class TestSamplingParamCompatibility:
 
         assert result.content == "cached"
         assert sdk_second.chat.completions.create.call_count == 1
-        assert "temperature" not in sdk_second.chat.completions.create.call_args.kwargs
+        assert sdk_second.chat.completions.create.call_args.kwargs["temperature"] == 1.0
 
     @pytest.mark.asyncio
     async def test_top_p_rejection_also_strips_sampling_params(self):
@@ -834,6 +840,7 @@ class TestSamplingParamCompatibility:
         assert result.content == "ok"
         assert sdk_client.chat.completions.create.call_count == 2
         retry_call = sdk_client.chat.completions.create.call_args_list[1].kwargs
+        # top_p 被拒的文案不含唯一温度值，解析不出 -> 沿用删参策略
         assert "temperature" not in retry_call
         assert "top_p" not in retry_call
 
@@ -863,7 +870,7 @@ class TestSamplingParamCompatibility:
             "routing": "blue",
             "thinking": {"type": "disabled"},
         }
-        assert "temperature" not in retry_call
+        assert retry_call["temperature"] == 1.0
         assert "top_p" not in retry_call
         assert retry_call["extra_body"] == {
             "routing": "blue",
@@ -911,10 +918,25 @@ class TestSamplingParamCompatibility:
         assert OpenAIModelClient._MODELS_REJECTING_SAMPLING == set()
 
     @pytest.mark.asyncio
-    async def test_no_sampling_params_in_request_does_not_retry(self):
+    async def test_no_sampling_params_in_request_still_pins_parsed_value(self):
+        """请求体没有采样字段时，只要报错里给了唯一值就应补发。
+
+        temperature 默认 None 后这是常态：要求固定值的端点可能连「省略」也拒绝，
+        因此不能因为「没有字段可删」就放弃恢复。
+        """
         client = _make_client()
         params = {"model": "MiniMax-M3", "messages": [{"role": "user", "content": "hi"}]}
         error = _invalid_temperature_error()
+        retry = client._retry_params_without_sampling(params, error)
+        assert retry is not None
+        assert retry["temperature"] == 1.0
+
+    @pytest.mark.asyncio
+    async def test_no_sampling_params_and_unparsable_error_does_not_retry(self):
+        """解析不出唯一值、又没有字段可删 -> 不重发（无处使劲）。"""
+        client = _make_client()
+        params = {"model": "MiniMax-M3", "messages": [{"role": "user", "content": "hi"}]}
+        error = _OpenAIStyleError("400 unsupported parameter: temperature", status_code=400)
         assert client._retry_params_without_sampling(params, error) is None
 
     def test_thinking_rejection_still_preferred_over_sampling(self):
@@ -960,9 +982,12 @@ class TestSamplingParamCompatibility:
         assert chunks == ["fallback"]
         assert len(calls) == 2
         assert calls[0]["temperature"] == 0.95
-        assert "temperature" not in calls[1]
+        # 端点声明了唯一允许值 -> 重发改值而非删参
+        assert calls[1]["temperature"] == 1.0
         assert "top_p" not in calls[1]
-        assert self._expected_cache_key(client) in OpenAIModelClient._MODELS_REJECTING_SAMPLING
+        assert (
+            OpenAIModelClient._SAMPLING_ALLOWED_VALUES[self._expected_cache_key(client)] == 1.0
+        )
 
     @pytest.mark.asyncio
     async def test_affinity_stream_cache_hit_skips_temperature_on_first_call(self):

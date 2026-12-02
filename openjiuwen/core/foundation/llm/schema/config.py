@@ -198,7 +198,15 @@ class ModelClientConfig(BaseModel):
 class ModelRequestConfig(BaseModel):
     """Model config"""
     model_name: str = Field(default="", alias="model", description="Model name, e.g. gpt-4")
-    temperature: float = Field(default=0.95, description="Temperature parameter, controlling the randomness of outputs")
+    temperature: Optional[float] = Field(
+        default=None,
+        description=(
+            "Sampling temperature. When None, no temperature is sent and the model "
+            "backend default applies. Many OpenAI-compatible endpoints pin this value "
+            "(or reject the field outright), so it must stay opt-in rather than "
+            "defaulting to a fixed number."
+        ),
+    )
     top_p: Optional[float] = Field(
         default=None,
         description=(

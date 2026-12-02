@@ -596,7 +596,7 @@ def init_model(
         api_key: str,
         api_base: str,
         *,
-        temperature: float = 0.95,
+        temperature: Optional[float] = None,
         top_p: Optional[float] = None,
         max_tokens: Optional[int] = None,
         timeout: float = 60.0,
@@ -611,7 +611,11 @@ def init_model(
         model_name: Model name (e.g. "gpt-4").
         api_key: API key.
         api_base: API base URL.
-        temperature: Sampling temperature.
+        temperature: Sampling temperature. When None (default), the field is
+            omitted from the request and the model backend default applies.
+            Many OpenAI-compatible endpoints pin this value or reject it
+            outright, so it stays opt-in here for the same reason it does on
+            :class:`ModelRequestConfig`.
         top_p: Top-p sampling parameter.
         max_tokens: Maximum tokens to generate.
         timeout: Request timeout in seconds.
