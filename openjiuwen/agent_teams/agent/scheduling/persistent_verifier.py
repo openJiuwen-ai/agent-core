@@ -72,17 +72,13 @@ class CandidateArtifact:
 
     @property
     def verdict_label(self) -> CheckStatus:
+        """Return three-valued status (``pass``, ``fail``, or honest ``unknown``)."""
         if self.is_eligible:
             return "pass"
-        if (
-            self.business_status == "fail"
-            or self.security_status == "fail"
-            or (
-                self.business_status == "pass"
-                and self.security_status == "pass"
-                and (not self.cleanup_passed or not self.target_unchanged)
-            )
-        ):
+        if self.business_status == "fail" or self.security_status == "fail":
+            return "fail"
+        safety_failed = not self.cleanup_passed or not self.target_unchanged
+        if self.business_status == "pass" and self.security_status == "pass" and safety_failed:
             return "fail"
         return "unknown"
 
@@ -109,6 +105,7 @@ class ArbitrationOutcome:
 
     @property
     def winner(self) -> RankedCandidate | None:
+        """Return the top-ranked passing candidate, or ``None`` if none passed."""
         return self.ranked_passing[0] if self.ranked_passing else None
 
 
@@ -247,17 +244,21 @@ class PersistentVerifierLoop:
 
     @property
     def current_round(self) -> int:
+        """Return the authoritative count of evaluated rounds."""
         return self._round_index
 
     @property
     def history(self) -> tuple[CandidateArtifact, ...]:
+        """Return all evaluated candidate artifacts across rounds."""
         return tuple(self._history)
 
     @property
     def round_decisions(self) -> tuple[VerificationDecision, ...]:
+        """Return all emitted round decisions in order."""
         return tuple(self._round_decisions)
 
     def reset(self) -> None:
+        """Reset round counter, candidate history, and emitted decisions."""
         self._round_index = 0
         self._history.clear()
         self._round_decisions.clear()
