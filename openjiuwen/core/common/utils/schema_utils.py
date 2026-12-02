@@ -16,30 +16,38 @@ from openjiuwen.core.common.exception.errors import ValidationError, build_error
 @lru_cache
 def _normalized_input_validator(validator_class):
     """Honor the binary and nullable types emitted by CallableSchemaExtractor."""
-    validate_type = validator_class.VALIDATORS["type"]
+    def for_tool_input(keyword):
+        validate = validator_class.VALIDATORS[keyword]
 
-    def validate_input_type(validator, expected, value, schema):
-        if value is None and schema.get("nullable") is True:
-            return
-        if expected == "string" and schema.get("format") == "binary" and isinstance(value, bytes):
-            return
-        yield from validate_type(validator, expected, value, schema)
+        def validate_value(validator, constraint, value, schema):
+            if value is None and schema.get("nullable") is True:
+                return
+            if keyword == "type" and isinstance(value, bytes):
+                if constraint == "string" and schema.get("format") == "binary":
+                    return
+            yield from validate(validator, constraint, value, schema)
 
+        return validate_value
+
+    # Older drafts do not define const. Keep the selected draft's keyword set.
+    keywords = {
+        key: for_tool_input(key) for key in ("type", "enum", "const") if key in validator_class.VALIDATORS
+    }
     # Python tools can supply tuples for array arguments. Array keywords such
     # as items must see them too, including when the tuple occurs inside a union.
     original_types = validator_class.TYPE_CHECKER
     input_types = original_types.redefine(
         "array", lambda _, value: isinstance(value, tuple) or original_types.is_type(value, "array")
     )
-    return extend(validator_class, {"type": validate_input_type}, type_checker=input_types)
+    return extend(validator_class, keywords, type_checker=input_types)
 
 
-def _enum_error(errors):
+def _allowed_value_error(errors):
     """Combinators report failing branch constraints in the error context."""
     for error in errors:
-        if error.validator == "enum":
+        if error.validator in ("enum", "const"):
             return error
-        nested = _enum_error(error.context)
+        nested = _allowed_value_error(error.context)
         if nested is not None:
             return nested
     return None
@@ -172,47 +180,56 @@ class SchemaUtils:
     @staticmethod
     def _validate_dict_schema(data: Any, schema: dict, *, format_result: bool) -> Any:
         try:
+            model = None
             try:
                 jsonschema_validate(data, schema)
             except JsonSchemaValidationError:
                 # Preserve the existing opportunity to coerce values or fill defaults.
-                instance = SchemaUtils.get_schema_class(schema).model_validate(data)
-            else:
-                if not format_result:
-                    return
-                try:
+                model = SchemaUtils.get_schema_class(schema)
+                instance = model.model_validate(data)
+                SchemaUtils._checked_dict_values(data, schema, instance)
+            if not format_result:
+                return
+
+            # Validate before copying, then check the actual values returned by
+            # formatting (a schema default or a Python object's copy can change them).
+            try:
+                if model is None:
                     model = SchemaUtils.get_schema_class(schema)
-                    instance = model() if data is None else model.model_validate(deepcopy(data))
-                except Exception as e:
-                    raise build_error(StatusCode.SCHEMA_FORMAT_INVALID, cause=e, reason=str(e), data=data) from e
-
-            formatted = instance.model_dump(by_alias=True)
-            if schema.get("type", "object") == "object":
-                # Serialized aliases and explicit defaults are part of the input
-                # contract. Unset optional fields get a synthetic None during formatting.
-                properties = schema.get("properties", {})
-                supplied = instance.model_dump(by_alias=True, exclude_unset=True)
-                raw = data if isinstance(data, dict) else {}
-                extras = {key: value for key, value in raw.items() if key not in type(instance).model_fields}
-                candidate = {
-                    **extras,
-                    **{key: value for key, value in formatted.items() if "default" in properties.get(key, {})},
-                    **supplied,
-                }
-            else:
-                candidate = formatted["value"]
-
-            # Other validation failures can describe Python-native arguments accepted
-            # by the formatter. Only a remaining enum failure changes this fallback.
-            validator = _normalized_input_validator(validator_for(schema))(schema)
-            error = _enum_error(validator.iter_errors(candidate))
-            if error is not None:
-                raise error
-            return formatted
+                instance = model() if data is None else model.model_validate(deepcopy(data))
+            except Exception as e:
+                raise build_error(StatusCode.SCHEMA_FORMAT_INVALID, cause=e, reason=str(e), data=data) from e
+            return SchemaUtils._checked_dict_values(data, schema, instance)
         except ValidationError:
             raise
         except Exception as e:
             raise build_error(StatusCode.SCHEMA_VALIDATE_INVALID, cause=e, reason=str(e), data=data) from e
+
+    @staticmethod
+    def _checked_dict_values(data: Any, schema: dict, instance: BaseModel) -> dict:
+        formatted = instance.model_dump(by_alias=True)
+        if schema.get("type", "object") == "object":
+            # Serialized aliases and explicit defaults are part of the input
+            # contract. Unset optional fields get a synthetic None during formatting.
+            properties = schema.get("properties", {})
+            supplied = instance.model_dump(by_alias=True, exclude_unset=True)
+            raw = data if isinstance(data, dict) else {}
+            extras = {key: value for key, value in raw.items() if key not in type(instance).model_fields}
+            candidate = {
+                **extras,
+                **{key: value for key, value in formatted.items() if "default" in properties.get(key, {})},
+                **supplied,
+            }
+        else:
+            candidate = formatted["value"]
+
+        # Other validation failures can describe Python-native arguments accepted
+        # by the formatter. Enums and constants still constrain the resulting value.
+        validator = _normalized_input_validator(validator_for(schema))(schema)
+        error = _allowed_value_error(validator.iter_errors(candidate))
+        if error is not None:
+            raise error
+        return formatted
 
     @staticmethod
     def get_schema_dict(schema: Type[BaseModel]) -> Optional[Dict[str, Any]]:
@@ -309,8 +326,8 @@ class SchemaUtils:
 
         for field_name, field_schema in properties.items():
             field_type = SchemaUtils._convert_schema_to_type(field_schema)
-            # For optional fields and don't have default values
-            if field_name not in required:
+            # A nullable field still has to be present when it is required.
+            if field_name not in required or field_schema.get("nullable") is True:
                 field_type = typing.Optional[field_type]
             
             # Handle field names with leading underscores (not allowed by Pydantic)
@@ -484,8 +501,9 @@ class SchemaUtils:
         if serialization_alias is not None:
             field_kwargs["serialization_alias"] = serialization_alias
 
-        if "enum" in schema:
-            field_kwargs["json_schema_extra"] = {"enum": schema["enum"]}
+        schema_extra = {key: schema[key] for key in ("enum", "const", "nullable") if key in schema}
+        if schema_extra:
+            field_kwargs["json_schema_extra"] = schema_extra
 
         # String-specific constraints
         if schema.get("type") == "string":

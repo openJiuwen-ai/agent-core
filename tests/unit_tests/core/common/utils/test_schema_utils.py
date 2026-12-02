@@ -1,6 +1,8 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
+from threading import Lock
+from types import SimpleNamespace
 from typing import (
     Any,
     Dict,
@@ -13,6 +15,7 @@ from pydantic import (
     Field,
 )
 
+from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import ValidationError
 from openjiuwen.core.common.utils.schema_utils import SchemaUtils
 
@@ -324,3 +327,47 @@ def test_enum_with_native_binary_alternative_and_nested_tuple():
     assert SchemaUtils.format_with_schema({"rows": [(b"\xff",)]}, schema)["rows"] == [(b"\xff",)]
     with pytest.raises(ValidationError):
         SchemaUtils.format_with_schema({"rows": [(3,)]}, schema)
+
+
+COERCION_SCHEMA = {"properties": {"level": {"type": "integer", "enum": [1, 2]}, "context": {}}}
+
+
+def test_coercion_format_isolates_mutable_input():
+    context = SimpleNamespace(notes=[])
+    result = SchemaUtils.format_with_schema({"level": "1", "context": context}, COERCION_SCHEMA)
+
+    assert result["level"] == 1
+    result["context"].notes.append("updated")
+    assert context.notes == []
+
+
+def test_coercion_validation_does_not_require_copyable_input():
+    data = {"level": "1", "context": Lock()}
+    assert SchemaUtils.validate_with_schema(data, COERCION_SCHEMA) is None
+
+
+@pytest.mark.parametrize(("level", "expected"), [
+    ("1", StatusCode.SCHEMA_FORMAT_INVALID),
+    ("invalid", StatusCode.SCHEMA_VALIDATE_INVALID),
+    ("3", StatusCode.SCHEMA_VALIDATE_INVALID),
+])
+def test_coercion_format_reports_validation_before_copy_failure(level, expected):
+    with pytest.raises(ValidationError) as exc_info:
+        SchemaUtils.format_with_schema({"level": level, "context": Lock()}, COERCION_SCHEMA)
+    assert exc_info.value.code == expected.code
+
+
+def test_const_follows_declared_schema_draft():
+    draft4 = {"$schema": "http://json-schema.org/draft-04/schema#",
+              "properties": {"value": {"type": "integer", "const": 1}}}
+    assert SchemaUtils.format_with_schema({"value": "2"}, draft4) == {"value": 2}
+
+
+@pytest.mark.parametrize("constraint", [{"enum": ["red", "green"]}, {"const": "red"}])
+def test_nullable_value_constraint_survives_model_round_trip(constraint):
+    field = {"type": "string", "nullable": True, **constraint}
+    schema = {"type": "object", "properties": {"color": field}, "required": ["color"]}
+    round_tripped = SchemaUtils.get_schema_dict(SchemaUtils.get_schema_class(schema))
+    assert SchemaUtils.format_with_schema({"color": None}, round_tripped) == {"color": None}
+    with pytest.raises(ValidationError):
+        SchemaUtils.format_with_schema({"color": "blue"}, round_tripped)
