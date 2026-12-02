@@ -8,6 +8,7 @@ import io
 import json
 import os
 import pathlib
+import posixpath
 import re
 import shlex
 import sys
@@ -28,7 +29,7 @@ from openjiuwen.core.session import get_current_session
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.tool.base import Tool
 from openjiuwen.core.sys_operation import OperationMode, SysOperation
-from openjiuwen.core.sys_operation.cwd import get_agent_history_root, get_cwd
+from openjiuwen.core.sys_operation.cwd import get_agent_history_root, get_cwd, get_cwd_remote
 from openjiuwen.harness.prompts.tools import ToolCardBuildOptions, build_tool_card
 from openjiuwen.harness.tools.base_tool import ToolOutput
 
@@ -887,13 +888,55 @@ class _TokenBudget:
         return self.spent >= self.max_tokens
 
 
+def _is_remote_posix_cwd(work_dir: str) -> bool:
+    """远端工作区（模型 B）判定：cwd 指向 Linux 载体上的 POSIX 路径。
+
+    两个信号任一命中即为远端：
+    - ``get_cwd_remote()``：宿主装配时显式打标（``init_cwd(remote=True)``）；
+    - Windows 宿主 + 以 ``/`` 开头的 cwd：本地 cwd 必为盘符 / UNC 路径，
+      POSIX cwd 只能来自远端 Linux 沙箱。与 ``cwd._resolve`` / BashTool 的
+      ``_skip_host_isdir`` 同款启发式；Linux/macOS 宿主的本地路径同样以
+      ``/`` 开头，故必须限定 ``nt``，否则本地路径会被误判成远端。
+    """
+    if get_cwd_remote():
+        return True
+    return os.name == "nt" and work_dir.startswith("/") and not work_dir.startswith("//")
+
+
+def _looks_like_windows_drive_path(expanded: str) -> bool:
+    """盘符路径（``C:\\foo`` / ``D:/bar``）与盘符相对形式（``C:foo`` / 裸 ``C:``）。
+
+    均为宿主机专属（Linux 载体无法访问）；后者不带分隔符，漏拦会在远端被
+    静默拼成 ``/workspace/C:foo``（评审 #206041151）。
+    """
+    return len(expanded) >= 2 and expanded[0].isalpha() and expanded[1] == ":"
+
+
+def _is_unc_path(path_value: str) -> bool:
+    return path_value.startswith("\\\\") or path_value.startswith("//")
+
+
 def _resolve_tool_file_path(operation: SysOperation, file_path: str) -> str:
     """Resolve relative tool paths against the configured sys_operation work_dir.
 
-    Keeps UNC paths unchanged. Relative paths are only accepted when the operation
-    exposes a work_dir; otherwise the caller must still provide an absolute path.
+    Keeps UNC paths unchanged in local (host) mode; remote-sandbox mode rejects
+    them as host paths instead. Relative paths are only accepted when the
+    operation exposes a work_dir; otherwise the caller must still provide an
+    absolute path.
     """
     expanded = os.path.expanduser(file_path)
+    work_dir = get_cwd()
+    remote_cwd = _is_remote_posix_cwd(work_dir)
+    # 第二道防线（远端工作区）：盘符路径（含盘符相对形式 C:foo / 裸 C:，
+    # 评审 #206041151）与 UNC 路径（\\server\share / //server/share）都指向
+    # 宿主机文件系统，原样转发给 Linux 载体只会得到失配的 sandbox_path，
+    # 或被载体当普通文件名静默错位（评审 #205928846：\ 在 Linux 侧不是
+    # 分隔符）。在此响亮报错并指路沙箱内路径，而不是透传。
+    if remote_cwd and (_looks_like_windows_drive_path(expanded) or _is_unc_path(expanded)):
+        raise ValueError(
+            f"远端沙箱工作区模式下不能访问宿主机路径 {expanded}："
+            f"请使用沙箱内路径（{work_dir} 下的相对路径或 POSIX 绝对路径）"
+        )
     if expanded.startswith("\\\\") or expanded.startswith("//") or os.path.isabs(expanded):
         return expanded
     # 远端工作区（E2B/WSL 沙箱）：POSIX 绝对路径（如 /workspace/test.txt）在 Windows
@@ -903,12 +946,17 @@ def _resolve_tool_file_path(operation: SysOperation, file_path: str) -> str:
     if expanded.startswith("/"):
         return expanded
 
-    work_dir = get_cwd()
+    if remote_cwd:
+        # cwd 基路径同款保护：Windows 宿主上 ``Path("/workspace").resolve()`` 会
+        # 补上当前盘符（→ C:\workspace），相对路径随之被拼成宿主机路径转发给
+        # Linux 载体（write_file("hwj.txt") → upload?sandbox_path=C:\workspace\hwj.txt）。
+        # 远端语义下改用 posixpath 拼接，保证字节级沙箱路径；normpath 折叠 ./..
+        # 与本地 ``Path.resolve()`` 的规范化职责对等（不做物理 symlink 解析——
+        # 载体侧文件系统才是权威）。反斜杠先归一化为 /：posixpath 不把 ``\``
+        # 当分隔符，Windows 宿主上模型常给出 ``sub\a.txt``，不归一化会在载体
+        # 侧得到名为 ``sub\a.txt`` 的单层文件（评审 #205881333）。
+        return posixpath.normpath(posixpath.join(work_dir, expanded.replace("\\", "/")))
     return str((pathlib.Path(work_dir).expanduser().resolve() / expanded).resolve())
-
-
-def _is_unc_path(path_value: str) -> bool:
-    return path_value.startswith("\\\\") or path_value.startswith("//")
 
 
 class ReadFileTool(Tool):
@@ -2731,7 +2779,13 @@ class GlobTool(Tool):
     def _resolve_search_path(self, path: Optional[str]) -> str:
         if path:
             return _resolve_tool_file_path(self.operation, path)
-        return str(pathlib.Path(get_cwd()).expanduser().resolve())
+        work_dir = get_cwd()
+        if _is_remote_posix_cwd(work_dir):
+            # 远端工作区：cwd 已是沙箱侧 POSIX 路径，Windows 的
+            # ``Path.resolve()`` 会补盘符（/workspace → C:\workspace），
+            # 作为默认搜索根转发给载体后必然失配。原样返回沙箱路径。
+            return work_dir
+        return str(pathlib.Path(work_dir).expanduser().resolve())
 
     def _relativize_paths(self, paths: List[str], base_path: str) -> List[str]:
         # FsOperation.search_files resolves symlinks internally (via Path.resolve),
@@ -2828,8 +2882,15 @@ class ListDirTool(Tool):
         self.operation = operation
 
     async def invoke(self, inputs: Dict[str, Any], **kwargs) -> ToolOutput:
-        path = inputs.get("path", ".")
         show_hidden = inputs.get("show_hidden", False)
+        # 相对路径（含缺省 "."）统一经 _resolve_tool_file_path 解析（评审
+        # CR-003：同族工具均已接入）：远端模式下落点跟随 agent 侧 get_cwd()
+        # 推进（cd sub 后 list_files() → /workspace/sub），而不是载体 sidecar
+        # 进程自身的 cwd；本地模式与 local fs op 的 get_cwd() 基准语义等价。
+        try:
+            path = _resolve_tool_file_path(self.operation, inputs.get("path", "."))
+        except ValueError as exc:
+            return ToolOutput(success=False, error=str(exc))
 
         files_res = await self.operation.fs().list_files(path)
         dirs_res = await self.operation.fs().list_directories(path)
@@ -2938,7 +2999,13 @@ class GrepTool(Tool):
     def _resolve_search_path(self, path: Optional[str]) -> str:
         if path:
             return _resolve_tool_file_path(self.operation, path)
-        return str(pathlib.Path(get_cwd()).expanduser().resolve())
+        work_dir = get_cwd()
+        if _is_remote_posix_cwd(work_dir):
+            # 远端工作区：cwd 已是沙箱侧 POSIX 路径，Windows 的
+            # ``Path.resolve()`` 会补盘符（/workspace → C:\workspace），
+            # 作为默认搜索根转发给载体后必然失配。原样返回沙箱路径。
+            return work_dir
+        return str(pathlib.Path(work_dir).expanduser().resolve())
 
     def _build_rg_command(
             self,
