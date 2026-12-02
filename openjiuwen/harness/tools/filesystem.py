@@ -1052,12 +1052,7 @@ class ReadFileTool(Tool):
             raise RuntimeError("PDF content is not bytes")
 
         try:
-            pdf_file = pdfplumber.open(io.BytesIO(content))
-        except Exception as exc:
-            raise RuntimeError(self._pdf_read_failure_message(file_path, exc)) from exc
-
-        try:
-            with pdf_file as pdf:
+            with pdfplumber.open(io.BytesIO(content)) as pdf:
                 total_pages = len(pdf.pages)
 
                 # Require pages param when document is too long to inline safely.
