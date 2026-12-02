@@ -8,8 +8,9 @@ Provides a lightweight, strictly additive shared message board primitive for
 
 - Strictly monotonic per-team integer ``seq`` (eliminating millisecond-timestamp
   tie bugs and clock-skew hazards).
-- Incremental atomic JSONL persistence (append + flush + fsync) with crash-safe
-  hydration that tolerates a truncated trailing line from an interrupted write.
+- Incremental JSONL persistence (append + flush + fsync) with crash-safe
+  hydration that tolerates a truncated trailing line and guarantees subsequent
+  appends always start on a fresh physical line.
 - Integer ``last_read_seq`` cursor tracking per member for loss-free delta
   replay (``read_board(since=...)``) and targeted ``#seq`` lookup
   (``read_board(seqs=[...])``).
@@ -20,11 +21,13 @@ Provides a lightweight, strictly additive shared message board primitive for
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import os
 import re
 import threading
+import weakref
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,6 +36,9 @@ from typing import Any, Sequence
 logger = logging.getLogger(__name__)
 
 _REF_SEQ_RE = re.compile(r"(?<![A-Za-z0-9_])#(\d+)\b")
+_NON_FSYNCABLE_ERRNOS = frozenset(
+    e for e in (errno.EINVAL, getattr(errno, "EOPNOTSUPP", errno.EINVAL), errno.EBADF)
+)
 
 
 class BoardBudgetExceededError(RuntimeError):
@@ -60,13 +66,21 @@ def extract_ref_seqs(content: str) -> tuple[int, ...]:
 def _validate_jsonl_path(jsonl_path: Path, *, strict_path: bool) -> Path:
     """Validate JSONL path safely across Windows and POSIX platforms."""
     target = Path(jsonl_path)
-    if strict_path and target.is_symlink():
-        parent_resolved = os.path.normcase(str(target.parent.resolve()))
-        target_resolved = os.path.normcase(str(target.resolve()))
-        if not target_resolved.startswith(parent_resolved + os.sep):
-            raise ValueError(
-                f"Refusing symlink JSONL path escaping parent directory: {target}"
-            )
+    if strict_path:
+        parent = target.parent
+        parent_resolved = os.path.normcase(str(parent.resolve()))
+        if target.is_symlink():
+            target_resolved = os.path.normcase(str(target.resolve()))
+            if not target_resolved.startswith(parent_resolved + os.sep):
+                raise ValueError(
+                    f"Refusing symlink JSONL path escaping parent directory: {target}"
+                )
+        if parent.is_symlink():
+            grandparent_resolved = os.path.normcase(str(parent.parent.resolve()))
+            if not parent_resolved.startswith(grandparent_resolved + os.sep):
+                raise ValueError(
+                    f"Refusing symlink parent directory escaping root: {parent}"
+                )
     return target
 
 
@@ -122,7 +136,7 @@ class BoardCursor:
 
 
 class BoardDao:
-    """Single-writer monotonic-seq shared board with atomic JSONL append.
+    """Single-writer monotonic-seq shared board with crash-safe JSONL append.
 
     Serializes all writes so ``seq`` is strictly contiguous (``1, 2, 3, ...``)
     under concurrent async or threaded callers.
@@ -140,8 +154,9 @@ class BoardDao:
         if not str(team_id or "").strip():
             raise ValueError("team_id must be non-empty")
         self.team_id = str(team_id).strip()
+        self._strict_path = bool(strict_path)
         self._jsonl_path = (
-            _validate_jsonl_path(Path(jsonl_path), strict_path=strict_path)
+            _validate_jsonl_path(Path(jsonl_path), strict_path=self._strict_path)
             if jsonl_path is not None
             else None
         )
@@ -151,7 +166,9 @@ class BoardDao:
         )
 
         self._thread_lock = threading.RLock()
-        self._async_locks: dict[int, asyncio.Lock] = {}
+        self._async_locks: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Lock
+        ] = weakref.WeakKeyDictionary()
         self._messages: list[BoardMessage] = []
         self._cursors: dict[str, BoardCursor] = {}
         self._corrupt_lines_skipped = 0
@@ -160,12 +177,12 @@ class BoardDao:
             self._hydrate_from_jsonl()
 
     def _get_async_lock(self) -> asyncio.Lock:
-        loop_id = id(asyncio.get_running_loop())
+        loop = asyncio.get_running_loop()
         with self._thread_lock:
-            lock = self._async_locks.get(loop_id)
+            lock = self._async_locks.get(loop)
             if lock is None:
                 lock = asyncio.Lock()
-                self._async_locks[loop_id] = lock
+                self._async_locks[loop] = lock
             return lock
 
     @property
@@ -242,18 +259,38 @@ class BoardDao:
                 if m.seq > since and (channel is None or m.channel == channel)
             )
 
+    def _needs_leading_newline(self) -> bool:
+        """Return True if an existing non-empty JSONL file lacks a trailing newline."""
+        if self._jsonl_path is None or not self._jsonl_path.is_file():
+            return False
+        size = self._jsonl_path.stat().st_size
+        if size <= 0:
+            return False
+        with self._jsonl_path.open("rb") as fh:
+            fh.seek(-1, os.SEEK_END)
+            return fh.read(1) != b"\n"
+
     def _append_jsonl_sync(self, msg: BoardMessage) -> None:
         if self._jsonl_path is None:
             return
+        _validate_jsonl_path(self._jsonl_path, strict_path=self._strict_path)
         self._jsonl_path.parent.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(msg.to_dict(), ensure_ascii=False, separators=(",", ":")) + "\n"
+        prefix = "\n" if self._needs_leading_newline() else ""
+        line = prefix + json.dumps(msg.to_dict(), ensure_ascii=False, separators=(",", ":")) + "\n"
         with self._jsonl_path.open("a", encoding="utf-8") as fh:
             fh.write(line)
             fh.flush()
             try:
                 os.fsync(fh.fileno())
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.error(
+                    "BoardDao(%s) fsync failed for seq=%d: %s",
+                    self.team_id,
+                    msg.seq,
+                    exc,
+                )
+                if exc.errno not in _NON_FSYNCABLE_ERRNOS:
+                    raise
 
     def _commit_sync(
         self,
@@ -327,9 +364,10 @@ class BoardDao:
         mentions: Sequence[str] = (),
         metadata: dict[str, Any] | None = None,
     ) -> BoardMessage:
-        """Asynchronously append a strictly monotonic-seq message."""
+        """Asynchronously append a strictly monotonic-seq message without blocking the loop."""
         async with self._get_async_lock():
-            return self._commit_sync(
+            return await asyncio.to_thread(
+                self._commit_sync,
                 agent_name,
                 content,
                 channel=channel,
@@ -348,7 +386,13 @@ class BoardDao:
         limit: int = 20,
         member_name: str | None = None,
     ) -> list[BoardMessage]:
-        """Loss-free cursor replay (``since``) or targeted ``#seq`` lookup (``seqs``)."""
+        """Loss-free cursor replay (``since``) or targeted ``#seq`` lookup (``seqs``).
+
+        Global ``member_name`` cursor advancement occurs ONLY on unfiltered
+        ``since`` delta reads (``seqs is None and channel is None and
+        message_type is None``) so targeted ``seqs`` or filtered views never
+        skip unread messages.
+        """
         with self._thread_lock:
             if seqs is not None:
                 wanted = {int(s) for s in seqs}
@@ -369,9 +413,9 @@ class BoardDao:
                     and (message_type is None or m.message_type == message_type)
                 ]
                 result = filtered[: max(1, int(limit))]
+                if member_name and result and channel is None and message_type is None:
+                    self.advance_cursor(member_name, result[-1].seq)
 
-            if member_name and result:
-                self.advance_cursor(member_name, result[-1].seq)
             return list(result)
 
 
