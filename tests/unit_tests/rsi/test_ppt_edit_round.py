@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.agents.edit import plan_sources
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import SUPPORTED_PROBES
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.edit_rubrics import edit_rubrics, write_edit_rubrics
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import (
     EvaluationReport,
@@ -156,6 +157,68 @@ def test_edit_rubrics_guard_passed_probes_and_name_open_fixes(tmp_path: Path) ->
     assert "Quoted figures match source" in fix["D02"]["pass_if"]
     assert "PPT02" not in fix
     assert "C99" not in guard
+
+
+def test_edit_rubrics_fix_only_unresolved_issues_with_valid_rules(tmp_path: Path) -> None:
+    report = _report(tmp_path)
+    probe_path = tmp_path / report.ppt_bench.probe_file
+    definitions = json.loads(probe_path.read_text(encoding="utf-8"))
+    definitions["probes"]["custom-probe"] = definitions["probes"]["PPT02"]
+    definitions["probes"]["incomplete-probe"] = {"focus": "Focus", "pass_if": "Pass", "fail_if": []}
+    probe_path.write_text(json.dumps(definitions), encoding="utf-8")
+    report.issues.extend([
+        Issue(
+            issue_id="ISSUE-4",
+            category="density_imbalance",
+            severity="medium",
+            status="regressed",
+            affected_slides=[4],
+            description="Layout is cramped again",
+            source_probe="B09",
+            source_probes=["B09", "A01", "custom-probe", "A05", "incomplete-probe"],
+        ),
+        Issue(
+            issue_id="ISSUE-5",
+            category="density_imbalance",
+            severity="medium",
+            affected_slides=[2, 4],
+            description="Layout is cramped",
+            source_probes=["B09", "D06"],
+        ),
+    ])
+
+    fix = {item["probe_id"]: item for item in edit_rubrics(report, tmp_path)["fix"]}
+
+    assert set(fix) == {"D02", "B09", "A01", "custom-probe", "D06"}
+    assert fix["custom-probe"]["kind"] == "dynamic"
+    assert fix["B09"]["issue_ids"] == ["ISSUE-4", "ISSUE-5"]
+    assert fix["B09"]["slides"] == [2, 4]
+    assert fix["D06"]["issue_ids"] == ["ISSUE-5"]
+
+
+def test_edit_rubrics_loads_all_registered_static_rules(tmp_path: Path) -> None:
+    report = _report(tmp_path)
+    report.ppt_bench.probes = [
+        ScoredProbe(probe_id=probe_id, dimension="fixed_probes", status="passed", reason="", affected_slides=[1])
+        for probe_id in sorted(SUPPORTED_PROBES)
+    ]
+
+    guard = {item["probe_id"]: item for item in edit_rubrics(report, tmp_path)["guard"]}
+
+    assert {probe_id for probe_id, item in guard.items() if item["kind"] == "fixed"} == SUPPORTED_PROBES
+    assert [line for line in guard["B09"]["fail_if"].splitlines() if line.startswith("### ")] == [
+        "### Fail if - sparse_content",
+        "### Fail if - cramped_content",
+        "### Fail if - element_undersized",
+        "### Fail if - column_height_mismatch",
+    ]
+    assert [line for line in guard["D06"]["pass_if"].splitlines() if line.startswith("### ")] == [
+        "### Pass if — Spelling",
+        "### Pass if — Grammar",
+        "### Pass if — Language Consistency",
+    ]
+    assert "Do not flag" not in guard["B09"]["fail_if"]
+    assert "## Fail if" not in guard["D06"]["pass_if"]
 
 
 def test_plan_sources_lists_pages_and_existing_materials(tmp_path: Path) -> None:

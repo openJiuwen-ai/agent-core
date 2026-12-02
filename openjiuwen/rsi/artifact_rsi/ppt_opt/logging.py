@@ -103,8 +103,12 @@ class _Sink:
                 return
             self.warned = True
             try:
-                sys.stderr.write("PPT flow logging unavailable; task execution continues.\n")
-                sys.stderr.flush()
+                # Emit directly to the fallback handler to avoid re-entering the failed sink.
+                record = std_logging.LogRecord(
+                    "ppt_opt", std_logging.WARNING, "", 0,
+                    "PPT flow logging unavailable; task execution continues.", (), None,
+                )
+                _SafeConsoleHandler(sys.stderr).handle(record)
             except Exception:
                 # The fallback stream failed too. Release the disabled outputs.
                 self.close()

@@ -13,12 +13,12 @@ import re
 from pathlib import Path
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.issue_types import ISSUE_TYPE_DEFS
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import SUPPORTED_PROBES
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import write_json
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import EvaluationReport, Issue, ProbeGradeReport, ScoredProbe
 
 _PROMPTS = Path(__file__).resolve().parents[1] / "evaluation" / "_source" / "prompts" / "probes"
-_HEADING = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
-_PROBE_ID = re.compile(r"^(?:PPT\d+|C\d{2}|D\d{2}|E\d{2})$")
+_HEADING = re.compile(r"^##[ \t]+(.+?)[ \t]*$", re.MULTILINE)
 _UNRESOLVED = {"open", "regressed"}
 
 
@@ -55,24 +55,18 @@ def _guard(report: EvaluationReport, dynamic: dict) -> list[dict]:
 
 def _fix(report: EvaluationReport, dynamic: dict) -> list[dict]:
     grouped: dict[str, list[Issue]] = {}
-    order: list[str] = []
     for issue in report.issues:
         if issue.status not in _UNRESOLVED:
             continue
         for probe_id in _probe_ids(issue):
-            if probe_id not in dynamic and _PROBE_ID.fullmatch(probe_id) is None:
-                continue
-            if probe_id not in grouped:
-                grouped[probe_id] = []
-                order.append(probe_id)
-            if all(item.issue_id != issue.issue_id for item in grouped[probe_id]):
-                grouped[probe_id].append(issue)
+            issues = grouped.setdefault(probe_id, [])
+            if all(item.issue_id != issue.issue_id for item in issues):
+                issues.append(issue)
     entries = []
-    for probe_id in order:
+    for probe_id, issues in grouped.items():
         rubric = _rubric_for(probe_id, dynamic)
         if rubric is None:
             continue
-        issues = grouped[probe_id]
         covers, slides = _issue_coverage(issues)
         entry = _entry(probe_id, rubric, slides, covers)
         entry["issue_ids"] = [issue.issue_id for issue in issues]
@@ -133,7 +127,7 @@ def _load_dynamic(workspace: Path, report: EvaluationReport) -> dict:
     path = workspace / bench.probe_file
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {}
     probes = data.get("probes") if isinstance(data, dict) else None
     return probes if isinstance(probes, dict) else {}
@@ -142,17 +136,14 @@ def _load_dynamic(workspace: Path, report: EvaluationReport) -> dict:
 def _rubric_for(probe_id: str, dynamic: dict) -> dict | None:
     definition = dynamic.get(probe_id)
     if isinstance(definition, dict):
-        focus = str(definition.get("focus") or "").strip()
-        passed = str(definition.get("pass_if") or "").strip()
-        failed = str(definition.get("fail_if") or "").strip()
-        scope = definition.get("scope")
-        if focus and passed and failed:
+        focus, passed, failed = (definition.get(key) for key in ("focus", "pass_if", "fail_if"))
+        if all(isinstance(value, str) and value.strip() for value in (focus, passed, failed)):
             return {
                 "kind": "dynamic",
-                "scope": scope if scope in {"slide", "deck"} else "slide",
-                "focus": focus,
-                "pass_if": passed,
-                "fail_if": failed,
+                "scope": "deck" if definition.get("scope") == "deck" else "slide",
+                "focus": focus.strip(),
+                "pass_if": passed.strip(),
+                "fail_if": failed.strip(),
             }
     fixed = _fixed_text(probe_id)
     if fixed is None:
@@ -172,12 +163,14 @@ def _fixed_is_deck(probe_id: str) -> bool:
 
 
 def _fixed_text(probe_id: str) -> tuple[str, str, str] | None:
+    if probe_id not in SUPPORTED_PROBES:
+        return None
     matches = sorted(_PROMPTS.glob(f"{probe_id}_*.md"))
     if len(matches) != 1:
         return None
     try:
         text = matches[0].read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     focus = _section(text, "Focus")
     passed = _section(text, "Pass if")
@@ -189,14 +182,17 @@ def _fixed_text(probe_id: str) -> tuple[str, str, str] | None:
 
 def _section(text: str, heading: str) -> str:
     matches = list(_HEADING.finditer(text))
-    wanted = heading.casefold()
+    wanted = re.compile(rf"{re.escape(heading)}(?:\s*[-–—]\s*\S.*)?", re.IGNORECASE)
+    sections = []
     for index, match in enumerate(matches):
-        if match.group(1).strip().casefold() != wanted:
+        title = match.group(1)
+        if not wanted.fullmatch(title):
             continue
-        start = match.end()
         end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        return text[start:end].strip()
-    return ""
+        body = text[match.end():end].strip()
+        if body:
+            sections.append(body if title.casefold() == heading.casefold() else f"### {title}\n\n{body}")
+    return "\n\n".join(sections)
 
 
 __all__ = ["edit_rubrics", "write_edit_rubrics"]

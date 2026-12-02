@@ -87,13 +87,17 @@ def spatial_route(pages, baseline=None):
         slide_id = page["slide_id"]
         input_hash = _spatial_input_hash(page, policy)
         cached = previous.get(str(slide_id))
+        cache_matches_input = cached and cached.get("input_sha256") == input_hash
         if (
-            cached
-            and cached.get("input_sha256") == input_hash
+            cache_matches_input
             and tuple(record.get("probe_id") for record in cached.get("probes", [])) == SPATIAL_PROBES
             and all(record["status"] in {"passed", "failed"} for record in cached["probes"])
         ):
-            result = {"validity": page["validity"], "probes": copy.deepcopy(cached["probes"]), "input_sha256": input_hash}
+            result = {
+                "validity": page["validity"],
+                "probes": copy.deepcopy(cached["probes"]),
+                "input_sha256": input_hash,
+            }
             for record in result["probes"]:
                 record.update(
                     execution="reused", reused_from=(baseline or {}).get("report_path", "selected spatial draft")
