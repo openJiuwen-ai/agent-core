@@ -40,6 +40,7 @@ generated: true
 | [harness/task_loop](#module-harness-task_loop) |
 | [harness/tools/browser_move/decision](#module-harness-tools-browser_move-decision) |
 | [harness/tools/subagent](#module-harness-tools-subagent) |
+| [symphony](#module-symphony) |
 | [symphony/shared/fingerprint](#module-symphony-shared-fingerprint) |
 | [tests/unit_tests/agent/react_agent](#module-tests-unit_tests-agent-react_agent) |
 
@@ -281,6 +282,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261102_1733_browser-pr-contract-review](harness/B_20261102_1733_browser-pr-contract-review.md) | B | Browser PR budget and exception contract corrections | ShowHsiang | 无独立 D：Local corrections to the existing explicit-budget and fact-retention contracts; no new architecture or feature. |
+
+<a id="module-symphony"></a>
+
+## symphony
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261202_1123_symphony-first-graph-binding](openjiuwen/symphony/B_20261202_1123_symphony-first-graph-binding.md) | B | 首次技能图谱构建前的目录绑定 | lin-xiaoyu | 无独立 D：修复首次绑定前读取图谱快照的文件副作用，并兼容旧版本留下的目录。 |
 
 <a id="module-symphony-shared-fingerprint"></a>
 
