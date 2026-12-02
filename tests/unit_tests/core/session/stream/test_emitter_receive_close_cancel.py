@@ -37,6 +37,34 @@ async def test_cancellation_propagates_when_timed_operation_finishes(operation: 
 
 
 @pytest.mark.asyncio
+async def test_timed_receive_yields_with_buffered_chunks() -> None:
+    queue = AsyncStreamQueue()
+    await queue.send("first")
+    await queue.send("second")
+    assert await queue.receive(timeout=1) == "first"
+
+    other_work = asyncio.Event()
+    asyncio.get_running_loop().call_soon(other_work.set)
+
+    assert await queue.receive(timeout=1) == "second"
+    assert other_work.is_set()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_timed_receive_keeps_buffered_chunk() -> None:
+    queue = AsyncStreamQueue()
+    await queue.send("chunk")
+
+    receive_task = asyncio.create_task(queue.receive(timeout=1))
+    asyncio.get_running_loop().call_soon(receive_task.cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await receive_task
+
+    assert await queue.receive(timeout=1) == "chunk"
+    await asyncio.wait_for(queue._stream_queue.join(), timeout=1)
+
+
+@pytest.mark.asyncio
 async def test_receive_times_out_on_empty_queue_and_can_retry() -> None:
     queue = AsyncStreamQueue()
     with pytest.raises(TimeoutError):
