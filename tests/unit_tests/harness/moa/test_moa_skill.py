@@ -75,8 +75,9 @@ def test_builtin_skill_has_real_metadata_and_structured_english_body() -> None:
     metadata = yaml.safe_load(frontmatter)
     assert metadata["name"] == CONSULT_SKILL_NAME == CONSULT_SKILL_FILE.parent.name
     assert metadata["description"]
-    assert body.count("\n## ") >= 4
-    assert "consult_reference_models" in body
+    assert "\n## When to Consult\n" in body
+    assert "\n## When to Continue Directly\n" in body
+    assert "consult_reference_models" in metadata["description"]
     assert not any("\u4e00" <= char <= "\u9fff" for char in text)
 
 
@@ -138,7 +139,7 @@ async def test_direct_config_loads_skill_without_a_new_factory(tmp_path) -> None
     config = DeepAgentConfig(
         model=primary,
         card=card,
-        moa=MoAConfig(reference_models=(_model(),)),
+        moa=MoAConfig(persist_reference_proposals=False, reference_models=(_model(),)),
         sys_operation=SysOperation(SysOperationCard(id=f"direct-skill-{uuid4().hex}")),
         workspace=Workspace(root_path=tmp_path),
         language="en",
@@ -505,7 +506,7 @@ async def test_native_skill_then_consultation_then_transient_proposal(deep_facto
         _call(CONSULT_TOOL, call_id="consult"),
         AssistantMessage(content="done"),
     )
-    deep, reference = deep_factory(primary)
+    deep, reference = deep_factory(primary, persist_reference_proposals=False)
     session = _session(deep)
     result = await deep.invoke("investigate alternatives", session=session)
     assert result["output"] == "done"
@@ -587,15 +588,15 @@ def test_candidate_configuration_rejects_invalid_directory(tmp_path, path_kind):
     if path_kind == "wrong_name":
         (directory / "SKILL.md").write_text("body", encoding="utf-8")
     with pytest.raises(BaseError, match="consultation_skill_dir"):
-        MoAConfig(reference_models=(_model(),), consultation_skill_dir="" if path_kind == "empty" else str(directory))
+        MoAConfig(persist_reference_proposals=False, reference_models=(_model(),), consultation_skill_dir="" if path_kind == "empty" else str(directory))
 
 
 @pytest.mark.level1
 def test_candidate_is_normalized_and_rejected_for_verifier(tmp_path):
     directory = _write_skill(tmp_path, CONSULT_SKILL_NAME)
-    config = MoAConfig(reference_models=(_model(),), consultation_skill_dir=str(directory / "."))
+    config = MoAConfig(persist_reference_proposals=False, reference_models=(_model(),), consultation_skill_dir=str(directory / "."))
     assert config.consultation_skill_dir == str(directory.resolve())
-    with pytest.raises(BaseError, match="only supported"):
+    with pytest.raises(BaseError, match="requires aggregator_on_demand"):
         replace(config, mode="verifier_routed", scorer=lambda *_: 0.5)
 
 
@@ -609,7 +610,7 @@ async def test_candidate_native_loading_and_consultation_exclude_sibling_skills(
         _call(CONSULT_TOOL),
         AssistantMessage(content="done"),
     )
-    deep, reference = deep_factory(primary, skill_dir=str(directory))
+    deep, reference = deep_factory(primary, skill_dir=str(directory), persist_reference_proposals=False)
     session = _session(deep)
     result = await deep.invoke("task", session=session)
     assert result["output"] == "done"
@@ -687,7 +688,7 @@ def _state() -> MoAState:
 @pytest.mark.level0
 @pytest.mark.parametrize("language", ["cn", "en"])
 def test_reference_card_uses_shared_metadata_and_keeps_execution_flags(language: str) -> None:
-    tool = ConsultReferenceModels(MoAConfig(reference_models=(_reference(),)), language=language)
+    tool = ConsultReferenceModels(MoAConfig(persist_reference_proposals=False, reference_models=(_reference(),)), language=language)
     assert tool.card.name == CONSULT_TOOL
     assert tool.card.description == get_tool_description(CONSULT_TOOL, language)
     assert tool.card.input_params == get_tool_input_params(CONSULT_TOOL, language)
@@ -702,7 +703,7 @@ def test_reference_card_uses_shared_metadata_and_keeps_execution_flags(language:
 @pytest.mark.parametrize("inputs", [{"context": "untrusted override"}, [], None])
 async def test_reference_tool_rejects_arguments_without_spending_budget(inputs) -> None:
     reference = _reference()
-    tool = ConsultReferenceModels(MoAConfig(reference_models=(reference,)))
+    tool = ConsultReferenceModels(MoAConfig(persist_reference_proposals=False, reference_models=(reference,)))
     state = _state()
     token = active_moa.set(state)
     try:
@@ -732,7 +733,7 @@ async def test_reference_tool_rejects_arguments_without_spending_budget(inputs) 
 )
 async def test_reference_tool_admission_failures_do_not_consult(field: str, value, error: str) -> None:
     reference = _reference()
-    tool = ConsultReferenceModels(MoAConfig(reference_models=(reference,)))
+    tool = ConsultReferenceModels(MoAConfig(persist_reference_proposals=False, reference_models=(reference,)))
     state = _state()
     setattr(state, field, value)
     token = active_moa.set(state)
@@ -752,7 +753,7 @@ async def test_reference_tool_requires_an_active_invocation() -> None:
     reference = _reference()
     token = active_moa.set(None)
     try:
-        output = await ConsultReferenceModels(MoAConfig(reference_models=(reference,))).invoke({})
+        output = await ConsultReferenceModels(MoAConfig(persist_reference_proposals=False, reference_models=(reference,))).invoke({})
     finally:
         active_moa.reset(token)
     assert output.success is False
@@ -764,7 +765,7 @@ async def test_reference_tool_requires_an_active_invocation() -> None:
 async def test_partial_reference_success_is_bound_to_next_turn_and_receipt_is_private() -> None:
     reference = _reference()
     failed = SimpleNamespace(invoke=AsyncMock(side_effect=RuntimeError("reference unavailable")))
-    tool = ConsultReferenceModels(MoAConfig(reference_models=(reference, failed)))
+    tool = ConsultReferenceModels(MoAConfig(persist_reference_proposals=False, reference_models=(reference, failed)))
     state = _state()
     token = active_moa.set(state)
     try:
@@ -772,7 +773,10 @@ async def test_partial_reference_success_is_bound_to_next_turn_and_receipt_is_pr
     finally:
         active_moa.reset(token)
     assert output.success is True
-    assert output.data == {"reference_count": 2, "success_count": 1}
+    assert output.data == {
+        "reference_count": 2, "success_count": 1, "retained_count": 1,
+        "outcome": "retained", "failure_stages": ["reference"],
+    }
     assert "private reference suggestion" not in str(output)
     assert state.reference_calls == 1
     assert state.proposals.ready.target == (state.active_key[0], 3)
@@ -784,7 +788,7 @@ async def test_partial_reference_success_is_bound_to_next_turn_and_receipt_is_pr
 @pytest.mark.asyncio
 async def test_exhausted_reference_budget_does_not_make_another_request() -> None:
     reference = _reference()
-    config = MoAConfig(reference_models=(reference,), verifier=VerifierConfig(max_reference_calls=1))
+    config = MoAConfig(persist_reference_proposals=False, reference_models=(reference,), verifier=VerifierConfig(max_reference_calls=1))
     state = _state()
     state.reference_calls = 1
     token = active_moa.set(state)
@@ -805,12 +809,15 @@ async def test_failed_references_report_failure_and_consume_the_attempt() -> Non
     state = _state()
     token = active_moa.set(state)
     try:
-        output = await ConsultReferenceModels(MoAConfig(reference_models=(reference,))).invoke({})
+        output = await ConsultReferenceModels(MoAConfig(persist_reference_proposals=False, reference_models=(reference,))).invoke({})
     finally:
         active_moa.reset(token)
     assert output.success is False
-    assert output.data == {"reference_count": 1, "success_count": 0}
-    assert output.error == "All reference models failed."
+    assert output.data == {
+        "reference_count": 1, "success_count": 0, "retained_count": 0,
+        "outcome": "unavailable", "failure_stages": ["reference"],
+    }
+    assert output.error == "Reference consultation unavailable; failed stages: reference."
     assert state.reference_calls == 1
     assert state.proposals.ready is None
 
@@ -823,7 +830,7 @@ async def test_consultation_cancellation_propagates() -> None:
     token = active_moa.set(state)
     try:
         with pytest.raises(asyncio.CancelledError):
-            await ConsultReferenceModels(MoAConfig(reference_models=(reference,))).invoke({})
+            await ConsultReferenceModels(MoAConfig(persist_reference_proposals=False, reference_models=(reference,))).invoke({})
     finally:
         active_moa.reset(token)
     assert state.reference_calls == 1
@@ -837,13 +844,16 @@ async def test_stream_without_a_target_keeps_receipt_and_does_not_bind_advice() 
     state.active_key = None
     token = active_moa.set(state)
     try:
-        tool = ConsultReferenceModels(MoAConfig(reference_models=(_reference(),)))
+        tool = ConsultReferenceModels(MoAConfig(persist_reference_proposals=False, reference_models=(_reference(),)))
         outputs = [output async for output in tool.stream({})]
     finally:
         active_moa.reset(token)
     assert len(outputs) == 1
     assert outputs[0].success is True
-    assert outputs[0].data == {"reference_count": 1, "success_count": 1}
+    assert outputs[0].data == {
+        "reference_count": 1, "success_count": 1, "retained_count": 1,
+        "outcome": "retained", "failure_stages": [],
+    }
     assert state.proposals.ready is None
 
 

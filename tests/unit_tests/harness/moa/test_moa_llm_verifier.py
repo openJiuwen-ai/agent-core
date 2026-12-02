@@ -36,9 +36,11 @@ from openjiuwen.harness.moa.verifier.llm_verifier.scorer import score_progress
 from openjiuwen.harness.prompts.moa_verifier import build_progress_prompt, format_steps
 
 
-def test_public_imports_resolve_to_one_class_and_keep_four_exports():
+def test_public_imports_resolve_to_one_class():
     assert moa.LlmVerifierProgressScorer is LlmVerifierProgressScorer
-    assert set(moa.__all__) == {"MoAConfig", "VerifierConfig", "JevConfig", "LlmVerifierProgressScorer"}
+    assert set(moa.__all__) == {
+        "MoAConfig", "VerifierConfig", "JevConfig", "LlmVerifierProgressScorer",
+    }
     assert len(moa.__all__) == 4
     assert importlib.util.find_spec("openjiuwen.harness.moa.verifier").submodule_search_locations is not None
     assert (

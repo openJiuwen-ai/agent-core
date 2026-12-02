@@ -244,7 +244,7 @@ async def test_reference_through_public_agent_reaches_primary_wire_with_unspecif
     model.model_client_config.use_shared_llm_http_client = True
     reference = primary()
     reference.invoke = AsyncMock(return_value=AssistantMessage(content=_MARKER))
-    deep = agent(model, MoAConfig(
+    deep = agent(model, MoAConfig(persist_reference_proposals=False,
         mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5,
     ))
     session_id = f"moa-wire-reference-{stream}-{session_mode}"
