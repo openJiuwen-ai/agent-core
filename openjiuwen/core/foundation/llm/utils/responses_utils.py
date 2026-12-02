@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import uuid
 from typing import Any, Iterable, Optional, Union
@@ -30,19 +31,70 @@ from openjiuwen.core.foundation.tool import ToolInfo
 
 # Cap for provider error metadata copied into error text (e.g. OpenRouter's error.metadata.raw).
 _MAX_ERROR_METADATA_CHARS = 500
+# Caps for the error raised on a stream event that is not valid JSON.
+_MAX_GARBLED_EVENT_MESSAGE_CHARS = 500
+_MAX_GARBLED_EVENT_SAMPLE_CHARS = 200
 
 
 class OpenAIAccountResponsesError(Exception):
-    """Raised when Responses API data cannot be prepared or parsed."""
+    """Raised when Responses API data cannot be prepared or parsed.
 
-    def __init__(self, message: str, *, status_code: Optional[int] = None, body: Any = None):
+    ``details`` is optional extra information for retry logic. For example,
+    ``{"should_retry": False}`` tells the model-call retry rail not to retry.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        body: Any = None,
+        details: Optional[dict[str, Any]] = None,
+    ):
         super().__init__(message)
         self.message = message
         self.status_code = status_code
         self.body = body
+        self.details = details
 
     def __str__(self) -> str:
         return self.message
+
+
+class ResponsesStreamInterruptedError(OpenAIAccountResponsesError):
+    """Raised when a Responses stream breaks before its closing event.
+
+    ``reason`` says how the stream broke:
+
+    - :attr:`CONNECTION_LOST`: the connection dropped while the reply was streaming.
+    - :attr:`MISSING_CLOSING_EVENT`: the stream ended without ``response.completed``
+      or ``response.incomplete``.
+    - :attr:`GARBLED_EVENT`: an event could not be read.
+
+    ``partial`` holds what the stream delivered before it broke (text, reasoning
+    and tool calls merged into one chunk), or None if nothing arrived. The reply
+    is unfinished, so it must not be used as an answer.
+    """
+
+    CONNECTION_LOST = "connection_lost"
+    MISSING_CLOSING_EVENT = "missing_closing_event"
+    GARBLED_EVENT = "garbled_event"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        partial: Optional[AssistantMessageChunk] = None,
+    ):
+        super().__init__(message)
+        self.reason = reason
+        self.partial = partial
+
+    def __reduce__(self):
+        # ``reason`` is keyword-only, so the default rebuild from ``args`` alone would fail
+        # in copy, deepcopy and pickle.
+        return functools.partial(type(self), reason=self.reason), (self.message,), self.__dict__
 
 
 @diagnostic_request
@@ -289,6 +341,10 @@ class ResponsesStreamParser:
     Reasoning parts (summary parts, ``reasoning_text`` parts, reasoning items)
     are separated by a newline, as :func:`parse_response` joins them.
 
+    The stream ends with ``response.completed`` or ``response.incomplete``
+    (:attr:`finished`); later events are ignored. ``response.failed``, ``error``
+    and ``response.cancelled`` raise :class:`OpenAIAccountResponsesError`.
+
     One parser instance serves exactly one response stream.
     """
 
@@ -311,6 +367,17 @@ class ResponsesStreamParser:
         # The reasoning part the last reasoning delta belonged to; a new part starts on a new line.
         self._reasoning_part: Optional[tuple[int, str, Any]] = None
         self._reasoning_emitted = False
+        self._finished = False
+        self._partial = _PartialOutput()
+
+    @property
+    def finished(self) -> bool:
+        """Whether the closing event (``response.completed`` or ``response.incomplete``) was parsed."""
+        return self._finished
+
+    def partial_output(self) -> Optional[AssistantMessageChunk]:
+        """Return what this stream has delivered so far as one chunk, or None if nothing came."""
+        return self._partial.chunk()
 
     def parse(self, event: Optional[dict[str, Any]]) -> Optional[AssistantMessageChunk]:
         """Turn one Responses SSE event into an ``AssistantMessageChunk``.
@@ -319,14 +386,20 @@ class ResponsesStreamParser:
             event: One decoded SSE event, or None for an empty block.
 
         Returns:
-            The chunk the event contributes, or None when it carries nothing.
+            The chunk the event contributes, or None when it carries nothing
+            or arrives after the closing event.
 
         Raises:
-            OpenAIAccountResponsesError: When the event reports a failed response.
+            OpenAIAccountResponsesError: When the event reports a failed or cancelled response.
         """
-        if not event:
+        if not event or self._finished:
             return None
+        chunk = self._parse_event(event)
+        if chunk is not None:
+            self._partial.add(chunk)
+        return chunk
 
+    def _parse_event(self, event: dict[str, Any]) -> Optional[AssistantMessageChunk]:
         event_type = str(event.get("type") or event.get("event") or "")
         if event_type in {"response.output_text.delta", "response.refusal.delta"}:
             return self._text_delta_chunk(event)
@@ -339,6 +412,7 @@ class ResponsesStreamParser:
         if event_type == "response.output_item.done":
             return self._done_output_item_chunk(event)
         if event_type in {"response.completed", "response.incomplete"}:
+            self._finished = True
             return _terminal_stream_chunk(
                 event,
                 event_type=event_type,
@@ -347,6 +421,15 @@ class ResponsesStreamParser:
             )
         if event_type in {"response.failed", "error"}:
             raise OpenAIAccountResponsesError(_stream_error_message(event))
+        if not event_type and isinstance(event.get("error"), dict):
+            # Some OpenAI-compatible proxies send an error Chat-style: data: {"error": {...}}, with no type.
+            raise OpenAIAccountResponsesError(_stream_error_message(event))
+        if event_type == "response.cancelled":
+            # Someone stopped this response on purpose; asking again would not help.
+            raise OpenAIAccountResponsesError(
+                "Responses stream was cancelled before the response finished.",
+                details={"should_retry": False},
+            )
         return None
 
     def _text_delta_chunk(self, event: dict[str, Any]) -> Optional[AssistantMessageChunk]:
@@ -527,6 +610,49 @@ class ResponsesStreamParser:
         return index
 
 
+class _PartialOutput:
+    """Text, reasoning and tool calls one stream has delivered so far.
+
+    Pieces are kept in lists, so a long stream costs no repeated copying. They are
+    joined into one chunk only when a broken stream reports what it delivered.
+    """
+
+    def __init__(self) -> None:
+        self._content: list[str] = []
+        self._reasoning: list[str] = []
+        # Call index -> (first fragment of the call, its argument pieces), in the order calls appeared.
+        self._calls: dict[Optional[int], tuple[ToolCall, list[str]]] = {}
+
+    def add(self, chunk: AssistantMessageChunk) -> None:
+        if isinstance(chunk.content, str) and chunk.content:
+            self._content.append(chunk.content)
+        if chunk.reasoning_content:
+            self._reasoning.append(chunk.reasoning_content)
+        for call in chunk.tool_calls or ():
+            # The parser gives every fragment of a call that call's index (also its provider
+            # index, which AssistantMessageChunk.__add__ matches fragments by).
+            if call.index not in self._calls:
+                self._calls[call.index] = (call, [call.arguments])
+                continue
+            first, arguments = self._calls[call.index]
+            arguments.append(call.arguments)
+            if not first.name and call.name:
+                self._calls[call.index] = (first.model_copy(update={"name": call.name}), arguments)
+
+    def chunk(self) -> Optional[AssistantMessageChunk]:
+        if not (self._content or self._reasoning or self._calls):
+            return None
+        tool_calls = [
+            call.model_copy(update={"arguments": "".join(arguments)}) for call, arguments in self._calls.values()
+        ]
+        return AssistantMessageChunk(
+            content="".join(self._content),
+            reasoning_content="".join(self._reasoning) or None,
+            tool_calls=tool_calls or None,
+            finish_reason="null",
+        )
+
+
 def _done_item_signature(item: dict[str, Any]) -> tuple[str, str, str]:
     """Type, call id and content of a done item, to tell a repeated done event from a new item."""
     item_type = str(item.get("type") or "")
@@ -620,7 +746,12 @@ def iter_sse_events(lines: Iterable[str]) -> Iterable[dict[str, Any]]:
 
 
 def parse_sse_block(lines: list[str]) -> Optional[dict[str, Any]]:
-    """Decode a single SSE block."""
+    """Decode a single SSE block.
+
+    Raises:
+        ResponsesStreamInterruptedError: When the block's data is not valid JSON
+            (reason :attr:`ResponsesStreamInterruptedError.GARBLED_EVENT`).
+    """
     event_type = ""
     data_parts: list[str] = []
 
@@ -650,7 +781,15 @@ def parse_sse_block(lines: list[str]) -> Optional[dict[str, Any]]:
     try:
         parsed = json.loads(raw_data)
     except json.JSONDecodeError as exc:
-        raise OpenAIAccountResponsesError(f"Invalid OpenAI account SSE JSON: {raw_data}") from exc
+        if event_type in {"error", "response.failed"}:
+            # Some gateways send their error as plain text: keep it, it is the provider's message.
+            raise OpenAIAccountResponsesError(
+                _bounded_event_text(f"Responses stream sent an '{event_type}' event that is not JSON: ", raw_data)
+            ) from exc
+        raise ResponsesStreamInterruptedError(
+            _garbled_event_message(event_type, raw_data),
+            reason=ResponsesStreamInterruptedError.GARBLED_EVENT,
+        ) from exc
 
     if not isinstance(parsed, dict):
         return None
@@ -1121,6 +1260,28 @@ def _stream_error_message(event: dict[str, Any]) -> str:
             message = f"{message} (metadata: {metadata})"
     code = (error or {}).get("code") or next((item["code"] for item in errors if item.get("code")), None)
     return f"Error code: {code} - {message}" if code else message
+
+
+def _garbled_event_message(event_type: str, raw_data: str) -> str:
+    """Short error text for a stream event that is not valid JSON: the event name and a short sample."""
+    name = f"'{event_type}'" if event_type else "without an event name"
+    return _bounded_event_text(
+        f"Responses stream event {name} is not valid JSON: ", raw_data, sample_chars=_MAX_GARBLED_EVENT_SAMPLE_CHARS
+    )
+
+
+def _bounded_event_text(prefix: str, raw_data: str, *, sample_chars: Optional[int] = None) -> str:
+    """``prefix`` and as much of ``raw_data`` as fits in the 500-character limit (or ``sample_chars``)."""
+    if sample_chars is None:
+        # Leave room for the "... [N chars]" marker.
+        sample_chars = max(0, _MAX_GARBLED_EVENT_MESSAGE_CHARS - len(prefix) - 20)
+    sample = raw_data
+    if len(sample) > sample_chars:
+        sample = f"{sample[:sample_chars]}... [{len(raw_data)} chars]"
+    message = prefix + sample
+    if len(message) > _MAX_GARBLED_EVENT_MESSAGE_CHARS:
+        message = f"{message[:_MAX_GARBLED_EVENT_MESSAGE_CHARS - 3]}..."
+    return message
 
 
 def _error_metadata_summary(*sources: Any) -> Optional[str]:
