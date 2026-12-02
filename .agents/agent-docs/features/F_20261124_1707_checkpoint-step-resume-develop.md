@@ -58,6 +58,7 @@ dev-stable 与 develop 长期分叉，本记录是同一特性在 develop 的落
 6. **任务结束清理顺序**：先写全量 blob、成功后才删 step 键；序列化失败时保留增量，避免数据丢失。
 7. **检视回合补充（2026-11-28，CR-1/CR-2）**：新增 `settle_agent_steps`（`AgentStepStorage` → `PersistenceCheckpointer` → `Session`），只把回放出的 `resume_pending` track 置为 idle，不写盘；`ReActAgent` 在开关关闭、存在遗留续跑点且已通过参数校验后调用它。HITL interrupt 路径保持不受开关约束，按 CR-2 的文档方案显式记录该例外，不改 `interrupt_agent_execute` 的写盘方式。
 8. **检视回合补充（2026-12-01 检视意见，2026-12-02 处理）**：HITL 中断的 abort 收尾透传 `interrupted`，不再落 `final`；abort 已提交并清理后 `invoke` 的 `finally` 跳过二次收尾。宿主传入的 SQLite `db_client` 也挂 `PRAGMA synchronous=FULL`。blob 写成功后 step 清理失败只告警，不让已完成任务报错。总索引按 `sync_documents.py` 重新生成，移除手工插入的重复段。
+9. **总结检视补充（2026-12-02）**：PostgreSQL `synchronous_commit` 仅 `on` / `local` 视为本地持久，`remote_write` / `remote_apply` 也告警。`state_full` 回退在同一 track 首次触发时告警。快照编码抽为不拷贝的 `encode_step_snapshot`，`append` 与 `build_step_snapshot` 共用。S_02 明确同一 `(session_id, agent_id)` 单写者、预算用尽后的续跑行为，以及单测未覆盖真实重启/外部 engine/多写者。
 
 ## 与设计的偏差
 
@@ -72,6 +73,7 @@ dev-stable 与 develop 长期分叉，本记录是同一特性在 develop 的落
 | 2026-11-24 受影响目录 | 同上 | `uv run pytest tests/unit_tests/core/session tests/unit_tests/core/single_agent tests/unit_tests/harness/rails` | 2014 passed，2 failed | 2 条失败均为环境问题且未被本分支改动：`test_colliding_and_path_like_ids_survive_flush_load`（Windows 非 ASCII 路径读取）、`test_snapshot_cyclic_symlink_is_empty`（Windows 符号链接权限） |
 | 2026-11-28 检视修改（CR-1/CR-2） | develop 分支工作区，Windows 11 / Python 3.11 | `pytest tests/unit_tests/core/session/checkpointer`、`pytest tests/unit_tests/core/session`、`pytest tests/unit_tests/core/single_agent`，以及 step-resume 定向批次 | 72 / 509 / 250 passed；定向批次 119 passed | 未跑全仓 UT |
 | 2026-12-02 检视修改与索引重生成 | 合并 `upstream/develop` 后的工作区，Windows 11 / Python 3.11 | `pytest tests/unit_tests/core/session/checkpointer/test_persistence_step_checkpoint.py tests/unit_tests/core/single_agent/agents/test_react_agent_step_resume.py tests/unit_tests/agent/react_agent/test_react_agent_cancel_context.py` | 59 passed | 另跑 checkpointer 目录时上游新增的导入隔离用例在本机因 Windows 子进程缺 `SystemRoot` 失败，非本分支代码问题 |
+| 2026-12-02 总结检视补充 | 同上 | `pytest tests/unit_tests/core/session/checkpointer tests/unit_tests/core/single_agent/agents/test_react_agent_step_resume.py tests/unit_tests/agent/react_agent/test_react_agent_cancel_context.py` | 110 passed，2 failed | 2 条失败仍为上游导入隔离子进程缺 `SystemRoot` 的 Windows 环境问题 |
 
 ### 可见行为、副作用与证据有效范围
 
@@ -82,5 +84,5 @@ dev-stable 与 develop 长期分叉，本记录是同一特性在 develop 的落
 ## 验证结论
 
 - 已证明范围：单 Agent 崩溃续跑、增量格式、损坏截断、无 card 会话 no-op、todo 快照与滚回、abort 顺序。
-- 未覆盖或未通过的承诺：真实进程被杀后的跨进程续跑只在 SQLite 单测中模拟（`test_step_resume_e2e`），未做真实平台重启联调；宿主侧续跑首帧的 todo 刷新不在本仓范围。
+- 未覆盖或未通过的承诺：真实进程被杀后的跨进程续跑只在 SQLite 单测中模拟（`test_step_resume_e2e`），未做真实平台重启联调；多写者并发写同一 `(session_id, agent_id)`、外部 engine 的持久性未覆盖；单测基于内存 KV 与 SQLite 单写者。宿主侧续跑首帧的 todo 刷新不在本仓范围。
 - 可支持的交付判断：满足 core 侧验收范围，可进入检视；宿主联动需另行确认。

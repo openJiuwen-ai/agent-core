@@ -71,6 +71,35 @@ class _FlakyKVStore(MockKVStore):
 
 
 @pytest.mark.asyncio
+async def test_full_state_fallback_logs_once_per_track(monkeypatch):
+    """Dotted state keys silently disable deltas; surface that once."""
+    import openjiuwen.core.session.checkpointer.step_storage as step_storage_module
+    from openjiuwen.core.session.state.base import AGENT_STATE_KEY
+
+    kv = MockKVStore()
+    storage = AgentStepStorage(kv)
+    session = make_session("s-full", "agent-1")
+    set_msgs(session, ["q"])
+    state = session.state().get_state()
+    state[AGENT_STATE_KEY]["dotted.key"] = "value"
+    session.state().set_state(state)
+
+    warnings = []
+    monkeypatch.setattr(
+        step_storage_module.session_logger,
+        "warning",
+        lambda *args, **kwargs: warnings.append((args, kwargs)),
+    )
+
+    await storage.append(session, kind="step", iteration=0, query="q")
+    await storage.append(session, kind="step", iteration=1, query="q")
+
+    reasons = [kwargs.get("metadata", {}).get("reason") for _, kwargs in warnings]
+    assert reasons.count("state_full_fallback") == 1
+    assert load(kv, keys(kv, "s-full", "agent-1")[-1]).state_full is not None
+
+
+@pytest.mark.asyncio
 async def test_first_append_is_reset_then_append():
     kv = MockKVStore()
     storage = AgentStepStorage(kv)

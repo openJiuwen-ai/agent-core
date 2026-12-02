@@ -149,6 +149,18 @@ def split_step_state(
     return contexts, state
 
 
+def encode_step_snapshot(contexts: dict, state: dict) -> dict:
+    """Encode already-split contexts and state into the snapshot shape.
+
+    The hot path uses this directly so it never pays for the deep copy inside
+    :func:`build_step_snapshot`, while both keep one encoding rule.
+    """
+    encoded_context = {
+        cid: encode_context_state(cstate or {}) for cid, cstate in contexts.items()
+    }
+    return {"context": encoded_context, "state": state}
+
+
 def build_step_snapshot(full_state: dict) -> dict:
     """Split a ``session.state().get_state()`` result into ``{context, state}``.
 
@@ -162,10 +174,7 @@ def build_step_snapshot(full_state: dict) -> dict:
         ``STEP_WINDOW_KEY`` added at its top level.
     """
     contexts, state = split_step_state(full_state)
-    encoded_context = {
-        cid: encode_context_state(cstate or {}) for cid, cstate in contexts.items()
-    }
-    return {"context": encoded_context, "state": state}
+    return encode_step_snapshot(contexts, state)
 
 
 def restore_full_state(snapshot: dict) -> dict:
@@ -329,5 +338,6 @@ __all__ = [
     "build_step_snapshot",
     "diff_step_context",
     "diff_step_state",
+    "encode_step_snapshot",
     "restore_full_state",
 ]

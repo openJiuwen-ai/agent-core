@@ -1130,9 +1130,9 @@ async def _commit_durability_issue(engine: AsyncEngine) -> str | None:
         if dialect == "postgresql":
             async with engine.connect() as conn:
                 value = (await conn.execute(text("SHOW synchronous_commit"))).scalar()
-            if str(value).strip().lower() == "off":
+            if str(value).strip().lower() not in ("on", "local"):
                 return (
-                    "synchronous_commit=off, committed step records "
+                    f"synchronous_commit={value}, committed step records "
                     "may be lost on power failure"
                 )
             return None

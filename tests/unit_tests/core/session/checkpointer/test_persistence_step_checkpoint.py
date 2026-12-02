@@ -427,6 +427,8 @@ async def test_provider_external_sqlite_engine_uses_full_synchronous(tmp_path):
     ("postgresql", "on", True),
     ("postgresql", "local", True),
     ("postgresql", "off", False),
+    ("postgresql", "remote_write", False),
+    ("postgresql", "remote_apply", False),
     ("sqlite", None, True),
 ])
 @pytest.mark.asyncio

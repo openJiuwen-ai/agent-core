@@ -19,7 +19,6 @@ from typing import Any, Literal
 from openjiuwen.core.common.logging import LogEventType, session_logger
 from openjiuwen.core.graph.store import create_serializer
 from openjiuwen.core.session.checkpointer.base import build_key_with_namespace, safe_agent_id
-from openjiuwen.core.session.vcs.codec import encode_context_state
 from openjiuwen.core.session.checkpointer.step_delta import (
     StepKind,
     StepRecord,
@@ -27,6 +26,7 @@ from openjiuwen.core.session.checkpointer.step_delta import (
     apply_step_state,
     diff_step_context,
     diff_step_state,
+    encode_step_snapshot,
     restore_full_state,
     split_step_state,
 )
@@ -62,6 +62,7 @@ class _StepTrack:
     last_kind: StepKind | None = None
     status: StepStatus | None = None
     resume: StepResume | None = None
+    full_state_logged: bool = False
 
 
 class AgentStepStorage:
@@ -102,13 +103,22 @@ class AgentStepStorage:
             session.state().get_state(copied=False), live=True
         )
         base = track.baseline if track.baseline is not None else {"context": {}, "state": {}}
-        encoded_context = {
-            cid: encode_context_state(cstate or {}) for cid, cstate in contexts.items()
-        }
-        snapshot = {"context": encoded_context, "state": state}
+        snapshot = encode_step_snapshot(contexts, state)
 
-        context_delta = diff_step_context(base.get("context") or {}, encoded_context)
+        context_delta = diff_step_context(base.get("context") or {}, snapshot["context"])
         state_delta, state_full = diff_step_state(base.get("state") or {}, state)
+        if state_full is not None and not track.full_state_logged:
+            # Dotted / non-str state keys cannot be expressed as vcs paths, so
+            # every record from here on carries the whole state. Surface it
+            # once so a larger-than-expected checkpoint is explainable.
+            track.full_state_logged = True
+            session_logger.warning(
+                "Agent step state fell back to full snapshot",
+                event_type=LogEventType.CHECKPOINT_SAVE,
+                session_id=sid,
+                agent_id=aid,
+                metadata={"storage_type": "persistence", "reason": "state_full_fallback"},
+            )
         record_iteration = track.last_iteration if iteration is None else iteration
         record_query = track.last_query if query is None else query
         seq = track.next_seq

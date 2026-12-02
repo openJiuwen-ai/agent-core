@@ -35,6 +35,8 @@ files:
 覆盖单 Agent Harness 在进程被杀或崩溃后，以同一 session 再拉起时按已落盘增量续跑的能力（core 侧）。
 不覆盖 Team / 子 Agent / DeepResearch / SkillTurbo 的恢复策略，不新增对外 HTTP/前端/平台接口。
 宿主的流式事件协议（例如 todo 列表的主动重发）不属于本契约。
+同一 `(session_id, agent_id)` 只支持单写者；多进程并发续跑同一会话会写同名 seq 键并互相覆盖，框架不检测该冲突。
+验证口径：单测覆盖内存 KV 与 SQLite 单写者；真实进程被杀/容器重启、外部 engine 的持久性、多写者并发未覆盖。
 
 ## 键与记录
 
@@ -84,12 +86,13 @@ files:
 - 从空状态按 seq 依次 `apply`；遇到第一条反序列化失败的记录即截尾删除该条及其后全部键。
 - 最后一条为 `step`：状态 `resume_pending`，续跑点 `StepResume(last.iteration, last.query)`，从 `iteration + 1` 起跑；为 `interrupt`：走原 HITL 恢复路径；为 `final`：空闲，不续跑。
 - 再拉起时 query 与续跑点一致则不重复写入用户问题，不一致则作为新消息写入；`max_iterations` 预算不重置。
+- 续跑点已经用尽预算时（崩溃发生在最后一轮完成后），不新增迭代，直接按 `on_max_iterations` 策略收尾；这是预算不重置的既定结果。
 - `AgentStepStorage` 的进程内基线优先：同一进程的临时 session 恢复时直接回填基线，不读盘。
 
 ## 耐久性
 
 - provider 自建与宿主传入的 SQLite 引擎均在每条连接执行 `PRAGMA synchronous=FULL`。
-- MySQL / PostgreSQL 只检测 `innodb_flush_log_at_trx_commit` / `synchronous_commit` 并告警，不修改服务端全局参数。
+- MySQL / PostgreSQL 只检测 `innodb_flush_log_at_trx_commit` / `synchronous_commit` 并告警，不修改服务端全局参数；PostgreSQL 仅 `on` / `local` 视为具备本地持久性，`remote_write` / `remote_apply` / `off` 均告警。
 - 写盘在进入下一轮之前同步完成；写盘失败不中断任务，基线不前进。
 
 ## 性能约束
@@ -97,6 +100,7 @@ files:
 - 每轮 append 读取 session 自身状态（`get_state(copied=False)`），不拷贝上下文；只对很小的 state 轨做 detached 拷贝。
 - 读取与编码在第一个 `await` 之前同步完成，期间不得被其他任务修改；编码结果与 state 拷贝构成基线，不保留活对象引用。
 - 每个 context 每轮只编码一遍，并与内存基线做 diff；不在热路径上调用会做全量深拷贝的 `build_step_snapshot()`。
+- state 含点号键或非 str 键时无法用 vcs 路径表达，记录回退为整份 state；同一 track 首次回退会打一次告警，便于定位增量收益归零。
 
 ## 不变量
 
@@ -108,3 +112,4 @@ files:
 | N4 | 同一 session 才能续上；框架不提供按任务 id 找回 session 的接口 |
 | N5 | 任务结束前不得清理 step 增量；结束时先写全量 blob，成功后清理 |
 | N6 | 记录写入返回成功时数据已落盘（fsync 语义） |
+| N7 | 同一 `(session_id, agent_id)` 假定单写者；seq 由进程内计数器分配，多写者并发冲突不检测 |
