@@ -26,6 +26,46 @@ DEFAULT_PROBES = (
 SUPPORTED_PROBES = frozenset(DEFAULT_PROBES) | {"C03", "C04", "D01", "D03", "E01", "E02", "E03", "E04"}
 
 
+def _validate_options(options):
+    allowed = {
+        "api",
+        "cache_enabled",
+        "content_workers",
+        "request_limit",
+        "timeout",
+        "python",
+        "probes",
+        "open_issues",
+        "turn_index",
+    }
+    if set(options) - allowed:
+        raise invalid(f"Unknown options: {sorted(set(options) - allowed)}")
+    if options.get("api", "openai") != "openai":
+        raise invalid("Only openai compatible model transport is supported")
+    workers = options.get("content_workers", 3)
+    limit = options.get("request_limit", 4)
+    timeout = options.get("timeout", 1800)
+    if type(workers) is not int or not 1 <= workers <= 16:
+        raise invalid("content_workers must be an integer in 1..16")
+    if type(limit) is not int or limit < 1:
+        raise invalid("request_limit must be a positive integer")
+    if type(timeout) not in {int, float} or timeout <= 0:
+        raise invalid("timeout must be positive")
+    if "cache_enabled" in options and not isinstance(options.get("cache_enabled"), bool):
+        raise invalid("cache_enabled must be boolean")
+    if "turn_index" in options and (type(options["turn_index"]) is not int or options["turn_index"] < 0):
+        raise invalid("turn_index must be a nonnegative integer")
+    if "open_issues" in options and not isinstance(options["open_issues"], list):
+        raise invalid("open_issues must be a list")
+    selected = options.get("probes") or DEFAULT_PROBES
+    if (
+        not isinstance(selected, (list, tuple))
+        or len(set(selected)) != len(selected)
+        or set(selected) - SUPPORTED_PROBES
+    ):
+        raise invalid("probes must contain unique known content probe IDs")
+
+
 def find_source_run(source):
     for parent in Path(source).resolve().parents:
         if (parent / "run_manifest.json").exists():
@@ -259,14 +299,12 @@ def review_run(
 ) -> dict:
     run_path = Path(run_path).resolve()
     options = {**(options or {}), "source_run": run_path}
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.checks import _options
-
     shared = {
         key: value
         for key, value in options.items()
         if key not in {"source_run", "mode", "model", "slides", "probe_root", "request_limit_dir"}
     }
-    _options(shared)
+    _validate_options(shared)
     if options.get("mode", "content") not in {"off", "content"}:
         raise invalid("mode must be content or off")
     requested = options.get("probes") or DEFAULT_PROBES

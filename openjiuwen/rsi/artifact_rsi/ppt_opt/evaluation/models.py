@@ -1,4 +1,4 @@
-"""Strict public input contracts for the three layered checks."""
+"""Strict input contracts for edit step checks."""
 
 from typing import Annotated, Literal
 
@@ -30,21 +30,3 @@ class StepInput(CheckInput):
     candidate: PageInput
     semantic_base_html_path: Identifier
     edit_contract_path: Identifier | None = None
-
-
-class TurnInput(CheckInput):
-    turn_id: Identifier
-    target_slide_ids: list[SlideId] = Field(min_length=1)
-    step_report_paths: list[Identifier] = Field(min_length=1)
-    pages: list[PageInput] = Field(min_length=1)
-    source_run: Identifier | None = None
-    baseline_report_path: Identifier | None = None
-    options: dict
-
-
-class SubmissionInput(CheckInput):
-    submission_id: Identifier
-    pages: list[PageInput] = Field(min_length=1)
-    source_run: Identifier
-    baseline_report_path: Identifier | None = None
-    options: dict

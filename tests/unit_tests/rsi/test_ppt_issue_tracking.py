@@ -258,36 +258,35 @@ def test_edit_plan_issue_list_preserves_verified_status(tmp_path):
     assert third["issues"][0]["resolved_at_turn"] == 3
 
 @pytest.mark.asyncio
-async def test_visual_and_editorial_rechecks_reach_round_ledger(tmp_path, monkeypatch):
+async def test_spatial_and_editorial_rechecks_reach_round_ledger(tmp_path, monkeypatch):
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import issue_tracking
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.editorial import EDITORIAL_PROBE_ID
 
     old = [
-        flow._quality_issue({"probe_id": probe, "selector": selector, "affected_slides": [1]}, 1)
-        for probe, selector in [("spatial.overflow", ""), ("spatial.visual", ".heading"), ("spatial.visual", ".quote")]
+        flow._quality_issue({"probe_id": probe, "affected_slides": [1]}, 1)
+        for probe in ("spatial.overflow", "spatial.text_clip")
     ]
     editorial = flow._quality_issue({
         "rubric_id": EDITORIAL_PROBE_ID, "sub_type": "internal-obligation", "affected_slides": [1],
         "evidence": {"observed_text": "must_cover", "object_refs": ["original"]},
     }, 1)
+    old[1].source_probes = ["D04", "spatial.text_clip"]
     previous = merge_issues([], [*old, editorial], {}, "first")
-    first, heading, quote, copy = [i.issue_id for i in previous]
+    first, clip, copy = [i.issue_id for i in previous]
     record = {"probe_id": EDITORIAL_PROBE_ID, "scope_slide_ids": [1], "status": "passed", "issues": []}
+    fixed = {"probe_id": "D04", "triage": [{"issue_id": clip, "verdict": "resolved", "evidence": "Verified"}]}
     monkeypatch.setattr(evaluation, "review_run", lambda *args, **kw: {
-        "status": "incomplete", "probes": [record],
+        "status": "incomplete", "probes": [record, fixed],
     })
     image = tmp_path / "slide.png"
     image.write_bytes(b"mock")
-    snapshot = {"slide_id": 1, "png": str(image), "validity": {"overflow_count": 0}}
+    snapshot = {"slide_id": 1, "png": str(image), "validity": {"overflow_count": 0, "text_clip_count": 1}}
     monkeypatch.setattr(flow, "_slide_texts", lambda _: [(1, "slide")])
     monkeypatch.setattr(artifact_visual, "capture_artifact", lambda *args: ([snapshot], {}))
     monkeypatch.setattr(artifact_visual, "review_artifact_visual", lambda *args, **kw: {
         "coverage_complete": True, "issues": [], "pages": {},
     })
-    def judge(issues, numbers, texts, snapshots, reference, model, *, vision):
-        assert vision and {i.issue_id for i in issues} == {heading, quote}
-        return {heading: ("resolved", "Heading is aligned"), quote: ("open", "Quote overlaps")}
-    monkeypatch.setattr(issue_tracking, "_judge", judge)
+    monkeypatch.setattr(issue_tracking, "_judge", lambda *args, **kwargs: pytest.fail("Unexpected visual model call"))
     GradeJudge(monkeypatch)
     report = await flow._evaluate(
         Path("deck.pptx"), PptTaskSpec(topic="Topic"), "Topic", tmp_path / "trial",
@@ -295,8 +294,11 @@ async def test_visual_and_editorial_rechecks_reach_round_ledger(tmp_path, monkey
     )
     rows = json.loads(Path(report.native_reports["verification"]).read_text(encoding="utf8"))["issues"]
     assert {r["issue_id"]: r["verdict"] for r in rows} == {
-        first: "resolved", heading: "resolved", quote: "open", copy: "resolved",
+        first: "resolved", clip: "open", copy: "resolved",
     }
+    issues = {issue.issue_id: issue for issue in report.issues}
+    assert issues[clip].status == "open"
+    assert next(row for row in rows if row["issue_id"] == clip)["sources"] == ["D04", "spatial.text_clip"]
 
 
 def test_missing_probe_and_conflicting_sources_preserve_old_issue():

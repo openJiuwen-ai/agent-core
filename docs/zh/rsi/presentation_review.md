@@ -2,13 +2,10 @@
 
 生成、Brief 用户确认、预算和多轮优化入口见 [有状态优化流程](presentation_rsi_flow.md)。
 
-实现对应 `Presentation_RSI_Backend_API_Design_V1.0` §7。四个同步入口位于
-`openjiuwen.rsi.artifact_rsi.ppt_opt`：
+同步评审入口位于 `openjiuwen.rsi.artifact_rsi.ppt_opt`。
 
 ```python
-from openjiuwen.rsi.artifact_rsi.ppt_opt import (
-    review_run, check_step, check_turn, check_submission,
-)
+from openjiuwen.rsi.artifact_rsi.ppt_opt import review_run, check_step
 ```
 
 ## 安装和模型配置
@@ -55,7 +52,7 @@ blueprint 示例：
 接口冻结本地资源图，核验原文件与冻结文件的哈希；没有证据时不会构造空的源材料。
 PPTX 转换及解析不属于本模块，PNG 也不能替代 HTML 和源材料输入。
 
-## 四个入口
+## 评审入口
 
 ### 内容评估
 
@@ -87,52 +84,13 @@ step = check_step({
 layout 要求语义基线与 before 一致。content/joint 还要求可信上游生成的
 `edit_contract_path`，含 `removed_tokens` 和 `added_tokens` 非负计数字典。
 接口核对候选和语义基线的渲染文本是否均符合合同，不批准合同本身。
-默认不调用模型。通过后仍需按 `required_turn_reviews` 执行 turn 复审。
-
-### 轮次检查
-
-```python
-turn = check_turn({
-    "schema_version": "1.0", "turn_id": "turn-1", "target_slide_ids": [1],
-    "step_report_paths": [step["report_path"]], "pages": [page_candidate],
-    "source_run": "/server/runs/deck_001", "baseline_report_path": None,
-    "options": {}, "output_dir": "/server/reviews/turn-1",
-}, reviewer=reviewer)
-```
-
-step 报告按实际操作顺序传入。核验目标页覆盖、多步操作衔接、冻结证据和最终候选哈希。
-pages 的非目标页使用当前版本。若需完整内容覆盖，应传完整 deck。
-纯布局轮次可指定 `routes=["spatial"]`；content/joint 不允许关闭必要的 content 路由。
-基线只接受原生联合 2.0 报告，不能传内容报告或分层摘要。
-
-### 最终复审
-
-```python
-final = check_submission({
-    "schema_version": "1.0", "submission_id": "submission-1",
-    "pages": final_pages, "source_run": "/server/runs/deck_001",
-    "baseline_report_path": None, "options": {},
-    "output_dir": "/server/reviews/submission-1",
-}, reviewer=reviewer)
-```
-
-pages 必须与 blueprint 页集合完全一致。固定运行两路和全部内容 probe，
-拒绝 routes/probes/mode 覆盖。支持初稿直接复审，不要求 turn 报告。
-
-reviewer 为同步 Python 依赖：`reviewer(page_snapshot) -> dict`，返回
-`valid`、`verdict`、`issues`，可含 scope、typography、composition。
-其实际模型须与 `options.spatial_model` 一致；包内 `visual.call_visual_review`
-提供含原图、当前图和诊断裁剪的实现。[可运行示例](../../../examples/rsi/ppt_review/review_example.py)
-展示真实模型 reviewer 的装配。
+操作检查使用页面和渲染证据，无需模型凭据。
 
 ## 状态和运行输出
 
 有确认阻断问题为 failed；无阻断问题但执行或证据不完整为 incomplete；
 所有适用检查完成且没有阻断问题才 passed。`coverage_complete` 与质量是否通过独立。
-没有基线时 `content_regression=not_applicable`，不表示已经验证无退化。
-
-内容报告 schema 为 1.0；原生联合报告为 2.0；分层报告为独立的 1.0。
-spatial-only turn 可以在自身请求范围通过，但保留原生联合报告的未完整覆盖状态。
+内容报告和操作检查报告各使用 1.0 版 schema。
 报告不输出总分，不生成 EditPlan，不改变 current/best 或任务、版本状态。
 
 ```text
@@ -141,17 +99,11 @@ output_dir/
   report.json                # 与返回 dict 内容一致
   frozen/                    # 页面、依赖资源和源材料
   snapshots/                 # PNG 与 state
-  native/                    # turn/submission
-    report.json
-    content/
-      request.json
-      result.json
-      worker.log
-      progress.json
-      request_slots/
+  result.json                # 内容评估的 worker 结果
+  worker.log                 # 内容评估的 worker 日志
+  input_integrity.json       # 操作检查的输入哈希
 ```
 
-内容入口的 worker 文件位于 output_dir 根目录；step 的 native_report_path 为 null。
 目录与文件按实际执行生成，失败时不保证存在所有文件。
 输入协议错误、资源不可读取、输出目录已存在，通过框架 BaseError 抛出；
 执行中可报告的渲染、模型和完整性错误落入报告。报告写入失败直接抛错。
@@ -180,8 +132,8 @@ python -m pytest tests/unit_tests/rsi/artifact_rsi/ppt_opt/evaluation tests/syst
 `native_reports.verification` 指向它。按 `issue_id` 查询即可看到该旧问题的检查来源、
 目标页、指令 ID、结论和证据。复核覆盖基线中状态为 `open`、`planned`、`regressed` 的问题。
 
-确定性布局检查使用本轮目标页的计数；视觉模型按旧问题查看目标页截图。指令检查关联
-`requirement_id`、要求定义和实际检查范围。本地文案检查复用目标页的规则扫描结果。
+确定性布局检查使用本轮目标页的计数。指令检查关联 `requirement_id`、要求定义和实际检查范围。
+本地文案检查复用目标页的规则扫描结果。
 固定和动态探针按旧 ID 回传结论；多个来源都确认修复才可关闭。证据缺失或调用失败时，
 复核记录保留 `uncertain` 和原因，问题继续显示为未关闭。
 

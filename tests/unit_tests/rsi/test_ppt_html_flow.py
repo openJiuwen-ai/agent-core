@@ -4,7 +4,6 @@ import asyncio
 import json
 from subprocess import CalledProcessError
 from collections import Counter
-from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -148,7 +147,7 @@ async def test_probes_share_page_snapshots_and_approved_reference(tmp_path, monk
 
 
 @pytest.mark.asyncio
-async def test_exported_deck_reports_visual_issues(tmp_path, monkeypatch, chromium) -> None:
+async def test_exported_deck_reports_spatial_issues(tmp_path, monkeypatch, chromium) -> None:
     base = tmp_path / "deck.pptx"
     pages = pages_directory(base)
     pages.mkdir(parents=True)
@@ -167,22 +166,8 @@ async def test_exported_deck_reports_visual_issues(tmp_path, monkeypatch, chromi
         )
 
     monkeypatch.setattr(coordinator.subprocess, "run", run_worker)
-    monkeypatch.setattr(artifact_visual, "get_client", nullcontext)
     grader = GradeJudge(monkeypatch)
 
-    reviewed_slides = []
-
-    def visual_review(client, model, original, current, validity):
-        reviewed_slides.append(current.name)
-        assert original == current and current.is_file()
-        if current.name == "slide_01.png":
-            return {"verdict": "pass", "valid": True, "issues": []}
-        selector = validity["text_geometry"][0]["selector"]
-        return {"verdict": "revise", "valid": True, "issues": [{
-            "kind": "hierarchy", "selector": selector, "description": "标题层级不清楚", "suggestion": "强调标题",
-        }]}
-
-    monkeypatch.setattr(artifact_visual, "call_visual_review", visual_review)
     report = await flow._evaluate(base, _brief(), "做文稿", tmp_path / "round", "ppt-v0", "eval-1", "model")
     assert report.visual_coverage_complete is True
     assert not report.ready_for_delivery
@@ -190,7 +175,7 @@ async def test_exported_deck_reports_visual_issues(tmp_path, monkeypatch, chromi
     assert grader.calls[0] == "generate"
     assert Counter(grader.calls[1:]) == {"text": 9}
     assert any(issue.category == "spatial.overflow" and issue.affected_slides == [2] for issue in report.issues)
-    assert any(issue.category == "spatial.visual" and issue.affected_slides == [2] for issue in report.issues)
+    assert all(issue.category != "spatial.visual" for issue in report.issues)
 
     updated = tmp_path / "updated.pptx"
     revised = pages_directory(updated)
@@ -200,12 +185,15 @@ async def test_exported_deck_reports_visual_issues(tmp_path, monkeypatch, chromi
     _page(revised, 2, "第二页已修改")
     await export_deck(revised, updated)
     previously_reviewed = json.loads(Path(report.native_reports["visual"]).read_text(encoding="utf-8"))
-    reviewed_slides.clear()
     next_visual = await asyncio.to_thread(
-        artifact_visual.review_artifact_visual, updated, tmp_path / "next-visual", 2, "model", baseline=previously_reviewed,
+        artifact_visual.review_artifact_visual, updated, tmp_path / "next-visual", 2, baseline=previously_reviewed,
     )
-    assert reviewed_slides == ["slide_02.png"]
     assert {probe["execution"] for probe in next_visual["pages"]["1"]["probes"]} == {"reused"}
+    assert {probe["execution"] for probe in next_visual["pages"]["2"]["probes"]} == {"executed"}
+    assert all(len(page["probes"]) == 13 and "review" not in page for page in next_visual["pages"].values())
+    regression, rollback = flow.compare_regressions(report, report, next_visual, previously_reviewed)
+    assert not regression.passed and rollback == [2]
+
     restored = await restore_html_pages(tmp_path, updated, base, [2], "restore-2")
     restored_file = resolve_artifact(tmp_path, restored["file_uri"])
     assert (pages_directory(restored_file) / "page-2.pptx.html").read_bytes() == (pages / "page-2.pptx.html").read_bytes()

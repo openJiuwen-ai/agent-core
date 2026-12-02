@@ -98,14 +98,16 @@ class _Sink:
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     def fail(self) -> None:
-        if not self.warned:
+        with self.lock:
+            if self.warned:
+                return
             self.warned = True
             try:
-                fallback = std_logging.Logger("ppt_opt.logging_fallback")
-                fallback.addHandler(std_logging.StreamHandler())
-                fallback.warning("PPT flow logging unavailable; task execution continues.")
+                sys.stderr.write("PPT flow logging unavailable; task execution continues.\n")
+                sys.stderr.flush()
             except Exception:
-                return
+                # The fallback stream failed too. Release the disabled outputs.
+                self.close()
 
     def emit(self, text: str, level: int) -> None:
         with self.lock:
@@ -130,6 +132,8 @@ class _Sink:
 
     def close(self) -> None:
         with self.lock:
+            if self.closed:
+                return
             self.closed = True
             for handler in (self.handler, self.console):
                 if handler:

@@ -13,7 +13,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import digest
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import SUPPORTED_PROBES
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.editorial import EDITORIAL_PROBE_ID, verify_editorial
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.model_client import call_llm, get_client
-from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.probes import SPATIAL_CHECKS, spatial_input_hash
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.probes import SPATIAL_PROBES
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.regression import content_finding_key
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.visual import issue_regressions
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.report import EvaluationReport, Issue, RegressionCheck
@@ -341,18 +341,37 @@ def _judge(issues, numbers, texts, snapshots, reference, model: str, *, vision: 
     return {key: value for key, value in results.items() if key not in duplicates}
 
 
-def _verify_against_slides(issues, slide_texts, snapshots, reference, model: str, baseline_visual=None) -> dict:
+def _verification_pages(issue, texts):
+    return tuple(sorted(set(issue.verification_target.get("scope_slide_ids") or issue.affected_slides or texts)))
+
+
+def _verify_spatial(source, numbers, texts, pages):
+    missing = set(numbers) - (texts.keys() & pages.keys())
+    if not numbers or missing:
+        return "uncertain", f"当前版本缺少复核所需页面：{sorted(missing)}"
+    check = source.removeprefix("spatial.")
+    counts = [pages[number].get("validity", {}).get(f"{check}_count") for number in numbers]
+    if any(type(count) is not int or count < 0 for count in counts):
+        return "uncertain", f"目标页 {numbers} 缺少有效的 {check}_count"
+    results = dict(zip(numbers, counts))
+    if any(counts):
+        return "open", f"目标页仍存在同类布局问题：{check} {results}"
+    return "resolved", f"针对目标页重新检测 {check} 结果为零：{results}"
+
+
+def _verify_against_slides(issues, slide_texts, snapshots, reference, model: str) -> dict:
     texts = dict(slide_texts)
     pages = {item["slide_id"]: item for item in snapshots}
-    cached = (baseline_visual or {}).get("pages", {})
     batches = defaultdict(list)
     checks = {}
     for issue in issues:
         if issue.status not in {"open", "planned", "regressed"}:
             continue
-        numbers = tuple(sorted(set(issue.verification_target.get("scope_slide_ids") or issue.affected_slides or texts)))
-        spatial = issue.category.startswith("spatial.")
-        vision = spatial or issue.verification_target.get("requires_vision", False)
+        numbers = _verification_pages(issue, texts)
+        if issue.category in SPATIAL_PROBES:
+            checks[issue.issue_id] = _verify_spatial(issue.category, numbers, texts, pages)
+            continue
+        vision = issue.category.startswith("spatial.") or issue.verification_target.get("requires_vision", False)
         missing_text = set(numbers) - texts.keys()
         missing_images = set(numbers) - pages.keys() if vision else set()
         if not numbers or missing_text or missing_images:
@@ -361,27 +380,9 @@ def _verify_against_slides(issues, slide_texts, snapshots, reference, model: str
                 f"当前版本缺少复核所需页面：{sorted(missing_text | missing_images)}",
             )
             continue
-        check = issue.category.removeprefix("spatial.")
-        if spatial and check in SPATIAL_CHECKS:
-            counts = [pages[number].get("validity", {}).get(f"{check}_count") for number in numbers]
-            if any(type(count) is not int or count < 0 for count in counts):
-                checks[issue.issue_id] = ("uncertain", f"目标页 {numbers} 缺少有效的 {check}_count")
-            elif any(counts):
-                checks[issue.issue_id] = ("open", f"目标页仍存在同类布局问题：{check} {dict(zip(numbers, counts))}")
-            else:
-                checks[issue.issue_id] = ("resolved", f"针对目标页重新检测 {check} 结果为零：{dict(zip(numbers, counts))}")
-            continue
         missing_images = [n for n in numbers if vision and not Path(pages[n].get("png") or "").is_file()]
         if missing_images:
             checks[issue.issue_id] = ("uncertain", f"目标页 {missing_images} 缺少渲染截图")
-            continue
-        if spatial and cached and all(
-            cached.get(str(number), {}).get("input_sha256") == spatial_input_hash(pages[number], model)
-            and any(probe.get("probe_id") == issue.category and probe.get("status") == "failed"
-                    for probe in cached[str(number)].get("probes", []))
-            for number in numbers
-        ):
-            checks[issue.issue_id] = ("open", "复用输入未变的视觉失败结论")
             continue
         batches[(numbers, vision)].append(issue)
     for (numbers, vision), group in batches.items():
@@ -419,14 +420,13 @@ def _probe_verdict(rows, source, issue, records, report):
     return "uncertain", "探针缺失或来源未识别"
 
 
-def verify_open(issues, slide_texts, snapshots, reference, model: str, baseline_visual=None, *,
+def verify_open(issues, slide_texts, snapshots, reference, model: str, *,
                 content_report=None, grading=None, audit=None) -> dict:
     """Verify active issues using existing reviewers and the current evaluation reports."""
     if content_report is None:
-        return _verify_against_slides(issues, slide_texts, snapshots, reference, model, baseline_visual)
+        return _verify_against_slides(issues, slide_texts, snapshots, reference, model)
 
     raw = content_report
-    previous = issues
     records = {r["probe_id"]: r for r in raw.get("probes", [])}
     triage = defaultdict(list)
     for source, record in records.items():
@@ -434,7 +434,7 @@ def verify_open(issues, slide_texts, snapshots, reference, model: str, baseline_
             triage[item["issue_id"], source].append(item)
     # Older content reports sometimes expose only the flattened fixed-probe ledger.
     fixed_sources = {issue.issue_id: (set(issue.source_probes) | {issue.source_probe}) & records.keys()
-                     for issue in previous}
+                     for issue in issues}
     for item in raw.get("issue_triage", []):
         key = item["issue_id"]
         owners = fixed_sources.get(key, set())
@@ -445,18 +445,19 @@ def verify_open(issues, slide_texts, snapshots, reference, model: str, baseline_
     for item in grading.triage if grading else ():
         triage[item["issue_id"], item["probe_id"]].append(item)
 
-    visual = [issue for issue in previous if issue.category.startswith("spatial.")]
-    visual_checks = _verify_against_slides(visual, slide_texts, snapshots, reference, model, baseline_visual)
+    texts = dict(slide_texts)
+    pages = {page["slide_id"]: page for page in snapshots}
     checks = {}
-    for issue in previous:
+    for issue in issues:
         if issue.status not in {"open", "planned", "regressed"}:
             continue
         key = issue.issue_id
         sources = sorted(set(issue.source_probes) | {issue.source_probe or issue.category})
         details = []
         for source in sources:
-            if source.startswith("spatial.") and key in visual_checks:
-                verdict, reason = visual_checks[key]
+            if source in SPATIAL_PROBES:
+                numbers = _verification_pages(issue, texts)
+                verdict, reason = _verify_spatial(source, numbers, texts, pages)
             elif source == EDITORIAL_PROBE_ID or (
                 source == "quality" and issue.verification_target.get("observed_text")
             ):
@@ -503,11 +504,4 @@ def compare_regressions(previous: EvaluationReport, current: EvaluationReport, b
             continue
         for group in issue_regressions(before["validity"], after["validity"]):
             add(f"第 {number} 页布局回归：{group}", [int(number)])
-        old_review, new_review = before["review"], after["review"]
-        if (
-            old_review.get("valid")
-            and new_review.get("valid")
-            and len(new_review.get("issues", [])) > len(old_review.get("issues", []))
-        ):
-            add(f"第 {number} 页视觉问题增加", [int(number)])
     return RegressionCheck(passed=not reasons, regressions=reasons), [] if global_scope else sorted(pages)

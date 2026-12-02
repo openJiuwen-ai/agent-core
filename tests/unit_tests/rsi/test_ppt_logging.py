@@ -5,6 +5,7 @@ import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -12,8 +13,6 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt import (
     FlowConfig,
     PptLoggingConfig,
     check_step,
-    check_submission,
-    check_turn,
     confirm_brief,
     logging_scope,
     review_run,
@@ -255,21 +254,13 @@ def test_console_switch_and_root_logger_unchanged(tmp_path, capsys):
     assert root.handlers == handlers and root.level == level
 
 
-@pytest.mark.parametrize(
-    "function,id_key",
-    [
-        (check_step, "step_id"),
-        (check_turn, "turn_id"),
-        (check_submission, "submission_id"),
-    ],
-)
-def test_standalone_validation_error_has_sidecar(function, id_key, tmp_path):
+def test_check_step_validation_error_has_sidecar(tmp_path):
     output = tmp_path / "review"
     with pytest.raises(Exception):
-        function({id_key: "test", "output_dir": str(output)})
+        check_step({"step_id": "test", "output_dir": str(output)})
     assert not output.exists()
     path = tmp_path / "review.logs/pipeline.log"
-    assert events(path) == [function.__name__ + ".start", function.__name__ + ".error", function.__name__ + ".end"]
+    assert events(path) == ["check_step.start", "check_step.error", "check_step.end"]
 
 
 def test_review_run_validation_error_has_sidecar(tmp_path):
@@ -420,3 +411,24 @@ def test_write_failure_emits_only_fixed_warning(monkeypatch, tmp_path, capsys):
     captured = capsys.readouterr()
     assert captured.err.count("PPT flow logging unavailable") == 1
     assert "private failure details" not in captured.err
+
+
+def test_fallback_write_failure_closes_sink(monkeypatch, tmp_path):
+    from openjiuwen.rsi.artifact_rsi.ppt_opt import logging as ppt_logging
+
+    handler = Mock(spec=ppt_logging._SafeHandler)
+    handler.handle.side_effect = OSError("log write failed")
+    stderr = Mock()
+    stderr.write.side_effect = OSError("stderr write failed")
+    sink = ppt_logging._Sink(tmp_path / "flow.log", PptLoggingConfig(), handler=handler)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ppt_logging.sys, "stderr", stderr)
+        sink.emit("test", logging.INFO)
+        sink.emit("test again", logging.INFO)
+        sink.close()
+
+    assert sink.closed
+    stderr.write.assert_called_once()
+    handler.handle.assert_called_once()
+    handler.close.assert_called_once()

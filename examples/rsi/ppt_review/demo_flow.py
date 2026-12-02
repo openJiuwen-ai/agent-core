@@ -1,4 +1,4 @@
-"""Prepare a three-page Chinese fixture and run real-model layered evaluation.
+"""Prepare a three-page Chinese fixture and run content review and edit step checks.
 
 Credentials come only from OPENAI_API_KEY / OPENAI_BASE_URL. Candidate edits
 are predetermined fixture corrections, not claims of model-generated repairs.
@@ -160,13 +160,10 @@ def prepare(root):
 
 
 def execute(root, model):
-    from openjiuwen.rsi.artifact_rsi.ppt_opt import check_step, check_submission, check_turn, review_run
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.model_client import get_client
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.visual import call_visual_review
+    from openjiuwen.rsi.artifact_rsi.ppt_opt import check_step, review_run
 
     run = root / "input/v0"
     candidates = root / "input/candidates"
-    client = get_client()
     summary = {"model": model, "started_at": datetime.now().astimezone().isoformat(), "stages": {}}
 
     def save(stage, result):
@@ -176,21 +173,14 @@ def execute(root, model):
                 "status",
                 "coverage_complete",
                 "report_path",
-                "native_report_path",
             )
         }
         summary["stages"][stage]["issue_count"] = len(result.get("issues", []))
         write_json(root / "flow_summary.json", summary)
         print(json.dumps({"stage": stage, **summary["stages"][stage]}, ensure_ascii=False), flush=True)
 
-    def reviewer(snapshot):
-        return call_visual_review(
-            client, model, Path(snapshot["original_png"]), Path(snapshot["png"]), snapshot["validity"]
-        )
-
     initial = review_run(run, root / "review_initial", {"model": model, "content_workers": 3, "request_limit": 3})
     save("review_run", initial)
-    steps = []
     for sid, kind in [(2, "content"), (3, "layout")]:
         before = run / f"slide_code/slide_{sid:02d}.html"
         candidate = candidates / f"slide_{sid:02d}.html"
@@ -206,42 +196,7 @@ def execute(root, model):
         if kind == "content":
             request["edit_contract_path"] = str(candidates / "slide_02_contract.json")
         result = check_step(request)
-        steps.append(result)
         save(f"check_step_{sid}", result)
-    pages = [
-        {
-            "slide_id": sid,
-            "html_path": str(run / "slide_code/slide_01.html" if sid == 1 else candidates / f"slide_{sid:02d}.html"),
-        }
-        for sid in (1, 2, 3)
-    ]
-    options = {"content_model": model, "spatial_model": model, "content_workers": 3, "request_limit": 3}
-    turn = check_turn(
-        {
-            "schema_version": "1.0",
-            "turn_id": "demo-turn-1",
-            "target_slide_ids": [2, 3],
-            "step_report_paths": [step["report_path"] for step in steps],
-            "pages": pages,
-            "source_run": str(run),
-            "options": options,
-            "output_dir": str(root / "check_turn"),
-        },
-        reviewer,
-    )
-    save("check_turn", turn)
-    submission = check_submission(
-        {
-            "schema_version": "1.0",
-            "submission_id": "demo-submission-1",
-            "pages": pages,
-            "source_run": str(run),
-            "options": options,
-            "output_dir": str(root / "check_submission"),
-        },
-        reviewer,
-    )
-    save("check_submission", submission)
     summary["finished_at"] = datetime.now().astimezone().isoformat()
     write_json(root / "flow_summary.json", summary)
 

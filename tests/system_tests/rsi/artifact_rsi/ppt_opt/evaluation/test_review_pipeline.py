@@ -6,16 +6,14 @@ from pathlib import Path
 import pytest
 
 from openjiuwen.core.common.exception.errors import BaseError
-from openjiuwen.rsi.artifact_rsi.ppt_opt import check_step, check_submission, check_turn, review_run
+from openjiuwen.rsi.artifact_rsi.ppt_opt import check_step, review_run
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import DEFAULT_PROBES
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.editorial import EDITORIAL_PROBE_ID
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.snapshot import file_hash
 
 
 def page(deck):
     return {"slide_id": 1, "html_path": str(deck / "slide_code/slide_01.html")}
-
-
-def reviewer(snapshot):
-    return {"valid": True, "verdict": "pass", "issues": []}
 
 
 def step_request(deck, output):
@@ -26,17 +24,6 @@ def step_request(deck, output):
         "before": page(deck),
         "candidate": page(deck),
         "semantic_base_html_path": page(deck)["html_path"],
-        "output_dir": str(output),
-    }
-
-
-def submission_request(deck, output):
-    return {
-        "schema_version": "1.0",
-        "submission_id": "final",
-        "pages": [page(deck)],
-        "source_run": str(deck),
-        "options": {},
         "output_dir": str(output),
     }
 
@@ -63,102 +50,21 @@ def test_missing_content_contract_rejected(deck, tmp_path):
     assert not Path(request["output_dir"]).exists()
 
 
-def test_submission_cannot_reduce_routes(deck, tmp_path):
-    request = submission_request(deck, tmp_path / "final")
-    request["options"] = {"routes": ["spatial"]}
-    with pytest.raises(BaseError):
-        check_submission(request, reviewer)
-
-
-def test_submission_missing_page_is_incomplete(deck, tmp_path):
-    blueprint = deck / "blueprint.json"
-    value = json.loads(blueprint.read_text())
-    value["slides"].append({"slide_id": 2, "role": "method", "primary_proposition": "Another layer"})
-    blueprint.write_text(json.dumps(value))
-    result = check_submission(submission_request(deck, tmp_path / "final"), reviewer)
-    assert result["status"] == "incomplete"
-    assert result["native_report_path"] is None
-
-
-def test_end_to_end_step_turn_submission(deck, tmp_path, browser_available, passing_content):
+def test_layout_step_reports_checks_and_preserves_input(deck, tmp_path, browser_available):
     original = file_hash(page(deck)["html_path"])
     step = check_step(step_request(deck, tmp_path / "step"))
     assert step["status"] == "passed", step
-    turn = check_turn(
-        {
-            "schema_version": "1.0",
-            "turn_id": "t1",
-            "target_slide_ids": [1],
-            "step_report_paths": [step["report_path"]],
-            "pages": [page(deck)],
-            "source_run": str(deck),
-            "options": {},
-            "output_dir": str(tmp_path / "turn"),
-        },
-        reviewer,
-    )
-    assert turn["status"] == "passed", turn
-    result = check_submission(submission_request(deck, tmp_path / "final"), reviewer)
-    assert result["status"] == "passed", result
-    assert result["coverage_complete"]
-    assert (
-        next(check for check in result["checks"] if check["check_id"] == "content_regression")["status"]
-        == "not_applicable"
-    )
     assert file_hash(page(deck)["html_path"]) == original
-    assert json.loads(Path(result["report_path"]).read_text(encoding="utf-8")) == result
+    assert step["coverage_complete"]
+    assert json.loads(Path(step["report_path"]).read_text(encoding="utf-8")) == step
 
 
 def test_review_run_full_and_partial(deck, tmp_path, browser_available, passing_content):
     result = review_run(deck, tmp_path / "content")
     assert result["status"] == "passed", result
-    assert len(result["probes"]) == 16
+    assert {probe["probe_id"] for probe in result["probes"]} == {*DEFAULT_PROBES, EDITORIAL_PROBE_ID}
     partial = review_run(deck, tmp_path / "partial", {"probes": ["D01"]})
     assert partial["status"] == "incomplete", partial
-
-
-def test_step_failure_prevents_turn_calls(deck, tmp_path, monkeypatch):
-    step_path = tmp_path / "failed.json"
-    step_path.write_text(json.dumps({"schema_version": "1.0", "level": "step", "status": "failed"}))
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import checks
-
-    monkeypatch.setattr(checks.probes, "evaluate_pages", lambda *args: pytest.fail("Must not run evaluation"))
-    result = check_turn(
-        {
-            "schema_version": "1.0",
-            "turn_id": "t1",
-            "target_slide_ids": [1],
-            "step_report_paths": [str(step_path)],
-            "pages": [page(deck)],
-            "options": {"routes": ["spatial"]},
-            "output_dir": str(tmp_path / "turn"),
-        },
-        reviewer,
-    )
-    assert result["status"] == "failed"
-    assert not result["coverage_complete"]
-
-
-def turn_request(deck, output, step):
-    return {
-        "schema_version": "1.0",
-        "turn_id": "t1",
-        "target_slide_ids": [1],
-        "step_report_paths": [step["report_path"]],
-        "pages": [page(deck)],
-        "options": {"routes": ["spatial"]},
-        "output_dir": str(output),
-    }
-
-
-def test_spatial_only_turn_preserves_native_incomplete_coverage(deck, tmp_path, browser_available):
-    step = check_step(step_request(deck, tmp_path / "step"))
-    result = check_turn(turn_request(deck, tmp_path / "turn", step), reviewer)
-    assert result["status"] == "passed", result
-    assert result["coverage_complete"]
-    native = json.loads(Path(result["native_report_path"]).read_text())
-    assert not native["coverage_complete"]
-    assert native["routes"]["content"]["status"] == "incomplete"
 
 
 def test_step_layout_cannot_change_text(deck, tmp_path, browser_available):
@@ -184,30 +90,22 @@ def test_content_contract_and_semantic_baseline(deck, tmp_path, browser_availabl
     )
     result = check_step(request)
     assert result["status"] == "passed", result
-    assert result["required_turn_reviews"] == ["visual", "content"]
-    turn = check_turn(turn_request(deck, tmp_path / "turn", result), reviewer)
-    assert turn["status"] == "incomplete"
-    assert turn["native_report_path"] is None
 
 
-def test_changed_final_candidate_breaks_step_chain(deck, tmp_path, browser_available):
-    step = check_step(step_request(deck, tmp_path / "step"))
-    html = Path(page(deck)["html_path"])
-    html.write_text(html.read_text() + "\n<!-- changed -->")
-    result = check_turn(turn_request(deck, tmp_path / "turn", step), reviewer)
-    assert result["status"] == "incomplete"
-    assert result["native_report_path"] is None
+def test_evaluation_detects_original_input_mutation(deck, tmp_path, browser_available, passing_content, monkeypatch):
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import worker
 
+    run_worker = worker.run
 
-def test_evaluation_detects_original_input_mutation(deck, tmp_path, browser_available, passing_content):
-    def mutating_reviewer(snapshot):
+    def mutating_worker(request):
         html = Path(page(deck)["html_path"])
         html.write_text(html.read_text() + "<!-- mutation -->")
-        return reviewer(snapshot)
+        return run_worker(request)
 
-    result = check_submission(submission_request(deck, tmp_path / "final"), mutating_reviewer)
+    monkeypatch.setattr(worker, "run", mutating_worker)
+    result = review_run(deck, tmp_path / "review")
     assert result["status"] == "incomplete", result
-    assert any(check["status"] == "error" for check in result["checks"])
+    assert any(probe["status"] == "error" and "changed" in probe["reason"] for probe in result["probes"])
 
 
 def test_worker_timeout_is_incomplete(deck, tmp_path, browser_available, monkeypatch):
@@ -224,17 +122,11 @@ def test_worker_timeout_is_incomplete(deck, tmp_path, browser_available, monkeyp
     assert any(probe["status"] == "error" for probe in result["probes"])
 
 
-def test_output_collision_and_old_schema_baseline_rejected(deck, tmp_path):
+def test_output_collision_rejected(deck, tmp_path):
     output = tmp_path / "existing"
     output.mkdir()
     with pytest.raises(BaseError):
         review_run(deck, output, {"mode": "off"})
-    baseline = tmp_path / "baseline.json"
-    baseline.write_text(json.dumps({"schema_version": "1.0"}))
-    request = submission_request(deck, tmp_path / "final")
-    request["baseline_report_path"] = str(baseline)
-    with pytest.raises(BaseError):
-        check_submission(request, reviewer)
 
 
 def test_invalid_model_evidence_cannot_pass(deck, tmp_path, browser_available, passing_content, monkeypatch):

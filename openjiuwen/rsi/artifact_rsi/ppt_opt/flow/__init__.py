@@ -1360,8 +1360,6 @@ async def _evaluate(
         cached_visual = _native_report(workspace, cache, "visual")
         if cached_content.get("model") != review_model or cached_content.get("endpoint_hash") != endpoint_hash:
             cached_content = {}
-        if cached_visual.get("model") != review_model or cached_visual.get("endpoint_hash") != endpoint_hash:
-            cached_visual = {}
         prior_blueprint = _native_report(workspace, baseline, "blueprint")
         fresh_blueprint = json.loads((run_path / "blueprint.json").read_text(encoding="utf-8"))
         if prior_blueprint and [s["slide_id"] for s in prior_blueprint["slides"]] == [
@@ -1390,7 +1388,7 @@ async def _evaluate(
             artifact_snapshots=artifact_snapshots, **kwargs,
         )
         visual = await asyncio.to_thread(
-            review_artifact_visual, pptx, review_dir / "visual", len(slide_texts), review_model,
+            review_artifact_visual, pptx, review_dir / "visual", len(slide_texts),
             captured=captured, baseline=cached_visual,
         )
         report = report_from_review(raw, artifact_id, evaluation_id)
@@ -1416,7 +1414,7 @@ async def _evaluate(
         grading.report.deduplication_error = dedup_error
         audit = []
         checks = await asyncio.to_thread(
-            verify_open, previous_issues, slide_texts, captured[0], "", review_model, cached_visual,
+            verify_open, previous_issues, slide_texts, captured[0], "", review_model,
             content_report=raw, grading=grading,
             audit=audit,
         )
@@ -1434,7 +1432,7 @@ async def _evaluate(
     visual_path = review_dir / "visual_report.json"
     content_path = review_dir / "content_cache.json"
     write_json(
-        visual_path, {**visual, "model": review_model, "endpoint_hash": endpoint_hash, "report_path": str(visual_path)}
+        visual_path, {**visual, "report_path": str(visual_path)}
     )
     write_json(content_path, {**raw, "model": review_model, "endpoint_hash": endpoint_hash})
     ready = report.delivery_ready
@@ -1593,9 +1591,9 @@ def _native_report(root: Path, report: EvaluationReport | None, name: str) -> di
         if not isinstance(result, dict):
             return {}
         if name == "visual" and (not isinstance(result.get("pages"), dict) or any(
-            not isinstance(page, dict) or not {"probes", "validity", "review"} <= page.keys()
+            not isinstance(page, dict) or not {"probes", "validity"} <= page.keys()
             or not isinstance(page["probes"], list) or not isinstance(page["validity"], dict)
-            or not isinstance(page["review"], dict) or not page["probes"]
+            or not page["probes"]
             or any(not isinstance(probe, dict) or not isinstance(probe.get("issues"), list)
                    or "status" not in probe for probe in page["probes"])
             for page in result["pages"].values()
