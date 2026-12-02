@@ -51,6 +51,16 @@ def _parse_int_from_env(name: str, default: int) -> int:
         return default
 
 
+def _parse_optional_int_from_env(name: str) -> Optional[int]:
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
 @dataclass
 class VisionModelConfig:
     """Shared runtime configuration for all DeepAgent vision tools."""
@@ -59,6 +69,7 @@ class VisionModelConfig:
     base_url: str = DEFAULT_OPENAI_BASE_URL
     model: str = DEFAULT_OPENAI_VISION_MODEL
     max_retries: int = 3
+    max_tokens: Optional[int] = None
 
     @classmethod
     def from_env(cls) -> "VisionModelConfig":
@@ -89,6 +100,7 @@ class VisionModelConfig:
             base_url=base_url,
             model=model,
             max_retries=_parse_int_from_env("VISION_MAX_RETRIES", 3),
+            max_tokens=_parse_optional_int_from_env("VISION_MAX_TOKENS"),
         )
 
 
