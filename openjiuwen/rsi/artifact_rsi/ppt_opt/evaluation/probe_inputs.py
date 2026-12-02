@@ -38,7 +38,7 @@ def read_sources(request):
     materials = anchored + "\n\nOriginal source asset metadata (not slide claims):\n" + json.dumps(
         metadata, ensure_ascii=False,
     )
-    return blocks, assets, tables, anchored, materials, approved
+    return (blocks, assets, tables, anchored), materials, approved
 
 
 def scoped_approved_context(approved, scope, full_deck):

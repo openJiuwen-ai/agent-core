@@ -22,7 +22,10 @@ def summarize_records(records, coverage_complete):
         if record.get("route") == "spatial" and record.get("probe_id") == "spatial.gradient_violation"
     ]
     advisories = [issue for record in advisory_records for issue in record.get("issues", [])]
-    actionable = [issue for record in records if record not in advisory_records for issue in record.get("issues", [])]
+    actionable = []
+    for record in records:
+        if record not in advisory_records:
+            actionable.extend(record.get("issues", []))
     confirmed = any(issue.get("observation_status") != "unconfirmed" for issue in actionable)
     return {
         "status": "failed"
@@ -64,13 +67,12 @@ def validate_probe_output(raw, probe_id, slide_ids):
     if not isinstance(unresolved, list):
         raise invalid("unresolved_observations must be an array")
     for observation in unresolved:
-        if (
-            not isinstance(observation, dict)
-            or type(observation.get("slide_id")) is not int
-            or observation["slide_id"] not in slide_ids
-            or not isinstance(observation.get("reason"), str)
-            or not observation["reason"].strip()
-        ):
+        valid_slide = (
+            isinstance(observation, dict)
+            and type(observation.get("slide_id")) is int
+            and observation["slide_id"] in slide_ids
+        )
+        if not valid_slide or not isinstance(observation.get("reason"), str) or not observation["reason"].strip():
             raise invalid("Unresolved observation requires an in-scope slide and reason")
     return data
 
@@ -81,7 +83,9 @@ def observation_ids(pages):
         reading = page.get("reading_view", {})
         items = page["objects"] + reading.get("blocks", []) + reading.get("images", [])
         items += [mark for chart in reading.get("charts", []) for mark in chart["marks"]]
-        items += [cell for table in reading.get("tables", []) for row in table["rows"] for cell in row]
+        for table in reading.get("tables", []):
+            for row in table["rows"]:
+                items.extend(row)
         references[page["slide_id"]] = {item["object_id"] for item in items if item.get("object_id")}
     return references
 
@@ -92,7 +96,8 @@ def validate_observation_refs(data, pages):
         evidence = issue.get("evidence")
         if not isinstance(evidence, dict) or not evidence.get("object_refs"):
             raise invalid(
-                "Definitive issue evidence must be an object with description and nonempty object_refs; put uncertain observations in unresolved_observations"
+                "Definitive issue evidence must be an object with description and nonempty "
+                "object_refs; put uncertain observations in unresolved_observations"
             )
         refs = evidence.get("object_refs", []) if isinstance(evidence, dict) else []
         allowed = set().union(*(references[slide_id] for slide_id in issue["affected_slides"]))

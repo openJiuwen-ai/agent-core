@@ -101,9 +101,11 @@ class _Sink:
         if not self.warned:
             self.warned = True
             try:
-                sys.stderr.write("PPT flow logging unavailable; task execution continues.\n")
+                fallback = std_logging.Logger("ppt_opt.logging_fallback")
+                fallback.addHandler(std_logging.StreamHandler())
+                fallback.warning("PPT flow logging unavailable; task execution continues.")
             except Exception:
-                pass
+                return
 
     def emit(self, text: str, level: int) -> None:
         with self.lock:
@@ -280,8 +282,7 @@ def _caller_label() -> str:
         module = frame.frame.f_globals.get("__name__", "") or ""
         if (
             module.endswith("ppt_opt.logging")
-            or module == __name__
-            or module == "contextlib"
+            or module in {__name__, "contextlib"}
             or module.startswith("contextlib.")
         ):
             continue
@@ -318,13 +319,8 @@ def _source_file_and_func(fields: dict[str, Any]) -> tuple[str, str]:
     """Locate ppt_opt call site → (`__init__.py`, `run_rounds`)."""
     for frame in inspect.stack()[1:]:
         module = frame.frame.f_globals.get("__name__", "") or ""
-        if (
-            "ppt_opt" not in module
-            or module.endswith(".logging")
-            or module == __name__
-            or module == "contextlib"
-            or module.startswith("contextlib.")
-        ):
+        outside_ppt = "ppt_opt" not in module or module == "contextlib" or module.startswith("contextlib.")
+        if outside_ppt or module.endswith(".logging") or module == __name__:
             continue
         return Path(frame.filename).name, frame.function
     filename = str(fields.get("source_file") or "").strip()
@@ -362,7 +358,7 @@ def _emit_human(event: str, message: str, *, level: str, fields: dict[str, Any])
         else:
             logger.log(getattr(std_logging, level, std_logging.INFO), "%s", text)
     except Exception:
-        pass
+        return  # Logging handlers are best-effort during task execution.
 
 
 def _sanitize(value: Any, config: PptLoggingConfig, secrets: tuple[str, ...], depth: int = 0) -> Any:

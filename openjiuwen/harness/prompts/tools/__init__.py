@@ -139,7 +139,6 @@ from openjiuwen.harness.prompts.tools.vision import (
 from openjiuwen.harness.prompts.tools.web_tools import (
     FetchWebpageMetadataProvider,
     FreeSearchMetadataProvider,
-    ImageSearchMetadataProvider,
     PaidSearchMetadataProvider,
 )
 
@@ -191,7 +190,6 @@ _PROVIDERS: List[ToolMetadataProvider] = [
     TaskMetadataProvider(),
     LspToolMetadataProvider(),
     FreeSearchMetadataProvider(),
-    ImageSearchMetadataProvider(),
     PaidSearchMetadataProvider(),
     FetchWebpageMetadataProvider(),
     SwitchModeMetadataProvider(),

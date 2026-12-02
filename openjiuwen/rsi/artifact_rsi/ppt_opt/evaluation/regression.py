@@ -4,6 +4,7 @@ import html
 import json
 import re
 from collections import Counter
+from typing import NamedTuple
 
 
 def normalized(text):
@@ -70,6 +71,16 @@ def new_content_findings(before, after, slide_id=None):
     return bool(counts(after) - counts(before))
 
 
+class _ContentFindingKey(NamedTuple):
+    probe: str | None
+    issue_type: str | None
+    slide_ids: tuple[int, ...]
+    target: str
+    source: str
+    expected: str
+    fallback: str
+
+
 def content_finding_key(issue):
     evidence = issue.get("evidence") or {}
     detail = issue.get("fix_detail") or {}
@@ -84,7 +95,7 @@ def content_finding_key(issue):
         if target
         else normalized(evidence.get("description", "") if isinstance(evidence, dict) else evidence).casefold()
     )
-    return (
+    return _ContentFindingKey(
         issue.get("probe_id") or issue.get("rubric_id"),
         issue.get("issue_type"),
         tuple(sorted(issue.get("affected_slides") or [])),

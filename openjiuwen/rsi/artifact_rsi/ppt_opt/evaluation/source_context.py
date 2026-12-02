@@ -11,7 +11,8 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.reporting import invalid, wr
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.snapshot import file_hash
 
 _REFERENCES = re.compile(
-    r"""(?P<attribute>\b(?:src|href)\s*=\s*["'])(?P<path>[^"']+)(?P<end>["'])|(?P<css>url\(\s*["']?)(?P<url>[^)'"\s]+)(?P<close>["']?\s*\))""",
+    r"""(?P<attribute>\b(?:src|href)\s*=\s*["'])(?P<path>[^"']+)(?P<end>["'])|"""
+    r"""(?P<css>url\(\s*["']?)(?P<url>[^)'"\s]+)(?P<close>["']?\s*\))""",
     re.I,
 )
 

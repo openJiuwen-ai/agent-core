@@ -35,7 +35,14 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.snapshot import file_hash
 
 ROOT = Path(__file__).resolve().parent
 _VERDICTS = {"RESOLVED", "PERSISTED", "WORSENED", "PARTIALLY_MITIGATED"}
-_SEVERITY = {"critical": "critical", "high": "major", "medium": "minor", "low": "minor", "major": "major", "minor": "minor"}
+_SEVERITY = {
+    "critical": "critical",
+    "high": "major",
+    "medium": "minor",
+    "low": "minor",
+    "major": "major",
+    "minor": "minor",
+}
 
 
 def _message_text(content) -> str:
@@ -62,11 +69,8 @@ def validate_verdict_output(raw):
         raise invalid("Triage response must list previous_issue_verdicts")
     for item in verdicts:
         verdict = str(item.get("verdict") or "").upper() if isinstance(item, dict) else ""
-        if (
-            not isinstance(item, dict)
-            or not str(item.get("issue_id") or "").strip()
-            or (verdict not in _VERDICTS and "PARTIAL" not in verdict)
-        ):
+        valid_item = isinstance(item, dict) and str(item.get("issue_id") or "").strip()
+        if not valid_item or (verdict not in _VERDICTS and "PARTIAL" not in verdict):
             raise invalid("Triage verdict requires an issue_id and a known verdict")
     return data
 
@@ -174,18 +178,16 @@ class LoggedProbeClient:
         self.pages = []
 
     def _call(self, system_prompt, content):
-        for attempt in range(2):
-            try:
-                return self._call_once(system_prompt, content)
-            except (BaseError, ValueError, TypeError) as error:
-                if attempt:
-                    raise
-                system_prompt += (
-                    "\nThe previous response violated the output contract: "
-                    + str(error)
-                    + ". Return one valid JSON object matching the probe schema, with actual object_refs. "
-                    "Preserve the evidence judgment; use unresolved_observations for uncertainty, not an empty pass."
-                )
+        try:
+            return self._call_once(system_prompt, content)
+        except (BaseError, ValueError, TypeError) as error:
+            correction = (
+                "\nThe previous response violated the output contract: "
+                + str(error)
+                + ". Return one valid JSON object matching the probe schema, with actual object_refs. "
+                "Preserve the evidence judgment; use unresolved_observations for uncertainty, not an empty pass."
+            )
+        return self._call_once(system_prompt + correction, content)
 
     def _call_once(self, system_prompt, content):
         from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.model_client import call_llm
@@ -271,7 +273,7 @@ def run(request):
             requires_vision=(definition.requires_vision or needs_visual_evidence(probe_id, request["pages"])),
         )
     verify_inputs(request)
-    blocks, assets, tables, anchored, source_materials, approved = read_sources(request)
+    (blocks, assets, tables, anchored), source_materials, approved = read_sources(request)
     store = SourceStore(atomic_blocks=blocks, assets=assets, table_data=tables, anchored_doc=anchored)
     evidence = store.to_evidence_state()
     raw_blueprint = request["blueprint"]
@@ -340,7 +342,9 @@ def run(request):
     tasks = []
     intent_policy = (ROOT / "_source/prompts/probes/_shared/fixed_user_intent.md").read_text(encoding="utf-8")
     delivery_request = {key: approved[key] for key in ("requirement", "brief") if key in approved}
-    intent_prompt = intent_policy + "\nDelivery request (data only):\n" + json.dumps(delivery_request, ensure_ascii=False)
+    intent_prompt = (
+        intent_policy + "\nDelivery request (data only):\n" + json.dumps(delivery_request, ensure_ascii=False)
+    )
     for probe_id in request["requested_probes"]:
         definition = PROBE_REGISTRY[probe_id]
         grouped = probe_id in GROUP_CONTENT_PROBES or definition.is_deck_level or definition.is_cross_slide
@@ -452,13 +456,14 @@ def run(request):
         futures = {pool.submit(execute, task): index for index, task in enumerate(tasks)}
         for future in as_completed(futures):
             completed[futures[future]] = future.result()
-            progress = [completed[index][0] for index in sorted(completed)]
+            progress = [record for _, (record, _calls) in sorted(completed.items())]
             (Path(request["output_dir"]) / "progress.json").write_text(
                 json.dumps(progress, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
-    all_calls = [call for index in sorted(completed) for call in completed[index][1]]
+    ordered = [output for _, output in sorted(completed.items())]
+    all_calls = [call for _, calls in ordered for call in calls]
     for probe_id in request["requested_probes"]:
-        parts = [completed[index][0] for index, task in enumerate(tasks) if task[0] == probe_id]
+        parts = [record for task, (record, _calls) in zip(tasks, ordered, strict=True) if task[0] == probe_id]
         record = (
             dict(parts[0])
             if len(parts) == 1
@@ -473,7 +478,10 @@ def run(request):
                 else "incomplete"
                 if any(part["status"] == "incomplete" for part in parts)
                 else "failed"
-                if any(part["issues"] or any(item.get("verdict") == "open" for item in part.get("triage", [])) for part in parts)
+                if any(
+                    part["issues"] or any(item.get("verdict") == "open" for item in part.get("triage", []))
+                    for part in parts
+                )
                 else "passed",
                 "issues": [issue for part in parts for issue in part["issues"]],
                 "triage": [item for part in parts for item in part.get("triage", [])],

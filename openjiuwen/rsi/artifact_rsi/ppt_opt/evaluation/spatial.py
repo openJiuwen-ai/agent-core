@@ -48,7 +48,8 @@ def _layout_validity(page):
     const longEdge = Math.max(width, height);
     let reason = '';
     if (!image.complete || !width || !height) reason = 'unavailable-image';
-    else if (shortEdge <= fragmentShortEdge && longEdge >= fragmentLongEdge && longEdge / shortEdge >= fragmentAspectRatio)
+    else if (shortEdge <= fragmentShortEdge && longEdge >= fragmentLongEdge
+        && longEdge / shortEdge >= fragmentAspectRatio)
       reason = 'suspected-extraction-fragment';
     if (!reason) return [];
     return [{selector:selector(image), source:image.currentSrc || image.src,
@@ -96,7 +97,8 @@ def _layout_validity(page):
     const colors = s.backgroundImage.match(/rgba?\\([^)]*\\)/g) || [];
     const opaque = colors.map(rgba).filter(c => c && c.a >= .85);
     if (opaque.length) return opaque[0];
-    const srgb = s.backgroundImage.match(/color\\(srgb\\s+([\\d.]+)\\s+([\\d.]+)\\s+([\\d.]+)(?:\\s*\\/\\s*([\\d.]+))?\\)/);
+    const srgb = s.backgroundImage
+        .match(/color\\(srgb\\s+([\\d.]+)\\s+([\\d.]+)\\s+([\\d.]+)(?:\\s*\\/\\s*([\\d.]+))?\\)/);
     if (srgb && Number(srgb[4] || 1) >= .85) {
       return {r:Number(srgb[1])*255,g:Number(srgb[2])*255,b:Number(srgb[3])*255,a:Number(srgb[4] || 1)};
     }
@@ -124,7 +126,8 @@ def _layout_validity(page):
         const range = document.createRange();
         range.selectNodeContents(node);
         const tr = range.getBoundingClientRect();
-        if (tr.right > contentRight + 2 || tr.bottom > contentBottom + 2 || tr.left < r.left - 2 || tr.top < r.top - 2) {
+        if (tr.right > contentRight + 2 || tr.bottom > contentBottom + 2
+            || tr.left < r.left - 2 || tr.top < r.top - 2) {
           clippedText.push(label(el));
           break;
         }
@@ -141,7 +144,8 @@ def _layout_validity(page):
       if (painted && contrast(painted, bg) < minimumContrast) {
         lowContrast.push(label(el));
         lowContrastDetails.push({selector:selector(el),text:excerpt(el),rect:rectData(r),
-          color:getComputedStyle(el).color,contrast_ratio:Math.round(contrast(painted,bg)*100)/100,minimum:minimumContrast});
+          color:getComputedStyle(el).color,
+              contrast_ratio:Math.round(contrast(painted,bg)*100)/100,minimum:minimumContrast});
       }
     }
   }
@@ -208,7 +212,8 @@ def _layout_validity(page):
         if (gap < 8 && !seenTextClearance.has(key)) {
           seenTextClearance.add(key);
           textClearances.push({label:{selector:selector(small.el),text:excerpt(small.el),rect:rectData(small.rect)},
-            body:{selector:selector(body.el),text:excerpt(body.el),rect:rectData(body.rect)},gap_px:Math.round(gap*100)/100,minimum_px:8});
+            body:{selector:selector(body.el),text:excerpt(body.el),rect:rectData(body.rect)},
+                gap_px:Math.round(gap*100)/100,minimum_px:8});
         }
       }
     }
@@ -222,15 +227,18 @@ def _layout_validity(page):
     if (!['absolute','fixed'].includes(small.position) || small.el instanceof SVGElement ||
         parseFloat(getComputedStyle(small.el).fontSize) > 14) continue;
     const neighbors = textRects.filter(body => body.el !== small.el && !body.el.contains(small.el) &&
-      !small.el.contains(body.el) && !(body.el instanceof SVGElement) && parseFloat(getComputedStyle(body.el).fontSize) >= 15 &&
-      Math.min(body.rect.bottom,small.rect.bottom)-Math.max(body.rect.top,small.rect.top) >= Math.min(body.rect.height,small.rect.height)*.5);
+      !small.el.contains(body.el) && !(body.el instanceof SVGElement)
+          && parseFloat(getComputedStyle(body.el).fontSize) >= 15 &&
+      Math.min(body.rect.bottom,small.rect.bottom)-Math.max(body.rect.top,small.rect.top)
+          >= Math.min(body.rect.height,small.rect.height)*.5);
     const left = neighbors.find(body => small.rect.left-body.rect.right >= 0 && small.rect.left-body.rect.right < 24);
     const right = neighbors.find(body => body.rect.left-small.rect.right >= 0 && body.rect.left-small.rect.right < 24);
     const key = selector(small.el);
     if (left && right && left.el !== right.el && !seenAssociations.has(key)) {
       seenAssociations.add(key);
       textAssociations.push({selector:key,text:excerpt(small.el),rect:rectData(small.rect),
-        left:selector(left.el),right:selector(right.el),reason:'floating label wedged between two prose groups; relocate into its own connector lane'});
+        left:selector(left.el),right:selector(right.el),reason:'floating label wedged between two prose groups; ' +
+            'relocate into its own connector lane'});
     }
   }
   // Lines and arrows are first-class layout objects. The previous detector
@@ -286,13 +294,16 @@ def _layout_validity(page):
     for (const pseudo of ['::before','::after']) {
       const ps = getComputedStyle(el,pseudo);
       let content = ps.content || '';
-      if (content === 'none' || ps.display === 'none' || ps.visibility === 'hidden' || Number(ps.opacity) === 0) continue;
+      if (content === 'none' || ps.display === 'none' || ps.visibility === 'hidden'
+          || Number(ps.opacity) === 0) continue;
       if (!['absolute','fixed'].includes(ps.position)) continue;
       content = content.replace(/^['"]|['"]$/g,'');
       const bl=parseFloat(ps.borderLeftWidth)||0, br=parseFloat(ps.borderRightWidth)||0;
       const bt=parseFloat(ps.borderTopWidth)||0, bb=parseFloat(ps.borderBottomWidth)||0;
       let width=parseFloat(ps.width), height=parseFloat(ps.height);
-      if (!Number.isFinite(width)) width = content ? Math.max(parseFloat(ps.fontSize)||12, content.length*(parseFloat(ps.fontSize)||12)*.65) : 0;
+      if (!Number.isFinite(width)) width = content
+                    ? Math.max(parseFloat(ps.fontSize)||12, content.length*(parseFloat(ps.fontSize)||12)*.65)
+          : 0;
       if (!Number.isFinite(height)) height = content ? (parseFloat(ps.lineHeight)||parseFloat(ps.fontSize)||0) : 0;
       width += bl+br; height += bt+bb;
       let left=parseFloat(ps.left), right=parseFloat(ps.right), top=parseFloat(ps.top), bottom=parseFloat(ps.bottom);
@@ -304,7 +315,8 @@ def _layout_validity(page):
       const arrowText = /[→←↑↓↔↕➜➝➞➟➠➤▶◀]/.test(content);
       const triangle = (bl+br+bt+bb) >= 6 && (parseFloat(ps.width)||0) <= 4 && (parseFloat(ps.height)||0) <= 4;
       const slender = (width >= 15 && height <= 12) || (height >= 15 && width <= 12);
-      if (arrowText || triangle || (slender && opaque(ps.backgroundColor))) addBox(el,'pseudo-'+pseudo.slice(2),x,y,x+width,y+height);
+      if (arrowText || triangle || (slender && opaque(ps.backgroundColor)))
+          addBox(el,'pseudo-'+pseudo.slice(2),x,y,x+width,y+height);
     }
   }
   for (const shape of document.querySelectorAll('svg path,svg line,svg polyline,svg polygon,svg rect')) {
@@ -331,11 +343,13 @@ def _layout_validity(page):
     if (!matrix || !Number.isFinite(length) || length <= 0) continue;
     const viewportBox=shape.ownerSVGElement?.viewBox?.baseVal;
     const svgBounds=shape.ownerSVGElement?.getBoundingClientRect();
-    const diagonal=Math.hypot(viewportBox?.width || svgBounds?.width || 0,viewportBox?.height || svgBounds?.height || 0)/Math.SQRT2;
+    const diagonal=Math.hypot(viewportBox?.width || svgBounds?.width || 0,
+        viewportBox?.height || svgBounds?.height || 0)/Math.SQRT2;
     const pathScale=shape.hasAttribute('pathLength') && Number(shape.getAttribute('pathLength'))>0
       ? length/Number(shape.getAttribute('pathLength')) : 1;
     const dashLength=value => parseFloat(value)*(value.includes('%') ? diagonal/100 : pathScale);
-    let dashes=style.strokeDasharray === 'none' ? [] : style.strokeDasharray.split(/[ ,]+/).filter(Boolean).map(dashLength);
+    let dashes=style.strokeDasharray === 'none' ? []
+        : style.strokeDasharray.split(/[ ,]+/).filter(Boolean).map(dashLength);
     if ((shape.tagName.toLowerCase()==='path' && ((shape.getAttribute('d')||'').match(/[mM]/g)||[]).length>1) ||
         (style.strokeLinecap!=='butt' && dashes.includes(0))) dashes=[];
     if (dashes.length%2) dashes=dashes.concat(dashes);
@@ -363,7 +377,8 @@ def _layout_validity(page):
       for (let index=0;index<=steps;index++) {
         const local=shape.getPointAtLength(start+(end-start)*index/steps);
         const point=new DOMPoint(local.x,local.y).matrixTransform(matrix);
-        const continuous=previousLocal && Math.hypot(local.x-previousLocal.x,local.y-previousLocal.y)<=(end-start)/steps+.05;
+        const continuous=previousLocal && Math.hypot(local.x-previousLocal.x,local.y-previousLocal.y)
+            <=(end-start)/steps+.05;
         if (previous && continuous) addSegment(shape,'svg-connector',previous.x,previous.y,point.x,point.y,width);
         previous=point;
         previousLocal=local;
@@ -374,7 +389,8 @@ def _layout_validity(page):
     // footprint using stroke-scaled dimensions.
     const markerRadius=Math.max(5,width*3);
     if (style.markerStart && style.markerStart !== 'none' && first) {
-      addBox(shape,'svg-marker-start',first.x-markerRadius,first.y-markerRadius,first.x+markerRadius,first.y+markerRadius);
+      addBox(shape,'svg-marker-start',first.x-markerRadius,first.y-markerRadius,
+          first.x+markerRadius,first.y+markerRadius);
     }
     if (style.markerEnd && style.markerEnd !== 'none' && last) {
       addBox(shape,'svg-marker-end',last.x-markerRadius,last.y-markerRadius,last.x+markerRadius,last.y+markerRadius);
@@ -430,7 +446,8 @@ def _layout_validity(page):
         rule:{selector:selector(rule.owner),kind:rule.kind},
         selector:selector(segment.owner),
         rect:{x:Math.round(point.x-12),y:Math.round(point.y-12),w:24,h:24},
-        reason:'arrow traverses an independent separator; reroute the connector or shorten the decorative rule, preserving endpoints and text'
+        reason:'arrow traverses an independent separator; ' +
+            'reroute the connector or shorten the decorative rule, preserving endpoints and text'
       });
     }
   }
@@ -449,7 +466,8 @@ def _layout_validity(page):
         connectorRuleCollisions.push({selector:selector(shape),
           connector:{selector:selector(shape),kind:'arrowhead'},rule:{selector:selector(rule.owner),kind:rule.kind},
           rect:{x:Math.round(end.x-12),y:Math.round(end.y-12),w:24,h:24},
-          reason:'arrowhead touches or crowds an independent decorative separator; leave a clear gap, not a false attachment to the rule'});
+          reason:'arrowhead touches or crowds an independent decorative separator; ' +
+              'leave a clear gap, not a false attachment to the rule'});
       }
     }
   }
@@ -473,7 +491,8 @@ def _layout_validity(page):
       if (!cover) continue;
       connectorOcclusions.push({selector:selector(shape),connector:{selector:selector(shape),kind:'arrowhead'},
         cover:{selector:selector(cover)},rect:{x:Math.round(end.x-12),y:Math.round(end.y-12),w:24,h:24},
-        reason:'arrow endpoint is hidden well inside a later-painted opaque panel; dock visibly outside its edge rather than drawing through the panel or its text'});
+        reason:'arrow endpoint is hidden well inside a later-painted opaque panel; ' +
+            'dock visibly outside its edge rather than drawing through the panel or its text'});
     }
   }
   const graphicGeometry = new Map();
@@ -499,13 +518,18 @@ def _layout_validity(page):
     const dx=segment.x2-segment.x1,dy=segment.y2-segment.y1;
     for (const [p,q] of [[-dx,segment.x1-left],[dx,right-segment.x1],[-dy,segment.y1-top],[dy,bottom-segment.y1]]) {
       if (p===0 && q<0) return false;
-      if (p!==0) { const t=q/p; if (p<0) { if (t>t1) return false; t0=Math.max(t0,t); } else { if (t<t0) return false; t1=Math.min(t1,t); } }
+          if (p!==0) {
+            const t=q/p;
+          if (p<0) { if (t>t1) return false; t0=Math.max(t0,t); }
+          else { if (t<t0) return false; t1=Math.min(t1,t); }
+          }
     }
     return true;
   };
   const boxHitsRect = (box, rect) => {
     const r=inkRect(rect);
-    return Math.min(box.right,r.right)-Math.max(box.left,r.left)>1 && Math.min(box.bottom,r.bottom)-Math.max(box.top,r.top)>1;
+    return Math.min(box.right,r.right)-Math.max(box.left,r.left)>1
+        && Math.min(box.bottom,r.bottom)-Math.max(box.top,r.top)>1;
   };
   const graphicTextCollisions=[];
   const graphicTextClearances=[];
@@ -542,7 +566,8 @@ def _layout_validity(page):
         if (!seenBackgroundLabels.has(key)) {
           seenBackgroundLabels.add(key);
           backgroundLabelOverlaps.push({graphic:{kind:graphic.kind,selector:selector(graphic.owner)},
-            text:{selector:selector(text.el),text:text.text,rect:rectData(text.rect)},reason:'readable-label-on-low-contrast-track'});
+            text:{selector:selector(text.el),text:text.text,rect:rectData(text.rect)},
+                reason:'readable-label-on-low-contrast-track'});
         }
         return;
       }
@@ -565,15 +590,19 @@ def _layout_validity(page):
     if (!displayType && !compactLabel) continue;
     const minimumGap=displayType ? 12 : 4;
     for (const segment of graphicSegments) {
-      if (segment.kind !== 'css-border' || Math.abs(segment.x1-segment.x2) > .1 || Math.abs(segment.y2-segment.y1) < 40) continue;
+      if (segment.kind !== 'css-border' || Math.abs(segment.x1-segment.x2) > .1
+          || Math.abs(segment.y2-segment.y1) < 40) continue;
       const key=segment.kind+'|'+selector(segment.owner)+'|'+selector(text.el);
       if (seenGraphicText.has(key) || seenClearance.has(key)) continue;
-      if (Math.min(Math.max(segment.y1,segment.y2),text.rect.bottom-3) <= Math.max(Math.min(segment.y1,segment.y2),text.rect.top+3)) continue;
-      const gap=Math.max(0, segment.x1 >= text.rect.right ? segment.x1-segment.width/2-text.rect.right : text.rect.left-segment.x1-segment.width/2);
+      if (Math.min(Math.max(segment.y1,segment.y2),text.rect.bottom-3)
+          <= Math.max(Math.min(segment.y1,segment.y2),text.rect.top+3)) continue;
+      const gap=Math.max(0, segment.x1 >= text.rect.right
+          ? segment.x1-segment.width/2-text.rect.right : text.rect.left-segment.x1-segment.width/2);
       if (gap >= minimumGap) continue;
       seenClearance.add(key);
       graphicTextClearances.push({graphic:{kind:segment.kind,selector:selector(segment.owner)},
-        text:{selector:selector(text.el),text:text.text,rect:rectData(text.rect)},gap_px:Math.round(gap*100)/100,minimum_px:minimumGap});
+        text:{selector:selector(text.el),text:text.text,rect:rectData(text.rect)},
+            gap_px:Math.round(gap*100)/100,minimum_px:minimumGap});
     }
   }
   const textScaleCache=new Map();
@@ -630,8 +659,10 @@ def _layout_validity(page):
     else if (level==='section') role='label';
     else if (level==='note' || tag==='small' || element.closest('.note,[data-ink="annotation"]')) role='note';
     else if (level==='body' || ['p','li','td'].includes(tag)) role='body';
-    else if (short && font>=24 && parseFloat(style.fontWeight)>=600 && element.closest('aside,[data-style-role="edge-band"]')) role='sidebar_heading';
-    else if (level==='display' || (short && font>=24 && parseFloat(style.fontWeight)>=600 && element.closest('article'))) role='heading';
+    else if (short && font>=24 && parseFloat(style.fontWeight)>=600
+        && element.closest('aside,[data-style-role="edge-band"]')) role='sidebar_heading';
+    else if (level==='display' || (short && font>=24 && parseFloat(style.fontWeight)>=600
+        && element.closest('article'))) role='heading';
     else if (tag==='th' || element.closest('figcaption')) role='label';
     if (tag==='td') role='table_cell';
     else if (role==='body' && ['p','li'].includes(tag) && font<=16 && boundedPanel(element)) role='supporting_copy';
@@ -639,7 +670,10 @@ def _layout_validity(page):
     if (element.closest('svg text')) role='svg_label';
     if (/^sources?\\s*:/i.test(text) && element.closest('footer,.source,.footer')) role='citation';
     let container=element;
-    while (container.parentElement && (getComputedStyle(container).display==='inline' || !container.clientWidth)) container=container.parentElement;
+    while (container.parentElement
+        && (getComputedStyle(container).display==='inline' || !container.clientWidth)) {
+                container=container.parentElement;
+            }
     const contentWidth=target => {
       const css=getComputedStyle(target);
       return Math.max(0,target.clientWidth-parseFloat(css.paddingLeft || 0)-parseFloat(css.paddingRight || 0));
@@ -652,7 +686,8 @@ def _layout_validity(page):
     context.letterSpacing=tracking+'px';
     const words=text.split(/\\s+/).filter(Boolean);
     const wordWidth=Math.max(0,...words.map(word=>context.measureText(word).width));
-    const result={role,role_basis:{tag,level,contextual:!['h1','h2','h3','h4','h5','h6','p','li','td','th','small'].includes(tag)},
+    const result={role,role_basis:{tag,level,
+        contextual:!['h1','h2','h3','h4','h5','h6','p','li','td','th','small'].includes(tag)},
       tracking_px:tracking,line_height_px:parseFloat(style.lineHeight) || null,
       available_width_px:Math.round(available*100)/100,max_word_width_px:Math.round(wordWidth*100)/100};
     typographyCache.set(element,result);
@@ -702,7 +737,8 @@ def _layout_validity(page):
     connector_occlusion_details: connectorOcclusions.slice(0,8),
     connector_rule_collision_details: connectorRuleCollisions.slice(0,8),
     graphic_geometry: Array.from(graphicGeometry.values()).slice(0,160).map(item => ({
-      selector:item.selector,kind:item.kind,rect:rectData({x:item.left,y:item.top,width:item.right-item.left,height:item.bottom-item.top})
+      selector:item.selector,kind:item.kind,rect:rectData({x:item.left,y:item.top,width:item.right-item.left,
+          height:item.bottom-item.top})
     })),
     graphic_text_collision_roles: graphicTextCollisions.slice(0,8).map(item =>
       item.graphic.kind+' '+item.graphic.selector+' ↔ '+item.text.selector
@@ -742,7 +778,8 @@ def _layout_validity(page):
     region_geometry: Array.from(document.body.querySelectorAll('*')).filter(element => {
       const style=getComputedStyle(element), rect=element.getBoundingClientRect();
       return rect.width>=120 && rect.height>=45 && !element.closest('svg') &&
-        (['grid','flex','table'].includes(style.display) || parseFloat(style.borderTopWidth)>0 || style.overflowY==='hidden');
+        (['grid','flex','table'].includes(style.display) || parseFloat(style.borderTopWidth)>0
+            || style.overflowY==='hidden');
     }).slice(0,48).map(element => {
       const style=getComputedStyle(element), rect=element.getBoundingClientRect();
       return {selector:selector(element),parent_selector:selector(element.parentElement),rect:rectData(rect),
@@ -753,7 +790,9 @@ def _layout_validity(page):
         child_selectors:Array.from(element.children).slice(0,12).map(selector)};
     }),
     // Stable targets for screenshot review; no reference image or template.
-    text_geometry: Array.from(new Map(textRects.map(item=>[item.el,item])).values()).map(item => ({selector:selector(item.el),text:excerpt(item.el),
+    text_geometry: Array.from(new Map(textRects.map(item=>[item.el,item])).values())
+            .map(item => ({selector:selector(item.el),
+        text:excerpt(item.el),
       font_px:parseFloat(getComputedStyle(item.el).fontSize),font_scale:textScale(item.el),
       viewport_only_scaling:!!item.el.closest('svg') && (()=>{
         for (let element=item.el; element; element=element.parentElement) {
@@ -763,7 +802,8 @@ def _layout_validity(page):
         }
         return true;
       })(),
-      layout_parent_selector:item.el.tagName.toLowerCase()==='tspan' && item.el.closest('text') ? selector(item.el.closest('text')) : null,
+      layout_parent_selector:item.el.tagName.toLowerCase()==='tspan' && item.el.closest('text')
+          ? selector(item.el.closest('text')) : null,
       typography:typography(item.el),rect:rectData(item.rect)})),
   };
 }

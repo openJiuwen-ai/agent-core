@@ -31,7 +31,11 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.model_client import call_llm
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.probe_inputs import (
     PROBE_INPUT_VERSION, coverage_obligations, read_sources, scoped_approved_context, verify_inputs,
 )
-from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.reading import content_objects, evidence_context, needs_visual_evidence
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.reading import (
+    content_objects,
+    evidence_context,
+    needs_visual_evidence,
+)
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.runtime import request_scope
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import write_json
 from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import log_event, logging_scope
@@ -153,13 +157,23 @@ def _validate_definitions(probes: dict[str, ProbeDefinition], *, saved: bool = F
 def _schema_unsupported(error: APIStatusError) -> bool:
     message = error.message.lower()
     format_parameter = str(error.param or "").lower().startswith(("response_format", "json_schema"))
-    mentions_format = format_parameter or any(name in message for name in ("json_schema", "json_object", "response_format"))
-    unsupported = any(hint in message for hint in (
-        "not supported", "does not support", "unsupported", "not permitted", "unknown parameter",
-        "only supports", "supported values",
-    ))
-    return error.status_code in {400, 422} and mentions_format and (
-        unsupported or (format_parameter and error.code in {"unsupported_value", "unsupported_parameter"})
+    mentions_format = format_parameter or any(
+        name in message for name in ("json_schema", "json_object", "response_format")
+    )
+    unsupported_hints = (
+        "not supported",
+        "does not support",
+        "unsupported",
+        "not permitted",
+        "unknown parameter",
+        "only supports",
+        "supported values",
+    )
+    unsupported = any(hint in message for hint in unsupported_hints)
+    return (
+        error.status_code in {400, 422}
+        and mentions_format
+        and (unsupported or (format_parameter and error.code in {"unsupported_value", "unsupported_parameter"}))
     )
 
 
@@ -167,7 +181,11 @@ def _generate_probes(revision: int, model: str, content: str) -> ProbeSet:
     prompt = (PROMPTS / "_shared" / "dynamic_generation.md").read_text(encoding="utf-8")
     response_format = {
         "type": "json_schema",
-        "json_schema": {"name": "ppt_probe_definitions", "strict": True, "schema": _GeneratedProbes.model_json_schema()},
+        "json_schema": {
+            "name": "ppt_probe_definitions",
+            "strict": True,
+            "schema": _GeneratedProbes.model_json_schema(),
+        },
     }
     correction = ""
     for attempt in range(1, _GENERATION_ATTEMPTS + 1):
@@ -222,6 +240,7 @@ def _generate_probes(revision: int, model: str, content: str) -> ProbeSet:
             correction = f"\n\nThe previous response was invalid: {reason}. Return a complete, corrected JSON object."
         else:
             return probe_set
+    raise RuntimeError("Dynamic probe generation did not run")
 
 
 def _load_probes(path: Path, revision: int, task_input: dict, model: str) -> tuple[ProbeSet, str]:
@@ -295,7 +314,8 @@ def _complete_triage_rows(body: str) -> list:
         except json.JSONDecodeError:
             break
         rows.append(row)
-        if (separator := re.match(r"\s*,\s*", body[end:])) is None:
+        separator = re.match(r"\s*,\s*", body[end:])
+        if separator is None:
             break
         position = end + separator.end()
     return rows
@@ -454,7 +474,11 @@ def _aggregate(key: str, dimension: str, parts: list[ProbeJudgment]) -> ScoredPr
     relevant = [part for part in parts if part.status == status]
     reason = "\n".join(part.reason for part in relevant)
     if not relevant:
-        reason = "All judgments are incomplete. Counted as passed." if parts else "No judgments available. Counted as passed."
+        reason = (
+            "All judgments are incomplete. Counted as passed."
+            if parts
+            else "No judgments available. Counted as passed."
+        )
     return ScoredProbe(
         probe_id=key, dimension=dimension, status=status, parts=parts,
         reason=reason or "No judgment available",
@@ -570,9 +594,8 @@ def _review_dynamic_history(model, previous_issues, definitions, slides, images)
         for index, key in enumerate(sorted(sources.intersection(definitions))):
             scope = set(issue.affected_slides or issue.verification_target.get("scope_slide_ids") or slides)
             needs_vision = bool(issue.verification_target.get("requires_vision"))
-            if not scope or not scope <= slides.keys() or (
-                needs_vision and not scope <= images.keys()
-            ):
+            has_text = scope and scope <= slides.keys()
+            if not has_text or (needs_vision and (not scope <= images.keys())):
                 triage.append({"issue_id": issue.issue_id, "probe_id": key, "verdict": "uncertain",
                                "evidence": "缺少目标页文本或截图"})
                 continue
@@ -674,14 +697,14 @@ def grade_deck(
                         if input_error:
                             raise ValueError(input_error)
                         if set(scope) - shared_pages.keys():
-                            raise ValueError(f"Shared review pages unavailable: {sorted(set(scope) - shared_pages.keys())}")
+                            raise ValueError(
+                                f"Shared review pages unavailable: {sorted(set(scope) - shared_pages.keys())}"
+                            )
                         judgment_texts, inputs = scoped_inputs(scope, definition.scope == "deck")
-                        image_urls = {
-                            number: shared_image(number)
-                            for number in scope
-                            if needs_visual_evidence(key, [shared_pages[number]])
-                            or shared_pages[number].get("reading_view", {}).get("charts")
-                        }
+                        for number in scope:
+                            page = shared_pages[number]
+                            if needs_visual_evidence(key, [page]) or page.get("reading_view", {}).get("charts"):
+                                image_urls[number] = shared_image(number)
                     elif image is not None:
                         encoded = base64.b64encode(image.read_bytes()).decode("ascii")
                         image_urls = {scope[0]: f"data:image/png;base64,{encoded}"}

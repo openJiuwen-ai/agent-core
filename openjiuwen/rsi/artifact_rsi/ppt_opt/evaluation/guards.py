@@ -125,23 +125,21 @@ def _median(values: list[float]) -> float:
 
 
 def hard_issue_count(validity: dict) -> int:
-    return sum(
-        int(validity.get(key, 0) or 0)
-        for key in (
-            "overflow_count",
-            "text_clip_count",
-            "table_cell_overflow_count",
-            "text_collision_count",
-            "graphic_text_collision_count",
-            "connector_rule_collision_count",
-            "connector_occlusion_count",
-            "graphic_text_clearance_count",
-            "text_clearance_count",
-            "text_association_count",
-            "low_contrast_count",
-            "gradient_violation_count",
-        )
+    count_fields = (
+        "overflow_count",
+        "text_clip_count",
+        "table_cell_overflow_count",
+        "text_collision_count",
+        "graphic_text_collision_count",
+        "connector_rule_collision_count",
+        "connector_occlusion_count",
+        "graphic_text_clearance_count",
+        "text_clearance_count",
+        "text_association_count",
+        "low_contrast_count",
+        "gradient_violation_count",
     )
+    return sum(int(validity.get(key, 0) or 0) for key in count_fields)
 
 
 def issue_counts(validity: dict) -> dict:
@@ -340,16 +338,16 @@ def parse_visual_review(
                 not isinstance(issue.get(key), str) or not issue[key].strip() for key in ("description", "suggestion")
             ):
                 raise invalid("missing evidence or correction")
-        if value["verdict"] == "pass" and issues or value["verdict"] == "revise" and not issues:
+        passed_with_issues = value["verdict"] == "pass" and issues
+        if passed_with_issues or (value["verdict"] == "revise" and not issues):
             raise invalid("verdict contradicts findings")
         scope = value.get("scope")
         if require_scope or scope is not None:
-            if (
-                not isinstance(scope, dict)
-                or scope.get("verdict") not in {"preserved", "changed", "uncertain"}
-                or not isinstance(scope.get("reason"), str)
-                or not scope["reason"].strip()
-            ):
+            valid_scope = (
+                isinstance(scope, dict)
+                and scope.get("verdict") in {"preserved", "changed", "uncertain"}
+            )
+            if not valid_scope or not isinstance(scope.get("reason"), str) or not scope["reason"].strip():
                 raise invalid("missing or invalid design continuity review")
             if value["verdict"] == "pass" and scope["verdict"] != "preserved":
                 raise invalid("pass contradicts design continuity review")
@@ -357,12 +355,11 @@ def parse_visual_review(
         for key, passing in (("typography", "readable"), ("composition", "coherent")):
             if require_quality or key in value:
                 detail = value.get(key)
-                if (
-                    not isinstance(detail, dict)
-                    or detail.get("verdict") not in {passing, "needs_repair", "uncertain"}
-                    or not isinstance(detail.get("reason"), str)
-                    or not detail["reason"].strip()
-                ):
+                valid_detail = (
+                    isinstance(detail, dict)
+                    and detail.get("verdict") in {passing, "needs_repair", "uncertain"}
+                )
+                if not valid_detail or not isinstance(detail.get("reason"), str) or not detail["reason"].strip():
                     raise invalid(f"missing or invalid {key} review")
                 if value["verdict"] == "pass" and detail["verdict"] != passing:
                     raise invalid(f"pass contradicts {key} review")

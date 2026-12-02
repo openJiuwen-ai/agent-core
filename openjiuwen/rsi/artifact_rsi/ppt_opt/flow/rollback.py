@@ -27,14 +27,18 @@ async def restore_html_pages(
             if entry.get("request_id") == request_id and entry.get("status") == "success":
                 recovered = resolve_artifact(workspace, entry["file_uri"])
                 if recovered.is_file() and pages_directory(recovered).is_dir():
-                    return ArtifactRecord(**{key: entry[key] for key in ("artifact_id", "version", "file_uri")}).model_dump()
+                    return ArtifactRecord(
+                        **{key: entry[key] for key in ("artifact_id", "version", "file_uri")}
+                    ).model_dump()
                 raise ValueError("已登记的逐页回退产物不可用")
 
     old_root, candidate_root = pages_directory(baseline), pages_directory(candidate)
     old_pages, candidate_pages = page_files(old_root), page_files(candidate_root)
-    if (not numbers or set(old_pages) != set(candidate_pages) or not set(numbers) <= old_pages.keys()
-            or set(_slide_ids(candidate)) != set(candidate_pages)
-            or set(_slide_ids(baseline)) != set(old_pages)):
+    invalid_scope = not numbers or set(old_pages) != set(candidate_pages) or not set(numbers) <= old_pages.keys()
+    if (
+        invalid_scope
+        or set(_slide_ids(candidate)) != set(candidate_pages) or set(_slide_ids(baseline)) != set(old_pages)
+    ):
         raise ValueError("逐页回退需要两个版本具有对应的 HTML 页")
     for original in old_root.rglob("*"):
         if original.is_file() and original not in old_pages.values():
@@ -60,6 +64,15 @@ async def restore_html_pages(
         destination.parent.mkdir(exist_ok=False)
         staged.rename(destination)
         converted.replace(output)
-        commit_run(workspace, request_id=request_id, operation="restore", status="success",
-                   artifact_id=assigned.artifact_id, version=assigned.version, file_uri=assigned.file_uri)
-    return ArtifactRecord(artifact_id=assigned.artifact_id, version=assigned.version, file_uri=assigned.file_uri).model_dump()
+        commit_run(
+            workspace,
+            request_id=request_id,
+            operation="restore",
+            status="success",
+            artifact_id=assigned.artifact_id,
+            version=assigned.version,
+            file_uri=assigned.file_uri,
+        )
+    return ArtifactRecord(
+        artifact_id=assigned.artifact_id, version=assigned.version, file_uri=assigned.file_uri
+    ).model_dump()

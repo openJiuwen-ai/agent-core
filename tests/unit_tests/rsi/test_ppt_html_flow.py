@@ -25,9 +25,14 @@ from tests.unit_tests.rsi.ppt_grade_fixture import GradeJudge, fixed_records
 def chromium() -> None:
     from playwright.sync_api import sync_playwright
 
-    with sync_playwright() as playwright:
-        if not Path(playwright.chromium.executable_path).is_file():
-            pytest.skip("run playwright install chromium to exercise HTML export")
+    try:
+        with sync_playwright() as playwright:
+            if not Path(playwright.chromium.executable_path).is_file():
+                pytest.skip("run playwright install chromium to exercise HTML export")
+    except Exception as exc:
+        if str(exc) != "Connection closed while reading from the driver":
+            raise
+        pytest.skip("Playwright driver could not start; check its system dependencies (e.g. libatomic.so.1)")
 
 
 def _page(pages: Path, number: int, label: str, *, extra: str = "") -> Path:

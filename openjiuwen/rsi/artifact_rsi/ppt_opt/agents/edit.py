@@ -181,7 +181,8 @@ def _recorded_sources(workspace: Path) -> tuple[list[str], list[str]]:
 def _strings(value: Any) -> list[str]:
     if not isinstance(value, list):
         return []
-    return [text for item in value if (text := str(item or "").strip())]
+    texts = (str(item or "").strip() for item in value)
+    return [text for text in texts if text]
 
 
 def _existing_files(candidates: list[str]) -> list[str]:

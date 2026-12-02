@@ -176,12 +176,7 @@ def review_pages(pages, output_dir, options=None, baseline=None, *, reuse_artifa
                 if reuse_artifact_snapshots:
                     frozen.track_snapshot(page)
                     snapshot = page
-                elif (
-                    page.get("schema_version") == SNAPSHOT_SCHEMA
-                    and "objects" in page
-                    and page.get("html_sha256") == file_hash(page["source"])
-                    and page.get("png_sha256") == file_hash(page["png"])
-                ):
+                elif _matches_page_snapshot(page):
                     snapshot = page
                 else:
                     snapshot = load_snapshot(
@@ -235,16 +230,25 @@ def review_pages(pages, output_dir, options=None, baseline=None, *, reuse_artifa
         )
     report.update(
         summarize_records(
-            [*report["probes"], local_record],
-            report["coverage_complete"] and local_record["status"] in {"passed", "failed"},
+            [*report.get("probes", []), local_record],
+            report.get("coverage_complete", False) and local_record["status"] in {"passed", "failed"},
         )
     )
     report["remediation"] = content_remediation(
-        report["issues"], report["coverage_complete"], options.get("mode", "content") != "off"
+        report.get("issues", []), report.get("coverage_complete", False), options.get("mode", "content") != "off"
     )
     report["report_path"] = str(output_dir / "report.json")
     write_json(output_dir / "report.json", report)
     return report
+
+
+def _matches_page_snapshot(page):
+    has_snapshot = page.get("schema_version") == SNAPSHOT_SCHEMA and "objects" in page
+    return (
+        has_snapshot
+        and page.get("html_sha256") == file_hash(page["source"])
+        and page.get("png_sha256") == file_hash(page["png"])
+    )
 
 
 @public_boundary
@@ -271,11 +275,12 @@ def review_run(
     if options.get("mode", "content") != "off":
         source_context(run_path, ROOT)
     selected = options.get("slides")
-    if selected is not None and (
-        not isinstance(selected, list)
-        or len(set(selected)) != len(selected)
-        or any(type(value) is not int or value < 1 for value in selected)
-    ):
+    invalid_selection = selected is not None and (
+        not isinstance(selected, list) or
+len(set(selected)) != len(selected) or
+any((type(value) is not int or value < 1 for value in selected))
+    )
+    if invalid_selection:
         raise invalid("slides must contain unique positive integers")
     if artifact_snapshots is not None:
         pages = [page for page in artifact_snapshots if not selected or page["slide_id"] in selected]
@@ -287,12 +292,8 @@ def review_run(
             existing_png = run_path / "slide_png" / f"{source.stem}.png"
             png = Path(output_dir).resolve() / "snapshots" / f"{source.stem}.png"
             state_path = existing_png.with_suffix(".state.json")
-            if (
-                options.get("mode", "content") != "off"
-                and options.get("cache_enabled", True)
-                and state_path.exists()
-                and existing_png.exists()
-            ):
+            cache_enabled = options.get("mode", "content") != "off" and options.get("cache_enabled", True)
+            if cache_enabled and state_path.exists() and existing_png.exists():
                 try:
                     state = json.loads(state_path.read_text(encoding="utf-8"))
                     if (

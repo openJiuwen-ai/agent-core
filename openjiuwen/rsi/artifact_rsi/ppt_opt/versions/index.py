@@ -92,7 +92,7 @@ def resolve_artifact(workspace: str | Path, file_uri: str) -> Path:
     """Map ``artifact://ppt-v3`` back to the stored pptx."""
     if not file_uri.startswith(_ARTIFACT_URI):
         raise ValueError("file_uri must start with artifact://")
-    return _artifact_file(Path(workspace), file_uri[len(_ARTIFACT_URI) :])
+    return _artifact_file(Path(workspace), file_uri[len(_ARTIFACT_URI):])
 
 
 def _preferred(next_version: int) -> tuple[str, str]:
@@ -107,7 +107,8 @@ def _explicit(artifact_id: str | None, version: str | None) -> tuple[str, str]:
         number = _ppt_number(artifact_id.strip())
         derived = f"V{number}" if number is not None else artifact_id.strip()
         return artifact_id.strip(), derived
-    assert version is not None
+    if version is None:
+        raise ValueError("version is required")
     match = _VERSION_RE.search(version.strip())
     if match is None:
         raise ValueError("version must look like V3")
@@ -156,7 +157,7 @@ def _artifact_file(workspace: Path, artifact_id: str) -> Path:
 
 def _safe_id(artifact_id: str) -> str:
     text = artifact_id.strip()
-    if not text or text in {".", ".."} or "/" in text or "\\" in text:
+    if not text or text in {".", ".."} or any(separator in text for separator in ("/", "\\")):
         raise ValueError("artifact_id must be a single name")
     return text
 

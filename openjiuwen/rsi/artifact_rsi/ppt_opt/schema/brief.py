@@ -21,11 +21,11 @@ def load_json_object(text: str) -> dict:
         payload = fenced.group(1).strip()
     try:
         data = json.loads(payload)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
         start = payload.find("{")
         end = payload.rfind("}")
         if start < 0 or end <= start:
-            raise ValueError("brief output is not JSON")
+            raise ValueError("brief output is not JSON") from exc
         data = json.loads(payload[start:end + 1])
     if not isinstance(data, dict):
         raise ValueError("brief output must be a JSON object")

@@ -393,7 +393,9 @@ def _is_blank(value: Any) -> bool:
     if isinstance(value, list):
         return len(value) == 0
     if isinstance(value, dict):
-        return not any(str(item).strip() for item in value.values() if not isinstance(item, list)) and not value.get("ids")
+        return not any(str(item).strip() for item in value.values() if not isinstance(item, list)) and not value.get(
+            "ids"
+        )
     return False
 
 

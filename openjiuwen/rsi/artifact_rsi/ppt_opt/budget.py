@@ -140,9 +140,7 @@ def budget_model(model):
     if budget is None or model is None:
         return model
     if isinstance(model, BudgetModel):
-        if model._budget.directory == budget.directory:
-            return model
-        model = model._wrapped
+        return model.with_budget(budget)
     return BudgetModel(model, budget)
 
 
@@ -150,8 +148,15 @@ class BudgetModel(Model):
     """Delegate Model behavior while accounting each invoke/stream response."""
 
     def __init__(self, wrapped, budget):
+        # The wrapped model already owns the client and registered callbacks.
+        # pylint: disable=super-init-not-called
         self._wrapped = wrapped
         self._budget = budget
+
+    def with_budget(self, budget):
+        if self._budget.directory == budget.directory:
+            return self
+        return BudgetModel(self._wrapped, budget)
 
     def __getattr__(self, name):
         return getattr(self._wrapped, name)
@@ -190,15 +195,13 @@ def budget_vision_tools(config, language="cn"):
     tools = vision.create_vision_tools(language=language, vision_model_config=config)
 
     async def invoke(tool, inputs, **kwargs):
-        image = await vision._build_image_content(inputs.get("image_path_or_url"), tool.operation)
+        image = await vision.build_image_content(inputs.get("image_path_or_url"), tool.operation)
         client = OpenAI(
             api_key=config.api_key,
             base_url=config.base_url,
             timeout=120,
             max_retries=0,
-            default_headers=vision._normalize_headers(
-                config.default_headers or vision._vision_default_headers_from_env()
-            ),
+            default_headers=vision.resolve_vision_headers(config.default_headers),
         )
 
         async def ask(prompt):

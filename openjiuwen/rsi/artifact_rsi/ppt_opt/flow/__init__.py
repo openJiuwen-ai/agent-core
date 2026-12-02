@@ -45,7 +45,14 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.versions import (
     UsageReport,
     resolve_artifact,
 )
-from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import TERMINAL, FlowConfig, load_task, task_lock, transition, write_json
+from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import (
+    TERMINAL,
+    FlowConfig,
+    load_task,
+    task_lock,
+    transition,
+    write_json,
+)
 
 _SLIDE_XML = re.compile(r"(?:^|/)ppt/slides/slide(\d+)\.xml$")
 _TEXT = re.compile(r"<a:t[^>]*>(.*?)</a:t>")
@@ -244,10 +251,7 @@ async def run_rounds(
                     budget,
                     model,
                     model_name,
-                    generate_deck or _design,
-                    evaluate_deck or _evaluate,
-                    modify_deck,
-                    plan_deck,
+                    _OptimizationSteps(generate_deck or _design, evaluate_deck or _evaluate, modify_deck, plan_deck),
                 )
             except BudgetExceeded as exc:
                 log_event("task.budget_stop", "任务预算或终止条件触发", level="WARNING", reason=str(exc))
@@ -372,7 +376,7 @@ async def _call(root, task, settings, budget, stage, key, function, *args):
             return result
         except BudgetExceeded:
             raise
-        except (TimeoutError, ConnectionError, OSError) as exc:
+        except OSError as exc:
             log_event(
                 stage.lower() + ".error",
                 "阶段执行异常",
@@ -406,7 +410,16 @@ async def _call(root, task, settings, budget, stage, key, function, *args):
             raise
 
 
-async def _optimize(root, task, brief, settings, budget, model, model_name, generate, evaluate, modify, plan_deck=None):
+@dataclass(frozen=True)
+class _OptimizationSteps:
+    generate: Callable[..., Awaitable[Any]]
+    evaluate: Callable[..., Awaitable[Any]]
+    modify: Callable[..., Awaitable[Any]] | None
+    plan_deck: Callable[..., Awaitable[Any]] | None
+
+
+async def _optimize(root, task, brief, settings, budget, model, model_name, steps):
+    generate, evaluate, modify, plan_deck = steps.generate, steps.evaluate, steps.modify, steps.plan_deck
     # Successful outputs are committed before advancing. An interrupted side effect
     # is never reissued without a committed result.
     if task.get("inflight"):
@@ -455,7 +468,9 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, gene
         review_dir = root / "rounds" / str(task.get("review_offset", 0) + iteration + 1)
         report_path = review_dir / "evaluation_report.json"
         if evaluate is _evaluate:
-            record, report = await _tracked_round(root, task, brief, settings, budget, model, model_name, review_dir, record)
+            record, report = await _tracked_round(
+                root, task, brief, settings, budget, model, model_name, review_dir, record
+            )
             artifact_id = record["artifact_id"]
             pptx = resolve_artifact(root, record["file_uri"])
             bind_context(artifact_id=artifact_id)
@@ -666,12 +681,10 @@ async def _tracked_round(root, task, brief, settings, budget, model, model_name,
         scoring_identity = grade.scoring_identity(
             grade.probe_hash(probe_path), coverage_reference_sha256=coverage_reference_sha256,
         )
-        if (
-            report and report.tracking_version == TRACKING_VERSION and report.artifact_id == artifact_id
-            and report.ppt_bench and report.ppt_bench.status == "complete"
-            and scoring_identity and report.scoring_identity == scoring_identity
-            and getattr(report.ppt_bench, "deduplication_status", None) != "failed"
-        ):
+        report_matches = report and report.tracking_version == TRACKING_VERSION and report.artifact_id == artifact_id
+        bench_complete = report_matches and report.ppt_bench and report.ppt_bench.status == "complete"
+        scoring_matches = bench_complete and scoring_identity and report.scoring_identity == scoring_identity
+        if scoring_matches and getattr(report.ppt_bench, "deduplication_status", None) != "failed":
             return report, trial
         attempt = trial.parent / f"attempt-{uuid4().hex[:8]}"
         report = await _call(
@@ -682,7 +695,13 @@ async def _tracked_round(root, task, brief, settings, budget, model, model_name,
                 approved_context=approved_context,
             ),
             resolve_artifact(root, artifact["file_uri"]),
-            brief, task["requirement"], attempt, artifact_id, f"eval-{artifact_id}-r{directory.name}", model_name, model,
+            brief,
+            task["requirement"],
+            attempt,
+            artifact_id,
+            f"eval-{artifact_id}-r{directory.name}",
+            model_name,
+            model,
         )
         write_json(trial, report.model_dump())
         return report, trial
@@ -698,7 +717,8 @@ async def _tracked_round(root, task, brief, settings, budget, model, model_name,
     blocked = set(task.get("content_blocked_slides", []))
     feedback = []
     base_artifact = task.get("accepted_artifact")
-    if baseline and base_artifact and candidate_id != baseline.artifact_id and not result.regression_check.passed:
+    changed_candidate = baseline and base_artifact and candidate_id != baseline.artifact_id
+    if changed_candidate and not result.regression_check.passed:
         feedback = list(result.regression_check.regressions) or ["候选版本出现新的退步"]
         rollback = set(result.regression_slides)
         targets = set(task.get("pending_target_slides", []))
@@ -711,17 +731,22 @@ async def _tracked_round(root, task, brief, settings, budget, model, model_name,
                     accepted, accepted_report, accepted_trial = repaired, recheck, latest_trial
                 else:
                     feedback.extend(recheck.regression_check.regressions or ["逐页回退后复验未通过"])
-        blocked.update(
-            issue.affected_slides[0] for issue in result.issues
-            if issue.confirmed and issue.change in {"new", "reopened"} and not issue.category.startswith("spatial.")
-            and len(issue.affected_slides) == 1 and issue.affected_slides[0] in rollback & targets
+        blocked_targets = rollback & targets
+        for issue in result.issues:
+            if not issue.confirmed or issue.change not in {"new", "reopened"} or issue.category.startswith("spatial."):
+                continue
+            if len(issue.affected_slides) == 1 and issue.affected_slides[0] in blocked_targets:
+                blocked.add(issue.affected_slides[0])
+        log_event(
+            "artifact.rollback",
+            "候选版本未通过回归验收",
+            candidate_id=candidate_id,
+            selected_id=accepted["artifact_id"],
+            restored_slides=sorted(rollback) if accepted != base_artifact else [],
+            reasons=feedback,
         )
-        log_event("artifact.rollback", "候选版本未通过回归验收", candidate_id=candidate_id,
-                  selected_id=accepted["artifact_id"], restored_slides=sorted(rollback) if accepted != base_artifact else [],
-                  reasons=feedback)
-    if accepted_report is baseline and result.ppt_bench and (
-        not baseline.ppt_bench or baseline.scoring_identity != result.scoring_identity
-    ):
+    has_bench = accepted_report is baseline and result.ppt_bench
+    if has_bench and (not baseline.ppt_bench or baseline.scoring_identity != result.scoring_identity):
         accepted_report, accepted_trial = await assess(accepted, baseline)
     elif accepted_report is baseline:
         accepted_report = baseline.model_copy(update={
@@ -791,9 +816,13 @@ def _passed(report, settings):
 def _record_review(task, record, report, settings):
     existing = task["versions"].get(report.artifact_id)
     scoring_sha256 = report.scoring_identity
-    if existing and (
+    tracking_matches = existing and (
         report.tracking_version is None or existing.get("tracking_version") == report.tracking_version
-    ) and (report.visual_coverage_complete is None or existing.get("visual_coverage_complete") is not None) and (
+    )
+    coverage_matches = tracking_matches and (
+        report.visual_coverage_complete is None or existing.get("visual_coverage_complete") is not None
+    )
+    if coverage_matches and (
         _scoring_sha256(existing) == scoring_sha256 and existing.get("score_is_measured") == report.score_is_measured
     ):
         return
@@ -830,9 +859,8 @@ def _record_review(task, record, report, settings):
         ],
     )
     previous = task.get("last_review")
-    if previous and previous.get("evaluation_id") != entry["evaluation_id"] and (
-        report.coverage_complete and previous["coverage_complete"]
-    ):
+    new_evaluation = previous and previous.get("evaluation_id") != entry["evaluation_id"]
+    if new_evaluation and (report.coverage_complete and previous["coverage_complete"]):
         gain = (
             entry["score"] - previous["score"] >= settings.minimum_improvement
             if _comparable_scores(entry, previous)
@@ -842,11 +870,15 @@ def _record_review(task, record, report, settings):
     task["last_review"] = entry
     task["versions"][report.artifact_id] = entry
     best = task.get("best_artifact_id")
-    if report.visual_coverage_complete is not None and best and not task["versions"][best].get("visual_coverage_complete"):
+    if (
+        report.visual_coverage_complete is not None
+        and best
+        and not task["versions"][best].get("visual_coverage_complete")
+    ):
         best = None
         task.update(best_artifact_id=None, best_artifact=None)
-    if report.coverage_complete and (best is None or best == report.artifact_id
-                                     or _better_review(entry, task["versions"][best])):
+    same_or_missing_best = best is None or best == report.artifact_id
+    if report.coverage_complete and (same_or_missing_best or _better_review(entry, task["versions"][best])):
         task.update(best_artifact_id=report.artifact_id, best_artifact=record)
         log_event(
             "artifact.best_updated",
@@ -1332,7 +1364,9 @@ async def _evaluate(
             cached_visual = {}
         prior_blueprint = _native_report(workspace, baseline, "blueprint")
         fresh_blueprint = json.loads((run_path / "blueprint.json").read_text(encoding="utf-8"))
-        if prior_blueprint and [s["slide_id"] for s in prior_blueprint["slides"]] == [s["slide_id"] for s in fresh_blueprint["slides"]]:
+        if prior_blueprint and [s["slide_id"] for s in prior_blueprint["slides"]] == [
+            s["slide_id"] for s in fresh_blueprint["slides"]
+        ]:
             write_json(run_path / "blueprint.json", prior_blueprint)
         captured = await asyncio.to_thread(capture_artifact, pptx, review_dir / "visual", len(slide_texts))
         artifact_snapshots = captured[0] if page_files(pages_directory(pptx)) else None
@@ -1348,7 +1382,9 @@ async def _evaluate(
         }
         if artifact_snapshots is None:
             # Text-reconstructed pages cannot supply rendered layout evidence.
-            review_options["probes"] = [probe for probe in grade.DEFAULT_PROBES if probe not in {"B01", "B07", "B09", "B10"}]
+            review_options["probes"] = [
+                probe for probe in grade.DEFAULT_PROBES if probe not in {"B01", "B07", "B09", "B10"}
+            ]
         raw = await asyncio.to_thread(
             review_run, run_path, review_dir / "review", review_options,
             artifact_snapshots=artifact_snapshots, **kwargs,
@@ -1361,8 +1397,14 @@ async def _evaluate(
         _add_verification_context(report.issues, raw.get("probes", []))
         visual_issues = [_quality_issue(item, index) for index, item in enumerate(visual["issues"], start=1)]
         grading = await asyncio.to_thread(
-            grade.grade_deck, workspace, brief_revision, {"requirement": requirement, "brief": brief.model_dump(mode="json")},
-            slide_texts, captured, review_model, fixed_records=raw.get("probes", []),
+            grade.grade_deck,
+            workspace,
+            brief_revision,
+            {"requirement": requirement, "brief": brief.model_dump(mode="json")},
+            slide_texts,
+            captured,
+            review_model,
+            fixed_records=raw.get("probes", []),
             previous_issues=previous_issues,
             coverage_reference_sha256=digest(_review_reference(requirement, brief, approved_context)),
             review_request=review_dir / "review" / "request.json",
@@ -1391,7 +1433,9 @@ async def _evaluate(
         _restore_endpoint(previous)
     visual_path = review_dir / "visual_report.json"
     content_path = review_dir / "content_cache.json"
-    write_json(visual_path, {**visual, "model": review_model, "endpoint_hash": endpoint_hash, "report_path": str(visual_path)})
+    write_json(
+        visual_path, {**visual, "model": review_model, "endpoint_hash": endpoint_hash, "report_path": str(visual_path)}
+    )
     write_json(content_path, {**raw, "model": review_model, "endpoint_hash": endpoint_hash})
     ready = report.delivery_ready
     report.overall = grading.scores
@@ -1537,6 +1581,7 @@ def _add_verification_context(issues: list[Issue], probes: list[dict]) -> None:
                 requires_vision=scopes[0].get("requires_vision", False),
             )
 
+
 def _native_report(root: Path, report: EvaluationReport | None, name: str) -> dict:
     if report is None or not report.native_reports.get(name):
         return {}
@@ -1578,7 +1623,8 @@ def _quality_issue(item: dict[str, Any], index: int) -> Issue:
     evidence = item.get("evidence")
     description = str(item.get("description") or _evidence_text(evidence) or probe)
     suggestion = str(item.get("suggestion") or "")
-    if not suggestion and probe.startswith("spatial.") and isinstance(evidence, dict) and evidence.get("details"):
+    needs_spatial_suggestion = not suggestion and probe.startswith("spatial.")
+    if needs_spatial_suggestion and isinstance(evidence, dict) and evidence.get("details"):
         details = json.dumps(evidence["details"], ensure_ascii=False)[:1200]
         suggestion = f"修复本页的 {probe.removeprefix('spatial.')} 问题。定位信息：{details}"
     return Issue(

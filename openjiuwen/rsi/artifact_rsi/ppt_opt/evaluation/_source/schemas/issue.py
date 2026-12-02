@@ -60,7 +60,8 @@ class Issue(BaseModel):
     )
     recommended_action: RepairAction = Field(
         default=RepairAction.PATCH,
-        description="Judge-recommended repair action: KEEP (skip), PATCH (text-only edit), REGEN (structural code change)",
+        description="Judge-recommended repair action: KEEP (skip), PATCH (text-only edit), REGEN "
+                    "(structural code change)",
     )
     action_rationale: str = Field(default="", description="Why the judge chose this action type")
     resolved_at_turn: int | None = Field(

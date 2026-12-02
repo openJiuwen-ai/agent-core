@@ -146,7 +146,10 @@ def typography_audit(original, candidate):
     if viewport_review:
         warnings.append(
             {
-                "reason": "SVG viewport resized uniformly; verify effective type, complete labels and diagram associations"
+                "reason": (
+                    "SVG viewport resized uniformly; verify effective type, complete labels "
+                    "and diagram associations"
+                )
             }
         )
     return {"violations": violations, "changes": changes, "warnings": warnings, "review_required": bool(warnings)}
@@ -157,19 +160,27 @@ def typography_policy_prompt():
     return (
         "Typography policy: local font-size reduction is allowed, including reductions greater than 12%, "
         "when the ORIGINAL semantic role remains readable and the hierarchy becomes coherent. "
-        f"1280x720 effective-size floors: {floors}. An originally smaller target may stay unchanged, not shrink further. "
-        "Table cells and supporting copy in bounded panels have distinct ORIGINAL roles: modest local font-size reduction "
-        "toward their floors is allowed before collapsing padding or changing the grid topology. These are lower limits, not targets. "
+        f"1280x720 effective-size floors: {floors}. "
+        "An originally smaller target may stay unchanged, not shrink further. "
+        "Table cells and supporting copy in bounded panels have distinct ORIGINAL roles: modest "
+        "local font-size reduction "
+        "toward their floors is allowed before collapsing padding or changing the grid topology. "
+        "These are lower limits, not targets. "
         "Layout-only SVG tspan lines inherit their original label's role and effective-size baseline. "
         "Floors are SCREEN pixels, not SVG user units: use minimum_font_size_px_at_current_scale for declarations. "
         "A 12-unit SVG font can render below 10px. Recalculate this limit when the SVG viewport changes; "
         "read the actual effective-size measurements before choosing a declaration. "
-        "Roles and floors are frozen from ORIGINAL, never inferred from candidate relabeling. Unknown roles require conservative visual review. "
+        "Roles and floors are frozen from ORIGINAL, never inferred from candidate relabeling. "
+        "Unknown roles require conservative visual review. "
         "CSS maximum/median size ratios are audit signals, NOT hard preservation requirements. "
         "Large reductions and widespread body shrinking require explicit typography and composition approval. "
-        "Do not use CSS transform/zoom, non-uniform scaling, excessive negative tracking, invisible text or page-wide shrinking to force fit. "
-        "Uniform SVG viewport reflow is allowed only with all effective-size floors satisfied and explicit typography/composition approval. "
+        "Do not use CSS transform/zoom, non-uniform scaling, excessive negative tracking, invisible "
+        "text or page-wide shrinking to force fit. "
+        "Uniform SVG viewport reflow is allowed only with all effective-size floors satisfied and "
+        "explicit typography/composition approval. "
         "For oversized secondary headings first try font-size, proportional tracking, line-height and padding; "
-        "then reallocate coupled tracks if the readable size cannot fit. Fit hints assume proportional tracking and are NOT proof of fit; render and inspect. "
-        "Do not extend a background patch behind overflowing type instead of fixing its typography and containing region."
+        "then reallocate coupled tracks if the readable size cannot fit. Fit hints assume "
+        "proportional tracking and are NOT proof of fit; render and inspect. "
+        "Do not extend a background patch behind overflowing type instead of fixing its typography "
+        "and containing region."
     )

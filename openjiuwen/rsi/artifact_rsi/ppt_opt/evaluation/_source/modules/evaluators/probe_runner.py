@@ -11,6 +11,7 @@ crammed into a single 800+ line system prompt.
 import json
 import logging
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -101,6 +102,32 @@ def _format_spatial_signal(state) -> dict:
     return signals
 
 
+def _inspection_image_labels(regions) -> list[str]:
+    labels = ["full_slide"]
+    for number, _ in enumerate(regions, 1):
+        labels.append(f"svg_region_{number}_enlarged")
+        labels.append(f"svg_region_{number}_detail_tiles_top_left_top_right_bottom_left_bottom_right")
+    return labels
+
+
+@dataclass(frozen=True)
+class _ProbeOptions:
+    png_paths: list[str] | None = None
+    spatial_signals: dict | None = None
+    source_summary: str = ""
+    task_brief: str = ""
+    blueprint: DeckBlueprint | None = None
+    evidence: EvidenceState | None = None
+    source_store: Any = None
+    previous_issues: list[Issue] | None = None
+    turn_index: int = 0
+    system_prompt_suffix: str = ""
+    prompt_variant: str = ""
+    selected_check_ids: list[str] | None = None
+    fresh_system_prompt_suffix: str = ""
+    on_triaged: Callable[[list[Issue]], None] | None = None
+
+
 class ProbeRunner:
     """Executes a single probe on specified slides."""
 
@@ -118,20 +145,8 @@ class ProbeRunner:
         probe_id: str,
         slide_ids: list[int],
         extractions: list[SlideExtraction],
-        png_paths: list[str] | None = None,
-        spatial_signals: dict | None = None,
-        source_summary: str = "",
-        task_brief: str = "",
-        blueprint: DeckBlueprint | None = None,
-        evidence: EvidenceState | None = None,
-        source_store: Any = None,
-        previous_issues: list[Issue] | None = None,
-        turn_index: int = 0,
-        system_prompt_suffix: str = "",
-        prompt_variant: str = "",
-        selected_check_ids: list[str] | None = None,
-        fresh_system_prompt_suffix: str = "",
-        on_triaged: Callable[[list[Issue]], None] | None = None,
+        *args,
+        **kwargs,
     ) -> list[Issue]:
         """Run a single probe and return issues.
 
@@ -139,35 +154,27 @@ class ProbeRunner:
             probe_id: e.g. "B03", "D01", "A03"
             slide_ids: which slides to evaluate (ignored for deck-level probes)
             extractions: slide extraction data
-            png_paths: paths to rendered slide PNGs (aligned with extractions)
-            spatial_signals: {slide_id: SlideState} for spatial probes
-            source_summary: full source text for content probes
-            task_brief: task brief for completeness probes
-            blueprint: deck blueprint for evidence lookup
-            evidence: evidence state for evidence lookup
-            source_store: SourceStore for V2 evidence bundling
-            previous_issues: issues from prior turn for triage
-            turn_index: current repair turn
-            selected_check_ids: atomic conditions that constrain fresh discovery;
-                previous-issue triage still uses the complete probe rubric
+            *args, **kwargs: Optional slide images, source context, and probe triage settings.
+                See _ProbeOptions for the available settings.
 
         Returns:
             List of Issue objects found by this probe.
         """
+        options = _ProbeOptions(*args, **kwargs)
         probe_def = PROBE_REGISTRY.get(probe_id)
         if not probe_def:
             logger.warning("Unknown probe_id: %s", probe_id)
             return []
 
         system_prompt = self._build_system_prompt(probe_def)
-        if system_prompt_suffix:
-            system_prompt = f"{system_prompt}\n\n{system_prompt_suffix}"
-        module_suffix = f"_{prompt_variant}" if prompt_variant else ""
+        if options.system_prompt_suffix:
+            system_prompt = f"{system_prompt}\n\n{options.system_prompt_suffix}"
+        module_suffix = f"_{options.prompt_variant}" if options.prompt_variant else ""
 
         # --- STEP 1: Triage previous issues of this probe's type ---
         triaged_issues: list[Issue] = []
-        if turn_index > 0 and previous_issues:
-            relevant_prev = [iss for iss in previous_issues if iss.issue_type == probe_def.name]
+        if options.turn_index > 0 and options.previous_issues:
+            relevant_prev = [iss for iss in options.previous_issues if iss.issue_type == probe_def.name]
             if relevant_prev:
                 triaged_issues = self._triage_previous(
                     probe_def,
@@ -175,37 +182,31 @@ class ProbeRunner:
                     relevant_prev,
                     slide_ids,
                     extractions,
-                    png_paths,
-                    spatial_signals,
-                    source_summary,
-                    blueprint,
-                    evidence,
-                    source_store,
-                    turn_index,
+                    options,
                 )
-                if on_triaged is not None:
-                    on_triaged(triaged_issues)
+                if options.on_triaged is not None:
+                    options.on_triaged(triaged_issues)
 
         selected_focus = self._format_selected_check_focus(
             probe_id,
-            selected_check_ids or [],
+            options.selected_check_ids or [],
         )
         fresh_system_prompt = f"{system_prompt}\n\n{selected_focus}" if selected_focus else system_prompt
-        if fresh_system_prompt_suffix:
-            fresh_system_prompt = f"{fresh_system_prompt}\n\n{fresh_system_prompt_suffix}"
+        if options.fresh_system_prompt_suffix:
+            fresh_system_prompt = f"{fresh_system_prompt}\n\n{options.fresh_system_prompt_suffix}"
 
         # --- STEP 2: Fresh evaluation ---
         user_content = self._build_user_content(
             probe_def,
             slide_ids,
             extractions,
-            png_paths,
-            spatial_signals,
-            source_summary,
-            task_brief,
-            blueprint,
-            evidence,
-            source_store,
+            options.png_paths,
+            options.spatial_signals,
+            options.source_summary,
+            options.task_brief,
+            options.blueprint,
+            options.evidence,
+            options.source_store,
         )
 
         # Inject persistent issue awareness (don't re-report triaged open issues)
@@ -222,13 +223,13 @@ class ProbeRunner:
 
         # LLM call
         try:
-            if probe_def.requires_vision and png_paths:
+            if probe_def.requires_vision and options.png_paths:
                 image_urls = self._encode_slide_images(
                     slide_ids,
                     extractions,
-                    png_paths,
+                    options.png_paths,
                     probe_id=probe_id,
-                    spatial_signals=spatial_signals,
+                    spatial_signals=options.spatial_signals,
                 )
                 text_part = (
                     user_content
@@ -265,7 +266,7 @@ class ProbeRunner:
             return triaged_issues
 
         # Parse new issues
-        new_issues = self._parse_probe_output(raw, probe_def, slide_ids, turn_index)
+        new_issues = self._parse_probe_output(raw, probe_def, slide_ids, options.turn_index)
 
         # Dedup new against triaged
         if triaged_issues:
@@ -523,15 +524,7 @@ class ProbeRunner:
                     data["inspection_image_order"] = [
                         {
                             "slide_id": sid,
-                            "images": ["full_slide"]
-                            + [
-                                label
-                                for i, _ in enumerate(getattr(spatial_signals.get(sid), "svg_regions", []))
-                                for label in (
-                                    f"svg_region_{i + 1}_enlarged",
-                                    f"svg_region_{i + 1}_detail_tiles_top_left_top_right_bottom_left_bottom_right",
-                                )
-                            ],
+                            "images": _inspection_image_labels(getattr(spatial_signals.get(sid), "svg_regions", [])),
                         }
                         for sid in slide_ids
                         if spatial_signals.get(sid)
@@ -597,8 +590,8 @@ class ProbeRunner:
 
         return json.dumps(data, indent=2, ensure_ascii=False)
 
+    @staticmethod
     def _build_deck_level_content(
-        self,
         probe_def: IssueTypeDef,
         extractions: list[SlideExtraction],
         task_brief: str,
@@ -645,13 +638,7 @@ class ProbeRunner:
         previous_issues: list[Issue],
         slide_ids: list[int],
         extractions: list[SlideExtraction],
-        png_paths: list[str] | None,
-        spatial_signals: dict | None,
-        source_summary: str,
-        blueprint: DeckBlueprint | None,
-        evidence: EvidenceState | None,
-        source_store: Any,
-        turn_index: int,
+        options: _ProbeOptions,
     ) -> list[Issue]:
         """Triage previous issues of this probe's type.
 
@@ -669,13 +656,13 @@ class ProbeRunner:
             probe_def,
             slide_ids,
             extractions,
-            png_paths,
-            spatial_signals,
-            source_summary,
+            options.png_paths,
+            options.spatial_signals,
+            options.source_summary,
             "",
-            blueprint,
-            evidence,
-            source_store,
+            options.blueprint,
+            options.evidence,
+            options.source_store,
         )
         triage_prompt = (
             base_content + prev_ctx + "\n\n## IMPORTANT — Verdict-Only Mode\n"
@@ -696,13 +683,13 @@ class ProbeRunner:
         model = self.config.models.get_model("probe_runner")
 
         try:
-            if probe_def.requires_vision and png_paths:
+            if probe_def.requires_vision and options.png_paths:
                 image_urls = self._encode_slide_images(
                     slide_ids,
                     extractions,
-                    png_paths,
+                    options.png_paths,
                     probe_id=probe_def.probe_id,
-                    spatial_signals=spatial_signals,
+                    spatial_signals=options.spatial_signals,
                 )
                 raw = self.llm.call_vision(
                     system_prompt=system_prompt,
@@ -743,10 +730,10 @@ class ProbeRunner:
             vdata = verdict_map.get(iss.issue_id)
             if vdata:
                 verdict_str = vdata.get("verdict", "PERSISTED").upper()
-                already_triaged = getattr(iss, "last_triaged_turn", None) == turn_index
+                already_triaged = getattr(iss, "last_triaged_turn", None) == options.turn_index
                 if verdict_str == "RESOLVED":
                     iss.status = IssueStatus.RESOLVED
-                    iss.resolved_at_turn = turn_index
+                    iss.resolved_at_turn = options.turn_index
                     iss.verdict = Verdict.PASS
                     iss.persisted_turns = 0
                 elif verdict_str == "WORSENED":
@@ -774,7 +761,7 @@ class ProbeRunner:
                 # Triage persistence is not evidence that two distinct repair
                 # strategies failed. Keep lifecycle state open here; the repair
                 # dispatcher owns escalation from structured attempt outcomes.
-                iss.last_triaged_turn = turn_index
+                iss.last_triaged_turn = options.turn_index
 
                 updated_fix = vdata.get("updated_planned_fix")
                 if isinstance(updated_fix, str) and updated_fix.strip():
@@ -959,8 +946,8 @@ class ProbeRunner:
             issue for issue in new_issues if not any(issues_share_target(issue, previous) for previous in open_previous)
         ]
 
+    @staticmethod
     def _build_slide_evidence(
-        self,
         slide_id: int,
         blueprint: DeckBlueprint | None,
         evidence: EvidenceState | None,

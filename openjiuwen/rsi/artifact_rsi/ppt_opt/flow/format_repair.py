@@ -10,7 +10,6 @@ from inspect import isawaitable
 from pathlib import Path
 from typing import Any, Callable
 
-from pydantic import ValidationError
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.thought import invoke_with_thought
 from openjiuwen.rsi.artifact_rsi.ppt_opt.html_pages import page_files
@@ -65,7 +64,7 @@ async def invoke_until_valid(
         try:
             validated = validate(result)
             return await validated if isawaitable(validated) else validated
-        except (ValueError, ValidationError, json.JSONDecodeError) as exc:
+        except ValueError as exc:
             last_error = str(exc)
             if attempt + 1 >= attempts:
                 raise ValueError(f"格式校验未通过：{last_error}") from exc

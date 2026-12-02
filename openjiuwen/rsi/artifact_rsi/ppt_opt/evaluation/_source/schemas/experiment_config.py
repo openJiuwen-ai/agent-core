@@ -148,11 +148,13 @@ class ExperimentConfig(BaseModel):
     )
     theme_id: str | None = Field(
         default=None,
-        description="Override theme by ID (e.g. 'ocean_breeze', 'coral_tide'). If None, auto-selected by paper title hash.",
+        description="Override theme by ID (e.g. 'ocean_breeze', 'coral_tide'). If None, "
+                    "auto-selected by paper title hash.",
     )
     style_pattern: str | None = Field(
         default=None,
-        description="Design pattern for deck-level styling. 'auto' selects by paper domain; or specify pattern name/id.",
+        description="Design pattern for deck-level styling. 'auto' selects by paper domain; or "
+                    "specify pattern name/id.",
     )
     demo_palette: dict | None = Field(
         default=None,

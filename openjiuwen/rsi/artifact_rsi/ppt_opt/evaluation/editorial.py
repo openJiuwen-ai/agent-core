@@ -11,12 +11,14 @@ LEAK_PATTERNS = (
     (
         "internal-source",
         r"\btyped\s+evidence\s+architecture\b|\bsource:\s*(?:supplied\s+)?paper\s+evidence\s+architecture\b",
-        "If this is an attribution, replace it only with a verified supplied citation; otherwise omit the unsupported attribution.",
+        "If this is an attribution, replace it only with a verified supplied citation; otherwise "
+        "omit the unsupported attribution.",
     ),
     (
         "internal-heading",
         r"\bsource[-\s]grounded\s+details\s+used\s+here\b",
-        "Use an audience-facing heading such as Evidence or Context if the section warrants one; preserve the evidence itself.",
+        "Use an audience-facing heading such as Evidence or Context if the section warrants one; "
+        "preserve the evidence itself.",
     ),
     (
         "internal-reservoir",
@@ -40,8 +42,10 @@ LEAK_PATTERNS = (
     ),
     (
         "internal-row-selection",
-        r"\bclaim[-\s]bearing\s+rows\b|\bselection\s+follows\s+claim\s+overlap(?:\s+and\s+source[-\s]group\s+boundaries)?\b",
-        "Use audience-facing evidence wording; preserve row-selection qualifications and do not delete surrounding facts.",
+        r"\bclaim[-\s]bearing\s+rows\b|"
+        r"\bselection\s+follows\s+claim\s+overlap(?:\s+and\s+source[-\s]group\s+boundaries)?\b",
+        "Use audience-facing evidence wording; preserve row-selection qualifications and do not "
+        "delete surrounding facts.",
     ),
 )
 
@@ -83,12 +87,17 @@ def editorial_probe(pages):
                         "affected_slides": [page["slide_id"]],
                         "remediation": "content_revision",
                         "evidence": {
-                            "description": f"Rendered text contains a possible implementation label: {match.group(0)!r}.",
+                            "description": (
+                    f"Rendered text contains a possible implementation label: {match.group(0)!r}."
+                ),
                             "observed_text": text,
                             "object_refs": [item["object_id"]] if item.get("object_id") else [],
                         },
                         "suggestion": suggestion,
-                        "review_requirement": "Check whether the term is legitimate quoted subject matter before editing; this lexical signal does not authorize factual changes.",
+                        "review_requirement": (
+                            "Check whether the term is legitimate quoted subject "
+                            "matter before editing; this lexical signal does not authorize factual changes."
+                        ),
                     }
                 )
     return {
@@ -132,16 +141,25 @@ def content_remediation(issues, coverage_complete, enabled=True, edit_state=None
         "evaluation_complete": coverage_complete,
         "reason": state.get("reason")
         or state.get("source_error")
-        or "Source-bound content editing is available in the shared repair session; evaluation alone does not apply edits.",
-        "next_action": "Repair supported findings against frozen sources and recheck both routes; unresolved or unsupported findings remain pending.",
+        or (
+            "Source-bound content editing is available in the shared repair session; evaluation alone "
+            "does not apply edits."
+        ),
+        "next_action": (
+            "Repair supported findings against frozen sources and recheck both routes; "
+            "unresolved or unsupported findings remain pending."
+        ),
     }
 
 
 def verify_editorial(issue, record):
     pages = set(issue.affected_slides)
     target = issue.verification_target
-    if (not pages or not pages <= set(record.get("scope_slide_ids", []))
-            or record.get("status") not in {"passed", "failed"} or not isinstance(record.get("issues"), list)):
+    covers_pages = pages and pages <= set(record.get("scope_slide_ids", []))
+    if (
+        not covers_pages
+        or record.get("status") not in {"passed", "failed"} or not isinstance(record.get("issues"), list)
+    ):
         return "uncertain", "文案检查未完成目标页扫描"
     observed = target.get("observed_text", "")
     rules = {kind for kind, pattern, _ in LEAK_PATTERNS if re.search(pattern, observed, re.I)}
@@ -155,7 +173,9 @@ def verify_editorial(issue, record):
         if pages.isdisjoint(item.get("affected_slides", [])) or item.get("sub_type") not in rules:
             continue
         evidence = item.get("evidence", {})
-        if observed == evidence.get("observed_text") or set(target.get("object_refs", [])) & set(evidence.get("object_refs", [])):
+        if observed == evidence.get("observed_text") or set(target.get("object_refs", [])) & set(
+            evidence.get("object_refs", [])
+        ):
             return "open", f"目标页仍命中文案规则 {next(iter(rules))}：{evidence.get('observed_text')}"
         # Text and object identity may both change after regenerating the page.
         ambiguous = True

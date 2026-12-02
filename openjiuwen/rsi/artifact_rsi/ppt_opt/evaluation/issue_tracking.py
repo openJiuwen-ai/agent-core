@@ -89,9 +89,9 @@ def _dedup_groups(issues: dict[str, Issue], model: str) -> list[list[str]]:
             not isinstance(key, str) or key not in sent_keys or key in used for key in group
         ):
             raise ValueError("Deduplication group contains an unknown or reused ID")
+        has_unique_current_members = len(set(group)) == len(group) and any(key.startswith("current:") for key in group)
         if (
-            len(set(group)) != len(group)
-            or not any(key.startswith("current:") for key in group)
+            not has_unique_current_members
             or not any(_dynamic_probe(issues[key]) for key in group)
             or len({tuple(sorted(set(issues[key].affected_slides))) for key in group}) != 1
         ):
@@ -143,13 +143,13 @@ def deduplicate_probe_issues(
     history = {f"previous:{index}": item for index, item in enumerate(previous)
                if item.tracking_key and (item.source_probe in SUPPORTED_PROBES or _dynamic_probe(item))}
     eligible = {**current, **history}
-    scopes = defaultdict(list)
+    scopes = defaultdict(dict)
     for key, item in eligible.items():
-        scopes[tuple(sorted(set(item.affected_slides)))].append(key)
+        scopes[tuple(sorted(set(item.affected_slides)))][key] = item
     batches = {
-        scope: {key: eligible[key] for key in keys}
-        for scope, keys in scopes.items()
-        if len(keys) > 1 and any(key in current for key in keys) and any(_dynamic_probe(eligible[key]) for key in keys)
+        scope: items
+        for scope, items in scopes.items()
+        if len(items) > 1 and any(key in current for key in items) and any(map(_dynamic_probe, items.values()))
     }
     if not batches:
         return raw, "not_needed", ""
@@ -185,8 +185,10 @@ def _dedup_replacements(groups, current, history, previous):
         existing = next((item for item in matching if item.status == "open"), matching[0] if matching else None)
         identity = existing.tracking_key if existing else representative.tracking_key
         members = [*items, *matching]
-        aliases = {key for item in members for key in (item.tracking_key, *item.tracking_aliases) if key}
-        evidence = {value for item in members for value in (item.evidence, *item.supporting_evidence) if value}
+        aliases, evidence = set(), set()
+        for item in members:
+            aliases.update(filter(None, (item.tracking_key, *item.tracking_aliases)))
+            evidence.update(filter(None, (item.evidence, *item.supporting_evidence)))
         replacements[indexes[0]] = representative.model_copy(update={
             "tracking_key": identity,
             "tracking_aliases": sorted(aliases - {identity}),
@@ -210,8 +212,10 @@ def merge_issues(previous: list[Issue], current: list[Issue], checks: dict, eval
     used = {issue.issue_id for issue in previous}
     previous_keys = {issue.tracking_key for issue in previous if issue.tracking_key}
     current_keys = {issue.tracking_key for issue in current if issue.tracking_key}
-    superseded = {key for item in current if item.tracking_key in previous_keys
-                  for key in item.tracking_aliases if key not in current_keys}
+    superseded = set()
+    for item in current:
+        if item.tracking_key in previous_keys:
+            superseded.update(set(item.tracking_aliases) - current_keys)
     for old in previous:
         if old.tracking_key in superseded:
             continue
@@ -222,12 +226,15 @@ def merge_issues(previous: list[Issue], current: list[Issue], checks: dict, eval
             matches = [i for i, item in enumerate(remaining) if _legacy_key(old) == _legacy_key(item)]
         if not matches and old.source_probe in {"quality", "content.editorial_copy"}:
             target = old.verification_target
-            matches = [
-                i for i, item in enumerate(remaining)
-                if item.source_probe == "content.editorial_copy" and old.affected_slides == item.affected_slides
-                and target.get("observed_text") and target["observed_text"] == item.verification_target.get("observed_text")
-                and (not target.get("sub_type") or target["sub_type"] == item.verification_target.get("sub_type"))
-            ]
+            observed_text, sub_type = target.get("observed_text"), target.get("sub_type")
+            for i, item in enumerate(remaining):
+                if item.source_probe != "content.editorial_copy" or old.affected_slides != item.affected_slides:
+                    continue
+                candidate = item.verification_target
+                if not observed_text or observed_text != candidate.get("observed_text"):
+                    continue
+                if not sub_type or sub_type == candidate.get("sub_type"):
+                    matches.append(i)
         ambiguous = len(matches) > 1
         if ambiguous:
             matches = [i for i in matches if _legacy_key(old) == _legacy_key(remaining[i])]
@@ -277,11 +284,31 @@ def merge_issues(previous: list[Issue], current: list[Issue], checks: dict, eval
 
 def _judge(issues, numbers, texts, snapshots, reference, model: str, *, vision: bool) -> dict:
     expected = {item.issue_id for item in issues}
-    content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps({
-        "current_slides": {number: texts[number] for number in numbers}, "reference": reference,
-        "issues": [item.model_dump(include={"issue_id", "category", "description", "evidence", "suggestion", "verification_target"})
-                   for item in issues],
-    }, ensure_ascii=False)}]
+    content: list[dict[str, Any]] = [
+        {
+            "type": "text",
+            "text": json.dumps(
+                {
+                    "current_slides": {number: texts[number] for number in numbers},
+                    "reference": reference,
+                    "issues": [
+                        item.model_dump(
+                            include={
+                                "issue_id",
+                                "category",
+                                "description",
+                                "evidence",
+                                "suggestion",
+                                "verification_target",
+                            }
+                        )
+                        for item in issues
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        }
+    ]
     if vision:
         for number in numbers:
             image = base64.b64encode(Path(snapshots[number]["png"]).read_bytes()).decode("ascii")
@@ -308,7 +335,8 @@ def _judge(issues, numbers, texts, snapshots, reference, model: str, *, vision: 
         if key in seen:
             duplicates.add(key)
         seen.add(key)
-        if key in expected and verdict in ("resolved", "open", "uncertain") and isinstance(evidence, str) and evidence.strip():
+        valid_verdict = key in expected and verdict in ("resolved", "open", "uncertain")
+        if valid_verdict and isinstance(evidence, str) and evidence.strip():
             results[key] = (verdict, evidence.strip())
     return {key: value for key, value in results.items() if key not in duplicates}
 
@@ -325,8 +353,13 @@ def _verify_against_slides(issues, slide_texts, snapshots, reference, model: str
         numbers = tuple(sorted(set(issue.verification_target.get("scope_slide_ids") or issue.affected_slides or texts)))
         spatial = issue.category.startswith("spatial.")
         vision = spatial or issue.verification_target.get("requires_vision", False)
-        if not numbers or not set(numbers) <= texts.keys() or vision and not set(numbers) <= pages.keys():
-            checks[issue.issue_id] = ("uncertain", f"当前版本缺少复核所需页面：{sorted(set(numbers) - texts.keys() | (set(numbers) - pages.keys() if vision else set()))}")
+        missing_text = set(numbers) - texts.keys()
+        missing_images = set(numbers) - pages.keys() if vision else set()
+        if not numbers or missing_text or missing_images:
+            checks[issue.issue_id] = (
+                "uncertain",
+                f"当前版本缺少复核所需页面：{sorted(missing_text | missing_images)}",
+            )
             continue
         check = issue.category.removeprefix("spatial.")
         if spatial and check in SPATIAL_CHECKS:
@@ -369,7 +402,9 @@ VERDICTS = ("open", "uncertain", "resolved")
 
 
 def _probe_verdict(rows, source, issue, records, report):
-    valid = [r for r in rows if r.get("verdict") in VERDICTS and isinstance(r.get("evidence"), str) and r["evidence"].strip()]
+    valid = [
+        r for r in rows if r.get("verdict") in VERDICTS and isinstance(r.get("evidence"), str) and r["evidence"].strip()
+    ]
     if valid:
         picked = min(valid, key=lambda r: VERDICTS.index(r["verdict"]))
         return picked["verdict"], picked["evidence"]
@@ -422,10 +457,14 @@ def verify_open(issues, slide_texts, snapshots, reference, model: str, baseline_
         for source in sources:
             if source.startswith("spatial.") and key in visual_checks:
                 verdict, reason = visual_checks[key]
-            elif source == EDITORIAL_PROBE_ID or (source == "quality" and issue.verification_target.get("observed_text")):
+            elif source == EDITORIAL_PROBE_ID or (
+                source == "quality" and issue.verification_target.get("observed_text")
+            ):
                 verdict, reason = verify_editorial(issue, records.get(EDITORIAL_PROBE_ID, {}))
             else:
-                verdict, reason = _probe_verdict(triage[key, source], source, issue, records, grading.report if grading else None)
+                verdict, reason = _probe_verdict(
+                    triage[key, source], source, issue, records, grading.report if grading else None
+                )
             details.append((source, verdict, reason))
         verdict = min((v for _, v, _ in details), key=VERDICTS.index)
         evidence = "；".join(f"{source} {reason}" for source, _, reason in details)
@@ -450,7 +489,8 @@ def compare_regressions(previous: EvaluationReport, current: EvaluationReport, b
             global_scope = True
 
     for issue in current.issues:
-        if issue.confirmed and issue.status == "open" and issue.change in {"new", "reopened"} and not issue.category.startswith("spatial."):
+        is_open_finding = issue.confirmed and issue.status == "open"
+        if is_open_finding and issue.change in {"new", "reopened"} and not issue.category.startswith("spatial."):
             scope = issue.verification_target.get("scope_slide_ids") or issue.affected_slides
             add(f"{issue.category}: {issue.description}", scope)
     old_constraints = {item.requirement_id: item.status for item in previous.hard_constraints}
@@ -464,6 +504,10 @@ def compare_regressions(previous: EvaluationReport, current: EvaluationReport, b
         for group in issue_regressions(before["validity"], after["validity"]):
             add(f"第 {number} 页布局回归：{group}", [int(number)])
         old_review, new_review = before["review"], after["review"]
-        if old_review.get("valid") and new_review.get("valid") and len(new_review.get("issues", [])) > len(old_review.get("issues", [])):
+        if (
+            old_review.get("valid")
+            and new_review.get("valid")
+            and len(new_review.get("issues", [])) > len(old_review.get("issues", []))
+        ):
             add(f"第 {number} 页视觉问题增加", [int(number)])
     return RegressionCheck(passed=not reasons, regressions=reasons), [] if global_scope else sorted(pages)

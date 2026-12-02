@@ -56,7 +56,8 @@ def capture_page(source, png_path, *, pages_root=None):
             page.wait_for_timeout(120)
             validity = _layout_validity(page)
             validity.update(_surface_validity(page))
-            objects = page.evaluate("""() => Array.from(document.body.querySelectorAll('*')).flatMap((element, index) => {
+            objects = page.evaluate("""() => Array.from(document.body.querySelectorAll('*'))
+                .flatMap((element, index) => {
                 const style = getComputedStyle(element);
                 const bounds = element.getBoundingClientRect();
                 if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0 || !bounds.width || !bounds.height) return [];
@@ -105,9 +106,12 @@ def load_snapshot(source, png_path, fallback_png=None):
     if state_path.exists() and Path(png_path).exists():
         try:
             snapshot = json.loads(state_path.read_text(encoding="utf-8"))
-            if (
+            matching_source = (
                 snapshot.get("schema_version") == SNAPSHOT_SCHEMA
                 and snapshot.get("html_sha256") == file_hash(source)
+            )
+            if (
+                matching_source
                 and snapshot.get("png_sha256") == file_hash(png_path)
                 and all(key in snapshot for key in ("objects", "reading_view", "validity", "title"))
             ):

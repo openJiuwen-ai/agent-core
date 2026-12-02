@@ -86,9 +86,9 @@ def _snapshot(page, frozen, report, role="candidate", use_cache=True):
             "role": role,
             "slide_id": page.slide_id,
             "html_path": str(source),
-            "html_sha256": result["html_sha256"],
-            "png_path": result["png"],
-            "png_sha256": result["png_sha256"],
+            "html_sha256": result.get("html_sha256"),
+            "png_path": result.get("png"),
+            "png_sha256": result.get("png_sha256"),
             "input_html_sha256": file_hash(page.html_path),
         }
     )
@@ -128,7 +128,7 @@ def _options(options):
         raise invalid("request_limit must be a positive integer")
     if type(timeout) not in {int, float} or timeout <= 0:
         raise invalid("timeout must be positive")
-    if "cache_enabled" in result and type(result["cache_enabled"]) is not bool:
+    if "cache_enabled" in result and not isinstance(result.get("cache_enabled"), bool):
         raise invalid("cache_enabled must be boolean")
     if "turn_index" in result and (type(result["turn_index"]) is not int or result["turn_index"] < 0):
         raise invalid("turn_index must be a nonnegative integer")

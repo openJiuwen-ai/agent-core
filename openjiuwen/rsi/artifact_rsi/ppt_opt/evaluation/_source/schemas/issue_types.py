@@ -491,14 +491,16 @@ def _load_atomic_checks() -> None:
 def get_atomic_check_registry() -> dict[str, str]:
     """Map check_id (e.g., 'B03.1') → parent probe_id (e.g., 'B03'). Lazy-loaded."""
     _load_atomic_checks()
-    assert _ATOMIC_REGISTRY is not None
+    if _ATOMIC_REGISTRY is None:
+        raise RuntimeError("Atomic check registry was not initialized")
     return _ATOMIC_REGISTRY
 
 
 def get_atomic_check_details() -> dict[str, dict[str, str]]:
     """Return check text and parent probe keyed by atomic check ID."""
     _load_atomic_checks()
-    assert _ATOMIC_CHECK_DETAILS is not None
+    if _ATOMIC_CHECK_DETAILS is None:
+        raise RuntimeError("Atomic check registry was not initialized")
     return _ATOMIC_CHECK_DETAILS
 
 

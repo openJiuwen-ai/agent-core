@@ -145,17 +145,15 @@ def spatial_records(validity, review, slide_id):
 def spatial_input_hash(page, model):
     original = Path(page.get("original_png", page["png"]))
     root = Path(__file__).resolve().parent
-    policy = [
-        file_hash(path)
-        for path in (
-            Path(__file__),
-            root / "guards.py",
-            root / "typography.py",
-            root / "runtime.py",
-            root / "visual.py",
-            root / "model_client.py",
-        )
-    ]
+    policy_paths = (
+        Path(__file__),
+        root / "guards.py",
+        root / "typography.py",
+        root / "runtime.py",
+        root / "visual.py",
+        root / "model_client.py",
+    )
+    policy = [file_hash(path) for path in policy_paths]
     return digest(
         {
             "html": page["html_sha256"],
@@ -321,8 +319,9 @@ def evaluate_pages(pages, output_dir, options, reviewer, spatial_model, baseline
         "routes": routes,
         **summarize([record for route in routes.values() for record in route["probes"]]),
     }
-    report["coverage_complete"] = all(route["coverage_complete"] for route in routes.values())
-    if not report["coverage_complete"] and report["status"] == "passed":
+    coverage_complete = all(route["coverage_complete"] for route in routes.values())
+    report["coverage_complete"] = coverage_complete
+    if not coverage_complete and report["status"] == "passed":
         report["status"] = "incomplete"
     report["report_path"] = str((output_dir / "report.json").resolve())
     report["timings"] = {

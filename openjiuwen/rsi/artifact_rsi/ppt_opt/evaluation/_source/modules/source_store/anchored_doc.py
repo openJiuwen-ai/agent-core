@@ -58,7 +58,8 @@ class AnchoredDocumentBuilder:
 
         return blocks, assets, tables, anchored
 
-    def _parse_blocks(self, content: str) -> list[AtomicBlock]:
+    @staticmethod
+    def _parse_blocks(content: str) -> list[AtomicBlock]:
         """Split markdown into AtomicBlocks by paragraph."""
         blocks: list[AtomicBlock] = []
         counter = 1
@@ -133,7 +134,8 @@ class AnchoredDocumentBuilder:
         flush()
         return blocks
 
-    def _load_assets(self, source_dir: Path) -> list[Asset]:
+    @staticmethod
+    def _load_assets(source_dir: Path) -> list[Asset]:
         """Load figure/table assets from sidecar JSON files."""
         assets: list[Asset] = []
         counter = 1
@@ -176,8 +178,8 @@ class AnchoredDocumentBuilder:
 
         return assets
 
+    @staticmethod
     def _extract_tables(
-        self,
         blocks: list[AtomicBlock],
         source_dir: Path | None = None,
     ) -> list[TableData]:
@@ -202,8 +204,8 @@ class AnchoredDocumentBuilder:
                             tn_match = re.match(r"Table\s+(\d+)", cap, re.IGNORECASE)
                             if tn_match:
                                 raw_captions_by_num[int(tn_match.group(1))] = cap
-                    except Exception:
-                        pass
+                    except (OSError, ValueError, TypeError, AttributeError):
+                        continue
 
         # --- Also check preceding blocks for "Table N:" patterns ---
         table_caption_pat = re.compile(r"^(Table\s+\d+[.:]\s*.+)", re.IGNORECASE)
@@ -281,8 +283,8 @@ class AnchoredDocumentBuilder:
 
         return tables
 
+    @staticmethod
     def _render_anchored(
-        self,
         blocks: list[AtomicBlock],
         assets: list[Asset],
         tables: list[TableData],
