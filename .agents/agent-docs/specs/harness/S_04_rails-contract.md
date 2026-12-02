@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/rails/` |
-| 最近一次修订日期 | 2026-11-24 |
+| 最近一次修订日期 | 2026-12-01 |
 | 关联 feature | `F_01_ask-user-otel-events.md`、`F_02_genai-semconv-tool-spans.md`、`F_21_cua-desktop-subagent.md`、`F_22_cli-jiuwen-memory-rail-mount-and-switch.md`、`F_20261124_1707_checkpoint-step-resume-develop.md` |
 
 ## 范围 / 边界
@@ -191,6 +191,12 @@ author_email: yangzequ1@huawei.com
     [S_02](../../core_runtime/S_02_session-step-checkpoints.md)。
 
 ## 接口契约
+
+### 渐进式工具拒绝结果
+
+`ProgressiveToolRail` 拒绝未知工具或未经发现包装链调用的 deferred 工具时，必须跳过执行，
+将 `tool_result` 设为 `{"error": <reason>, "success": false}`。`tool_msg` 保留同一拒绝原因及
+原调用 ID，供模型纠正下一步调用。收到正常工具消息不代表工具执行成功；宿主应将此结果投影为失败。
 
 ```python
 # rails/__init__.py 公开导出（__all__ 节选）

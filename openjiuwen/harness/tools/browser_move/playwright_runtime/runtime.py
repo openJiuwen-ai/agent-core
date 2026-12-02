@@ -2616,6 +2616,7 @@ class BrowserAgentRuntime:
             "generation_id": exported["generation_id"],
             "count": len(cards),
             "read_scope": {"viewport_only": viewport_only, "query": query, "max_cards": effective_max_cards},
+            "outside_viewport": parsed.get("outside_viewport") if viewport_only else None,
             "truncated": parsed.get("truncated"),
             "limit_reached": len(cards) >= effective_max_cards,
             "observed_count": int(parsed.get("observed_count") or 0),
