@@ -1409,3 +1409,39 @@ async def test_real_openai_sdk_stream_closes_http_body_on_early_aclose_and_cance
         assert streams[2].closed is True
 
     await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_stream_options_nested_param_rejection_retries_without_stream_options():
+    from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
+
+    class _NestedStreamOptionsError(Exception):
+        def __init__(self) -> None:
+            super().__init__("Unsupported parameter: 'stream_options.include_usage' is not supported")
+            self.status_code = 400
+            self.body = {
+                "error": {
+                    "message": "Unsupported parameter: 'stream_options.include_usage' is not supported",
+                    "param": "stream_options.include_usage",
+                    "code": "unsupported_parameter",
+                }
+            }
+
+    fallback = RequestParameterFallback("OpenAI", "OpenAI-compatible", retry_without_stream_options=True)
+    calls: list[dict] = []
+
+    async def fake_create(**params):
+        calls.append(dict(params))
+        if "stream_options" in params:
+            raise _NestedStreamOptionsError()
+        return "ok-stream"
+
+    result = await fallback.call(
+        fake_create,
+        {"model": "azure-proxy-model", "stream": True, "stream_options": {"include_usage": True}},
+        is_stream=True,
+    )
+    assert result == "ok-stream"
+    assert len(calls) == 2
+    assert "stream_options" in calls[0]
+    assert "stream_options" not in calls[1]

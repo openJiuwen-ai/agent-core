@@ -366,6 +366,26 @@ _STREAM_UNSUPPORTED_STATUS_CODES = {400, 405, 422, 501}
 _UNSUPPORTED_STREAM_PARAM_CODES = {"unknown_parameter", "unrecognized_parameter", "unsupported_parameter"}
 
 
+def _extract_http_status_codes(error: BaseException) -> list[int]:
+    """Collect HTTP status codes (100-599) across the full exception chain.
+
+    Ignores non-HTTP internal framework codes (e.g., 181001) so outer wrapper
+    exceptions cannot shadow an inner provider HTTP 400/405/422/501 status.
+    """
+    codes: list[int] = []
+    for current in _iter_exception_chain(error):
+        for attr in ("status_code", "status"):
+            code = _coerce_status_code(getattr(current, attr, None))
+            if code is not None and 100 <= code <= 599 and code not in codes:
+                codes.append(code)
+        response = getattr(current, "response", None)
+        if response is not None:
+            code = _coerce_status_code(getattr(response, "status_code", None))
+            if code is not None and 100 <= code <= 599 and code not in codes:
+                codes.append(code)
+    return codes
+
+
 def _should_fallback_to_invoke(error: BaseException, *, received_any_chunk: bool) -> bool:
     """Whether a failed stream() call may fall back to non-streaming invoke().
 
@@ -382,10 +402,10 @@ def _should_fallback_to_invoke(error: BaseException, *, received_any_chunk: bool
         return False
     if _is_timeout_error(error):
         return False
-    status_code = _extract_status_code(error)
-    if status_code in {401, 403, 408, 413, 429}:
+    http_codes = _extract_http_status_codes(error)
+    if any(code in {401, 403, 408, 413, 429} for code in http_codes):
         return False
-    if status_code is not None and status_code >= 500 and status_code != 501:
+    if any(code >= 500 and code != 501 for code in http_codes):
         return False
     kind = classify_compression_error(error).kind
     if kind not in {CompressionErrorKind.API_REQUEST_ERROR, CompressionErrorKind.UNKNOWN}:
@@ -420,8 +440,8 @@ def _error_indicates_stream_unsupported(error: BaseException) -> bool:
     for item in _iter_exception_chain(error):
         if isinstance(item, NotImplementedError):
             return True
-    status_code = _extract_status_code(error)
-    if status_code not in _STREAM_UNSUPPORTED_STATUS_CODES:
+    http_codes = _extract_http_status_codes(error)
+    if not any(code in _STREAM_UNSUPPORTED_STATUS_CODES for code in http_codes):
         return False
     structured = _structured_stream_param_rejection(error)
     if structured is not None:

@@ -238,10 +238,17 @@ class RequestParameterFallback:
 
     @classmethod
     def _rejects_stream_options(cls, exc: BaseException) -> bool:
-        return cls._rejects_field(exc, "stream_options", _STREAM_OPTIONS_FIELD)
+        return cls._rejects_field(exc, "stream_options", _STREAM_OPTIONS_FIELD, allow_nested=True)
 
     @classmethod
-    def _rejects_field(cls, exc: BaseException, name: str, pattern: re.Pattern) -> bool:
+    def _rejects_field(
+        cls,
+        exc: BaseException,
+        name: str,
+        pattern: re.Pattern,
+        *,
+        allow_nested: bool = False,
+    ) -> bool:
         """Return whether ``exc`` says the endpoint does not accept the field ``name`` at all.
 
         A structured error that names the field in ``param`` counts only with an
@@ -259,7 +266,8 @@ class RequestParameterFallback:
         details = error if isinstance(error, Mapping) else {}
         field = str(details.get("param") or "").strip().lower()
         if field:
-            if field != name:
+            matched = field == name or (allow_nested and field.startswith(f"{name}."))
+            if not matched:
                 return False
             code = str(details.get("code") or "").lower()
             message = str(details.get("message") or "").lower()

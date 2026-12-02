@@ -1036,3 +1036,15 @@ async def test_anthropic_stream_merged_usage_propagates_to_compression_result():
     assert result.usage.cache_read_tokens == 20
     assert result.usage.output_tokens == 9
     assert result.usage.total_tokens == 139
+
+
+def test_non_http_wrapper_status_code_does_not_mask_inner_http_400_stream_refusal():
+    class _OuterFrameworkError(Exception):
+        def __init__(self, cause: Exception) -> None:
+            super().__init__("wrapper error")
+            self.status_code = 181001
+            self.cause = cause
+
+    inner_400 = _stream_unsupported_error()
+    wrapped = _OuterFrameworkError(inner_400)
+    assert _should_fallback_to_invoke(wrapped, received_any_chunk=False) is True
