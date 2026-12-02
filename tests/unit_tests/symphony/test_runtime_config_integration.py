@@ -239,6 +239,142 @@ async def test_layout_rejects_legacy_and_different_collection_without_deleting_f
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("force", [False, True])
+async def test_snapshot_before_first_build_leaves_runtime_unbound(tmp_path, force):
+    write_capability(tmp_path)
+    root = tmp_path / "runtime"
+    runtime = SymphonyRuntime(GraphModel(), make_config(tmp_path))
+    try:
+        with pytest.raises(FileNotFoundError, match="static graph must be published"):
+            runtime.capture_graph_snapshot()
+        assert not root.exists()
+        assert not runtime.orchestration.status().exists
+
+        built = await runtime.orchestration.build(force=force)
+        assert (root / "runtime.json").is_file()
+        assert runtime.capture_graph_snapshot()["static_revision"] == built.version
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_lock", [False, True])
+@pytest.mark.parametrize("with_finder_metadata", [False, True])
+async def test_first_graph_build_recovers_snapshot_scaffold(tmp_path, with_lock, with_finder_metadata):
+    write_capability(tmp_path)
+    root = tmp_path / "runtime"
+    graph = root / "graph"
+    graph.mkdir(parents=True)
+    if with_lock:
+        (graph / ".publish.lock").touch()
+    finder_metadata = graph / ".DS_Store"
+    if with_finder_metadata:
+        finder_metadata.write_bytes(b"finder metadata")
+    runtime = SymphonyRuntime(GraphModel(), make_config(tmp_path))
+    try:
+        assert not runtime.orchestration.status().exists
+        assert not (root / "runtime.json").exists()
+
+        built = await runtime.orchestration.build()
+        assert runtime.orchestration.status().version == built.version
+        assert (root / "runtime.json").is_file()
+        if with_finder_metadata:
+            assert finder_metadata.read_bytes() == b"finder metadata"
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["lstat", "iterdir"])
+async def test_graph_build_recovers_when_snapshot_scaffold_disappears(tmp_path, monkeypatch, operation):
+    write_capability(tmp_path)
+    root = tmp_path / "runtime"
+    graph = root / "graph"
+    graph.mkdir(parents=True)
+    read_directory = getattr(type(graph), operation)
+
+    def remove_before_read(path):
+        if path == graph:
+            graph.rmdir()
+        return read_directory(path)
+
+    runtime = SymphonyRuntime(GraphModel(), make_config(tmp_path))
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(type(graph), operation, remove_before_read)
+            assert not runtime.orchestration.status().exists
+        assert not graph.exists()
+        assert not (root / "runtime.json").exists()
+
+        built = await runtime.orchestration.build()
+        assert runtime.orchestration.status().version == built.version
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_first_graph_build_preserves_unreadable_directory_error(tmp_path, monkeypatch):
+    write_capability(tmp_path)
+    root = tmp_path / "runtime"
+    graph = root / "graph"
+    graph.mkdir(parents=True)
+    list_directory = type(graph).iterdir
+
+    def deny_graph_listing(path):
+        if path == graph:
+            raise PermissionError("cannot list the graph directory")
+        return list_directory(path)
+
+    monkeypatch.setattr(type(graph), "iterdir", deny_graph_listing)
+    runtime = SymphonyRuntime(GraphModel(), make_config(tmp_path))
+    try:
+        with pytest.raises(PermissionError, match="cannot list the graph directory"):
+            await runtime.orchestration.build()
+        assert not (root / "runtime.json").exists()
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", [
+    "current.json", "versions", "lock-directory", "nonempty-lock", "lock-symlink", "finder-directory", "finder-symlink",
+])
+async def test_graph_binding_rejects_other_contents_in_unbound_graph_dir(tmp_path, entry):
+    write_capability(tmp_path)
+    root = tmp_path / "runtime"
+    graph = root / "graph"
+    graph.mkdir(parents=True)
+    if entry == "versions":
+        (graph / entry).mkdir()
+    elif entry == "lock-directory":
+        (graph / ".publish.lock").mkdir()
+    elif entry == "finder-directory":
+        (graph / ".DS_Store").mkdir()
+    elif entry in {"lock-symlink", "finder-symlink"}:
+        filename = ".publish.lock" if entry == "lock-symlink" else ".DS_Store"
+        target = tmp_path / "outside-graph"
+        target.touch()
+        try:
+            (graph / filename).symlink_to(target)
+        except OSError:
+            pytest.skip("Creating a symlink requires filesystem support")
+    else:
+        filename = ".publish.lock" if entry == "nonempty-lock" else entry
+        (graph / filename).write_text("historical", encoding="utf-8")
+    original_entries = sorted(item.name for item in graph.iterdir())
+    runtime = SymphonyRuntime(GraphModel(), make_config(tmp_path))
+    try:
+        with pytest.raises(ValueError, match="Unsupported Symphony artifact layout"):
+            runtime.orchestration.status()
+        with pytest.raises(ValueError, match="populated before collection binding"):
+            await runtime.orchestration.build()
+        assert not (root / "runtime.json").exists()
+        assert sorted(item.name for item in graph.iterdir()) == original_entries
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.asyncio
 async def test_graph_build_binds_root_with_catalog_fingerprints_and_finder_metadata(tmp_path):
     write_capability(tmp_path)
     experts = tmp_path / "experts"
