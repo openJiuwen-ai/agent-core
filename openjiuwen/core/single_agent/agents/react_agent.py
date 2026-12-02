@@ -590,6 +590,19 @@ class InterruptionState(BaseInterruptionState):
 FinalRequestCheck = Callable[[AgentCallbackContext], Awaitable[Optional[Dict[str, Any]]]]
 
 
+@dataclass(frozen=True)
+class _AbortPersistResult:
+    """Outcome of persisting the cleaned context after an abort.
+
+    ``steps_closed`` tells ``invoke`` that the abort path already closed this
+    run's step track, so its ``finally`` must not close it a second time after
+    ``commit`` has cleared the records.
+    """
+
+    persisted: bool
+    steps_closed: bool = False
+
+
 class ReActAgent(BaseAgent):
     """ReAct paradigm Agent implementation
     ReAct loop: Reasoning -> Acting -> Observation -> Repeat
@@ -3257,6 +3270,7 @@ class ReActAgent(BaseAgent):
         ctx = AgentCallbackContext(agent=self, inputs=invoke_inputs, session=session)
         abort_persisted = False
         steps_started = False
+        steps_closed = False
         agent_interrupted = False
         stream_lifecycle_owner = bool(kwargs.get("_stream_lifecycle_owner"))
         commit_on_abort = self._session_supports_agent_lifecycle(session)
@@ -3650,12 +3664,14 @@ class ReActAgent(BaseAgent):
             # 在 AbilityManager.execute 中会被转成 ToolMessage，不会传播到这里。
             if stream_lifecycle_owner:
                 raise
-            abort_persisted = await self._handle_context_abort(
+            abort_result = await self._handle_context_abort(
                 session,
                 marker="[Request cancelled by user]",
                 commit_session=commit_on_abort,
                 close_steps=steps_started,
             )
+            abort_persisted = abort_result.persisted
+            steps_closed = abort_result.steps_closed
             raise  # Re-raise to propagate cancellation signal
         except Exception as exc:
             agent_interrupted = isinstance(exc, AgentInterrupt)
@@ -3665,18 +3681,22 @@ class ReActAgent(BaseAgent):
             # last persisted snapshot on the next invocation.
             if stream_lifecycle_owner:
                 raise
-            abort_persisted = await self._handle_context_abort(
+            abort_result = await self._handle_context_abort(
                 session,
                 marker="[Request interrupted by an unexpected error]",
                 commit_session=commit_on_abort,
                 close_steps=steps_started,
+                interrupted=agent_interrupted,
             )
+            abort_persisted = abort_result.persisted
+            steps_closed = abort_result.steps_closed
             raise  # Preserve the original ReAct failure for the caller
         finally:
             # Close this run's step records before any commit, so
             # post_agent_execute sees an idle or interrupted agent. An invoke
-            # rejected before the loop began keeps its resume point.
-            if steps_started:
+            # rejected before the loop began keeps its resume point. The abort
+            # path may have closed them already, before its own commit.
+            if steps_started and not steps_closed:
                 step_result = invoke_inputs.result
                 await self._end_agent_steps(
                     session,
@@ -3989,11 +4009,12 @@ class ReActAgent(BaseAgent):
                         session,
                         "cancelled",
                     )
-                abort_persisted = await self._handle_context_abort(
+                abort_result = await self._handle_context_abort(
                     session,
                     marker="[Request cancelled by user]",
                     commit_session=self.is_agent_session,
                 )
+                abort_persisted = abort_result.persisted
                 raise
             except BaseError as err:
                 # Only a model-class framework error gets a terminal frame; other
@@ -4009,21 +4030,23 @@ class ReActAgent(BaseAgent):
                         session,
                         "model-error",
                     )
-                abort_persisted = await self._handle_context_abort(
+                abort_result = await self._handle_context_abort(
                     session,
                     marker="[Request interrupted by an unexpected error]",
                     commit_session=self.is_agent_session,
                 )
+                abort_persisted = abort_result.persisted
                 raise
             except Exception as e:
                 logger.error("ReActAgent stream error: %s", e, exc_info=True)
                 if _background_task_lifecycle is not None:
                     _background_task_lifecycle.begin_finalization(asyncio.current_task())
-                abort_persisted = await self._handle_context_abort(
+                abort_result = await self._handle_context_abort(
                     session,
                     marker="[Request interrupted by an unexpected error]",
                     commit_session=self.is_agent_session,
                 )
+                abort_persisted = abort_result.persisted
                 error_result = {"output": str(e), "result_type": "error"}
                 await self._write_invoke_result_to_stream(error_result, session)
             finally:
@@ -4165,11 +4188,16 @@ class ReActAgent(BaseAgent):
                 exc_info=True,
             )
 
-    async def _end_agent_steps(self, session, *, interrupted: bool) -> None:
-        """Close step records without masking the exception that got us here."""
+    async def _end_agent_steps(self, session, *, interrupted: bool) -> bool:
+        """Close step records without masking the exception that got us here.
+
+        Returns True when the session accepted the close, so the abort path can
+        tell ``invoke``'s ``finally`` not to repeat it after a commit clears
+        the records.
+        """
         end = getattr(session, "end_agent_steps", None)
         if not callable(end):
-            return
+            return False
         try:
             result = end(interrupted)
             if inspect.isawaitable(result):
@@ -4181,6 +4209,8 @@ class ReActAgent(BaseAgent):
                 interrupted,
                 exc_info=True,
             )
+            return False
+        return True
 
     async def _settle_stale_agent_steps(self, session) -> None:
         """Drop a replayed resume point when this run writes no step records.
@@ -4225,13 +4255,18 @@ class ReActAgent(BaseAgent):
         marker: str,
         commit_session: Optional[bool] = None,
         close_steps: bool = False,
-    ) -> bool:
+        interrupted: bool = False,
+    ) -> _AbortPersistResult:
         """Clean and persist the current turn after cancellation or failure.
 
         The context is cleaned before persistence so a subsequent invocation
         can continue from the current turn rather than restoring the previous
         checkpoint. The original exception/cancellation is still propagated by
         the caller.
+
+        ``interrupted`` lets a HITL abort close its step track as an interrupt
+        instead of writing a ``final`` record, so a crash before the blob is
+        written still resumes the pending confirmation.
         """
         try:
             await asyncio.shield(self._cleanup_context_after_abort(session, marker=marker))
@@ -4251,6 +4286,7 @@ class ReActAgent(BaseAgent):
             session,
             commit_session=commit_session,
             close_steps=close_steps,
+            interrupted=interrupted,
         )
 
     async def _cleanup_context_after_abort(
@@ -4287,7 +4323,8 @@ class ReActAgent(BaseAgent):
         *,
         commit_session: Optional[bool] = None,
         close_steps: bool = False,
-    ) -> bool:
+        interrupted: bool = False,
+    ) -> _AbortPersistResult:
         """Persist cleaned context and commit only agent-owned sessions.
 
         An externally supplied agent session is still committed on abort: the
@@ -4302,28 +4339,30 @@ class ReActAgent(BaseAgent):
                 "Context save was shielded but the caller was cancelled again for session %s",
                 session.get_session_id(),
             )
-            return False
+            return _AbortPersistResult(False)
         except Exception:
             logger.warning(
                 "Failed to save context after ReAct abort for session %s",
                 session.get_session_id(),
                 exc_info=True,
             )
-            return False
+            return _AbortPersistResult(False)
 
         if commit_session is None:
             commit_session = self._session_supports_agent_lifecycle(session)
         if not commit_session:
-            return True
+            return _AbortPersistResult(True)
 
         commit = getattr(session, "commit", None)
         if not callable(commit):
-            return True
+            return _AbortPersistResult(True)
 
+        steps_closed = False
         if close_steps:
             # post_agent_execute writes the full state only once the agent is
-            # idle, so close the track before committing the cleaned prefix.
-            await self._end_agent_steps(session, interrupted=False)
+            # idle or interrupted, so close the track before committing the
+            # cleaned prefix.
+            steps_closed = await self._end_agent_steps(session, interrupted=interrupted)
 
         try:
             commit_result = commit()
@@ -4334,16 +4373,16 @@ class ReActAgent(BaseAgent):
                 "Session commit was shielded but the caller was cancelled again for session %s",
                 session.get_session_id(),
             )
-            return False
+            return _AbortPersistResult(False, steps_closed)
         except Exception:
             logger.warning(
                 "Failed to commit session after ReAct abort for session %s",
                 session.get_session_id(),
                 exc_info=True,
             )
-            return False
+            return _AbortPersistResult(False, steps_closed)
 
-        return True
+        return _AbortPersistResult(True, steps_closed)
 
     async def _save_contexts_on_cancel(self, session: Session) -> None:
         """Compatibility wrapper for cancellation-specific callers."""

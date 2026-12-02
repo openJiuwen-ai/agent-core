@@ -70,12 +70,13 @@ files:
 |---|---|
 | `pre_agent_execute` | 先恢复 blob，再回放 step 增量，最后设置 `INTERACTIVE_INPUT` |
 | `interrupt_agent_execute` | 追加 `interrupt` 记录，不写全量 blob |
-| `post_agent_execute` | 有记录时按状态分流：`active`（本轮 `begin` 未 `end`）与 `resume_pending`（本轮未 `begin`，可能属于另一个进程）不写；`interrupted` 追加 `interrupt` 后写全量 blob，成功才清理 step 键；`idle` 写全量 blob，成功才清理。无记录时照旧写全量 blob |
+| `post_agent_execute` | 有记录时按状态分流：`active`（本轮 `begin` 未 `end`）与 `resume_pending`（本轮未 `begin`，可能属于另一个进程）不写；`interrupted` 追加 `interrupt` 后写全量 blob，成功才清理 step 键；`idle` 写全量 blob，成功才清理。无记录时照旧写全量 blob。blob 已成功后 step 清理失败只告警，不回滚为任务失败 |
 | `settle_agent_steps` | 开关关闭且本进程回放出待续跑记录时，把遗留 track 置为 `idle`（不追加记录），让下一次 `post_agent_execute` 走 blob+clear；基类默认空实现 |
 | `release(session_id, agent_id)` | 精确前缀删除该 agent 的 step 键并丢弃进程内状态；仅给 session_id 时按精确前缀删除整个会话并丢弃该会话的进程内状态 |
 | `Session.save_agent_step / begin_agent_steps / peek_agent_step_resume / end_agent_steps / settle_agent_steps` | 转发到当前 checkpointer；基类默认空实现 |
 
 - 状态由 run 边界驱动：`begin` 标记 `active` 并取走续跑点，`end` 按 `interrupted` 标记 `interrupted`/`idle`；`end` 在 `finally` 中断言状态，不掩盖原始异常。
+- HITL 中断的 abort 收尾按 `interrupted` 关闭 track，不追加 `final`，保证崩溃窗口内最后一条仍是 `interrupt`；abort 已提交并清理记录后，`invoke` 的 `finally` 不再二次关闭。
 - 校验失败（未进入循环）的 invoke 不关闭 step 记录，保留续跑点。
 
 ## 恢复语义
@@ -87,7 +88,7 @@ files:
 
 ## 耐久性
 
-- provider 自建 SQLite 引擎在每条连接执行 `PRAGMA synchronous=FULL`。
+- provider 自建与宿主传入的 SQLite 引擎均在每条连接执行 `PRAGMA synchronous=FULL`。
 - MySQL / PostgreSQL 只检测 `innodb_flush_log_at_trx_commit` / `synchronous_commit` 并告警，不修改服务端全局参数。
 - 写盘在进入下一轮之前同步完成；写盘失败不中断任务，基线不前进。
 

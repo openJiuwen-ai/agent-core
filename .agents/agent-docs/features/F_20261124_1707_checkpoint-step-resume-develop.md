@@ -57,6 +57,7 @@ dev-stable 与 develop 长期分叉，本记录是同一特性在 develop 的落
 5. **按 issue 建议补开关 `ContextEngineConfig.enable_iteration_checkpoint`（默认开启）**：关闭时 ReActAgent 不取续跑点、不写 step 记录，TaskPlanningRail 也不做 todo 快照，基线行为与引入前一致。两个有意例外：HITL 的 `interrupt_agent_execute` 仍追加一条 interrupt 记录，用于保留“中断已发生、blob 尚未落盘”的崩溃窗口；若关闭前已有 `resume_pending` 遗留记录，run 通过参数校验、进入循环前会把它 `settle` 为 idle（不追加记录），由 `post_agent_execute` 写 blob 并清理，避免该类 session 永久停写。跨进程 mid-task commit 仍按 `resume_pending` 跳过。默认开启与 dev-stable 的默认生效保持一致；宿主可按需显式关闭。
 6. **任务结束清理顺序**：先写全量 blob、成功后才删 step 键；序列化失败时保留增量，避免数据丢失。
 7. **检视回合补充（2026-11-28，CR-1/CR-2）**：新增 `settle_agent_steps`（`AgentStepStorage` → `PersistenceCheckpointer` → `Session`），只把回放出的 `resume_pending` track 置为 idle，不写盘；`ReActAgent` 在开关关闭、存在遗留续跑点且已通过参数校验后调用它。HITL interrupt 路径保持不受开关约束，按 CR-2 的文档方案显式记录该例外，不改 `interrupt_agent_execute` 的写盘方式。
+8. **检视回合补充（2026-12-01 检视意见，2026-12-02 处理）**：HITL 中断的 abort 收尾透传 `interrupted`，不再落 `final`；abort 已提交并清理后 `invoke` 的 `finally` 跳过二次收尾。宿主传入的 SQLite `db_client` 也挂 `PRAGMA synchronous=FULL`。blob 写成功后 step 清理失败只告警，不让已完成任务报错。总索引按 `sync_documents.py` 重新生成，移除手工插入的重复段。
 
 ## 与设计的偏差
 
@@ -70,6 +71,7 @@ dev-stable 与 develop 长期分叉，本记录是同一特性在 develop 的落
 | 2026-11-24 定向新测试 | develop 分支工作区，Windows 11 / Python 3.11 | `uv run pytest tests/unit_tests/core/session/checkpointer tests/unit_tests/core/single_agent/agents/test_react_agent_step_resume.py tests/unit_tests/harness/rails/test_task_planning_step_todo.py` | 91 passed | 无 |
 | 2026-11-24 受影响目录 | 同上 | `uv run pytest tests/unit_tests/core/session tests/unit_tests/core/single_agent tests/unit_tests/harness/rails` | 2014 passed，2 failed | 2 条失败均为环境问题且未被本分支改动：`test_colliding_and_path_like_ids_survive_flush_load`（Windows 非 ASCII 路径读取）、`test_snapshot_cyclic_symlink_is_empty`（Windows 符号链接权限） |
 | 2026-11-28 检视修改（CR-1/CR-2） | develop 分支工作区，Windows 11 / Python 3.11 | `pytest tests/unit_tests/core/session/checkpointer`、`pytest tests/unit_tests/core/session`、`pytest tests/unit_tests/core/single_agent`，以及 step-resume 定向批次 | 72 / 509 / 250 passed；定向批次 119 passed | 未跑全仓 UT |
+| 2026-12-02 检视修改与索引重生成 | 合并 `upstream/develop` 后的工作区，Windows 11 / Python 3.11 | `pytest tests/unit_tests/core/session/checkpointer/test_persistence_step_checkpoint.py tests/unit_tests/core/single_agent/agents/test_react_agent_step_resume.py tests/unit_tests/agent/react_agent/test_react_agent_cancel_context.py` | 59 passed | 另跑 checkpointer 目录时上游新增的导入隔离用例在本机因 Windows 子进程缺 `SystemRoot` 失败，非本分支代码问题 |
 
 ### 可见行为、副作用与证据有效范围
 

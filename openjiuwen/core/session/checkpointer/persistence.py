@@ -834,13 +834,26 @@ class PersistenceCheckpointer(Checkpointer):
                     await self._step_storage.append(session, kind="interrupt")
                 saved = await self._agent_storage.save(session)
                 if saved:
-                    await self._step_storage.clear(session.session_id(), agent_id)
-                    session_logger.info(
-                        "Agent steps cleared after completion",
-                        event_type=LogEventType.CHECKPOINT_CLEAR,
-                        **log_base,
-                        metadata={"reason": "step_cleanup", "storage_type": "persistence"},
-                    )
+                    try:
+                        await self._step_storage.clear(session.session_id(), agent_id)
+                    except Exception as exc:
+                        # The blob is already durable, so a cleanup failure
+                        # must not turn a finished task into an error. The
+                        # leftover keys are retried by the next completion.
+                        session_logger.warning(
+                            "Agent steps could not be cleared after completion: %s",
+                            exc,
+                            event_type=LogEventType.CHECKPOINT_ERROR,
+                            **log_base,
+                            metadata={"reason": "step_cleanup_failed", "storage_type": "persistence"},
+                        )
+                    else:
+                        session_logger.info(
+                            "Agent steps cleared after completion",
+                            event_type=LogEventType.CHECKPOINT_CLEAR,
+                            **log_base,
+                            metadata={"reason": "step_cleanup", "storage_type": "persistence"},
+                        )
                 else:
                     session_logger.warning(
                         "Agent step records kept: completion state was not saved",
@@ -1093,10 +1106,11 @@ def _enable_sqlite_full_sync(engine: AsyncEngine) -> None:
 async def _commit_durability_issue(engine: AsyncEngine) -> str | None:
     """Describe why a server-side database may lose committed rows, if it can.
 
-    SQLite is configured by this provider, so it is not checked here. MySQL and
-    PostgreSQL are owned by the host: their durability depends on a global
-    setting a DBA controls, so this only reports a problem and never changes
-    server configuration.
+    SQLite is configured by this provider (both its own engine and a
+    host-supplied one), so it is not checked here. MySQL and PostgreSQL are
+    owned by the host: their durability depends on a global setting a DBA
+    controls, so this only reports a problem and never changes server
+    configuration.
 
     Returns:
         A human-readable issue, or None when commits are durable or the
@@ -1163,6 +1177,10 @@ class PersistenceCheckpointerProvider(CheckpointerProvider):
         if db_type == "sqlite":
             db_client = conf.get("db_client")
             if db_client is not None and isinstance(db_client, AsyncEngine):
+                if getattr(getattr(db_client, "dialect", None), "name", "") == "sqlite":
+                    # A host-supplied SQLite engine must meet the same
+                    # "set() returned means fsynced" premise as our own.
+                    _enable_sqlite_full_sync(db_client)
                 issue = await _commit_durability_issue(db_client)
                 if issue:
                     session_logger.warning(

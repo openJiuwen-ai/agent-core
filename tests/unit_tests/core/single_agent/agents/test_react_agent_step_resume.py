@@ -399,6 +399,60 @@ def test_iteration_checkpoint_is_on_by_default():
     assert ContextEngineConfig().enable_iteration_checkpoint is True
 
 
+@pytest.mark.asyncio
+async def test_hitl_abort_records_interrupt_not_final_then_commit_clears(monkeypatch):
+    """A HITL abort must leave the interrupt as the last record.
+
+    The abort path closes the step track before committing. It has to keep the
+    interrupt kind (not append ``final``), so a crash before the blob lands
+    still resumes the pending confirmation. Once the commit has merged and
+    cleared the records, the outer ``finally`` must not rebuild them.
+    """
+    from openjiuwen.core.session.checkpointer import CheckpointerFactory
+    from openjiuwen.core.session.checkpointer.persistence import PersistenceCheckpointer
+    from tests.unit_tests.core.session.checkpointer.test_persistence_storage import MockKVStore
+    from tests.unit_tests.core.session.checkpointer.test_step_storage import keys, load
+
+    kv = MockKVStore()
+    cp = PersistenceCheckpointer(kv)
+    original = CheckpointerFactory._default_checkpointer
+    CheckpointerFactory.set_default_checkpointer(cp)
+    try:
+        llm = MockLLMModel()
+        llm.set_responses([create_tool_call_response("add", '{"a": 1, "b": 2}')])
+        agent = make_step_agent("step-hitl-abort")
+        session = create_agent_session(session_id="sess-hitl-abort", card=agent.card)
+        monkeypatch.setattr(agent, "_get_llm", lambda: llm)
+
+        kinds_before_commit = []
+        original_commit = session.commit
+
+        async def commit():
+            kinds_before_commit.extend(
+                load(kv, key).kind for key in keys(kv, "sess-hitl-abort", "step-hitl-abort")
+            )
+            await original_commit()
+
+        session.commit = commit
+
+        async def _interrupt(*args, **kwargs):
+            # Mirror SimpleAgentInteraction.wait_user_inputs before raising.
+            await cp.interrupt_agent_execute(session._inner)
+            raise AgentInterrupt("need input")
+
+        monkeypatch.setattr(agent, "_execute_tool_call", _interrupt)
+
+        with pytest.raises(AgentInterrupt):
+            await agent.invoke({"query": "1+2?"}, session=session)
+
+        assert kinds_before_commit
+        assert kinds_before_commit[-1] == "interrupt"
+        assert "final" not in kinds_before_commit
+        assert keys(kv, "sess-hitl-abort", "step-hitl-abort") == []
+    finally:
+        CheckpointerFactory.set_default_checkpointer(original)
+
+
 def test_mock_session_has_no_step_sink():
     """Sentinel: doubles without a real step method must not trigger per-iteration saves."""
     from unittest.mock import MagicMock

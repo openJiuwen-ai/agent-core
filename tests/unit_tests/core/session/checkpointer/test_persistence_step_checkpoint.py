@@ -152,6 +152,28 @@ async def test_post_after_end_saves_blob_then_clears_records():
 
 
 @pytest.mark.asyncio
+async def test_post_does_not_fail_when_clearing_steps_fails(monkeypatch):
+    """A durable blob wins: a cleanup failure must not fail the finished task."""
+    kv = MockKVStore()
+    cp = PersistenceCheckpointer(kv)
+    session = make_session()
+    cp.begin_agent_steps(session)
+    set_msgs(session, ["q"])
+    await cp.save_agent_step(session, 0, query="q")
+    await cp.end_agent_steps(session, interrupted=False)
+
+    async def broken_clear(*args, **kwargs):
+        raise OSError("checkpoint database unavailable")
+
+    monkeypatch.setattr(cp._step_storage, "clear", broken_clear)
+
+    await cp.post_agent_execute(session)
+
+    assert await cp._agent_storage.exists(session) is True
+    assert keys(kv) != []
+
+
+@pytest.mark.asyncio
 async def test_post_after_end_keeps_records_when_blob_serialization_fails(monkeypatch):
     kv = MockKVStore()
     cp = PersistenceCheckpointer(kv)
@@ -367,6 +389,30 @@ class _FakeEngine:
 async def test_provider_sqlite_uses_full_synchronous(tmp_path):
     cp = await PersistenceCheckpointerProvider().create(
         {"db_type": "sqlite", "db_path": str(tmp_path / "checkpoint")}
+    )
+    try:
+        async with cp._kv_store.engine.connect() as conn:
+            assert (await conn.execute(text("PRAGMA synchronous"))).scalar() == 2
+    finally:
+        await cp._kv_store.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_provider_external_sqlite_engine_uses_full_synchronous(tmp_path):
+    """A host-supplied SQLite engine gets the same fsync premise as our own."""
+    from sqlalchemy import event
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'external.db'}")
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _set_normal(dbapi_conn, _connection_record):
+        cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.close()
+
+    cp = await PersistenceCheckpointerProvider().create(
+        {"db_type": "sqlite", "db_client": engine}
     )
     try:
         async with cp._kv_store.engine.connect() as conn:
