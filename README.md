@@ -273,6 +273,15 @@ We welcome all forms of contributions, including but not limited to:
 5. **Sign the CLA**. Every commit author email must be covered by a signed Contributor License Agreement. You can sign it through the link the CLA bot posts on your PR. After signing (or fixing your email), comment `/check-cla` on the PR to re-check.
 6. **Address review feedback**. Maintainers may request changes; please update your branch and push again.
 
+### Local Development
+
+The repository uses `uv`, and the default `dev` dependency group already includes the test toolchain:
+
+```bash
+uv sync                  # install the default `dev` group (pytest, ruff, mypy, ...)
+uv run pytest -m level0  # smoke subset; marker definitions are in pyproject.toml
+```
+
 ### Contribution Guidelines
 
 - Keep PRs small and focused — one logical change per PR is preferred.

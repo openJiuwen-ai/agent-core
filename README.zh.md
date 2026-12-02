@@ -271,6 +271,15 @@ ReActAgent output result >>> 123 + 456 = 579
 5. **签署 CLA**。每条 commit 的作者邮箱都必须已被 CLA 覆盖。CLA 机器人会在你的 PR 下发布签署链接。签署完成（或修正邮箱后），在 PR 下评论 `/check-cla` 重新校验。
 6. **处理 review 意见**。维护者可能要求修改，请更新你的分支后再次推送。
 
+### 本地开发
+
+仓库使用 `uv` 管理依赖，默认的 `dev` 依赖组已包含测试工具链：
+
+```bash
+uv sync                  # 安装默认 dev 组依赖（pytest / ruff / mypy 等）
+uv run pytest -m level0  # 冒烟子集；标记定义见 pyproject.toml 的 markers
+```
+
 ### 贡献规范
 
 - 单个 PR 保持小而聚焦 —— 一个 PR 只做一处逻辑改动为佳。
