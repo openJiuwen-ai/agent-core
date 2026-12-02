@@ -24,6 +24,7 @@ generated: true
 | [core/controller](#module-core-controller) |
 | [core/foundation/llm](#module-core-foundation-llm) |
 | [core/foundation/llm/model_clients](#module-core-foundation-llm-model_clients) |
+| [core/foundation/store](#module-core-foundation-store) |
 | [core/runner/callback](#module-core-runner-callback) |
 | [core/runner/drunner/dmessage_queue](#module-core-runner-drunner-dmessage_queue) |
 | [core/session](#module-core-session) |
@@ -154,6 +155,14 @@ generated: true
 |---|---|---|---|---|
 | [B_20261117_1727_anthropic-output-limit-errors](openjiuwen/core/B_20261117_1727_anthropic-output-limit-errors.md) | B | 模型输出上限截断可见错误修复 | lizhiyuan | 无独立 D：用户在本轮会话确认的 Anthropic 输出上限错误处理范围，未形成独立设计文档。 |
 
+<a id="module-core-foundation-store"></a>
+
+## core/foundation/store
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261118_0610_db-kv-exclusive-set-atomic-insert](core_runtime/B_20261118_0610_db-kv-exclusive-set-atomic-insert.md) | B | DbBasedKVStore.exclusive_set 改为原子的“不存在才插入” | Yanqing-Shi | 无独立 D：共享会话检视（2026-11-17）指出的 KV 原子性缺陷；修复让实现符合 BaseKVStore.exclusive_set 既有文档契约，接口不变。 |
+
 <a id="module-core-runner-callback"></a>
 
 ## core/runner/callback
@@ -184,6 +193,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [B_20261118_0610_db-kv-exclusive-set-atomic-insert](core_runtime/B_20261118_0610_db-kv-exclusive-set-atomic-insert.md) | B | DbBasedKVStore.exclusive_set 改为原子的“不存在才插入” | Yanqing-Shi | 无独立 D：共享会话检视（2026-11-17）指出的 KV 原子性缺陷；修复让实现符合 BaseKVStore.exclusive_set 既有文档契约，接口不变。 |
 | [B_20261127_1537_pymilvus-dead-import](core_runtime/B_20261127_1537_pymilvus-dead-import.md) | B | 删除 inmemory checkpointer 的未使用 pymilvus 导入 | Huazijiayou | 无独立 D：单行未使用导入删除，无独立设计文档。 |
 
 <a id="module-core-session-tracer"></a>

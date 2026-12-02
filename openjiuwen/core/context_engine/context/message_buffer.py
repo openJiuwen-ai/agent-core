@@ -79,6 +79,21 @@ class ContextMessageBuffer:
         history_messages = self._context_messages[:self._history_messages_size]
         self._context_messages = history_messages + messages
 
+    def is_bounded(self) -> bool:
+        """Whether the buffer keeps only the last ``max_buffer_size`` messages."""
+        return self._max_buffer_size is not None
+
+    def extend_history(self, messages: List[BaseMessage]) -> None:
+        """Append stored messages; afterwards every retained message counts as history.
+
+        This is what a whole reload leaves behind when the stored record only
+        grew. Only for an unbounded buffer; a bounded one is reloaded whole.
+        """
+        if self._max_buffer_size is not None:
+            raise ValueError("a bounded message buffer is rebuilt, not extended")
+        self._context_messages = [*self._context_messages, *messages]
+        self._history_messages_size = len(self._context_messages)
+
     def rebulid(self, history_messages: List[BaseMessage]):
         if self._max_buffer_size is not None:
             self._context_messages = history_messages[-self._max_buffer_size:]

@@ -6,14 +6,16 @@ import hashlib
 import json
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, AsyncContextManager, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple
 
 import openjiuwen.core.context_engine.compaction as compaction
 import openjiuwen.core.context_engine.context.compression_scope as compression_scope
 from openjiuwen.core.common.exception.codes import StatusCode
-from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.common.exception.errors import BaseError, build_error
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.context_engine.base import ContextStats, ContextWindow, ContextWindowChange, ModelContext
 from openjiuwen.core.context_engine.context.cancellation import (
@@ -22,12 +24,16 @@ from openjiuwen.core.context_engine.context.cancellation import (
 )
 from openjiuwen.core.context_engine.context.context_utils import ContextUtils
 from openjiuwen.core.context_engine.context.message_buffer import ContextMessageBuffer, OffloadMessageBuffer
+from openjiuwen.core.context_engine.conversation import validate_conversation
 from openjiuwen.core.context_engine.context.processor_state_recorder import (
     ContextProcessorStateInput,
     ContextProcessorStateRecorder,
 )
 from openjiuwen.core.context_engine.processor.base import ContextProcessor
 from openjiuwen.core.context_engine.schema.config import CompressionRecallConfig, ContextEngineConfig
+from openjiuwen.core.context_engine.schema.conversation import (
+    ConversationBinding, ConversationKey, ConversationSnapshot, ConversationUpdate, ConversationVersion,
+)
 from openjiuwen.core.context_engine.token.base import TokenCounter, TokenMeasurement
 from openjiuwen.core.context_engine.usage.models import ContextWindowTokenReport
 from openjiuwen.core.foundation.llm import BaseMessage
@@ -51,6 +57,31 @@ _ACTIVE_COMPRESSION_RESULT_NOOP = "noop"
 # context. The guarded acquire keeps retrying (behavior is unchanged once the
 # holder releases) but logs a WARNING per interval so the stall is visible.
 _PROCESSOR_LOCK_WARN_INTERVAL_SECONDS = 120.0
+
+# Contexts whose processor lock the current flow already holds for a compaction
+# install. Tasks started inside that flow inherit the value, so a save made by a
+# host commit hook during the install is told apart from an unrelated caller.
+_INSTALLING_CONTEXTS: ContextVar[frozenset] = ContextVar("compaction_installing_contexts", default=frozenset())
+
+
+@dataclass
+class _ConversationSync:
+    """What a bound context knows the shared record holds.
+
+    ``messages`` is a private copy of the stored messages, so a save can tell an
+    append from a change to messages already stored, including changes made in
+    place. ``handles`` maps each stored offload handle to its batch object.
+    """
+    key: ConversationKey
+    store: Any
+    version: ConversationVersion | None
+    messages: List[BaseMessage]
+    handles: Dict[str, List[BaseMessage]]
+
+
+def _copy_messages(messages: Iterable[BaseMessage]) -> List[BaseMessage]:
+    """Copy messages for the private record copy (strings are shared, so this is cheap)."""
+    return copy.deepcopy(list(messages))
 
 
 class SessionModelContext(ModelContext):
@@ -104,6 +135,10 @@ class SessionModelContext(ModelContext):
         )
         self._processor_lock = asyncio.Lock()
         self._active_compression_in_progress = False
+        self._conversation_binding: ConversationBinding | None = None
+        self._conversation_loaded = False
+        self._conversation_failure: BaseException | None = None
+        self._conversation_sync: _ConversationSync | None = None
         self._compression_timeout = config.compression_timeout
         self._compaction_coordinator = None
         self._compaction_draft = False
@@ -114,6 +149,7 @@ class SessionModelContext(ModelContext):
         self._last_llm_bound_context_window: ContextWindow | None = None
         self._offload_message_buffer = OffloadMessageBuffer()
         self._message_revision = 0
+        self._conversation_saved_revision = 0
         self._last_message_mutation = "initial"
         self._usage_measurement_cache: dict[str, TokenMeasurement] = {}
         self._usage_report_cache: dict[str, ContextWindowTokenReport] = {}
@@ -294,7 +330,7 @@ class SessionModelContext(ModelContext):
         self._usage_report_cache.clear()
         self._last_usage_report = None
         self._last_llm_bound_context_window = None
-        ContextUtils.invalidate_usage_metadata(self._message_buffer.get_back())
+        self._invalidate_retained_usage()
         return True
 
     @staticmethod
@@ -326,6 +362,232 @@ class SessionModelContext(ModelContext):
 
     def set_session_ref(self, session_ref):
         self._session_ref = session_ref
+
+    def get_conversation_binding(self) -> ConversationBinding | None:
+        return self._conversation_binding
+
+    def _check_conversation_ready(self) -> None:
+        if self._compaction_draft:
+            return
+        if self._conversation_binding is not None and not self._conversation_loaded:
+            raise build_error(
+                StatusCode.CONTEXT_EXECUTION_ERROR,
+                error_msg="shared conversation requires a successful refresh before further use",
+                cause=self._conversation_failure,
+            )
+
+    async def load_conversation(self, binding: ConversationBinding, *, allow_pending_tool_calls: bool = False) -> None:
+        """Refresh at the host operation boundary, including cached contexts.
+
+        A context that still holds exactly what it last loaded or saved reads only
+        the messages appended since then; any other context reads the whole record.
+        """
+        async with self._guarded_processor_lock("load_conversation"):
+            self._conversation_binding = binding
+            self._conversation_loaded = False
+            try:
+                sync = self._refreshable_sync(binding)
+                update = await binding.store.read_since(binding.key, sync.version if sync is not None else None)
+                if sync is None or update.complete:
+                    self._load_whole_conversation(binding, update, allow_pending_tool_calls)
+                else:
+                    self._extend_conversation(sync, update, allow_pending_tool_calls)
+                self._usage_report_cache.clear()
+                self._usage_measurement_cache.clear()
+                self._last_usage_report = None
+                # Keep the previous model request so KV diff can invalidate
+                # a prefix changed by another executor's shared compression.
+            except BaseException as exc:
+                self._conversation_sync = None
+                self._conversation_failure = exc
+                if isinstance(exc, Exception) and not isinstance(exc, BaseError):
+                    raise build_error(
+                        StatusCode.CONTEXT_EXECUTION_ERROR,
+                        error_msg="shared conversation refresh failed", cause=exc,
+                    ) from exc
+                raise
+            self._conversation_failure = None
+            self._conversation_loaded = True
+            self._conversation_saved_revision = self._message_revision
+
+    def _refreshable_sync(self, binding: ConversationBinding) -> _ConversationSync | None:
+        """Return the record state this context still holds unchanged, if any."""
+        sync = self._conversation_sync
+        if (sync is None or sync.version is None or sync.key != binding.key):
+            return None
+        if (sync.store is not binding.store or self._compaction_uncertain or self._message_buffer.is_bounded()):
+            return None
+        if (self._message_revision != self._conversation_saved_revision):
+            return None
+        offload_messages = self._offload_message_buffer.get_all()
+        if (len(offload_messages) != len(sync.handles)
+                or any(offload_messages.get(handle) is not batch for handle, batch in sync.handles.items())
+                or self._message_buffer.get_back() != sync.messages):
+            return None
+        return sync
+
+    @staticmethod
+    def _validate_loaded(messages, offload_messages, allow_pending_tool_calls: bool) -> None:
+        try:
+            # Only the original executor's registered interruption may resume
+            # an unfinished call; ordinary refresh stays strict.
+            validate_conversation(messages, offload_messages, allow_pending_tool_calls=allow_pending_tool_calls)
+        except ValueError as exc:
+            raise build_error(
+                StatusCode.CONTEXT_MESSAGE_INVALID,
+                error_msg=f"shared conversation cannot resume: {exc}", cause=exc,
+            ) from exc
+
+    def _load_whole_conversation(
+        self, binding: ConversationBinding, update: ConversationUpdate, allow_pending_tool_calls: bool,
+    ) -> None:
+        # The store decoded fresh objects; the private copy below is the one copy.
+        self._validate_loaded(update.messages, update.offload_messages, allow_pending_tool_calls)
+        self._conversation_sync = None
+        # Access time is executor-local processor state, not shared data.
+        self.load_state({self._context_id: {
+            "messages": update.messages, "offload_messages": update.offload_messages,
+            "last_context_window_access_at": self._last_context_window_access_at,
+        }})
+        ContextUtils.invalidate_usage_metadata(self._message_buffer.get_back())
+        self._conversation_sync = _ConversationSync(
+            key=binding.key, store=binding.store, version=update.version,
+            messages=_copy_messages(self._message_buffer.get_back()),
+            handles=dict(self._offload_message_buffer.get_all()),
+        )
+
+    def _extend_conversation(
+        self, sync: _ConversationSync, update: ConversationUpdate, allow_pending_tool_calls: bool,
+    ) -> None:
+        messages = self._message_buffer.get_back()
+        offload_messages = self._offload_message_buffer.get_all()
+        self._validate_loaded([*messages, *update.messages], {**offload_messages, **update.offload_messages},
+                              allow_pending_tool_calls)
+        added = ContextUtils.ensure_context_message_ids(update.messages)
+        copies = _copy_messages(added)
+        # Like a whole reload, everything retained afterwards is history.
+        self._message_buffer.extend_history(added)
+        for handle, batch in update.offload_messages.items():
+            self._offload_message_buffer.offload(handle, "in_memory", batch)
+        sync.messages.extend(copies)
+        sync.handles.update(update.offload_messages)
+        sync.version = update.version
+        if added or update.offload_messages:
+            self._mark_message_changed("load")
+        self._invalidate_retained_usage()
+
+    def _invalidate_retained_usage(self) -> None:
+        """Mark retained usage stale, and the same messages in the private record copy.
+
+        The marks are recomputed at every load, so they need not be stored; marking
+        the copy too keeps them from turning the next save into a rewrite.
+        """
+        ContextUtils.invalidate_usage_metadata(self._message_buffer.get_back())
+        if self._conversation_sync is not None:
+            ContextUtils.invalidate_usage_metadata(self._conversation_sync.messages)
+
+    @staticmethod
+    def _appendable(
+        sync: _ConversationSync | None, binding: ConversationBinding,
+        messages: List[BaseMessage], offload_messages: Dict[str, List[BaseMessage]],
+    ) -> bool:
+        """Whether this save only adds messages and offload handles after what is stored."""
+        if sync is None or sync.version is None or not sync.version.appendable:
+            return False
+        if sync.key != binding.key or sync.store is not binding.store:
+            return False
+        stored = len(sync.messages)
+        # Compares values: catches replaced messages and edits made in place.
+        if len(messages) < stored or messages[:stored] != sync.messages:
+            return False
+        return all(offload_messages.get(handle) is batch for handle, batch in sync.handles.items())
+
+    async def _commit_conversation(self) -> None:
+        """Called while the existing processor lock serializes buffer writes.
+
+        A save that only added messages appends them; any other save rewrites the
+        whole record. Either way the store receives copies, which become the new
+        private record copy.
+        """
+        if self._conversation_binding is None or self._compaction_draft:
+            return
+        self._check_conversation_ready()
+        revision = self._message_revision
+        if revision == self._conversation_saved_revision:
+            return
+        try:
+            state = self.save_state()
+            for batch in [state["messages"], *state["offload_messages"].values()]:
+                for message in batch:
+                    if (getattr(message, "offload_handle", None)
+                            and getattr(message, "offload_type", None) != "in_memory"):
+                        raise build_error(
+                            StatusCode.CONTEXT_MESSAGE_INVALID,
+                            error_msg="shared conversation requires provider-owned offload buffers",
+                        )
+            binding = self._conversation_binding
+            messages, offload_messages = state["messages"], state["offload_messages"]
+            sync = self._conversation_sync
+            if self._appendable(sync, binding, messages, offload_messages):
+                added = _copy_messages(messages[len(sync.messages):])
+                handles = {handle: batch for handle, batch in offload_messages.items() if handle not in sync.handles}
+                # Handles the new messages reference must be in the record after this append.
+                ConversationSnapshot(messages=added, offload_messages=offload_messages).to_state(copy=False)
+                if added or handles:
+                    version = await binding.store.append(binding.key, sync.version, added, handles)
+                    sync.messages.extend(added)
+                    sync.handles.update(handles)
+                    sync.version = version
+            else:
+                copies = _copy_messages(messages)
+                version = await binding.store.commit(
+                    binding.key, ConversationSnapshot(messages=copies, offload_messages=offload_messages),
+                )
+                self._conversation_sync = _ConversationSync(
+                    key=binding.key, store=binding.store, version=version,
+                    messages=copies, handles=dict(offload_messages),
+                )
+            self._conversation_saved_revision = revision
+        except BaseException as exc:
+            self._conversation_sync = None
+            self._conversation_loaded = False
+            self._conversation_failure = exc
+            if isinstance(exc, Exception) and not isinstance(exc, BaseError):
+                raise build_error(
+                    StatusCode.CONTEXT_EXECUTION_ERROR,
+                    error_msg="shared conversation commit failed", cause=exc,
+                ) from exc
+            raise
+
+    async def save_conversation(self, *, processor_lock_held: bool = False) -> None:
+        """Flush synchronous edits under the caller's Session operation lock.
+
+        ``processor_lock_held`` is for a caller that already owns this context's
+        processor lock, such as a compaction install; the lock is not reentrant.
+        A save made inside :meth:`install_scope` is treated the same way, so a host
+        commit hook that saves again during the install does not wait on its caller.
+        """
+        if self._conversation_binding is None or self._compaction_draft:
+            return
+        if processor_lock_held or (id(self) in _INSTALLING_CONTEXTS.get() and self._processor_lock.locked()):
+            await self._commit_conversation()
+            return
+        async with self._guarded_processor_lock("save_conversation"):
+            await self._commit_conversation()
+
+    @contextmanager
+    def install_scope(self):
+        """Mark the caller's flow as the holder of this context's processor lock.
+
+        A compaction install saves the window and then commits the Session while
+        it holds the lock. A host checkpointer may save the contexts again inside
+        that commit; within this scope such a save commits directly.
+        """
+        marker = _INSTALLING_CONTEXTS.set(_INSTALLING_CONTEXTS.get() | {id(self)})
+        try:
+            yield
+        finally:
+            _INSTALLING_CONTEXTS.reset(marker)
 
     def sys_operation(self) -> Any:
         """Return the system-operation provider used to publish staged resources."""
@@ -405,6 +667,12 @@ class SessionModelContext(ModelContext):
         self._compaction_coordinator = None
         self._compaction_draft = True
         self._compaction_window = None
+        # A draft is speculative: it never reads or writes the shared conversation
+        # record (see _commit_conversation); only the installed result is saved.
+        # It keeps the binding itself, because processors read it to keep
+        # offloaded content inside the record instead of writing workspace files.
+        # A shallow copy must not share the live context's record copy either.
+        self._conversation_sync = None
         self._usage_measurement_cache = {}
         self._usage_report_cache = {}
         self._session_ref = session_ref
@@ -505,11 +773,17 @@ class SessionModelContext(ModelContext):
         await self._acquire_processor_lock(caller)
         try:
             yield
+        except BaseException as exc:
+            if self._conversation_binding is not None and self._conversation_loaded:
+                self._conversation_loaded = False
+                self._conversation_failure = exc
+            raise
         finally:
             self._processor_lock.release()
 
     @_fw.emit_after(ContextEvents.CONTEXT_UPDATED, result_key="messages")
     async def add_messages(self, messages: BaseMessage | List[BaseMessage], **kwargs) -> List[BaseMessage]:
+        self._check_conversation_ready()
         if self._compaction_uncertain:
             raise CompactionError("COMPACT_COMMIT_UNCERTAIN")
         ContextUtils.validate_messages(messages)
@@ -528,6 +802,7 @@ class SessionModelContext(ModelContext):
             return messages_to_add
 
         async with self._guarded_processor_lock("add_messages"):
+            self._check_conversation_ready()
             _, messages_to_add = await self._run_add_processors(
                 messages_to_add,
                 force=False,
@@ -539,6 +814,8 @@ class SessionModelContext(ModelContext):
             if messages_to_add:
                 self._mark_message_changed("append")
                 self._invalidate_usage_if_append_changed_retained_prefix(retained_messages)
+            # A bound conversation is written back before each model request
+            # (get_context_window) and by the final save, not per append.
             return messages_to_add
 
     def _invalidate_usage_if_append_changed_retained_prefix(
@@ -560,7 +837,7 @@ class SessionModelContext(ModelContext):
             retained_messages_before_append,
             current_messages,
         ):
-            ContextUtils.invalidate_usage_metadata(current_messages)
+            self._invalidate_retained_usage()
 
     @staticmethod
     def _retained_message_prefix_preserved(
@@ -577,6 +854,7 @@ class SessionModelContext(ModelContext):
         processor_types: List[str] = None,
         **kwargs,
     ) -> str | dict[str, Any]:
+        self._check_conversation_ready()
         # TODO(compact): Keep direct native compression on the original path.
         # if self._has_compaction_hook():
         #     return await self._compaction_coordinator.engine.compress_context(
@@ -619,7 +897,9 @@ class SessionModelContext(ModelContext):
             )
 
         await self._acquire_processor_lock("compress_context")
+        completed = False
         try:
+            self._check_conversation_ready()
             self._active_compression_in_progress = True
             history_start = len(self._processor_state_recorder.history())
             kwargs.setdefault("sys_operation", self._sys_operation)
@@ -662,6 +942,7 @@ class SessionModelContext(ModelContext):
                         ),
                     )
                 )
+                completed = True
                 return self._build_active_compression_result(
                     _ACTIVE_COMPRESSION_RESULT_NOOP,
                     return_state,
@@ -675,29 +956,41 @@ class SessionModelContext(ModelContext):
             if changed:
                 logger.info("active compression finished and changed context messages")
                 self._last_message_mutation = "compress"
+                completed = True
                 return self._build_active_compression_result(
                     _ACTIVE_COMPRESSION_RESULT_COMPRESSED,
                     return_state,
                     history_start=history_start,
                 )
             logger.info("active compression finished without changing context messages")
+            completed = True
             return self._build_active_compression_result(
                 _ACTIVE_COMPRESSION_RESULT_NOOP,
                 return_state,
                 history_start=history_start,
             )
+        except BaseException as exc:
+            if self._conversation_binding is not None and self._conversation_loaded:
+                self._conversation_loaded = False
+                self._conversation_failure = exc
+            raise
         finally:
             self._active_compression_in_progress = False
-            self._processor_lock.release()
+            try:
+                if completed:
+                    await self._commit_conversation()
+            finally:
+                self._processor_lock.release()
 
     def pop_messages(self, size: int = 1, with_history: bool = True) -> List[BaseMessage]:
+        self._check_conversation_ready()
         if size is not None and size < 0:
             raise build_error(StatusCode.CONTEXT_EXECUTION_ERROR, error_msg="pop size should be larger than 0")
 
         popped_messages = self._message_buffer.pop_back(size, with_history)
 
         if popped_messages:
-            ContextUtils.invalidate_usage_metadata(self._message_buffer.get_back())
+            self._invalidate_retained_usage()
             self._mark_message_changed("remove")
 
         return popped_messages
@@ -710,10 +1003,11 @@ class SessionModelContext(ModelContext):
         return messages
 
     def set_messages(self, messages: List[BaseMessage], with_history: bool = True):
+        self._check_conversation_ready()
         ContextUtils.validate_messages(messages)
         messages = ContextUtils.ensure_context_message_ids(messages)
         self._message_buffer.set_messages(messages, with_history)
-        ContextUtils.invalidate_usage_metadata(self._message_buffer.get_back())
+        self._invalidate_retained_usage()
         self._mark_message_changed("replace")
 
     def detect_context_window_change(
@@ -768,6 +1062,7 @@ class SessionModelContext(ModelContext):
 
     @_fw.emit_before(ContextEvents.CONTEXT_CLEARED, pass_args=False)
     async def clear_messages(self, with_history: bool = True):
+        self._check_conversation_ready()
         # 使用 ContextMessageBuffer.clear 真正清空底层缓冲：
         # 原先 pop_messages(len(self)) 因 len(self) 被 max_buffer_size 截断，
         # 无法清空窗口外的历史消息。
@@ -775,10 +1070,14 @@ class SessionModelContext(ModelContext):
         if popped_messages:
             # 直接递增修订号并将 mutation 标签置为 clear，与基线终态一致
             # （基线由 pop_messages 递增修订号后再在外层覆写标签为 clear）。
-            ContextUtils.invalidate_usage_metadata(self._message_buffer.get_back())
+            self._invalidate_retained_usage()
+            self._mark_message_changed("clear")
+        elif self._offload_message_buffer.get_all():
             self._mark_message_changed("clear")
         self._offload_message_buffer = OffloadMessageBuffer()
         self._configure_offload_message_buffer()
+        if not self._processor_lock.locked():
+            await self.save_conversation()
         return
 
     @_fw.emit_after(ContextEvents.CONTEXT_RETRIEVED, result_key="window")
@@ -790,6 +1089,7 @@ class SessionModelContext(ModelContext):
         dialogue_round: Optional[int] = None,
         **kwargs,
     ) -> ContextWindow:
+        self._check_conversation_ready()
         if window_size is not None and window_size <= 0:
             raise build_error(StatusCode.CONTEXT_EXECUTION_ERROR, error_msg="window size should be larger than 0")
 
@@ -797,6 +1097,7 @@ class SessionModelContext(ModelContext):
             raise build_error(StatusCode.CONTEXT_EXECUTION_ERROR, error_msg="dialogue round should be larger than 0")
 
         async with self._guarded_processor_lock("get_context_window"):
+            self._check_conversation_ready()
             system_messages = (system_messages or [])[:]
 
             # with specific context size
@@ -943,6 +1244,7 @@ class SessionModelContext(ModelContext):
                     )
             ContextUtils.validate_and_fix_context_window(window)
             window.statistic = self._stat_context_window(window)
+            await self._commit_conversation()
             return window
 
     def _get_window_messages(
@@ -1391,8 +1693,11 @@ class SessionModelContext(ModelContext):
         async def persist():
             session = self.get_session_ref()
             if session is not None:
-                await coordinator.engine.save_contexts(session, context_ids=[self.context_id()])
-                await session.commit()
+                with self.install_scope():
+                    await coordinator.engine.save_contexts(
+                        session, context_ids=[self.context_id()], processor_lock_held=True,
+                    )
+                    await session.commit()
 
         try:
             result = await coordinator.run(
@@ -1839,7 +2144,9 @@ class SessionModelContext(ModelContext):
         return processors
 
     def offload_messages(self, offload_handle: str, messages: List[BaseMessage]):
+        self._check_conversation_ready()
         self._offload_message_buffer.offload(offload_handle, "in_memory", messages)
+        self._mark_message_changed("offload")
 
     def save_state(self) -> Dict[str, Any]:
         return {
@@ -1862,12 +2169,14 @@ class SessionModelContext(ModelContext):
             # make a post-load window look like the pre-load snapshot.
             self._usage_report_cache.clear()
             self._last_usage_report = None
-            ContextUtils.invalidate_usage_metadata(self._message_buffer.get_back())
+            self._invalidate_retained_usage()
         last_access_at = context_state.get("last_context_window_access_at")
         self._last_context_window_access_at = (
             float(last_access_at) if isinstance(last_access_at, (int, float)) else None
         )
         offload_messages = context_state.get("offload_messages")
+        if self._offload_message_buffer.get_all() != (offload_messages or {}):
+            self._mark_message_changed("load")
         self._offload_message_buffer = OffloadMessageBuffer()
         if offload_messages:
             for _, msg_list in offload_messages.items():
