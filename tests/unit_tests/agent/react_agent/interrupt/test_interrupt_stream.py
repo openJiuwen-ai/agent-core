@@ -8,7 +8,11 @@ from unittest.mock import patch
 import pytest
 
 from openjiuwen.core.common.constants.constant import INTERACTION
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.exception.errors import BaseError
+from openjiuwen.core.foundation.llm import AssistantMessage, UsageMetadata
 from openjiuwen.core.runner import Runner
+from openjiuwen.harness.rails.llm_retry_rail import LLMRetryRail
 
 from tests.unit_tests.agent.react_agent.interrupt.test_base import (
     confirm_interrupt,
@@ -16,10 +20,81 @@ from tests.unit_tests.agent.react_agent.interrupt.test_base import (
     reject_interrupt,
 )
 from tests.unit_tests.fixtures.mock_llm import (
+    create_reasoning_response,
     create_text_response,
     create_tool_call_response,
     MockLLMModel,
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("remember", "blank_content", "reasoning", "emitted_type"), [
+    pytest.param(False, "", None, None, id="no-output-retries"),
+    pytest.param(False, "", "Thinking after tool execution", "llm_reasoning", id="reasoning-is-not-replayed"),
+    pytest.param(True, [" ", {"type": "text", "text": "\t"}], None, "llm_output", id="blank-blocks-are-not-replayed"),
+])
+async def test_tool_resume_retries_empty_answer_only_before_stream_output(remember, blank_content, reasoning, emitted_type):
+    await Runner.start()
+    try:
+        agent, session, read_tool, _, _ = await create_simple_agent(session_id_prefix="empty_resume_answer")
+        await agent.register_rail(LLMRetryRail(max_retries=1, backoff_seconds=[0.0]))
+        model = MockLLMModel()
+        model.set_responses([
+            create_tool_call_response("read", '{"filepath": "/tmp/test.txt"}'),
+            AssistantMessage(content=blank_content, reasoning_content=reasoning, finish_reason="stop",
+                             usage_metadata=UsageMetadata(input_tokens=1)),
+            create_text_response("File read"),
+        ])
+        agent.set_llm(model)
+
+        interrupted = await agent.invoke({"query": "Read this file"}, session, _streaming=True)
+        assert interrupted["result_type"] == "interrupt"
+        query = confirm_interrupt(interrupted["interrupt_ids"][0], auto_confirm=remember)
+
+        if emitted_type is None:
+            result = await agent.invoke({"query": query}, session)
+            assert result == {"result_type": "answer", "output": "File read"}
+            assert len(model.call_history) == 3
+        else:
+            with patch.object(session, "write_stream", wraps=session.write_stream) as write_stream:
+                with pytest.raises(BaseError, match="tool resume produced no answer") as exc:
+                    await agent.invoke({"query": query}, session)
+            assert exc.value.status is StatusCode.MODEL_STREAM_TRUNCATED
+            assert len(model.call_history) == 2
+            emitted = [call.args[0].payload["content"] for call in write_stream.await_args_list
+                       if getattr(call.args[0], "type", None) == emitted_type]
+            assert emitted == [reasoning if emitted_type == "llm_reasoning" else blank_content]
+        assert read_tool.invoke_count == 1
+    finally:
+        await Runner.stop()
+
+
+@pytest.mark.asyncio
+async def test_resume_empty_answer_check_ends_after_first_model_call():
+    await Runner.start()
+    try:
+        agent, session, read_tool, write_tool, _ = await create_simple_agent(
+            session_id_prefix="resume_then_follow_up", with_write_tool=True,
+        )
+        await agent.register_rail(LLMRetryRail(max_retries=1, backoff_seconds=[0.0]))
+        model = MockLLMModel()
+        model.set_responses([
+            create_tool_call_response("read", '{"filepath": "/tmp/test.txt"}'),
+            create_tool_call_response("write", '{"filepath": "/tmp/test.txt", "content": "ok"}'),
+            create_reasoning_response("", "The follow-up tool finished"),
+            create_text_response("Unexpected retry"),
+        ])
+        agent.set_llm(model)
+
+        interrupted = await agent.invoke({"query": "Read then write"}, session, _streaming=True)
+        query = confirm_interrupt(interrupted["interrupt_ids"][0])
+        result = await agent.invoke({"query": query}, session)
+
+        assert result == {"result_type": "answer", "output": ""}
+        assert len(model.call_history) == 3
+        assert read_tool.invoke_count == write_tool.invoke_count == 1
+    finally:
+        await Runner.stop()
 
 
 @pytest.mark.asyncio

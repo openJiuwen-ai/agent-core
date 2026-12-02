@@ -14,11 +14,12 @@ from unittest.mock import Mock
 import pytest
 
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
-from openjiuwen.core.single_agent.rail.base import ToolCallInputs
+from openjiuwen.core.single_agent.ability_manager import AbilityManager
+from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ToolCallInputs
 from openjiuwen.core.sys_operation import OperationMode, SandboxGatewayConfig, SysOperation, SysOperationCard
 from openjiuwen.core.sys_operation.config import PreDeployLauncherConfig
 from openjiuwen.core.sys_operation.cwd import set_cwd
-from openjiuwen.harness.rails.interrupt.interrupt_base import ApproveResult, InterruptResult
+from openjiuwen.harness.rails.interrupt.interrupt_base import ApproveResult, InterruptResult, RejectResult
 from openjiuwen.harness.rails.security.tool_security_rail import PermissionInterruptRail
 from openjiuwen.harness.security.permission_engine.core import PermissionEngine
 from openjiuwen.harness.security.permission_engine.host import ToolPermissionHost
@@ -95,6 +96,32 @@ async def test_rail_counts_with_registered_tool_workdir_when_proof_missing(tmp_p
     result = await rail.resolve_interrupt(ctx, call, None)
     assert isinstance(result, InterruptResult)
     assert "删除 4 个文件" in result.request.metadata["ask_reason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_duplicate_batch_delete_asks_once_and_next_batch_needs_approval(tmp_path, monkeypatch, parallel):
+    _seed(tmp_path / "demo")
+    manager = AbilityManager()
+    manager._tool_instances["bash"] = _sandbox_bash()
+    config = {**_config(), "tools": {"bash": "ask"}}
+    rail = PermissionInterruptRail(config=config)
+    ctx = AgentCallbackContext(agent=SimpleNamespace(ability_manager=manager))
+
+    async def decide(ctx, tool_call, **_):
+        return await rail.resolve_interrupt(ctx, tool_call, None), None
+
+    monkeypatch.setattr(manager, "_railed_execute_single_tool_call", decide)
+    args = json.dumps({"command": "rm -rf demo", "shell_type": "bash", "workdir": str(tmp_path)})
+    calls = [ToolCall(id=f"call-{i}", type="function", name="bash", arguments=args) for i in range(3)]
+    batch = await manager.execute(ctx, calls[:2], session=None, parallel_tool_calls=parallel)
+    decisions = [decision for decision, _ in batch]
+    assert sum(isinstance(decision, InterruptResult) for decision in decisions) == 1
+    assert sum(isinstance(decision, RejectResult) for decision in decisions) == 1
+    approval = next(decision for decision in decisions if isinstance(decision, InterruptResult))
+    assert "del_guard:batch_delete" in approval.request.metadata["matched_rule"]
+    later = await manager.execute(ctx, calls[2], session=None)
+    assert isinstance(later[0][0], InterruptResult)
 
 
 @pytest.mark.asyncio
