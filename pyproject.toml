@@ -19,10 +19,14 @@ classifiers = [
     'Programming Language :: Python :: 3.13',
 ]
 dependencies = [
-    # Content detection. The package is agent-security/agent_shield.
-    # Pin to a fixed commit (not floating @develop) so core does not silently
-    # pick up breaking agent-security API changes.
-    "agent-shield @ git+https://gitcode.com/openJiuwen/agent-security.git@976ef3c6fa62e381c949f8b97790eeab272d6b03#subdirectory=agent_shield",
+    # Content detection. The import package is agent-security/agent_shield,
+    # delivered via the aggregate PyPI distribution openjiuwen-security
+    # (bundles all five agent-security components and installs them as
+    # top-level modules: agent_shield, agent_ssas, security_mask, jiuwenbox,
+    # security_gateway). The aggregate is mutually exclusive with the
+    # individual subpackage distributions. Upper bound <0.1.0 so core does
+    # not silently pick up breaking agent-security API changes.
+    "openjiuwen-security>=0.0.2,<0.1.0",
     # RSI engine dependency
     "agentdescent>=0.4.6",
     # HTTP clients
