@@ -69,12 +69,64 @@ def _match_url_glob(value: str, pattern: str) -> bool:
         return False
 
 
+def _fold_authority(authority: str) -> str:
+    """Lowercase the host of an authority and drop a trailing root dot.
+
+    ``example.com.`` and ``example.com`` resolve to the same host, which is why
+    ``_hostname()`` strips the trailing dot; folding only the case here would
+    leave the two spellings unequal. Userinfo keeps its case, and the port is
+    left untouched.
+    """
+    userinfo, at, hostport = authority.rpartition("@")
+    prefix = f"{userinfo}@" if at else ""
+    if hostport.startswith("["):
+        end = hostport.find("]")
+        if end == -1:
+            return authority
+        host, rest = hostport[: end + 1], hostport[end + 1:]
+    else:
+        host, colon, port = hostport.partition(":")
+        rest = f"{colon}{port}"
+    return f"{prefix}{host.lower().rstrip('.')}{rest}"
+
+
+def _fold_scheme_and_host(url: str) -> str:
+    """Lowercase the scheme and authority of a URL, as far as it carries them.
+
+    Hosts are case-insensitive, so ``https://EXAMPLE.com/x`` and
+    ``https://example.com/x`` reach the same server. Matching them verbatim
+    would let the casing of a deny rule's host be escaped by writing the URL in
+    another case; the host branch below already lowercases for the same reason.
+
+    The split is done on ``://`` rather than through ``urlsplit()``. A rule such
+    as ``http*://example.com/*`` has a wildcard where the scheme belongs, so
+    ``urlsplit()`` reports no scheme for it and a ``urlsplit()``-based fold
+    would leave the rule unfolded while folding the URL, which is exactly the
+    asymmetry that loses a deny.
+
+    Path, query and fragment keep their case. Servers treat those as
+    case-sensitive, and folding them would change which URLs a rule matches.
+    """
+    head, separator, rest = url.partition("://")
+    if not separator or not head or not rest:
+        return url
+    cut = len(rest)
+    for marker in ("/", "?", "#"):
+        index = rest.find(marker)
+        if index != -1:
+            cut = min(cut, index)
+    authority, tail = rest[:cut], rest[cut:]
+    return f"{head.lower()}://{_fold_authority(authority)}{tail}"
+
+
 def match_net_pattern(pattern: str, url: str) -> bool:
     pat = str(pattern or "").strip().replace("\\", "/")
     normalized = str(url or "").strip().replace("\\", "/")
     if not pat or not normalized:
         return False
     if "://" in pat:
+        pat = _fold_scheme_and_host(pat)
+        normalized = _fold_scheme_and_host(normalized)
         if "*" in pat or "?" in pat:
             return _match_url_glob(normalized, pat)
         if not normalized.startswith(pat):
