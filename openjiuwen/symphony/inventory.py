@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import stat
 import unicodedata
 from collections import defaultdict
 from collections.abc import Sequence
@@ -40,7 +41,33 @@ def _entries_without_finder_metadata(directory: Path) -> list[Path]:
     ]
 
 
+def _is_unbound_graph_scaffold(path: Path) -> bool:
+    """Recognize the directory and lock left by older snapshot readers."""
+    directory = path.lstat()
+    if not stat.S_ISDIR(directory.st_mode) or _is_reparse_point(directory):
+        return False
+    for entry in path.iterdir():
+        if entry.name != ".publish.lock":
+            return False
+        try:
+            lock = entry.lstat()
+        except FileNotFoundError:
+            # Windows may remove the lock when an older reader releases it.
+            continue
+        if not stat.S_ISREG(lock.st_mode) or _is_reparse_point(lock):
+            return False
+        if lock.st_size != 0 or lock.st_nlink != 1:
+            return False
+    return True
+
+
+def _is_reparse_point(metadata: stat.stat_result) -> bool:
+    return bool(getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def _is_shared_root_entry(path: Path) -> bool:
+    if path.name == "graph":
+        return _is_unbound_graph_scaffold(path)
     if path.is_symlink() or not path.is_dir():
         return False
     if path.name == _TAXONOMY_COLLECTIONS:

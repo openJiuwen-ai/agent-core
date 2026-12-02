@@ -139,6 +139,7 @@ class SessionModelContext(ModelContext):
         self._conversation_loaded = False
         self._conversation_failure: BaseException | None = None
         self._conversation_sync: _ConversationSync | None = None
+        self._compression_timeout = config.compression_timeout
         self._compaction_coordinator = None
         self._compaction_draft = False
         self._compaction_uncertain = False
@@ -317,6 +318,7 @@ class SessionModelContext(ModelContext):
         self._model_name = config.model_name
         self._model_context_window_tokens = next_model_context_window_tokens
         self._default_dialogue_round = config.default_window_round_num
+        self._compression_timeout = config.compression_timeout
         self._compression_recall_config = config.compression_recall_config.model_copy(deep=True)
         self._token_counter = token_counter
         self._processor_state_recorder.set_token_counter(token_counter)
@@ -1157,7 +1159,10 @@ class SessionModelContext(ModelContext):
                         )
                         started_emitted = True
                         with context_compression_operation(operation_id):
-                            event, window = await processor.on_get_context_window(self, window, **kwargs)
+                            event, window = await asyncio.wait_for(
+                                processor.on_get_context_window(self, window, **kwargs),
+                                timeout=self._compression_timeout,
+                            )
                         status = "completed" if event is not None else "noop"
                         await self._build_and_emit_compression_state(
                             ContextProcessorStateInput(
@@ -1781,11 +1786,14 @@ class SessionModelContext(ModelContext):
                     )
                     started_emitted = True
                     with context_compression_operation(operation_id):
-                        event, messages_to_add = await processor.on_add_messages(
-                            self,
-                            messages_to_add,
-                            force=force,
-                            **kwargs,
+                        event, messages_to_add = await asyncio.wait_for(
+                            processor.on_add_messages(
+                                self,
+                                messages_to_add,
+                                force=force,
+                                **kwargs,
+                            ),
+                            timeout=self._compression_timeout,
                         )
                     after_messages = self.get_messages() + messages_to_add
                     status = "completed" if event is not None else "noop"
@@ -1929,22 +1937,28 @@ class SessionModelContext(ModelContext):
 
                 with context_compression_operation(operation_id):
                     if use_window_hook:
-                        event, window = await processor.on_get_context_window(
-                            self,
-                            window,
-                            force=True,
-                            **kwargs,
+                        event, window = await asyncio.wait_for(
+                            processor.on_get_context_window(
+                                self,
+                                window,
+                                force=True,
+                                **kwargs,
+                            ),
+                            timeout=self._compression_timeout,
                         )
                         if event is not None:
                             ContextUtils.validate_and_fix_context_window(window)
                             self.set_messages(window.context_messages)
                         after_messages = list(window.context_messages)
                     else:
-                        event, _ = await processor.on_add_messages(
-                            self,
-                            [],
-                            force=True,
-                            **kwargs,
+                        event, _ = await asyncio.wait_for(
+                            processor.on_add_messages(
+                                self,
+                                [],
+                                force=True,
+                                **kwargs,
+                            ),
+                            timeout=self._compression_timeout,
                         )
                         after_messages = self.get_messages()
                         window.context_messages = after_messages

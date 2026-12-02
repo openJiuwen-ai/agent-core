@@ -126,6 +126,13 @@ class ContextEngineConfig(BaseModel):
         Directory for context-debug records. When None, falls back to the
         ``OPENJIUWEN_CONTEXT_DEBUG_DIR`` env var, then to
         ``{workspace}/context/{session_id}_context/context_debug/``.
+
+    compression_timeout : float, optional, default 600.0
+        Timeout in seconds for a single context-processor operation
+        (compression / offload). When an operation exceeds this limit it is
+        aborted and reported as ``failed`` so the main loop can proceed
+        instead of hanging forever. ``None`` disables the timeout (legacy
+        behavior, not recommended).
     """
 
     max_context_message_num: Optional[int] = Field(default=None, gt=0)
@@ -150,3 +157,4 @@ class ContextEngineConfig(BaseModel):
     )
     enable_context_debug: bool = Field(default=False)
     context_debug_dir: Optional[str] = Field(default=None)
+    compression_timeout: Optional[float] = Field(default=600.0, gt=0)
