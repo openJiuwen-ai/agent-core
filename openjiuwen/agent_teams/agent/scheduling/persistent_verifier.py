@@ -7,23 +7,30 @@ Decouples multi-round peer verification and candidate arbitration from
 ``dispatch_mode == "scheduled"`` so ``autonomous`` and ``group_chat`` teams can
 run stateful read-only verifiers that:
 
-- Retain cross-round evaluation history without losing context between rounds.
+- Retain cross-round evaluation history and an authoritative internal round
+  counter so ``max_rounds`` cannot be bypassed by stale caller metadata.
 - Route structured rejection feedback directly back to the authoring teammate
   (``reject_rework``) without waking the coordinator until a candidate passes
   or ``max_rounds`` is exhausted.
-- Enforce a strict fail-closed eligibility gate (honest ``"unknown"`` results,
+- Enforce a strict fail-closed eligibility gate (``cleanup_passed`` and
+  ``target_unchanged`` default to ``False``; honest ``"unknown"`` results,
   failed cleanup, or mutated targets are never promoted to ``"pass"``).
 - Rank passing candidates deterministically (dynamic behavioral verification >
   static-only, minimal safe diff, preferred author tie-breaker, earliest seq).
-- Bound parallel candidate verification via an ``asyncio.Semaphore``.
+- Bound parallel candidate verification via an ``asyncio.Semaphore`` with
+  per-candidate exception isolation so one crashing verifier never drops
+  sibling results or leaves orphan tasks.
 """
 
 from __future__ import annotations
 
 import asyncio
 import inspect
-from dataclasses import dataclass, field
+import logging
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Literal, Sequence
+
+logger = logging.getLogger(__name__)
 
 CheckStatus = Literal["pass", "fail", "unknown"]
 DecisionVerdict = Literal["pass", "reject_rework", "escalate_exhausted"]
@@ -35,7 +42,7 @@ DEFAULT_MAX_SELECTED = 4
 
 @dataclass(frozen=True)
 class CandidateArtifact:
-    """Normalized verification outcome for one submitted candidate."""
+    """Immutable, hashable verification outcome for one submitted candidate."""
 
     candidate_id: str
     author: str
@@ -45,13 +52,13 @@ class CandidateArtifact:
     files_touched: int = 1
     business_status: CheckStatus = "unknown"
     security_status: CheckStatus = "unknown"
-    cleanup_passed: bool = True
-    target_unchanged: bool = True
+    cleanup_passed: bool = False
+    target_unchanged: bool = False
     dynamic_verified: bool = False
     guardrail_warning: bool = False
     failure_detail: str = ""
     seq: int = 0
-    metadata: dict[str, Any] = field(default_factory=dict)
+    metadata: tuple[tuple[str, Any], ...] = ()
 
     @property
     def is_eligible(self) -> bool:
@@ -70,8 +77,11 @@ class CandidateArtifact:
         if (
             self.business_status == "fail"
             or self.security_status == "fail"
-            or not self.cleanup_passed
-            or not self.target_unchanged
+            or (
+                self.business_status == "pass"
+                and self.security_status == "pass"
+                and (not self.cleanup_passed or not self.target_unchanged)
+            )
         ):
             return "fail"
         return "unknown"
@@ -95,6 +105,7 @@ class ArbitrationOutcome:
     ranked_passing: tuple[RankedCandidate, ...]
     rejected: tuple[CandidateArtifact, ...]
     total_evaluated: int
+    total_passing: int
 
     @property
     def winner(self) -> RankedCandidate | None:
@@ -211,6 +222,7 @@ class DeterministicCandidateArbitrator:
             ranked_passing=tuple(ranked[: self.max_selected]),
             rejected=tuple(rejected),
             total_evaluated=len(candidates),
+            total_passing=len(ranked),
         )
 
 
@@ -229,8 +241,13 @@ class PersistentVerifierLoop:
         self.coordinator_name = str(coordinator_name or "coordinator")
         self.max_concurrency = max(1, int(max_concurrency))
         self.arbitrator = arbitrator or DeterministicCandidateArbitrator()
+        self._round_index = 0
         self._history: list[CandidateArtifact] = []
         self._round_decisions: list[VerificationDecision] = []
+
+    @property
+    def current_round(self) -> int:
+        return self._round_index
 
     @property
     def history(self) -> tuple[CandidateArtifact, ...]:
@@ -241,6 +258,7 @@ class PersistentVerifierLoop:
         return tuple(self._round_decisions)
 
     def reset(self) -> None:
+        self._round_index = 0
         self._history.clear()
         self._round_decisions.clear()
 
@@ -262,19 +280,21 @@ class PersistentVerifierLoop:
         self,
         candidates: Sequence[CandidateArtifact],
     ) -> VerificationDecision:
-        """Arbitrate a round of verified candidates and decide next routing target."""
+        """Arbitrate a round of verified candidates using authoritative internal round count."""
+        self._round_index += 1
+        current_round = self._round_index
+
         if not candidates:
             decision = VerificationDecision(
                 verdict="escalate_exhausted",
                 next_recipient=self.coordinator_name,
-                round_index=len(self._round_decisions) + 1,
+                round_index=current_round,
                 feedback="No candidates submitted for verification.",
             )
             self._round_decisions.append(decision)
             return decision
 
         self._history.extend(candidates)
-        current_round = max(int(c.round_index) for c in candidates)
         arb = self.arbitrator.rank(candidates)
 
         if arb.winner is not None:
@@ -289,7 +309,7 @@ class PersistentVerifierLoop:
                 feedback=(
                     f"Selected winner '{arb.winner.candidate.candidate_id}' "
                     f"by {arb.winner.candidate.author} (score={arb.winner.score}) "
-                    f"from {len(arb.ranked_passing)} passing / {arb.total_evaluated} evaluated."
+                    f"from {arb.total_passing} passing / {arb.total_evaluated} evaluated."
                 ),
             )
             self._round_decisions.append(decision)
@@ -327,11 +347,18 @@ class PersistentVerifierLoop:
         submissions: Sequence[Any],
         verifier_fn: Callable[[Any], CandidateArtifact | Awaitable[CandidateArtifact]],
     ) -> VerificationDecision:
-        """Run ``verifier_fn`` concurrently with bounded ``max_concurrency`` and arbitrate."""
+        """Run ``verifier_fn`` concurrently with bounded ``max_concurrency`` and fault isolation.
+
+        If an individual ``verifier_fn`` raises an exception (e.g. sandbox timeout
+        or daemon disconnect), it is converted into a fail-closed ``unknown``
+        ``CandidateArtifact`` so healthy sibling candidates still finish and the
+        round always produces a durable ``VerificationDecision``.
+        """
         if not submissions:
             return self.evaluate_round(())
 
         semaphore = asyncio.Semaphore(self.max_concurrency)
+        next_round = self._round_index + 1
 
         async def _run_one(item: Any) -> CandidateArtifact:
             async with semaphore:
@@ -340,7 +367,53 @@ class PersistentVerifierLoop:
                     return await res
                 return res
 
-        evaluated = await asyncio.gather(*(_run_one(item) for item in submissions))
+        raw_results = await asyncio.gather(
+            *(_run_one(item) for item in submissions),
+            return_exceptions=True,
+        )
+
+        evaluated: list[CandidateArtifact] = []
+        for idx, (item, res) in enumerate(zip(submissions, raw_results), start=1):
+            if isinstance(res, CandidateArtifact):
+                evaluated.append(res)
+            elif isinstance(res, BaseException):
+                if isinstance(res, asyncio.CancelledError):
+                    raise res
+                logger.warning(
+                    "PersistentVerifierLoop verifier_fn failed on submission %d: %s",
+                    idx,
+                    res,
+                )
+                cid = str(getattr(item, "candidate_id", None) or f"submission-{idx}")
+                author = str(getattr(item, "author", None) or "unknown")
+                evaluated.append(
+                    CandidateArtifact(
+                        candidate_id=cid,
+                        author=author,
+                        round_index=next_round,
+                        diff_lines=0,
+                        business_status="unknown",
+                        security_status="unknown",
+                        cleanup_passed=False,
+                        target_unchanged=False,
+                        failure_detail=f"verifier_error: {type(res).__name__}: {res}",
+                    )
+                )
+            else:
+                evaluated.append(
+                    CandidateArtifact(
+                        candidate_id=f"submission-{idx}",
+                        author="unknown",
+                        round_index=next_round,
+                        diff_lines=0,
+                        business_status="unknown",
+                        security_status="unknown",
+                        cleanup_passed=False,
+                        target_unchanged=False,
+                        failure_detail=f"invalid_verifier_return: {type(res).__name__}",
+                    )
+                )
+
         return self.evaluate_round(evaluated)
 
 
