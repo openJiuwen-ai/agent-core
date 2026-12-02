@@ -3,12 +3,46 @@
 import typing
 from typing import Any, Optional, Type, Union, Dict, List, get_type_hints
 from copy import deepcopy
+from functools import lru_cache
 from jsonschema import validate as jsonschema_validate, ValidationError as JsonSchemaValidationError
+from jsonschema.validators import extend, validator_for
 from pydantic import BaseModel, create_model, Field, ConfigDict
 from pydantic.fields import FieldInfo
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import ValidationError, build_error
+
+
+@lru_cache
+def _normalized_input_validator(validator_class):
+    """Honor the binary and nullable types emitted by CallableSchemaExtractor."""
+    validate_type = validator_class.VALIDATORS["type"]
+
+    def validate_input_type(validator, expected, value, schema):
+        if value is None and schema.get("nullable") is True:
+            return
+        if expected == "string" and schema.get("format") == "binary" and isinstance(value, bytes):
+            return
+        yield from validate_type(validator, expected, value, schema)
+
+    # Python tools can supply tuples for array arguments. Array keywords such
+    # as items must see them too, including when the tuple occurs inside a union.
+    original_types = validator_class.TYPE_CHECKER
+    input_types = original_types.redefine(
+        "array", lambda _, value: isinstance(value, tuple) or original_types.is_type(value, "array")
+    )
+    return extend(validator_class, {"type": validate_input_type}, type_checker=input_types)
+
+
+def _enum_error(errors):
+    """Combinators report failing branch constraints in the error context."""
+    for error in errors:
+        if error.validator == "enum":
+            return error
+        nested = _enum_error(error.context)
+        if nested is not None:
+            return nested
+    return None
 
 
 class SchemaUtils:
@@ -43,6 +77,9 @@ class SchemaUtils:
         """
         try:
             new_data = SchemaUtils.remove_none_values(data) if skip_none_value else data
+
+            if isinstance(schema, dict) and not skip_validate:
+                return SchemaUtils._validate_dict_schema(new_data, schema, format_result=True)
 
             # First validate the data
             if not skip_validate:
@@ -124,21 +161,58 @@ class SchemaUtils:
         Raises:
             ValidationError: If data fails pydantic validation or jsonschema validation
         """
+        if isinstance(schema, dict):
+            SchemaUtils._validate_dict_schema(data, schema, format_result=False)
+            return
         try:
-            if isinstance(schema, dict):
-                try:
-                    # Try jsonschema validation first
-                    jsonschema_validate(data, schema)
-                except JsonSchemaValidationError:
-                    # If jsonschema fails, try pydantic validation
-                    model = SchemaUtils.get_schema_class(schema)
-                    model.model_validate(data)
-            else:
-                # Use pydantic validation directly
-                schema.model_validate(data)
+            schema.model_validate(data)
         except Exception as e:
-            # Wrap the exception in a custom business exception
             raise build_error(StatusCode.SCHEMA_VALIDATE_INVALID, cause=e, reason=str(e), data=data)
+
+    @staticmethod
+    def _validate_dict_schema(data: Any, schema: dict, *, format_result: bool) -> Any:
+        try:
+            try:
+                jsonschema_validate(data, schema)
+            except JsonSchemaValidationError:
+                # Preserve the existing opportunity to coerce values or fill defaults.
+                instance = SchemaUtils.get_schema_class(schema).model_validate(data)
+            else:
+                if not format_result:
+                    return
+                try:
+                    model = SchemaUtils.get_schema_class(schema)
+                    instance = model() if data is None else model.model_validate(deepcopy(data))
+                except Exception as e:
+                    raise build_error(StatusCode.SCHEMA_FORMAT_INVALID, cause=e, reason=str(e), data=data) from e
+
+            formatted = instance.model_dump(by_alias=True)
+            if schema.get("type", "object") == "object":
+                # Serialized aliases and explicit defaults are part of the input
+                # contract. Unset optional fields get a synthetic None during formatting.
+                properties = schema.get("properties", {})
+                supplied = instance.model_dump(by_alias=True, exclude_unset=True)
+                raw = data if isinstance(data, dict) else {}
+                extras = {key: value for key, value in raw.items() if key not in type(instance).model_fields}
+                candidate = {
+                    **extras,
+                    **{key: value for key, value in formatted.items() if "default" in properties.get(key, {})},
+                    **supplied,
+                }
+            else:
+                candidate = formatted["value"]
+
+            # Other validation failures can describe Python-native arguments accepted
+            # by the formatter. Only a remaining enum failure changes this fallback.
+            validator = _normalized_input_validator(validator_for(schema))(schema)
+            error = _enum_error(validator.iter_errors(candidate))
+            if error is not None:
+                raise error
+            return formatted
+        except ValidationError:
+            raise
+        except Exception as e:
+            raise build_error(StatusCode.SCHEMA_VALIDATE_INVALID, cause=e, reason=str(e), data=data) from e
 
     @staticmethod
     def get_schema_dict(schema: Type[BaseModel]) -> Optional[Dict[str, Any]]:
@@ -410,6 +484,9 @@ class SchemaUtils:
         if serialization_alias is not None:
             field_kwargs["serialization_alias"] = serialization_alias
 
+        if "enum" in schema:
+            field_kwargs["json_schema_extra"] = {"enum": schema["enum"]}
+
         # String-specific constraints
         if schema.get("type") == "string":
             if "minLength" in schema:
@@ -452,10 +529,6 @@ class SchemaUtils:
                 if isinstance(items_schema, dict):
                     items_type = SchemaUtils._convert_schema_to_type(items_schema)
                     field_kwargs["annotation"] = List[items_type]
-
-        # Enum support
-        if "enum" in schema:
-            field_kwargs["enum"] = schema["enum"]
 
         return Field(**field_kwargs)
 
