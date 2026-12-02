@@ -145,6 +145,7 @@ class VisionModelSpec(BaseModel):
     base_url: str = DEFAULT_OPENAI_BASE_URL
     model: str = DEFAULT_OPENAI_VISION_MODEL
     max_retries: int = 3
+    max_tokens: Optional[int] = None
 
     def build(self) -> VisionModelConfig:
         return VisionModelConfig(**self.model_dump())
