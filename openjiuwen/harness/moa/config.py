@@ -92,14 +92,14 @@ class MoAConfig:
 
     def __post_init__(self) -> None:
         builder = self.reference_context_builder
-        if builder is not None and (
-            not isinstance(getattr(builder, "cache_key", None), str) or not builder.cache_key.strip()
-            or not callable(getattr(builder, "build", None))
-        ):
-            raise build_error(
-                StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR,
-                error_msg="reference_context_builder requires build and a stable non-empty cache_key",
-            )
+        if builder is not None:
+            cache_key = getattr(builder, "cache_key", None)
+            valid_key = isinstance(cache_key, str) and bool(cache_key.strip())
+            if not valid_key or not callable(getattr(builder, "build", None)):
+                raise build_error(
+                    StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR,
+                    error_msg="reference_context_builder requires build and a stable non-empty cache_key",
+                )
         if not isinstance(self.persist_reference_proposals, bool):
             raise build_error(
                 StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR, error_msg="persist_reference_proposals must be a boolean",

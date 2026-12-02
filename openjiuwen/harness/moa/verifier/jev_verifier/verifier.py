@@ -60,8 +60,6 @@ async def decide_reference(
                 state=payload, questions={_QUESTION_KEY: build_jev_question()},
                 request_timeout=remaining,
             )
-    except asyncio.CancelledError:
-        raise
     except TimeoutError:
         reason = "jev_timeout"
     except Exception:

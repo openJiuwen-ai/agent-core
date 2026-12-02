@@ -37,8 +37,7 @@ def validate_positive_timeout(name: str, value: object) -> None:
 
 def validate_threshold(name: str, value: object) -> None:
     """Require a finite quality threshold without accepting boolean scores."""
-    if (
-        isinstance(value, bool) or not isinstance(value, (int, float))
-        or not 0 <= value <= 1 or not math.isfinite(value)
-    ):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise build_error(StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR, error_msg=f"{name} must be finite and in [0, 1]")
+    if not 0 <= value <= 1 or not math.isfinite(value):
         raise build_error(StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR, error_msg=f"{name} must be finite and in [0, 1]")

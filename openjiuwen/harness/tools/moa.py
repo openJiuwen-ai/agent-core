@@ -97,7 +97,7 @@ class ConsultReferenceModels(Tool):
             lines.append(f"Received {data['success_count']} non-empty reference proposal(s).")
         if stages:
             names = {"reference": "reference generation", "scoring": "proposal scoring"}
-            lines.append("Failed stage(s): " + ", ".join(names[stage] for stage in stages) + ".")
+            lines.append("Failed stage(s): " + ", ".join(names.get(stage, "unknown") for stage in stages) + ".")
         if outcome in ("no_candidates", "filtered_out"):
             lines.extend([
                 "This is a normal outcome. Continue the original task using the existing context.",

@@ -22,7 +22,9 @@ from openjiuwen.core.single_agent.rail.base import (
 from openjiuwen.harness.moa.config import MoAConfig
 from openjiuwen.harness.moa.consultation import prepare_reference
 from openjiuwen.harness.moa.delivery import deliver_history
-from openjiuwen.harness.moa.evidence import MESSAGE_ID, REFERENCE_METADATA, build_jev_state, freeze_history, reference_metadata
+from openjiuwen.harness.moa.evidence import (
+    MESSAGE_ID, REFERENCE_METADATA, build_jev_state, freeze_history, reference_metadata,
+)
 from openjiuwen.harness.moa.proposal import ProposalModel
 from openjiuwen.harness.moa.skill_mount import ConsultationSkillMount
 from openjiuwen.harness.moa.state import (
@@ -128,7 +130,10 @@ class MoARail(DeepAgentRail):
             run_context = getattr(ctx.inputs, "run_context", None)
             raw_query = (getattr(run_context, "extra", None) or {}).get("raw_query")
             query = getattr(ctx.inputs, "query", "")
-            state.proposals.user_input = raw_query if isinstance(raw_query, str) else query if isinstance(query, str) else ""
+            if isinstance(raw_query, str):
+                state.proposals.user_input = raw_query
+            else:
+                state.proposals.user_input = query if isinstance(query, str) else ""
         ctx.extra["_moa_state"] = state
         ctx.extra["_moa_token"] = active_moa.set(state)
         session_id = self._session_id(ctx)
@@ -194,13 +199,12 @@ class MoARail(DeepAgentRail):
         if state.proposals.input_message_id is None:
             for message in ctx.context.get_messages():
                 message_id = message.metadata.get(MESSAGE_ID)
-                if (
-                    message.role == "user" and message_id
-                    and message_id not in state.proposals.previous_message_ids
-                    and not message.metadata.get(REFERENCE_METADATA)
-                ):
-                    state.proposals.input_message_id = message_id
-                    break
+                if message.role != "user" or not message_id:
+                    continue
+                if message_id in state.proposals.previous_message_ids or message.metadata.get(REFERENCE_METADATA):
+                    continue
+                state.proposals.input_message_id = message_id
+                break
         # The callback context and ModelCallInputs are reused across @rail
         # retries. A response from an earlier attempt is not this attempt's
         # success signal.
@@ -315,10 +319,9 @@ class MoARail(DeepAgentRail):
         current_key = state.active_key
         if self._config.mode == "jev_routed":
             config = self._config.jev
-            if (
-                config is not None and current_key is not None and state.completed_turns % config.interval == 0
-                and (epoch, current_key) not in state.active_consultations
-            ):
+            if config is None or current_key is None:
+                return
+            if state.completed_turns % config.interval == 0 and (epoch, current_key) not in state.active_consultations:
                 get_messages = getattr(ctx.context, "get_messages", None)
                 messages = list(get_messages()) if callable(get_messages) else []
                 await self._route_jev(ctx, state, messages, (current_key[0], current_key[1] + 1))

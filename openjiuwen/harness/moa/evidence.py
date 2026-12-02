@@ -27,27 +27,32 @@ def reference_metadata(delivery_id: str) -> dict[str, Any]:
     }
 
 
-def text_content(content: str | list[str | dict]) -> str:
+def text_content(content: str | list[str | dict] | None) -> str:
     """Extract visible text, omitting media and reasoning blocks."""
+    if content is None:
+        return ""
     if isinstance(content, str):
         return content
-    return "\n".join(
-        part if isinstance(part, str) else part["text"]
-        for part in content
-        if isinstance(part, str) or (
-            isinstance(part, dict) and part.get("type", "text") == "text" and isinstance(part.get("text"), str)
-        )
-    )
+    parts = []
+    for part in content:
+        if isinstance(part, str):
+            parts.append(part)
+        elif isinstance(part, dict) and part.get("type", "text") == "text":
+            value = part.get("text")
+            if isinstance(value, str):
+                parts.append(value)
+    return "\n".join(parts)
 
 
 def freeze_history(
     messages: list[BaseMessage], store: ProposalStore | None = None, *, keep_non_text: bool = False,
 ) -> list[BaseMessage]:
     """Copy eligible history once, removing earlier reference results and calls."""
-    consultation_ids = {
-        call.id for message in messages for call in (getattr(message, "tool_calls", None) or [])
-        if call.name == CONSULT_TOOL
-    }
+    consultation_ids = set()
+    for message in messages:
+        for call in getattr(message, "tool_calls", None) or []:
+            if call.name == CONSULT_TOOL:
+                consultation_ids.add(call.id)
     frozen = []
     for message in messages:
         if message.role not in ("user", "assistant", "tool"):
@@ -64,12 +69,11 @@ def freeze_history(
         calls = getattr(detached, "tool_calls", None)
         if calls:
             detached.tool_calls = [call for call in calls if call.name != CONSULT_TOOL]
-        if (
-            detached.role != "tool" and not getattr(detached, "tool_calls", None)
-            and not text_content(detached.content).strip()
-            and not (keep_non_text and detached.content)
-        ):
-            continue
+        if detached.role != "tool" and not getattr(detached, "tool_calls", None):
+            has_text = bool(text_content(detached.content).strip())
+            has_media = keep_non_text and bool(detached.content)
+            if not has_text and not has_media:
+                continue
         frozen.append(detached)
     return frozen
 
@@ -82,10 +86,11 @@ def build_jev_state(
         message for message in freeze_history(messages)
         if input_message_id is None or message.metadata.get(MESSAGE_ID) != input_message_id
     ]
-    tool_names = {
-        call.id: call.name for message in eligible for call in (getattr(message, "tool_calls", None) or [])
-        if call.id is not None
-    }
+    tool_names = {}
+    for message in eligible:
+        for call in getattr(message, "tool_calls", None) or []:
+            if call.id is not None:
+                tool_names[call.id] = call.name
     transcript = []
     for message in eligible[-recent_messages:]:
         item: dict[str, Any] = {"role": message.role, "content": redact(text_content(message.content))}

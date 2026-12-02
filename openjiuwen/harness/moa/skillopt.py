@@ -62,13 +62,12 @@ def _skill_identity(text: str) -> str:
     except Exception as exc:
         raise ValueError("Invalid consultation skill frontmatter") from exc
     metadata = parsed[0] if parsed else None
-    if (
-        not isinstance(metadata, dict)
-        or metadata.get("name") != CONSULT_SKILL_NAME
-        or not isinstance(metadata.get("description"), str)
-        or not metadata["description"].strip()
-        or len(list(_EDITABLE.finditer(text))) != 3
-    ):
+    if not isinstance(metadata, dict) or metadata.get("name") != CONSULT_SKILL_NAME:
+        raise ValueError("Invalid consultation skill template")
+    description = metadata.get("description")
+    if not isinstance(description, str) or not description.strip():
+        raise ValueError("Invalid consultation skill template")
+    if len(list(_EDITABLE.finditer(text))) != 3:
         raise ValueError("Invalid consultation skill template")
     return _EDITABLE.sub("<editable>", text)
 
@@ -89,8 +88,9 @@ class PolicyEdit:
         return edit
 
     def validate(self) -> None:
-        if (not isinstance(self.rule, str) or self.rule not in _RULES
-                or not isinstance(self.action, str) or self.action not in _ACTIONS):
+        if not isinstance(self.rule, str) or self.rule not in _RULES:
+            raise ValueError("Unknown consultation rule or action")
+        if not isinstance(self.action, str) or self.action not in _ACTIONS:
             raise ValueError("Unknown consultation rule or action")
 
 
@@ -236,10 +236,9 @@ async def optimize_consultation_skill(base: str, records: tuple[str, ...], model
                 await session.checkpointer().release(card.id)
 
     output = result.get("output")
-    if (
-        not tool.fully_read or not isinstance(output, str)
-        or result.get("result_type") == "error" or result.get("truncated_by_max_iterations")
-    ):
+    if not tool.fully_read or not isinstance(output, str):
+        return None
+    if result.get("result_type") == "error" or result.get("truncated_by_max_iterations"):
         return None
     try:
         if len(output.encode("utf-8")) > _MAX_OUTPUT_BYTES:

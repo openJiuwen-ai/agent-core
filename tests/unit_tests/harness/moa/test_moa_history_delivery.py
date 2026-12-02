@@ -14,9 +14,10 @@ from openjiuwen.core.foundation.llm import AssistantMessage, UserMessage
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
 from openjiuwen.core.session.agent import Session
 from openjiuwen.harness.moa import JevConfig, MoAConfig
+from openjiuwen.harness.moa.consultation import prepare_reference
 from openjiuwen.harness.moa.proposal import ProposalModel
 from openjiuwen.harness.moa.delivery import deliver_history
-from openjiuwen.harness.moa.evidence import REFERENCE_METADATA, build_jev_state
+from openjiuwen.harness.moa.evidence import MESSAGE_ID, REFERENCE_METADATA, build_jev_state, text_content
 from openjiuwen.harness.moa.state import MoAState, ProposalBatch, ProposalSource, ProposalStore, active_moa
 from openjiuwen.harness.rails.moa_rail import MoARail
 from tests.unit_tests.harness.moa.helpers import Echo, agent, consult_call, model, primary
@@ -108,6 +109,91 @@ async def test_empty_automatic_batch_never_adds_a_temporary_message():
     finally:
         active_moa.reset(token)
     assert main.invoke.await_args.kwargs["messages"] == messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persist", [True, False])
+@pytest.mark.parametrize("delivery", ["automatic", "tool"])
+async def test_clear_retires_pending_advice_at_next_decision_and_preserves_history(persist, delivery):
+    client = _scoring_client()
+    client.system_one.side_effect = [_scores({"reference-1": 0.9}), _scores({"reference-1": 0.1})]
+    reference = _reference()
+    reference.invoke.side_effect = [
+        AssistantMessage(content="pending advice"),
+        AssistantMessage(content="rejected advice"),
+    ]
+    origin = (object(), 1)
+    target = (origin[0], 2)
+    previous = ProposalBatch((ProposalSource(1, "previous accepted advice"),), origin)
+    store = ProposalStore(active=previous)
+    state = MoAState(
+        active_key=origin, problem="task", proposals=store, persist_reference_proposals=persist,
+    )
+    history = [UserMessage(content="already saved history")]
+    before = [message.model_dump() for message in history]
+    context = SimpleNamespace(get_messages=lambda: history, add_messages=AsyncMock())
+    config = MoAConfig(
+        reference_models=(reference,), mode="jev_routed", jev=JevConfig(client=client),
+        persist_reference_proposals=persist,
+    )
+
+    accepted = await prepare_reference(config, state, history, target)
+    assert accepted.sources
+    assert store.ready.sources[0].text == "pending advice"
+    cleared = await prepare_reference(config, state, history, target, delivery=delivery)
+    assert cleared.action == "clear"
+    assert store.ready is not None and not store.ready.sources
+    store.activate(origin)
+    assert store.active is previous
+    store.activate(target)
+    assert store.active is store.ready is None
+    await deliver_history(state, context)
+
+    context.add_messages.assert_not_awaited()
+    assert [message.model_dump() for message in history] == before
+
+
+@pytest.mark.parametrize("content, expected", [
+    (None, ""),
+    ("plain text", "plain text"),
+    (["first", {"type": "text", "text": "second"}, {"type": "thinking", "text": "hidden"},
+      {"type": "text", "text": None}], "first\nsecond"),
+])
+def test_text_content_accepts_empty_legacy_content_and_keeps_visible_parts(content, expected):
+    assert text_content(content) == expected
+
+
+@pytest.mark.asyncio
+async def test_original_input_binding_keeps_later_steering_in_scoring_evidence():
+    from openjiuwen.core.single_agent.rail.base import ModelCallInputs
+
+    messages = [
+        UserMessage(content="original task", metadata={MESSAGE_ID: "original"}),
+        UserMessage(content="later steering input", metadata={MESSAGE_ID: "steering"}),
+    ]
+    state = MoAState(
+        proposals=ProposalStore(user_input="original task"), persist_reference_proposals=True,
+    )
+    main = model()
+    owner = SimpleNamespace(get_llm=lambda: main, set_llm=lambda value: None)
+    ctx = SimpleNamespace(
+        extra={}, agent=owner, context=SimpleNamespace(get_messages=lambda: messages),
+        inputs=ModelCallInputs(messages=messages, react_iteration=1),
+    )
+    rail = MoARail(_config(_scoring_client()))
+    rail._validate_skill_callback = AsyncMock()
+    token = active_moa.set(state)
+    try:
+        await rail.before_model_call(ctx)
+    finally:
+        active_moa.reset(token)
+
+    evidence = build_jev_state(
+        messages, 5, state.proposals.user_input, input_message_id=state.proposals.input_message_id,
+    )
+    assert state.proposals.input_message_id == "original"
+    assert evidence["user_input"] == "original task"
+    assert evidence["recent_messages"] == [{"role": "user", "content": "later steering input"}]
 
 
 @pytest.mark.asyncio

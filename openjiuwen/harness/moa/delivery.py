@@ -17,7 +17,9 @@ async def deliver_history(state: MoAState, context: Any) -> None:
     store = state.proposals
     batch = store.active
     epoch = store.epoch
-    if not state.persist_reference_proposals or batch is None or not batch.sources or not state.accepts_result(epoch):
+    if not state.persist_reference_proposals or not state.accepts_result(epoch):
+        return
+    if batch is None or not batch.sources:
         return
     if batch.delivery_id in store.delivered:
         return

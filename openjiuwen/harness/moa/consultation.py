@@ -50,7 +50,9 @@ async def consult(
     policy_key: str = "legacy-reference-v1",
 ) -> ReferenceGeneration:
     """Generate every independent candidate before allocating the batch budget."""
-    request = _legacy_request(messages, snapshot.question if snapshot is not None else None) if config.reference_context_builder is None else []
+    request = []
+    if config.reference_context_builder is None:
+        request = _legacy_request(messages, snapshot.question if snapshot is not None else None)
     store = state.proposals if state is not None else None
 
     async def ask(index: int, model: Any) -> str:
@@ -71,8 +73,6 @@ async def consult(
                     raise ReferenceContextError("context_epoch_expired", metadata)
                 model_request = deepcopy(model_request)
                 info = _context_info(local, metadata, policy_key)
-            except asyncio.CancelledError:
-                raise
             except ReferenceContextError as error:
                 try:
                     info = _context_info(local, error.metadata, policy_key)
@@ -181,8 +181,6 @@ async def prepare_reference(
     if config.jev is not None and sources:
         try:
             scored = await score_proposals(config.jev, state, evidence, sources, epoch=epoch)
-        except asyncio.CancelledError:
-            raise
         except Exception:
             scoring_failure_count = len(sources)
             sources, action = (), "retain"
@@ -206,14 +204,16 @@ async def prepare_reference(
     store.accepted_ticket = ticket
     if delivery == "tool" and cache_key is not None:
         state.consultation_results[cache_key] = result
-    if target is not None and action != "retain" and not (delivery == "tool" and config.persist_reference_proposals):
-        if result.sources or not config.persist_reference_proposals:
-            batch = ProposalBatch(
-                sources=result.sources, target=target, origin=origin, delivery_id=result.delivery_id,
-            )
-            if target == origin:
-                store.active = batch if batch.sources else None
-                store.ready = None
-            else:
-                store.ready = batch
+    if target is None or action == "retain":
+        return result
+    if delivery == "tool" and config.persist_reference_proposals and action == "replace":
+        return result
+    batch = ProposalBatch(
+        sources=result.sources, target=target, origin=origin, delivery_id=result.delivery_id,
+    )
+    if target == origin:
+        store.active = batch if batch.sources else None
+        store.ready = None
+    else:
+        store.ready = batch
     return result

@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import hashlib
+import logging
 import math
 import re
 from types import MappingProxyType
@@ -16,6 +17,8 @@ from typing import Any, Literal, Protocol
 from openjiuwen.core.common.logging import agent_logger
 from openjiuwen.core.common.logging.events import EventStatus
 from openjiuwen.core.foundation.llm.schema.message import BaseMessage
+
+_logger = logging.getLogger(__name__)
 
 _COUNT_FIELDS = frozenset({
     "context_window", "output_reserve", "input_budget", "input_count_before", "input_count_after",
@@ -109,7 +112,9 @@ def _safe_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
                 valid = False
             if not valid:
                 raise ReferenceContextError("invalid_context_metadata")
-            if name != "input_budget" and value < 0 or name in {"context_window", "output_reserve"} and value == 0:
+            if name != "input_budget" and value < 0:
+                raise ReferenceContextError("invalid_context_metadata")
+            if name in {"context_window", "output_reserve"} and value == 0:
                 raise ReferenceContextError("invalid_context_metadata")
             safe[name] = value
         elif name in _FLAG_FIELDS:
@@ -146,8 +151,8 @@ def _record_context(info: Mapping[str, Any], reason: str | None = None) -> None:
             "MoA reference context", event_type="moa_reference_context",
             status=EventStatus.FAILURE if reason else EventStatus.SUCCESS, metadata=metadata,
         )
-    except Exception:
-        pass
+    except Exception as error:
+        _logger.debug("MoA reference context observation failed: error_type=%s", type(error).__name__)
 
 
 def _validate_result(result: Any) -> tuple[list[BaseMessage], dict[str, Any]]:

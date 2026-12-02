@@ -54,6 +54,31 @@ class _Builder:
 
 
 @pytest.mark.asyncio
+async def test_failed_observation_keeps_reference_available_without_logging_private_error(monkeypatch, caplog):
+    from openjiuwen.harness.moa import context
+
+    info = context.agent_logger.info
+
+    def observe(*args, **kwargs):
+        if kwargs.get("event_type") == "moa_reference_context":
+            raise RuntimeError("private observation payload")
+        return info(*args, **kwargs)
+
+    monkeypatch.setattr(context.agent_logger, "info", observe)
+    reference = _reference()
+    state = _state()
+    target = (state.active_key[0], 2)
+    config = MoAConfig(reference_models=(reference,), reference_context_builder=_Builder())
+    with caplog.at_level(logging.DEBUG, logger=context.__name__):
+        result = await prepare_reference(config, state, [], target)
+
+    assert result.sources[0].text == "advice-reference"
+    reference.invoke.assert_awaited_once()
+    assert "error_type=RuntimeError" in caplog.text
+    assert "private observation payload" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_default_builder_keeps_legacy_request_and_output_limits():
     reference = _reference()
     reference.invoke.return_value = AssistantMessage(content="a" * 13000)

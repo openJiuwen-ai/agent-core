@@ -165,8 +165,13 @@ class Model:
         )
 
         if reference_stream_contract is not None:
-            if not isinstance(reference_stream_contract, ReferenceStreamContract) or not self.supports_reference_streaming():
-                raise build_error(StatusCode.MODEL_CALL_FAILED, error_msg="Reference streaming is unsupported by this client")
+            if (
+                not isinstance(reference_stream_contract, ReferenceStreamContract)
+                or not self.supports_reference_streaming()
+            ):
+                raise build_error(
+                    StatusCode.MODEL_CALL_FAILED, error_msg="Reference streaming is unsupported by this client",
+                )
         stamp_context_compression_model_kwargs(kwargs)
 
         # Identify this request for the whole callback chain (input event,

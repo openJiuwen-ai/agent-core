@@ -87,11 +87,9 @@ class ReferenceStreamContract:
 
     def __post_init__(self) -> None:
         value = self.cleanup_timeout
-        if (
-            isinstance(value, bool) or not isinstance(value, (int, float))
-            or not 0 < value <= 5 or not math.isfinite(value)
-            or self.observer is not None and not callable(self.observer)
-        ):
+        if not _valid_wait_number(value) or value > 5:
+            raise build_error(StatusCode.MODEL_CALL_FAILED, error_msg="Invalid reference stream contract")
+        if self.observer is not None and not callable(self.observer):
             raise build_error(StatusCode.MODEL_CALL_FAILED, error_msg="Invalid reference stream contract")
         for timeout in (self.first_output_timeout, self.idle_timeout):
             if timeout is None:
@@ -110,10 +108,9 @@ class ReferenceStreamTimeoutError(FrameworkError):
     def __init__(
         self, kind: Literal["first_output", "idle"], *, budget_seconds: float, waited_seconds: float,
     ) -> None:
-        if (
-            not isinstance(kind, str) or kind not in {"first_output", "idle"} or not _valid_wait_number(budget_seconds)
-            or not _valid_wait_number(waited_seconds, allow_zero=True)
-        ):
+        if not isinstance(kind, str) or kind not in {"first_output", "idle"}:
+            raise build_error(StatusCode.MODEL_CALL_FAILED, error_msg="Invalid reference stream watchdog kind")
+        if not _valid_wait_number(budget_seconds) or not _valid_wait_number(waited_seconds, allow_zero=True):
             raise build_error(StatusCode.MODEL_CALL_FAILED, error_msg="Invalid reference stream watchdog kind")
         self.kind = kind
         self.budget_seconds = budget_seconds

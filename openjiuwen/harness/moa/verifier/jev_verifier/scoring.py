@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from openjiuwen.core.common.logging import agent_logger
 from openjiuwen.core.foundation.llm.system_one import ScoreAnswer, SystemOneResponse
 from openjiuwen.harness.moa.config import JevConfig
 from openjiuwen.harness.moa.state import MoAState, ProposalSource
@@ -26,10 +27,9 @@ def decode_quality(answer: Any) -> float:
     if not isinstance(answer, ScoreAnswer):
         raise ValueError("invalid_score_answer")
     probabilities = answer.probabilities
-    if (
-        not isinstance(probabilities, dict) or set(probabilities) != {"0", "1", "2"}
-        or not isinstance(answer.legend, dict) or set(answer.legend) != {"0", "1", "2"}
-    ):
+    if not isinstance(probabilities, dict) or set(probabilities) != {"0", "1", "2"}:
+        raise ValueError("invalid_score_levels")
+    if not isinstance(answer.legend, dict) or set(answer.legend) != {"0", "1", "2"}:
         raise ValueError("invalid_score_levels")
     for value, maximum in [(answer.score, 2), (answer.confidence, 1), *[(p, 1) for p in probabilities.values()]]:
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= maximum:
@@ -56,6 +56,10 @@ class ScoredProposals:
 
 def proposal_request(config: JevConfig, evidence: dict[str, Any], sources: list[ProposalSource]) -> dict[str, Any]:
     """Build the same complete JSON shape sent by the System One client."""
+    questions = {}
+    for source in sources:
+        key = f"reference-{source.index}"
+        questions[key] = build_proposal_question(key).model_dump(exclude_none=True)
     state = {
         "user_input": evidence["user_input"],
         "recent_messages": evidence["recent_messages"],
@@ -66,10 +70,7 @@ def proposal_request(config: JevConfig, evidence: dict[str, Any], sources: list[
     return {
         "model": config.client.model_name,
         "state": state,
-        "questions": {
-            f"reference-{source.index}": build_proposal_question(f"reference-{source.index}").model_dump(exclude_none=True)
-            for source in sources
-        },
+        "questions": questions,
     }
 
 
@@ -109,14 +110,16 @@ async def score_proposals(
             request = proposal_request(config, evidence, batch)
             questions = {key: build_proposal_question(key) for key in request["questions"]}
             state.proposal_score_calls += 1
+            response = None
             try:
                 response = await config.client.system_one(
                     state=request["state"], questions=questions, request_timeout=remaining,
                 )
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                return
+            except Exception as error:
+                agent_logger.warning(
+                    "MoA proposal scoring failed: invoke=%s error_type=%s",
+                    state.invoke_id, type(error).__name__,
+                )
             if not state.accepts_result(epoch) or not isinstance(response, SystemOneResponse):
                 return
             for source in batch:
