@@ -73,11 +73,23 @@ class GroupConversationLog:
         """Absolute path to the session history, one JSON message per line."""
         root = self.path
         target = root / "history.jsonl"
-        if target.is_symlink():
+        if root.is_symlink() or target.is_symlink():
             raise ValueError("Conversation history file must not follow symlinks or escape its directory")
+        # Also reject symlinked intermediate components between workspace root and session dir
+        workspace_root = self._workspace()
+        curr = root
+        while curr != workspace_root and curr != curr.parent:
+            if curr.is_symlink():
+                raise ValueError("Conversation history file must not follow symlinks or escape its directory")
+            curr = curr.parent
+        resolved_workspace = Path(os.path.normcase(str(workspace_root.resolve())))
         resolved_root = Path(os.path.normcase(str(root.resolve())))
         resolved_target = Path(os.path.normcase(str(target.resolve())))
-        if resolved_target.parent != resolved_root or resolved_target.name != "history.jsonl":
+        if (
+            not resolved_root.is_relative_to(resolved_workspace)
+            or resolved_target.parent != resolved_root
+            or resolved_target.name != "history.jsonl"
+        ):
             raise ValueError("Conversation history file must not follow symlinks or escape its directory")
         return target
 

@@ -74,10 +74,11 @@ class _P2PLayer:
     ) -> None:
         if self._running:
             return
+        if self._config.direct_addr:
+            _validate_endpoint_for_platform(self._config.direct_addr)
         self._ctx = ctx
         self._router = ctx.socket(zmq.ROUTER)
         if self._config.direct_addr:
-            _validate_endpoint_for_platform(self._config.direct_addr)
             self._router.bind(self._config.direct_addr)
         self._router_task = asyncio.create_task(
             self._recv_loop(),

@@ -17,8 +17,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
-import subprocess
-from typing import Any, cast
+from typing import cast
 
 from openjiuwen.agent_teams.external.cli_agent.transport.base import ProcessLike
 from openjiuwen.core.common.exception.codes import StatusCode
@@ -51,14 +50,11 @@ class LocalTransport:
                 not expose stdin/stdout pipes.
         """
         launch_argv = list(argv)
-        extra_kwargs: dict[str, Any] = {}
-        if os.name == "nt":
-            if launch_argv:
-                search_path = (env.get("PATH") if env else None) or os.environ.get("PATH")
-                resolved = shutil.which(launch_argv[0], path=search_path)
-                if resolved:
-                    launch_argv[0] = resolved
-            extra_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        if os.name == "nt" and launch_argv:
+            search_path = (env.get("PATH") if env else None) or os.environ.get("PATH")
+            resolved = shutil.which(launch_argv[0], path=search_path)
+            if resolved:
+                launch_argv[0] = resolved
 
         process = await asyncio.create_subprocess_exec(
             *launch_argv,
@@ -67,7 +63,6 @@ class LocalTransport:
             stderr=asyncio.subprocess.PIPE,
             env=env,
             cwd=cwd,
-            **extra_kwargs,
         )
         if process.stdin is None or process.stdout is None:
             raise_error(

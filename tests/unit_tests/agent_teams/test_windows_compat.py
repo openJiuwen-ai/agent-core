@@ -5,36 +5,42 @@
 from __future__ import annotations
 
 import asyncio
-import os
-import subprocess
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from openjiuwen.agent_teams.external.cli_agent.transport.local import LocalTransport
 from openjiuwen.agent_teams.group_chat.conversation import GroupConversationLog
-from openjiuwen.agent_teams.messager.pyzmq_backend import _validate_endpoint_for_platform
+from openjiuwen.agent_teams.messager.base import MessagerTransportConfig
+from openjiuwen.agent_teams.messager.pyzmq_backend import (
+    _P2PLayer,
+    _validate_endpoint_for_platform,
+)
 from openjiuwen.agent_teams.paths import reset_task_openjiuwen_home, set_task_openjiuwen_home
 
 pytestmark = pytest.mark.level0
 
 
 class TestGroupConversationHistoryPath:
-    def test_normal_path_passes_even_with_case_difference(self, tmp_path, monkeypatch):
+    def test_normal_path_passes_with_cross_platform_case_folding(self, tmp_path, monkeypatch):
         home = set_task_openjiuwen_home(tmp_path)
         try:
             log = GroupConversationLog("alpha", "sess-1", workspace_path=tmp_path)
             log.path.mkdir(parents=True, exist_ok=True)
             assert log.history_path == log.path / "history.jsonl"
 
-            # Simulate drive/path case difference between un-resolved and resolved path
+            # Exercise case-insensitive normcase folding on ALL OSes (including Linux CI)
+            monkeypatch.setattr(
+                "openjiuwen.agent_teams.group_chat.conversation.os.path.normcase",
+                lambda s: s.lower(),
+            )
             orig_resolve = Path.resolve
 
             def _case_variant_resolve(self: Path, strict: bool = False) -> Path:
                 res = orig_resolve(self, strict=strict)
-                return Path(str(res).swapcase()) if os.name == "nt" else res
+                return Path(str(res).swapcase()) if self.name == "history.jsonl" else res
 
             monkeypatch.setattr(Path, "resolve", _case_variant_resolve)
             assert log.history_path.name == "history.jsonl"
@@ -50,6 +56,22 @@ class TestGroupConversationHistoryPath:
                 Path,
                 "is_symlink",
                 lambda self: self.name == "history.jsonl",
+            )
+            with pytest.raises(ValueError, match="symlinks or escape"):
+                _ = log.history_path
+        finally:
+            reset_task_openjiuwen_home(home)
+
+    def test_rejects_symlink_session_directory(self, tmp_path, monkeypatch):
+        home = set_task_openjiuwen_home(tmp_path)
+        try:
+            log = GroupConversationLog("alpha", "sess-ancestor", workspace_path=tmp_path)
+            log.path.mkdir(parents=True, exist_ok=True)
+            session_dir = log.path
+            monkeypatch.setattr(
+                Path,
+                "is_symlink",
+                lambda self: self == session_dir,
             )
             with pytest.raises(ValueError, match="symlinks or escape"):
                 _ = log.history_path
@@ -77,7 +99,7 @@ class TestGroupConversationHistoryPath:
 
 
 class TestLocalTransportWindowsCompat:
-    def test_windows_resolves_cmd_shim_and_sets_process_group(self, monkeypatch):
+    def test_windows_resolves_cmd_shim(self, monkeypatch):
         monkeypatch.setattr("openjiuwen.agent_teams.external.cli_agent.transport.local.os.name", "nt")
         fake_proc = SimpleNamespace(stdin=object(), stdout=object(), stderr=object())
         create_mock = AsyncMock(return_value=fake_proc)
@@ -107,13 +129,10 @@ class TestLocalTransportWindowsCompat:
 
         assert proc is fake_proc
         assert which_mock_calls == [("codex", r"C:\npm")]
-        called_args = create_mock.call_args.args
-        called_kwargs = create_mock.call_args.kwargs
-        assert called_args == (r"C:\npm\codex.cmd", "--version")
-        expected_flag = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-        assert called_kwargs["creationflags"] == expected_flag
+        assert create_mock.call_args.args == (r"C:\npm\codex.cmd", "--version")
+        assert "creationflags" not in create_mock.call_args.kwargs
 
-    def test_posix_leaves_argv_and_kwargs_unchanged(self, monkeypatch):
+    def test_posix_leaves_argv_unchanged(self, monkeypatch):
         monkeypatch.setattr("openjiuwen.agent_teams.external.cli_agent.transport.local.os.name", "posix")
         fake_proc = SimpleNamespace(stdin=object(), stdout=object(), stderr=object())
         create_mock = AsyncMock(return_value=fake_proc)
@@ -126,7 +145,6 @@ class TestLocalTransportWindowsCompat:
 
         assert proc is fake_proc
         assert create_mock.call_args.args == ("codex", "--version")
-        assert "creationflags" not in create_mock.call_args.kwargs
 
 
 class TestPyZmqWindowsEndpointValidation:
@@ -136,8 +154,21 @@ class TestPyZmqWindowsEndpointValidation:
             _validate_endpoint_for_platform("ipc:///tmp/openjiuwen.ipc")
         with pytest.raises(ValueError, match="not supported on Windows"):
             _validate_endpoint_for_platform("IPC:///tmp/UPPER.ipc")
-        # tcp:// must succeed
         _validate_endpoint_for_platform("tcp://127.0.0.1:5555")
+
+    def test_p2p_start_rejects_ipc_before_allocating_socket(self, monkeypatch):
+        monkeypatch.setattr("openjiuwen.agent_teams.messager.pyzmq_backend.sys.platform", "win32")
+        cfg = MessagerTransportConfig(
+            backend="pyzmq",
+            team_name="alpha",
+            node_id="n1",
+            direct_addr="ipc:///tmp/openjiuwen.ipc",
+        )
+        fake_ctx = MagicMock()
+        layer = _P2PLayer(cfg)
+        with pytest.raises(ValueError, match="not supported on Windows"):
+            asyncio.run(layer.start(fake_ctx))
+        fake_ctx.socket.assert_not_called()
 
     def test_linux_allows_ipc_and_tcp(self, monkeypatch):
         monkeypatch.setattr("openjiuwen.agent_teams.messager.pyzmq_backend.sys.platform", "linux")
