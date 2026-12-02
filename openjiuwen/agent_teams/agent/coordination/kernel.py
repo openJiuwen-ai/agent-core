@@ -412,9 +412,6 @@ class CoordinationKernel:
         memory_manager = host.resources.memory_manager
         if memory_manager:
             await memory_manager.extract_after_round()
-        from openjiuwen.agent_teams.memory.jiuwen import drain_jiuwen_team_memory
-
-        await drain_jiuwen_team_memory(host)
         if host.role == TeamRole.LEADER:
             await host.spawn_manager.cancel_approval_recovery_tasks()
             paused_teammates = tuple(host.spawn_manager.spawned_handles)
@@ -639,10 +636,6 @@ class CoordinationKernel:
         memory_manager = host.resources.memory_manager
         if memory_manager and self._lifecycle_state == "running":
             await memory_manager.extract_after_round()
-        if self._lifecycle_state == "running":
-            from openjiuwen.agent_teams.memory.jiuwen import drain_jiuwen_team_memory
-
-            await drain_jiuwen_team_memory(host)
         if host.role == TeamRole.LEADER:
             await host.spawn_manager.cancel_approval_recovery_tasks()
             # Mirror of the pause path: mark every spawned teammate so the

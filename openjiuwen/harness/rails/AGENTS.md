@@ -227,3 +227,12 @@ skill 的真实名字拼出可用的那条调用。
 `memory/jiuwen_memory_coding_rail.py` 只依赖 MemoryProvider，不直接构造内核。共享实例的工具、提示词、召回缓存必须按 Agent 保存，并识别内层 ReActAgent 的模型回调。最后使用者退出后排空写入再关闭；uninit 不在运行中的事件循环里同步等 Future。宿主整体替换时等待 aclose。Coding 工具注册失败撤回本 owner 的部分注册；单项清理失败不得阻断其余清理及 Provider 关闭。跨 Rail 的上下文解析使用 JiuwenMemoryRail 公共辅助入口，接口契约见 S_04。
 
 Work 与 Coding 的交互轮次聚合统一复用 `memory/memory_turn.py`。Coding 每个挂载 Agent 独立持有缓冲，再按实际 Session 隔离；工具回调必须经内层 ReAct 找回所属 Agent。中断只暂存，正常结束才交给各自写入链路，异常或取消清理；卸载一个 Agent 不得清空其他 Agent 的未完成轮次。
+
+
+## Team 记忆后台清理
+
+JiuwenTeamMemoryRail.close_in_background 幂等退役并托管旧 Rail，拒绝新提交与重新挂载；
+进程级集合持有清理任务直到结束并观察异常。已有写入按原顺序完成或失败，再关闭 Provider。
+close_in_background 返回 None，不向调用方暴露可取消的清理 Task。
+团队收尾和重建不得等待该清理；需要明确等待时使用 aclose，等待者取消或超时不取消后台清理。
+此规则仅用于 Team，不改变普通 Work/Coding 语义；契约见 S_04。

@@ -186,6 +186,7 @@ NativeHarness 装配绑定成员 BuildContext 的 `resolve_execution_environment
 
 ## Team 记忆释放
 
-成员永久退出时，NativeHarness.dispose 先排空并关闭该回答者的 JiuwenTeamMemoryRail。
-TeamHarness.start/run_once 替换 TERMINATED 实例前执行同样的记忆清理，保留复用的 sys_operation；
-暂停或普通轮次结束不释放。Provider 交还宿主 Runtime 引用，不直接关闭其他成员正在使用的共享 Runtime。
+成员永久退出及 TeamHarness.start/run_once 替换 TERMINATED 实例时，close_team_memory
+仅调用 JiuwenTeamMemoryRail.close_in_background 交接任务，不等待抽取或 Provider 关闭。
+退役 Rail 拒绝新任务且不可复用；后台保留已有写入及 Provider，排空后交还宿主 Runtime 引用。
+暂停或普通轮次结束保留可复用的 Rail；不直接关闭其他成员正在使用的共享 Runtime。契约见 S_18、S_04。

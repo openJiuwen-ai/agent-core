@@ -69,4 +69,6 @@ sweep 的扫描面、节流与升级规则，以及调度模式两个 handler �
 - 真正干活的 LLM 在 `harness/deep_agent.py`，本目录只装配 + 调度。
 - 跨 team 的对象池 / 派发 / 并发门禁在 `runtime/`，本目录不感知。
 
-Jiuwen 团队记忆收口与原生 manager 独立：Leader 的 pause、running→stop 在释放 session 前委托 memory/jiuwen.py，后者仅在已挂 Team Rail 时读取任务/消息并调用 conclude_round；不会为关闭的记忆路线新建 Provider。
+Jiuwen 团队记忆与原生 manager 独立：pause/stop 不等待 Jiuwen 写入，也不额外执行整轮抽取。
+结构化回合和验收交付在执行期间提交；成员销毁或替换由 NativeHarness 将旧 Rail 交给后台清理。
+不得把记忆等待重新放到 session 释放或下一轮重建路径；原生 manager 的 extract_after_round 规则不变。
