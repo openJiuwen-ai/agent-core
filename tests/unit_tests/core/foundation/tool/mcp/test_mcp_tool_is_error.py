@@ -65,7 +65,7 @@ class _LegacyClient:
     def __init__(self, payload: str) -> None:
         self.payload = payload
 
-    async def call_tool(self, tool_name: str, arguments: dict, **kwargs):
+    async def call_tool(self, tool_name: str, arguments: dict):
         return self.payload
 
 
@@ -91,17 +91,29 @@ async def test_invoke_does_not_add_is_error_on_success() -> None:
 async def test_invoke_falls_back_for_clients_without_meta_api() -> None:
     tool = MCPTool(_LegacyClient("legacy payload"), _tool_card())
 
-    assert await tool.invoke({}) == {"result": "legacy payload"}
+    assert await tool.invoke({}, timeout=300) == {"result": "legacy payload"}
 
 
 @pytest.mark.asyncio
-async def test_streamable_http_client_exposes_is_error() -> None:
+async def test_invoke_preserves_meta_for_clients_without_timeout_keyword() -> None:
+    class LegacyMetaClient:
+        async def call_tool_with_meta(self, tool_name: str, arguments: dict):
+            return "legacy error", True
+
+    tool = MCPTool(LegacyMetaClient(), _tool_card())
+
+    assert await tool.invoke({}, timeout=300) == {"result": "legacy error", "is_error": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [-1, None, "300"])
+async def test_streamable_http_client_exposes_is_error(timeout) -> None:
     client = StreamableHttpClient.__new__(StreamableHttpClient)
     client._session = SimpleNamespace(
         call_tool=AsyncMock(return_value=_result("MCP error -32602: invalid params", is_error=True))
     )
 
-    content, is_error = await client.call_tool_with_meta("apply_ops", {})
+    content, is_error = await client.call_tool_with_meta("apply_ops", {}, timeout=timeout)
 
     assert content == "MCP error -32602: invalid params"
     assert is_error is True

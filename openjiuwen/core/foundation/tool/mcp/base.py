@@ -1,5 +1,6 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+import inspect
 import uuid
 from typing import Any, AsyncIterator, Dict
 
@@ -131,7 +132,9 @@ class MCPTool(Tool):
                     tool_name=self.card.name, tool_id=self.card.id,
                     formatted_inputs=arguments)
 
-            result, is_error = await self._call_mcp_client(tool_name=self._card.name, arguments=arguments)
+            result, is_error = await self._call_mcp_client(
+                tool_name=self._card.name, arguments=arguments, timeout=kwargs.get("timeout", NO_TIMEOUT)
+            )
             if is_error:
                 # Keep the payload under ``result`` (existing consumers) and add
                 # the MCP failure flag the harness / stream layer reads.
@@ -142,7 +145,9 @@ class MCPTool(Tool):
             raise build_error(StatusCode.TOOL_MCP_EXECUTION_ERROR, cause=e, reason=str(e), method="invoke",
                               card=self._card)
 
-    async def _call_mcp_client(self, *, tool_name: str, arguments: Dict[str, Any]) -> tuple[Any, bool]:
+    async def _call_mcp_client(
+        self, *, tool_name: str, arguments: Dict[str, Any], timeout: float = NO_TIMEOUT
+    ) -> tuple[Any, bool]:
         """Call the client and surface a tool-level ``isError`` to the caller.
 
         ``call_tool_with_meta`` is optional: custom / third-party clients only
@@ -156,10 +161,31 @@ class MCPTool(Tool):
         ``call_tool``.
         """
         call_with_meta = getattr(self._mcp_client, "call_tool_with_meta", None)
-        if callable(call_with_meta) and _meta_pairs_with_call_tool(self._mcp_client):
-            return await call_with_meta(tool_name=tool_name, arguments=arguments)
-        result = await self._mcp_client.call_tool(tool_name=tool_name, arguments=arguments)
+        use_meta = callable(call_with_meta) and _meta_pairs_with_call_tool(self._mcp_client)
+        call = call_with_meta if use_meta else self._mcp_client.call_tool
+        call_kwargs = {}
+        if timeout != NO_TIMEOUT and _accepts_timeout_keyword(call):
+            call_kwargs["timeout"] = timeout
+        result = await call(tool_name=tool_name, arguments=arguments, **call_kwargs)
+        if use_meta:
+            return result
         return result, False
+
+
+def _accepts_timeout_keyword(call: Any) -> bool:
+    """Preserve the historical call contract when timeout support is unknown."""
+    try:
+        parameters = inspect.signature(call).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        or (
+            param.name == "timeout"
+            and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        for param in parameters
+    )
 
 
 def _meta_pairs_with_call_tool(client: Any) -> bool:

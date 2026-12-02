@@ -121,12 +121,22 @@ class PlaywrightClient(McpClient):
         if not self._session:
             raise RuntimeError("Not connected to Playwright server")
 
+        actual_timeout = float(timeout) if isinstance(timeout, (int, float)) and timeout > 0 else None
+        deadline = asyncio.timeout(actual_timeout)
         try:
             logger.info(f"Calling browser tool '{tool_name}' with arguments: {arguments}")
-            tool_result = await self._session.call_tool(tool_name, arguments=arguments)
+            async with deadline:
+                tool_result = await self._session.call_tool(tool_name, arguments=arguments)
             result_content, is_error = extract_mcp_tool_result(tool_result)
             logger.info(f"Browser tool '{tool_name}' call completed is_error={is_error}")
             return result_content, is_error
+        except TimeoutError as exc:
+            if not deadline.expired():
+                raise
+            raise TimeoutError(
+                f"playwright call_tool '{tool_name}' did not complete within "
+                f"{actual_timeout:g}s"
+            ) from exc
         except Exception as e:
             logger.error(f"Browser tool call failed: {e}")
             raise

@@ -28,6 +28,7 @@ from openjiuwen.core.foundation.tool.name_sanitize import (
     is_llm_safe_tool_name,
     sanitize_llm_tool_name,
 )
+from openjiuwen.core.foundation.tool.mcp.base import McpToolCard
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
@@ -160,6 +161,17 @@ _UNKNOWN_TOOL_NAME_HINT = (
     "environment issue); if no such tool exists, proceed with a different "
     "approach."
 )
+# Outer-ceiling slack for MCP tools (issue #1976 review). The card budget is
+# forwarded to the MCP client as its per-call deadline; the outer
+# ``anyio.fail_after`` starts earlier, so with the same budget it would always
+# expire first and cancel the client-side wait before it can report. The outer
+# ceiling therefore exceeds the forwarded budget by this slack, so the client
+# reports the precise timeout and the outer scope only guards a client that
+# ignores its budget. The slack is a share of the budget, clamped to a floor
+# (tiny budgets) and a ceiling (huge budgets), all in seconds.
+MCP_OUTER_TIMEOUT_GRACE_SHARE: float = 0.1
+MCP_OUTER_TIMEOUT_GRACE_MIN_SECONDS: float = 5.0
+MCP_OUTER_TIMEOUT_GRACE_MAX_SECONDS: float = 60.0
 
 
 class AbilityManager:
@@ -781,6 +793,98 @@ class AbilityManager:
             "Do not re-run the same call synchronously: shrink the work, or use "
             "the tool's background/run_in_background mode and poll for the result."
         )
+
+    @staticmethod
+    def _build_tool_invoke_kwargs(
+            tool: Any, call_timeout: float, *, budget_is_hard_limit: bool = False
+    ) -> Dict[str, Any]:
+        if isinstance(getattr(tool, "card", None), McpToolCard):
+            if budget_is_hard_limit:
+                grace = AbilityManager._mcp_timeout_grace(call_timeout)
+                call_timeout -= min(grace, call_timeout / 2)
+            return {"timeout": call_timeout}
+        return {}
+
+    @staticmethod
+    def _mcp_timeout_grace(call_timeout: float) -> float:
+        slack = call_timeout * MCP_OUTER_TIMEOUT_GRACE_SHARE
+        return min(max(slack, MCP_OUTER_TIMEOUT_GRACE_MIN_SECONDS), MCP_OUTER_TIMEOUT_GRACE_MAX_SECONDS)
+
+    @staticmethod
+    def _resolve_outer_timeout(
+            tool: Any,
+            call_timeout: float,
+            *,
+            budget_is_hard_limit: bool = False,
+    ) -> float:
+        """Return the outer ``fail_after`` ceiling for one tool call.
+
+        Ordinary tools keep the resolved budget unchanged. MCP tools, whose
+        budget is forwarded to the client as its per-call deadline, get
+        cleanup slack on top so the outer scope cannot cancel the client-side
+        wait first (see ``MCP_OUTER_TIMEOUT_GRACE_SHARE``).
+
+        ``budget_is_hard_limit`` marks an exempt tool bounded by
+        ``MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT``: that limit is absolute, so no
+        slack is added to the outer scope. The client reserves grace inside it.
+        """
+        if budget_is_hard_limit:
+            return call_timeout
+        if not isinstance(getattr(tool, "card", None), McpToolCard):
+            return call_timeout
+        return call_timeout + AbilityManager._mcp_timeout_grace(call_timeout)
+
+    @staticmethod
+    def _wrapped_timeout_cause(
+            tool: Any,
+            error: BaseException,
+    ) -> Optional[TimeoutError]:
+        """Return the client-side ``TimeoutError`` that ``error`` wraps, if any.
+
+        ``MCPTool.invoke`` wraps every failure of the underlying client in an
+        error with status ``TOOL_MCP_EXECUTION_ERROR`` whose ``__cause__`` is
+        that failure, so a timeout reported by the client reaches the outer
+        ``except TimeoutError`` clause as a plain ``Exception``.
+
+        Only that explicit wrapper and its explicit ``__cause__`` are
+        accepted, and the client failure itself must be the ``TimeoutError``.
+        The implicit ``__context__`` is deliberately ignored: a client that
+        recovers from a transport timeout and then raises a business error
+        carries the stale timeout as ``__context__``, and that error must
+        keep its own text.
+
+        Only tools whose budget was forwarded (MCP tools) are unwrapped:
+        for them a ``TimeoutError`` from the client is a call-level timeout.
+        Other tools keep their error contract untouched.
+        """
+        if not isinstance(getattr(tool, "card", None), McpToolCard):
+            return None
+        if getattr(error, "status", None) is not StatusCode.TOOL_MCP_EXECUTION_ERROR:
+            return None
+        cause = error.__cause__
+        if not isinstance(cause, TimeoutError):
+            return None
+        return cause
+
+    @staticmethod
+    def _timeout_error_message(
+            tool_name: str,
+            call_timeout: float,
+            timeout: TimeoutError,
+    ) -> str:
+        """Build the model-facing text of a timeout reported by the MCP client.
+
+        The generic text always comes first and names the declared budget, so
+        callers that parse ``timed out after Ns`` and the retry rail's
+        "timed out" marker keep working. The client's own message, when it
+        has one, is appended as the precise cause; a bare ``TimeoutError``
+        (streamable-http, SSE) adds nothing rather than an empty fragment.
+        """
+        message = f"Tool '{tool_name}' timed out after {call_timeout}s"
+        client_message = str(timeout).strip()
+        if not client_message:
+            return message
+        return f"{message} ({client_message})"
 
     @staticmethod
     def _get_stream_writer_manager(session: Session) -> Any:
@@ -1932,13 +2036,19 @@ class AbilityManager:
             call_timeout = self._resolve_call_timeout_for_args(tool_card, tool_args)
             # Global hard limit: even exempt tools (None) get a ceiling so they
             # cannot hang the round indefinitely.
+            budget_is_hard_limit = call_timeout is None
             if call_timeout is None:
                 call_timeout = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
             try:
-                with anyio.fail_after(call_timeout):
+                invoke_kwargs = self._build_tool_invoke_kwargs(
+                    tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit
+                )
+                with anyio.fail_after(
+                    self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
+                ):
                     result = await invoke_with_context(
                         tool, tool_args, session=session,
-                        tool_call_id=tool_call.id, tool_name=tool_name,
+                        tool_call_id=tool_call.id, tool_name=tool_name, **invoke_kwargs,
                     )
             except TimeoutError as e:
                 error_msg = self._describe_timeout_layer(tool_name, call_timeout, tool_args)
@@ -1953,7 +2063,13 @@ class AbilityManager:
                 logger.warning("[AbilityManager] Task cancellation caught, re-raising CancelledError")
                 raise
             except Exception as e:
-                error_msg = f"Tool execution error: {str(e)}"
+                client_timeout = self._wrapped_timeout_cause(tool, e)
+                if client_timeout is None:
+                    error_msg = f"Tool execution error: {e}"
+                else:
+                    error_msg = self._timeout_error_message(
+                        tool_name, invoke_kwargs.get("timeout", call_timeout), client_timeout
+                    )
                 logger.error(error_msg)
                 raise self._build_execution_error(
                     tool_call,
@@ -2041,13 +2157,19 @@ class AbilityManager:
             # Arguments-declared timeouts raise the outer deadline here as well.
             call_timeout = self._resolve_call_timeout_for_args(tool.card, tool_args)
             # Global hard limit: even exempt tools (None) get a ceiling.
+            budget_is_hard_limit = call_timeout is None
             if call_timeout is None:
                 call_timeout = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
             try:
-                with anyio.fail_after(call_timeout):
+                invoke_kwargs = self._build_tool_invoke_kwargs(
+                    tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit
+                )
+                with anyio.fail_after(
+                    self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
+                ):
                     result = await invoke_with_context(
                         tool, tool_args, session=session,
-                        tool_call_id=tool_call.id, tool_name=tool_name,
+                        tool_call_id=tool_call.id, tool_name=tool_name, **invoke_kwargs,
                     )
             except TimeoutError as e:
                 error_msg = self._describe_timeout_layer(tool_name, call_timeout, tool_args)
@@ -2061,7 +2183,13 @@ class AbilityManager:
                 logger.warning("[AbilityManager] Task cancellation caught, re-raising CancelledError")
                 raise
             except Exception as e:
-                error_msg = f"Tool execution error: {str(e)}"
+                client_timeout = self._wrapped_timeout_cause(tool, e)
+                if client_timeout is None:
+                    error_msg = f"Tool execution error: {e}"
+                else:
+                    error_msg = self._timeout_error_message(
+                        tool_name, invoke_kwargs.get("timeout", call_timeout), client_timeout
+                    )
                 logger.error(error_msg)
                 raise self._build_execution_error(
                     tool_call,

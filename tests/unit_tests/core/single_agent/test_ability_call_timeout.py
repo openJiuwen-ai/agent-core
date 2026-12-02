@@ -461,3 +461,25 @@ def test_timeout_message_names_the_limiting_layer() -> None:
     no_declaration = AbilityManager._describe_timeout_layer("read_file", 300.0, {"path": "/x"})
     assert "declared no timeout" in no_declaration
 
+
+def test_build_tool_invoke_kwargs_forwards_budget_to_mcp_tools() -> None:
+    """Only MCP tools receive the resolved per-call timeout kwarg."""
+    from openjiuwen.core.foundation.tool import McpToolCard
+    from openjiuwen.core.foundation.tool.mcp.base import MCPTool
+
+    class _FakeMcpClient:
+        async def call_tool(self, tool_name, arguments, **kwargs):
+            return "mcp-result"
+
+    mcp_card = McpToolCard(
+        name="solve",
+        description="",
+        input_params={"type": "object", "properties": {}},
+        server_name="sim-server",
+    )
+    mcp_tool = MCPTool(_FakeMcpClient(), mcp_card)
+
+    plain_tool = _make_fast_tool("plain", timeout_s=5.0)
+
+    assert AbilityManager._build_tool_invoke_kwargs(mcp_tool, 120.0) == {"timeout": 120.0}
+    assert AbilityManager._build_tool_invoke_kwargs(plain_tool, 120.0) == {}

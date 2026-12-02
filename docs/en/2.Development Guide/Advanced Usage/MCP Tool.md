@@ -206,6 +206,28 @@ mcp_config = McpServerConfig(
 )
 ```
 
+### 4.6 Tool Call Timeout Configuration
+
+MCP tool calls support two timeout layers. Understanding their relationship avoids "long calls are still cut off" confusion (issue #1976):
+
+| Layer | How to configure | Applies to | Default |
+|-------|------------------|------------|---------|
+| **Per-call timeout** | the client's `call_tool(..., timeout=seconds)` | A single tool call, via `asyncio.timeout` in the client | `NO_TIMEOUT` (-1): **no per-call ceiling** (matching Streamable HTTP and the MCP SDK default); SSE keeps a fixed 60s ceiling |
+| **Card-level timeout** | `ToolCard.properties["resilience"]["timeout_s"]` | The outer invocation budget for `tool.invoke` | `DEFAULT_TOOL_CALL_TIMEOUT` (300s, env-overridable); `timeout_s: null` exempts the tool (still bounded by `MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT`, 3600s) |
+
+**Resolution order**: `AbilityManager` keeps its existing card and tool-argument budget rules and forwards the resolved budget to MCP clients. For MCP tools with a resolved budget, the outer deadline adds cleanup grace of 10%, bounded to 5–60 seconds. For an exempt invocation with no argument budget, the outer deadline stays at the absolute hard limit and the client budget reserves cleanup grace within that limit. Both registered tools and resource-manager fallback tools use the same rules. For direct client calls, pass `timeout` to `call_tool`.
+
+```python
+# Long-running tool example: minute-level simulation solves.
+# 1) Recommended: declare the budget on the card once (seconds).
+card.properties = {"resilience": {"timeout_s": 300}}
+
+# 2) Or pass a per-call timeout when invoking the client directly.
+result = await client.call_tool("solve_flowsheet", {"sim": "Sim 1"}, timeout=300.0)
+```
+
+**Recommendation**: for tools that legitimately run minutes (simulation solves, batch jobs, model inference), set `resilience.timeout_s` to cover the expected duration — short tools keep the default and fail fast, long tools get the configured budget instead of being cut off by the connect-level HTTP timeout.
+
 ---
 
 ## 5. Complete Demo: "Best Practices" for Enterprise Customers

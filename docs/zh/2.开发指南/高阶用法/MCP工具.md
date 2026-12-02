@@ -206,6 +206,28 @@ mcp_config = McpServerConfig(
 )
 ```
 
+### 4.6 工具调用超时配置
+
+MCP 工具调用有两层超时，理解二者关系可避免"长调用仍被掐断"的困惑（issue #1976）：
+
+| 层级 | 配置方式 | 作用范围 | 默认值 |
+|------|---------|---------|--------|
+| **单次调用超时** | 客户端 `call_tool(..., timeout=秒)` | 单个工具调用，客户端内以 `asyncio.timeout` 包裹 | `NO_TIMEOUT`(-1)：**无单次上限**（与 Streamable HTTP 及 MCP SDK 默认一致）；SSE 固定 60s 兜底 |
+| **卡片级超时** | `ToolCard.properties["resilience"]["timeout_s"]` | `tool.invoke` 的外层调用预算 | `DEFAULT_TOOL_CALL_TIMEOUT`（300s，可用环境变量覆盖）；`timeout_s: null` 表示豁免（仍受 `MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT`=3600s 硬上限约束） |
+
+**解析顺序**：`AbilityManager` 沿用工具卡片和调用参数的预算规则，并将解析出的预算转发给 MCP 客户端。对于已解析出预算的 MCP 工具，外层期限增加 10% 的清理宽限，最少 5 秒、最多 60 秒。没有参数预算的豁免调用保持外层绝对上限，客户端预算提前到期，为清理预留时间。已注册工具和资源管理器回退路径遵循相同规则。直接使用客户端时，可向 `call_tool` 传入 `timeout`。
+
+```python
+# 长耗时工具示例：分钟级仿真求解。
+# 1) 推荐：在卡片上声明一次预算（秒）。
+card.properties = {"resilience": {"timeout_s": 300}}
+
+# 2) 或直接调用客户端时传单次超时。
+result = await client.call_tool("solve_flowsheet", {"sim": "Sim 1"}, timeout=300.0)
+```
+
+**建议**：对合法运行数分钟的工具（仿真求解、批处理、模型推理），将 `resilience.timeout_s` 设为覆盖预期时长——短工具保持默认快速失败，长工具按配置的预算等待，而不是被连接级 HTTP 超时掐断。
+
 ---
 
 ## 5. 行业客户"最佳实践"完整 Demo
