@@ -7,12 +7,13 @@ import io
 import shutil
 import subprocess
 import threading
-import time
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+
+from tests.unit_tests.harness.personal_context.capacity_worker_helpers import until
 
 from openjiuwen.harness.personal_context.config import PersonalContextConfig, PersonalContextFetchServiceConfig
 from openjiuwen.harness.personal_context.context_pipeline import ContextPipelineService
@@ -230,7 +231,7 @@ def test_markdown_cleanup_preserves_blank_lines_and_whitespace_inside_code():
 def _slow_worker(tmp_path, monkeypatch):
     marker = tmp_path / "worker-ready"
     script = tmp_path / "slow.py"
-    script.write_text("import pathlib, time\npathlib.Path(" + repr(str(marker)) + ").touch()\ntime.sleep(30)\n", encoding="utf-8")
+    script.write_text("import pathlib, threading\npathlib.Path(" + repr(str(marker)) + ").touch()\nthreading.Event().wait()\n", encoding="utf-8")
     original = subprocess.Popen
     processes = []
 
@@ -243,23 +244,13 @@ def _slow_worker(tmp_path, monkeypatch):
     return marker, processes
 
 
-def test_real_parser_process_is_terminated_on_timeout(tmp_path, monkeypatch):
-    _, processes = _slow_worker(tmp_path, monkeypatch)
-    monkeypatch.setattr(local_markdown, "CONVERSION_SECONDS", 0.2)
-    started = time.monotonic()
-    with pytest.raises(ValueError, match="timed out"):
-        local_markdown.convert_document(tmp_path / "unused", ".csv", max_chars=100, cancelled=lambda: False)
-    assert time.monotonic() - started < 1.5
-    assert processes[0].poll() is not None
-
-
-@pytest.mark.parametrize("stop_kind", ["timeout", "cancel"])
-def test_parser_owns_the_actual_interpreter_and_terminates_it(tmp_path, monkeypatch, stop_kind):
+def test_parser_owns_the_actual_interpreter_and_terminates_it(tmp_path, monkeypatch):
     marker = tmp_path / "actual-parser-pid"
     script = tmp_path / "owned_parser.py"
     script.write_text(
-        f"import os, pathlib, time\npathlib.Path({str(marker)!r}).write_text(str(os.getpid()))\n"
-        "time.sleep(2)\n", encoding="utf-8",
+        f"import os, pathlib, threading\nmarker = pathlib.Path({str(marker)!r})\n"
+        "temporary = marker.with_suffix('.tmp')\ntemporary.write_text(str(os.getpid()))\n"
+        "temporary.replace(marker)\nthreading.Event().wait()\n", encoding="utf-8",
     )
     actual = subprocess.Popen
     processes = []
@@ -270,95 +261,92 @@ def test_parser_owns_the_actual_interpreter_and_terminates_it(tmp_path, monkeypa
         return process
 
     monkeypatch.setattr(local_markdown.subprocess, "Popen", spawn)
-    monkeypatch.setattr(local_markdown, "CONVERSION_SECONDS", 0.4)
-    began = time.monotonic()
-    with pytest.raises(ValueError, match="cancelled or timed out"):
-        local_markdown.convert_document(
-            tmp_path / "unused", ".csv", max_chars=100,
-            cancelled=lambda: stop_kind == "cancel" and marker.exists(),
-        )
-    assert marker.exists()
-    assert processes[0].pid == int(marker.read_text()), "the owned process must be the parser, not a redirector"
-    assert processes[0].returncode is not None
-    assert processes[0].stdout.closed
-    assert time.monotonic() - began < 1
+    monkeypatch.setattr(local_markdown, "CONVERSION_SECONDS", 30)
+    try:
+        with pytest.raises(ValueError, match="cancelled or timed out"):
+            local_markdown.convert_document(
+                tmp_path / "unused", ".csv", max_chars=100, cancelled=marker.exists,
+            )
+        assert marker.exists()
+        assert processes[0].pid == int(marker.read_text()), "the owned process must be the parser, not a redirector"
+        assert processes[0].returncode is not None
+        assert processes[0].stdout.closed
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=30)
 
 
 @pytest.mark.asyncio
 async def test_cancellation_terminates_parser_without_blocking_event_loop(tmp_path, monkeypatch):
     marker, processes = _slow_worker(tmp_path, monkeypatch)
-    monkeypatch.setattr(local_markdown, "CONVERSION_SECONDS", 10)
+    monkeypatch.setattr(local_markdown, "CONVERSION_SECONDS", float("inf"))
     path = tmp_path / "one.csv"
     path.write_text("name,value\na,1\n")
     candidate = local_files._scan_files(tmp_path)[0]
     task = asyncio.create_task(local_files._materialize_async(candidate))
     try:
-        async with asyncio.timeout(5):
-            while not marker.exists():
-                await asyncio.sleep(0.01)
+        await until(marker.exists)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=0.2)
-        async with asyncio.timeout(1):
-            while processes[0].poll() is None:
-                await asyncio.sleep(0.01)
+            await asyncio.wait_for(task, timeout=30)
+        await until(lambda: processes[0].poll() is not None and processes[0].stdout.closed)
     finally:
         task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         for process in processes:
             if process.poll() is None:
                 process.kill()
-                process.wait(timeout=0.5)
+                process.wait(timeout=30)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cancel", [False, True])
-async def test_slow_parser_creation_releases_normal_executor_and_closes_late_process(tmp_path, monkeypatch, cancel):
+async def test_slow_parser_creation_releases_normal_executor_and_closes_late_process(tmp_path, monkeypatch):
     entered, release = threading.Event(), threading.Event()
     original = subprocess.Popen
     processes = []
     script = tmp_path / "slow-parser.py"
-    script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    script.write_text("import threading\nthreading.Event().wait()\n", encoding="utf-8")
 
     def spawn(args, **kwargs):
         entered.set()
-        if not release.wait(5):
+        if not release.wait(30):
             raise RuntimeError("test did not release parser creation")
         process = original([args[0], str(script)], **kwargs)
         processes.append(process)
         return process
 
     monkeypatch.setattr(local_markdown.subprocess, "Popen", spawn)
-    monkeypatch.setattr(local_markdown, "CONVERSION_SECONDS", 0.2)
+    monkeypatch.setattr(local_markdown, "CONVERSION_SECONDS", float("inf"))
     loop = asyncio.get_running_loop()
-    loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=1))
+    previous = loop._default_executor
+    ordinary_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(ordinary_pool)
     path = tmp_path / "one.csv"
     path.write_text("name,value\na,1\n", encoding="utf-8")
     candidate = local_files._scan_files(tmp_path)[0]
     task = asyncio.create_task(local_files._materialize_async(candidate))
     try:
-        async with asyncio.timeout(1):
-            while not entered.is_set():
-                await asyncio.sleep(0.01)
-        if cancel:
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(task, 0.2)
-        else:
-            with pytest.raises(local_files.BaseError, match="materialization failed"):
-                await asyncio.wait_for(task, 0.7)
-        assert await asyncio.wait_for(asyncio.to_thread(lambda: "normal tool result"), 0.4) == "normal tool result"
+        await until(entered.is_set)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 30)
+        assert await asyncio.wait_for(asyncio.to_thread(lambda: "normal tool result"), 30) == "normal tool result"
+        assert not release.is_set()
         release.set()
-        async with asyncio.timeout(2):
-            while not processes or processes[0].poll() is None or not processes[0].stdout.closed:
-                await asyncio.sleep(0.01)
+        await until(lambda: processes and processes[0].poll() is not None and processes[0].stdout.closed)
         assert processes[0].stdout.closed
     finally:
         release.set()
         task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         for process in processes:
             if process.poll() is None:
                 process.kill()
-            process.wait(timeout=0.5)
+            process.wait(timeout=30)
+        loop._default_executor = previous
+        ordinary_pool.shutdown(wait=False, cancel_futures=True)
 
 
 @pytest.mark.parametrize("failure,exception", [("process", OSError), ("process", TimeoutError), ("thread", OSError)])

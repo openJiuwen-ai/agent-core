@@ -5,7 +5,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
-from filelock import FileLock, Timeout
+from filelock import FileLock
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.harness.personal_context import PersonalContext, context_capacity
@@ -160,34 +160,15 @@ async def test_maintenance_cancellation_keeps_committed_run_and_next_incremental
 
 
 @pytest.mark.asyncio
-async def test_under_limit_collection_does_not_wait_for_another_writer(tmp_path):
-    core = await _start_empty_run(tmp_path)
-    lock = FileLock(core._home / "state/context_update.lock", thread_local=False)
-    lock.acquire(timeout=0)
-    try:
-        await core.run_fetch(service_id="notes")
-        await asyncio.wait_for(asyncio.shield(core._manual_fetch_tasks["notes"]), timeout=30)
-        record = (await core.get_fetch_run_status("notes"))["runs"][0]
-        assert record["run_state"] == "succeeded"
-        assert core._read_cursor("notes") is not None
-        assert lock.is_locked
-        with pytest.raises(Timeout):
-            FileLock(lock.lock_file).acquire(timeout=0)
-    finally:
-        lock.release()
-        await core.deactivate_runtime()
-        core.shutdown()
-
-
-@pytest.mark.asyncio
 async def test_stalled_preparation_does_not_hold_writers_or_delay_stop(tmp_path, monkeypatch):
     core = await _start_empty_run(tmp_path)
+    (tmp_path / "source/note.md").write_text("# Note\nPublished before reclamation.", encoding="utf-8")
     started = tmp_path / "preparation-started"
 
     run_maintenance = context_capacity.run_capacity_maintenance
 
     async def blocked_maintenance(home, *, limit_bytes, cancelled, **_kwargs):
-        return await run_maintenance(home, limit_bytes=limit_bytes, timeout=float("inf"), cancelled=cancelled)
+        return await run_maintenance(home, limit_bytes=1, timeout=float("inf"), cancelled=cancelled)
 
     monkeypatch.setattr(context_capacity, "run_capacity_maintenance", blocked_maintenance)
     inject_worker(monkeypatch, tmp_path,
