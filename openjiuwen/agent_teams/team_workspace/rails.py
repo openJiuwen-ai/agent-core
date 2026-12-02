@@ -167,7 +167,7 @@ class TeamWorkspaceRail(DeepAgentRail):
                 if mount.exists() or mount.is_symlink():
                     candidate = cwd / candidate
                 else:
-                    relative = normalized[len(self.TEAM_PREFIX) :]
+                    _, _, relative = normalized.partition(self.TEAM_PREFIX)
                     legacy_prefix = f"{self._ws.team_name}/"
                     candidate = root / relative.removeprefix(legacy_prefix)
             elif not candidate.is_absolute():
