@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 import inspect
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -279,17 +280,13 @@ def _should_omit_authorization(model_client_config: ModelClientConfig) -> bool:
 
 
 def _normalize_openai_base_url(api_base: str) -> str:
-    """Normalize host /v1 /chat/completions forms to an OpenAI SDK base_url.
-
-    An api_base already ending in a version segment (e.g. ``/v2``) is
-    kept as-is; only version-less host/root forms get ``/v1`` appended.
-    """
+    """Preserve custom base paths and default host-only URLs to /v1."""
     base = str(api_base or "").strip().rstrip("/")
     if not base:
         return base
     if base.endswith("/chat/completions"):
         base = base[: -len("/chat/completions")].rstrip("/")
-    if re.search(r"/v\d+$", base):
+    if urlsplit(base).path:
         return base
     return f"{base}/v1"
 
