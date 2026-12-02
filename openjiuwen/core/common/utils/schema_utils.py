@@ -178,7 +178,7 @@ class SchemaUtils:
             raise build_error(StatusCode.SCHEMA_VALIDATE_INVALID, cause=e, reason=str(e), data=data)
 
     @staticmethod
-    def _validate_dict_schema(data: Any, schema: dict, *, format_result: bool) -> Any:
+    def _validate_dict_schema(data: Any, schema: dict, *, format_result: bool) -> Optional[dict]:
         try:
             model = None
             try:
@@ -189,7 +189,7 @@ class SchemaUtils:
                 instance = model.model_validate(data)
                 SchemaUtils._checked_dict_values(data, schema, instance)
             if not format_result:
-                return
+                return None
 
             # Validate before copying, then check the actual values returned by
             # formatting (a schema default or a Python object's copy can change them).
