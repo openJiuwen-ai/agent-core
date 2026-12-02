@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import sys
 import uuid
 from typing import Optional
 
@@ -28,6 +29,15 @@ try:
     import zmq.asyncio
 except ImportError:  # pragma: no cover
     zmq = None
+
+
+def _validate_endpoint_for_platform(addr: str) -> None:
+    """Reject ZeroMQ ``ipc://`` endpoints on Windows with an actionable error."""
+    if sys.platform == "win32" and addr.strip().lower().startswith("ipc://"):
+        raise ValueError(
+            f"ZeroMQ ipc:// endpoint '{addr}' is not supported on Windows; "
+            "use a tcp://127.0.0.1:<port> endpoint or backend='inprocess' instead."
+        )
 
 
 # ----------------------------------------------------------
@@ -67,6 +77,7 @@ class _P2PLayer:
         self._ctx = ctx
         self._router = ctx.socket(zmq.ROUTER)
         if self._config.direct_addr:
+            _validate_endpoint_for_platform(self._config.direct_addr)
             self._router.bind(self._config.direct_addr)
         self._router_task = asyncio.create_task(
             self._recv_loop(),
@@ -93,6 +104,7 @@ class _P2PLayer:
     ) -> None:
         """Send raw bytes to *agent_id* via DEALER, wait for ACK."""
         peer = self._resolve_peer(agent_id)
+        _validate_endpoint_for_platform(peer.addrs[0])
         node_id = self._config.node_id or str(uuid.uuid4())
         team_logger.debug("P2P sending {} bytes to agent {} via {}", len(payload_bytes), agent_id, peer.addrs[0])
         dealer = self._ctx.socket(zmq.DEALER)
@@ -214,6 +226,8 @@ class _PubSubLayer:
             return
         pub_addr = self._require_publish_addr()
         sub_addr = self._require_subscribe_addr()
+        _validate_endpoint_for_platform(pub_addr)
+        _validate_endpoint_for_platform(sub_addr)
 
         if self._config.metadata.get("pubsub_bind", False):
             self._xpub = ctx.socket(zmq.XPUB)

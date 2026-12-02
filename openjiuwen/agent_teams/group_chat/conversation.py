@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -70,8 +71,13 @@ class GroupConversationLog:
     @property
     def history_path(self) -> Path:
         """Absolute path to the session history, one JSON message per line."""
-        target = self.path / "history.jsonl"
-        if target.resolve() != target:
+        root = self.path
+        target = root / "history.jsonl"
+        if target.is_symlink():
+            raise ValueError("Conversation history file must not follow symlinks or escape its directory")
+        resolved_root = Path(os.path.normcase(str(root.resolve())))
+        resolved_target = Path(os.path.normcase(str(target.resolve())))
+        if resolved_target.parent != resolved_root or resolved_target.name != "history.jsonl":
             raise ValueError("Conversation history file must not follow symlinks or escape its directory")
         return target
 
