@@ -795,10 +795,20 @@ class AbilityManager:
         )
 
     @staticmethod
-    def _build_tool_invoke_kwargs(tool: Any, call_timeout: float) -> Dict[str, Any]:
+    def _build_tool_invoke_kwargs(
+            tool: Any, call_timeout: float, *, budget_is_hard_limit: bool = False
+    ) -> Dict[str, Any]:
         if isinstance(getattr(tool, "card", None), McpToolCard):
+            if budget_is_hard_limit:
+                grace = AbilityManager._mcp_timeout_grace(call_timeout)
+                call_timeout -= min(grace, call_timeout / 2)
             return {"timeout": call_timeout}
         return {}
+
+    @staticmethod
+    def _mcp_timeout_grace(call_timeout: float) -> float:
+        slack = call_timeout * MCP_OUTER_TIMEOUT_GRACE_SHARE
+        return min(max(slack, MCP_OUTER_TIMEOUT_GRACE_MIN_SECONDS), MCP_OUTER_TIMEOUT_GRACE_MAX_SECONDS)
 
     @staticmethod
     def _resolve_outer_timeout(
@@ -816,15 +826,13 @@ class AbilityManager:
 
         ``budget_is_hard_limit`` marks an exempt tool bounded by
         ``MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT``: that limit is absolute, so no
-        slack is added and the client gets the same budget as the outer scope.
+        slack is added to the outer scope. The client reserves grace inside it.
         """
         if budget_is_hard_limit:
             return call_timeout
         if not isinstance(getattr(tool, "card", None), McpToolCard):
             return call_timeout
-        slack = call_timeout * MCP_OUTER_TIMEOUT_GRACE_SHARE
-        slack = min(max(slack, MCP_OUTER_TIMEOUT_GRACE_MIN_SECONDS), MCP_OUTER_TIMEOUT_GRACE_MAX_SECONDS)
-        return call_timeout + slack
+        return call_timeout + AbilityManager._mcp_timeout_grace(call_timeout)
 
     @staticmethod
     def _wrapped_timeout_cause(
@@ -2032,7 +2040,9 @@ class AbilityManager:
             if call_timeout is None:
                 call_timeout = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
             try:
-                invoke_kwargs = self._build_tool_invoke_kwargs(tool, call_timeout)
+                invoke_kwargs = self._build_tool_invoke_kwargs(
+                    tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit
+                )
                 with anyio.fail_after(
                     self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
                 ):
@@ -2057,7 +2067,9 @@ class AbilityManager:
                 if client_timeout is None:
                     error_msg = f"Tool execution error: {e}"
                 else:
-                    error_msg = self._timeout_error_message(tool_name, call_timeout, client_timeout)
+                    error_msg = self._timeout_error_message(
+                        tool_name, invoke_kwargs.get("timeout", call_timeout), client_timeout
+                    )
                 logger.error(error_msg)
                 raise self._build_execution_error(
                     tool_call,
@@ -2149,7 +2161,9 @@ class AbilityManager:
             if call_timeout is None:
                 call_timeout = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
             try:
-                invoke_kwargs = self._build_tool_invoke_kwargs(tool, call_timeout)
+                invoke_kwargs = self._build_tool_invoke_kwargs(
+                    tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit
+                )
                 with anyio.fail_after(
                     self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
                 ):
@@ -2173,7 +2187,9 @@ class AbilityManager:
                 if client_timeout is None:
                     error_msg = f"Tool execution error: {e}"
                 else:
-                    error_msg = self._timeout_error_message(tool_name, call_timeout, client_timeout)
+                    error_msg = self._timeout_error_message(
+                        tool_name, invoke_kwargs.get("timeout", call_timeout), client_timeout
+                    )
                 logger.error(error_msg)
                 raise self._build_execution_error(
                     tool_call,

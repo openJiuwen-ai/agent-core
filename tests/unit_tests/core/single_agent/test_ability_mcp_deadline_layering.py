@@ -191,6 +191,19 @@ def test_client_deadline_expires_before_outer_ceiling(monkeypatch, registered: b
 
 
 @pytest.mark.parametrize("registered", [True, False], ids=["registered", "resource_mgr_fallback"])
+def test_exempt_client_reports_timeout_before_hard_limit(monkeypatch, registered: bool) -> None:
+    monkeypatch.setattr(am_mod, "MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT", _HARD_LIMIT_SECONDS)
+    monkeypatch.setattr(am_mod, "MCP_OUTER_TIMEOUT_GRACE_MIN_SECONDS", 0.1)
+    client = _BoundaryRecordingClient(_HangingSession(), timeout_message=_CLIENT_MESSAGE)
+
+    raised = asyncio.run(_execute(client, registered=registered, timeout_s=None))
+
+    assert client.forwarded_timeout == pytest.approx(0.2)
+    assert client.expired == "client"
+    assert _CLIENT_MESSAGE.format(budget=0.2) in _timeout_text(raised)
+
+
+@pytest.mark.parametrize("registered", [True, False], ids=["registered", "resource_mgr_fallback"])
 def test_timeout_error_carries_client_message(monkeypatch, registered: bool) -> None:
     """A timeout error names the client-side message, not only the generic text.
 
@@ -356,7 +369,7 @@ def test_outer_ceiling_still_guards_a_client_that_ignores_its_budget(
     raised, elapsed = asyncio.run(_timed_run())
     text = _timeout_text(raised)
 
-    assert seen_budgets == [ceiling]
+    assert seen_budgets == [ceiling if timeout_s is not None else ceiling / 2]
     if timeout_s is None:
         # The exempt case is the one that proves no slack was added.
         assert elapsed < _HARD_LIMIT_SECONDS + _JITTER_SECONDS, f"call outlived the hard limit: {elapsed:.2f}s"

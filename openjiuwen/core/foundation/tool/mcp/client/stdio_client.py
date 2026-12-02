@@ -52,23 +52,6 @@ class StdioClient(McpClient):
             return float(configured)
         return 60.0
 
-    def _resolve_call_bound(self, timeout: float) -> Optional[float]:
-        """Resolve the per-call bound for ``call_tool``: explicit > config, else unbounded.
-
-        Unlike connect/list_tools, a tool call may legitimately run minutes
-        (simulation solves, batch jobs), so ``NO_TIMEOUT`` without a
-        configured ``timeout_s`` keeps the SDK default of no per-call
-        ceiling — matching ``StreamableHttpClient`` and the pre-fix stdio
-        behavior (issue #1976 review). Pass an explicit ``timeout`` or set
-        ``params["timeout_s"]`` to bound the call.
-        """
-        if isinstance(timeout, (int, float)) and timeout > 0:
-            return float(timeout)
-        configured = self._params.get("timeout_s")
-        if isinstance(configured, (int, float)) and configured > 0:
-            return float(configured)
-        return None
-
     async def connect(self, *, timeout: float = NO_TIMEOUT) -> bool:
         """Establish Stdio connection to the tool server"""
         from mcp import ClientSession, StdioServerParameters
@@ -194,7 +177,7 @@ class StdioClient(McpClient):
         if not self._session:
             raise RuntimeError("Not connected to Stdio server")
 
-        actual_timeout = self._resolve_call_bound(timeout)
+        actual_timeout = float(timeout) if isinstance(timeout, (int, float)) and timeout > 0 else None
         deadline = asyncio.timeout(actual_timeout)
         try:
             logger.info(f"Calling tool '{tool_name}' via Stdio with arguments: {arguments}")

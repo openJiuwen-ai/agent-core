@@ -25,7 +25,6 @@ class PlaywrightClient(McpClient):
         self._session = None
         self._read = None
         self._write = None
-        self._params = config.params if config.params else {}
         self._exit_stack = AsyncExitStack()
         self._is_disconnected: bool = False
 
@@ -83,23 +82,6 @@ class PlaywrightClient(McpClient):
             self._read = None
             self._write = None
 
-    def _resolve_call_bound(self, timeout: float) -> Optional[float]:
-        """Resolve the per-call bound for ``call_tool``: explicit > config, else unbounded.
-
-        A browser tool call may legitimately run minutes (long navigations,
-        scrapes), so ``NO_TIMEOUT`` without a configured ``timeout_s`` keeps
-        the SDK default of no per-call ceiling — matching
-        ``StreamableHttpClient`` and the pre-fix behavior (issue #1976
-        review). Pass an explicit ``timeout`` or set
-        ``params["timeout_s"]`` to bound the call.
-        """
-        if isinstance(timeout, (int, float)) and timeout > 0:
-            return float(timeout)
-        configured = self._params.get("timeout_s")
-        if isinstance(configured, (int, float)) and configured > 0:
-            return float(configured)
-        return None
-
     async def list_tools(self, *, timeout: float = NO_TIMEOUT) -> List[Any]:
         """List available browser tools"""
         if not self._session:
@@ -139,7 +121,7 @@ class PlaywrightClient(McpClient):
         if not self._session:
             raise RuntimeError("Not connected to Playwright server")
 
-        actual_timeout = self._resolve_call_bound(timeout)
+        actual_timeout = float(timeout) if isinstance(timeout, (int, float)) and timeout > 0 else None
         deadline = asyncio.timeout(actual_timeout)
         try:
             logger.info(f"Calling browser tool '{tool_name}' with arguments: {arguments}")

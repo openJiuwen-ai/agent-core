@@ -119,10 +119,13 @@ class TestCallToolTimeoutForwarding(unittest.IsolatedAsyncioTestCase):
                 result = await client.call_tool("solve", {})
                 self.assertEqual(result, "ok")
 
-    async def test_configured_timeout_s_bounds_call_without_explicit_timeout(self):
-        """``params["timeout_s"]`` bounds the call when the caller did not
-        pass an explicit timeout (issue #1976: config path must work too)."""
-        for client_type, client_cls in (("stdio", StdioClient), ("playwright", PlaywrightClient)):
+    async def test_configured_operation_timeout_does_not_bound_tool_calls(self):
+        """Keep existing operation-timeout configuration separate from tool calls."""
+        for client_type, client_cls in (
+            ("stdio", StdioClient),
+            ("playwright", PlaywrightClient),
+            ("streamable-http", StreamableHttpClient),
+        ):
             with self.subTest(client=client_type):
                 config = McpServerConfig(
                     server_name="cfg-server",
@@ -131,9 +134,8 @@ class TestCallToolTimeoutForwarding(unittest.IsolatedAsyncioTestCase):
                     params={"timeout_s": 0.05},
                 )
                 client = client_cls(config)
-                client._session = _RecordingSession(delay=10)
-                with self.assertRaises(TimeoutError):
-                    await client.call_tool("solve", {})
+                client._session = _RecordingSession(delay=0.1)
+                self.assertEqual(await client.call_tool("solve", {}), "ok")
 
     async def test_unbounded_call_preserves_underlying_timeout_error(self):
         """With ``NO_TIMEOUT`` and no configured ``timeout_s`` (bound=None),
