@@ -323,15 +323,23 @@ async def run_capacity_maintenance(
         stage_deadline = deadline
         while True:
             remaining = stage_deadline - time.monotonic()
-            if remaining <= 0 or cancelled():
+            if cancelled():
                 return skipped
             if reader is None:
-                reader = worker["loop"].run_in_executor(worker["io"], process.stdout.readline)
-            await asyncio.wait({reader}, timeout=min(0.05, remaining))
-            if not reader.done():
-                if remaining <= 0.05:
+                if remaining <= 0 and process.poll() is None:
                     return skipped
-                continue
+                reader = worker["loop"].run_in_executor(worker["io"], process.stdout.readline)
+            await asyncio.wait({reader}, timeout=min(0.05, remaining) if remaining > 0 else 0)
+            if not reader.done():
+                if remaining > 0.05:
+                    continue
+                # Slice expired. A dead worker can still have a completed
+                # commit sitting in the pipe; drain that line instead of
+                # reporting time_budget or worker_exited over a finished job.
+                if process.poll() is not None:
+                    await asyncio.wait({reader}, timeout=0.05)
+                if not reader.done():
+                    return skipped
             message = reader.result()
             reader = None
             if not message:

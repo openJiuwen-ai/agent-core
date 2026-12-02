@@ -12,22 +12,66 @@ import time
 from pathlib import Path
 
 
+def _flock_held_by_other_process(priority: Path) -> bool | None:
+    """Return whether another process holds flock on *priority*.
+
+    Linux flock is per open file description, so FileLock(timeout=0) in this
+    worker races its own cleanup/commit probes and looks like a publisher.
+    Reading /proc/locks does not take the lock. None means it is unreadable.
+    """
+    try:
+        info = priority.stat()
+    except OSError:
+        return False
+    token = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+    try:
+        with open("/proc/locks", encoding="ascii") as fh:
+            my_pid = os.getpid()
+            for line in fh:
+                if token not in line:
+                    continue
+                parts = line.split()
+                if len(parts) < 5 or parts[1] != "FLOCK":
+                    continue
+                try:
+                    pid = int(parts[4])
+                except ValueError:
+                    continue
+                if pid != my_pid:
+                    return True
+        return False
+    except OSError:
+        return None
+
+
 def serve(startup_seconds: float) -> None:
     output = sys.stdout
     # Agent imports may log to stdout. Keep them off this private JSON stream.
     sys.stdout = sys.stderr
     deadline = [time.monotonic() + startup_seconds]
     active_state = [None]
+    publication_waiting = [lambda _state: False]
+
+    def publication_pending() -> bool:
+        state = active_state[0]
+        if state is None:
+            return False
+        observed = _flock_held_by_other_process(Path(state) / "context_priority.lock")
+        if observed is None:
+            return publication_waiting[0](state)
+        return observed
 
     def watchdog():
         while True:
             current = deadline[0]
-            publication_pending = (
-                active_state[0] is not None and _publication_waiting(active_state[0])
-            )
-            if publication_pending or (current is not None and time.monotonic() >= current):
+            pending = publication_pending()
+            if pending or (current is not None and time.monotonic() >= current):
                 # A stuck filesystem operation cannot defer its own deadline.
-                os.kill(os.getpid(), signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
+                # Re-read after the probe so a finished commit that already
+                # restored the overall budget is not killed on a stale snapshot.
+                current = deadline[0]
+                if publication_pending() or (current is not None and time.monotonic() >= current):
+                    os.kill(os.getpid(), signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
             time.sleep(0.005 if current is not None else 0.05)
 
     threading.Thread(target=watchdog, name="pcs-capacity-deadline", daemon=True).start()
@@ -38,6 +82,7 @@ def serve(startup_seconds: float) -> None:
         sys.path.append(package_root)
     from openjiuwen.harness.personal_context import context_capacity as capacity
     from openjiuwen.harness.personal_context._capacity_commit import _publication_waiting, commit
+    publication_waiting[0] = _publication_waiting
 
     def send(message):
         output.write(json.dumps(message) + "\n")
@@ -60,7 +105,10 @@ def serve(startup_seconds: float) -> None:
             plan = json.loads(manifest.read_text(encoding="utf-8"))
             return commit(plan, seconds=capacity.COMMIT_LOCK_SECONDS, deadline=deadline, on_commit=start_commit)
         finally:
+            # The write lock is already released. Keep this process alive long
+            # enough to emit commit_finished and the later result line.
             job_deadline[0] = overall_deadline
+            active_state[0] = None
             send({"event": "commit_finished"})
 
     job_deadline = deadline
