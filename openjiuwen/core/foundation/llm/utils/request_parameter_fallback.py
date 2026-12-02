@@ -144,12 +144,13 @@ class RequestParameterFallback:
     ) -> Any:
         scoped = is_disabled_thinking_fallback_allowed()
         retry_temperature = scoped or self._retry_without_temperature
-        if (
-            not retry_temperature
-            and not self._retry_without_stop
-            and not self._retry_without_top_p
-            and not self._retry_without_stream_options
-        ):
+        has_any_retry = any((
+            retry_temperature,
+            self._retry_without_stop,
+            self._retry_without_top_p,
+            self._retry_without_stream_options,
+        ))
+        if not has_any_retry:
             return await create(**params)
 
         request_params = self.apply_cached(params)
