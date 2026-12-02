@@ -1,84 +1,134 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Regression tests for legacy team workspace paths."""
+"""Regression tests for shared file handoffs from the project directory."""
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
-from openjiuwen.agent_teams.team_workspace.models import ConflictStrategy, WorkspaceMode
+from openjiuwen.agent_teams.schema.events import TeamEvent
+from openjiuwen.agent_teams.team_workspace import TeamWorkspaceConfig, TeamWorkspaceManager
+from openjiuwen.agent_teams.team_workspace.models import WorkspaceMode
 from openjiuwen.agent_teams.team_workspace.rails import TeamWorkspaceRail
+from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+from openjiuwen.core.single_agent.rail.base import ToolCallInputs
+from openjiuwen.core.sys_operation import OperationMode, SysOperation, SysOperationCard
+from openjiuwen.core.sys_operation.cwd import init_cwd
+from openjiuwen.harness.tools.filesystem import ReadFileTool, WriteFileTool
+
+
+def _context(tool_name, **arguments):
+    call = ToolCall(id="call", name=tool_name, type="function", arguments=json.dumps(arguments))
+    inputs = ToolCallInputs(tool_call=call, tool_name=tool_name, tool_args=call.arguments)
+    return SimpleNamespace(inputs=inputs, extra={})
 
 
 @pytest.mark.asyncio
 @pytest.mark.level0
-async def test_legacy_hub_path_is_rewritten_before_read_tool_runs():
-    team_name = "oc_team_preset-research-insight_officeclaw_1a03cd0f2a9_26b2ec1a2e78"
-    workspace = SimpleNamespace(
-        workspace_path="/shared/team-workspace",
-        team_name=team_name,
-        mode=WorkspaceMode.LOCAL,
+@pytest.mark.parametrize(
+    "handoff_path",
+    [
+        "absolute",
+        "native-alias",
+        ".team/alpha/report.md",
+        r".team\report.md",
+    ],
+)
+async def test_shared_handoff_from_project_cwd(tmp_path, handoff_path, monkeypatch):
+    project = tmp_path / "project"
+    shared = tmp_path / "physical shared data" / "team-workspace"
+    project.mkdir()
+    shared.mkdir(parents=True)
+    init_cwd(str(project))
+    publish_event = AsyncMock()
+    workspace = TeamWorkspaceManager(
+        config=TeamWorkspaceConfig(),
+        workspace_path=str(shared),
+        team_name="alpha",
+        publish_event=publish_event,
     )
-    rail = TeamWorkspaceRail(workspace_manager=workspace, member_name="researcher")
-    tool_args = {"file_path": f".team/{team_name}/artifacts/report.md"}
-    ctx = SimpleNamespace(
-        inputs=SimpleNamespace(tool_name="read_file", tool_args=tool_args),
+    auto_commit = AsyncMock()
+    monkeypatch.setattr(workspace, "auto_commit", auto_commit)
+    author = TeamWorkspaceRail(workspace, "author")
+    reader = TeamWorkspaceRail(workspace, "reader")
+    operation = SysOperation(SysOperationCard(id="shared-path-test", mode=OperationMode.LOCAL))
+    file_path = shared / "report.md"
+
+    write = _context("write_file", file_path=str(file_path), content="handoff contract")
+    await author.before_tool_call(write)
+    write.inputs.tool_result = await WriteFileTool(operation).invoke(json.loads(write.inputs.tool_args))
+    assert write.inputs.tool_result.success, write.inputs.tool_result.error
+    await author.after_tool_call(write)
+
+    if handoff_path == "native-alias":
+        from openjiuwen.agent_teams.team_workspace import access
+
+        monkeypatch.setattr(access, "_alias_root", lambda: tmp_path / "a")
+        alias = access.team_workspace_access_path(str(shared))
+        assert alias != str(shared)
+        handoff_path = str(Path(alias) / "report.md")
+    elif handoff_path == "absolute":
+        handoff_path = str(file_path)
+    read = _context("read_file", file_path=handoff_path)
+    await reader.before_tool_call(read)
+    result = await ReadFileTool(operation).invoke(json.loads(read.inputs.tool_args))
+
+    assert result.success, result.error
+    assert "handoff contract" in result.data["content"]
+    assert not (project / ".team").exists()
+    auto_commit.assert_awaited_once_with("report.md", "author")
+    publish_event.assert_awaited_once()
+    event_name, event = publish_event.await_args.args
+    assert event_name == TeamEvent.WORKSPACE_ARTIFACT_UPDATED
+    assert event.artifact_path == "report.md"
+
+
+@pytest.mark.asyncio
+async def test_relative_project_team_directory_keeps_its_own_files(tmp_path):
+    project = tmp_path / "project"
+    (project / ".team").mkdir(parents=True)
+    init_cwd(str(project))
+    shared = tmp_path / "team-workspace"
+    shared.mkdir()
+    manager = TeamWorkspaceManager(
+        config=TeamWorkspaceConfig(), workspace_path=str(shared), team_name="alpha"
     )
-
-    await rail.before_tool_call(ctx)
-
-    assert tool_args["file_path"] == ".team/artifacts/report.md"
+    rail = TeamWorkspaceRail(manager, "reader")
+    call = _context("read_file", file_path="./.team/report.md")
+    await rail.before_tool_call(call)
+    assert json.loads(call.inputs.tool_args)["file_path"] == "./.team/report.md"
 
 
 @pytest.mark.asyncio
 @pytest.mark.level0
-async def test_flat_windows_write_path_is_persisted_for_after_tool_call():
-    commits = []
-
-    async def auto_commit(path, member_name):
-        commits.append((path, member_name))
-
-    workspace = SimpleNamespace(
-        workspace_path=r"C:\shared\team-workspace",
-        team_name="team-alpha",
-        mode=WorkspaceMode.LOCAL,
-        config=SimpleNamespace(
-            conflict_strategy=ConflictStrategy.MERGE,
-            version_control=True,
-        ),
-        auto_commit=auto_commit,
-        publish_event=None,
+async def test_workspace_policy_uses_correct_arguments_and_file_key(tmp_path, monkeypatch):
+    shared = tmp_path / "team"
+    other = tmp_path / "team-other"
+    workspace = TeamWorkspaceManager(
+        config=TeamWorkspaceConfig(),
+        workspace_path=str(shared),
+        team_name="alpha",
     )
-    rail = TeamWorkspaceRail(workspace_manager=workspace, member_name="researcher")
-    tool_args = {"file_path": r".team\artifacts\report.md"}
-    ctx = SimpleNamespace(
-        inputs=SimpleNamespace(tool_name="write_file", tool_args=tool_args),
-        extra={},
-    )
+    rail = TeamWorkspaceRail(workspace, "reader")
 
-    await rail.before_tool_call(ctx)
-    await rail.after_tool_call(ctx)
+    assert await workspace.acquire_lock("report.md", "author", "Author")
+    write = _context("write_file", file_path=str(shared / "report.md"))
+    await rail.before_tool_call(write)
+    assert "locked by Author" in write.extra["workspace_lock_rejected"]
 
-    assert tool_args["file_path"] == ".team/artifacts/report.md"
-    assert commits == [("artifacts/report.md", "researcher")]
+    unrelated = _context("write_file", file_path=str(other / "report.md"))
+    await rail.before_tool_call(unrelated)
+    assert "workspace_lock_rejected" not in unrelated.extra
 
-
-@pytest.mark.asyncio
-@pytest.mark.level0
-async def test_non_team_windows_path_is_not_rewritten():
-    workspace = SimpleNamespace(
-        workspace_path=r"C:\shared\team-workspace",
-        team_name="team-alpha",
-        mode=WorkspaceMode.LOCAL,
-    )
-    rail = TeamWorkspaceRail(workspace_manager=workspace, member_name="researcher")
-    tool_args = {"file_path": r"docs\report.md"}
-    ctx = SimpleNamespace(
-        inputs=SimpleNamespace(tool_name="read_file", tool_args=tool_args),
-    )
-
-    await rail.before_tool_call(ctx)
-
-    assert tool_args["file_path"] == r"docs\report.md"
+    pull = AsyncMock()
+    monkeypatch.setattr(workspace, "pull", pull)
+    workspace.mode = WorkspaceMode.DISTRIBUTED
+    await rail.before_tool_call(_context("list_files", path=str(other)))
+    pull.assert_not_awaited()
+    await rail.before_tool_call(_context("list_files", path=str(shared)))
+    pull.assert_awaited_once()
