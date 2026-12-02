@@ -60,7 +60,7 @@ class Echo(Tool):
 
 
 def agent(primary_model: Model, moa: MoAConfig | None = None, *, tools=None, rails=None, enable_task_loop=False):
-    needs_skill_loading = moa is not None and moa.mode == "aggregator_on_demand"
+    needs_skill_loading = moa is not None and moa.mode in ("aggregator_on_demand", "jev_routed")
     operation = SysOperation(SysOperationCard(id="moa-test-skill-loader")) if needs_skill_loading else None
     return create_deep_agent(
         model=primary_model,

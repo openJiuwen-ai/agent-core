@@ -452,10 +452,11 @@ async def test_reference_request_assigns_a_private_proposal_role_without_tools()
     ]
     before = [message.model_dump() for message in messages]
 
-    sources, success_count = await consult(MoAConfig(reference_models=(reference,)), messages)
+    result = await consult(MoAConfig(reference_models=(reference,)), messages)
 
-    assert sources == (ProposalSource(1, "Inspect the failing assertion."),)
-    assert success_count == 1
+    assert result.sources == (ProposalSource(1, "Inspect the failing assertion."),)
+    assert result.success_count == 1
+    assert result.empty_count == result.failure_count == 0
     request = reference.invoke.await_args.kwargs
     assert request["tools"] is None
     assert [message.role for message in request["messages"]] == ["system", "user"]
