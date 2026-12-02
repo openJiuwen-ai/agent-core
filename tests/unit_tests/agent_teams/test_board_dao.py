@@ -131,9 +131,7 @@ def test_cursor_replay_never_skips_unread_on_seqs_or_filtered_reads(tmp_path: Pa
     assert dao.unread_count("reviewer") == 0
 
 
-def test_fsync_io_error_is_logged_and_propagated(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_fsync_io_error_is_logged_and_propagated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     jsonl = tmp_path / "fsync_fail.jsonl"
     dao = BoardDao("team-fsync", jsonl_path=jsonl)
 

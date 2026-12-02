@@ -36,9 +36,7 @@ from typing import Any, Sequence
 logger = logging.getLogger(__name__)
 
 _REF_SEQ_RE = re.compile(r"(?<![A-Za-z0-9_])#(\d+)\b")
-_NON_FSYNCABLE_ERRNOS = frozenset(
-    e for e in (errno.EINVAL, getattr(errno, "EOPNOTSUPP", errno.EINVAL), errno.EBADF)
-)
+_NON_FSYNCABLE_ERRNOS = frozenset(e for e in (errno.EINVAL, getattr(errno, "EOPNOTSUPP", errno.EINVAL), errno.EBADF))
 
 
 class BoardBudgetExceededError(RuntimeError):
@@ -72,15 +70,11 @@ def _validate_jsonl_path(jsonl_path: Path, *, strict_path: bool) -> Path:
         if target.is_symlink():
             target_resolved = os.path.normcase(str(target.resolve()))
             if not target_resolved.startswith(parent_resolved + os.sep):
-                raise ValueError(
-                    f"Refusing symlink JSONL path escaping parent directory: {target}"
-                )
+                raise ValueError(f"Refusing symlink JSONL path escaping parent directory: {target}")
         if parent.is_symlink():
             grandparent_resolved = os.path.normcase(str(parent.parent.resolve()))
             if not parent_resolved.startswith(grandparent_resolved + os.sep):
-                raise ValueError(
-                    f"Refusing symlink parent directory escaping root: {parent}"
-                )
+                raise ValueError(f"Refusing symlink parent directory escaping root: {parent}")
     return target
 
 
@@ -100,6 +94,7 @@ class BoardMessage:
     created_at: str = field(default_factory=_utc_iso_now)
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize this board message to a JSON-compatible dictionary."""
         data = asdict(self)
         data["mentions"] = list(self.mentions)
         data["ref_seqs"] = list(self.ref_seqs)
@@ -107,6 +102,7 @@ class BoardMessage:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "BoardMessage":
+        """Deserialize a ``BoardMessage`` from a dictionary."""
         return cls(
             team_id=str(raw["team_id"]),
             seq=int(raw["seq"]),
@@ -129,9 +125,9 @@ class BoardCursor:
     last_read_seq: int = 0
 
     def advance(self, seq: int) -> int:
+        """Monotonically advance ``last_read_seq`` to at least ``seq``."""
         val = int(seq)
-        if val > self.last_read_seq:
-            self.last_read_seq = val
+        self.last_read_seq = max(self.last_read_seq, val)
         return self.last_read_seq
 
 
@@ -156,19 +152,15 @@ class BoardDao:
         self.team_id = str(team_id).strip()
         self._strict_path = bool(strict_path)
         self._jsonl_path = (
-            _validate_jsonl_path(Path(jsonl_path), strict_path=self._strict_path)
-            if jsonl_path is not None
-            else None
+            _validate_jsonl_path(Path(jsonl_path), strict_path=self._strict_path) if jsonl_path is not None else None
         )
         self.max_messages = int(max_messages) if max_messages is not None else None
-        self.max_content_chars = (
-            max(16, int(max_content_chars)) if max_content_chars is not None else None
-        )
+        self.max_content_chars = max(16, int(max_content_chars)) if max_content_chars is not None else None
 
         self._thread_lock = threading.RLock()
-        self._async_locks: weakref.WeakKeyDictionary[
-            asyncio.AbstractEventLoop, asyncio.Lock
-        ] = weakref.WeakKeyDictionary()
+        self._async_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+            weakref.WeakKeyDictionary()
+        )
         self._messages: list[BoardMessage] = []
         self._cursors: dict[str, BoardCursor] = {}
         self._corrupt_lines_skipped = 0
@@ -187,10 +179,12 @@ class BoardDao:
 
     @property
     def jsonl_path(self) -> Path | None:
+        """Return the configured JSONL persistence path, if any."""
         return self._jsonl_path
 
     @property
     def corrupt_lines_skipped(self) -> int:
+        """Return the number of corrupt JSONL lines skipped during hydration."""
         return self._corrupt_lines_skipped
 
     def _hydrate_from_jsonl(self) -> None:
@@ -230,19 +224,23 @@ class BoardDao:
         self._corrupt_lines_skipped = skipped
 
     def head_seq(self) -> int:
+        """Return the highest committed sequence number (0 when empty)."""
         with self._thread_lock:
             return self._messages[-1].seq if self._messages else 0
 
     def message_count(self) -> int:
+        """Return the total number of committed messages on this board."""
         with self._thread_lock:
             return len(self._messages)
 
     def get_cursor(self, member_name: str) -> int:
+        """Return the last read sequence number for ``member_name``."""
         with self._thread_lock:
             cur = self._cursors.get(member_name)
             return cur.last_read_seq if cur is not None else 0
 
     def advance_cursor(self, member_name: str, seq: int) -> int:
+        """Monotonically advance ``member_name``'s read watermark to ``seq``."""
         with self._thread_lock:
             cur = self._cursors.get(member_name)
             if cur is None:
@@ -251,13 +249,10 @@ class BoardDao:
             return cur.advance(seq)
 
     def unread_count(self, member_name: str, *, channel: str | None = None) -> int:
+        """Count messages after ``member_name``'s cursor, optionally filtered by channel."""
         with self._thread_lock:
             since = self.get_cursor(member_name)
-            return sum(
-                1
-                for m in self._messages
-                if m.seq > since and (channel is None or m.channel == channel)
-            )
+            return sum(1 for m in self._messages if m.seq > since and (channel is None or m.channel == channel))
 
     def _needs_leading_newline(self) -> bool:
         """Return True if an existing non-empty JSONL file lacks a trailing newline."""
@@ -304,20 +299,14 @@ class BoardDao:
     ) -> BoardMessage:
         with self._thread_lock:
             if self.max_messages is not None and len(self._messages) >= self.max_messages:
-                raise BoardBudgetExceededError(
-                    f"Board '{self.team_id}' reached max_messages={self.max_messages}"
-                )
+                raise BoardBudgetExceededError(f"Board '{self.team_id}' reached max_messages={self.max_messages}")
             text = str(content or "")
             if self.max_content_chars is not None and len(text) > self.max_content_chars:
                 text = text[: self.max_content_chars - 3].rstrip() + "..."
 
             next_seq = (self._messages[-1].seq if self._messages else 0) + 1
             norm_mentions = tuple(
-                dict.fromkeys(
-                    "all" if str(m).strip() == "*" else str(m).strip()
-                    for m in mentions
-                    if str(m).strip()
-                )
+                dict.fromkeys("all" if str(m).strip() == "*" else str(m).strip() for m in mentions if str(m).strip())
             )
             msg = BoardMessage(
                 team_id=self.team_id,
