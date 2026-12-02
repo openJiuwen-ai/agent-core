@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 from dataclasses import asdict, dataclass, replace
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from openjiuwen.agent_evolving.attribution.events import emit_single_llm_event
@@ -117,22 +118,60 @@ def _finish_reason(response: Any) -> str | None:
     return getattr(response, "finish_reason", None)
 
 
-def _shorten(value: Any) -> tuple[Any, bool]:
+def _retry_policy(error: Exception) -> tuple[str, int, float]:
+    """Return the failure category, retry cap and provider-requested delay."""
+    cause: BaseException | None = error
+    seen = set()
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        response = getattr(cause, "response", None)
+        status = getattr(cause, "status_code", None) or getattr(response, "status_code", None)
+        if status == 429:
+            body = getattr(cause, "body", None)
+            detail = body.get("error", body) if isinstance(body, dict) else {}
+            if isinstance(detail, dict) and detail.get("code") in ("insufficient_quota", "billing_hard_limit_reached"):
+                return "quota", 0, 0
+            headers = getattr(response, "headers", None) or {}
+            value = headers.get("Retry-After", "")
+            try:
+                delay = float(value)
+            except (TypeError, ValueError):
+                try:
+                    delay = parsedate_to_datetime(value).timestamp() - time.time()
+                except (TypeError, ValueError, OverflowError):
+                    delay = 0
+            return "rate_limit", 7, max(0, delay)
+        if isinstance(cause, TimeoutError) or status == 408 or "timeout" in type(cause).__name__.lower():
+            return "timeout", 3, 0
+        if isinstance(status, int) and 400 <= status < 500:
+            return "request_rejected", 0, 0
+        if isinstance(status, int) and 500 <= status < 600:
+            return "provider_error", 3, 0
+        cause = cause.__cause__ or cause.__context__
+    return "request_error", 3, 0
+
+
+_CONTEXT_RETRY_FIELD_LIMITS = (8192, 4096, 2048)
+_OMITTED_MIDDLE = "\n[context overflow: middle text omitted]\n"
+
+
+def _shorten(value: Any, field_limit: int) -> tuple[Any, bool]:
     """Last resort after a provider context rejection; never remove nodes or identity fields."""
     if isinstance(value, list):
-        children = [_shorten(item) for item in value]
+        children = [_shorten(item, field_limit) for item in value]
         return [item for item, _ in children], any(cut for _, cut in children)
     if not isinstance(value, dict):
         return value, False
     result, fields, changed = {}, [], False
     for key, item in value.items():
         long_fields = {"content", "arguments", "text", "narrative", "summary", "old_string", "new_string"}
-        if key in long_fields and isinstance(item, str) and len(item) > 8192:
-            result[key] = item[:4096] + "\n[context overflow: middle text omitted]\n" + item[-4096:]
+        if key in long_fields and isinstance(item, str) and len(item) > field_limit:
+            edge = (field_limit - len(_OMITTED_MIDDLE)) // 2
+            result[key] = item[:edge] + _OMITTED_MIDDLE + item[-edge:]
             fields.append(key)
             changed = True
         else:
-            result[key], cut = _shorten(item)
+            result[key], cut = _shorten(item, field_limit)
             changed = changed or cut
     if fields:
         result["truncated_fields"] = fields
@@ -156,52 +195,81 @@ class _Runner:
         self.tree.warnings.append(item)
 
     async def call(self, purpose: str, payload: Any, properties: dict, required: list[str], validate: Any,
-                   *, retries: int | None = None) -> tuple:
+                   *, retries: int | None = None) -> Any:
         stage = purpose.split(":", 1)[0]
         prompts = summary_prompts(self.language, stage)
         tool = {"type": "function", "function": {"name": "report_summary", "description": prompts["report"],
                 "parameters": {"type": "object", "properties": properties, "required": required}}}
-        feedback, shortened = "", False
+        original_payload = payload
+        feedback = ""
+        failures: dict[str, int] = {}
         retries = self.limits.retries if retries is None else retries
-        async with self.semaphore:
-            for attempt in range(retries + 1):
-                started, error = time.time_ns(), None
-                response = None
-                try:
-                    content = {"purpose": purpose, "input": payload,
-                               "output_guidance": prompts["guidance"][stage],
-                               "retry_feedback": feedback}
+        for attempt in range(retries + 1):
+            started, error = time.time_ns(), None
+            response = None
+            delay = 0.0
+            try:
+                content = {"purpose": purpose, "input": payload,
+                           "output_guidance": prompts["guidance"][stage],
+                           "retry_feedback": feedback}
+                async with self.semaphore:
+                    started = time.time_ns()
                     response = await asyncio.wait_for(self.model.invoke([
                         {"role": "system", "content": prompts["system"]},
                         {"role": "user", "content": json.dumps(content, ensure_ascii=False)},
                     ], tools=[tool], temperature=0.0), timeout=self.limits.timeout_s)
-                    if _finish_reason(response) in {"length", "max_tokens"}:
-                        raise ValueError("model output truncated")
-                    reports = [c for c in _response_tool_calls(response)
-                               if (c.get("function") or c).get("name") == "report_summary"]
-                    if len(reports) != 1:
-                        raise ValueError("expected one report_summary tool call")
-                    return validate(_arguments(reports[0])), shortened
-                except asyncio.CancelledError:
-                    error = "cancelled"
+                if _finish_reason(response) in {"length", "max_tokens"}:
+                    raise ValueError("model output truncated")
+                reports = [c for c in _response_tool_calls(response)
+                           if (c.get("function") or c).get("name") == "report_summary"]
+                if len(reports) != 1:
+                    raise ValueError("expected one report_summary tool call")
+                return validate(_arguments(reports[0]))
+            except asyncio.CancelledError:
+                error = "cancelled"
+                raise
+            except Exception as exc:
+                error = str(exc)[:200] or type(exc).__name__
+                if _finish_reason(response):
+                    error += f" (finish_reason={_finish_reason(response)})"
+                feedback = prompts["retry"].format(error=error)
+                if attempt == retries:
                     raise
-                except Exception as exc:
-                    error = str(exc)[:200] or type(exc).__name__
-                    if _finish_reason(response):
-                        error += f" (finish_reason={_finish_reason(response)})"
-                    feedback = prompts["retry"].format(error=error)
-                    if _context_overflow(exc) and attempt < retries:
-                        payload, cut = _shorten(payload)
-                        shortened = shortened or cut
-                        if cut:
+                if _finish_reason(response) in {"length", "max_tokens"}:
+                    category, cap = "output_truncated", 3
+                    feedback += (" 请缩短每项摘要，只保留关键事实并完整提交。" if self.language == "zh"
+                                 else " Shorten each account to key facts and submit the complete result.")
+                elif response is not None:
+                    category, cap = "format", 3
+                else:
+                    category, cap, delay = _retry_policy(exc)
+                    if category in {"request_error", "request_rejected"} and _context_overflow(exc):
+                        context_retries = failures.get("context", 0)
+                        if context_retries >= len(_CONTEXT_RETRY_FIELD_LIMITS):
+                            raise exc
+                        field_limit = _CONTEXT_RETRY_FIELD_LIMITS[context_retries]
+                        payload, cut = _shorten(original_payload, field_limit)
+                        if not cut:
+                            raise exc
+                        category, cap = "context", len(_CONTEXT_RETRY_FIELD_LIMITS)
+                        if context_retries == 0:
                             self.warn("input_truncated", purpose + ": provider context limit; original nodes retained")
-                            feedback += prompts["shortened"]
-                    if attempt == retries:
-                        raise
-                finally:
-                    emit_single_llm_event(self.sink, stage="trajectory_summary", model=self.model_name,
-                        counter=self.counter, started_at_ns=started, ended_at_ns=time.time_ns(),
-                        retry_index=attempt, error=error, preview=purpose)
+                count = failures.get(category, 0)
+                if count >= cap or delay > 60:
+                    raise
+                failures[category] = count + 1
+                if failures.get("context"):
+                    feedback += prompts["shortened"]
+                if category == "rate_limit":
+                    delay = delay or min(60, 2 ** (count + 1))
+                elif category in {"timeout", "provider_error", "request_error"}:
+                    delay = 0.25 * 2 ** count
+            finally:
+                emit_single_llm_event(self.sink, stage="trajectory_summary", model=self.model_name,
+                    counter=self.counter, started_at_ns=started, ended_at_ns=time.time_ns(),
+                    retry_index=attempt, error=error, preview=purpose)
+            if delay:
+                await asyncio.sleep(delay)
 
     @staticmethod
     def narrative(report: Any) -> str:
@@ -384,12 +452,12 @@ class _Runner:
             return text, self.leaf_problems(report.get("problems", []), segment, allowed)
 
         try:
-            (segment.narrative, segment.problems), cut = await self.call(
+            segment.narrative, segment.problems = await self.call(
                 "segment: summarize primary nodes and material issues",
                 {**(payload if payload is not None else _segment_input(segment, nodes)), "reference": context},
                 {"narrative": _TEXT, "problems": {"type": "array", "items": _LEAF}},
                 ["narrative", "problems"], validate)
-            segment.status = "degraded" if cut else "completed"
+            segment.status = "completed"
         except Exception as exc:
             self.warn("segment_failed", str(exc) or type(exc).__name__, segment.segment_id)
 
@@ -411,7 +479,7 @@ class _Runner:
 
         reports = []
         try:
-            reports, _ = await self.call(
+            reports = await self.call(
                 "segment_batch: summarize independent short-turn segments",
                 {"reference": context, "segments": [payload for _, _, payload in entries]},
                 {"results": {"type": "array", "items": item_schema,
@@ -472,9 +540,9 @@ class _Runner:
             payload = {"children": items, "problems": [_problem_input(p) for p in problems]}
             if inputs:
                 payload["inputs"] = [asdict(value) for value in inputs]
-            (text, merged, display), cut = await self.call(purpose, payload, properties,
+            text, merged, display = await self.call(purpose, payload, properties,
                 ["narrative", "problems"] + (["display_summary"] if root else []), validate)
-            return _MergeResult(text, "completed" if complete and not cut else "degraded", merged, display)
+            return _MergeResult(text, "completed" if complete else "degraded", merged, display)
         except Exception as exc:
             self.warn("merge_failed", purpose + ": " + (str(exc) or type(exc).__name__))
             note = "归并未完成，以下保留各子项摘要。" if self.language == "zh" else "Merge incomplete. Child summaries follow."
@@ -546,7 +614,4 @@ async def summarize_trajectory(
     tree.trajectory_summary, tree.status = merged.narrative, merged.status
     tree.problems = [replace(p, problem_id=f"problem:{i}") for i, p in enumerate(merged.problems)]
     tree.display_summary = merged.display_summary
-    incomplete_codes = {"display_summary_missing", "turn_identity_fallback", "turn_number_conflict", "problem_rejected"}
-    if tree.status == "completed" and any(w.get("code") in incomplete_codes for w in tree.warnings):
-        tree.status = "degraded"
     return tree
