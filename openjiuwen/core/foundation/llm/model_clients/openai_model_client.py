@@ -401,47 +401,36 @@ class _AffinityGatewayStatusError(ValueError):
         *,
         status_code: int,
         body: Any = None,
-        error_message: Optional[str] = None,
-        param: Optional[str] = None,
-        code: Optional[str] = None,
-        error_type: Optional[str] = None,
+        details: Optional[Mapping[str, Any]] = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.body = body
-        self.message = error_message
-        self.param = param
-        self.code = code
-        self.type = error_type
+        info = details if isinstance(details, Mapping) else {}
+        self.message = str(info.get("message")) if info.get("message") is not None else None
+        self.param = str(info.get("param")) if info.get("param") is not None else None
+        self.code = str(info.get("code")) if info.get("code") is not None else None
+        self.type = str(info.get("type")) if info.get("type") is not None else None
 
 
 def _build_affinity_gateway_status_error(status_code: int, error_text: str) -> _AffinityGatewayStatusError:
     body: Any = None
-    error_message: Optional[str] = None
-    param: Optional[str] = None
-    code: Optional[str] = None
-    error_type: Optional[str] = None
+    details: Optional[Mapping[str, Any]] = None
     try:
         parsed_body = json.loads(error_text)
     except (ValueError, TypeError):
         parsed_body = None
     if isinstance(parsed_body, Mapping):
         body = dict(parsed_body)
-        details = parsed_body.get("error", parsed_body)
-        if isinstance(details, Mapping):
-            error_message = str(details.get("message")) if details.get("message") is not None else None
-            param = str(details.get("param")) if details.get("param") is not None else None
-            code = str(details.get("code")) if details.get("code") is not None else None
-            error_type = str(details.get("type")) if details.get("type") is not None else None
+        candidate = parsed_body.get("error", parsed_body)
+        if isinstance(candidate, Mapping):
+            details = candidate
     summary = summarize_provider_error_text(error_text, status_code=status_code)
     return _AffinityGatewayStatusError(
         f"API returned error {status_code}: {summary}",
         status_code=status_code,
         body=body,
-        error_message=error_message,
-        param=param,
-        code=code,
-        error_type=error_type,
+        details=details,
     )
 
 

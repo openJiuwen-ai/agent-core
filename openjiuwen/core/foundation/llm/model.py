@@ -171,11 +171,10 @@ class Model:
         # observers can attribute what they receive to this call and not to
         # another one running concurrently. See ``call_scope``.
         with LlmCallScope(unified_completion=True):
-            model_config = getattr(self, "model_config", None)
             runtime_lease = await KVCacheModelHook.begin(
                 self,
                 kwargs,
-                model or getattr(model_config, "model_name", None),
+                model or getattr(getattr(self, "model_config", None), "model_name", None),
             )
             succeeded = False
             try:
@@ -380,8 +379,6 @@ class Model:
                     if not succeeded:
                         try:
                             await _close_stream()
-                        except asyncio.CancelledError:
-                            raise
                         except Exception as close_error:
                             llm_logger.debug(
                                 "LLM stream teardown after abort failed.",

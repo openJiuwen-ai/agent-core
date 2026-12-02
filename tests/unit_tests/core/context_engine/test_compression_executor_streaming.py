@@ -114,7 +114,7 @@ async def test_stream_reassembles_multi_chunk_message_with_full_field_parity():
     usage = UsageMetadata(input_tokens=7, output_tokens=3, total_tokens=10)
     model = _StreamModel([
         AssistantMessageChunk(
-            content="Hel",
+            content="Sum",
             reasoning_content="th",
             tool_calls=[ToolCall(id="call-1", type="function", name="read", arguments='{"pa', index=0)],
             response_id="resp-1",
@@ -122,7 +122,7 @@ async def test_stream_reassembles_multi_chunk_message_with_full_field_parity():
             provider_metadata={"a": 1},
         ),
         AssistantMessageChunk(
-            content="lo",
+            content="mary",
             reasoning_content="ink",
             tool_calls=[ToolCall(id="call-1", type="function", name="", arguments='th":1}', index=0)],
             usage_metadata=usage,
@@ -134,7 +134,7 @@ async def test_stream_reassembles_multi_chunk_message_with_full_field_parity():
     result = await executor.invoke(_request())
 
     response = result.response
-    assert response.content == "Hello"
+    assert response.content == "Summary"
     # reasoning_content stays strictly isolated from content
     assert response.reasoning_content == "think"
     assert response.tool_calls is not None
@@ -167,13 +167,13 @@ async def test_non_chunk_stream_items_are_ignored_and_empty_stream_yields_empty_
 async def test_output_parser_runs_once_post_stream_and_is_not_forwarded_to_stream():
     parser = _Parser()
     model = _StreamModel([
-        AssistantMessageChunk(content="Hel"),
-        AssistantMessageChunk(content="lo"),
+        AssistantMessageChunk(content="Sum"),
+        AssistantMessageChunk(content="mary"),
     ])
     result = await CompressionExecutor(model, enable_streaming=True).invoke(_request(output_parser=parser))
 
-    assert parser.calls == ["Hello"]
-    assert result.response.parser_content == {"parsed": "Hello"}
+    assert parser.calls == ["Summary"]
+    assert result.response.parser_content == {"parsed": "Summary"}
     assert model.stream_calls
     assert "output_parser" not in model.stream_calls[0]
 

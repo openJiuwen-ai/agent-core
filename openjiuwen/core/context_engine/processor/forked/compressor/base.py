@@ -391,13 +391,7 @@ class PrefixCompactProcessor(ContextProcessor):
 
         overflow_retry_index = 0
         transient_retry_count = 0
-        model = getattr(self._compression_executor, "_model", None)
-        scope_cm = (
-            model.compression_operation()
-            if hasattr(model, "compression_operation")
-            else contextlib.nullcontext()
-        )
-        with scope_cm as op_scope:
+        with self._compression_operation_scope() as op_scope:
             while True:
                 request = CompressionRequest.from_context_window(
                     prompt=prompt,
@@ -516,6 +510,12 @@ class PrefixCompactProcessor(ContextProcessor):
                 except Exception as exc:
                     logger.warning("[%s] compression failed: %s", self.processor_type(), exc, exc_info=True)
                     return None
+
+    def _compression_operation_scope(self) -> Any:
+        model = getattr(self._compression_executor, "_model", None)
+        if hasattr(model, "compression_operation"):
+            return model.compression_operation()
+        return contextlib.nullcontext()
 
     async def _invoke_compression(
         self,

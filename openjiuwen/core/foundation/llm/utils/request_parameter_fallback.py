@@ -204,23 +204,38 @@ class RequestParameterFallback:
                     is_stream=is_stream,
                 )
             else:
-                if rejected_stop and model_key:
-                    self._models_rejecting_stop[model_key] = None
-                    if len(self._models_rejecting_stop) > _MAX_STOP_CACHE_ENTRIES:
-                        self._models_rejecting_stop.popitem(last=False)
-                if rejected_stream_options and model_key:
-                    self._models_rejecting_stream_options[model_key] = None
-                    if len(self._models_rejecting_stream_options) > _MAX_STREAM_OPTIONS_CACHE_ENTRIES:
-                        self._models_rejecting_stream_options.popitem(last=False)
-                if rejected_temperature is not None:
-                    self._rejected_temperatures[rejected_temperature] = None
-                    if len(self._rejected_temperatures) > _MAX_TEMPERATURE_CACHE_ENTRIES:
-                        self._rejected_temperatures.popitem(last=False)
-                if rejected_top_p is not None:
-                    self._rejected_top_p[rejected_top_p] = None
-                    if len(self._rejected_top_p) > _MAX_TOP_P_CACHE_ENTRIES:
-                        self._rejected_top_p.popitem(last=False)
+                self._cache_successful_rejections(
+                    model_key=model_key,
+                    rejected_stop=rejected_stop,
+                    rejected_stream_options=rejected_stream_options,
+                    rejected_temperature=rejected_temperature,
+                    rejected_top_p=rejected_top_p,
+                )
                 return result
+
+    @staticmethod
+    def _remember_lru(cache: OrderedDict, key: Any, limit: int) -> None:
+        cache[key] = None
+        if len(cache) > limit:
+            cache.popitem(last=False)
+
+    def _cache_successful_rejections(
+        self,
+        *,
+        model_key: Optional[str],
+        rejected_stop: bool,
+        rejected_stream_options: bool,
+        rejected_temperature: Optional[tuple[str, str]],
+        rejected_top_p: Optional[tuple[str, str]],
+    ) -> None:
+        if rejected_stop and model_key:
+            self._remember_lru(self._models_rejecting_stop, model_key, _MAX_STOP_CACHE_ENTRIES)
+        if rejected_stream_options and model_key:
+            self._remember_lru(self._models_rejecting_stream_options, model_key, _MAX_STREAM_OPTIONS_CACHE_ENTRIES)
+        if rejected_temperature is not None:
+            self._remember_lru(self._rejected_temperatures, rejected_temperature, _MAX_TEMPERATURE_CACHE_ENTRIES)
+        if rejected_top_p is not None:
+            self._remember_lru(self._rejected_top_p, rejected_top_p, _MAX_TOP_P_CACHE_ENTRIES)
 
     @staticmethod
     def _without_stop(params: Mapping[str, Any]) -> dict[str, Any]:

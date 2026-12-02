@@ -141,6 +141,7 @@ class CompressionExecutor:
         request: CompressionRequest,
         **model_invoke_kwargs: Any,
     ) -> CompressionResult:
+        """Execute a compaction model call via non-streaming invoke or opt-in streaming."""
         messages = self.build_messages(request)
         scope_cm = (
             self._model.compression_operation()
@@ -148,90 +149,87 @@ class CompressionExecutor:
             else contextlib.nullcontext()
         )
         with scope_cm as op_scope:
-            if not self._enable_streaming:
-                invoke_kwargs: dict[str, Any] = {
-                    "messages": messages,
-                    "tools": request.tools,
-                    **model_invoke_kwargs,
-                }
-                if request.output_parser is not None:
-                    invoke_kwargs["output_parser"] = request.output_parser
-                try:
-                    response = await self._model.invoke(**invoke_kwargs)
-                except Exception as exc:
-                    raise classify_compression_error(exc) from exc
-                self._last_response = response
-                if op_scope is not None:
-                    op_scope.mark_succeeded()
-                return CompressionResult(
-                    response=response,
-                    usage=getattr(response, "usage_metadata", None) or getattr(response, "usage", None),
-                )
+            if self._enable_streaming:
+                response = await self._invoke_streaming(messages, request, model_invoke_kwargs)
+            else:
+                response = await self._invoke_non_streaming(messages, request, model_invoke_kwargs)
+            self._last_response = response
+            if op_scope is not None:
+                op_scope.mark_succeeded()
+            return CompressionResult(
+                response=response,
+                usage=getattr(response, "usage_metadata", None) or getattr(response, "usage", None),
+            )
 
-            stream_kwargs: dict[str, Any] = {
-                "messages": messages,
-                "tools": request.tools,
-                **model_invoke_kwargs,
-            }
-            # output_parser is deliberately absent from stream_kwargs: client
-            # streaming parsers run incrementally per chunk (and the OpenAI client
-            # disables its affinity-gateway fast path when one is set), so parsing
-            # happens once here on the reassembled message instead. compaction_timeout
-            # is never passed either: Model.stream()'s TTFT/idle watchdog governs,
-            # while the global transport timeout stays the outer backstop.
-            received_any_chunk = False
-            try:
-                accumulated: AssistantMessageChunk | None = None
-                async with contextlib.aclosing(self._model.stream(**stream_kwargs)) as stream_iterator:
-                    async for chunk in stream_iterator:
-                        received_any_chunk = True
-                        # LLM_STREAM_OUTPUT transform callbacks may yield objects
-                        # that are not message chunks; only real chunks accumulate.
-                        if isinstance(chunk, AssistantMessageChunk):
-                            accumulated = accumulated + chunk if accumulated is not None else chunk
-                if accumulated is not None:
-                    # Same conversion contract as Model.stream().
-                    response = AssistantMessage.model_validate(accumulated.model_dump())
-                else:
-                    response = AssistantMessage(content="")
-                if request.output_parser is not None and response.content:
-                    try:
-                        response.parser_content = await request.output_parser.parse(response.content)
-                    except Exception as parser_error:
-                        logger.warning(
-                            "[CompressionExecutor] output parser failed on reassembled stream: %s",
-                            parser_error,
-                        )
-                        response.parser_content = None
-                self._last_response = response
-                if op_scope is not None:
-                    op_scope.mark_succeeded()
-                return CompressionResult(
-                    response=response,
-                    usage=getattr(response, "usage_metadata", None) or getattr(response, "usage", None),
-                )
-            except Exception as exc:
-                if not _should_fallback_to_invoke(exc, received_any_chunk=received_any_chunk):
-                    raise classify_compression_error(exc) from exc
-                logger.warning(
-                    "[CompressionExecutor] streaming is unsupported by the endpoint before the first "
-                    "chunk (%s); falling back to non-streaming invoke().",
-                    exc,
-                )
-                invoke_kwargs = dict(stream_kwargs)
-                if request.output_parser is not None:
-                    invoke_kwargs["output_parser"] = request.output_parser
+    async def _invoke_non_streaming(
+        self,
+        messages: list[BaseMessage],
+        request: CompressionRequest,
+        model_invoke_kwargs: dict[str, Any],
+    ) -> Any:
+        invoke_kwargs: dict[str, Any] = {
+            "messages": messages,
+            "tools": request.tools,
+            **model_invoke_kwargs,
+        }
+        if request.output_parser is not None:
+            invoke_kwargs["output_parser"] = request.output_parser
+        try:
+            return await self._model.invoke(**invoke_kwargs)
+        except Exception as exc:
+            raise classify_compression_error(exc) from exc
+
+    async def _invoke_streaming(
+        self,
+        messages: list[BaseMessage],
+        request: CompressionRequest,
+        model_invoke_kwargs: dict[str, Any],
+    ) -> Any:
+        stream_kwargs: dict[str, Any] = {
+            "messages": messages,
+            "tools": request.tools,
+            **model_invoke_kwargs,
+        }
+        # output_parser is deliberately absent from stream_kwargs: client
+        # streaming parsers run incrementally per chunk (and the OpenAI client
+        # disables its affinity-gateway fast path when one is set), so parsing
+        # happens once here on the reassembled message instead. compaction_timeout
+        # is never passed either: Model.stream()'s TTFT/idle watchdog governs,
+        # while the global transport timeout stays the outer backstop.
+        received_any_chunk = False
+        try:
+            accumulated: AssistantMessageChunk | None = None
+            async with contextlib.aclosing(self._model.stream(**stream_kwargs)) as stream_iterator:
+                async for chunk in stream_iterator:
+                    received_any_chunk = True
+                    # LLM_STREAM_OUTPUT transform callbacks may yield objects
+                    # that are not message chunks; only real chunks accumulate.
+                    if isinstance(chunk, AssistantMessageChunk):
+                        accumulated = accumulated + chunk if accumulated is not None else chunk
+            response = (
+                AssistantMessage.model_validate(accumulated.model_dump())
+                if accumulated is not None
+                else AssistantMessage(content="")
+            )
+            if request.output_parser is not None and response.content:
                 try:
-                    response = await self._model.invoke(**invoke_kwargs)
-                except Exception as fallback_error:
-                    raise classify_compression_error(fallback_error) from fallback_error
-                self._last_response = response
-                if op_scope is not None:
-                    op_scope.mark_succeeded()
-                return CompressionResult(
-                    response=response,
-                    usage=getattr(response, "usage_metadata", None) or getattr(response, "usage", None),
-                )
+                    response.parser_content = await request.output_parser.parse(response.content)
+                except Exception as parser_error:
+                    logger.warning(
+                        "[CompressionExecutor] output parser failed on reassembled stream: %s",
+                        parser_error,
+                    )
+                    response.parser_content = None
+            return response
+        except Exception as exc:
+            if not _should_fallback_to_invoke(exc, received_any_chunk=received_any_chunk):
+                raise classify_compression_error(exc) from exc
+            logger.warning(
+                "[CompressionExecutor] streaming is unsupported by the endpoint before the first "
+                "chunk (%s); falling back to non-streaming invoke().",
+                exc,
+            )
+            return await self._invoke_non_streaming(messages, request, model_invoke_kwargs)
 
     @staticmethod
     def build_context_messages(request: CompressionRequest) -> list[BaseMessage]:
@@ -396,21 +394,20 @@ def _should_fallback_to_invoke(error: BaseException, *, received_any_chunk: bool
     Anything else fails closed so watchdog timeouts stay on the streaming retry
     ladder.
     """
-    if received_any_chunk:
-        return False
-    if isinstance(error, asyncio.CancelledError):
-        return False
-    if _is_timeout_error(error):
+    if received_any_chunk or isinstance(error, asyncio.CancelledError) or _is_timeout_error(error):
         return False
     http_codes = _extract_http_status_codes(error)
-    if any(code in {401, 403, 408, 413, 429} for code in http_codes):
-        return False
-    if any(code >= 500 and code != 501 for code in http_codes):
+    disallowed_http = any(
+        code in {401, 403, 408, 413, 429} or (code >= 500 and code != 501)
+        for code in http_codes
+    )
+    if disallowed_http:
         return False
     kind = classify_compression_error(error).kind
-    if kind not in {CompressionErrorKind.API_REQUEST_ERROR, CompressionErrorKind.UNKNOWN}:
-        return False
-    return _error_indicates_stream_unsupported(error)
+    return (
+        kind in {CompressionErrorKind.API_REQUEST_ERROR, CompressionErrorKind.UNKNOWN}
+        and _error_indicates_stream_unsupported(error)
+    )
 
 
 def _is_timeout_error(error: BaseException) -> bool:
