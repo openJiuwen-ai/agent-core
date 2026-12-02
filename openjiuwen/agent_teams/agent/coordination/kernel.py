@@ -412,7 +412,18 @@ class CoordinationKernel:
 
         member_name 仅作触发者留痕——检查口径是全局的（全部未分配
         PENDING），多成员耗尽共享一个闸，后触发者不再重复武装。
+
+        total 预算已耗尽时不武装：回合已进入收尾序列，重派被扩张闸
+        禁止，提示只会把 leader 引向必然被拒的动作。
         """
+        ledger = self._round_budget_ledger
+        if ledger is not None and ledger.exhausted:
+            team_logger.info(
+                "[CoordinationKernel] [MemberExhausted] takeover nudge not "
+                "armed: total budget exhausted (member=%s)",
+                member_name,
+            )
+            return
         if (
                 self._takeover_nudge_task is not None
                 and not self._takeover_nudge_task.done()
@@ -438,6 +449,16 @@ class CoordinationKernel:
             self._clear_takeover_nudge_slot()
             return
         try:
+            # 武装后窗口内 total 预算耗尽：回合已进入收尾序列，重派被
+            # 扩张闸禁止。fire 时复查（武装时另有同口径闸）。
+            ledger = self._round_budget_ledger
+            if ledger is not None and ledger.exhausted:
+                team_logger.info(
+                    "[CoordinationKernel] [MemberExhausted] takeover nudge "
+                    "skipped: total budget exhausted (triggered_by=%s)",
+                    triggered_by,
+                )
+                return
             host = self._host
             backend = getattr(host.infra, "team_backend", None)
             harness = getattr(host.resources, "harness", None)
@@ -457,6 +478,8 @@ class CoordinationKernel:
                     f"[接管提示] 成员耗尽回池的任务仍无人接棒：{ids}。"
                     "成员已不可用，请立即用 update_task 重派给其他成员，"
                     "或由你自行处理——不得搁置。"
+                    "已核对并确认完成的任务，请重派给可用成员由其提交完成；"
+                    "确认无需继续的任务，可用 update_task(status='cancelled') 关闭。"
                 )
             )
             team_logger.warning(
@@ -734,20 +757,49 @@ class CoordinationKernel:
         await self.on_member_exhausted("model_retry")
 
     async def _on_budget_wrap_up(self) -> dict:
-        """Leader budget exhausted.
+        """Leader budget exhausted: prepare the wrap-up prompt payload.
 
-        Runs BEFORE the leader's granted wrap-up round: stop every member's
-        in-flight round first, then put all unfinished tasks back on the
-        to-do list (order pinned by design — unassigning before stopping
-        would let a mid-flight member be re-dispatched its own task).
-        Fail-open per member/task: one failure must not abort the rest.
+        Order is pinned by design: stop every member's in-flight round
+        first, then put unfinished tasks back on the to-do list. Every
+        step is fail-open (one member/task failure must not abort the rest).
 
         Returns:
-            ``{"repooled": [ids], "counts": {pending, blocked, completed,
-            in_progress}}`` — fed into the wrap-up prompt so the summary
-            matches the board.
+            ``{"repooled": [ids], "counts": {...}, "assigned_tasks": [...]}``
+            — fed into the wrap-up prompt so the summary matches the board.
         """
-        empty = {
+        host = self._host
+        leader_name = host.member_name or "?"
+        await self._stop_in_flight_member_rounds(leader_name)
+
+        backend = getattr(host.infra, "team_backend", None)
+        if backend is None:
+            return self._empty_wrap_up_payload()
+        try:
+            tasks = await backend.db.task.get_team_tasks(backend.team_name)
+        except Exception:  # noqa: BLE001 - repool listing fail-open
+            team_logger.warning(
+                "[CoordinationKernel] [RoundBudget] [%s] wrap-up: "
+                "list in-flight tasks failed",
+                leader_name,
+                exc_info=True,
+            )
+            return self._empty_wrap_up_payload()
+
+        repooled = await self._repool_inflight_tasks(
+            backend, tasks, leader_name,
+        )
+        merged = self._merge_pending_into_repool_list(
+            tasks, repooled, leader_name,
+        )
+        return {
+            "repooled": merged,
+            "counts": self._classify_wrap_up_counts(tasks, repooled),
+            "assigned_tasks": self._collect_assigned_tasks(tasks, repooled),
+        }
+
+    @staticmethod
+    def _empty_wrap_up_payload() -> dict:
+        return {
             "repooled": [],
             "counts": {
                 "pending": 0,
@@ -755,11 +807,12 @@ class CoordinationKernel:
                 "completed": 0,
                 "in_progress": 0,
             },
+            "assigned_tasks": [],
         }
-        host = self._host
-        leader_name = host.member_name or "?"
-        # Step 1: stop all in-flight member rounds.
-        handles = list(host.spawn_manager.spawned_handles.items())
+
+    async def _stop_in_flight_member_rounds(self, leader_name: str) -> None:
+        """Cancel every running member round (per-member fail-open)."""
+        handles = list(self._host.spawn_manager.spawned_handles.items())
         for name, handle in handles:
             agent_ref = getattr(handle, "agent_ref", None)
             if agent_ref is None:
@@ -769,37 +822,30 @@ class CoordinationKernel:
                 if controller is not None and controller.is_agent_running():
                     await controller.cancel_agent()
                     team_logger.info(
-                        "[CoordinationKernel] [RoundBudget] [%s] wrap-up: cancelled in-flight round of %s",
+                        "[CoordinationKernel] [RoundBudget] [%s] wrap-up: "
+                        "cancelled in-flight round of %s",
                         leader_name,
                         name,
                     )
             except Exception:  # noqa: BLE001 - per-member fail-open
                 team_logger.warning(
-                    "[CoordinationKernel] [RoundBudget] [%s] wrap-up: cancel member %s failed",
+                    "[CoordinationKernel] [RoundBudget] [%s] wrap-up: "
+                    "cancel member %s failed",
                     leader_name,
                     name,
                     exc_info=True,
                 )
-        # Step 2: repool every owned in-flight task (IN_PROGRESS / PLANNING /
-        # IN_REVIEW -> PENDING, clear assignee). Same three-state set as the
-        # member-exhaustion chain.
-        backend = getattr(host.infra, "team_backend", None)
-        if backend is None:
-            return empty
+
+    @staticmethod
+    async def _repool_inflight_tasks(
+            backend: Any, tasks: list, leader_name: str,
+    ) -> list[str]:
+        """IN_PROGRESS / PLANNING / IN_REVIEW -> PENDING, clear assignee."""
         owned = {
             TaskStatus.IN_PROGRESS.value,
             TaskStatus.PLANNING.value,
             TaskStatus.IN_REVIEW.value,
         }
-        try:
-            tasks = await backend.db.task.get_team_tasks(backend.team_name)
-        except Exception:  # noqa: BLE001 - repool listing fail-open
-            team_logger.warning(
-                "[CoordinationKernel] [RoundBudget] [%s] wrap-up: list in-flight tasks failed",
-                leader_name,
-                exc_info=True,
-            )
-            return empty
         repooled: list[str] = []
         for task in tasks:
             if task.status not in owned:
@@ -809,19 +855,30 @@ class CoordinationKernel:
                 repooled.append(task.task_id)
             except Exception:  # noqa: BLE001 - per-task fail-open
                 team_logger.warning(
-                    "[CoordinationKernel] [RoundBudget] [%s] wrap-up: repool task %s failed",
+                    "[CoordinationKernel] [RoundBudget] [%s] wrap-up: "
+                    "repool task %s failed",
                     leader_name,
                     task.task_id,
                     exc_info=True,
                 )
         if repooled:
             team_logger.info(
-                "[CoordinationKernel] [RoundBudget] [%s] wrap-up: repooled %d in-flight tasks",
+                "[CoordinationKernel] [RoundBudget] [%s] wrap-up: "
+                "repooled %d in-flight tasks",
                 leader_name,
                 len(repooled),
             )
-        # 成员可能已在停轮时自助回池：把当前无主 PENDING
-        # 也纳入收尾清单，保证提示里的"回池待重派"完整（幂等去重）。
+        return repooled
+
+    @staticmethod
+    def _merge_pending_into_repool_list(
+            tasks: list, repooled: list[str], leader_name: str,
+    ) -> list[str]:
+        """Add already-unassigned pending tasks to the reassignment list.
+
+        Members may have repooled their own tasks while stopping; the
+        wrap-up prompt must list them too (idempotent de-dup).
+        """
         already_pending = [
             task.task_id
             for task in tasks
@@ -835,8 +892,13 @@ class CoordinationKernel:
                 leader_name,
                 len(merged) - len(repooled),
             )
-        # 收尾提示用的任务板现状：把刚退回待办的任务按“待办”计，
-        # 其余按原状态归类，避免总结把没做完的任务写成“进行中”。
+        return merged
+
+    @staticmethod
+    def _classify_wrap_up_counts(
+            tasks: list, repooled: list[str],
+    ) -> dict[str, int]:
+        """Board counts for the summary; repooled tasks count as pending."""
         repooled_set = set(repooled)
         counts = {
             "pending": 0,
@@ -858,7 +920,36 @@ class CoordinationKernel:
                 counts["completed"] += 1
             else:
                 counts["in_progress"] += 1
-        return {"repooled": merged, "counts": counts}
+        return counts
+
+    @staticmethod
+    def _collect_assigned_tasks(
+            tasks: list, repooled: list[str],
+    ) -> list[dict]:
+        """Unfinished tasks still assigned to members (not repooled).
+
+        PENDING/BLOCKED assignments stay on the board by design; the
+        wrap-up prompt must list them so the summary does not pretend
+        they do not exist.
+        """
+        repooled_set = set(repooled)
+        assigned: list[dict] = []
+        for task in tasks:
+            if task.task_id in repooled_set:
+                continue
+            if not getattr(task, "assignee", None):
+                continue
+            if task.status in (
+                    TaskStatus.COMPLETED.value,
+                    TaskStatus.CANCELLED.value,
+            ):
+                continue
+            assigned.append({
+                "task_id": task.task_id,
+                "status": task.status,
+                "assignee": task.assignee,
+            })
+        return assigned
 
     def setup(self, *, role: TeamRole) -> None:
         """Construct the event bus and dispatcher for the given role.

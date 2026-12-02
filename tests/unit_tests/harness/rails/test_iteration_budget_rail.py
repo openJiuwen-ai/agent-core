@@ -355,11 +355,90 @@ class TestWrapUpRound:
         text = _builder(ctx).get_section(
             SectionName.ITERATION_BUDGET
         ).render("cn")
-        assert "退回待办清单" in text
+        assert "可重派的无主待办任务" in text
+        assert "仍未完成且仍指派给成员的任务：无" in text
         assert "待办 2" in text
         assert "被前置任务卡住 6" in text
         assert "回池" not in text
         assert "进行中" in text  # 明确要求别把没做完的写成进行中
+
+    @pytest.mark.asyncio
+    async def test_wrap_up_section_lists_assigned_tasks(self):
+        """未回池但仍有指派的任务要进收尾清单。"""
+
+        async def _on_wrap_up():
+            return {
+                "repooled": ["p1-data"],
+                "counts": {"pending": 1, "blocked": 2, "completed": 1},
+                "assigned_tasks": [
+                    {
+                        "task_id": "count-2",
+                        "status": "pending",
+                        "assignee": "route-budget-analyst",
+                    },
+                    {
+                        "task_id": "count-3",
+                        "status": "blocked",
+                        "assignee": "visual-generator",
+                    },
+                ],
+            }
+
+        rail = TaskCompletionRail(enable_budget_wrap_up=True)
+        rail.on_budget_wrap_up = _on_wrap_up
+        rail.mark_member_budget_exhausted()
+        ctx = _make_ctx()
+        await rail.before_task_iteration(ctx)
+
+        assert rail._wrap_up_assigned == [
+            {
+                "task_id": "count-2",
+                "status": "pending",
+                "assignee": "route-budget-analyst",
+            },
+            {
+                "task_id": "count-3",
+                "status": "blocked",
+                "assignee": "visual-generator",
+            },
+        ]
+        text = _builder(ctx).get_section(
+            SectionName.ITERATION_BUDGET
+        ).render("cn")
+        assert "仍未完成且仍指派给成员的任务" in text
+        assert "count-2（待办，route-budget-analyst）" in text
+        assert "count-3（被阻塞，visual-generator）" in text
+
+    @pytest.mark.asyncio
+    async def test_prepare_payload_includes_assigned_tasks(self):
+        """主路径 render 直接吃 prepare 的返回 dict，必须带 assigned_tasks。"""
+
+        async def _on_wrap_up():
+            return {
+                "repooled": ["p1-data"],
+                "counts": {"pending": 1, "blocked": 1, "completed": 0},
+                "assigned_tasks": [
+                    {
+                        "task_id": "count-2",
+                        "status": "pending",
+                        "assignee": "route-budget-analyst",
+                    },
+                ],
+            }
+
+        rail = TaskCompletionRail(enable_budget_wrap_up=True)
+        rail.on_budget_wrap_up = _on_wrap_up
+        rail.mark_member_budget_exhausted()
+
+        payload = await rail.prepare_wrap_up_round()
+
+        assert payload["assigned_tasks"] == [
+            {
+                "task_id": "count-2",
+                "status": "pending",
+                "assignee": "route-budget-analyst",
+            },
+        ]
 
     @pytest.mark.asyncio
     async def test_wrap_up_entry_on_total_exhaustion(self):
