@@ -1233,15 +1233,14 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
         super().set_session_id(session_id)
 
     def _release_unfinished_spans(self, reason: str, owner: tuple[str | None, str | None]) -> None:
-        """End the unfinished spans of one execution and drop the handler's copies.
+        """End the unfinished spans of one already-finished execution.
 
-        ``owner`` is the ``(workflow_id, session_id)`` pair of the superseded
-        execution, the same key on_call_cancel uses. Switching to a new
-        workflow_id used to only clear ``_layer_root_spans`` and
-        ``_component_spans``. The same states stayed in ``_span_manager``
-        still recording, so memory grew with every interrupted execution and
-        later cleanup could not see those orphans. Spans of other sessions
-        in flight on this global handler are left alone.
+        ``owner`` is the ``(workflow_id, session_id)`` pair, the same key
+        on_call_cancel uses. Call this only when that execution has already
+        finished (cancel/error applied, or its root is no longer recording).
+        A still-recording run — including another workflow tool in the same
+        agent session — must not be passed here; it only vacates the node
+        maps. Spans of other executions on this global handler are left alone.
         """
         try:
             tracked = list(self._layer_root_spans.values()) + list(self._component_spans.values())
@@ -1316,10 +1315,10 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
         """Drop the node-map entries of one execution without ending its spans.
 
         The node maps are keyed by node id and cannot hold two executions
-        under the same key, so the run being replaced gives up its slots when
-        another session's root takes over. Its states stay in
-        ``_span_manager`` and keep recording until their own end events
-        arrive.
+        under the same key, so the run being replaced gives up its slots.
+        That includes another session and a still-recording workflow in the
+        same session. Its states stay in ``_span_manager`` and keep recording
+        until their own end, cancel, or drop.
         """
         for mapping in (self._layer_root_spans, self._component_spans):
             for key, state in list(mapping.items()):
@@ -1413,6 +1412,33 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
                 return state
         return None
 
+    def _execution_already_finished(self, root: OtelSpanState) -> bool:
+        """Whether the execution in the shared root slot is already done.
+
+        A matching session_id is not proof. Workflow sessions inherit the
+        agent's session_id, so parallel workflow tools share it while both
+        are still in flight. Release only when cancel/error was already
+        applied to this root, or the root span is no longer recording.
+        """
+        if self._cancel_or_error_received(root):
+            return True
+        try:
+            return not root.span.is_recording()
+        except Exception:
+            return False
+
+    @staticmethod
+    def _cancel_or_error_received(root: OtelSpanState) -> bool:
+        """Whether this root already carries a cancel or error terminal status."""
+        try:
+            attributes = getattr(root.span, "attributes", None) or {}
+            if attributes.get(OJ_STATUS) in (NodeStatus.ERROR.value, NodeStatus.INTERRUPTED.value):
+                return True
+            span_status = getattr(root.span, "status", None)
+            return getattr(span_status, "status_code", None) == StatusCode.ERROR
+        except Exception:
+            return False
+
     def _resolve_parent_context(
         self,
         parent_node_id: str,
@@ -1432,15 +1458,14 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
             # Isolate different workflows: clean stale context from another workflow
             current_workflow_id = metadata.get("workflow_id") if metadata else None
             if current_workflow_id and existing_root.workflow_id != current_workflow_id:
+                # The shared "" slot can hold one root. A still-recording
+                # execution — same session or not — only vacates. Ending it
+                # here drops in-flight outputs when a second workflow tool
+                # starts in parallel. Release only once this run has finished.
                 owner = (existing_root.workflow_id, existing_root.session_id)
-                if session_id == existing_root.session_id:
-                    # Same execution context moving to another workflow: the
-                    # previous run is superseded, end its leftover spans.
+                if self._execution_already_finished(existing_root):
                     self._release_unfinished_spans(reason="different workflow_id", owner=owner)
                 else:
-                    # Another session's run is still in flight on this global
-                    # handler. Only vacate its node-map entries; its spans keep
-                    # recording in _span_manager until their own end events.
                     self._vacate_node_maps(owner)
                 return None
             else:

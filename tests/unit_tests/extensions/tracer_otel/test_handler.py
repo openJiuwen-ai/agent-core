@@ -1756,8 +1756,10 @@ class TestComponentSpansInvokeIdKey:
 class TestWorkflowIsolation:
     """Test workflow isolation via workflow_id field (Problem B part 3).
 
-    When a new workflow starts with a different workflow_id, stale context
-    from the previous workflow should be cleaned.
+    When a new workflow starts with a different workflow_id, it takes over
+    the shared node-map slot. A still-recording previous run, including one
+    in the same session, stays in ``_span_manager`` until its own end,
+    cancel, or drop.
     """
 
     @pytest.fixture(autouse=True)
@@ -1790,11 +1792,11 @@ class TestWorkflowIsolation:
         assert len(finished) == 2
 
     async def test_interrupted_workflow_switch_ends_orphan_spans(self):
-        """A new workflow_id must end the previous run, including span_manager copies.
+        """A finished root is released on the next workflow_id; an in-flight one is not.
 
-        Clearing only the node maps used to leave recording spans in
-        ``_span_manager``. Consecutive interrupted workflows then leaked
-        linearly with each new workflow_id.
+        Starting a new workflow alone must not force-end spans that are still
+        recording. Once the previous root has stopped recording, leftovers in
+        the node maps and ``_span_manager`` are ended so they do not accumulate.
         """
         await self.handler.on_call_start(
             invoke_id="wf1_root",
@@ -1811,13 +1813,15 @@ class TestWorkflowIsolation:
             parent_node_id="wf1_root",
         )
         assert len(self.handler._span_manager) == 2
-        assert all(
-            state.span.is_recording()
-            for state in (
-                self.handler._span_manager.get("wf1_root"),
-                self.handler._span_manager.get("wf1_comp"),
-            )
-        )
+        root = self.handler._span_manager.get("wf1_root")
+        comp = self.handler._span_manager.get("wf1_comp")
+        assert root.span.is_recording()
+        assert comp.span.is_recording()
+
+        # Root already finished (cancel/error ended it) but the component is
+        # still an orphan in the manager. The next workflow may release it.
+        root.span.end()
+        assert not root.span.is_recording()
 
         await self.handler.on_call_start(
             invoke_id="wf2_root",
@@ -1844,8 +1848,19 @@ class TestWorkflowIsolation:
 
     @pytest.mark.parametrize("session_id", [None, "sess-s"], ids=["no-session", "same-session"])
     async def test_many_interrupted_workflows_do_not_grow_span_manager(self, session_id):
-        """Switching workflow_id across many cancelled runs must not accumulate state."""
+        """Cancelled runs must not accumulate; a new workflow_id does not force-end them.
+
+        ``session_id=None`` falls back to the handler session and is the
+        same-session case. on_call_cancel finishes the previous execution
+        before the next one starts.
+        """
         for i in range(20):
+            if i:
+                await self.handler.on_call_cancel(
+                    f"wf{i - 1}_root",
+                    workflow_id=f"wf{i - 1}",
+                    session_id=session_id,
+                )
             await self.handler.on_call_start(
                 invoke_id=f"wf{i}_root",
                 metadata={"workflow_id": f"wf{i}", "workflow_name": f"Workflow {i}"},
@@ -1950,6 +1965,65 @@ class TestWorkflowIsolation:
         assert self.handler._span_manager.invoke_ids() == ["wfB_root"]
         assert self.handler._span_manager.get("wfB_root").span.is_recording()
 
+    async def test_same_session_run_keeps_recording_across_workflow_switch(self):
+        """同一会话里 wfB 启动时，仍在途的 wfA 不得被结束或摘掉。
+
+        工作流会话继承 agent 的 session_id，并行的 workflow 工具因此共用
+        同一个 session。切换 workflow_id 不能因为 session 相同就强关上一次
+        仍在 recording 的 span，否则 wfA 的 on_call_done 写不进 outputs / OK。
+        """
+        self.handler = OtelWorkflowHandler(_OTEL_TRACER, OtelTracerConfig(redaction_enabled=False))
+        await self.handler.on_call_start(
+            invoke_id="wfA_root",
+            metadata={"workflow_id": "wfA", "workflow_name": "Workflow A"},
+            session_id="sess-s",
+        )
+        await self.handler.on_call_start(
+            invoke_id="wfA_comp",
+            metadata={
+                "workflow_id": "wfA",
+                "component_id": "node_a",
+                "component_type": "llm",
+                "component_name": "llm-node",
+            },
+            parent_node_id="wfA_root",
+            session_id="sess-s",
+        )
+        session_a = (
+            self.handler._span_manager.get("wfA_root"),
+            self.handler._span_manager.get("wfA_comp"),
+        )
+
+        await self.handler.on_call_start(
+            invoke_id="wfB_root",
+            metadata={"workflow_id": "wfB", "workflow_name": "Workflow B"},
+            session_id="sess-s",
+        )
+
+        assert self.handler._span_manager.get("wfB_root") is not None
+        assert self.handler._layer_root_spans[""].invoke_id == "wfB_root"
+        assert self.handler._span_manager.get("wfA_root") is session_a[0]
+        assert self.handler._span_manager.get("wfA_comp") is session_a[1]
+        assert all(state.span.is_recording() for state in session_a)
+        assert not _EXPORTER.get_finished_spans()
+        for state in session_a:
+            assert "oj.span.dropped" not in [e.name for e in state.span.events]
+
+        await self.handler.on_call_done(invoke_id="wfA_comp", outputs={"answer": "comp-out"})
+        await self.handler.on_call_done(invoke_id="wfA_root", outputs={"answer": "root-out"})
+
+        finished = _EXPORTER.get_finished_spans()
+        assert {s.attributes[OJ_INVOKE_ID] for s in finished} == {"wfA_root", "wfA_comp"}
+        outputs = {s.attributes[OJ_INVOKE_ID]: s.attributes[OJ_WORKFLOW_OUTPUTS] for s in finished}
+        assert "root-out" in outputs["wfA_root"]
+        assert "comp-out" in outputs["wfA_comp"]
+        for s in finished:
+            assert s.status.status_code == trace.StatusCode.OK
+            assert s.attributes[OJ_STATUS] == NodeStatus.FINISH.value
+            assert "oj.span.dropped" not in [e.name for e in s.events]
+        assert self.handler._span_manager.invoke_ids() == ["wfB_root"]
+        assert self.handler._span_manager.get("wfB_root").span.is_recording()
+
     @pytest.mark.parametrize("slot", ["held-by-b", "released"], ids=["slot-held-by-b", "slot-released"])
     async def test_component_after_vacating_root_slot_stays_under_own_root(self, slot):
         """让出 "" 根槽位的会话再起组件：父仍是自己的根，trace_id 不变。
@@ -2018,7 +2092,7 @@ class TestWorkflowIsolation:
         assert self.handler._span_manager.invoke_ids() == (["wfB_root"] if slot == "held-by-b" else [])
 
     async def test_same_session_switch_ends_only_its_own_previous_run(self):
-        """同一会话切换 workflow_id 仍要结束并摘掉自己的旧执行，且不波及别的会话。"""
+        """同一会话切换 workflow_id 不再强关仍在途的上一次执行，也不波及别的会话。"""
         # 会话 A 的执行在途
         await self.handler.on_call_start(
             invoke_id="wfA_root",
@@ -2044,24 +2118,25 @@ class TestWorkflowIsolation:
             parent_node_id="wf1_root",
             session_id="sess-s",
         )
-        # 会话 S 再启动 wf2：wf1 这次执行被弃用，残留 span 要结束并从 manager 摘掉
+        # 会话 S 再启动 wf2：wf1 仍在途，只让出槽位，不结束、不摘掉
         await self.handler.on_call_start(
             invoke_id="wf2_root",
             metadata={"workflow_id": "wf2", "workflow_name": "Workflow 2"},
             session_id="sess-s",
         )
 
-        assert set(self.handler._span_manager.invoke_ids()) == {"wfA_root", "wf2_root"}
+        assert set(self.handler._span_manager.invoke_ids()) == {
+            "wfA_root", "wf1_root", "wf1_comp", "wf2_root",
+        }
         assert self.handler._span_manager.get("wfA_root") is session_a_root
         assert session_a_root.span.is_recording()
-
-        finished = _EXPORTER.get_finished_spans()
-        assert {s.attributes[OJ_INVOKE_ID] for s in finished} == {"wf1_root", "wf1_comp"}
-        for s in finished:
-            dropped = [e for e in s.events if e.name == "oj.span.dropped"]
-            # root 同时挂在 "" 和 invoke_id 两个 key 下，会打两次标记
-            assert dropped
-            assert {e.attributes["reason"] for e in dropped} == {"different workflow_id"}
+        assert self.handler._span_manager.get("wf1_root").span.is_recording()
+        assert self.handler._span_manager.get("wf1_comp").span.is_recording()
+        assert self.handler._layer_root_spans[""].invoke_id == "wf2_root"
+        assert not _EXPORTER.get_finished_spans()
+        for invoke_id in ("wfA_root", "wf1_root", "wf1_comp"):
+            state = self.handler._span_manager.get(invoke_id)
+            assert "oj.span.dropped" not in [e.name for e in state.span.events]
 
     @pytest.mark.parametrize("rebind", ["set_trace_id", "set_session_id"])
     async def test_rebind_cleanup_spares_other_session_manager_spans(self, rebind):
