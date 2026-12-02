@@ -279,6 +279,7 @@ def test_regular_file_open_includes_binary_flag_when_available(tmp_path: Path, m
         return original_open(path, flags & ~binary_flag, mode)
 
     monkeypatch.setattr(safe_filesystem_module.os, "O_BINARY", binary_flag, raising=False)
+    monkeypatch.setattr(safe_filesystem_module, "supports_anchored_open", lambda: False)
     monkeypatch.setattr(safe_filesystem_module.os, "open", recording_open)
 
     descriptor = safe_filesystem_module.open_regular_file_no_follow(target, root=tmp_path)
@@ -286,6 +287,38 @@ def test_regular_file_open_includes_binary_flag_when_available(tmp_path: Path, m
     assert descriptor is not None
     os.close(descriptor)
     assert observed_flags and observed_flags[0] & binary_flag
+
+
+def test_fallback_directory_rejected_before_enumeration(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(scanner_module, "supports_anchored_open", lambda: False)
+    monkeypatch.setattr(scanner_module, "is_checked_path_beneath", lambda *args, **kwargs: False)
+
+    def unexpected_scandir(*args):
+        pytest.fail("directory must be validated before enumeration")
+
+    monkeypatch.setattr(scanner_module.os, "scandir", unexpected_scandir)
+    with pytest.raises(OSError, match="configured root"):
+        scanner_module._read_directory_entries(
+            tmp_path, root=tmp_path, max_directories=2, max_entries=2, budget=scanner_module._ScanBudget(),
+        )
+
+
+def test_fallback_closes_descriptor_when_path_recheck_fails(tmp_path: Path, monkeypatch) -> None:
+    target = tmp_path / "asset.txt"
+    target.write_text("asset", encoding="utf-8")
+    validated = iter((True, False))
+    monkeypatch.setattr(safe_filesystem_module, "supports_anchored_open", lambda: False)
+    monkeypatch.setattr(safe_filesystem_module, "is_checked_path_beneath", lambda *args: next(validated))
+    original_close = os.close
+    closed = []
+
+    def record_close(descriptor):
+        original_close(descriptor)
+        closed.append(descriptor)
+
+    monkeypatch.setattr(safe_filesystem_module.os, "close", record_close)
+    assert safe_filesystem_module.open_regular_file_no_follow(target, root=tmp_path) is None
+    assert len(closed) == 1
 
 
 def test_scanner_skips_reparse_point_directories(tmp_path: Path, monkeypatch) -> None:

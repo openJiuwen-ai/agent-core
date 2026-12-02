@@ -18,10 +18,12 @@ def open_regular_file_no_follow(path: Path, *, root: Path | None = None) -> int 
     if root is not None:
         if supports_anchored_open():
             return _open_regular_file_beneath(root, path)
-        if not _is_beneath(root, path):
+        if not is_checked_path_beneath(root, path):
             return None
     descriptor = _open_regular_file(path)
-    if descriptor is not None and root is not None and not _is_beneath(root, path):
+    # Recheck before handing the descriptor to readers. Path checks are
+    # best-effort on platforms without directory-descriptor anchoring.
+    if descriptor is not None and root is not None and not is_checked_path_beneath(root, path):
         os.close(descriptor)
         return None
     return descriptor
@@ -99,14 +101,15 @@ def _open_regular_file_beneath(root: Path, path: Path) -> int | None:
         return file_descriptor
 
 
-def _is_beneath(root: Path, path: Path) -> bool:
+def is_checked_path_beneath(root: Path, path: Path, *, directory: bool = False) -> bool:
+    """Check containment and directory types for the non-anchored fallback."""
     root_absolute = Path(os.path.abspath(root))
     path_absolute = Path(os.path.abspath(path))
     try:
         relative = path_absolute.relative_to(root_absolute)
     except ValueError:
         return False
-    if not relative.parts:
+    if not relative.parts and not directory:
         return False
     try:
         resolved_root = root_absolute.resolve(strict=True)
@@ -114,10 +117,17 @@ def _is_beneath(root: Path, path: Path) -> bool:
         resolved_path.relative_to(resolved_root)
     except (OSError, RuntimeError, ValueError):
         return False
-    for ancestor in relative.parts[:-1]:
-        root_absolute /= ancestor
+    directories = [root_absolute]
+    for part in relative.parts if directory else relative.parts[:-1]:
+        directories.append(directories[-1] / part)
+    for ancestor in directories:
         try:
-            if not stat.S_ISDIR(root_absolute.lstat().st_mode):
+            path_stat = ancestor.lstat()
+            junction_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+            symlink_tag = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
+            if not stat.S_ISDIR(path_stat.st_mode) or getattr(path_stat, "st_reparse_tag", None) in (
+                junction_tag, symlink_tag
+            ):
                 return False
         except OSError:
             return False
