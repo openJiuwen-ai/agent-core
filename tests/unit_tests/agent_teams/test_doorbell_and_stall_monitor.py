@@ -74,6 +74,31 @@ class TestMentionDoorbell:
 
         asyncio.run(_run())
 
+    def test_unregister_wakes_parked_waiter_without_hanging(self):
+        async def _run():
+            bell = MentionDoorbell()
+            bell.register(" fixer ", wake_mode="mentions_only", channels=("#review",))
+
+            async def _unreg_later():
+                await asyncio.sleep(0.02)
+                bell.unregister("fixer")
+
+            task = asyncio.create_task(_unreg_later())
+            # timeout=None must NOT hang when unregistered while parked
+            woke = await asyncio.wait_for(
+                bell.wait_for_mention("fixer", since_seq=0, timeout=None),
+                timeout=1.0,
+            )
+            await task
+            assert woke is False
+
+        asyncio.run(_run())
+
+    def test_channel_hash_normalization(self):
+        bell = MentionDoorbell()
+        bell.register("verifier", wake_mode="mentions_only", channels=("#review",))
+        assert bell.notify(seq=1, sender="fixer", content="Ready for @#review") == ["verifier"]
+
     def test_validation_errors(self):
         bell = MentionDoorbell()
         with pytest.raises(ValueError):
@@ -127,12 +152,19 @@ class TestGlobalStallMonitor:
         )
         assert d4.stalled and d4.reason == "unaddressed_result" and d4.target_member == "coordinator"
 
-        # Settled cleanly
+        # Settled cleanly (including mention_timeout_s=0 with age=0.0 -> no false positive)
         d_ok = mon.evaluate(
             [MemberSnapshot("coordinator", "waiting", last_read_seq=5)],
             board_head_seq=5,
         )
         assert not d_ok.stalled and d_ok.reason == "ok"
+
+        mon_zero = GlobalStallMonitor(mention_timeout_s=0.0)
+        d_zero = mon_zero.evaluate(
+            [MemberSnapshot("coordinator", "waiting", last_read_seq=5, unanswered_mention_age_s=0.0)],
+            board_head_seq=5,
+        )
+        assert not d_zero.stalled and d_zero.reason == "ok"
 
 
 class TestBudgetLedger:

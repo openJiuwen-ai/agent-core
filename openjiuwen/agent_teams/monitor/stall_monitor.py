@@ -116,6 +116,7 @@ class GlobalStallMonitor:
         for member in roster:
             if (
                 member.state == "waiting"
+                and member.unanswered_mention_age_s > 0.0
                 and member.unanswered_mention_age_s >= self.mention_timeout_s
             ):
                 return StallDiagnosis(
