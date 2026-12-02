@@ -339,6 +339,11 @@ class TestOnBudgetWrapUp:
             "completed": 1,
             "in_progress": 0,
         }
+        # 未完成且仍指派：blocked 的 t2 进提示清单；t1 已回池、t3 已完成、
+        # t4 本来无主，都不计入。
+        assert payload["assigned_tasks"] == [
+            {"task_id": "t2", "status": "blocked", "assignee": "m2"},
+        ]
 
 
 class TestMemberTotalBudgetRepool:
@@ -694,3 +699,94 @@ class TestDispatchGate:
         tm._resolve_leader_member_name = AsyncMock(return_value="leader")
         tm.set_member_exhausted_gate(lambda name: False)
         assert (await tm._validate_task_owner("m1")).ok
+
+
+class TestTakeoverNudgeBudgetAwareness:
+    """total 预算耗尽后接管提示不得武装/注入。
+
+    total 是回合级终局，重派已被扩张闸禁止——此时提示 leader「去重派」
+    只会把它引向必然被拒的动作，并挤占收尾窗口。
+    """
+
+    @pytest.mark.asyncio
+    async def test_arm_skipped_when_total_exhausted(self):
+        kernel = _make_kernel()
+        ledger = RoundBudgetLedger(1, session_id="s1")
+        ledger.tick("m1")  # exhausted
+        assert ledger.exhausted
+        kernel._round_budget_ledger = ledger
+        kernel.mark_member_exhausted("m1")
+        assert kernel._takeover_nudge_task is None
+
+    @pytest.mark.asyncio
+    async def test_fire_skipped_when_total_exhausted(self):
+        accessed: List[str] = []
+
+        class _BoomInfra:
+            def __getattr__(self, name):
+                accessed.append(name)
+                raise AssertionError(
+                    "infra accessed despite total exhaustion"
+                )
+
+        host = SimpleNamespace(
+            role=TeamRole.LEADER,
+            member_name="leader",
+            spec=SimpleNamespace(max_total_rounds=1),
+            infra=_BoomInfra(),
+        )
+        kernel = CoordinationKernel(host)
+        ledger = RoundBudgetLedger(1, session_id="s1")
+        ledger.tick("m1")
+        kernel._round_budget_ledger = ledger
+        # 武装后（模拟）窗口内 total 耗尽：fire 时必须提前返回，
+        # 不得读取任务板/注入提示。
+        await kernel._takeover_nudge_after(0, "m1")
+        assert accessed == []
+        assert kernel._takeover_nudge_task is None
+
+    @pytest.mark.asyncio
+    async def test_arm_still_works_without_exhausted_ledger(self):
+        kernel = _make_kernel()
+        ledger = RoundBudgetLedger(10, session_id="s1")
+        ledger.tick("m1")
+        assert not ledger.exhausted
+        kernel._round_budget_ledger = ledger
+        kernel.mark_member_exhausted("m1")
+        assert kernel._takeover_nudge_task is not None
+        kernel._cancel_takeover_nudge()
+
+    @pytest.mark.asyncio
+    async def test_nudge_only_suggests_supported_status_action(self):
+        """提示不得引导 update_task(status=completed)：enum/状态机都不收。"""
+        sent: List[str] = []
+
+        class _Harness:
+            async def send(self, content):
+                sent.append(str(content))
+
+        pending = SimpleNamespace(task_id="t1", status="pending", assignee=None)
+
+        async def _get_tasks(team_name, status=None):
+            return [pending]
+
+        backend = SimpleNamespace(
+            team_name="team1",
+            db=SimpleNamespace(task=SimpleNamespace(
+                get_team_tasks=_get_tasks,
+            )),
+        )
+        host = SimpleNamespace(
+            role=TeamRole.LEADER,
+            member_name="leader",
+            spec=SimpleNamespace(max_total_rounds=500),
+            resources=SimpleNamespace(harness=_Harness()),
+            infra=SimpleNamespace(team_backend=backend),
+        )
+        kernel = CoordinationKernel(host)
+
+        await kernel._takeover_nudge_after(0, "m1")
+
+        assert len(sent) == 1
+        assert "status='cancelled'" in sent[0]
+        assert "completed" not in sent[0]

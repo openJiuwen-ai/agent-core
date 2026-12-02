@@ -266,6 +266,10 @@ def test_render_budget_wrap_up_event_carries_board_details():
         out = render_budget_wrap_up_event({
             "repooled": ["p1-data", "p1-policy"],
             "counts": {"pending": 2, "blocked": 6, "completed": 0},
+            "assigned_tasks": [
+                {"task_id": "p1-review", "status": "pending", "assignee": "m1"},
+                {"task_id": "p1-merge", "status": "blocked", "assignee": "m2"},
+            ],
         })
     finally:
         set_language(old_language)
@@ -274,3 +278,6 @@ def test_render_budget_wrap_up_event_carries_board_details():
     assert "待办 2" in out
     assert "被前置任务卡住 6" in out
     assert "p1-data, p1-policy" in out
+    assert "仍未完成且仍指派给成员的任务" in out
+    assert "p1-review（待办，m1）" in out
+    assert "p1-merge（被阻塞，m2）" in out

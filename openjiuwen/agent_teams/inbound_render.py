@@ -188,10 +188,13 @@ def render_budget_wrap_up_event(payload: dict | None = None) -> str:
     trigger so the agent treats it as a system event rather than a user
     question. ``payload`` carries the task-board details collected by the
     rail's ``prepare_wrap_up_round`` (``{"repooled": [...], "counts":
-    {pending, blocked, completed, in_progress}}``); when absent the event
-    still renders with zero counts.
+    {pending, blocked, completed, in_progress}, "assigned_tasks": [...]}``);
+    when absent the event still renders with zero counts.
     """
-    from openjiuwen.agent_teams.i18n import t
+    from openjiuwen.agent_teams.i18n import get_language, t
+    from openjiuwen.harness.prompts.sections.task_completion import (
+        format_assigned_tasks,
+    )
 
     data = payload or {}
     raw_counts = data.get("counts")
@@ -199,6 +202,11 @@ def render_budget_wrap_up_event(payload: dict | None = None) -> str:
     tasks = data.get("repooled") or []
     task_text = ", ".join(str(t) for t in tasks) or t(
         "dispatcher.budget_wrap_up_none",
+    )
+    assigned_tasks = data.get("assigned_tasks")
+    assigned_text = format_assigned_tasks(
+        assigned_tasks if isinstance(assigned_tasks, list) else None,
+        language=get_language(),
     )
     return render_event(
         kind="budget-wrap-up",
@@ -208,6 +216,7 @@ def render_budget_wrap_up_event(payload: dict | None = None) -> str:
             blocked=int(counts.get("blocked", 0)),
             completed=int(counts.get("completed", 0)),
             tasks=task_text,
+            assigned=assigned_text,
         ),
     )
 
