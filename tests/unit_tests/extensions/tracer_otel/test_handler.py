@@ -474,6 +474,33 @@ class TestOtelAgentHandler:
 
 
 class TestOtelWorkflowHandler:
+    async def test_cancel_closes_only_owned_span_and_clears_buffers(self):
+        handler = OtelWorkflowHandler(_OTEL_TRACER, OtelTracerConfig(redaction_enabled=False))
+        await handler.on_call_start(
+            invoke_id="node",
+            metadata={"workflow_id": "workflow", "component_id": "node"},
+            session_id="session",
+        )
+        await handler.on_pre_stream(invoke_id="node", chunk={"value": 1})
+        await handler.on_post_stream(invoke_id="node", chunk={"value": 2})
+
+        await handler.on_call_cancel("node", "workflow", "other-session")
+        await handler.on_call_cancel("node", "other-workflow", "session")
+        assert not _EXPORTER.get_finished_spans()
+        assert handler._span_manager.get_stream_inputs("node") == [{"value": 1}]
+        assert handler._span_manager.get_stream_outputs("node") == [{"value": 2}]
+
+        await handler.on_call_cancel("node", "workflow", "session")
+        await handler.on_call_cancel("node", "workflow", "session")
+
+        (span,) = _EXPORTER.get_finished_spans()
+        assert span.attributes[OJ_STATUS] == NodeStatus.INTERRUPTED.value
+        assert span.status.status_code == trace.StatusCode.UNSET
+        assert handler._span_manager.get("node") is None
+        assert not handler._span_manager.get_stream_inputs("node")
+        assert not handler._span_manager.get_stream_outputs("node")
+        assert "node" not in handler._component_spans
+
     async def test_workflow_call_start_creates_span(self):
         config = OtelTracerConfig(redaction_enabled=False)
         handler = OtelWorkflowHandler(_OTEL_TRACER, config)

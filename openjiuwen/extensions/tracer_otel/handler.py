@@ -670,6 +670,7 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
 
             state = OtelSpanState(
                 span=otel_span, context_token=None, invoke_id=invoke_id, start_time=start_time,
+                workflow_id=metadata.get("workflow_id"), session_id=session_id,
             )
             self._span_manager.push(invoke_id, state)
 
@@ -688,6 +689,14 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
             session_logger.warning("otel workflow handler: on_call_start failed: %s", exc)
 
     async def on_call_done(self, invoke_id: str, outputs: Any = None, **kwargs):
+        self._finish_call(invoke_id, outputs, NodeStatus.FINISH)
+
+    async def on_call_cancel(self, invoke_id: str, workflow_id: str, session_id: str, **kwargs):
+        state = self._span_manager.get(invoke_id)
+        if state is not None and (state.workflow_id, state.session_id) == (workflow_id, session_id):
+            self._finish_call(invoke_id, None, NodeStatus.INTERRUPTED)
+
+    def _finish_call(self, invoke_id: str, outputs: Any, status: NodeStatus) -> None:
         try:
             self._flush_buffered_data(invoke_id)
 
@@ -699,8 +708,9 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
                 state.span.set_attribute(OJ_WORKFLOW_OUTPUTS, redact(outputs, self._config))
 
             self._set_workflow_end_attrs(state)
-            state.span.set_attribute(OJ_STATUS, NodeStatus.FINISH.value)
-            state.span.set_status(Status(StatusCode.OK))
+            state.span.set_attribute(OJ_STATUS, status.value)
+            if status is NodeStatus.FINISH:
+                state.span.set_status(Status(StatusCode.OK))
             state.span.end()
 
             # Clean up layer / component mappings
@@ -713,7 +723,7 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
                 if val.invoke_id == invoke_id:
                     self._component_spans.pop(key, None)
         except Exception as exc:
-            session_logger.warning("otel workflow handler: on_call_done failed: %s", exc)
+            session_logger.warning("otel workflow handler: finish call failed: %s", exc)
 
     # ================================================================
     # Input/output events
