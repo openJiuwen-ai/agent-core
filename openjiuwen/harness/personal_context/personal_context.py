@@ -81,7 +81,7 @@ _T = TypeVar("_T")
 _QUEUE_CAPACITY = 8
 _PIPELINE_CANCEL_GRACE_SECONDS = 5.0
 _STOP_FINALIZE_TIMEOUT_SECONDS = 60.0
-_CAPACITY_MAX_SECONDS = 3.0
+_CAPACITY_MIN_SECONDS = 1.0
 _CONTROL_LOCK_TIMEOUT_SECONDS = 0.5
 _CURSOR_SCHEMA_VERSION = 1
 _MAX_CURSOR_BYTES = 512 * 1024
@@ -2353,12 +2353,6 @@ class PersonalContext:
         retry_quarantined: bool = False,
     ) -> None:
         normal_started = asyncio.get_running_loop().time()
-        try:
-            from openjiuwen.harness.personal_context.context_capacity import _warm_capacity_worker
-
-            _warm_capacity_worker(self._home)
-        except Exception as exc:
-            logger.warning("PersonalContext optional capacity prewarm failed (%s)", type(exc).__name__)
         config = self._service_config(service_id)
         old_cursor = self._read_cursor(service_id)
         run_started_at = datetime.now(UTC)
@@ -2425,8 +2419,10 @@ class PersonalContext:
             ensure_run_active()
             self._write_cursor(service_id, committed_cursor)
             commit_completed = True
-            # Maintenance follows the durable source checkpoint, including no-change
-            # and retained partial rounds. A maintenance failure never rolls it back.
+            # Only changed knowledge needs optional maintenance after its checkpoint.
+            if (not pipeline_work_enqueued.is_set()
+                    or self._fetch_run_results.get(service_id, {}).get("no_new_content") is True):
+                return committed_cursor
 
             def maintenance_cancelled() -> bool:
                 return (
@@ -2439,9 +2435,7 @@ class PersonalContext:
             try:
                 from openjiuwen.harness.personal_context.context_capacity import run_capacity_maintenance
 
-                # Optional maintenance gets at most 20% of this run's useful work,
-                # leaving headroom below the 30% whole-collection latency budget.
-                budget = min(_CAPACITY_MAX_SECONDS, (asyncio.get_running_loop().time() - normal_started) * 0.2)
+                budget = max(_CAPACITY_MIN_SECONDS, (asyncio.get_running_loop().time() - normal_started) * 0.2)
                 maintenance = await run_capacity_maintenance(
                     self._home, limit_bytes=self._config.max_context_size_mb * 1_000_000,
                     timeout=budget, cancelled=maintenance_cancelled,

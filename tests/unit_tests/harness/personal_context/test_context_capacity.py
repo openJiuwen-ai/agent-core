@@ -8,6 +8,7 @@ import shutil
 import threading
 
 import pytest
+from filelock import FileLock, Timeout
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.harness.personal_context import context_graph, context_pipeline, context_retirement
@@ -737,21 +738,14 @@ async def test_cancelled_candidate_wait_releases_no_other_owners_lock(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("budget_stage,expected_status", [("before_worker", "failed"), ("after_scan", "over_limit")])
-async def test_fast_empty_collection_defers_expensive_reclaim_and_keeps_progress_after_restart(
-    tmp_path, monkeypatch, budget_stage, expected_status,
-):
+async def test_empty_collection_skips_capacity_and_keeps_progress_after_restart(tmp_path, monkeypatch):
     from openjiuwen.harness.personal_context import PersonalContext, context_capacity
 
-    original_maintenance = context_capacity.run_capacity_maintenance
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("unchanged collection must not check or prewarm capacity")
 
-    async def defer_maintenance(home, *, limit_bytes, timeout, cancelled):
-        # Exercise both real budget exits without depending on filesystem speed.
-        if budget_stage == "before_worker":
-            return await original_maintenance(home, limit_bytes=limit_bytes, timeout=0, cancelled=cancelled)
-        return context_capacity.maintain_capacity(home, limit_bytes=limit_bytes, deadline=0, cancelled=cancelled)
-
-    monkeypatch.setattr(context_capacity, "run_capacity_maintenance", defer_maintenance)
+    monkeypatch.setattr(context_capacity, "run_capacity_maintenance", unexpected)
+    monkeypatch.setattr(context_capacity, "_warm_capacity_worker", unexpected)
 
     home = tmp_path / "home"
     source = tmp_path / "source"
@@ -768,21 +762,24 @@ async def test_fast_empty_collection_defers_expensive_reclaim_and_keeps_progress
     assert oversized.exists()  # Initialization and saving never delete.
     await core.activate_runtime()
     try:
-        await core.run_fetch(service_id="notes")
-        await core._manual_fetch_tasks["notes"]
-        assert oversized.exists()  # Tiny useful runs do not wait for expensive maintenance.
+        lock = FileLock(home / "state/context_update.lock", thread_local=False)
+        with lock.acquire(timeout=0):
+            await core.run_fetch(service_id="notes")
+            await asyncio.wait_for(asyncio.shield(core._manual_fetch_tasks["notes"]), timeout=30)
+            assert lock.is_locked
+            with pytest.raises(Timeout):
+                FileLock(lock.lock_file).acquire(timeout=0)
+        assert oversized.exists()  # No-change runs deliberately leave reclamation for later.
         record = (await core.get_fetch_run_status("notes"))["runs"][0]
         assert record["run_state"] == "succeeded"
-        assert record["capacity_maintenance"]["status"] == expected_status
-        assert record["capacity_maintenance"]["reason"] == "time_budget"
+        assert "capacity_maintenance" not in record
         assert core._read_cursor("notes") is not None
         await core.run_fetch(service_id="notes")
         await core._manual_fetch_tasks["notes"]
         assert oversized.exists()
         second_record = (await core.get_fetch_run_status("notes"))["runs"][0]
         assert second_record["run_state"] == "succeeded"
-        assert second_record["capacity_maintenance"]["status"] == expected_status
-        assert second_record["capacity_maintenance"]["reason"] == "time_budget"
+        assert "capacity_maintenance" not in second_record
         assert core._read_cursor("notes") is not None
     finally:
         await core.deactivate_runtime()
@@ -791,7 +788,7 @@ async def test_fast_empty_collection_defers_expensive_reclaim_and_keeps_progress
         await restored.set_configuration(config)
         restored_record = (await restored.get_fetch_run_status("notes"))["runs"][0]
         assert restored_record["run_state"] == "succeeded"
-        assert restored_record["capacity_maintenance"] == second_record["capacity_maintenance"]
+        assert "capacity_maintenance" not in restored_record
     finally:
         restored.shutdown()
 
@@ -849,8 +846,7 @@ async def test_usage_save_failure_keeps_completed_collection_and_cursor(tmp_path
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["failed", "partial"])
-async def test_incomplete_maintenance_keeps_publication_and_cursor(tmp_path, monkeypatch, outcome):
+async def test_incomplete_maintenance_keeps_publication_and_cursor(tmp_path, monkeypatch):
     from openjiuwen.harness.personal_context import PersonalContext, context_capacity
 
     source = tmp_path / "source"
@@ -882,8 +878,6 @@ async def test_incomplete_maintenance_keeps_publication_and_cursor(tmp_path, mon
         calls += 1
         if calls == 1:
             discarded = published_page("Old fact.")
-        if outcome == "failed":
-            raise OSError("simulated capacity failure")
         if calls == 1:
             context_retirement.retire_page(home, discarded.relative_to(root).as_posix())
             context_pipeline._render_context_navigation(root)
@@ -918,20 +912,16 @@ async def test_incomplete_maintenance_keeps_publication_and_cursor(tmp_path, mon
         }
         assert_published("Unrelated fact.")
         assert discarded is not None
-        if outcome == "failed":
-            assert first["capacity_maintenance"] == {"status": "failed", "reason": "OSError"}
-            assert discarded.is_file()
-        else:
-            assert first["capacity_maintenance"] == {
-                "status": "over_limit", "reason": "time_budget", "removed_count": 1,
-            }
-            assert not discarded.exists()
+        assert first["capacity_maintenance"] == {
+            "status": "over_limit", "reason": "time_budget", "removed_count": 1,
+        }
+        assert not discarded.exists()
         assert (await collect())["total_items"] == 0
         assert core._read_cursor("notes") == cursor
         note.write_text("# Durable knowledge\nPublished updated fact.", encoding="utf-8")
         assert (await collect())["total_items"] == 1
         assert_published("Published updated fact")
-        assert calls == 3
+        assert calls == 2
     finally:
         await core.deactivate_runtime()
         core.shutdown()

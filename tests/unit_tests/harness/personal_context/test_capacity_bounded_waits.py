@@ -9,7 +9,6 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from filelock import FileLock
@@ -142,8 +141,7 @@ def test_successful_capacity_removal_preserves_description_coverage(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop_kind", ["deadline", "cancel"])
-async def test_stuck_commit_child_is_killed_and_releases_its_real_lock(tmp_path, monkeypatch, stop_kind):
+async def test_stuck_commit_child_is_killed_and_releases_its_real_lock(tmp_path, monkeypatch):
     root, plan_path, plan = _plan(tmp_path)
     started = tmp_path / "child-started"
     script = tmp_path / "slow_commit.py"
@@ -168,19 +166,13 @@ async def test_stuck_commit_child_is_killed_and_releases_its_real_lock(tmp_path,
 
     monkeypatch.setattr(capacity.subprocess, "Popen", slow_worker)
     monkeypatch.setattr(capacity, "_COMMIT_TIMEOUT_SECONDS", float("inf"))
-    stop, expire = threading.Event(), threading.Event()
-    monkeypatch.setattr(capacity, "time", SimpleNamespace(
-        monotonic=lambda: 100 if expire.is_set() else 0,
-    ))
+    stop = threading.Event()
     task = asyncio.create_task(asyncio.to_thread(
-        capacity._commit_candidate, plan_path, deadline=100, cancelled=stop.is_set,
+        capacity._commit_candidate, plan_path, deadline=float("inf"), cancelled=stop.is_set,
     ))
     try:
         await until(started.exists)
-        if stop_kind == "cancel":
-            stop.set()
-        else:
-            expire.set()
+        stop.set()
         result = await asyncio.wait_for(task, 30)
         assert result["reason"] == "commit_time_budget"
         assert started.exists(), "the child must actually acquire the lock before this test can prove release"

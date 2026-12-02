@@ -53,6 +53,19 @@ def _signature(path: Path) -> list[int]:
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
+def _markdown_sizes(root: Path) -> dict[str, int]:
+    """Read only file metadata, using the same path guards as publication."""
+    root = _safe_path(root)
+    checked_parents: set[Path] = set()
+    sizes = {}
+    for current, directories, files in os.walk(root, followlinks=False):
+        for name in [*directories, *files]:
+            page = _safe_path(Path(current), name, checked_parents=checked_parents)
+            if page.suffix.casefold() == ".md" and page.is_file():
+                sizes[page.relative_to(root).as_posix()] = page.stat().st_size
+    return sizes
+
+
 def _publication_waiting(state: Path) -> bool:
     """Observe normal publication intent across processes without waiting."""
     priority = state / "context_priority.lock"

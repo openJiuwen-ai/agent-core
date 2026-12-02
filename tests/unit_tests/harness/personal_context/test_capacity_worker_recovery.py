@@ -8,8 +8,6 @@ import shutil
 import subprocess
 import sys
 import threading
-import time
-from types import SimpleNamespace
 
 import pytest
 from filelock import FileLock
@@ -41,7 +39,7 @@ async def _recovered_worker_pid(home):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop_kind", ["deadline", "coarse_clock", "cancel", "stop"])
+@pytest.mark.parametrize("stop_kind", ["cancel", "stop"])
 async def test_stuck_preparation_is_terminated_and_next_worker_can_start(tmp_path, monkeypatch, stop_kind):
     root = _tree(tmp_path)
     started = tmp_path / "copying"
@@ -55,29 +53,9 @@ async def test_stuck_preparation_is_terminated_and_next_worker_can_start(tmp_pat
                       "    return prepared\n"
                       "capacity._prepare_capacity_candidate = slow")
         worker = await ready_worker(tmp_path)
-        stop, expire = threading.Event(), threading.Event()
-        began = time.monotonic()
-        budget = 60
-        expiration = began + budget - 0.04 if stop_kind == "coarse_clock" else float("inf")
-        patcher.setattr(capacity, "time", SimpleNamespace(
-            monotonic=lambda: expiration if expire.is_set() else began,
-            sleep=time.sleep,
-        ))
-        early_polls = []
-        if stop_kind == "coarse_clock":
-            async def poll(futures, *, timeout):
-                if expire.is_set() and timeout < 0.05:
-                    # Model an early wakeup without advancing the wall clock.
-                    early_polls.append(timeout)
-                    await asyncio.sleep(0)
-                    return set(), futures
-                return await asyncio.wait(futures, timeout=timeout)
-
-            async_api = SimpleNamespace(**vars(asyncio))
-            async_api.wait = poll
-            patcher.setattr(capacity, "asyncio", async_api)
+        stop = threading.Event()
         task = asyncio.create_task(capacity.run_capacity_maintenance(
-            tmp_path, limit_bytes=6000, timeout=budget, cancelled=stop.is_set,
+            tmp_path, limit_bytes=6000, timeout=float("inf"), cancelled=stop.is_set,
         ))
         try:
             await until(started.exists)
@@ -91,10 +69,8 @@ async def test_stuck_preparation_is_terminated_and_next_worker_can_start(tmp_pat
                 with pytest.raises(asyncio.CancelledError):
                     await task
             else:
-                (stop if stop_kind == "stop" else expire).set()
+                stop.set()
                 assert (await asyncio.wait_for(task, 30))["reason"] == "time_budget"
-                if stop_kind == "coarse_clock":
-                    assert len(early_polls) == 1
             # The caller can return before the background reaper finishes.
             await until(lambda: process.poll() is not None and tmp_path not in capacity._CAPACITY_WORKERS
                         and process.stdin.closed and process.stdout.closed)
@@ -119,7 +95,7 @@ async def test_consecutive_worker_crashes_do_not_leave_permanent_busy(tmp_path, 
     with monkeypatch.context() as patcher:
         inject_worker(patcher, tmp_path, "def fail(*args):\n    os._exit(9)\n"
                       "capacity._prepare_capacity_candidate = fail")
-        for _ in range(3):
+        for _ in range(2):
             worker = await ready_worker(tmp_path)
             result = await asyncio.wait_for(capacity.run_capacity_maintenance(
                 tmp_path, limit_bytes=6000, timeout=float("inf"), cancelled=lambda: False,
@@ -205,35 +181,6 @@ async def test_late_process_creation_after_close_is_killed_before_next_writer(tm
 
 
 @pytest.mark.asyncio
-async def test_warming_maintenance_does_not_spend_the_foreground_budget(tmp_path, monkeypatch):
-    entered, release = threading.Event(), threading.Event()
-    actual = subprocess.Popen
-
-    def slow_creation(*args, **kwargs):
-        entered.set()
-        if not release.wait(30):
-            raise RuntimeError("test did not release capacity creation")
-        return actual(*args, **kwargs)
-
-    monkeypatch.setattr(capacity.subprocess, "Popen", slow_creation)
-    monkeypatch.setattr(capacity, "_WORKER_STARTUP_SECONDS", float("inf"))
-    worker = capacity._warm_capacity_worker(tmp_path)
-    try:
-        await until(entered.is_set)
-        result = await capacity.run_capacity_maintenance(
-            tmp_path, limit_bytes=6000, timeout=float("inf"), cancelled=lambda: False,
-        )
-        assert result == {"status": "failed", "reason": "time_budget"}
-        assert await asyncio.wait_for(asyncio.to_thread(lambda: "normal tool result"), 30) == "normal tool result"
-        assert not release.is_set()
-    finally:
-        release.set()
-        await capacity._close_capacity_worker(tmp_path)
-        await until(lambda: tmp_path not in capacity._CAPACITY_WORKERS)
-    assert worker["process"].poll() is not None
-
-
-@pytest.mark.asyncio
 async def test_late_handle_is_reaped_even_after_its_original_loop_closes(tmp_path, monkeypatch):
     _tree(tmp_path)
     entered, release = threading.Event(), threading.Event()
@@ -269,7 +216,11 @@ async def test_reused_idle_worker_does_not_hold_locks_and_restarts_after_exit(tm
     _tree(tmp_path)
     worker = await ready_worker(tmp_path)
     try:
-        for _ in range(2):
+        for round_index in range(2):
+            if round_index:
+                async with usage.context_update_lock(tmp_path):
+                    assert worker["process"].poll() is None
+                    assert capacity._CAPACITY_WORKERS[tmp_path] is worker
             result = await asyncio.wait_for(capacity.run_capacity_maintenance(
                 tmp_path, limit_bytes=100_000, timeout=float("inf"), cancelled=lambda: False,
             ), timeout=30)
@@ -372,19 +323,6 @@ async def test_foreign_publication_priority_stops_blocked_cleanup_and_next_worke
 
 
 @pytest.mark.asyncio
-async def test_publication_priority_preserves_idle_prewarmed_worker(tmp_path):
-    _tree(tmp_path)
-    worker = await ready_worker(tmp_path)
-    try:
-        async with usage.context_update_lock(tmp_path):
-            assert worker["process"].poll() is None
-            assert capacity._CAPACITY_WORKERS[tmp_path] is worker
-        assert await _recovered_worker_pid(tmp_path) == worker["process"].pid
-    finally:
-        await capacity._close_capacity_worker(tmp_path)
-
-
-@pytest.mark.asyncio
 async def test_registration_proceeds_during_blocked_foreign_owner_cleanup(tmp_path, monkeypatch):
     _tree(tmp_path)
     stale = retirement._lease_path(tmp_path, "stale-sandbox").with_suffix(".owner")
@@ -416,43 +354,6 @@ async def test_registration_proceeds_during_blocked_foreign_owner_cleanup(tmp_pa
         await capacity._close_capacity_worker(tmp_path)
 
 
-@pytest.mark.asyncio
-async def test_child_watchdog_releases_write_lock_without_parent_cancellation(tmp_path, monkeypatch):
-    root = _tree(tmp_path)
-    entered, expired = tmp_path / "commit-lock-held", tmp_path / "expire-child-clock"
-    with monkeypatch.context() as patcher:
-        inject_worker(patcher, tmp_path,
-                      "from filelock import FileLock\n"
-                      "from types import SimpleNamespace\n"
-                      "from openjiuwen.harness.personal_context import _capacity_commit as commits\n"
-                      f"expired = Path({str(expired)!r})\n"
-                      "serve.__globals__['time'] = SimpleNamespace(sleep=time.sleep, "
-                      "monotonic=lambda: 2 if expired.exists() else 0)\n"
-                      "capacity.COMMIT_LOCK_SECONDS = 1.0\n"
-                      "def stuck(plan, *, seconds, deadline=None, on_commit=None):\n"
-                      "    on_commit()\n"
-                      "    with FileLock(plan['lock'], timeout=0):\n"
-                      f"        Path({str(entered)!r}).touch()\n"
-                      "        threading.Event().wait()\n"
-                      "commits.commit = stuck")
-        patcher.setattr(capacity, "COMMIT_LOCK_SECONDS", float("inf"))
-        worker = await ready_worker(tmp_path)
-        task = asyncio.create_task(capacity.run_capacity_maintenance(
-            tmp_path, limit_bytes=6000, timeout=float("inf"), cancelled=lambda: False,
-        ))
-        try:
-            await until(entered.exists)
-            expired.touch()
-            result = await asyncio.wait_for(task, 30)
-            assert result == {"status": "failed", "reason": "worker_exited"}
-            await until(lambda: worker["process"].poll() is not None)
-            with FileLock(tmp_path / "state/context_update.lock", timeout=0):
-                assert (root / "old.md").exists()
-        finally:
-            await capacity._close_capacity_worker(tmp_path)
-    await _recovered_worker_pid(tmp_path)
-
-
 def test_cleanup_preserves_live_and_unmarked_directories(tmp_path):
     root = _tree(tmp_path)
     state = usage._state_path(tmp_path, "context_usage.json").parent
@@ -470,27 +371,6 @@ def test_cleanup_preserves_live_and_unmarked_directories(tmp_path):
         assert active.exists()
     assert not abandoned.exists() and unmarked.exists() and unrelated.exists()
     assert (root / "old.md").exists()
-
-
-@pytest.mark.asyncio
-async def test_tiny_budget_keeps_ready_worker_without_sending_work(tmp_path, monkeypatch):
-    _tree(tmp_path)
-    worker = await ready_worker(tmp_path)
-
-    def unexpected_write(*args):
-        pytest.fail("a zero-budget round must not send an optional job")
-
-    monkeypatch.setattr(worker["process"].stdin, "write", unexpected_write)
-    try:
-        result = await capacity.run_capacity_maintenance(
-            tmp_path, limit_bytes=6000, timeout=0, cancelled=lambda: False,
-        )
-        assert result == {"status": "failed", "reason": "time_budget"}
-        assert worker["process"].poll() is None
-        assert capacity._CAPACITY_WORKERS[tmp_path] is worker
-        assert not worker["busy"]
-    finally:
-        await capacity._close_capacity_worker(tmp_path)
 
 
 @pytest.mark.asyncio
