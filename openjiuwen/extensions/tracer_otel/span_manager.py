@@ -38,6 +38,11 @@ class OtelSpanState:
     # Track which workflow this span belongs to for cross-workflow isolation.
     workflow_id: str | None = None
     session_id: str | None = None
+    # Marks the root span of a workflow execution (opened from workflow
+    # metadata without component_id). Once another session's root took over
+    # the shared node-map slots, the workflow handler uses it to find an
+    # execution's root among the live states still held in the manager.
+    is_workflow_root: bool = False
     # Marks tool spans emitted by OtelRail's tool hooks, as opposed to the
     # legacy session-tracer decorator's tool event. Used by
     # OtelAgentSpanManager.has_open_tool_span; deliberately an internal

@@ -1950,6 +1950,73 @@ class TestWorkflowIsolation:
         assert self.handler._span_manager.invoke_ids() == ["wfB_root"]
         assert self.handler._span_manager.get("wfB_root").span.is_recording()
 
+    @pytest.mark.parametrize("slot", ["held-by-b", "released"], ids=["slot-held-by-b", "slot-released"])
+    async def test_component_after_vacating_root_slot_stays_under_own_root(self, slot):
+        """让出 "" 根槽位的会话再起组件：父仍是自己的根，trace_id 不变。
+
+        会话 B 的根占住 ``_layer_root_spans[""]`` 后，会话 A 后续
+        ``parent_node_id == ""`` 的组件事件若仍取共享槽位，就会挂到 B 的
+        trace 下，A 自己的根则在 ``_span_manager`` 里孤立到结束。
+        """
+        self.handler = OtelWorkflowHandler(_OTEL_TRACER, OtelTracerConfig(redaction_enabled=False))
+        await self.handler.on_call_start(
+            invoke_id="wfA_root",
+            metadata={"workflow_id": "wfA", "workflow_name": "Workflow A"},
+            session_id="sess-a",
+        )
+        root_a = self.handler._span_manager.get("wfA_root")
+        # 不同会话跑在各自的 task 里，环境上下文互不相干；B 的根在自己的上下文中起
+        token = otel_context.attach(otel_context.Context())
+        try:
+            await self.handler.on_call_start(
+                invoke_id="wfB_root",
+                metadata={"workflow_id": "wfB", "workflow_name": "Workflow B"},
+                session_id="sess-b",
+            )
+        finally:
+            otel_context.detach(token)
+        root_b = self.handler._span_manager.get("wfB_root")
+        assert root_b.span.context.trace_id != root_a.span.context.trace_id
+        if slot == "released":
+            # B 的根先结束，"" 槽位空出；A 的根只剩 manager 里那份，仍在 recording
+            await self.handler.on_call_done(invoke_id="wfB_root", outputs={})
+            assert "" not in self.handler._layer_root_spans
+        else:
+            assert self.handler._layer_root_spans[""] is root_b
+
+        await self.handler.on_call_start(
+            invoke_id="wfA_comp",
+            metadata={
+                "workflow_id": "wfA",
+                "component_id": "node_a",
+                "component_type": "llm",
+                "component_name": "llm-node",
+            },
+            parent_node_id="",
+            session_id="sess-a",
+        )
+
+        comp_a = self.handler._span_manager.get("wfA_comp")
+        assert comp_a is not None
+        assert comp_a.span.parent is not None
+        assert comp_a.span.parent.span_id == root_a.span.context.span_id
+        assert comp_a.span.context.trace_id == root_a.span.context.trace_id
+        assert comp_a.span.context.trace_id != root_b.span.context.trace_id
+
+        # A 按原路径收尾，导出的组件 span 同样挂在 A 的根下
+        await self.handler.on_call_done(invoke_id="wfA_comp", outputs={"answer": "comp-out"})
+        await self.handler.on_call_done(invoke_id="wfA_root", outputs={"answer": "root-out"})
+        finished = _EXPORTER.get_finished_spans()
+        (span_comp,) = [s for s in finished if s.attributes[OJ_INVOKE_ID] == "wfA_comp"]
+        (span_root_a,) = [s for s in finished if s.attributes[OJ_INVOKE_ID] == "wfA_root"]
+        assert span_comp.parent is not None
+        assert span_comp.parent.span_id == span_root_a.context.span_id
+        assert span_comp.context.trace_id == span_root_a.context.trace_id
+        for s in (span_root_a, span_comp):
+            assert s.status.status_code == trace.StatusCode.OK
+            assert "oj.span.dropped" not in [e.name for e in s.events]
+        assert self.handler._span_manager.invoke_ids() == (["wfB_root"] if slot == "held-by-b" else [])
+
     async def test_same_session_switch_ends_only_its_own_previous_run(self):
         """同一会话切换 workflow_id 仍要结束并摘掉自己的旧执行，且不波及别的会话。"""
         # 会话 A 的执行在途

@@ -1373,6 +1373,46 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
 
     # --- helper: resolve parent context for a new span ---
 
+    @staticmethod
+    def _is_foreign_execution(state: OtelSpanState, metadata: dict | None, session_id: str | None) -> bool:
+        """Whether ``state`` is provably from another execution than the event.
+
+        Only the fields the event actually carries are compared: an event
+        without workflow_id / session_id proves nothing and keeps attaching
+        to the node-map slot as before.
+        """
+        workflow_id = metadata.get("workflow_id") if metadata else None
+        if workflow_id and state.workflow_id and workflow_id != state.workflow_id:
+            return True
+        if session_id and state.session_id and session_id != state.session_id:
+            return True
+        return False
+
+    def _execution_root(self, metadata: dict | None, session_id: str | None) -> OtelSpanState | None:
+        """Root span of the execution an event belongs to, or None.
+
+        ``_layer_root_spans[""]`` is a single slot shared by every session on
+        this global handler. Once another session's root took it over (see
+        ``_vacate_node_maps``), a component of the run that gave the slot up
+        must not attach to it: the span would be filed under the other
+        session's trace while its own root keeps recording in
+        ``_span_manager``. The slot is used only while it still belongs to
+        the event's execution; otherwise the root is looked up among the
+        execution's live states.
+        """
+        slot_root = self._layer_root_spans.get("")
+        if slot_root is not None and not self._is_foreign_execution(slot_root, metadata, session_id):
+            return slot_root
+        for invoke_id in self._span_manager.invoke_ids():
+            state = self._span_manager.get(invoke_id)
+            if (
+                state is not None
+                and state.is_workflow_root
+                and not self._is_foreign_execution(state, metadata, session_id)
+            ):
+                return state
+        return None
+
     def _resolve_parent_context(
         self,
         parent_node_id: str,
@@ -1412,8 +1452,9 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
                 # Fallback to the existing root
                 return _get_parent_context(existing_root)
         if parent_node_id == "" and not is_workflow_root:
-            # Component in root workflow → parent = root workflow root
-            return _get_parent_context(self._layer_root_spans.get(""))
+            # Component in root workflow → parent = root workflow root of its
+            # own execution; the shared "" slot may be held by another session
+            return _get_parent_context(self._execution_root(metadata, session_id))
         if parent_node_id != "" and is_workflow_root:
             # Sub-workflow root — parent = host component span (check both mappings)
             parent_state = self._component_spans.get(parent_node_id)
@@ -1598,6 +1639,7 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
                 span=otel_span, context_token=None, invoke_id=invoke_id,
                 start_time=None,
                 workflow_id=metadata.get("workflow_id"), session_id=session_id,
+                is_workflow_root=is_workflow_root,
             )
             self._span_manager.push(invoke_id, state)
             if is_workflow_root:
@@ -1665,6 +1707,7 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
         state = OtelSpanState(
             span=otel_span, context_token=context_token, invoke_id=invoke_id, start_time=start_time,
             workflow_id=metadata.get("workflow_id"), session_id=session_id,
+            is_workflow_root=is_workflow_root,
         )
         self._span_manager.push(invoke_id, state)
 
