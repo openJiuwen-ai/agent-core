@@ -287,6 +287,13 @@ def _is_sandbox_exec_delivered(
 
 
 _ENV_API_TOKEN = "JIUWENBOX_API_TOKEN"
+_service_token_resolver: Callable[[str], str | None] | None = None
+
+
+def set_jiuwenbox_service_token_resolver(resolver: Callable[[str], str | None] | None) -> None:
+    """Set the embedding host's in-memory credential lookup by endpoint."""
+    global _service_token_resolver
+    _service_token_resolver = resolver
 
 
 def _resolve_api_token(api_token: str | None) -> str | None:
@@ -298,18 +305,67 @@ def _resolve_api_token(api_token: str | None) -> str | None:
     return token or None
 
 
+_MANAGED_BOX_ORIGIN = "jiuwenbox_managed_origin"
+
+
+def _origin(url: httpx.URL) -> tuple[str, str, int | None]:
+    return url.scheme, url.host, url.port
+
+
+class _JiuwenBoxAuth(httpx.Auth):
+    def __init__(self, base_url: str, api_token: str | None) -> None:
+        self._endpoint = httpx.URL(base_url)
+        self._explicit = api_token is not None
+        self._fallback = _resolve_api_token(api_token)
+
+    def auth_flow(self, request: httpx.Request):
+        if request.extensions.pop(_MANAGED_BOX_ORIGIN, None) is not None:
+            request.headers.pop("Authorization", None)
+        if _origin(request.url) == _origin(self._endpoint) and "Authorization" not in request.headers:
+            resolver = _service_token_resolver
+            managed = resolver(str(self._endpoint)) if not self._explicit and resolver else None
+            token = managed or self._fallback
+            if token:
+                request.headers["Authorization"] = f"Bearer {token}"
+            if managed:
+                request.extensions[_MANAGED_BOX_ORIGIN] = _origin(self._endpoint)
+        yield request
+
+
+class _JiuwenBoxTransport(httpx.BaseTransport):
+    def __init__(self) -> None:
+        self._external = httpx.Client()
+        self._direct = httpx.HTTPTransport(proxy=None)
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        managed_origin = request.extensions.get(_MANAGED_BOX_ORIGIN)
+        if managed_origin is not None:
+            if _origin(request.url) == managed_origin:
+                return self._direct.handle_request(request)
+            # Redirects can carry request extensions and headers to a new origin.
+            request.extensions.pop(_MANAGED_BOX_ORIGIN)
+            request.headers.pop("Authorization", None)
+        return self._external.send(request, stream=True, follow_redirects=False)
+
+    def close(self) -> None:
+        try:
+            self._direct.close()
+        finally:
+            self._external.close()
+
+
 def build_jiuwenbox_http_client(
     base_url: str,
     timeout_seconds: float = 30.0,
     api_token: str | None = None,
 ) -> httpx.Client:
     """Build an httpx client for the jiuwenbox HTTP API with optional Bearer auth."""
-    token = _resolve_api_token(api_token)
-    headers = {"Authorization": f"Bearer {token}"} if token else None
+    endpoint = base_url.rstrip("/")
     return httpx.Client(
-        base_url=base_url.rstrip("/"),
+        base_url=endpoint,
         timeout=timeout_seconds,
-        headers=headers,
+        auth=_JiuwenBoxAuth(endpoint, api_token),
+        transport=_JiuwenBoxTransport() if api_token is None else None,
     )
 
 
