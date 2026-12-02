@@ -114,7 +114,7 @@ Skill 和子智能体编排均以 `graph.metadata.status=ready` 返回有效任�
 
 ## 管理构建与产物
 
-通过 `runtime.retrieval.status()` 和 `runtime.orchestration.status()` 查看索引与图的状态。两者都支持 `read()` 读取当前产物，关系图还可用 `read(version)` 读取指定版本。构建可传 `progress` 接收进度，用 `await cancel_build()` 取消。默认配置下，重建失败或取消时仍可读取上次成功发布的版本。
+通过 `runtime.retrieval.status()` 和 `runtime.orchestration.status()` 查看索引与图的状态。两者都支持 `read()` 读取当前产物，关系图还可用 `read(version)` 读取指定版本。首次构建会绑定技能来源，旧版本留下的空图目录或仅含空发布锁的图目录可以继续使用。构建可传 `progress` 接收进度，用 `await cancel_build()` 取消。默认配置下，重建失败或取消时仍可读取上次成功发布的版本。
 
 如需随构建发布宿主附属文件，可传入 `prepare_artifact(version_dir)` 回调，在收到的目录中写入文件。
 
@@ -124,6 +124,6 @@ Skill 和子智能体编排均以 `graph.metadata.status=ready` 返回有效任�
 
 同时启用 `orchestration.enabled` 与 `orchestration.experience.enabled` 后，`openjiuwen.symphony` 接收 Skill 执行证据，更新动态关系，并为满足接纳条件的组合生成候选能力包。
 
-- 宿主可在执行开始时调用 `runtime.capture_graph_snapshot()`，将返回值写入 `execution_graph["graph_snapshot"]`。执行结束后用 `await runtime.submit_evolution(planned_graph, execution_graph, session_id=..., capture_mode=...)` 提交。返回的 `EvolutionSubmitResult` 包含 `graph_receipt` 和 `new_candidates`。`capture_mode` 可取 `agent` 或 `team`。
+- 宿主可在执行开始时调用 `runtime.capture_graph_snapshot()`，将返回值写入 `execution_graph["graph_snapshot"]`。首次发布前，该调用抛出 `FileNotFoundError`，且不创建图谱目录。执行结束后用 `await runtime.submit_evolution(planned_graph, execution_graph, session_id=..., capture_mode=...)` 提交。返回的 `EvolutionSubmitResult` 包含 `graph_receipt` 和 `new_candidates`。`capture_mode` 可取 `agent` 或 `team`。
 - 用 `runtime.flow.list_candidates()` 查看候选，或通过 `runtime.flow.create_scope(store=...)` 使用宿主管理的存储。候选确认和安装由宿主负责。
 - 使用 `orchestration.plan.dynamic_graph_enabled` 控制 Skill 规划是否读取已有的动态观测。

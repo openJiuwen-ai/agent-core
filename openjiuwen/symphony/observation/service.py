@@ -446,10 +446,10 @@ class GraphObservationService:
         stats["runtime_weight"] = 1.0 + stats["runtime_adjustment"]
 
     def _current_static_index(self) -> tuple[str, StaticGraphIndex]:
-        revision = self._static_store.current_version()
-        if not revision:
+        current = self._static_store.current_artifact()
+        if current is None:
             raise FileNotFoundError("Symphony static graph must be published before observations are accepted.")
-        return revision, self._static_index(revision)
+        return current.version, self._static_index(current.version)
 
     def _static_index(self, revision: str) -> StaticGraphIndex:
         with self._static_index_lock:
