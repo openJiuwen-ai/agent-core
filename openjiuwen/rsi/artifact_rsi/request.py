@@ -16,11 +16,18 @@ from openjiuwen.rsi.schema import (
 
 @dataclass(frozen=True, slots=True)
 class ArtifactEngineRequest:
-    """Provider-facing request shared by program and paper optimizers.
+    """Provider-facing request shared by artifact optimizers.
 
     ``model`` is a process-local, initialized ``Model`` service.  The public
     task request carries only a model resource ID; AgentServer resolves that
     ID before constructing this provider-facing request.
+
+    Presentation requests are assembled by the jiuwenswarm AgentServer
+    artifact adapter and routed to its ``PresentationArtifactProvider``
+    (integration: https://gitcode.com/openJiuwen/jiuwenswarm/merge_requests/11490).
+    That provider passes ``template_path`` and ``materials_path`` to
+    ``ppt_opt.run_rounds`` as ``templates`` and ``materials``, and uses
+    ``max_runtime_seconds`` for ``FlowConfig.max_runtime_seconds``.
     """
 
     task_id: str
@@ -32,7 +39,6 @@ class ArtifactEngineRequest:
     web_proxy: str | None = None
     template_path: str | None = None
     materials_path: str | None = None
-    # Presentation wall-clock budget; maps to FlowConfig.max_runtime_seconds.
     max_runtime_seconds: float | None = None
 
 

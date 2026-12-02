@@ -1,6 +1,6 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Design agent: read the prepared files and follow a mounted skill to build the deck."""
+"""Design agent: write HTML slides, optionally using local PPT skills."""
 
 from __future__ import annotations
 
@@ -8,13 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from openjiuwen.core.foundation.llm import Model
-from openjiuwen.harness.rails import SkillUseRail, SysOperationRail
+from openjiuwen.harness.rails import SysOperationRail
 from openjiuwen.rsi.artifact_rsi.ppt_opt.assembly import assemble_ppt_agent
-from openjiuwen.rsi.artifact_rsi.ppt_opt.agents.host_skill import host_skill_dir
+from openjiuwen.rsi.artifact_rsi.ppt_opt.agents.host_skill import PptSkillMount, resolve_ppt_skills
 from openjiuwen.rsi.artifact_rsi.ppt_opt.html_pages import SLIDE_AUTHORING_RULES
 
 _PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "design.md"
-_HOST_SKILLS = host_skill_dir().parent
 _MAX_ITERATIONS = 100
 
 
@@ -23,8 +22,10 @@ def create_ppt_design_agent(
     workspace: str | Path,
     model_config_ref: str | None = None,
     model: Model | None = None,
+    skill_mount: PptSkillMount | None = None,
 ) -> Any:
     """Create the agent that turns brief, outline, and content into a deck."""
+    mount = skill_mount if skill_mount is not None else resolve_ppt_skills()
     return assemble_ppt_agent(
         name="ppt_design",
         description="Builds a deck from a task spec, outline, and content cards.",
@@ -33,14 +34,7 @@ def create_ppt_design_agent(
         max_iterations=_MAX_ITERATIONS,
         model=model,
         model_config_ref=model_config_ref,
-        rails=[
-            SysOperationRail(),
-            SkillUseRail(
-                skills_dir=str(_HOST_SKILLS),
-                skill_mode=SkillUseRail.SKILL_MODE_AUTO_LIST,
-                include_tools=False,
-            ),
-        ],
+        rails=[SysOperationRail(), *([mount.rail()] if mount.root else [])],
         restrict_to_work_dir=False,
     )
 
@@ -64,7 +58,7 @@ def build_design_instruction(
     for label, path in (extra_paths or {}).items():
         lines.append(f"{label}：{path}")
     lines.append(SLIDE_AUTHORING_RULES)
-    lines.append("做法从已挂载的技能里检索，只取这一页里面怎么排。不要自己转成 pptx。")
+    lines.append("有适用的已挂载 PPT 技能时，参考其中的单页排版做法。否则按内置 HTML 规则写页。不要自己转成 pptx。")
     return "\n".join(lines)
 
 

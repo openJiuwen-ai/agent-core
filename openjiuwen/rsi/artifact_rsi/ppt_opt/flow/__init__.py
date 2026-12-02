@@ -10,16 +10,15 @@ from __future__ import annotations
 import asyncio
 import html
 import json
-import os
 import re
 import shutil
 import time
 import zipfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.brief import PptTaskSpec, load_saved_brief
@@ -58,6 +57,9 @@ _SLIDE_XML = re.compile(r"(?:^|/)ppt/slides/slide(\d+)\.xml$")
 _TEXT = re.compile(r"<a:t[^>]*>(.*?)</a:t>")
 _SEVERITY: dict[str, IssueSeverity] = {"critical": "critical", "major": "high", "minor": "low"}
 _DEFAULT_MODEL_NAME = "gpt-5.5"
+
+if TYPE_CHECKING:
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.agents.host_skill import PptSkillMount
 
 
 def resolve_model_name(model: Any = None, model_name: str | None = None) -> str:
@@ -420,6 +422,15 @@ class _OptimizationSteps:
 
 async def _optimize(root, task, brief, settings, budget, model, model_name, steps):
     generate, evaluate, modify, plan_deck = steps.generate, steps.evaluate, steps.modify, steps.plan_deck
+
+    @lru_cache(maxsize=1)
+    def skill_mount() -> PptSkillMount:
+        from openjiuwen.rsi.artifact_rsi.ppt_opt.agents.host_skill import resolve_ppt_skills
+
+        return resolve_ppt_skills(settings.ppt_skills)
+
+    if generate is _design:
+        generate = partial(_design, skill_mount=skill_mount)
     # Successful outputs are committed before advancing. An interrupted side effect
     # is never reissued without a committed result.
     if task.get("inflight"):
@@ -549,7 +560,7 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, step
             write_json(root / "task.json", task)
             finished = await _call(
                 root, task, settings, budget, "EXECUTE", f"modify-{iteration}",
-                _edit_round, root, report, review_dir, pptx, model,
+                partial(_edit_round, skill_mount=skill_mount), root, report, review_dir, pptx, model,
             )
             plan = finished.plan
         else:
@@ -584,7 +595,7 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, step
         elif modify is None:
             revised = await _call(
                 root, task, settings, budget, "EXECUTE", f"modify-{iteration}",
-                _edit_stage, root, plan, pptx, review_dir, model,
+                partial(_edit_stage, skill_mount=skill_mount), root, plan, pptx, review_dir, model,
             )
         else:
             revised = await _call(
@@ -1055,7 +1066,9 @@ async def _invoke_content(root: Path, path: Path, model: Any) -> None:
     )
 
 
-async def _design(brief: PptTaskSpec, workspace: Path, model: Any) -> SkillResult:
+async def _design(
+    brief: PptTaskSpec, workspace: Path, model: Any, *, skill_mount: Callable[[], PptSkillMount] | None = None
+) -> SkillResult:
     from openjiuwen.rsi.artifact_rsi.ppt_opt.agents.design import build_design_instruction, create_ppt_design_agent
 
     root = Path(workspace)
@@ -1067,7 +1080,9 @@ async def _design(brief: PptTaskSpec, workspace: Path, model: Any) -> SkillResul
         return _failed_result("flow-generate", "没有可执行的模型")
     from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.format_repair import file_text, invoke_until_valid, require_html_pages
 
-    agent = create_ppt_design_agent(workspace=root / "design-agent", model=model)
+    agent = create_ppt_design_agent(
+        workspace=root / "design-agent", model=model, skill_mount=skill_mount() if skill_mount else None,
+    )
 
     async def _validate(_result: Any) -> SkillResult:
         require_html_pages(pages)
@@ -1112,7 +1127,10 @@ class _EditRoundResult:
         return None if self.result is None else self.result.artifact
 
 
-async def _edit_round(root: Path, report: EvaluationReport, review_dir: Path, pptx: Path, model: Any):
+async def _edit_round(
+    root: Path, report: EvaluationReport, review_dir: Path, pptx: Path, model: Any, *,
+    skill_mount: Callable[[], PptSkillMount] | None = None,
+):
     """One conversation: write the plan, dispatch pages, accept them, then publish."""
     from openjiuwen.rsi.artifact_rsi.ppt_opt.agents.edit import (
         build_edit_instruction,
@@ -1151,7 +1169,9 @@ async def _edit_round(root: Path, report: EvaluationReport, review_dir: Path, pp
     if repaired.exists():
         shutil.rmtree(repaired)
     repaired.mkdir(parents=True)
-    agent = create_ppt_edit_agent(workspace=root / "edit-agent", model=model)
+    agent = create_ppt_edit_agent(
+        workspace=root / "edit-agent", model=model, skill_mount=skill_mount() if skill_mount else None,
+    )
 
     def _check(_result: Any) -> Any:
         plan = load_edit_plan(plan_path)
@@ -1202,7 +1222,10 @@ async def _edit_round(root: Path, report: EvaluationReport, review_dir: Path, pp
     return _EditRoundResult(plan, published)
 
 
-async def _edit_stage(root: Path, plan, pptx: Path, review_dir: Path, model: Any) -> SkillResult:
+async def _edit_stage(
+    root: Path, plan, pptx: Path, review_dir: Path, model: Any, *,
+    skill_mount: Callable[[], PptSkillMount] | None = None,
+) -> SkillResult:
     from openjiuwen.rsi.artifact_rsi.ppt_opt.agents.edit import build_edit_instruction, create_ppt_edit_agent
 
     if model is None:
@@ -1224,7 +1247,9 @@ async def _edit_stage(root: Path, plan, pptx: Path, review_dir: Path, model: Any
     issue_ids = set(plan.source_issue_ids)
     for edit in plan.edits:
         issue_ids.update(edit.source_issue_ids)
-    agent = create_ppt_edit_agent(workspace=root / "edit-agent", model=model)
+    agent = create_ppt_edit_agent(
+        workspace=root / "edit-agent", model=model, skill_mount=skill_mount() if skill_mount else None,
+    )
 
     def _check(_result: Any) -> None:
         errors: list[str] = []
@@ -1344,6 +1369,7 @@ async def _evaluate(
 ) -> EvaluationReport:
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import review_run
     from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.artifact_visual import capture_artifact, review_artifact_visual
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.model_client import evaluation_endpoint
 
     run_path = prepare_review_input(pptx, brief, requirement, review_dir / "input", approved_context=approved_context)
     review_model = resolve_model_name(model, model_name)
@@ -1353,9 +1379,8 @@ async def _evaluate(
     workspace = workspace or next(
         (parent.parent for parent in review_dir.parents if parent.name == "rounds"), review_dir.parent
     )
-    previous = _use_model_endpoint(model)
-    try:
-        endpoint_hash = digest(os.getenv("OPENAI_BASE_URL", ""))
+    with evaluation_endpoint(model) as endpoint:
+        endpoint_hash = digest(endpoint)
         cached_content = await asyncio.to_thread(_native_report, workspace, cache, "content")
         cached_visual = _native_report(workspace, cache, "visual")
         if cached_content.get("model") != review_model or cached_content.get("endpoint_hash") != endpoint_hash:
@@ -1427,8 +1452,6 @@ async def _evaluate(
             elif issue.verification != row["evidence"]:
                 verdict = "open" if issue.verification == "本轮检查仍检出该问题" else "uncertain"
                 row.update(verdict=verdict, evidence=issue.verification)
-    finally:
-        _restore_endpoint(previous)
     visual_path = review_dir / "visual_report.json"
     content_path = review_dir / "content_cache.json"
     write_json(
@@ -1465,29 +1488,6 @@ async def _evaluate(
     if not report.ready_for_delivery:
         report.recommended_next_action = "failed" if report.coverage_complete else "incomplete"
     return report
-
-
-def _use_model_endpoint(model: Any) -> dict[str, str | None]:
-    """Point the evaluator at the same key and base URL as the selected model."""
-    client = getattr(model, "model_client_config", None)
-    updates: dict[str, str] = {}
-    key = str(getattr(client, "api_key", "") or "").strip()
-    base = str(getattr(client, "api_base", "") or "").strip()
-    if key:
-        updates["OPENAI_API_KEY"] = key
-    if base:
-        updates["OPENAI_BASE_URL"] = base
-    previous = {name: os.environ.get(name) for name in updates}
-    os.environ.update(updates)
-    return previous
-
-
-def _restore_endpoint(previous: dict[str, str | None]) -> None:
-    for name, old in previous.items():
-        if old is None:
-            os.environ.pop(name, None)
-        else:
-            os.environ[name] = old
 
 
 def _fresh_dir(path: Path) -> Path:

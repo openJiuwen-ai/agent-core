@@ -6,12 +6,17 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 import yaml
 
+from openjiuwen.harness.tools import ListSkillTool, SkillTool
 from openjiuwen.rsi.artifact_rsi.ppt_opt import agents as agents_package
+from openjiuwen.rsi.artifact_rsi.ppt_opt.agents import host_skill
 from openjiuwen.rsi.artifact_rsi.ppt_opt.assembly import agent as assembly_agent
 from openjiuwen.rsi.artifact_rsi.ppt_opt.assembly import model as model_module
+from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import logging_scope
 
 
 class _Model:
@@ -48,6 +53,67 @@ def _capture(monkeypatch):
     monkeypatch.setattr(assembly_agent, "create_deep_agent", fake_create_deep_agent)
     monkeypatch.setattr(model_module, "Model", _Model)
     return captured
+
+
+def _write_skill(root, folder, *, tagged):
+    directory = root / folder
+    directory.mkdir(parents=True)
+    metadata = "metadata: {ppt-rsi: html-slide}\n" if tagged else ""
+    (directory / "SKILL.md").write_text(
+        f"---\nname: {folder}\ndescription: PPT page layout\n{metadata}---\nUse a readable grid.\n",
+        encoding="utf-8",
+    )
+    return directory
+
+
+@pytest.fixture
+def host_ppt_skill(tmp_path, monkeypatch):
+    root = tmp_path / "host-skills"
+    monkeypatch.setattr(host_skill, "_host_root", lambda: root)
+    _write_skill(root, "other-slide-design", tagged=True)
+    return root
+
+
+async def _assert_only_ppt_skill(rail):
+    await rail._prepare_skills()
+    listing = await ListSkillTool(get_skills=rail.get_skills_for_session).invoke({})
+    assert [skill["name"] for skill in listing.data["skills"]] == ["other-slide-design"]
+
+    async def read_file(path):
+        return SimpleNamespace(code=0, data=SimpleNamespace(content=Path(path).read_text(encoding="utf-8")))
+
+    operation = SimpleNamespace(fs=lambda: SimpleNamespace(read_file=read_file))
+    result = await SkillTool(operation, rail.get_skills_for_session).invoke({"skill_name": "other-slide-design"})
+    assert result.success
+    assert "Use a readable grid." in result.data["skill_content"]
+
+
+@pytest.mark.asyncio
+async def test_ppt_skill_resolution_filters_paths_and_honors_explicit_names(tmp_path, host_ppt_skill):
+    first, second = tmp_path / "first", tmp_path / "second"
+    legacy = _write_skill(first, "other-slide-design", tagged=False)
+    qualified = _write_skill(second, "other-slide-design", tagged=True)
+    _write_skill(second, "merely-mentions-ppt", tagged=False)
+
+    config = host_skill.PptSkillConfig(directories=(str(first), str(second)))
+    mount = host_skill.resolve_ppt_skills(config)
+    rail = mount.rail()
+    await rail._prepare_skills()
+    assert [skill.directory for skill in rail.get_skills_for_session()] == [qualified]
+    assert mount.root == second
+
+    explicit = config.model_copy(update={"enabled_skills": (legacy.name,)})
+    rail = host_skill.resolve_ppt_skills(explicit).rail()
+    await rail._prepare_skills()
+    assert [skill.directory for skill in rail.get_skills_for_session()] == [legacy]
+
+    missing = host_skill.PptSkillConfig(directories=(str(tmp_path / "missing"),))
+    with logging_scope(tmp_path):
+        fallback = host_skill.resolve_ppt_skills(missing)
+    assert fallback.root == host_ppt_skill
+    log = (tmp_path / "logs" / "pipeline.log").read_text(encoding="utf-8").splitlines()
+    notice, = [row for line in log if (row := json.loads(line))["metadata"]["event"] == "ppt.skills.unavailable"]
+    assert notice["log_level"] == "WARNING"
 
 
 def test_outline_agent_has_prompt_and_search(monkeypatch, tmp_path: Path) -> None:
@@ -91,7 +157,8 @@ def test_outline_agent_has_prompt_and_search(monkeypatch, tmp_path: Path) -> Non
     assert "outline.md" in instruction
 
 
-def test_design_agent_uses_the_same_assembler(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_design_agent_uses_the_same_assembler(monkeypatch, tmp_path: Path, host_ppt_skill) -> None:
     captured = _capture(monkeypatch)
     monkeypatch.setenv("PPT_OUTLINE_TEST_KEY", "sk-test")
     config_path = tmp_path / "model.yaml"
@@ -108,7 +175,7 @@ def test_design_agent_uses_the_same_assembler(monkeypatch, tmp_path: Path) -> No
     assert captured["restrict_to_work_dir"] is False
     rails = captured["rails"]
     assert [type(rail).__name__ for rail in rails] == ["SysOperationRail", "SkillUseRail"]
-    assert rails[1].enabled_skills == set()
+    await _assert_only_ppt_skill(rails[1])
     prompt = str(captured["system_prompt"])
     assert "任务说明" in prompt
     assert "大纲" in prompt
@@ -278,7 +345,8 @@ def test_edit_plan_accepts_whole_deck_edit(tmp_path: Path) -> None:
     assert plan.edits[1].target.slide == 1
 
 
-def test_edit_agent_uses_the_same_assembler(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_edit_agent_uses_the_same_assembler(monkeypatch, tmp_path: Path, host_ppt_skill) -> None:
     captured = _capture(monkeypatch)
     monkeypatch.setenv("PPT_OUTLINE_TEST_KEY", "sk-test")
     config_path = tmp_path / "model.yaml"
@@ -309,6 +377,7 @@ def test_edit_agent_uses_the_same_assembler(monkeypatch, tmp_path: Path) -> None
     assert "display:contents" in page_agent.system_prompt
     forked = [rail.fork_for_agent() for rail in page_agent.rails]
     assert [type(rail).__name__ for rail in forked] == ["SysOperationRail", "SkillUseRail"]
+    await _assert_only_ppt_skill(forked[1])
     assert page_agent.rails[0].fork_for_agent() is not forked[0]
     prompt = str(captured["system_prompt"])
     assert "修改计划" in prompt

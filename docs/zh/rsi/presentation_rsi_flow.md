@@ -87,6 +87,24 @@ usage 缺失或中断后存在未完成记账时标记统计不完整，已知�
 
 默认生成和修改只让 Agent 编写 `artifacts/ppt-vN/pages/page-N.pptx.html` 对应的逐页源文件及本地资源。
 仓库适配器用 Chromium 和开源 `html-to-pptx` 导出同版本的 PPTX。首次使用前运行 `uv run playwright install chromium`。
+
+通过 AgentServer 提交 `artifact_type="presentation"` 任务时，由 jiuwenswarm 的 `provider_factory.py` 注册 `PresentationArtifactProvider`。
+同目录的 `artifact_adapter.py` 组装 `ArtifactEngineRequest`，`presentation_provider.py` 将 `template_path` 和 `materials_path` 映射为 `run_rounds` 的 `templates` 和 `materials`，将 `max_runtime_seconds` 映射为 `FlowConfig.max_runtime_seconds`。
+这三个文件位于 `jiuwenswarm/agents/harness/common/rsi/`。参见 [配套集成 PR 11490](https://gitcode.com/openJiuwen/jiuwenswarm/merge_requests/11490)。
+
+本机 PPT 技能可为设计和单页修改提供排版指导。新任务可传入以下配置，`directories` 按优先级填写，流程挂载第一个包含匹配技能的目录。
+
+```python
+from openjiuwen.rsi.artifact_rsi.ppt_opt import FlowConfig, PptSkillConfig
+
+config = FlowConfig(ppt_skills=PptSkillConfig(directories=("/path/to/local/skills",)))
+```
+
+自动发现要求技能的 `SKILL.md` 在 YAML 元数据中声明 `metadata: {ppt-rsi: html-slide}`，并提供 `name` 和 `description`。
+配置 `enabled_skills=("my-slide-editor",)` 可按子目录名显式启用已有技能，包括未声明能力标记的技能。
+配置目录中没有匹配时，流程再查找宿主的 `~/.jiuwenswarm/service_default/agent_default/agent/jiuwenclaw_workspace/skills`。
+两处都没有匹配时，流程按内置 HTML 规范继续生成和修改。
+
 HTML 页面使用静态 CSS，不使用外链资源或脚本。文本可在 PowerPoint 中编辑，部分图形会以图片导出。
 默认修改要求每个目标页都写回 HTML，且 Chromium 渲染画面与上一版有可见差异；任一页不满足时不导出或登记新版本。
 需要沿用原生 PPTX 模板或母版时，默认 HTML 生成链路会报告不支持；单独编辑已有 PPTX 仍走原来的入口。

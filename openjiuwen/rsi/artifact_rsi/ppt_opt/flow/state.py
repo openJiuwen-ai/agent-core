@@ -11,6 +11,7 @@ from filelock import FileLock
 from pydantic import BaseModel, ConfigDict, Field
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import PptLoggingConfig, bind_context, log_event
+from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.skills import PptSkillConfig
 
 
 class TaskStatus(str, Enum):
@@ -44,6 +45,7 @@ class FlowConfig(BaseModel):
     minimum_improvement: float = Field(default=1, ge=0)
     max_retries: int = Field(default=1, ge=0, le=1)
     logging: PptLoggingConfig = Field(default_factory=PptLoggingConfig)
+    ppt_skills: PptSkillConfig = Field(default_factory=PptSkillConfig)
 
 
 class TaskState(BaseModel):

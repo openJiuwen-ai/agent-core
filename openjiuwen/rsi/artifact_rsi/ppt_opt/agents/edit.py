@@ -15,16 +15,15 @@ from typing import Any, Callable
 
 from openjiuwen.core.foundation.llm import Model
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
-from openjiuwen.harness.rails import SkillUseRail, SysOperationRail
+from openjiuwen.harness.rails import SysOperationRail
 from openjiuwen.harness.rails.base import DeepAgentRail
 from openjiuwen.harness.schema.config import SubAgentConfig
-from openjiuwen.rsi.artifact_rsi.ppt_opt.agents.host_skill import host_skill_dir
+from openjiuwen.rsi.artifact_rsi.ppt_opt.agents.host_skill import PptSkillMount, resolve_ppt_skills
 from openjiuwen.rsi.artifact_rsi.ppt_opt.assembly import assemble_ppt_agent
 from openjiuwen.rsi.artifact_rsi.ppt_opt.html_pages import page_files
 
 _PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "edit.md"
 _PAGE_PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "page_edit.md"
-_HOST_SKILLS = host_skill_dir().parent
 _MAX_ITERATIONS = 100
 _PAGE_ITERATIONS = 40
 # One subagent turn. The runtime wait ceiling is one hour; 40 minutes matches
@@ -46,7 +45,7 @@ class _FreshRail(DeepAgentRail):
         return self._factory()
 
 
-def _page_subagent() -> SubAgentConfig:
+def _page_subagent(mount: PptSkillMount) -> SubAgentConfig:
     """One page editor. It cannot spawn, and it can write outside its own dir."""
     return SubAgentConfig(
         agent_card=AgentCard(
@@ -54,16 +53,7 @@ def _page_subagent() -> SubAgentConfig:
             description="按任务改一页 HTML，写到指定的产物路径。",
         ),
         system_prompt=_PAGE_PROMPT_PATH.read_text(encoding="utf-8"),
-        rails=[
-            _FreshRail(SysOperationRail),
-            _FreshRail(
-                lambda: SkillUseRail(
-                    skills_dir=str(_HOST_SKILLS),
-                    skill_mode=SkillUseRail.SKILL_MODE_AUTO_LIST,
-                    include_tools=False,
-                )
-            ),
-        ],
+        rails=[_FreshRail(SysOperationRail), *([_FreshRail(mount.rail)] if mount.root else [])],
         enable_task_loop=False,
         max_iterations=_PAGE_ITERATIONS,
         restrict_to_work_dir=False,
@@ -86,8 +76,10 @@ def create_ppt_edit_agent(
     model_config_ref: str | None = None,
     model: Model | None = None,
     max_iterations: int | None = None,
+    skill_mount: PptSkillMount | None = None,
 ) -> Any:
     """Create the agent that plans a repair, dispatches pages, and accepts them."""
+    mount = skill_mount if skill_mount is not None else resolve_ppt_skills()
     return assemble_ppt_agent(
         name="ppt_edit",
         description="Plans a repair from open issues and passed probes, then accepts each edited page.",
@@ -97,7 +89,7 @@ def create_ppt_edit_agent(
         model=model,
         model_config_ref=model_config_ref,
         rails=[SysOperationRail()],
-        subagents=[_page_subagent()],
+        subagents=[_page_subagent(mount)],
         enable_subagent_runtime=True,
         restrict_to_work_dir=False,
     )

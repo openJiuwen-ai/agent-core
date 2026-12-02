@@ -5,11 +5,14 @@ import json
 from subprocess import CalledProcessError
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from pptx import Presentation
 
-from openjiuwen.rsi.artifact_rsi.ppt_opt import evaluation, flow
+from openjiuwen.rsi.artifact_rsi.ppt_opt import confirm_brief, evaluation, flow
+from openjiuwen.rsi.artifact_rsi.ppt_opt.agents import host_skill
+from openjiuwen.rsi.artifact_rsi.ppt_opt.assembly import agent as assembly_agent
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.brief import PptTaskSpec
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import artifact_visual, coordinator, grade
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.utils.image_ops import PROBE_IMAGE_MAX_SIZE, image_to_base64
@@ -159,8 +162,12 @@ async def test_exported_deck_reports_spatial_issues(tmp_path, monkeypatch, chrom
     assert len(exported.slides) == 2
     assert any(shape.has_text_frame and "第一页" in shape.text for shape in exported.slides[0].shapes)
 
+    worker_endpoints = []
+
     def run_worker(command, **kwargs):
         request = json.loads(Path(command[-1]).read_text(encoding="utf-8"))
+        worker_endpoints.append(tuple(kwargs["env"].get(name) for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL")))
+        assert "fixture-worker-key" not in Path(command[-1]).read_text(encoding="utf-8")
         Path(request["output_dir"], "result.json").write_text(
             json.dumps({"probes": fixed_records(slides=request["scope_slide_ids"])}), encoding="utf-8",
         )
@@ -168,7 +175,11 @@ async def test_exported_deck_reports_spatial_issues(tmp_path, monkeypatch, chrom
     monkeypatch.setattr(coordinator.subprocess, "run", run_worker)
     grader = GradeJudge(monkeypatch)
 
-    report = await flow._evaluate(base, _brief(), "做文稿", tmp_path / "round", "ppt-v0", "eval-1", "model")
+    model = SimpleNamespace(model_client_config=SimpleNamespace(
+        api_key="fixture-worker-key", api_base="https://worker.example/v1",
+    ))
+    report = await flow._evaluate(base, _brief(), "做文稿", tmp_path / "round", "ppt-v0", "eval-1", "model", model)
+    assert worker_endpoints == [("fixture-worker-key", "https://worker.example/v1")]
     assert report.visual_coverage_complete is True
     assert not report.ready_for_delivery
     assert report.total_score == 100
@@ -289,6 +300,85 @@ async def test_design_repairs_zero_width_container_before_publishing(tmp_path, m
     assert "0×56" in prompts[1]
     deck = Presentation(tmp_path / "artifacts" / "ppt-v0.pptx")
     assert any(shape.has_text_frame and shape.text == "Agenda" for shape in deck.slides[0].shapes)
+
+
+@pytest.mark.asyncio
+async def test_default_flow_generates_and_repairs_without_ppt_skills(tmp_path, monkeypatch, chromium):
+    monkeypatch.setattr(host_skill, "_host_root", lambda: tmp_path / "empty-host")
+    stages = []
+
+    async def align(*args):
+        return flow.BriefTurn(brief=_brief())
+
+    def build_agent(_model, **kwargs):
+        return kwargs
+
+    def write_json(path, data):
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def run_worker(command, **kwargs):
+        request = json.loads(Path(command[-1]).read_text(encoding="utf-8"))
+        write_json(Path(request["output_dir"], "result.json"), {"probes": fixed_records(request["scope_slide_ids"])})
+
+    def write_pages(pages, text_left):
+        _css(pages)
+        text = f'<p style="position:absolute;left:{text_left}px;top:250px">Example paragraph</p>'
+        for number, title, extra in ((1, "First slide", ""), (2, "Second slide", text)):
+            page = _page(pages, number, title, extra=extra)
+            html = page.read_text(encoding="utf-8").replace(
+                'class="slide"', 'class="slide" style="width:1920px;height:1080px"',
+            )
+            page.write_text(html, encoding="utf-8")
+
+    async def invoke(agent, inputs, root):
+        stage = inputs["conversation_id"]
+        stages.append(stage)
+        assert [type(rail).__name__ for rail in agent["rails"]] == ["SysOperationRail"]
+        if stage == "ppt-design":
+            assert "否则按内置 HTML 规则写页" in inputs["query"]
+            write_pages(root / "design-pages", 1930)
+        else:
+            assert stage == "ppt-edit"
+            page_agent, = agent["subagents"]
+            assert [type(rail.fork_for_agent()).__name__ for rail in page_agent.rails] == ["SysOperationRail"]
+            assert "没有适用技能时" in page_agent.system_prompt
+            review = root / "rounds" / "1"
+            issues = json.loads((review / "issue_list.json").read_text(encoding="utf-8"))["issues"]
+            issue_id = next(issue["issue_id"] for issue in issues if issue["category"] == "spatial.overflow")
+            write_json(review / "edit_plan.json", {
+                "plan_id": "repair-overflow", "base_artifact_id": "ppt-v0", "source_issue_ids": [issue_id],
+                "edits": [{
+                    "edit_id": "edit-2", "target": {"slide": 2}, "action": "visual_design",
+                    "instruction": "Bring the overflow text into the slide",
+                    "acceptance_criteria": ["All text is inside the slide"], "source_issue_ids": [issue_id],
+                }],
+            })
+            write_json(review / "repair_status.json", {
+                "plan_id": "repair-overflow", "items": [{"issue_id": issue_id, "status": "fixed"}],
+            })
+            write_pages(review / "repaired-pages", 120)
+        return {}
+
+    monkeypatch.setattr(assembly_agent, "create_deep_agent", build_agent)
+    monkeypatch.setattr(coordinator.subprocess, "run", run_worker)
+    monkeypatch.setattr("openjiuwen.rsi.artifact_rsi.ppt_opt.flow.format_repair.invoke_with_thought", invoke)
+    GradeJudge(monkeypatch)
+
+    args = {"workspace": tmp_path, "rounds": 1, "model": object(), "align_brief": align}
+    waiting = await flow.run_rounds("Make a presentation", **args)
+    confirm_brief(tmp_path, waiting.brief_revision)
+    result = await flow.run_rounds("Make a presentation", **args)
+
+    assert stages == ["ppt-design", "ppt-edit"], result.stop_reason
+    assert result.task["current_iteration"] == 1
+    assert result.artifact.artifact.version == "V1"
+    for version in (0, 1):
+        assert len(Presentation(tmp_path / "artifacts" / f"ppt-v{version}.pptx").slides) == 2
+        assert (tmp_path / "rounds" / str(version + 1) / "evaluation_report.json").is_file()
+    logs = [json.loads(line) for line in (tmp_path / "logs" / "pipeline.log").read_text(encoding="utf-8").splitlines()]
+    notices = [row for row in logs if row["metadata"]["event"] == "ppt.skills.unavailable"]
+    assert len(notices) == 1
+    assert notices[0]["log_level"] == "INFO"
 
 
 @pytest.mark.asyncio

@@ -9,11 +9,13 @@ import json
 import os
 import zipfile
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.brief import PptTaskSpec
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.model_client import evaluation_worker_env, get_client
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import (
     BriefTurn,
     _evaluate,
@@ -282,35 +284,43 @@ def test_prepare_review_input_rebuilds_pages_without_generated_html(tmp_path: Pa
     assert (run / "blueprint.json").is_file()
 
 
-def test_evaluate_uses_the_configured_model_endpoint(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_concurrent_evaluations_keep_model_endpoints_task_scoped(monkeypatch, tmp_path: Path) -> None:
     pptx = tmp_path / "deck.pptx"
     with zipfile.ZipFile(pptx, "w") as package:
         package.writestr("ppt/slides/slide1.xml", "<p:sld><a:t>封面</a:t></p:sld>")
-    seen: dict[str, str | None] = {}
+    original = {"OPENAI_API_KEY": "ambient-test-key", "OPENAI_BASE_URL": "https://ambient.example/v1/"}
+    for name, value in original.items():
+        monkeypatch.setenv(name, value)
+    barrier = Barrier(2, timeout=10)
+    seen = {}
 
     def review_run(*args, **kwargs):
         assert kwargs["artifact_snapshots"] is None
         assert {"B01", "B07", "B09", "B10"}.isdisjoint(args[2]["probes"])
-        seen["key"] = os.environ.get("OPENAI_API_KEY")
-        seen["base"] = os.environ.get("OPENAI_BASE_URL")
+        barrier.wait()
+        assert {name: os.getenv(name) for name in original} == original
+        env = evaluation_worker_env()
+        with get_client() as client:
+            seen[args[2]["model"]] = (client.api_key, str(client.base_url), {name: env[name] for name in original})
         return {"status": "passed", "issues": []}
 
     monkeypatch.setattr("openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.review_run", review_run)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
 
-    class _Client:
-        api_key = "configured-key"
-        api_base = "http://models.example/v1"
+    async def evaluate(label):
+        model = SimpleNamespace(model_client_config=SimpleNamespace(
+            api_key=f"test-key-{label}", api_base=f"https://{label}.example/v1/",
+        ))
+        workspace = tmp_path / label
+        await _evaluate(pptx, _brief(), "做一份介绍", workspace / "round", "ppt-v0", f"eval-{label}", label, model)
 
-    class _Model:
-        model_client_config = _Client()
+    await asyncio.gather(evaluate("first"), evaluate("second"))
 
-    asyncio.run(_evaluate(pptx, _brief(), "做一份介绍", tmp_path / "round", "ppt-v0", "eval-1", "demo-model", _Model()))
-
-    assert seen == {"key": "configured-key", "base": "http://models.example/v1"}
-    assert os.environ.get("OPENAI_API_KEY") is None
-    assert os.environ.get("OPENAI_BASE_URL") is None
+    for label in ("first", "second"):
+        key, base_url = f"test-key-{label}", f"https://{label}.example/v1/"
+        assert seen[label] == (key, base_url, {"OPENAI_API_KEY": key, "OPENAI_BASE_URL": base_url})
+    assert {name: os.getenv(name) for name in original} == original
+    assert evaluation_worker_env() is None
 
 
 def test_an_incomplete_review_resumes_the_existing_deck(tmp_path: Path) -> None:

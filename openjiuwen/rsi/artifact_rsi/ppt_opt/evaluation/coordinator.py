@@ -14,6 +14,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.editorial import (
     content_remediation,
     editorial_probe,
 )
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.model_client import evaluation_worker_env
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.paths import resolve_cases_root, resolve_probe_root
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.reporting import invalid, public_boundary, write_json
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.snapshot import SNAPSHOT_SCHEMA, file_hash, load_snapshot
@@ -250,7 +251,8 @@ def review_pages(pages, output_dir, options=None, baseline=None, *, reuse_artifa
             command = [str(python), "-m", "openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.worker", str(request_path)]
             with (output_dir / "worker.log").open("w") as log:
                 subprocess.run(
-                    command, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=options.get("timeout", 1800)
+                    command, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=options.get("timeout", 1800),
+                    env=evaluation_worker_env(),
                 )
             result = json.loads((output_dir / "result.json").read_text(encoding="utf-8"))
             frozen.verify()

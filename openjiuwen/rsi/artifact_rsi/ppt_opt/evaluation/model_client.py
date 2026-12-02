@@ -1,20 +1,50 @@
 """Small OpenAI-compatible transport for synchronous evaluation workers."""
 
+import os
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import current_budget
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.reporting import invalid
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.runtime import request_slot
 from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import log_event
 
+_ENDPOINT: ContextVar[dict[str, str] | None] = ContextVar("ppt_evaluation_endpoint", default=None)
+
+
+@contextmanager
+def evaluation_endpoint(model):
+    """Scope evaluator credentials to this task and its context-aware worker threads."""
+    config = getattr(model, "model_client_config", None)
+    endpoint = {}
+    for env_name, field in (("OPENAI_API_KEY", "api_key"), ("OPENAI_BASE_URL", "api_base")):
+        value = str(getattr(config, field, "") or "").strip() or os.getenv(env_name)
+        if value is not None:
+            endpoint[env_name] = value
+    token = _ENDPOINT.set(endpoint)
+    try:
+        yield endpoint.get("OPENAI_BASE_URL", "")
+    finally:
+        _ENDPOINT.reset(token)
+
+
+def evaluation_worker_env() -> dict[str, str] | None:
+    """Pass scoped credentials to the content worker without persisting them."""
+    endpoint = _ENDPOINT.get()
+    return None if endpoint is None else {**os.environ, **endpoint}
+
 
 def get_client(api="openai"):
-    """Use OPENAI_API_KEY and optional OPENAI_BASE_URL, without CLI dependencies."""
+    """Use task credentials when scoped, otherwise the OpenAI environment defaults."""
     if api != "openai":
         raise invalid("Only the openai compatible backend is supported; configure OPENAI_BASE_URL")
     from openai import OpenAI
 
-    return OpenAI(timeout=120, max_retries=0)
+    endpoint = _ENDPOINT.get() or {}
+    return OpenAI(
+        api_key=endpoint.get("OPENAI_API_KEY"), base_url=endpoint.get("OPENAI_BASE_URL"), timeout=120, max_retries=0,
+    )
 
 
 def call_llm(
