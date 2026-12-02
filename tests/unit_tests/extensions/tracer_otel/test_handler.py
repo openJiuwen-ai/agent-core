@@ -474,6 +474,23 @@ class TestOtelAgentHandler:
 
 
 class TestOtelWorkflowHandler:
+    async def test_cancel_uses_injected_session_id_when_event_omits_it(self):
+        handler = OtelWorkflowHandler(_OTEL_TRACER, OtelTracerConfig(redaction_enabled=False))
+        handler.set_session_id("injected-session")
+        await handler.on_call_start(
+            invoke_id="node",
+            metadata={"workflow_id": "workflow", "component_id": "node"},
+        )
+        await handler.on_pre_stream(invoke_id="node", chunk={"value": 1})
+
+        await handler.on_call_cancel("node", "workflow", session_id=None)
+
+        (span,) = _EXPORTER.get_finished_spans()
+        assert span.attributes[OJ_SESSION_ID] == "injected-session"
+        assert span.attributes[OJ_STATUS] == NodeStatus.INTERRUPTED.value
+        assert handler._span_manager.get("node") is None
+        assert not handler._span_manager.get_stream_inputs("node")
+
     async def test_cancel_closes_only_owned_span_and_clears_buffers(self):
         handler = OtelWorkflowHandler(_OTEL_TRACER, OtelTracerConfig(redaction_enabled=False))
         await handler.on_call_start(

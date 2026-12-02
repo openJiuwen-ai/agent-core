@@ -696,7 +696,7 @@ class Vertex(AsyncAtomicNode, StreamConsumer):
                     self._stream_done,
                     timeout=stream_timeout
                 )
-                if isinstance(result, Exception):
+                if isinstance(result, (Exception, CancelledError)):
                     raise result
             except asyncio.TimeoutError:
                 raise build_error(StatusCode.GRAPH_VERTEX_STREAM_CALL_TIMEOUT, timeout=stream_timeout,
@@ -748,12 +748,13 @@ class Vertex(AsyncAtomicNode, StreamConsumer):
             event.set()
             results = await asyncio.gather(*tasks, return_exceptions=True)
             for result in results:
-                if isinstance(result, Exception):
+                if isinstance(result, (Exception, CancelledError)):
                     raise result
             logger.info(f"Succeed to call stream-in node [{self._node_id}]",
                         event_type=LogEventType.GRAPH_VERTEX_STREAM_CALL_END,
                         **self._log_message)
-        except CancelledError:
+        except CancelledError as exc:
+            error = exc
             cancelled_tasks = []
             finished_tasks = []
             error_tasks = {}
@@ -790,6 +791,7 @@ class Vertex(AsyncAtomicNode, StreamConsumer):
                 },
                 **self._log_message
             )
+            raise
         except Exception as e:
             logger.error(
                 f"Failed to call stream-in node [{self._node_id}]",
@@ -800,7 +802,8 @@ class Vertex(AsyncAtomicNode, StreamConsumer):
             error_callback(e)
             error = e
         finally:
-            self._stream_done.set_result(error if error else True)
+            if not self._stream_done.done():
+                self._stream_done.set_result(error if error is not None else True)
             await self.__trace_component_stream_input_send__()
 
     def _stream_abilities(self) -> list[Literal[ComponentAbility.COLLECT, ComponentAbility.TRANSFORM]]:
