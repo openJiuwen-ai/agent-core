@@ -740,20 +740,39 @@ def generic_steer_text_for(anomaly: Anomaly, locale: str = "cn") -> str:
     return format_steering(body)
 
 
-def recovery_steering_on_abnormal(pending: PendingRecovery, locale: str = "cn") -> str:
-    """Steering injected after automatic recovery confirms an abnormal thinking loop."""
+def recovery_steering_on_abnormal(
+    pending: PendingRecovery,
+    locale: str = "cn",
+    todo_summary: str = "",
+) -> str:
+    """Steering injected after automatic recovery confirms an abnormal thinking loop.
+
+    ``todo_summary`` (④): compact done/pending lines from the task-planning
+    todo snapshot. When non-empty it is appended to the text-repetition
+    recovery template as a task-state step — the model must continue from
+    the confirmed progress and output only the next action, not re-narrate
+    what is already done.
+    """
     profile = pending.recovery_profile
     if profile == "thinking_loop_plan_exec" or pending.source == "plan_execution_loop_lock":
         _, steering_key, _ = _plan_exec_message_keys(pending)
         return format_steering(render(steering_key, locale))
-    return format_steering(
-        render(
-            "thinking_loop_lock_steering_recovery",
-            locale,
-            mode=pending.mode,
-            count=pending.count,
-        )
+    steering = render(
+        "thinking_loop_lock_steering_recovery",
+        locale,
+        mode=pending.mode,
+        count=pending.count,
     )
+    summary = (todo_summary or "").strip()
+    if summary:
+        header = (
+            "4. 任务状态（勿复述已完成内容，只依据它输出下一步动作）：\n"
+            if locale != "en"
+            else "4. Task state (do not restate completed items; base only "
+            "your next action on it):\n"
+        )
+        steering = f"{steering}\n{header}{summary}"
+    return format_steering(steering)
 
 
 def format_repeat_display(scanned_text: str, start_pos: int, max_len: int = 1200) -> str:

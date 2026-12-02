@@ -14,6 +14,7 @@ import copy
 import hashlib
 import inspect
 import json
+import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -227,6 +228,10 @@ _TOOLCALL_PROGRESS_INTERVAL_S = 30.0
 SOFT_STOP_NEEDS_CONTINUE_KEY = "_soft_stop_needs_continue"
 SOFT_STOP_CONTINUE_COUNT_KEY = "_soft_stop_continue_count"
 SOFT_STOP_MAX_CONTINUES = 1
+# ⑥: AgentRASRail.before_invoke bridges RecoveryConfig.max_recovery_attempts
+# here; the soft-stop path reads this budget instead of the compiled-in
+# default. Harness writes the literal (core must not import harness).
+AGENT_RAS_MAX_RECOVERY_ATTEMPTS_KEY = "agent_ras_max_recovery_attempts"
 SOFT_STOP_RECOVERY_FAILED_MSG = "思考循环恢复失败，请重试或简化任务。"
 SOFT_STOP_FALLBACK_STEERING = (
     "Previous turn was interrupted during thinking with no user-visible "
@@ -273,6 +278,157 @@ def _termination_requests_soft_stop_continue(exc: Termination) -> bool:
     # Backward-compatible: older rails only set the thinking-loop message.
     msg = getattr(exc, "message", None) or str(exc)
     return "thinking-loop" in msg
+
+
+def _soft_stop_max_continues(ctx: AgentCallbackContext) -> int:
+    """Effective soft-stop recovery budget (⑥).
+
+    AgentRASRail.before_invoke bridges RecoveryConfig.max_recovery_attempts
+    into ctx.extra; deployments may raise it above the compiled-in default.
+    Missing/invalid/negative values fall back to SOFT_STOP_MAX_CONTINUES so
+    a broken bridge cannot disable recovery entirely. 0 is honored ("never
+    continue": the first soft-stop partial hard-fails immediately).
+    """
+    try:
+        value = int(
+            ctx.extra.get(
+                AGENT_RAS_MAX_RECOVERY_ATTEMPTS_KEY, SOFT_STOP_MAX_CONTINUES
+            )
+        )
+    except (TypeError, ValueError):
+        return SOFT_STOP_MAX_CONTINUES
+    return value if value >= 0 else SOFT_STOP_MAX_CONTINUES
+
+
+def _soft_stop_abs_start(text: str, window: str, start_pos: int) -> Optional[int]:
+    """Convert a detector-window offset into an absolute offset in ``text``.
+
+    ``window`` is the detector's rolling buffer — the tail suffix of this
+    call's accumulated stream text — and ``start_pos`` points inside that
+    window, not into the full text. Returns ``None`` when the window cannot
+    be aligned (missing/empty or not a suffix of ``text``): callers must then
+    skip truncation — a leftover tail is recoverable, a lost head is not.
+    """
+    if not isinstance(window, str) or not window or not text.endswith(window):
+        return None
+    abs_start = len(text) - len(window) + start_pos
+    if abs_start <= 0 or abs_start >= len(text):
+        return None
+    return abs_start
+
+
+def _truncate_soft_stop_tail(ai_message: AssistantMessage, exc: Termination) -> None:
+    """Drop the repeated tail from an Agent RAS soft-stop partial (④).
+
+    The rail tags its stream-abort Termination with ``details.start_pos`` /
+    ``details.chunk_type`` / ``details.scanned_text``: where the repetition
+    starts inside ``scanned_text`` — the detector's rolling window, i.e. the
+    tail suffix of this call's accumulated stream text. Align the window
+    against the end of the matching field and convert the offset to an
+    absolute position before truncating, so a task longer than the window
+    keeps its productive head instead of collapsing the partial to its first
+    ~window chars. Missing/invalid evidence (older rails, non-RAS
+    terminations) or an unalignable window leaves the partial untouched.
+    """
+    details = getattr(exc, "details", None)
+    if not isinstance(details, dict):
+        return
+    start_pos = details.get("start_pos")
+    chunk_type = details.get("chunk_type")
+    window = details.get("scanned_text")
+    if not isinstance(start_pos, int) or isinstance(start_pos, bool) or start_pos <= 0:
+        return
+    if chunk_type == "llm_reasoning":
+        text = getattr(ai_message, "reasoning_content", None) or ""
+        abs_start = _soft_stop_abs_start(text, window, start_pos)
+        if abs_start is not None:
+            ai_message.reasoning_content = text[:abs_start]
+    elif chunk_type == "llm_output":
+        text = getattr(ai_message, "content", None) or ""
+        abs_start = _soft_stop_abs_start(text, window, start_pos)
+        if abs_start is not None:
+            ai_message.content = text[:abs_start]
+
+
+# Task-planning rail mirrors todo.json into session state under this key
+# (openjiuwen/harness/rails/task_planning_rail.py STEP_TODO_SNAPSHOT_KEY).
+# core must not import harness modules; the literal is the shared contract.
+_SOFT_STOP_TODO_SNAPSHOT_KEY = "__step_todo_snapshot__"
+
+# Windows drive paths and absolute/~/relative paths ending in a file
+# extension — the shapes file-write tools echo back in ToolMessage content.
+_TOOL_ARTIFACT_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/][^\s\"'`]+|[~/][\w.\-/]+)\.[A-Za-z][A-Za-z0-9]{1,4}"
+)
+
+
+def _soft_stop_partial_result_summary(
+    session: Any,
+    context: ModelContext,
+    max_tool_artifacts: int = 3,
+) -> str:
+    """Compact partial-result summary for the exhausted soft-stop turn (⑤).
+
+    The exhausted error output stays actionable instead of a bare apology:
+    confirmed todo progress from the task-planning snapshot plus recent tool
+    artifact paths from the model context, so the user can pick up where the
+    run stopped. Returns "" when nothing user-visible was produced yet.
+    """
+    lines: list[str] = []
+    done_count = total_count = 0
+    done_items: list[str] = []
+    try:
+        snapshot = session.get_state(_SOFT_STOP_TODO_SNAPSHOT_KEY)
+    except Exception:
+        snapshot = None
+    if isinstance(snapshot, dict) and snapshot.get("exists"):
+        try:
+            data = json.loads(snapshot.get("content") or "")
+        except Exception:
+            data = None
+        todos = data.get("todos") if isinstance(data, dict) else data
+        if isinstance(todos, list):
+            for item in todos:
+                if not isinstance(item, dict):
+                    continue
+                total_count += 1
+                status = str(item.get("status") or "pending")
+                text = str(
+                    item.get("content") or item.get("description") or ""
+                ).strip()
+                if status == "completed":
+                    done_count += 1
+                    if text:
+                        done_items.append(text)
+    if total_count:
+        lines.append(f"任务进度：{done_count}/{total_count} 项已完成")
+        if done_items:
+            lines.append("已完成：" + "；".join(done_items[:3]))
+    artifacts: list[str] = []
+    # ⑤: ModelContext implementations expose get_messages(), not a
+    # ``messages`` attribute — the old getattr silently returned None for
+    # real contexts and the artifacts section never rendered.
+    try:
+        messages = context.get_messages() or []
+    except Exception:
+        messages = []
+    for message in reversed(messages):
+        if len(artifacts) >= max_tool_artifacts:
+            break
+        if not isinstance(message, ToolMessage):
+            continue
+        text = getattr(message, "content", None)
+        if not isinstance(text, str) or not text:
+            continue
+        for match in _TOOL_ARTIFACT_PATH_RE.finditer(text):
+            path = match.group(0)
+            if path not in artifacts:
+                artifacts.append(path)
+            if len(artifacts) >= max_tool_artifacts:
+                break
+    if artifacts:
+        lines.append("工具产物：" + "；".join(artifacts))
+    return "\n".join(lines)
 
 
 def _maybe_toolcall_progress_output(
@@ -1721,6 +1877,7 @@ class ReActAgent(BaseAgent):
             # details.soft_stop_needs_continue (bounded continue on empty partial).
             if isinstance(exc, Termination):
                 ai_message = self._assistant_message_from_chunk(accumulated_chunk)
+                _truncate_soft_stop_tail(ai_message, exc)
                 ctx.inputs.response = ai_message
                 if _termination_requests_soft_stop_continue(exc):
                     ctx.extra[SOFT_STOP_NEEDS_CONTINUE_KEY] = True
@@ -3286,7 +3443,11 @@ class ReActAgent(BaseAgent):
                                     used = int(
                                         ctx.extra.get(SOFT_STOP_CONTINUE_COUNT_KEY, 0) or 0
                                     )
-                                    if used < SOFT_STOP_MAX_CONTINUES:
+                                    # ⑥: deployment-configured recovery budget
+                                    # (RecoveryConfig.max_recovery_attempts,
+                                    # bridged by AgentRASRail.before_invoke).
+                                    budget = _soft_stop_max_continues(ctx)
+                                    if used < budget:
                                         ctx.extra[SOFT_STOP_CONTINUE_COUNT_KEY] = used + 1
                                         if not ctx.has_pending_steering():
                                             # Queue missing/stale or inject landed on
@@ -3305,7 +3466,7 @@ class ReActAgent(BaseAgent):
                                             "session_id=%s reasoning_present=%s "
                                             "pending_steering=%s",
                                             used + 1,
-                                            SOFT_STOP_MAX_CONTINUES,
+                                            budget,
                                             session.get_session_id(),
                                             bool(reasoning),
                                             ctx.has_pending_steering(),
@@ -3316,13 +3477,28 @@ class ReActAgent(BaseAgent):
                                             content=(
                                                 "[SOFT_STOP_RECOVERY_FAILED] Thinking-loop "
                                                 "soft-stop recovery exhausted after "
-                                                f"{SOFT_STOP_MAX_CONTINUES} continue(s)."
+                                                f"{budget} continue(s)."
                                             ),
                                         )
                                     )
                                     await self.context_engine.save_contexts(session)
+                                    # ⑤: keep the legacy error contract
+                                    # (result_type=error +
+                                    # soft_stop_recovery_exhausted) but make the
+                                    # output actionable — append confirmed todo
+                                    # progress and recent tool artifacts
+                                    # instead of failing with a bare apology.
+                                    partial_summary = _soft_stop_partial_result_summary(
+                                        session, context
+                                    )
+                                    failed_output = SOFT_STOP_RECOVERY_FAILED_MSG
+                                    if partial_summary:
+                                        failed_output = (
+                                            f"{SOFT_STOP_RECOVERY_FAILED_MSG}\n"
+                                            f"中断前的部分结果：\n{partial_summary}"
+                                        )
                                     result = {
-                                        "output": SOFT_STOP_RECOVERY_FAILED_MSG,
+                                        "output": failed_output,
                                         "result_type": "error",
                                         "finish_reason": getattr(
                                             ai_message, "finish_reason", "null"

@@ -217,6 +217,9 @@ class AgentRASMonitor:
         self._review_task: asyncio.Task | None = None
         self._abnormal_committed = False
         self._abort_raise_armed = False
+        # ④: the committed abnormal pending is kept for the rail's abort
+        # raise so react_agent can drop the repeated tail from the partial.
+        self._last_abnormal_recovery: PendingRecovery | None = None
         self._notice_emitted_immediate: str | None = None
         self._language = "cn"
 
@@ -227,6 +230,11 @@ class AgentRASMonitor:
     @property
     def should_abort_stream(self) -> bool:
         return self._abnormal_committed and self._abort_raise_armed
+
+    @property
+    def last_abnormal_recovery(self) -> PendingRecovery | None:
+        """Committed abnormal pending — truncation evidence for the rail (④)."""
+        return self._last_abnormal_recovery
 
     def arm_stream_abort_raise(self) -> None:
         """Raise on the next inspect_stream_chunk call (after truncated write)."""
@@ -331,6 +339,7 @@ class AgentRASMonitor:
         await self._cancel_review_task()
         self._abnormal_committed = False
         self._abort_raise_armed = False
+        self._last_abnormal_recovery = None
         self._notice_emitted_immediate = None
         if ctx is not None:
             self.bind_ctx(ctx)
@@ -602,7 +611,7 @@ class AgentRASMonitor:
             self._review_task is not None and not self._review_task.done()
         ):
             return
-        if pending.is_plan_execution:
+        if pending.is_plan_execution or pending.is_text_repetition:
             self._start_l3_review(ctx, pending)
             return
         await self._apply_abnormal_recovery(ctx, pending)
@@ -640,16 +649,24 @@ class AgentRASMonitor:
         ctx: AgentCallbackContext,
         pending: PendingRecovery,
     ) -> None:
-        """Reviewer confirm → abnormal; timeout/error/invalid/normal → fail-open."""
+        """Reviewer abnormal → abort; normal → release; fail-open by type.
+
+        Tri-state handling (fix ②): an explicit Reviewer ``normal`` releases the
+        matching detection latch and keeps the stream alive for plan-exec and
+        text-repetition pendings alike. Fail-open (unavailable / invalid /
+        non-converging / exception) keeps the plan-exec fail-open contract, but
+        a text-repetition pending falls back to the pre-② immediate abort —
+        never weaker than the status quo.
+        """
         t0 = time.monotonic()
         if self._executor is None or self._abnormal_committed:
             return
         suppress = self._executor.suppress_state
         if suppress.pending is None or suppress.resolved is not None:
             return
-        confirmed_abnormal = False
+        verdict = "fail_open"
         try:
-            confirmed_abnormal = await self._invoke_l3_recovery(pending)
+            verdict = await self._invoke_l3_recovery(pending)
         except Exception:
             total_ms = int((time.monotonic() - t0) * 1000)
             logger.warning(
@@ -660,17 +677,44 @@ class AgentRASMonitor:
                 total_ms,
                 exc_info=True,
             )
-            confirmed_abnormal = False
+            verdict = "fail_open"
         if self._abnormal_committed:
             return
         # Pending may have been cleared by finalize_stream_recovery fail-open.
         if suppress.pending is None or suppress.resolved is not None:
             return
         total_ms = int((time.monotonic() - t0) * 1000)
-        if confirmed_abnormal:
+        if verdict == "abnormal":
             logger.warning(
                 "Agent RAS L3 recovery completed member=%s session=%s "
-                "source=%s total_ms=%d confirmed_abnormal=True",
+                "source=%s total_ms=%d verdict=abnormal",
+                self._member,
+                self._session_id,
+                pending.source,
+                total_ms,
+            )
+            await self._apply_abnormal_recovery(ctx, pending)
+            return
+        if verdict == "normal":
+            logger.info(
+                "Agent RAS L3 recovery completed member=%s session=%s "
+                "source=%s total_ms=%d verdict=normal",
+                self._member,
+                self._session_id,
+                pending.source,
+                total_ms,
+            )
+            await self._apply_normal_recovery(
+                ctx,
+                pending,
+                release_plan_execution=pending.is_plan_execution,
+                release_text_repetition=pending.is_text_repetition,
+            )
+            return
+        if pending.is_text_repetition:
+            logger.warning(
+                "Agent RAS L3 recovery fail-open member=%s session=%s "
+                "source=%s total_ms=%d text_rep_fallback=abnormal",
                 self._member,
                 self._session_id,
                 pending.source,
@@ -680,13 +724,15 @@ class AgentRASMonitor:
             return
         logger.info(
             "Agent RAS L3 recovery completed member=%s session=%s "
-            "source=%s total_ms=%d confirmed_abnormal=False",
+            "source=%s total_ms=%d verdict=fail_open",
             self._member,
             self._session_id,
             pending.source,
             total_ms,
         )
-        await self._apply_normal_recovery(ctx, pending, release_plan_execution=True)
+        await self._apply_normal_recovery(
+            ctx, pending, release_plan_execution=True,
+        )
 
     @staticmethod
     def _fault_domain_for_pending(pending: PendingRecovery) -> str:
@@ -698,8 +744,13 @@ class AgentRASMonitor:
             return FAULT_DOMAIN_LLM_THINKING_LOOP
         return FAULT_DOMAIN_LLM_THINKING_LOOP
 
-    async def _invoke_l3_recovery(self, pending: PendingRecovery) -> bool:
-        """Return True only when recovery skill explicitly confirms abnormal."""
+    async def _invoke_l3_recovery(self, pending: PendingRecovery) -> str:
+        """Return the Reviewer tri-state: ``abnormal`` / ``normal`` / ``fail_open``.
+
+        ``normal`` means the Reviewer explicitly overturned the first verdict;
+        ``fail_open`` covers unavailable agents / unknown skill / empty or
+        invalid verdicts. The caller maps fail-open per pending type (fix ②).
+        """
         agents = self._agents
         if agents is None:
             logger.warning(
@@ -708,7 +759,7 @@ class AgentRASMonitor:
                 self._member,
                 self._session_id,
             )
-            return False
+            return "fail_open"
         invoke = getattr(agents, "invoke_skill", None)
         if not callable(invoke):
             logger.warning(
@@ -717,7 +768,7 @@ class AgentRASMonitor:
                 self._member,
                 self._session_id,
             )
-            return False
+            return "fail_open"
         payload = json.dumps(
             {
                 "first_verdict": {
@@ -726,6 +777,9 @@ class AgentRASMonitor:
                     or "semantic_deadlock",
                     "confidence": pending.extra.get("skill_confidence"),
                     "rationale": pending.extra.get("skill_rationale") or "",
+                    "repetition_mode": pending.mode,
+                    "repetition_count": pending.count,
+                    "repetition_threshold": pending.extra.get("threshold"),
                 },
                 "thinking_excerpt": (
                     pending.thinking_excerpt or pending.scanned_text or ""
@@ -745,7 +799,7 @@ class AgentRASMonitor:
                 fault_domain,
                 exc_info=True,
             )
-            return False
+            return "fail_open"
         t1 = time.monotonic()
         result = await invoke(
             role="recovery",
@@ -763,7 +817,7 @@ class AgentRASMonitor:
                 skill_name,
                 invoke_ms,
             )
-            return False
+            return "fail_open"
         # Re-parse so illegal / incomplete recovery payloads stay fail-open even
         # when a test double returns a raw dict (adapter already parses).
         verdict = parse_skill_verdict(skill_name, result)
@@ -777,7 +831,7 @@ class AgentRASMonitor:
                 verdict.fail_open_reason,
                 invoke_ms,
             )
-            return False
+            return "fail_open"
         if not verdict.abnormal:
             logger.info(
                 "Agent RAS L3 recovery normal member=%s session=%s "
@@ -787,7 +841,7 @@ class AgentRASMonitor:
                 skill_name,
                 invoke_ms,
             )
-            return False
+            return "normal"
         logger.info(
             "Agent RAS L3 recovery confirmed abnormal member=%s session=%s "
             "skill=%s invoke_ms=%d",
@@ -796,7 +850,7 @@ class AgentRASMonitor:
             skill_name,
             invoke_ms,
         )
-        return True
+        return "abnormal"
 
     async def _apply_abnormal_recovery(
         self,
@@ -835,6 +889,10 @@ class AgentRASMonitor:
             suppress.clear()
             suppress.mark_resolved_abnormal()
             self._abnormal_committed = True
+            # ④: keep the committed pending so the rail's abort raise can tag
+            # start_pos/chunk_type; react_agent then trims the repeated tail
+            # from the partial before persisting it to the model context.
+            self._last_abnormal_recovery = pending
             self.arm_stream_abort_raise()
         except asyncio.CancelledError:
             logger.warning(
@@ -854,6 +912,7 @@ class AgentRASMonitor:
         pending: PendingRecovery,
         *,
         release_plan_execution: bool = False,
+        release_text_repetition: bool = False,
     ) -> None:
         if self._executor is None or self._abnormal_committed:
             return
@@ -863,6 +922,8 @@ class AgentRASMonitor:
         )
         if release_plan_execution:
             self._release_plan_execution_latches()
+        if release_text_repetition:
+            self._release_text_repetition_latches()
         # Drop any raced abnormal notice; normal path continues the stream.
         self._executor.take_pending_recovery_notice()
 
@@ -881,6 +942,21 @@ class AgentRASMonitor:
                     exc_info=True,
                 )
 
+    def _release_text_repetition_latches(self) -> None:
+        """Allow L1/L2 re-detection only after another full detection window."""
+        for detector in self._detectors:
+            release = getattr(detector, "release_text_repetition_latch", None)
+            if not callable(release):
+                continue
+            try:
+                release()
+            except Exception:
+                logger.debug(
+                    "Agent RAS release_text_repetition_latch failed detector=%s",
+                    getattr(detector, "name", type(detector).__name__),
+                    exc_info=True,
+                )
+
     def prepare_for_next_model_call(self) -> None:
         """Reopen recovery gates after an abnormal turn, before the next model call.
 
@@ -890,6 +966,7 @@ class AgentRASMonitor:
         Does **not** consume pending recovery notice (caller emits it first).
         """
         self._abort_raise_armed = False
+        self._last_abnormal_recovery = None
         if not self._abnormal_committed:
             return
         self._abnormal_committed = False
@@ -903,8 +980,10 @@ class AgentRASMonitor:
         """After model call: await/cancel Reviewer and fail-open if still pending.
 
         Preferred path resolves mid-stream. When the stream ends while Reviewer
-        is still running (or pending was never resolved), treat as **normal**:
-        flush buffers and release the L3 latch. Already-committed abnormal paths
+        is still running (or pending was never resolved): plan-execution and
+        other semantic pendings are treated as **normal** (flush buffers,
+        release the L3 latch); an unresolved text-repetition pending falls
+        back to the pre-review hard stop. Already-committed abnormal paths
         are left untouched.
         """
         if self._abnormal_committed or self._executor is None:
@@ -962,6 +1041,12 @@ class AgentRASMonitor:
             pending.source,
             fail_open_reason,
         )
+        if pending.is_text_repetition:
+            # Pre-② text repetition never survived to finalize (it aborted
+            # immediately); an undecided pending here falls back to abort —
+            # never weaker than the status quo (fix ②).
+            await self._apply_abnormal_recovery(ctx, pending)
+            return
         await self._apply_normal_recovery(
             ctx,
             pending,

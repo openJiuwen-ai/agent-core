@@ -14,6 +14,7 @@ from openjiuwen.harness.agent_ras.config import LlmThinkingLoopConfig
 from openjiuwen.harness.agent_ras.detectors.llm_thinking_loop import (
     LlmThinkingLoopDetector,
     LoopDetector,
+    _clause_canonical,
     _clause_similarity,
     _extract_lexical_key,
 )
@@ -244,10 +245,14 @@ class TestSimilarClauses:
                 similar_clause_sim_threshold=0.9,
             )
         )
+        target = "明白，我先看看当前磁盘状况，再开始测试"
+        # Byte-identical clauses interleaved with distinct fillers: true
+        # literal repeat on the observe path, non-contiguous so suffix_cycle
+        # cannot fire first.
         core = (
-            "明白，我先看看当前磁盘状况和之前的工作上下文，再开始测试。"
-            "明白，我先看看当前磁盘状况和之前的工作进展，再开始测试。"
-            "明白，我先看看当前磁盘状况和之前的上下文，再开始测试。"
+            f"{target}。环境检查已经全部完成，等待后续操作安排。"
+            f"{target}。网络连通性验证通过，可以继续推进任务。"
+            f"{target}。"
         )
         # Prefix pad: L1/L2 FIFO keeps the tail within window_max_chars.
         text = ("前缀填充。" * 10) + core
@@ -263,13 +268,14 @@ class TestSimilarClauses:
         assert k1 == k2
         assert "1" not in k1 and "2" not in k2
 
-    def test_p_l2_identical_step_bodies_detected(self):
-        """Incrementing steps with identical bodies must hit L2 (no enum exempt)."""
+    def test_p_l2_cn_step_digit_variants_not_detected(self):
+        """Incident 23a3d8a4: CN steps with identical bodies but incrementing
+        digits are enum-variant edges — no longer trip L1/L2 (left to the L3
+        semantic judge)."""
         text = "。".join(f"第{i}步：检查配置是否正确" for i in range(1, 6))
         detector = LoopDetector(min_text_length=10, similar_clause_sim_threshold=0.95)
         result = detector.detect(text, threshold=5)
-        assert result.detected is True
-        assert result.mode == "similar_clauses"
+        assert result.detected is False
 
     def test_p_l2_different_step_bodies_not_detected(self):
         """Incrementing steps that do different work stay below similarity threshold."""
@@ -296,8 +302,9 @@ class TestSimilarClauses:
         assert result.detected is True
         assert result.mode == "similar_clauses"
 
-    def test_p_l2_paraphrase_loop_still_detected(self):
-        """Digit-free paraphrase loop must still hit L2 (regression vs scenario-3 fix)."""
+    def test_p_l2_paraphrase_loop_left_to_l3_judge(self):
+        """① two-tier edges: digit-free paraphrase cycles no longer trip L2 —
+        only byte-identical clauses count; gray shapes go to the L3 judge."""
         text = "。".join([
             "我需要再确认一下当前磁盘空间和网络连接是否正常",
             "我需要再确认一下当前磁盘空间和网络是否正常",
@@ -307,8 +314,7 @@ class TestSimilarClauses:
         ])
         detector = LoopDetector(min_text_length=10, similar_clause_sim_threshold=0.95)
         result = detector.detect(text, threshold=5)
-        assert result.detected is True
-        assert result.mode == "similar_clauses"
+        assert result.detected is False
 
     def test_n_s3_research_p_list_not_detected(self):
         """Scenario 3: research-p2..p6 checklist must not false-positive after fix."""
@@ -358,22 +364,56 @@ class TestSimilarClauses:
         result = detector.detect(WIN_MULTI_SMALL_CLUSTERS, threshold=5)
         assert result.detected is False
 
-    def test_l2_single_large_cluster_still_detected(self):
-        """One connected similar cluster >= threshold still hits."""
-        text = "。".join(
-            [
-                "我需要再确认一下当前磁盘空间和网络连接是否正常",
-                "我需要再确认一下当前磁盘空间和网络是否正常",
-                "我需要再确认一下磁盘空间和网络连接是否正常",
-                "我需要再确认一下当前的磁盘空间和网络连接是否正常",
-                "我需要再确认一下磁盘空间与网络连接是否正常",
-            ]
-        )
+    def test_l2_largest_identical_group_still_detected(self):
+        """Byte-identical clause group >= threshold still hits, interleaved
+        with distinct fillers so suffix_cycle cannot fire first."""
+        base = "我需要再确认一下当前磁盘空间和网络连接是否正常"
+        text = "。".join([
+            base,
+            "先核对当前的系统服务列表",
+            base,
+            "磁盘占用数据已经记录完成",
+            base,
+            "接下来验证端口连通状态",
+            base,
+            "最后整理一次检查结论",
+            base,
+        ])
         detector = LoopDetector(min_text_length=10, similar_clause_sim_threshold=0.95)
         result = detector.detect(text, threshold=5)
         assert result.detected is True
         assert result.mode == "similar_clauses"
-        assert result.count >= 5
+        assert result.count == 5
+
+    def test_p_l2_canonical_strips_head_enum_keeps_digits(self):
+        """Canonical form: head enum prefixes strip; digits stay distinct."""
+        assert _clause_canonical("Step 3: check config") == "check config"
+        assert _clause_canonical("1. verify config") == "verify config"
+        assert _clause_canonical("第1步：检查配置") != _clause_canonical(
+            "第2步：检查配置"
+        )
+
+    def test_n_s4_enum_folder_checklist_not_detected(self):
+        """Incident 23a3d8a4: enumerated folder checks whose only per-line
+        difference is the folder number must not trip L1/L2."""
+        text = "\n".join(
+            f"Date: 2025.07.30 核对文件夹{i:03d}的内容与索引是否一致"
+            for i in range(1, 6)
+        )
+        detector = LoopDetector(min_text_length=50, similar_clause_sim_threshold=0.95)
+        result = detector.detect(text, threshold=5)
+        assert result.detected is False
+
+    def test_n_s5_word_count_drift_loop_not_detected(self):
+        """Incident 15660738: word-count drift loop (bare digit varies per
+        clause) must not trip L1/L2."""
+        counts = [1200, 1350, 1500, 1650, 1800]
+        text = "。".join(
+            f"目前进度大约{c}字，还需要继续补充内容" for c in counts
+        )
+        detector = LoopDetector(min_text_length=10, similar_clause_sim_threshold=0.95)
+        result = detector.detect(text, threshold=5)
+        assert result.detected is False
 
 
 class TestSkillTrigger:
