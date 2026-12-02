@@ -112,6 +112,42 @@ def test_role_file_trajectory_store_writes_bounded_latest_snapshot(tmp_path) -> 
     assert len(tool_detail["call_result"]["content"]) <= 1600
 
 
+def _chat_span(span_id: str, extra_attributes: dict) -> dict:
+    return {
+        "traceId": "1" * 32,
+        "spanId": span_id * 16,
+        "name": "chat deepseek-v4-flash",
+        "attributes": attributes_from_map(
+            {
+                semconv.GEN_AI_OPERATION_NAME: "chat",
+                semconv.GEN_AI_REQUEST_MODEL: "deepseek-v4-flash",
+                **extra_attributes,
+                **write_llm_exchange(
+                    [{"role": "user", "content": "task"}],
+                    [{"role": "assistant", "content": "ok"}],
+                ),
+            }
+        ),
+    }
+
+
+def test_role_store_decodes_json_string_tool_definitions(tmp_path) -> None:
+    store = RoleFileTrajectoryStore(tmp_path, "ui-designer")
+    tools_json = json.dumps([{"type": "function", "function": {"name": "search"}}])
+    store.save(_trajectory("with-tools", [_chat_span("1", {semconv.GEN_AI_TOOL_DEFINITIONS: tools_json})]))
+
+    saved = json.loads((tmp_path / "ui-designer.jsonl").read_text(encoding="utf-8"))
+    assert saved["steps"][0]["detail"]["tools"] == [{"name": "search", "type": "function"}]
+
+
+def test_role_store_decodes_empty_json_tool_definitions_as_list(tmp_path) -> None:
+    store = RoleFileTrajectoryStore(tmp_path, "ui-designer")
+    store.save(_trajectory("no-tools", [_chat_span("2", {semconv.GEN_AI_TOOL_DEFINITIONS: "[]"})]))
+
+    saved = json.loads((tmp_path / "ui-designer.jsonl").read_text(encoding="utf-8"))
+    assert saved["steps"][0]["detail"]["tools"] == []
+
+
 def test_role_trajectory_reader_uses_tool_call_args_and_results() -> None:
     messages = _messages_from_role_trajectory(
         {

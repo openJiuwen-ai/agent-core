@@ -12,6 +12,7 @@ from typing import Any
 
 from openjiuwen.agent_evolving.trajectory.model import Trajectory
 from openjiuwen.agent_evolving.trajectory.spans import (
+    decode_json_attribute,
     iter_spans,
     read_llm_exchange,
     read_tool_call,
@@ -85,7 +86,7 @@ def _role_trace_dict(trajectory: Trajectory) -> dict[str, Any]:
                 "model": attributes.get(semconv.GEN_AI_REQUEST_MODEL, ""),
                 "messages": prompts,
                 "response": completions[-1] if completions else {},
-                "tools": attributes.get(semconv.GEN_AI_TOOL_DEFINITIONS, []),
+                "tools": decode_json_attribute(attributes.get(semconv.GEN_AI_TOOL_DEFINITIONS)) or [],
             }
         elif category == "tool":
             tool_call = read_tool_call(span)
