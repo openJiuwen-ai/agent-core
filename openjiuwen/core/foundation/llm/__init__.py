@@ -56,6 +56,13 @@ from openjiuwen.core.foundation.llm.schema.message_chunk import (
     AssistantMessageChunk,
 )
 
+from openjiuwen.core.foundation.llm.schema.reference_stream import (
+    ReferenceStreamContract,
+    ReferenceStreamEvent,
+    ReferenceStreamTimeoutError,
+    IncompleteReferenceStreamError,
+)
+
 # Tools
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 
@@ -74,6 +81,10 @@ _CORE_CLASSES = [
     "init_model",
     "BaseModelClient",
     "BaseOutputParser",
+    "ReferenceStreamContract",
+    "ReferenceStreamEvent",
+    "ReferenceStreamTimeoutError",
+    "IncompleteReferenceStreamError",
 ]
 
 # Configuration classes
