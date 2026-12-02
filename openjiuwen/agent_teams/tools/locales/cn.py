@@ -267,8 +267,8 @@ STRINGS: dict[str, str] = {
     "send_message.error_leader_to_user": "Leader 不能 send_message 给 'user'。请直接用普通回复输出给用户。",
     "send_message.error_content_too_long": (
         "'content' 过长（{actual} 字符，上限 {limit}）：这个体量的内容是产物，不是消息。"
-        "先用 write_file 把正文写到团队共享工作空间 .team/ 下的文件，再重发本消息，"
-        "content 里只写文件路径加一两句摘要。不要为了绕过本限制而把正文拆成多条消息。"
+        "先用 write_file 把正文写到团队信息提供的共享工作空间内，再重发本消息，"
+        "content 里只写文件绝对路径加一两句摘要。不要为了绕过本限制而把正文拆成多条消息。"
     ),
     "send_message.hint_mentioned_third_party": (
         "注意：本消息仅会送达 {to}；正文中 @ 的 {mentioned} 不会收到任何系统通知——"
@@ -291,7 +291,7 @@ STRINGS: dict[str, str] = {
     # ===== workspace_meta =====================================================
     # workspace_meta._desc lives in descs/cn/workspace_meta.md
     "workspace_meta.action": "操作类型：lock（获取文件锁）、unlock（释放文件锁）、locks（列出所有活跃锁）、history（查看文件版本历史）",
-    "workspace_meta.path": "目标文件的相对路径（lock/unlock/history 时必填）",
+    "workspace_meta.path": "目标文件相对于共享工作空间根目录的路径（lock/unlock/history 时必填）",
     # ===== swarmflow / structured_output ======================================
     # swarmflow._desc lives in descs/cn/swarmflow.md
     # structured_output._desc lives in descs/cn/structured_output.md (无固定参数，schema 动态)
