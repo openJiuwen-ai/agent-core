@@ -914,7 +914,16 @@ class AbilityManager:
         # between concurrent BEFORE/AFTER_TOOL_CALL hooks.
         tool_contexts: List[AgentCallbackContext] = []
         tasks = []
-        for single_tool_call in tool_calls:
+        for index, single_tool_call in enumerate(tool_calls):
+            extra = dict(ctx.extra)
+            extra.pop("_duplicate_tool_call_claims", None)
+            if index and single_tool_call.name == tool_calls[index - 1].name and (
+                single_tool_call.arguments == tool_calls[index - 1].arguments
+            ):
+                # Share claims only between consecutive, identical calls in this batch.
+                extra["_duplicate_tool_call_claims"] = tool_contexts[-1].extra.setdefault(
+                    "_duplicate_tool_call_claims", set()
+                )
             tool_ctx = AgentCallbackContext(
                 agent=ctx.agent,
                 inputs=ToolCallInputs(
@@ -925,7 +934,7 @@ class AbilityManager:
                 config=ctx.config,
                 session=session,
                 context=ctx.context,
-                extra=dict(ctx.extra),
+                extra=extra,
             )
             # Propagate steering queue so after_tool_call
             # rails can push_steering() on the same queue.

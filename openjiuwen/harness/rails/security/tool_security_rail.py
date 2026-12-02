@@ -930,6 +930,16 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                 await self._record_runtime_approval(session_id, tool_call, result)
                 return self.approve()
 
+            extra = getattr(ctx, "extra", None)
+            claims = extra.get("_duplicate_tool_call_claims") if isinstance(extra, dict) else None
+            if claims is not None and "del_guard:batch_delete" in (result.matched_rule or "").split("|"):
+                cwd = str(execution.cwd) if isinstance(execution, LocalDeleteExecution) else count_cwd
+                subject = (self, cwd, json.dumps(tool_args, sort_keys=True))
+                if subject in claims:
+                    return self.reject(tool_result="[DUPLICATE_TOOL_CALL] Duplicate batch deletion skipped")
+                # Reserve the first call before showing its card so a denial leaves no duplicate waiting.
+                claims.add(subject)
+
             if self._host.request_permission_confirmation is not None:
                 ext_out = await self._host.request_permission_confirmation(
                     PermissionConfirmationRequest(

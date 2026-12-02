@@ -231,6 +231,22 @@ def _is_dead_model_response(ai_message: Any) -> bool:
     )
 
 
+def _has_answer_content(content: str | list[str | dict]) -> bool:
+    if isinstance(content, str):
+        return bool(content.strip())
+    for part in content:
+        if isinstance(part, str):
+            if part.strip():
+                return True
+        elif part.get("type") in ("text", "output_text") or (not part.get("type") and "text" in part):
+            text = part.get("text", part.get("content"))
+            if isinstance(text, str) and text.strip():
+                return True
+        elif part:
+            return True
+    return False
+
+
 def _is_truncated_model_response(ai_message: Any) -> bool:
     """检测"截断"假成功：finish_reason 缺失且 usage_metadata 缺失。
 
@@ -940,7 +956,11 @@ class ReActAgent(BaseAgent):
             model_context=context,
         )
 
-        ai_message = await self._railed_model_call(ctx)
+        try:
+            ai_message = await self._railed_model_call(ctx)
+        finally:
+            # Keep the check active for all provider attempts in this logical call.
+            ctx.extra.pop("_resumed_tool_interrupt", None)
 
         if not isinstance(ai_message, AssistantMessage):
             return ai_message
@@ -1276,6 +1296,13 @@ class ReActAgent(BaseAgent):
                 completion_token_ids=accumulated_chunk.completion_token_ids,
                 logprobs=accumulated_chunk.logprobs,
             )
+        if (ctx.extra.get("_resumed_tool_interrupt") and not ai_message.tool_calls
+                and not _has_answer_content(ai_message.content)):
+            reason = "tool resume produced no answer or follow-up tool call"
+            # A retry would replay reasoning or content already written to the session.
+            if chunk_index > 0:
+                _raise_truncated_model_response(reason)
+            _raise_dead_model_response("stream", reason)
         if _is_dead_model_response(ai_message):
             _raise_dead_model_response(
                 "stream", "no content/tool_calls/reasoning, zero token usage"
@@ -2236,6 +2263,8 @@ class ReActAgent(BaseAgent):
                     # 避免下一轮模型调用落到非流式 invoke（stream=false）整批返回，
                     # 导致用户回答后长时间看不到任何增量（只剩 keepalive）。
                     ctx.extra["_resumed_from_hitl"] = True
+                    if isinstance(interruption_state, ToolInterruptionState):
+                        ctx.extra["_resumed_tool_interrupt"] = True
 
                 state_loaded_at = time.monotonic()
 
