@@ -7,7 +7,7 @@
 | 类型 | spec |
 | 编号 / slug | `S_01 / package-loading` |
 | 关联模块 | `openjiuwen/core/extension/`；消费方包括管理事件 Core Handler 与宿主启动逻辑 |
-| 最近一次修订日期 | 2026-11-24 |
+| 最近一次修订日期 | 2026-12-02 |
 | 关联 feature | [F_01](../features/F_01_package-source.md)、[F_02](../features/F_02_plan-runtime.md)、[F_06](../features/F_06_package-enable.md) |
 | 设计依据 | [设计概览](../designs/extension-overview.md)、[详细架构](../designs/extension-architecture.md)、[开发计划](../designs/extension-development-plan.md) |
 
@@ -50,7 +50,7 @@
 ### 2.1 manifest 不变量
 
 1. 一个包根只有一个 `manifest.json`，`package_type` 必须为 `extension`，`schemaVersion` 必须为 `1`。
-2. `package.id` 匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`，且不含 `..`。`package.version` 为 `MAJOR.MINOR.PATCH`。
+2. `package.id` 匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`，且不含 `..`。`package.version` 为 `MAJOR.MINOR.PATCH`，可带预发布段（`a`/`alpha`、`b`/`beta`、`rc`）或后发布段（`post`/`fix`），段名后必须跟非负整数（如 `0.2.9b5`、`0.2.10-fix2`）。
 3. `extensions[].module` 相对包根；解析后绝对路径必须落在包根内且文件存在。`runtime` 仅接受 `backend`。
 4. `extensions[].requires` 只指向同一包内其它扩展 id，不得自依赖，不得引用外包扩展。
 5. `requires.host` 可选；若存在，为空白分隔的版本条件，表示宿主版本要求，不参与包拓扑排序。
@@ -135,7 +135,7 @@ bundle 根与普通包共用 `<install_dir>/<package.id>/<version>/` 布局，�
 
 ### 3.2 版本条件
 
-- 版本：`MAJOR.MINOR.PATCH`。
+- 版本：`MAJOR.MINOR.PATCH`，可带预发布段（`a`/`alpha`、`b`/`beta`、`rc`）或后发布段（`post`/`fix`），段名后必须跟非负整数（如 `0.2.9b5`、`0.2.10-fix2`）；排序为预发布 < 正式 < 后发布。
 - 说明符：空白分隔子句；每子句为可选运算符 `>= <= != == > <` 加版本；缺省运算符视为 `==`。
 - 空说明符匹配任意版本。
 - 非法说明符在读 manifest 时为 `EXTENSION_MANIFEST_INVALID`；在宿主比较路径上可为 `EXTENSION_HOST_VERSION_TOO_LOW`。
