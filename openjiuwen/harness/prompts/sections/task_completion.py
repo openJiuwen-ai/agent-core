@@ -94,28 +94,99 @@ _BUDGET_WRAP_UP: Dict[str, str] = {
         "这轮的迭代预算已经用完，现在只做最后总结：\n"
         "1. 不能再派活：不要新建团队/成员、不要新建或改派任务、"
         "不要给成员发消息、不要开新的工作方向；\n"
-        "2. 所有成员都已经停下。下面这些任务还没做完，已经退回待办清单，"
-        "下一轮可以直接接着做：{tasks}；\n"
-        "3. 任务板现状：待办 {pending} 个，被前置任务卡住 {blocked} 个，"
+        "2. 所有成员都已经停下。可重派的无主待办任务（含刚退回的）："
+        "{tasks}；\n"
+        "3. 仍未完成且仍指派给成员的任务：{assigned}；\n"
+        "4. 任务板现状：待办 {pending} 个，被前置任务卡住 {blocked} 个，"
         "已完成 {completed} 个。\n"
-        "4. 请如实写清三件事：已经做完了什么、哪些没做完"
-        "（没做完的不要写成“进行中”）、下一轮怎么接着做。不要重新开工。"
+        "5. 请如实写清三件事：已经做完了什么、哪些没做完"
+        "（包括仍指派给成员的任务，没做完的不要写成“进行中”）、"
+        "下一轮怎么接着做。不要重新开工。"
     ),
     "en": (
         "\n\n## Budget Used Up: Wrap-up\n"
         "The iteration budget is used up; only the final summary remains:\n"
         "1. No new work: do not spawn members/teams, create or "
         "reassign tasks, message members, or open new directions;\n"
-        "2. All members have stopped. These tasks are unfinished and "
-        "have been put back on the to-do list for the next round: "
-        "{tasks};\n"
-        "3. Task board: {pending} to do, {blocked} blocked by "
+        "2. All members have stopped. Unassigned to-do tasks ready for "
+        "reassignment (including just-returned ones): {tasks};\n"
+        "3. Unfinished tasks still assigned to members: {assigned};\n"
+        "4. Task board: {pending} to do, {blocked} blocked by "
         "prerequisites, {completed} done.\n"
-        "4. State plainly what is done, what is not (do not call "
-        "unfinished work \"in progress\"), and how the next round "
-        "should continue. Do not restart work."
+        "5. State plainly what is done, what is not (including tasks "
+        "still assigned to members; do not call unfinished work "
+        "\"in progress\"), and how the next round should continue. "
+        "Do not restart work."
     ),
 }
+
+_ASSIGNED_STATUS_LABELS: Dict[str, Dict[str, str]] = {
+    "cn": {
+        "pending": "待办",
+        "blocked": "被阻塞",
+        "in_progress": "进行中",
+        "planning": "规划中",
+        "in_review": "复核中",
+    },
+    "en": {
+        "pending": "pending",
+        "blocked": "blocked",
+        "in_progress": "in progress",
+        "planning": "planning",
+        "in_review": "in review",
+    },
+}
+_ASSIGNED_TASKS_MAX = 20
+
+
+def format_assigned_tasks(
+        tasks: list[dict] | None, *, language: str,
+) -> str:
+    """Render unfinished-but-assigned tasks for the wrap-up prompt.
+
+    These tasks are NOT returned to the pool (they are PENDING/BLOCKED,
+    not in-flight), but the summary must not pretend they do not exist.
+
+    Args:
+        tasks: Entries shaped ``{"task_id", "status", "assignee"}``.
+        language: Prompt language code (``cn`` / ``en``).
+
+    Returns:
+        A compact, human-readable list; ``无``/``none`` when empty.
+        At most ``_ASSIGNED_TASKS_MAX`` entries are listed.
+    """
+    items = list(tasks or [])
+    if not items:
+        return "无" if language == "cn" else "none"
+    labels = _ASSIGNED_STATUS_LABELS.get(
+        language, _ASSIGNED_STATUS_LABELS["en"],
+    )
+    shown = items[:_ASSIGNED_TASKS_MAX]
+    if language == "cn":
+        rendered = [
+            f"{item.get('task_id', '?')}"
+            f"（{labels.get(str(item.get('status', '')), item.get('status', '?'))}"
+            f"，{item.get('assignee', '?')}）"
+            for item in shown
+        ]
+        text = "、".join(rendered)
+    else:
+        rendered = [
+            f"{item.get('task_id', '?')} "
+            f"({labels.get(str(item.get('status', '')), item.get('status', '?'))}, "
+            f"{item.get('assignee', '?')})"
+            for item in shown
+        ]
+        text = ", ".join(rendered)
+    hidden = len(items) - len(shown)
+    if hidden > 0:
+        text += (
+            f"（还有 {hidden} 个未列出）"
+            if language == "cn"
+            else f" ({hidden} more not listed)"
+        )
+    return text
+
 
 _ITERATION_BUDGET_PRIORITY = 86
 
@@ -129,6 +200,7 @@ def build_iteration_budget_section(
         wrap_up: bool = False,
         repooled_tasks: list[str] | None = None,
         task_counts: dict[str, int] | None = None,
+        assigned_tasks: list[dict] | None = None,
 ) -> PromptSection:
     """Build the iteration-budget soft-hint prompt section.
 
@@ -147,6 +219,9 @@ def build_iteration_budget_section(
         task_counts: Optional task-board counts with keys ``pending``,
             ``blocked`` and ``completed``; rendered so the summary matches
             the board instead of calling unfinished work "in progress".
+        assigned_tasks: Unfinished tasks that are still assigned to
+            members (PENDING/BLOCKED, not returned to the pool); rendered
+            so the summary does not pretend they do not exist.
 
     Returns:
         A ``PromptSection`` ready to inject into the system prompt.
@@ -159,6 +234,9 @@ def build_iteration_budget_section(
         counts = task_counts or {}
         text = template.format(
             tasks=tasks,
+            assigned=format_assigned_tasks(
+                assigned_tasks, language=language,
+            ),
             pending=int(counts.get("pending", 0)),
             blocked=int(counts.get("blocked", 0)),
             completed=int(counts.get("completed", 0)),
@@ -182,4 +260,5 @@ def build_iteration_budget_section(
 __all__ = [
     "build_completion_signal_section",
     "build_iteration_budget_section",
+    "format_assigned_tasks",
 ]

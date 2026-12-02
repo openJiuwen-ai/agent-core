@@ -153,6 +153,119 @@ def _is_user_direct_text(content: Any) -> bool:
     return True
 
 
+async def _grant_budget_wrap_up_round(
+        *,
+        active: Any,
+        cmd: Any,
+        rail: Any,
+        session: Any,
+        drain_follow_ups: Any,
+        start_round: Any,
+        emit_round: Any,
+        loop_controller: Any,
+) -> bool:
+    """Grant the dedicated budget wrap-up round when one is owed.
+
+    This MUST run before the follow-up drain in ``_settle_round_done``: team
+    rounds almost always have queued task-board events, and draining them
+    first starts an ordinary follow-up round, starving the wrap-up grant —
+    the leader then answers the board instead of summarizing and its end
+    frame is tagged as the budget terminal.
+
+    ``drain_follow_ups`` / ``start_round`` / ``emit_round`` are bound
+    callbacks supplied by the caller: this module-level helper must not
+    reach into the harness's protected members itself.
+
+    Returns:
+        True when the wrap-up round was started (caller returns immediately).
+    """
+    if rail is None or not getattr(rail, "budget_wrap_up_pending", False):
+        return False
+    original_query = getattr(active, "original_query", None)
+    if not original_query:
+        return False
+    if isinstance(original_query, InteractiveInput):
+        # Resume rounds keep their single-round semantics (a queued HITL
+        # answer must not be dropped by the wrap-up).
+        return False
+
+    dropped = await drain_follow_ups(session)
+    if dropped:
+        # Only system events (task-board etc.) may be dropped for the summary
+        # round. A queued HITL answer must start its resume round first —
+        # dropping it would leave the interrupted tool unanswered forever
+        # (same hazard the interrupt branch guards). User direct text also
+        # gets its own round; silently discarding it leaves the user without
+        # any reply.
+        resume_payload = next(
+            (item for item in dropped if isinstance(item, InteractiveInput)),
+            None,
+        )
+        if resume_payload is not None:
+            residuals = [
+                item for item in dropped if item is not resume_payload
+            ]
+            if residuals and loop_controller is not None:
+                for item in residuals:
+                    loop_controller.enqueue_follow_up(item)
+            nxt = start_round(resume_payload)
+            await emit_round("started", nxt.round_id)
+            logger.info(
+                "[NativeHarness] budget wrap-up deferred: queued HITL answer "
+                "starts a resume round first (round_id=%s)",
+                nxt.round_id,
+            )
+            return True
+        if any(_is_user_direct_text(item) for item in dropped):
+            nxt = start_round(dropped, is_follow_up=True)
+            await emit_round("started", nxt.round_id)
+            logger.info(
+                "[NativeHarness] budget wrap-up deferred: queued user input "
+                "starts a follow-up round first (round_id=%s)",
+                nxt.round_id,
+            )
+            return True
+        logger.warning(
+            "[NativeHarness] budget wrap-up: dropped %d queued system "
+            "follow-up(s); the summary round does not replay them",
+            len(dropped),
+        )
+    logger.warning(
+        "[NativeHarness] budget wrap-up round granted "
+        "(prev_round_id=%s iteration_cap=%s total_exhausted=%s)",
+        cmd.round_id,
+        getattr(rail, "iteration_cap_hit", False),
+        getattr(rail, "total_budget_exhausted", False),
+    )
+    # Drive the wrap-up round with a dedicated team event instead of
+    # replaying the previous round's query (which may be a stale
+    # task-board/follow-up batch). The rail consumes the wrap-up slot
+    # (stop members / put unfinished tasks back) first so the event body
+    # carries the current task-board details.
+    payload = None
+    prepare = getattr(rail, "prepare_wrap_up_round", None)
+    if callable(prepare):
+        try:
+            # Duck-typed hook: the real rail method is async, but a test
+            # double / older rail may expose a sync variant.
+            prepared = prepare()
+            if inspect.isawaitable(prepared):
+                prepared = await prepared
+            payload = prepared if isinstance(prepared, dict) else None
+        except Exception:  # noqa: BLE001 - fall back to generic event
+            logger.warning(
+                "[NativeHarness] wrap-up preparation failed",
+                exc_info=True,
+            )
+    from openjiuwen.agent_teams.inbound_render import (
+        render_budget_wrap_up_event,
+    )
+
+    nxt = start_round(render_budget_wrap_up_event(payload))
+    await emit_round("started", nxt.round_id)
+    return True
+
+
 class NativeHarness(DeepAgent):
     """Concurrent-safe multi-round interaction wrapper that is itself a DeepAgent.
 
@@ -1406,6 +1519,20 @@ class NativeHarness(DeepAgent):
             await self._transition(HarnessState.IDLE)
             return
 
+        # Budget wrap-up: grant the dedicated summary round BEFORE the
+        # follow-up drain.
+        if await _grant_budget_wrap_up_round(
+                active=active,
+                cmd=cmd,
+                rail=rail,
+                session=session,
+                drain_follow_ups=self._drain_pending_follow_ups,
+                start_round=self._start_round,
+                emit_round=self._emit_round,
+                loop_controller=getattr(self, "loop_controller", None),
+        ):
+            return
+
         # Decision priority (matches _run_task_loop):
         #   follow-up (external immediate=False sends) > remaining task-plan task.
         follow_ups = await self._drain_pending_follow_ups(session)
@@ -1420,51 +1547,6 @@ class NativeHarness(DeepAgent):
         # still ran first.
         if is_resume:
             await self._transition(HarnessState.IDLE)
-            return
-
-        # Budget wrap-up: grant exactly one final outer round for the
-        # delivery summary even when the task plan is empty — the cap
-        # round's control payload is withheld, so the summary is the
-        # user-visible answer. The rail enters the wrap-up state at the next
-        # BEFORE_TASK_ITERATION.
-        if (
-                rail is not None
-                and rail.budget_wrap_up_pending
-                and active.original_query
-        ):
-            logger.warning(
-                "[NativeHarness] budget wrap-up round granted "
-                "(prev_round_id=%s iteration_cap=%s total_exhausted=%s)",
-                cmd.round_id,
-                rail.iteration_cap_hit,
-                rail.total_budget_exhausted,
-            )
-            # Drive the wrap-up round with a dedicated team event instead of
-            # replaying the previous round's query (which may be a stale
-            # task-board/follow-up batch). The rail consumes the wrap-up
-            # slot (stop members / put unfinished tasks back) first so the
-            # event body carries the current task-board details.
-            payload = None
-            prepare = getattr(rail, "prepare_wrap_up_round", None)
-            if callable(prepare):
-                try:
-                    # Duck-typed hook: the real rail method is async, but a
-                    # test double / older rail may expose a sync variant.
-                    prepared = prepare()
-                    if inspect.isawaitable(prepared):
-                        prepared = await prepared
-                    payload = prepared if isinstance(prepared, dict) else None
-                except Exception:  # noqa: BLE001 - fall back to generic event
-                    logger.warning(
-                        "[NativeHarness] wrap-up preparation failed",
-                        exc_info=True,
-                    )
-            from openjiuwen.agent_teams.inbound_render import (
-                render_budget_wrap_up_event,
-            )
-
-            nxt = self._start_round(render_budget_wrap_up_event(payload))
-            await self._emit_round("started", nxt.round_id)
             return
 
         # A continuation round that resumed a paused InteractiveInput round has
