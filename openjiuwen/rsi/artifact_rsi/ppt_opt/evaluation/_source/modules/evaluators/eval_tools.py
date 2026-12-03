@@ -20,6 +20,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.evidence imp
 
 logger = logging.getLogger(__name__)
 
+
 class EvidenceIndex:
     """Prepare searchable text for source chunks and tables."""
 

@@ -882,14 +882,14 @@ class ProbeRunner:
         matched_ids: set[str] = set()
 
         # Keep Chinese characters and bigrams alongside longer word tokens.
-        search_kw = {
-            token for item in bp_slide.must_cover_subset or [] for token in tokenize(item)
-            if not token.isascii() or len(token) > SpatialThresholds.KEYWORD_MIN_LEN
-        }
-        search_kw.update(
-            token for token in tokenize(bp_slide.primary_proposition)
-            if not token.isascii() or len(token) > SpatialThresholds.KEYWORD_MIN_LEN_PROP
-        )
+        search_kw: set[str] = set()
+        for item in bp_slide.must_cover_subset or []:
+            for token in tokenize(item):
+                if not token.isascii() or len(token) > SpatialThresholds.KEYWORD_MIN_LEN:
+                    search_kw.add(token)
+        for token in tokenize(bp_slide.primary_proposition):
+            if not token.isascii() or len(token) > SpatialThresholds.KEYWORD_MIN_LEN_PROP:
+                search_kw.add(token)
 
         # Linked evidence chunks
         for chunk in evidence.chunks:
