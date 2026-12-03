@@ -114,13 +114,23 @@ class LlmThinkingLoopConfig(BaseModel):
     # semantic_deadlock 防误判（semantic_deadlock 缺陷，2026-11）：
     # ① 置信度门控——判官置信度不足的死锁判定降级为仅观察（不软停、不恢复）；
     # ② 推进豁免——判官标死锁但程序化证据显示有推进（has_progress + novelty
-    #    双门控）时同样豁免，与 overthinking 豁免共享计数与上限约束。
+    #    双门控）时同样豁免，与 overthinking 豁免共享计数与上限约束；
+    # ③ 契约完整性兜底（bf337187）——判决缺失必填 has_progress 字段时不完整，
+    #    高置信也无法区分「确无推进」与「未观察」，降级为仅观察而非必杀。
     semantic_deadlock_min_confidence: float = Field(
         default=0.8, ge=0.0, le=1.0,
         description=(
             "Min L3 judge confidence for a semantic_deadlock verdict to "
             "trigger recovery; below this the verdict is observe-only. "
             "Verdicts without a parseable confidence value are not gated."
+        ),
+    )
+    semantic_deadlock_missing_progress_observe_only: bool = Field(
+        default=True,
+        description=(
+            "Downgrade semantic_deadlock verdicts whose mandatory has_progress "
+            "field is missing to observe-only instead of fail-closed recovery "
+            "(incomplete verdicts must not kill healthy sessions)"
         ),
     )
     semantic_deadlock_progress_exempt: bool = Field(

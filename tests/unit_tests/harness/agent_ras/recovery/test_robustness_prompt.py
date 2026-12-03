@@ -209,9 +209,9 @@ class TestRecoverySteeringTodoSummary:
         assert "Task state" in text
         assert "[pending] summarize results" in text
 
-    def test_plan_exec_steering_ignores_todo_summary(self):
-        # ④ scope: only the text-repetition template gains the state step;
-        # plan-exec steering keeps its dedicated template untouched.
+    def test_plan_exec_steering_appends_material_guidance_and_todo(self):
+        # bf337187：plan_exec steering 附加素材使用指引（勿重新抓取/复述）
+        # 与任务状态摘要，防止恢复后模型为找回已有素材烧掉续跑窗口。
         pending = PendingRecovery(
             source="plan_execution_loop_lock",
             recovery_profile="thinking_loop_plan_exec",
@@ -220,7 +220,34 @@ class TestRecoverySteeringTodoSummary:
             extra={"channel": "plan_execution"},
         )
         text = recovery_steering_on_abnormal(
-            pending, locale="cn", todo_summary="- [待办] 不应出现",
+            pending, locale="cn", todo_summary="- [待办] 输出下一章",
         )
+        assert "素材使用" in text
+        assert "已在上下文中" in text
+        assert "禁止重新抓取" in text
+        assert "任务状态" in text
+        assert "[待办] 输出下一章" in text
+
+    def test_plan_exec_steering_without_todo_keeps_material_guidance(self):
+        pending = PendingRecovery(
+            source="plan_execution_loop_lock",
+            recovery_profile="thinking_loop_plan_exec",
+            chunk_type="llm_reasoning",
+            mode="plan_execution_loop_lock",
+            extra={"channel": "plan_execution"},
+        )
+        text = recovery_steering_on_abnormal(pending, locale="cn")
+        assert "素材使用" in text
         assert "任务状态" not in text
-        assert "不应出现" not in text
+
+    def test_plan_exec_steering_en_locale_material_guidance(self):
+        pending = PendingRecovery(
+            source="plan_execution_loop_lock",
+            recovery_profile="thinking_loop_plan_exec",
+            chunk_type="llm_reasoning",
+            mode="plan_execution_loop_lock",
+            extra={"channel": "plan_execution"},
+        )
+        text = recovery_steering_on_abnormal(pending, locale="en")
+        assert "Use existing material" in text
+        assert "Do NOT re-fetch" in text

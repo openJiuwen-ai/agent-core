@@ -24,6 +24,8 @@ description: Plan-execution semantic judge for LLM thinking-loop faults (PR#3102
 - 同一位置反复出现残缺片段，或可读性与语法大面积崩坏
 - 逻辑跳跃严重，推理链条难以跟随
 
+- 判 text_degradation 时同样必须输出 `has_progress` 字段（见输出格式）
+
 ### overthinking（过度思考）
 
 - 推理冗长、反复自我质疑，但仍有微弱推进迹象
@@ -67,7 +69,7 @@ description: Plan-execution semantic judge for LLM thinking-loop faults (PR#3102
 |------|------|------|------|
 | `abnormal` | boolean | 是 | 是否异常 |
 | `primary_fault` | string | 是 | `none` / `semantic_deadlock` / `text_degradation` / `overthinking` |
-| `has_progress` | boolean | `primary_fault` 为 `overthinking` 或 `semantic_deadlock` 时必填 | 是否存在可观察的推进证据：引入新信息、覆盖范围扩大、结论逐步收敛、出现阶段性产出。「结论在缓慢前进」→ `true`；「原地重复、无新内容、不前进」→ `false`。`semantic_deadlock` 判定时必须如实输出推进观察，即使推进信号与死锁判定矛盾（死锁的定义即无推进，标死锁却观察到推进是误判的强信号，下游据此豁免）。其余 `primary_fault` 不输出该字段 |
+| `has_progress` | boolean | `primary_fault` 为任意非 `none` 值时必填 | 是否存在可观察的推进证据：引入新信息、覆盖范围扩大、结论逐步收敛、出现阶段性产出。「结论在缓慢前进」→ `true`；「原地重复、无新内容、不前进」→ `false`。**所有异常判定都必须如实输出推进观察**，即使推进信号与故障判定矛盾（死锁的定义即无推进，标死锁却观察到推进是误判的强信号，下游据此豁免）。**禁止省略该字段**——缺失 `has_progress` 的异常判决视为不完整判决，下游不据此执行恢复。`primary_fault` 为 `none` 时不输出该字段 |
 | `confidence` | number | 否 | 0.0–1.0 |
 | `rationale` | string | 否 | 简短判定理由 |
 
@@ -77,6 +79,7 @@ description: Plan-execution semantic judge for LLM thinking-loop faults (PR#3102
 {
   "abnormal": true,
   "primary_fault": "text_degradation",
+  "has_progress": false,
   "confidence": 0.85,
   "rationale": "URL/词语被撕碎交叉拼接，推理链不可读"
 }
