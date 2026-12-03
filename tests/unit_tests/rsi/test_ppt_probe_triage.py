@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.modules.evaluators.probe_runner import ProbeRunner
-from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.common import IssueStatus
+from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.common import Confidence, IssueStatus, RepairAction
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.experiment_config import (
     ExperimentConfig,
     ModelConfig,
@@ -52,6 +52,36 @@ def test_only_this_probe_and_these_pages_are_rechecked():
     assert [item.issue_id for item in selected] == ["keep"]
     assert selected[0].issue_type == definition.name
     assert selected[0].evidence.description == "图表读错了"
+
+
+def test_probe_issue_parser_accepts_enum_drift_and_keeps_valid_findings():
+    runner = ProbeRunner(Mock(), ExperimentConfig(run_id="test", models=ModelConfig(default="model")))
+    definition = PROBE_REGISTRY["D04"]
+    rows = [
+        {"evidence": "First finding", "confidence": " High ", "recommended_action": " patch "},
+        {"evidence": "Malformed fix rationale", "action_rationale": []},
+        {"evidence": "Second finding", "confidence": "unsure", "recommended_action": None},
+    ]
+    issues = runner._parse_probe_output(json.dumps({"issues": rows}), definition, [1], 0)
+    assert [(issue.evidence.description, issue.confidence, issue.recommended_action) for issue in issues] == [
+        ("First finding", Confidence.HIGH, RepairAction.PATCH),
+        ("Second finding", Confidence.MEDIUM, RepairAction.PATCH),
+    ]
+    assert runner._parse_probe_output("[]", definition, [1], 0) == []
+    with pytest.raises(ValueError, match="no parseable issues"):
+        runner._parse_probe_output(json.dumps({"issues": [rows[1]]}), definition, [1], 0)
+
+
+def test_non_object_triage_response_keeps_open_issues():
+    client = Mock()
+    client.call_text.side_effect = ["[]", '{"issues": []}']
+    runner = ProbeRunner(client, ExperimentConfig(run_id="test", models=ModelConfig(default="model")))
+    issue = Issue(
+        issue_id="open-finding", rubric_id="D04", issue_type="chart_misinterpretation",
+        severity="major", affected_slides=[1], evidence=IssueEvidence(description="Legend differs from source"),
+    )
+    issues = runner.run_probe("D04", [1], [], previous_issues=[issue], turn_index=1)
+    assert [(item.issue_id, item.status) for item in issues] == [("open-finding", IssueStatus.OPEN)]
 
 
 def test_unconfirmed_triage_does_not_invent_a_verdict():

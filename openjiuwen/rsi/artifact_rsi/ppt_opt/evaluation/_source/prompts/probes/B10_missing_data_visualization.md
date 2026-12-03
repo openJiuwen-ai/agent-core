@@ -49,7 +49,7 @@ and whether the slide claim depends on comparing values.
    trend, ranking, or multi-way comparison is required.
 2. A compact readable table when exact values are the main purpose and the table
    already reveals the key comparison through ordering, grouping, or emphasis.
-3. Generic dense prose without quantitative comparison; use B16 or B06.
+3. Generic dense prose without quantitative comparison.
 4. A visualization that exists but uses the wrong chart or diagram form; use B07.
 5. Wrong or unsupported numbers; use D02, D04, or other correctness probes.
 
@@ -62,10 +62,9 @@ and whether the slide claim depends on comparing values.
   understandable.
 
 ## Boundary - use another probe instead
-- Generic text wall or excessive bullets without quantitative pattern -> B16
-- Communication mode mismatch not specifically quantitative -> B06
+- Dense prose, excessive bullets, and presentation-form issues without a quantitative pattern are outside scope.
 - Wrong chart/table/diagram type after a visualization exists -> B07
-- Redundant chart plus repeated text -> B14
+- An existing chart that repeats the text already visualizes the data.
 - Data accuracy or chart-source mismatch -> D02 or D04
 
 ## Evidence requirements

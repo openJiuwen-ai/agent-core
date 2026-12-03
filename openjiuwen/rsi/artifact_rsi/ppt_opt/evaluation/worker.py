@@ -68,7 +68,7 @@ def validate_verdict_output(raw):
     if not isinstance(verdicts, list) or not verdicts:
         raise invalid("Triage response must list previous_issue_verdicts")
     for item in verdicts:
-        verdict = str(item.get("verdict") or "").upper() if isinstance(item, dict) else ""
+        verdict = str(item.get("verdict") or "").strip().upper() if isinstance(item, dict) else ""
         valid_item = isinstance(item, dict) and str(item.get("issue_id") or "").strip()
         if not valid_item or (verdict not in _VERDICTS and "PARTIAL" not in verdict):
             raise invalid("Triage verdict requires an issue_id and a known verdict")
@@ -78,7 +78,7 @@ def validate_verdict_output(raw):
 def _probe_payload(raw):
     """Let a differential reply use new_issues where the fresh schema says issues."""
     data = _json_object(raw)
-    if not isinstance(data.get("issues"), list) and isinstance(data.get("new_issues"), list):
+    if "new_issues" in data:
         return json.dumps({**data, "issues": data["new_issues"]}, ensure_ascii=False)
     return raw
 

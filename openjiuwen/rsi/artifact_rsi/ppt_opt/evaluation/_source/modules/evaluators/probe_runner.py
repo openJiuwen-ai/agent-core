@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from openjiuwen.core.context_engine.processor.forked.compressor.recall.bm25 import tokenize
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.blueprint import DeckBlueprint
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.common import (
     Confidence,
@@ -36,7 +37,6 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.issue_types 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.utils.image_ops import (
     PROBE_IMAGE_MAX_SIZE,
     get_image_dimensions,
-    image_regions_to_base64,
     image_to_base64,
 )
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.utils.io_utils import read_text
@@ -52,68 +52,13 @@ _PROBES_DIR = Path(__file__).parent.parent.parent / "prompts" / "probes"
 _SHARED_DIR = _PROBES_DIR / "_shared"
 _GLOBAL_SHARED_DIR = Path(__file__).parent.parent.parent / "prompts" / "shared"
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-
-
-def _format_spatial_signal(state) -> dict:
-    """Extract measured spatial evidence for visual probes."""
-    signals: dict = {}
-    if state.overlap_pairs:
-        signals["overlap_pairs"] = [
-            {"a": first, "b": second, "overlap_fraction_of_smaller": round(ratio, 3)}
-            for first, second, ratio in state.overlap_pairs
-        ]
-    if state.overflow_blocks:
-        overflow_info = []
-        for block_id in state.overflow_blocks:
-            block = next((item for item in state.blocks if item.block_id == block_id), None)
-            if block:
-                overflow_info.append(
-                    {
-                        "block_id": block_id,
-                        "overflow_bottom_px": block.overflow_bottom_px,
-                        "overflow_right_px": block.overflow_right_px,
-                        "scroll_h_px": block.scroll_h_px,
-                        "client_h_px": block.client_h_px,
-                    }
-                )
-            else:
-                overflow_info.append({"block_id": block_id})
-        signals["overflow_blocks"] = overflow_info
-    if state.oob_blocks:
-        signals["oob_blocks"] = list(state.oob_blocks)
-    if state.low_contrast_blocks:
-        contrast_info = []
-        for block_id in state.low_contrast_blocks:
-            block = next((item for item in state.blocks if item.block_id == block_id), None)
-            if block:
-                contrast_info.append(
-                    {
-                        "block_id": block_id,
-                        "contrast_ratio": round(block.contrast_ratio, 1),
-                        "fg": block.fg_color,
-                        "bg": block.bg_color,
-                    }
-                )
-        signals["low_contrast"] = contrast_info
-    if state.clipped_blocks:
-        signals["clipped_blocks"] = list(state.clipped_blocks)
-    if getattr(state, "svg_regions", None):
-        signals["svg_regions"] = list(state.svg_regions)
-    return signals
-
-
-def _inspection_image_labels(regions) -> list[str]:
-    labels = ["full_slide"]
-    for number, _ in enumerate(regions, 1):
-        labels.append(f"svg_region_{number}_enlarged")
-        labels.append(f"svg_region_{number}_detail_tiles_top_left_top_right_bottom_left_bottom_right")
-    return labels
+_CONFIDENCE = {value.value: value for value in Confidence}
+_REPAIR_ACTION = {value.value: value for value in RepairAction}
 
 
 @dataclass(frozen=True)
 class _ProbeOptions:
     png_paths: list[str] | None = None
-    spatial_signals: dict | None = None
     source_summary: str = ""
     task_brief: str = ""
     blueprint: DeckBlueprint | None = None
@@ -151,7 +96,7 @@ class ProbeRunner:
         """Run a single probe and return issues.
 
         Args:
-            probe_id: e.g. "B03", "D01", "A03"
+            probe_id: e.g. "B07", "D01", "A03"
             slide_ids: which slides to evaluate (ignored for deck-level probes)
             extractions: slide extraction data
             *args, **kwargs: Optional slide images, source context, and probe triage settings.
@@ -200,8 +145,6 @@ class ProbeRunner:
             probe_def,
             slide_ids,
             extractions,
-            options.png_paths,
-            options.spatial_signals,
             options.source_summary,
             options.task_brief,
             options.blueprint,
@@ -228,8 +171,6 @@ class ProbeRunner:
                     slide_ids,
                     extractions,
                     options.png_paths,
-                    probe_id=probe_id,
-                    spatial_signals=options.spatial_signals,
                 )
                 text_part = (
                     user_content
@@ -243,7 +184,7 @@ class ProbeRunner:
                     model=model,
                     module_name=f"probe_{probe_id}{module_suffix}",
                     prompt_version=f"probe.{probe_id}{module_suffix}.v1",
-                    max_tokens=8192 if probe_id == "B20" else 4096,
+                    max_tokens=4096,
                     temperature=0.2,
                 )
             else:
@@ -347,8 +288,6 @@ class ProbeRunner:
         probe_def: IssueTypeDef,
         slide_ids: list[int],
         extractions: list[SlideExtraction],
-        png_paths: list[str] | None,
-        spatial_signals: dict | None,
         source_summary: str,
         task_brief: str,
         blueprint: DeckBlueprint | None,
@@ -376,7 +315,6 @@ class ProbeRunner:
                 probe_def,
                 slide_ids,
                 extractions,
-                spatial_signals,
             )
         else:
             # Content probes (C, D, E) and per-slide A probes
@@ -467,7 +405,6 @@ class ProbeRunner:
         probe_def: IssueTypeDef,
         slide_ids: list[int],
         extractions: list[SlideExtraction],
-        spatial_signals: dict | None,
     ) -> str:
         """Build user content for B-series visual probes."""
         slide_info = []
@@ -510,25 +447,6 @@ class ProbeRunner:
             "scope_slides": slide_ids,
             "slide_info": slide_info,
         }
-
-        # Add spatial signals if the probe requires them
-        if probe_def.requires_spatial and spatial_signals:
-            spatial_ctx = {}
-            for sid in slide_ids:
-                state = spatial_signals.get(sid)
-                if state:
-                    spatial_ctx[sid] = _format_spatial_signal(state)
-            if spatial_ctx:
-                data["spatial_signals"] = spatial_ctx
-                if probe_def.probe_id == "B20":
-                    data["inspection_image_order"] = [
-                        {
-                            "slide_id": sid,
-                            "images": _inspection_image_labels(getattr(spatial_signals.get(sid), "svg_regions", [])),
-                        }
-                        for sid in slide_ids
-                        if spatial_signals.get(sid)
-                    ]
 
         return json.dumps(data, indent=2, ensure_ascii=False)
 
@@ -656,8 +574,6 @@ class ProbeRunner:
             probe_def,
             slide_ids,
             extractions,
-            options.png_paths,
-            options.spatial_signals,
             options.source_summary,
             "",
             options.blueprint,
@@ -672,7 +588,7 @@ class ProbeRunner:
             "hint and cannot by itself justify PERSISTED: paint order, masking, "
             "clipping, and transparent whitespace can make geometric boxes overlap "
             "without any visible interference. Inspect the named target in the "
-            "current full-slide image and crop. If the reported visual symptom is "
+            "current full-slide image. If the reported visual symptom is "
             "no longer visible, return RESOLVED even when metadata still lists a "
             "candidate.\n"
             "Return ONLY `previous_issue_verdicts`. Do NOT report new issues.\n"
@@ -688,8 +604,6 @@ class ProbeRunner:
                     slide_ids,
                     extractions,
                     options.png_paths,
-                    probe_id=probe_def.probe_id,
-                    spatial_signals=options.spatial_signals,
                 )
                 raw = self.llm.call_vision(
                     system_prompt=system_prompt,
@@ -723,13 +637,18 @@ class ProbeRunner:
             logger.warning("Probe %s triage JSON parse failed", probe_def.probe_id)
             return resolved + open_issues
 
-        verdicts = data.get("previous_issue_verdicts", [])
-        verdict_map = {v["issue_id"]: v for v in verdicts if isinstance(v, dict) and "issue_id" in v}
+        verdicts = data.get("previous_issue_verdicts") if isinstance(data, dict) else None
+        if not isinstance(verdicts, list):
+            logger.warning("Probe %s triage requires a verdict array in a JSON object", probe_def.probe_id)
+            return resolved + open_issues
+        verdict_map = {
+            v["issue_id"]: v for v in verdicts if isinstance(v, dict) and isinstance(v.get("issue_id"), str)
+        }
 
         for iss in open_issues:
             vdata = verdict_map.get(iss.issue_id)
             if vdata:
-                verdict_str = vdata.get("verdict", "PERSISTED").upper()
+                verdict_str = str(vdata.get("verdict", "PERSISTED")).strip().upper()
                 already_triaged = getattr(iss, "last_triaged_turn", None) == options.turn_index
                 if verdict_str == "RESOLVED":
                     iss.status = IssueStatus.RESOLVED
@@ -795,63 +714,58 @@ class ProbeRunner:
             logger.warning("Probe %s response not valid JSON: %s", probe_def.probe_id, text[:300])
             return []
 
-        issues_data = data.get("new_issues", data.get("issues", []))
+        issues_data = data.get("new_issues", data.get("issues", [])) if isinstance(data, dict) else None
+        if not isinstance(issues_data, list):
+            logger.warning("Probe %s response requires an issue array in a JSON object", probe_def.probe_id)
+            return []
         result: list[Issue] = []
 
-        for i, item in enumerate(issues_data):
-            raw_type = item.get("issue_type", probe_def.name)
-            # Normalize but prefer the probe's expected type
-            if raw_type != probe_def.name:
-                logger.debug(
-                    "Probe %s returned issue_type=%r, expected %r — using expected",
-                    probe_def.probe_id,
-                    raw_type,
-                    probe_def.name,
-                )
-                raw_type = probe_def.name
-
-            affected = item.get("affected_slides", scope_slides)
-
-            raw_evidence = item.get("evidence", "")
-            if isinstance(raw_evidence, dict):
-                issue_evidence = IssueEvidence(
-                    render_ref=str(raw_evidence.get("render_ref", "")),
-                    object_refs=[str(ref) for ref in raw_evidence.get("object_refs", [])],
-                    source_refs=[str(ref) for ref in raw_evidence.get("source_refs", [])],
-                    description=str(raw_evidence.get("description", "")),
-                )
-            else:
-                issue_evidence = IssueEvidence(description=str(raw_evidence or ""))
-
-            issue = Issue(
-                issue_id="pending",
-                rubric_id=item.get("rubric_id", probe_def.probe_id),
-                issue_type=raw_type,
-                sub_type=item.get("sub_type", ""),
-                severity=Severity(item.get("severity", "minor")),
-                confidence=Confidence(item.get("confidence", "medium")),
-                affected_slides=affected,
-                evidence=issue_evidence,
-                suspected_module="unknown",
-                verdict=Verdict.FAIL,
-                why_this_fails=item.get("why_this_fails", ""),
-                fixability=item.get("fixability", "unknown"),
-                planned_fix=item.get("planned_fix", ""),
-                fix_detail=self._parse_fix_detail(item.get("fix_detail")),
-                recommended_action=RepairAction(item.get("recommended_action", "PATCH")),
-                action_rationale=item.get("action_rationale", ""),
-                source_probe_id=f"probe_{probe_def.probe_id}",
-            )
-            issue.issue_id = stable_issue_id(issue, probe_def.probe_id)
-
-            # Handle B09 sub_type
-            sub_type = item.get("sub_type")
-            if sub_type and hasattr(issue, "sub_type"):
-                issue.sub_type = sub_type
-
-            result.append(issue)
-
+        for index, item in enumerate(issues_data):
+            try:
+                if not isinstance(item, dict):
+                    raise TypeError("Probe issue must be an object")
+                result.append(self._parse_issue(item, probe_def, scope_slides))
+            except (TypeError, ValueError):
+                logger.warning("Probe %s skipped malformed issue %d", probe_def.probe_id, index + 1)
+        if issues_data and not result:
+            raise ValueError(f"Probe {probe_def.probe_id} returned no parseable issues")
         return result
+
+    def _parse_issue(self, item: dict, probe_def: IssueTypeDef, scope_slides: list[int]) -> Issue:
+        confidence = str(item.get("confidence", "")).strip().lower()
+        action = str(item.get("recommended_action", "")).strip().upper()
+        raw_evidence = item.get("evidence", "")
+        if isinstance(raw_evidence, dict):
+            evidence = IssueEvidence(
+                render_ref=str(raw_evidence.get("render_ref", "")),
+                object_refs=[str(ref) for ref in raw_evidence.get("object_refs", [])],
+                source_refs=[str(ref) for ref in raw_evidence.get("source_refs", [])],
+                description=str(raw_evidence.get("description", "")),
+            )
+        else:
+            evidence = IssueEvidence(description=str(raw_evidence or ""))
+
+        issue = Issue(
+            issue_id="pending",
+            rubric_id=item.get("rubric_id", probe_def.probe_id),
+            issue_type=probe_def.name,
+            sub_type=item.get("sub_type", ""),
+            severity=Severity(item.get("severity", "minor")),
+            confidence=_CONFIDENCE.get(confidence, Confidence.MEDIUM),
+            affected_slides=item.get("affected_slides", scope_slides),
+            evidence=evidence,
+            suspected_module="unknown",
+            verdict=Verdict.FAIL,
+            why_this_fails=item.get("why_this_fails", ""),
+            fixability=item.get("fixability", "unknown"),
+            planned_fix=item.get("planned_fix", ""),
+            fix_detail=self._parse_fix_detail(item.get("fix_detail")),
+            recommended_action=_REPAIR_ACTION.get(action, RepairAction.PATCH),
+            action_rationale=item.get("action_rationale", ""),
+            source_probe_id=f"probe_{probe_def.probe_id}",
+        )
+        issue.issue_id = stable_issue_id(issue, probe_def.probe_id)
+        return issue
 
     # ================================================================
     # HELPERS
@@ -878,20 +792,13 @@ class ProbeRunner:
         slide_ids: list[int],
         extractions: list[SlideExtraction],
         png_paths: list[str],
-        probe_id: str = "",
-        spatial_signals: dict | None = None,
     ) -> list[str]:
         """Encode slide PNGs as base64 for vision LLM calls."""
         image_urls = []
         for ext, png_path in zip(extractions, png_paths):
             if ext.slide_id in slide_ids and Path(png_path).exists():
                 try:
-                    state = spatial_signals.get(ext.slide_id) if spatial_signals else None
-                    regions = getattr(state, "svg_regions", []) if state else []
-                    if probe_id == "B20" and regions:
-                        image_urls.extend(image_regions_to_base64(png_path, regions))
-                    else:
-                        image_urls.append(image_to_base64(png_path, max_size=PROBE_IMAGE_MAX_SIZE))
+                    image_urls.append(image_to_base64(png_path, max_size=PROBE_IMAGE_MAX_SIZE))
                 except Exception as e:
                     logger.warning("Failed to encode slide %d: %s", ext.slide_id, e)
         return image_urls
@@ -974,18 +881,15 @@ class ProbeRunner:
         parts = []
         matched_ids: set[str] = set()
 
-        # Build search keywords
-        search_kw: set[str] = set()
-        for item in bp_slide.must_cover_subset or []:
-            for word in re.split(r"[\s_]+", item):
-                cl = re.sub(r"[^a-zA-Z]", "", word).lower()
-                if len(cl) > SpatialThresholds.KEYWORD_MIN_LEN:
-                    search_kw.add(cl)
-        if hasattr(bp_slide, "primary_proposition") and bp_slide.primary_proposition:
-            for word in bp_slide.primary_proposition.split():
-                cl = re.sub(r"[^a-zA-Z]", "", word).lower()
-                if len(cl) > SpatialThresholds.KEYWORD_MIN_LEN_PROP:
-                    search_kw.add(cl)
+        # Keep Chinese characters and bigrams alongside longer word tokens.
+        search_kw = {
+            token for item in bp_slide.must_cover_subset or [] for token in tokenize(item)
+            if not token.isascii() or len(token) > SpatialThresholds.KEYWORD_MIN_LEN
+        }
+        search_kw.update(
+            token for token in tokenize(bp_slide.primary_proposition)
+            if not token.isascii() or len(token) > SpatialThresholds.KEYWORD_MIN_LEN_PROP
+        )
 
         # Linked evidence chunks
         for chunk in evidence.chunks:
@@ -1000,9 +904,7 @@ class ProbeRunner:
             for chunk in evidence.chunks:
                 if chunk.chunk_id in matched_ids:
                     continue
-                sec = chunk.metadata.get("section", "").lower()
-                clow = chunk.content[:300].lower()
-                words = set(re.sub(r"[^a-zA-Z\s]", "", sec).split()) | set(re.sub(r"[^a-zA-Z\s]", "", clow).split())
+                words = set(tokenize(f"{chunk.metadata.get('section', '')} {chunk.content[:300]}"))
                 if search_kw & words and len(chunk.content.strip()) > SpatialThresholds.MIN_CONTENT_LEN:
                     parts.append(f"[{chunk.chunk_id}] {chunk.content[: SpatialThresholds.CHUNK_MAX_CHARS]}")
                     matched_ids.add(chunk.chunk_id)

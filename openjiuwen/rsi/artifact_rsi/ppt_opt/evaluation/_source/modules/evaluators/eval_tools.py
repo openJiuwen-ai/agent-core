@@ -3,16 +3,14 @@
 Provides search_source and lookup_table tools that allow D/E judges
 to verify claims against source materials before reporting issues.
 
-Uses BM25 ranking (via rank_bm25) for relevance scoring instead of
-naive keyword overlap.
+Uses the SDK BM25 ranker for relevance scoring.
 """
 
 from __future__ import annotations
 
 import logging
-import re
 
-from rank_bm25 import BM25Plus
+from openjiuwen.core.context_engine.processor.forked.compressor.recall.bm25 import rank_bm25, tokenize
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.evidence import (
     EvidenceChunk,
@@ -22,82 +20,41 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation._source.schemas.evidence imp
 
 logger = logging.getLogger(__name__)
 
-
-# ---------------------------------------------------------------------------
-# BM25-backed evidence index
-# ---------------------------------------------------------------------------
-
-
 class EvidenceIndex:
-    """BM25 index over evidence chunks and tables.
-
-    Built once per case via ``EvidenceState.get_index()`` and reused across
-    all search_source / lookup_table calls for both judge and repair agents.
-    """
+    """Prepare searchable text for source chunks and tables."""
 
     def __init__(self, evidence: EvidenceState) -> None:
-        # ── Chunk index ──
-        self._chunks: list[EvidenceChunk] = list(evidence.chunks or [])
-        chunk_texts = [f"{c.metadata.get('section', '')} {c.content}" for c in self._chunks]
-        self._chunk_corpus = [self._tokenize(t) for t in chunk_texts]
-        self._chunk_bm25: BM25Plus | None = BM25Plus(self._chunk_corpus) if self._chunk_corpus else None
-
-        # ── Table index ──
-        self._tables: list[TableRef] = list(evidence.tables or [])
-        table_texts = [f"{t.caption or ''} {' '.join(t.headers)} {t.content or ''}" for t in self._tables]
-        self._table_corpus = [self._tokenize(t) for t in table_texts]
-        self._table_bm25: BM25Plus | None = BM25Plus(self._table_corpus) if self._table_corpus else None
-
-        logger.debug(
-            "EvidenceIndex built: %d chunks, %d tables",
-            len(self._chunks),
-            len(self._tables),
+        self._chunks = list(evidence.chunks)
+        self._tables = list(evidence.tables)
+        self._chunk_texts = self._searchable_texts(
+            [f"{chunk.metadata.get('section', '')} {chunk.content}" for chunk in self._chunks], "chunks",
+        )
+        self._table_texts = self._searchable_texts(
+            [f"{table.caption} {' '.join(table.headers)} {table.content}" for table in self._tables], "tables",
         )
 
-    # ── helpers ──
+    @staticmethod
+    def _searchable_texts(texts: list[str], kind: str) -> list[str]:
+        if any(tokenize(text) for text in texts):
+            return texts
+        if texts:
+            logger.warning("Evidence %s contain no searchable tokens", kind)
+        return []
 
     @staticmethod
-    def _tokenize(text: str) -> list[str]:
-        """Lower-case alphanumeric tokenisation."""
-        return re.sub(r"[^a-zA-Z0-9\s]", " ", text.lower()).split()
+    def _rank(query: str, texts: list[str], top_k: int) -> list[tuple[float, int]]:
+        if not tokenize(query):
+            logger.warning("Evidence query contains no searchable tokens")
+            return []
+        scores = rank_bm25(query, texts)
+        ranked = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)[:top_k]
+        return [(scores[index], index) for index in ranked if scores[index] > 0]
 
-    # ── search methods ──
+    def search_chunks(self, query: str, top_k: int = 5) -> list[tuple[float, EvidenceChunk]]:
+        return [(score, self._chunks[index]) for score, index in self._rank(query, self._chunk_texts, top_k)]
 
-    def search_chunks(
-        self,
-        query: str,
-        top_k: int = 5,
-    ) -> list[tuple[float, EvidenceChunk]]:
-        if not self._chunk_bm25:
-            return []
-        tokens = self._tokenize(query)
-        if not tokens:
-            return []
-        scores = self._chunk_bm25.get_scores(tokens)
-        top_idx = sorted(
-            range(len(scores)),
-            key=lambda i: scores[i],
-            reverse=True,
-        )[:top_k]
-        return [(float(scores[i]), self._chunks[i]) for i in top_idx if scores[i] > 0]
-
-    def search_tables(
-        self,
-        query: str,
-        top_k: int = 3,
-    ) -> list[tuple[float, TableRef]]:
-        if not self._table_bm25:
-            return []
-        tokens = self._tokenize(query)
-        if not tokens:
-            return []
-        scores = self._table_bm25.get_scores(tokens)
-        top_idx = sorted(
-            range(len(scores)),
-            key=lambda i: scores[i],
-            reverse=True,
-        )[:top_k]
-        return [(float(scores[i]), self._tables[i]) for i in top_idx if scores[i] > 0]
+    def search_tables(self, query: str, top_k: int = 3) -> list[tuple[float, TableRef]]:
+        return [(score, self._tables[index]) for score, index in self._rank(query, self._table_texts, top_k)]
 
 
 # ---------------------------------------------------------------------------

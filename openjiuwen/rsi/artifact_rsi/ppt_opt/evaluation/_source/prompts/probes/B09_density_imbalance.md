@@ -20,9 +20,8 @@ inspectability, and peer region visual weight. Qualitative terms such as sparse,
 cramped, or undersized must be tied to those observable signals; none is a pass/fail rule by itself.
 When a clean figure/chart remains credible evidence but is too small, weakly
 placed, or surrounded by awkward lower/side voids, evaluate the slide-body
-composition here rather than as B17. Use B17 only when the source figure itself
-cannot support the required internal inspection task despite adequate
-placement/size.
+composition here. A source figure that cannot support the required internal
+inspection despite adequate placement and size is outside this probe's scope.
 
 ## MUST specify sub_type
 Every B09 issue MUST include exactly one of: `sparse_content` |
@@ -144,13 +143,8 @@ visual weight breaks that shared contract:
   preference.
 
 ## Boundary - use another probe instead
-- Wrong layout skeleton for the content task -> B02
-- Literal overlap or occlusion -> B03
-- Text or element clipping/overflow -> B04 or B15
-- Generic unstructured text wall -> B16
-- Source figure itself cannot support the slide's required internal inspection
-  despite adequate placement/size -> B17
-- Local alignment, anchors, gap rhythm, or grouping confusion -> B13
+- A wrong layout skeleton, unstructured prose, or local alignment alone is outside scope.
+- Literal overlaps, occlusions, and clipping are handled by deterministic spatial checks.
 - Missing content or evidence -> C-series
 
 ## Evidence requirements

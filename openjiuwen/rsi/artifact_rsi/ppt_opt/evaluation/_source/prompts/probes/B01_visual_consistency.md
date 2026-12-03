@@ -33,8 +33,7 @@ A cohesive deck looks like one designer made it; inconsistency signals carelessn
 - minor: subtle inconsistency noticeable only on close inspection
 
 ## Boundary — use another probe instead
-- Mixed fonts within a single text block → B12
-- Alignment/spacing issues within a single slide → B13
+- Font mixing, alignment, or spacing within one slide alone is outside the scope of cross-slide consistency.
 
 ## Evidence requirements
 Cite specific slides and elements that are inconsistent, noting what differs (font size, color, margin, component style).

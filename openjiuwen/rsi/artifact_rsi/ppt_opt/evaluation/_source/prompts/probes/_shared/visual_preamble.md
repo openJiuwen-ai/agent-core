@@ -25,24 +25,7 @@ These slides are generated programmatically using HTML/CSS. This means:
 - **major**: Clear quality failure a viewer immediately notices as unprofessional (significant misalignment, poor readability)
 - **minor**: Real but tolerable weakness that does not impair comprehension (slightly uneven spacing)
 
-## Spatial Signals
-When `spatial_signals` is provided in the input, it contains precise measurements from automated tools
-(Playwright DOM rendering + geometry analysis):
-- **overlap_pairs**: Element pairs whose bounding boxes overlap, with intersection as a fraction of the smaller element
-- **overflow_blocks**: Elements where content exceeds container bounds, with exact pixel overflow
-- **oob_blocks**: Elements extending beyond the 1280x720 slide viewport
-- **low_contrast**: Elements with WCAG contrast ratio below threshold, with exact ratio and colors
-- **clipped_blocks**: Elements with content hidden by overflow:hidden
-- **svg_regions**: Rendered SVG locations and inventory used to associate enlarged inspection crops; this is routing metadata, not evidence that a defect exists
-
-Use these signals as objective evidence:
-- Tool reports problem but PNG looks fine -> do NOT flag (tool false positive)
-- Tool reports overflow with pixel counts -> use exact data in evidence
-- PNG shows problem but no tool signal -> still flag (tools don't catch everything)
-- Both confirm same problem -> include tool measurements in evidence
-
-The tools provide DATA. You provide JUDGMENT. Always trust the rendered image over tool signals.
-
+## Object Inventory
 When `slide_info.object_inventory` is provided, use it to understand object
 affordances, not as an automatic defect detector. In particular, an item marked
 `embedded_image_asset: true` and `internal_content_editable: false` is a complete

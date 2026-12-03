@@ -79,7 +79,7 @@ work.
    not trend or distribution analysis.
 3. A visual merely because another chart type could also work; report only when
    the current form obscures, distorts, or misrepresents the relationship.
-4. Redundant chart plus repeated text; use B14.
+4. Redundant chart plus repeated text when the visual form itself is appropriate.
 5. Numeric prose that lacks any visualization; use B10.
 
 ## Severity
@@ -93,10 +93,8 @@ work.
 ## Boundary - use another probe instead
 - Chart data or source numbers are wrong -> D04 or D02
 - Numeric results need a visualization but no visual exists -> B10
-- Chart plus text redundantly repeat the same information -> B14
-- Labels are unreadable due to contrast, overlap, clipping, or tiny text -> B05,
-  B03, B04, B15, or B16
-- Raw academic figure needs slide adaptation -> B17
+- Unreadable labels caused by contrast, overlap, or clipping are layout issues.
+- An academic figure needing adaptation is outside scope unless the chosen visual form obscures the relationship.
 
 ## Evidence requirements
 Identify the visual element, the relationship it claims to show, the mismatch

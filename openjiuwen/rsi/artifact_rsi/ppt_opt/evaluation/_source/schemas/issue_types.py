@@ -34,10 +34,9 @@ class IssueTypeDef:
 
     name: str
     family: IssueFamily
-    probe_id: str = ""  # e.g. "B03", "D01"
+    probe_id: str = ""  # e.g. "B01", "D01"
     probe_file: str = ""  # e.g. "B03_overlap.md"
     requires_vision: bool = False  # Probe needs PNG images
-    requires_spatial: bool = False  # Probe needs spatial_signals from Playwright
     requires_source: bool = False  # Probe needs source evidence chunks
     is_deck_level: bool = False  # Operates on full deck, not per-slide
     is_spatial: bool = False  # Pure layout/style — no text content change
@@ -90,12 +89,10 @@ _reg(
     IssueTypeDef(
         "weak_closing", IssueFamily.A, probe_id="A06", probe_file="A06_closing_closure.md", is_deck_level=True
     ),
-    IssueTypeDef("misallocated_detail", IssueFamily.A, probe_id="A05", probe_file="A05_detail_allocation.md"),
     IssueTypeDef(
         "spelling_error", IssueFamily.A, probe_id="D06", probe_file="D06_spelling_terminology.md"
     ),  # shared with D
     IssueTypeDef("non_slide_content", IssueFamily.A, is_deterministic=True),
-    IssueTypeDef("placeholder_slide", IssueFamily.A, probe_id="A07", probe_file="A07_placeholder_slide.md"),
     IssueTypeDef(
         "grammar_error", IssueFamily.A, probe_id="D06", probe_file="D06_spelling_terminology.md"
     ),  # shared with D06
@@ -113,53 +110,13 @@ _reg(
         probe_id="B01",
         probe_file="B01_visual_consistency.md",
     ),
-    _b("layout_inappropriate", probe_id="B02", probe_file="B02_layout_inappropriate.md"),
-    _b(
-        "overlap",
-        probe_id="B03",
-        probe_file="B03_overlap.md",
-        requires_spatial=True,
-        residual_categories=frozenset({"overlap", "occlusion"}),
-    ),
-    _b(
-        "text_overflow",
-        probe_id="B04",
-        probe_file="B04_text_overflow.md",
-        requires_spatial=True,
-        residual_categories=frozenset(
-            {
-                "text_overflow",
-                "svg_text_overflow",
-                "clipped",
-                "canvas_truncation",
-            }
-        ),
-    ),
-    _b("low_contrast", probe_id="B05", probe_file="B05_low_contrast.md", requires_spatial=True),
-    _b("text_visual_imbalance", probe_id="B06", probe_file="B06_text_visual_imbalance.md"),
     _b("form_misfit", probe_id="B07", probe_file="B07_form_misfit.md"),
-    _b("irrelevant_visual", is_spatial=False, probe_id="B08", probe_file="B08_irrelevant_visual.md"),
     _b("density_imbalance", probe_id="B09", probe_file="B09_density_imbalance.md"),
     _b("missing_data_visualization", is_spatial=False, probe_id="B10", probe_file="B10_missing_data_visualization.md"),
-    _b("typography_error", probe_id="B11", probe_file="B11_text_clarity.md"),
-    _b("formatting_error", probe_id="B12", probe_file="B12_formatting_consistency.md"),
-    _b("alignment_inconsistency", probe_id="B13", probe_file="B13_spatial_coherence.md", requires_spatial=True),
-    _b("form_redundancy", probe_id="B14", probe_file="B14_form_redundancy.md"),
-    _b("container_contract_breach", probe_id="B15", probe_file="B15_container_contract.md", requires_spatial=True),
-    _b("text_wall", is_spatial=False, probe_id="B16", probe_file="B16_text_wall.md"),
-    _b("raw_figure", is_spatial=False, probe_id="B17", probe_file="B17_raw_figure.md"),
-    _b("color_semantic_mismatch", probe_id="B18", probe_file="B18_color_semantic_mismatch.md"),
     # Deterministic (geom_checks) — no probe file, detected programmatically
     _b("empty_slide", is_deterministic=True),
     _b("empty_placeholder", is_deterministic=True),
     _b("out_of_bounds", is_deterministic=True, residual_categories=frozenset({"out_of_bounds"})),
-    _b(
-        "svg_visual_defect",
-        probe_id="B20",
-        probe_file="B20_svg_visual_quality.md",
-        requires_spatial=True,
-        residual_categories=frozenset({"svg_text_overflow"}),
-    ),
     _b("content_anomaly", is_deterministic=True),
 )
 
@@ -444,10 +401,6 @@ VISION_PROBES: frozenset[str] = frozenset(
     d.probe_id for d in ISSUE_TYPE_DEFS.values() if d.probe_id and d.requires_vision
 )
 
-SPATIAL_PROBES: frozenset[str] = frozenset(
-    d.probe_id for d in ISSUE_TYPE_DEFS.values() if d.probe_id and d.requires_spatial
-)
-
 SOURCE_PROBES: frozenset[str] = frozenset(
     d.probe_id for d in ISSUE_TYPE_DEFS.values() if d.probe_id and d.requires_source
 )
@@ -489,7 +442,7 @@ def _load_atomic_checks() -> None:
 
 
 def get_atomic_check_registry() -> dict[str, str]:
-    """Map check_id (e.g., 'B03.1') → parent probe_id (e.g., 'B03'). Lazy-loaded."""
+    """Map check_id (e.g., 'B01.1') → parent probe_id (e.g., 'B01'). Lazy-loaded."""
     _load_atomic_checks()
     if _ATOMIC_REGISTRY is None:
         raise RuntimeError("Atomic check registry was not initialized")
@@ -502,15 +455,3 @@ def get_atomic_check_details() -> dict[str, dict[str, str]]:
     if _ATOMIC_CHECK_DETAILS is None:
         raise RuntimeError("Atomic check registry was not initialized")
     return _ATOMIC_CHECK_DETAILS
-
-
-# Mutex probe pairs: on the same slide, only the higher-severity issue survives
-MUTEX_PROBE_PAIRS: frozenset[frozenset[str]] = frozenset(
-    {
-        frozenset({"B02", "B09"}),  # layout vs density — pick root cause
-        frozenset({"B03", "B09"}),  # overlap is root cause, density follows
-        frozenset({"B04", "B09"}),  # overflow is root cause
-        frozenset({"B06", "B09"}),  # text-visual balance vs density
-        frozenset({"B03", "B15"}),  # overlap subsumes container breach
-    }
-)

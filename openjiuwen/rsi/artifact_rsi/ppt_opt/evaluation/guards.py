@@ -7,9 +7,10 @@ from typing import Any, NamedTuple
 
 _TOKEN_RE = re.compile(r"--(?:surface|accent|ink)-[\w-]+\s*:\s*([^;}]+)", re.IGNORECASE)
 
-_FONT_RE = re.compile(r"font-size\s*:\s*([\d.]+)px", re.IGNORECASE)
+_CSS_DECIMAL = r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
+_FONT_RE = re.compile(rf"font-size\s*:\s*({_CSS_DECIMAL})px(?![\w.])", re.IGNORECASE)
 
-_FONT_SHORTHAND_RE = re.compile(r"font\s*:\s*[^;}]*?([\d.]+)px\s*/", re.IGNORECASE)
+_FONT_SHORTHAND_RE = re.compile(rf"font\s*:\s*[^;}}]*?(?<![\w.+-])({_CSS_DECIMAL})px\s*/", re.IGNORECASE)
 
 
 class _SemanticParser(HTMLParser):

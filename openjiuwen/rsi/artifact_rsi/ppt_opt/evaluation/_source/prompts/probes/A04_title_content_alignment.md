@@ -23,8 +23,7 @@ Do slide titles accurately summarize the content and takeaway of each slide?
 - minor when a title is vague but not misleading
 
 ## Boundary — use another probe instead
-- If the issue is that content importance is misallocated → A05 (misallocated_detail)
-- If the slide is a pure placeholder with no body → A07 (placeholder_slide)
+- Detail allocation and empty placeholder pages are outside the scope of title/content alignment.
 
 ## Evidence requirements
 - Cite mismatched title/body pairs
