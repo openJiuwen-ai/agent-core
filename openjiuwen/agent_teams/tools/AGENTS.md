@@ -468,6 +468,8 @@ descs/<lang>/
 `test_tool_message.py` 断言，改常量必须同步改片段）、
 `create_task_edge_semantics`、`create_task_granularity`（两个 `create_task` 形态共用）、
 `fork_usage`（**capability 槽**，`spawn_teammate` 专用，gate `fork_enabled()`）、
+`fork_member_source` / `spawn_expert_fork_member_source`（**capability 槽**，分属 `spawn_teammate` / `spawn_expert`，
+gate 为 fork 开启且 `leader_forkable()` 为假，即 Leader 跑在三方 harness 上：补充 fork 只能以原生队友为来源的覆盖规则）、
 `spawn_expert_fork`（**capability 槽**，`spawn_expert` 专用，gate `expert_fork_enabled()`，
 同时暴露 `fork` / `fork_source`，登记时继承 Leader 的实时对话或空闲队友最近完成的 Turn，首次启动时注入）、
 `external_cli_usage`（**capability 槽**，`spawn_teammate` 专用，gate `external_cli_kinds()` 非空，F_127）、
