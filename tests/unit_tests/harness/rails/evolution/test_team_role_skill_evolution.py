@@ -108,6 +108,7 @@ def test_unnamed_member_falls_back_to_own_trace(tmp_path):
 @pytest.mark.asyncio
 async def test_member_evolution_captures_scheduled_harness_round(tmp_path, monkeypatch):
     import asyncio
+    from contextlib import AsyncExitStack
 
     from openai.resources.chat.completions import AsyncCompletions
     from openai.types.chat import ChatCompletion, ChatCompletionChunk
@@ -163,12 +164,6 @@ async def test_member_evolution_captures_scheduled_harness_round(tmp_path, monke
     session_id = "trajectory-team-session"
     team_id = "trajectory-team"
     processor = get_trajectory_span_processor()
-    acquire_observability(ObservabilityConfig(enabled=True, exporter="file", traces_dir=str(tmp_path)), export=False)
-    root = get_tracer("case147-test").start_span(f"team.{team_id}", attributes={AT_TEAM_NAME: team_id})
-    set_root_span(root, session_id=session_id)
-    harnesses = []
-    sessions = []
-
     async def run_member(name):
         rail = TeamMemberSkillEvolutionRail(
             str(tmp_path / "skills"), llm=model_config.build(), model="mock-model",
@@ -181,7 +176,7 @@ async def test_member_evolution_captures_scheduled_harness_round(tmp_path, monke
             extra_rails=[TeamObservabilityRail(), AgentObservabilityRail(), rail],
             is_team_agent=True,
         )
-        harnesses.append(harness)
+        harness_cleanup.push_async_callback(harness.stop)
         session = Session(session_id=session_id, card=card)
         finished = asyncio.get_running_loop().create_future()
 
@@ -191,32 +186,37 @@ async def test_member_evolution_captures_scheduled_harness_round(tmp_path, monke
 
         await harness.subscribe(on_round=on_round)
         await session.pre_run()
-        sessions.append(session)
+        session_cleanup.push_async_callback(session.post_run)
         await harness.start(session=session)
         await harness.send(f"Complete an ordinary task for {name}")
         result = await asyncio.wait_for(finished, 12)
         assert result["output"] == "ordinary task complete"
         return name, rail
 
-    await Runner.start()
-    try:
+    async with AsyncExitStack() as cleanup:
+        config = ObservabilityConfig(enabled=True, exporter="file", traces_dir=str(tmp_path))
+        acquire_observability(config, export=False)
+        cleanup.callback(release_observability)
+        root = get_tracer("case147-test").start_span(f"team.{team_id}", attributes={AT_TEAM_NAME: team_id})
+        cleanup.callback(root.end)
+        set_root_span(root, session_id=session_id)
+        cleanup.callback(clear_root_span, session_id=session_id)
+        await Runner.start()
+        cleanup.push_async_callback(Runner.stop)
+        session_cleanup = await cleanup.enter_async_context(AsyncExitStack())
+        harness_cleanup = await cleanup.enter_async_context(AsyncExitStack())
         members = await asyncio.gather(run_member("member-a"), run_member("member-b"))
         for name, rail in members:
             trajectory = rail.get_trajectory(session_id=session_id, member_id=name)
             assert trajectory is not None, name
-            agents = {
-                span_attributes(span).get(GEN_AI_AGENT_NAME)
-                for span in iter_payload_spans(trajectory.copy_compact_payload())
-                if span["name"].startswith("chat ")
-            }
-            assert agents == {name}
-    finally:
-        await asyncio.gather(*(harness.stop() for harness in harnesses))
-        await asyncio.gather(*(session.post_run() for session in sessions))
-        await Runner.stop()
-        clear_root_span(session_id=session_id)
-        root.end()
-        release_observability()
+            spans = list(iter_payload_spans(trajectory.copy_compact_payload()))
+            for prefix in ("chat ", "context.window.commit"):
+                agents = {
+                    span_attributes(span).get(GEN_AI_AGENT_NAME)
+                    for span in spans if span["name"].startswith(prefix)
+                }
+                assert agents == {name}, prefix
+
 
 
 @pytest.mark.asyncio
