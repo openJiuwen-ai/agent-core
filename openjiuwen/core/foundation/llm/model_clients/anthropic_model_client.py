@@ -1567,8 +1567,25 @@ class AnthropicModelClient(BaseModelClient):
                     finish_reason="null",
                 )
             if self._is_tool_input_json_delta(dtype, idx, tool_use_acc):
-                tool_use_acc[idx]["args_str"] += getattr(delta, "partial_json", "") or ""
-                return None
+                partial = getattr(delta, "partial_json", "") or ""
+                first = not tool_use_acc[idx]["args_str"]
+                tool_use_acc[idx]["args_str"] += partial
+                if not partial:
+                    return None
+                return AssistantMessageChunk(
+                    content="",
+                    reasoning_content=None,
+                    tool_calls=[ToolCall(
+                        id=tool_use_acc[idx]["id"],
+                        type="function",
+                        name=tool_use_acc[idx]["name"] if first else "",
+                        index=idx,
+                        arguments=partial,
+                    )],
+                    metadata=_stream_blocks_metadata(tool_use_acc),
+                    usage_metadata=None,
+                    finish_reason="null",
+                )
             return None
 
         if etype == "content_block_stop":
@@ -1582,6 +1599,10 @@ class AnthropicModelClient(BaseModelClient):
                     metadata=_stream_blocks_metadata(tool_use_acc),
                     finish_reason="null",
                 )
+            # Argument deltas were already streamed from ``input_json_delta``;
+            # only parse the full arguments here so later blocks keep the
+            # metadata (thinking signature replay) and the accumulator is
+            # complete for callers that inspect it.
             args_str = block.get("args_str") or "{}"
             try:
                 block["input"] = json.loads(args_str)
@@ -1590,13 +1611,7 @@ class AnthropicModelClient(BaseModelClient):
             return AssistantMessageChunk(
                 content="",
                 reasoning_content=None,
-                tool_calls=[ToolCall(
-                    id=block["id"],
-                    type="function",
-                    name=block["name"],
-                    arguments=args_str,
-                    index=idx,
-                )],
+                tool_calls=None,
                 metadata=_stream_blocks_metadata(tool_use_acc),
                 usage_metadata=None,
                 finish_reason="null",
