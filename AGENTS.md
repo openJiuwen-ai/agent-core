@@ -109,6 +109,8 @@ Pass `COMMITS=N` to check recent commits instead.
 
 ## D / F / B / S 文档约定
 
+本节的元数据、注册、迁移及 `sync_documents.py` 写作同步要求仅适用于 M/D/F/S/B/P 受管文档资产。技能、模板及 workflow/rule 文件自身按普通文档维护，不因使用 Markdown 而触发资产命名、取号、关联登记、生命周期、迁移、原文归档或写入同步。同一任务另行修改受管资产时，仅对这些资产执行对应治理；按实际范围核对文档、引用及适用示例，修改文档校验脚本或文档测试时执行获准的相关回归。来源证据见 [C9 边界澄清记录](.agents/agent-docs/history/document-governance/source-c9-document-governance-boundaries.md#agents)。
+
 文档根目录为 `.agents/agent-docs/`；元数据、作者与索引规则见 `.agents/skills/jw-design/references/document-metadata.md`。
 
 | 类型 | 用途 | 位置 |
