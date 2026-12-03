@@ -286,7 +286,9 @@ def _normalize_openai_base_url(api_base: str) -> str:
         return base
     if base.endswith("/chat/completions"):
         base = base[: -len("/chat/completions")].rstrip("/")
-    if urlsplit(base).path:
+    # Parse a bare host or host:port as an authority without changing the URL.
+    parsed_base = base if "://" in base or base.startswith("//") else f"//{base}"
+    if urlsplit(parsed_base).path:
         return base
     return f"{base}/v1"
 
