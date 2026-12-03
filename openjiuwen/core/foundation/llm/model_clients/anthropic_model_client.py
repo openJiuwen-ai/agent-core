@@ -1486,9 +1486,10 @@ class AnthropicModelClient(BaseModelClient):
             block_type = getattr(block, "type", None)
             if block_type == "tool_use":
                 block_input = getattr(block, "input", None)
-                # None means no input provided; {} means explicit empty object.
-                # json.dumps({}) == "{}" which is a valid arguments string.
-                args_str = json.dumps(block_input) if block_input is not None else ""
+                # Anthropic uses input={} as the start placeholder when JSON deltas follow.
+                # Defer it so the placeholder is not concatenated with those deltas.
+                defer_empty_input = block_input == {}
+                args_str = "" if defer_empty_input or block_input is None else json.dumps(block_input)
                 if block_input is None:
                     block_input = {}
                 tool_use_acc[idx] = {
@@ -1497,9 +1498,10 @@ class AnthropicModelClient(BaseModelClient):
                     "name": getattr(block, "name", "") or "",
                     "input": block_input,
                     "args_str": args_str,
+                    "tool_call_emitted": not defer_empty_input,
                 }
-                # Emit the first chunk immediately so the frontend sees the tool
-                # name and id before any argument deltas arrive.
+                if defer_empty_input:
+                    return None
                 return AssistantMessageChunk(
                     content="",
                     tool_calls=[ToolCall(
@@ -1588,17 +1590,18 @@ class AnthropicModelClient(BaseModelClient):
                 )
             if self._is_tool_input_json_delta(dtype, idx, tool_use_acc):
                 partial = getattr(delta, "partial_json", "") or ""
-                tool_use_acc[idx]["args_str"] += partial
+                block = tool_use_acc[idx]
+                block["args_str"] += partial
                 if not partial:
                     return None
-                # Emit each argument fragment as a chunk so the frontend sees
-                # tool parameters arriving token-by-token.
+                first_delta = not block.get("tool_call_emitted", True)
+                block["tool_call_emitted"] = True
                 return AssistantMessageChunk(
                     content="",
                     tool_calls=[ToolCall(
-                        id=tool_use_acc[idx]["id"],
+                        id=block["id"],
                         type="function",
-                        name="",
+                        name=block["name"] if first_delta else "",
                         arguments=partial,
                         index=idx,
                     )],
@@ -1619,15 +1622,24 @@ class AnthropicModelClient(BaseModelClient):
                     finish_reason="null",
                 )
             args_str = block.get("args_str") or "{}"
+            emit_tool_call = not block.get("tool_call_emitted", True)
             try:
                 block["input"] = json.loads(args_str)
             except (TypeError, ValueError):
                 block["input"] = {"_raw_arguments": args_str}
-            # Do NOT emit tool_calls here — the start event and each input_json_delta
-            # already emitted incremental chunks. Emitting again would cause __add__
-            # to double-count arguments. Only emit metadata (parsed input).
+            tool_calls = None
+            if emit_tool_call:
+                # A deferred empty input has produced no earlier ToolCall.
+                tool_calls = [ToolCall(
+                    id=block["id"],
+                    type="function",
+                    name=block["name"],
+                    arguments=args_str,
+                    index=idx,
+                )]
             return AssistantMessageChunk(
                 content="",
+                tool_calls=tool_calls,
                 metadata=_stream_blocks_metadata(tool_use_acc),
                 finish_reason="null",
             )

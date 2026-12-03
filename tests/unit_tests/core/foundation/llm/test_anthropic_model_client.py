@@ -1320,17 +1320,41 @@ class TestStreamingToolUse:
         assert blocks[0]["input"] == {"q": "x"}
 
     def test_empty_input_tool_produces_one_chunk(self):
-        """Tool with input={} produces 1 chunk with arguments='{}'."""
+        """Tool with input={} and no deltas produces exactly one arguments='{}' chunk."""
         client = _make_client()
         state = {}
-        chunk = client._event_to_chunk(self._start_event(input_={}), state)
-        assert chunk is not None
-        assert chunk.tool_calls is not None
-        assert chunk.tool_calls[0].arguments == "{}"
-        # stop emits no tool_calls
-        stop_chunk = client._event_to_chunk(self._stop_event(), state)
-        assert stop_chunk is not None
-        assert stop_chunk.tool_calls is None or len(stop_chunk.tool_calls) == 0
+        chunks = [
+            client._event_to_chunk(self._start_event(input_={}), state),
+            client._event_to_chunk(self._stop_event(), state),
+        ]
+        tool_chunks = [chunk for chunk in chunks if chunk is not None and chunk.tool_calls]
+        assert len(tool_chunks) == 1
+        assert tool_chunks[0].tool_calls[0].arguments == "{}"
+        blocks = chunks[-1].metadata.get(_ANTHROPIC_CONTENT_BLOCKS_METADATA_KEY, [])
+        assert blocks[0]["input"] == {}
+
+    def test_empty_input_placeholder_with_deltas_preserves_json(self):
+        """The SDK's input={} start placeholder must not prefix argument deltas."""
+        client = _make_client()
+        state = {}
+        chunks = [
+            client._event_to_chunk(self._start_event(input_={}), state),
+            client._event_to_chunk(self._delta_event(partial_json='{"q":'), state),
+            client._event_to_chunk(self._delta_event(partial_json='"x"}'), state),
+            client._event_to_chunk(self._stop_event(), state),
+        ]
+
+        acc = None
+        for chunk in chunks:
+            if chunk is not None:
+                acc = acc + chunk if acc is not None else chunk
+
+        assert acc is not None
+        assert len(acc.tool_calls) == 1
+        assert acc.tool_calls[0].name == "search"
+        assert acc.tool_calls[0].arguments == '{"q":"x"}'
+        blocks = chunks[-1].metadata.get(_ANTHROPIC_CONTENT_BLOCKS_METADATA_KEY, [])
+        assert blocks[0]["input"] == {"q": "x"}
 
     def test_accumulation_matches_full_arguments(self):
         """Accumulated tool_calls match pre-change behaviour."""

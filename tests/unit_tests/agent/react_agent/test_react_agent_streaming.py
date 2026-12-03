@@ -9,14 +9,17 @@ Covers:
 import asyncio
 import os
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from openjiuwen.core.common.exception.errors import FrameworkError
+from openjiuwen.core.foundation.llm.model_clients.anthropic_model_client import AnthropicModelClient
 from openjiuwen.core.foundation.llm.schema.message import UsageMetadata
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+from openjiuwen.core.foundation.llm.utils.responses_utils import ResponsesStreamParser
 from openjiuwen.core.session.agent import create_agent_session
 from openjiuwen.core.single_agent.agents.react_agent import ReActAgent, ReActAgentConfig
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, AgentRail, ModelCallInputs
@@ -342,10 +345,6 @@ class TestReActAgentStreaming(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(invoke_call_count["n"], 1, "invoke() must be called once as fallback")
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v", "-s"])
-
-
 class TestReActAgentToolCallsDeltaEmit(unittest.IsolatedAsyncioTestCase):
     """Verify that tool_calls deltas are emitted as llm_output frames (FEAT-147)."""
 
@@ -531,8 +530,13 @@ class TestReActAgentToolCallsDeltaEmit(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(len(tc_frames), 1)
         self.assertEqual(len(tc_frames[0].payload["tool_calls"]), 2)
-        indices = [tc["index"] for tc in tc_frames[0].payload["tool_calls"]]
-        self.assertEqual(indices, [0, 1])
+        self.assertEqual(
+            tc_frames[0].payload["tool_calls"],
+            [
+                {"id": "c0", "type": "function", "name": "search", "arguments": "", "index": 0},
+                {"id": "c1", "type": "function", "name": "write", "arguments": "", "index": 1},
+            ],
+        )
 
     @pytest.mark.asyncio
     async def test_tool_calls_accumulated_unchanged(self):
@@ -567,3 +571,206 @@ class TestReActAgentToolCallsDeltaEmit(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.tool_calls[0].id, "c1")
         self.assertEqual(result.tool_calls[0].name, "search")
         self.assertEqual(result.tool_calls[0].arguments, '{"q":"hello"}')
+
+    @pytest.mark.asyncio
+    async def test_reasoning_content_and_tool_frames_share_contiguous_indices(self):
+        """Reasoning, content, and tool deltas share one gapless frame sequence."""
+        agent = _make_agent("agent_tc_mixed_indices")
+        written_frames = []
+
+        async def streaming_chunks(*args, **kwargs):
+            yield AssistantMessageChunk(
+                content="", reasoning_content="think", finish_reason="null"
+            )
+            yield self._make_tool_call_chunk(id="c1", name="search", arguments="")
+            yield AssistantMessageChunk(content="answer", finish_reason="null")
+            yield self._make_tool_call_chunk(id="c1", name="", arguments='{"q":"x"}')
+            yield self._make_tool_call_chunk(id="", name="", arguments="")
+
+        ctx = AgentCallbackContext(
+            agent=agent,
+            session=_FakeSession(),
+            context=_FakeContext(),
+            inputs=ModelCallInputs(messages=[], tools=[]),
+            extra={"_streaming": True},
+        )
+
+        async def capture(frame):
+            written_frames.append(frame)
+
+        ctx.session.write_stream = capture
+
+        with patch(
+            "openjiuwen.core.foundation.llm.model.Model.stream",
+            side_effect=streaming_chunks,
+        ), patch(
+            "openjiuwen.core.foundation.llm.model.Model.invoke",
+            side_effect=AsyncMock(),
+        ):
+            await agent._railed_model_call(ctx)
+
+        self.assertEqual(
+            [frame.type for frame in written_frames],
+            ["llm_reasoning", "llm_output", "llm_output", "llm_output"],
+        )
+        self.assertEqual([frame.index for frame in written_frames], [0, 1, 2, 3])
+
+    @pytest.mark.asyncio
+    async def test_anthropic_chunks_emit_incremental_react_frames(self):
+        """Anthropic provider chunks drive four incremental ReAct tool frames."""
+        client = AnthropicModelClient.__new__(AnthropicModelClient)
+        state = {}
+        events = [
+            SimpleNamespace(
+                type="content_block_start",
+                index=0,
+                content_block=SimpleNamespace(
+                    type="tool_use", id="tu_1", name="search", input=None
+                ),
+            ),
+            SimpleNamespace(
+                type="content_block_delta",
+                index=0,
+                delta=SimpleNamespace(type="input_json_delta", partial_json='{"q":'),
+            ),
+            SimpleNamespace(
+                type="content_block_delta",
+                index=0,
+                delta=SimpleNamespace(type="input_json_delta", partial_json='"hello"'),
+            ),
+            SimpleNamespace(
+                type="content_block_delta",
+                index=0,
+                delta=SimpleNamespace(type="input_json_delta", partial_json="}"),
+            ),
+            SimpleNamespace(type="content_block_stop", index=0),
+        ]
+        chunks = [client._event_to_chunk(event, state) for event in events]
+        agent = _make_agent("agent_tc_anthropic_link")
+        written_frames = []
+
+        async def streaming_chunks(*args, **kwargs):
+            for chunk in chunks:
+                if chunk is not None:
+                    yield chunk
+
+        ctx = AgentCallbackContext(
+            agent=agent,
+            session=_FakeSession(),
+            context=_FakeContext(),
+            inputs=ModelCallInputs(messages=[], tools=[]),
+            extra={"_streaming": True},
+        )
+
+        async def capture(frame):
+            written_frames.append(frame)
+
+        ctx.session.write_stream = capture
+
+        with patch(
+            "openjiuwen.core.foundation.llm.model.Model.stream",
+            side_effect=streaming_chunks,
+        ), patch(
+            "openjiuwen.core.foundation.llm.model.Model.invoke",
+            side_effect=AsyncMock(),
+        ):
+            result = await agent._railed_model_call(ctx)
+
+        tool_frames = [frame for frame in written_frames if "tool_calls" in frame.payload]
+        self.assertEqual(len(tool_frames), 4)
+        self.assertEqual(
+            [frame.payload["tool_calls"][0]["arguments"] for frame in tool_frames],
+            ["", '{"q":', '"hello"', "}"],
+        )
+        self.assertEqual(result.tool_calls[0].name, "search")
+        self.assertEqual(result.tool_calls[0].arguments, '{"q":"hello"}')
+
+    @pytest.mark.asyncio
+    async def test_responses_chunks_preserve_tool_indices_in_react_frames(self):
+        """Responses output_index survives ReAct emission for sequential tool calls."""
+        parser = ResponsesStreamParser()
+
+        def function_call(item_id, call_id, name, arguments):
+            return {
+                "type": "function_call",
+                "id": item_id,
+                "call_id": call_id,
+                "name": name,
+                "arguments": arguments,
+            }
+
+        events = [
+            {
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": function_call("fc_1", "call_1", "read", ""),
+            },
+            {
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_1",
+                "delta": '{"p":1}',
+            },
+            {
+                "type": "response.output_item.done",
+                "item": function_call("fc_1", "call_1", "read", '{"p":1}'),
+            },
+            {
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": function_call("fc_2", "call_2", "write", ""),
+            },
+            {
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_2",
+                "delta": '{"p":2}',
+            },
+            {
+                "type": "response.output_item.done",
+                "item": function_call("fc_2", "call_2", "write", '{"p":2}'),
+            },
+        ]
+        chunks = [parser.parse(event) for event in events]
+        agent = _make_agent("agent_tc_responses_link")
+        written_frames = []
+
+        async def streaming_chunks(*args, **kwargs):
+            for chunk in chunks:
+                if chunk is not None:
+                    yield chunk
+
+        ctx = AgentCallbackContext(
+            agent=agent,
+            session=_FakeSession(),
+            context=_FakeContext(),
+            inputs=ModelCallInputs(messages=[], tools=[]),
+            extra={"_streaming": True},
+        )
+
+        async def capture(frame):
+            written_frames.append(frame)
+
+        ctx.session.write_stream = capture
+
+        with patch(
+            "openjiuwen.core.foundation.llm.model.Model.stream",
+            side_effect=streaming_chunks,
+        ), patch(
+            "openjiuwen.core.foundation.llm.model.Model.invoke",
+            side_effect=AsyncMock(),
+        ):
+            result = await agent._railed_model_call(ctx)
+
+        tool_frames = [frame for frame in written_frames if "tool_calls" in frame.payload]
+        self.assertEqual(
+            [frame.payload["tool_calls"][0]["index"] for frame in tool_frames],
+            [0, 0, 1, 1],
+        )
+        self.assertEqual(len(result.tool_calls), 2)
+        self.assertEqual([call.index for call in result.tool_calls], [0, 1])
+        self.assertEqual(
+            [call.arguments for call in result.tool_calls], ['{"p":1}', '{"p":2}']
+        )
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v", "-s"])
