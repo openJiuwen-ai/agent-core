@@ -693,9 +693,18 @@ class OtelWorkflowHandler(TraceExtWorkflowHandler):
 
     async def on_call_cancel(self, invoke_id: str, workflow_id: str, session_id: str | None = None, **kwargs):
         state = self._span_manager.get(invoke_id)
+        if state is None:
+            return
         session_id = session_id or self._session_id
-        if state is not None and (state.workflow_id, state.session_id) == (workflow_id, session_id):
-            self._finish_call(invoke_id, None, NodeStatus.INTERRUPTED)
+        if (state.workflow_id, state.session_id) != (workflow_id, session_id):
+            session_logger.debug(
+                "otel workflow handler: cancel skipped, ownership mismatch "
+                "(workflow_match=%s, session_match=%s)",
+                state.workflow_id == workflow_id,
+                state.session_id == session_id,
+            )
+            return
+        self._finish_call(invoke_id, None, NodeStatus.INTERRUPTED)
 
     def _finish_call(self, invoke_id: str, outputs: Any, status: NodeStatus) -> None:
         try:

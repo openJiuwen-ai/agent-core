@@ -8,6 +8,7 @@ relationships, and error marking.
 """
 
 import json
+from unittest.mock import Mock
 
 import pytest
 
@@ -22,7 +23,7 @@ from openjiuwen.core.foundation.llm.schema.message import (
 from openjiuwen.core.graph.pregel import GraphInterrupt, Interrupt
 from openjiuwen.core.session.tracer.handler import TracerHandlerName
 from openjiuwen.core.session.tracer.data import InvokeType, NodeStatus
-from openjiuwen.core.session.tracer.span import TraceAgentSpan, SpanManager
+from openjiuwen.core.session.tracer.span import SpanManager
 from openjiuwen.core.session.tracer.tracer import Tracer, TracerHandlerRegistry
 from openjiuwen.extensions.tracer_otel.config import OtelTracerConfig
 from openjiuwen.extensions.tracer_otel.handler import OtelAgentHandler, OtelWorkflowHandler
@@ -35,10 +36,8 @@ from openjiuwen.extensions.tracer_otel.semconv import (
     GEN_AI_SYSTEM_VALUE,
     GEN_AI_TOOL_NAME,
     OJ_AGENT_ERROR_MESSAGE,
-    OJ_AGENT_INPUTS,
     OJ_AGENT_INVOKE_TYPE,
     OJ_AGENT_NAME,
-    OJ_CHILD_INVOKE_IDS,
     OJ_ELAPSED_TIME,
     OJ_END_TIME,
     OJ_ERROR,
@@ -491,7 +490,9 @@ class TestOtelWorkflowHandler:
         assert handler._span_manager.get("node") is None
         assert not handler._span_manager.get_stream_inputs("node")
 
-    async def test_cancel_closes_only_owned_span_and_clears_buffers(self):
+    async def test_cancel_closes_only_owned_span_and_clears_buffers(self, monkeypatch):
+        debug = Mock()
+        monkeypatch.setattr("openjiuwen.extensions.tracer_otel.handler.session_logger.debug", debug)
         handler = OtelWorkflowHandler(_OTEL_TRACER, OtelTracerConfig(redaction_enabled=False))
         await handler.on_call_start(
             invoke_id="node",
@@ -509,6 +510,8 @@ class TestOtelWorkflowHandler:
 
         await handler.on_call_cancel("node", "workflow", "session")
         await handler.on_call_cancel("node", "workflow", "session")
+
+        assert [entry.args[1:] for entry in debug.call_args_list] == [(True, False), (False, True)]
 
         (span,) = _EXPORTER.get_finished_spans()
         assert span.attributes[OJ_STATUS] == NodeStatus.INTERRUPTED.value
