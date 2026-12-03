@@ -212,39 +212,19 @@ def _strategy_suffix_cycle(
     return None
 
 
-def _largest_similar_cluster(
-    clauses: list[str],
-    sim_threshold: float,
-) -> list[int]:
-    """Return indices of the largest connected component under pairwise similarity."""
-    n = len(clauses)
-    if n < 2:
-        return []
-    adj: list[set[int]] = [set() for _ in range(n)]
-    for i in range(n):
-        for j in range(i + 1, n):
-            if _clause_similarity(clauses[i], clauses[j]) >= sim_threshold:
-                adj[i].add(j)
-                adj[j].add(i)
+def _clause_canonical(clause: str) -> str:
+    """Canonical clause form for the byte-identity repetition edge.
 
-    seen: set[int] = set()
-    best: list[int] = []
-    for start in range(n):
-        if start in seen or not adj[start]:
-            continue
-        stack = [start]
-        seen.add(start)
-        comp: list[int] = []
-        while stack:
-            u = stack.pop()
-            comp.append(u)
-            for v in adj[u]:
-                if v not in seen:
-                    seen.add(v)
-                    stack.append(v)
-        if len(comp) > len(best):
-            best = comp
-    return best
+    Reuses window-level normalize semantics at clause granularity — case
+    folding, whitespace collapsing, clause-head enumerating prefixes
+    (``1.`` / ``2)`` / ``Step 3:``) are stripped — while digits stay
+    PRESERVED, unlike the digit-collapsing lexical key. Enumerated
+    variants (``第1步：检查配置`` vs ``第2步：检查配置``) therefore remain
+    distinct and no longer fold into one repetition group.
+    """
+    if not clause:
+        return ""
+    return normalize(clause).strip()
 
 
 def _strategy_similar_clauses(
@@ -256,19 +236,33 @@ def _strategy_similar_clauses(
     if len(clauses) < threshold:
         return None
 
-    # Count the largest similarity connected component (not the union of all
-    # pairwise hits), so unrelated small pairs cannot accumulate to threshold.
-    cluster = _largest_similar_cluster(clauses, sim_threshold)
-    if len(cluster) < threshold:
+    # Two-tier edges (incident 23a3d8a4): only byte-identical canonical
+    # clauses count toward the threshold — group clauses by canonical form
+    # and take the largest exact-identity group. Pairs differing only in
+    # digits / enumerating prefixes (enum-variant edges) and lexically
+    # similar paraphrases no longer trip L1/L2; those gray shapes are left
+    # to the L3 semantic judge (has_progress / novelty). ``sim_threshold``
+    # stays in the signature for config/deployment compatibility only.
+    groups: dict[str, list[int]] = {}
+    for idx, clause in enumerate(clauses):
+        canonical = _clause_canonical(clause)
+        if not canonical:
+            continue
+        groups.setdefault(canonical, []).append(idx)
+    if not groups:
+        return None
+
+    best_group = max(groups.values(), key=len)
+    if len(best_group) < threshold:
         return None
 
     positions = _clause_positions_in_text(text, clauses)
-    start_pos = min(positions[i] for i in cluster)
+    start_pos = min(positions[i] for i in best_group)
     return DetectionResult(
         detected=True,
         start_pos=start_pos,
         mode="similar_clauses",
-        count=len(cluster),
+        count=len(best_group),
         threshold=threshold,
     )
 
@@ -291,6 +285,9 @@ class LoopDetector:
     """Literal loop detector — suffix_cycle → similar_clauses (stateless)."""
 
     min_text_length: int = 80
+    # Kept for config/deployment compatibility: similar_clauses now counts
+    # byte-identical canonical clauses only — this threshold no longer
+    # participates in tripping decisions.
     similar_clause_sim_threshold: float = 0.95
     _strategies: list = field(default_factory=list, init=False, repr=False)
 

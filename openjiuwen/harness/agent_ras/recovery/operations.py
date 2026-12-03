@@ -7,6 +7,7 @@ Prompt text for thinking-loop recovery notices and steering comes from
 """
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from openjiuwen.core.common.logging import logger
@@ -247,6 +248,59 @@ async def apply_recovery_normal(
         await flush_suppressed_stream(ctx, chunk_type, flushed)
 
 
+def _todo_state_brief(ctx: AgentCallbackContext, *, locale: str = "cn") -> str:
+    """Compact done/pending lines from the task-planning todo snapshot (④).
+
+    ``TaskPlanningRail`` mirrors todo.json into session state after every
+    completed step as ``{"exists": bool, "content": str}``. Rendering the
+    confirmed items here lets recovery steering tell the model where the
+    task stands, so it continues from progress instead of re-narrating it.
+    Returns "" when the snapshot is missing/unreadable (older hosts, no
+    task rail) — callers must treat that as "no state section".
+    """
+    session = getattr(ctx, "session", None)
+    get_state = getattr(session, "get_state", None)
+    if not callable(get_state):
+        return ""
+    try:
+        from openjiuwen.harness.rails.task_planning_rail import STEP_TODO_SNAPSHOT_KEY
+
+        snapshot = get_state(STEP_TODO_SNAPSHOT_KEY)
+    except Exception:
+        return ""
+    if not isinstance(snapshot, dict) or not snapshot.get("exists"):
+        return ""
+    content = snapshot.get("content")
+    if not isinstance(content, str) or not content.strip():
+        return ""
+    try:
+        data = json.loads(content)
+    except Exception:
+        return ""
+    todos = data.get("todos") if isinstance(data, dict) else data
+    if not isinstance(todos, list):
+        return ""
+    en = locale == "en"
+    labels = {
+        "completed": "已完成" if not en else "done",
+        "in_progress": "进行中" if not en else "in progress",
+        "pending": "待办" if not en else "pending",
+        "cancelled": "已取消" if not en else "cancelled",
+    }
+    lines: list[str] = []
+    for item in todos:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "pending")
+        text = str(
+            item.get("content") or item.get("description") or item.get("id") or ""
+        ).strip()
+        if not text:
+            continue
+        lines.append(f"- [{labels.get(status, status)}] {text[:80]}")
+    return "\n".join(lines[:12])
+
+
 async def apply_recovery_abnormal(
     ctx: AgentCallbackContext,
     pending: PendingRecovery,
@@ -254,7 +308,11 @@ async def apply_recovery_abnormal(
     locale: str = "cn",
 ) -> str:
     """Abnormal path: inject recovery steering and return notice text."""
-    steering = recovery_steering_on_abnormal(pending, locale=locale)
+    steering = recovery_steering_on_abnormal(
+        pending,
+        locale=locale,
+        todo_summary=_todo_state_brief(ctx, locale=locale),
+    )
     logger.info(
         "apply_recovery_abnormal source=%s profile=%s primary_fault=%s "
         "steering_chars=%s",

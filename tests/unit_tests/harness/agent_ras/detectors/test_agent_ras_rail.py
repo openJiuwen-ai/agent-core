@@ -3,12 +3,15 @@
 """AgentRASRail soft-stop: generic Termination control-flow."""
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import Termination
+from openjiuwen.core.foundation.llm import AssistantMessage
+from openjiuwen.harness.agent_ras.config import AgentRASConfig, RecoveryConfig
 from openjiuwen.harness.rails.agent_ras_rail import AgentRASRail
 
 
@@ -30,13 +33,106 @@ class TestInspectStreamChunk:
         rail = _make_rail()
         monitor = MagicMock()
         monitor.should_abort_stream = True
+        monitor.last_abnormal_recovery = None
         rail._monitor_for = MagicMock(return_value=monitor)
 
         with pytest.raises(Termination) as ei:
             await rail.inspect_stream_chunk(MagicMock(), MagicMock())
-        assert ei.value.details == {"soft_stop_needs_continue": True}
+        assert ei.value.details == {
+            "soft_stop_needs_continue": True,
+            "start_pos": 0,
+            "chunk_type": "",
+            "scanned_text": "",
+        }
         assert "thinking-loop" in (ei.value.message or "")
         monitor.on_stream_chunk.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_abort_details_carry_truncation_evidence(self) -> None:
+        # ④: the committed pending's start_pos/chunk_type/scanned_text ride
+        # on the abort so react_agent can align the detector window against
+        # the partial and drop the repeated tail before it is persisted to
+        # the model context.
+        rail = _make_rail()
+        monitor = MagicMock()
+        monitor.should_abort_stream = True
+        monitor.last_abnormal_recovery = SimpleNamespace(
+            start_pos=256,
+            chunk_type="llm_reasoning",
+            scanned_text="repeated tail window",
+        )
+        rail._monitor_for = MagicMock(return_value=monitor)
+
+        with pytest.raises(Termination) as ei:
+            await rail.inspect_stream_chunk(MagicMock(), MagicMock())
+        assert ei.value.details == {
+            "soft_stop_needs_continue": True,
+            "start_pos": 256,
+            "chunk_type": "llm_reasoning",
+            "scanned_text": "repeated tail window",
+        }
+
+    @pytest.mark.asyncio
+    async def test_abort_details_tolerate_invalid_start_pos(self) -> None:
+        rail = _make_rail()
+        monitor = MagicMock()
+        monitor.should_abort_stream = True
+        monitor.last_abnormal_recovery = SimpleNamespace(
+            start_pos="not-a-number",
+            chunk_type="llm_output",
+        )
+        rail._monitor_for = MagicMock(return_value=monitor)
+
+        with pytest.raises(Termination) as ei:
+            await rail.inspect_stream_chunk(MagicMock(), MagicMock())
+        assert ei.value.details["start_pos"] == 0
+        assert ei.value.details["chunk_type"] == "llm_output"
+
+
+class TestBeforeInvokeRecoveryBudget:
+    """⑥: before_invoke bridges RecoveryConfig.max_recovery_attempts."""
+
+    async def _run(self, config=None) -> SimpleNamespace:
+        rail = AgentRASRail(monitor=MagicMock(), config=config)
+        ctx = SimpleNamespace(extra={})
+        with patch.object(rail, "_ensure_steering_queue"), patch.object(
+            rail, "_monitor_for"
+        ) as monitor_for, patch.object(
+            rail, "_warmup_agent_team", new=AsyncMock()
+        ):
+            monitor = MagicMock()
+            monitor.start = AsyncMock()
+            monitor.set_language = MagicMock()
+            monitor_for.return_value = monitor
+            await rail.before_invoke(ctx)
+        return ctx
+
+    @pytest.mark.asyncio
+    async def test_default_budget_is_one(self) -> None:
+        ctx = await self._run()
+        assert ctx.extra["agent_ras_max_recovery_attempts"] == 1
+
+    @pytest.mark.asyncio
+    async def test_configured_budget_bridged(self) -> None:
+        config = AgentRASConfig(recovery=RecoveryConfig(max_recovery_attempts=2))
+        ctx = await self._run(config=config)
+        assert ctx.extra["agent_ras_max_recovery_attempts"] == 2
+
+    @pytest.mark.asyncio
+    async def test_zero_budget_bridged(self) -> None:
+        # 0 is a legal budget (exhaust on the first hit) and must bridge —
+        # paired with the negative case below: 0 bridges, -1 does not.
+        config = AgentRASConfig(recovery=RecoveryConfig(max_recovery_attempts=0))
+        ctx = await self._run(config=config)
+        assert ctx.extra["agent_ras_max_recovery_attempts"] == 0
+
+    @pytest.mark.asyncio
+    async def test_negative_budget_not_bridged(self) -> None:
+        # Invalid config must not poison ctx.extra; react_agent falls back
+        # to the compiled-in default.
+        config = AgentRASConfig(recovery=RecoveryConfig(max_recovery_attempts=-1))
+        ctx = await self._run(config=config)
+        assert "agent_ras_max_recovery_attempts" not in ctx.extra
 
     @pytest.mark.asyncio
     async def test_forwards_chunks_when_not_aborting(self) -> None:
@@ -73,3 +169,65 @@ class TestOnModelException:
         ctx = MagicMock(exception=RuntimeError("boom"))
         await rail.on_model_exception(ctx)
         monitor.handle.assert_awaited_once()
+
+
+class TestAfterModelCallTrimsRepeatedTail:
+    """④ companion: finalize arms the abort for a text-repetition pending
+    unresolved at stream end, but no later chunk exists to raise the armed
+    Termination and the next round's prepare clears the state. The rail
+    trims the repeated tail from the persisted assistant partial in place."""
+
+    def _monitor(self, armed: bool, pending) -> MagicMock:
+        monitor = MagicMock()
+        monitor.should_abort_stream = armed
+        monitor.last_abnormal_recovery = pending
+        monitor.handle = AsyncMock()
+        monitor.finalize_stream_recovery = AsyncMock()
+        return monitor
+
+    def _rail_with(self, monitor: MagicMock) -> AgentRASRail:
+        rail = _make_rail()
+        rail._monitor_for = MagicMock(return_value=monitor)
+        return rail
+
+    @pytest.mark.asyncio
+    async def test_trims_repeated_tail_after_stream_end(self) -> None:
+        monitor = self._monitor(True, SimpleNamespace(
+            start_pos=13,
+            chunk_type="llm_output",
+            scanned_text="repeated tail window",
+        ))
+        rail = self._rail_with(monitor)
+        response = AssistantMessage(
+            content="productive head repeated tail window",
+            reasoning_content="y" * 40,
+        )
+        await rail.after_model_call(
+            SimpleNamespace(inputs=SimpleNamespace(response=response)),
+        )
+        assert response.content == "productive head repeated tail"
+        assert response.reasoning_content == "y" * 40
+        monitor.handle.assert_awaited_once()
+        monitor.finalize_stream_recovery.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_unarmed_monitor_leaves_partial_untouched(self) -> None:
+        rail = self._rail_with(self._monitor(False, None))
+        response = AssistantMessage(content="productive head repeated tail window")
+        await rail.after_model_call(
+            SimpleNamespace(inputs=SimpleNamespace(response=response)),
+        )
+        assert response.content == "productive head repeated tail window"
+
+    @pytest.mark.asyncio
+    async def test_non_assistant_response_left_untouched(self) -> None:
+        rail = self._rail_with(self._monitor(True, SimpleNamespace(
+            start_pos=13,
+            chunk_type="llm_output",
+            scanned_text="repeated tail window",
+        )))
+        response = SimpleNamespace(content="productive head repeated tail window")
+        await rail.after_model_call(
+            SimpleNamespace(inputs=SimpleNamespace(response=response)),
+        )
+        assert response.content == "productive head repeated tail window"

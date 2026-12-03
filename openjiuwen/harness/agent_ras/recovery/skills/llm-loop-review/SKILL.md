@@ -12,10 +12,21 @@ description: Recovery-side second opinion for LLM thinking-loop L3 first verdict
 
 调用方会提供：
 
-- `first_verdict`：首次检测的 `abnormal` / `primary_fault` / `confidence` / `rationale`
+- `first_verdict`：首次检测的 `abnormal` / `primary_fault` / `confidence` / `rationale`，
+  以及字面重复证据 `repetition_mode` / `repetition_count` / `repetition_threshold`
 - `thinking_excerpt`：触发检测的增量思考/输出片段
 
 你应基于片段本身复核，而不是盲目复述首次结论。
+
+### 字面重复（text repetition）证据形态
+
+当 `repetition_mode` 为 `suffix_cycle`（同一后缀子串按周期反复出现）或
+`similar_clauses`（多个逐字相同的子句构成最大同文簇）时，输入片段来自字面
+重复检测窗口；`repetition_count` / `repetition_threshold` 给出命中次数与触发阈值。
+
+- 片段确为**同一文本反复**且推理无新信息、无推进 → `abnormal: true` + `semantic_deadlock`
+- 片段虽重复但每轮携带新对象 / 新结论（如逐项核对清单、按序推进的编号步骤）→
+  `abnormal: false` + `none`
 
 ## 故障类型（primary_fault）
 

@@ -19,6 +19,7 @@ from typing import Any
 
 from openjiuwen.core.common.exception.errors import Termination
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.foundation.llm import AssistantMessage
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
 from openjiuwen.harness.rails.base import DeepAgentRail
 
@@ -197,6 +198,19 @@ class AgentRASRail(DeepAgentRail):
             await monitor.start(ctx)
         except Exception:
             logger.warning("AgentRASRail monitor start failed", exc_info=True)
+        # ⑥: bridge the deployment-configured soft-stop recovery budget into
+        # ctx.extra so react_agent honors RecoveryConfig.max_recovery_attempts
+        # instead of the compiled-in default. Key matches react_agent's
+        # AGENT_RAS_MAX_RECOVERY_ATTEMPTS_KEY (core must not import harness).
+        try:
+            attempts = int(self._config.recovery.max_recovery_attempts)
+            if attempts >= 0:
+                ctx.extra["agent_ras_max_recovery_attempts"] = attempts
+        except Exception:
+            logger.debug(
+                "AgentRASRail failed to bridge max_recovery_attempts",
+                exc_info=True,
+            )
         await self._warmup_agent_team()
 
     async def after_invoke(self, ctx: AgentCallbackContext) -> None:
@@ -311,10 +325,34 @@ class AgentRASRail(DeepAgentRail):
 
             # Tag soft_stop_needs_continue so ReAct can bounded-continue when
             # the partial is reasoning-only (empty content / no tool_calls).
+            # ④: start_pos/chunk_type locate the repeated tail inside
+            # scanned_text — the detector's rolling window, i.e. the tail
+            # suffix of this call's accumulated stream text, NOT an offset
+            # into the full text. ReAct aligns the window against the end of
+            # the partial to convert the offset to an absolute position when
+            # persisting it, keeping the productive head instead of
+            # re-feeding the loop into the context (and skipping truncation
+            # when the evidence cannot be aligned).
+            pending = getattr(monitor, "last_abnormal_recovery", None)
+            start_pos = 0
+            chunk_type = ""
+            scanned_text = ""
+            if pending is not None:
+                try:
+                    start_pos = int(getattr(pending, "start_pos", 0) or 0)
+                except (TypeError, ValueError):
+                    start_pos = 0
+                chunk_type = str(getattr(pending, "chunk_type", "") or "")
+                scanned_text = str(getattr(pending, "scanned_text", "") or "")
             raise Termination(
                 StatusCode.CALLBACK_EXECUTION_ABORTED,
                 msg="Agent RAS stream abort: thinking-loop",
-                details={"soft_stop_needs_continue": True},
+                details={
+                    "soft_stop_needs_continue": True,
+                    "start_pos": start_pos,
+                    "chunk_type": chunk_type,
+                    "scanned_text": scanned_text,
+                },
             )
         for field, chunk_type in (
             ("reasoning_content", "llm_reasoning"),
@@ -341,6 +379,44 @@ class AgentRASRail(DeepAgentRail):
             logger.warning(
                 "AgentRASRail.finalize_stream_recovery failed", exc_info=True,
             )
+        # ④ companion: finalize's text-repetition fallback only arms the
+        # stream abort, but the stream has already ended — no later chunk
+        # will reach inspect_stream_chunk's armed branch, and the next
+        # round's prepare_for_next_model_call clears the armed state, so
+        # the armed Termination never fires. Trim the repeated tail from
+        # this call's assistant partial in place instead (ctx.inputs.response
+        # aliases the message the agent persists). Idempotent with the
+        # mid-stream Termination path: an already-trimmed text no longer
+        # ends with the detector window, alignment fails, and a second
+        # trim is a no-op.
+        if not getattr(monitor, "should_abort_stream", False):
+            return
+        pending = getattr(monitor, "last_abnormal_recovery", None)
+        response = getattr(getattr(ctx, "inputs", None), "response", None)
+        if pending is None or not isinstance(response, AssistantMessage):
+            return
+        try:
+            start_pos = int(getattr(pending, "start_pos", 0) or 0)
+        except (TypeError, ValueError):
+            start_pos = 0
+        from openjiuwen.core.common.exception.codes import StatusCode
+        from openjiuwen.core.single_agent.agents.react_agent import (
+            _truncate_soft_stop_tail,
+        )
+
+        _truncate_soft_stop_tail(
+            response,
+            Termination(
+                StatusCode.CALLBACK_EXECUTION_ABORTED,
+                msg="Agent RAS soft stop: trim repeated tail after stream end",
+                details={
+                    "soft_stop_needs_continue": True,
+                    "start_pos": start_pos,
+                    "chunk_type": str(getattr(pending, "chunk_type", "") or ""),
+                    "scanned_text": str(getattr(pending, "scanned_text", "") or ""),
+                },
+            ),
+        )
 
     async def get_metrics(self, session_id: str | None = None) -> dict[str, Any]:
         """Aggregate monitor counters for one session or all active sessions."""

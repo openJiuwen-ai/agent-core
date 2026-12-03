@@ -7,9 +7,11 @@ from openjiuwen.harness.agent_ras.models import Anomaly, AnomalyKind, Severity
 from openjiuwen.harness.agent_ras.recovery.robustness_prompt import (
     _repeat_tool_fields,
     critical_text_for,
+    recovery_steering_on_abnormal,
     steer_text_for,
     user_warning_text_for,
 )
+from openjiuwen.harness.agent_ras.recovery.state import PendingRecovery
 
 
 def _generic_anomaly(
@@ -91,7 +93,7 @@ def _anomaly_with_msg_key(msg_key: str, *, severity: Severity = Severity.LOW) ->
         kind=AnomalyKind.REPEAT_TOOL_CALL,
         severity=severity,
         member_name="main_agent",
-        summary=f"repeat_tool_call on edit_file",
+        summary="repeat_tool_call on edit_file",
         evidence=evidence,
     )
 
@@ -161,3 +163,64 @@ class TestRecoverableRepeatRender:
         assert text is not None
         assert "read_file" in text
         assert "main_agent" in text
+
+
+def _text_rep_pending() -> PendingRecovery:
+    return PendingRecovery(
+        source="text_repetition",
+        recovery_profile="thinking_loop_text_rep",
+        chunk_type="llm_output",
+        mode="suffix_cycle",
+        count=4,
+        start_pos=96,
+        extra={"threshold": 4},
+    )
+
+
+class TestRecoverySteeringTodoSummary:
+    """④: recovery steering carries a compact task-state section."""
+
+    def test_text_rep_steering_appends_todo_summary(self):
+        summary = "- [已完成] 分析日志\n- [待办] 输出结论"
+        text = recovery_steering_on_abnormal(
+            _text_rep_pending(), locale="cn", todo_summary=summary,
+        )
+        assert "任务状态" in text
+        assert "[已完成] 分析日志" in text
+        assert "[待办] 输出结论" in text
+        assert "勿复述已完成内容" in text
+
+    def test_text_rep_steering_without_summary_keeps_template(self):
+        text = recovery_steering_on_abnormal(_text_rep_pending(), locale="cn")
+        assert "任务状态" not in text
+
+    def test_blank_summary_is_ignored(self):
+        text = recovery_steering_on_abnormal(
+            _text_rep_pending(), locale="cn", todo_summary="  \n  ",
+        )
+        assert "任务状态" not in text
+
+    def test_en_locale_uses_en_header(self):
+        text = recovery_steering_on_abnormal(
+            _text_rep_pending(),
+            locale="en",
+            todo_summary="- [pending] summarize results",
+        )
+        assert "Task state" in text
+        assert "[pending] summarize results" in text
+
+    def test_plan_exec_steering_ignores_todo_summary(self):
+        # ④ scope: only the text-repetition template gains the state step;
+        # plan-exec steering keeps its dedicated template untouched.
+        pending = PendingRecovery(
+            source="plan_execution_loop_lock",
+            recovery_profile="thinking_loop_plan_exec",
+            chunk_type="llm_reasoning",
+            mode="plan_execution_loop_lock",
+            extra={"channel": "plan_execution"},
+        )
+        text = recovery_steering_on_abnormal(
+            pending, locale="cn", todo_summary="- [待办] 不应出现",
+        )
+        assert "任务状态" not in text
+        assert "不应出现" not in text

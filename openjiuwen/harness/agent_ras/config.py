@@ -73,7 +73,15 @@ class LlmThinkingLoopConfig(BaseModel):
         description="L1/L2 near-window size, scan interval, and min detect length",
     )
     loop_repeat_threshold: int = Field(default=5, ge=2)
-    similar_clause_sim_threshold: float = Field(default=0.95, ge=0.0, le=1.0)
+    similar_clause_sim_threshold: float = Field(
+        default=0.95,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Kept for config compatibility; L2 similar_clauses now counts "
+            "byte-identical canonical clauses and does not use this threshold"
+        ),
+    )
     semantic_eval_chars: int = Field(
         default=10000, ge=1,
         description="Incremental chars since last L3 eval before next detection",
@@ -150,6 +158,11 @@ class RecoveryConfig(BaseModel):
 
     # LOW 警告时是否向用户推送可见 notice（steering 始终按 policy 执行）
     notify_user_on_warning: bool = True
+
+    # ⑥: 软停（Termination soft_stop_needs_continue）后允许的恢复续跑次数。
+    # AgentRASRail.before_invoke 桥接进 ctx.extra，react_agent 读取生效；
+    # 1 与历史硬编码 SOFT_STOP_MAX_CONTINUES 保持一致。
+    max_recovery_attempts: int = 1
 
 
 class RecoveryPolicyConfig(BaseModel):
