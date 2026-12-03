@@ -72,6 +72,12 @@ class ClaudeTurnAccumulator:
         self.pending_error: TurnError | None = None
         self._message_index = 0
         self._stream_message_open = False
+        # The CLI may deliver one API message as several AssistantMessages, one
+        # content block each. A part finds the message its stream events opened
+        # by the vendor message id, and its blocks continue after the blocks the
+        # earlier parts delivered, so FINAL output ids match the streamed ones.
+        self._message_indexes: dict[str, int] = {}
+        self._delivered_blocks: dict[int, int] = {}
         self._tool_names: dict[str, str] = {}
         self._tool_parents: dict[str, str | None] = {}
         # A turn spans every cycle the CLI runs for it: one when a steered
@@ -116,6 +122,10 @@ class ClaudeTurnAccumulator:
         if event_type == "message_start":
             self._message_index += 1
             self._stream_message_open = True
+            started = event.get("message")
+            started_id = started.get("id") if isinstance(started, Mapping) else None
+            if isinstance(started_id, str) and started_id:
+                self._message_indexes[started_id] = self._message_index
             return []
         if event_type == "message_stop":
             self._stream_message_open = False
@@ -153,19 +163,30 @@ class ClaudeTurnAccumulator:
 
     def _map_assistant(self, message: Any) -> list[MappedClaudeEvent]:
         sdk = self._sdk
-        if self._stream_message_open:
+        vendor_message_id = getattr(message, "message_id", None)
+        known_index = self._message_indexes.get(vendor_message_id) if vendor_message_id else None
+        if known_index is not None:
+            # A later part of a message already opened or partly delivered.
+            message_index = known_index
+            self._stream_message_open = False
+        elif self._stream_message_open:
             # The final message closes the message its stream events opened.
             self._stream_message_open = False
+            message_index = self._message_index
         else:
             self._message_index += 1
-        message_index = self._message_index
+            message_index = self._message_index
+        if vendor_message_id:
+            self._message_indexes[vendor_message_id] = message_index
         parent_tool_use_id = getattr(message, "parent_tool_use_id", None)
         content = getattr(message, "content", None)
         blocks: list[ContentBlock] = []
         mapped: list[MappedClaudeEvent] = []
         answer_parts: list[str] = []
         raw_blocks = content if isinstance(content, list) else []
-        for index, block in enumerate(raw_blocks):
+        block_offset = self._delivered_blocks.get(message_index, 0)
+        self._delivered_blocks[message_index] = block_offset + len(raw_blocks)
+        for index, block in enumerate(raw_blocks, start=block_offset):
             if isinstance(block, sdk.TextBlock):
                 text = block.text or ""
                 blocks.append(ContentBlock(block_id=f"claude-block:{message_index}:{index}", kind="text", content=text))
