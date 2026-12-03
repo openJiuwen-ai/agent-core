@@ -1,5 +1,6 @@
 # coding: utf-8
 
+from pathlib import Path
 from types import SimpleNamespace
 
 from openjiuwen.core.foundation.llm import UserMessage
@@ -524,3 +525,20 @@ def test_tool_message_cap_can_be_disabled(monkeypatch) -> None:
     )
 
     assert rendered == error
+
+
+def test_tool_message_content_persists_full_text_when_clipped(monkeypatch) -> None:
+    monkeypatch.setenv("OPENJIUWEN_TOOL_MESSAGE_MAX_CHARS", "1000")
+    error = "E" * 10_000
+
+    content = AbilityManager._build_tool_message_content(
+        ToolOutput(success=False, error=error)
+    )
+
+    assert "full output saved to:" in content
+    path = content.split("full output saved to: ", 1)[1].split("]", 1)[0].strip()
+    saved = Path(path)
+    try:
+        assert saved.read_text(encoding="utf-8") == error
+    finally:
+        saved.unlink(missing_ok=True)

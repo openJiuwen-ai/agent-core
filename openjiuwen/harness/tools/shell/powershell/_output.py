@@ -29,22 +29,26 @@ def truncate_output(text: str, max_chars: int, *, head_ratio: float = 0.8) -> st
 _OUTPUT_DIR: Path = Path(tempfile.gettempdir()) / "openjiuwen_powershell_outputs"
 
 
-def persist_large_output(stdout: str, stderr: str) -> tuple[str, int]:
-    """Write raw command output to a temp file for later retrieval."""
-    combined = stdout
-    if stderr:
-        combined += f"\n--- stderr ---\n{stderr}"
-
+def _persist_output_text(combined: str, prefix: str) -> tuple[str, int]:
+    """Persist exactly *combined* so preview and file share the same order."""
     content_bytes = combined.encode("utf-8", errors="replace")
     digest = hashlib.sha256(content_bytes).hexdigest()[:12]
 
     _OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    path = _OUTPUT_DIR / f"powershell_{digest}.txt"
+    path = _OUTPUT_DIR / f"{prefix}_{digest}.txt"
 
     if not path.exists():
         path.write_bytes(content_bytes)
 
     return str(path), len(content_bytes)
+
+
+def persist_large_output(stdout: str, stderr: str) -> tuple[str, int]:
+    """Write raw command output to a temp file for later retrieval."""
+    combined = stdout
+    if stderr:
+        combined += f"\n--- stderr ---\n{stderr}"
+    return _persist_output_text(combined, "powershell")
 
 
 # ── model-facing result rendering ────────────────────────────
@@ -145,7 +149,7 @@ def render_tool_content(
         merged = _merge(output.stderr, output.stdout)
         processed = merged
         if output.max_output_chars > 0 and len(merged) > output.max_output_chars:
-            path, size = persist_large_output(output.stdout, output.stderr)
+            path, size = _persist_output_text(merged, "powershell")
             preview, has_more = _generate_preview(processed, _PREVIEW_SIZE_BYTES)
             processed = _build_persisted_message(path, size, preview, has_more)
         parts = [f"Exit code {output.exit_code}", processed]

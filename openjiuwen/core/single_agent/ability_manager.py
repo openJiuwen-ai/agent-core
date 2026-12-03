@@ -5,11 +5,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
+import tempfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import List, Any, Union, Optional, Tuple, Dict, Iterable, ClassVar
 
 import anyio
@@ -68,6 +71,7 @@ _ABILITY_OWNER_TAG_PREFIX = "ability-owner:"
 # omitted-count marker; the tool layer is responsible for persisting the full
 # text (e.g. shell's ``<persisted-output>``). 0 disables the cap.
 _DEFAULT_TOOL_MESSAGE_MAX_CHARS = 60_000
+_TOOL_MESSAGE_PERSIST_DIR = Path(tempfile.gettempdir()) / "openjiuwen_tool_messages"
 
 
 def _tool_message_max_chars() -> int:
@@ -81,13 +85,29 @@ def _tool_message_max_chars() -> int:
     return max(0, value)
 
 
+def _persist_tool_message_text(text: str) -> str | None:
+    """Persist the full text so a clipped middle stays recoverable."""
+    try:
+        content = text.encode("utf-8", errors="replace")
+        digest = hashlib.sha256(content).hexdigest()[:12]
+        _TOOL_MESSAGE_PERSIST_DIR.mkdir(parents=True, exist_ok=True)
+        path = _TOOL_MESSAGE_PERSIST_DIR / f"tool_message_{digest}.txt"
+        if not path.exists():
+            path.write_bytes(content)
+        return str(path)
+    except OSError:
+        return None
+
+
 def _clip_tool_message_text(text: str) -> str:
     limit = _tool_message_max_chars()
     if limit <= 0 or len(text) <= limit:
         return text
+    persisted = _persist_tool_message_text(text)
+    saved = f"; full output saved to: {persisted}" if persisted else ""
     marker = (
         f"\n...[truncated {len(text) - limit} chars; "
-        f"original {text.count(chr(10))} lines]...\n"
+        f"original {text.count(chr(10))} lines{saved}]...\n"
     )
     budget = limit - len(marker)
     if budget <= 0:
@@ -656,7 +676,7 @@ class AbilityManager:
             msg=message,
             error_msg=message,
             tool_message=ToolMessage(
-                content=message,
+                content=_clip_tool_message_text(message),
                 tool_call_id=tool_call.id,
             ),
         )
@@ -1686,7 +1706,7 @@ class AbilityManager:
 
                 if tool_message is None:
                     tool_message = ToolMessage(
-                        content=error_msg,
+                        content=_clip_tool_message_text(error_msg),
                         tool_call_id=tool_calls[i].id
                     )
 
@@ -1709,7 +1729,7 @@ class AbilityManager:
 
                 if tool_msg is None:
                     tool_msg = ToolMessage(
-                        content=str(force_finish_result),
+                        content=_clip_tool_message_text(str(force_finish_result)),
                         tool_call_id=tool_calls[i].id,
                     )
 
@@ -1721,7 +1741,7 @@ class AbilityManager:
                 force_finish_result = ff.result if ff is not None else result
                 force_finish_requests[i] = force_finish_result
                 tool_msg = ToolMessage(
-                    content=str(force_finish_result),
+                    content=_clip_tool_message_text(str(force_finish_result)),
                     tool_call_id=tool_calls[i].id,
                 )
                 tool_result = force_finish_result
@@ -2030,7 +2050,10 @@ class AbilityManager:
             return workflow_output, None
 
         result = workflow_output.result if isinstance(workflow_output, WorkflowOutput) else workflow_output
-        return result, ToolMessage(content=str(result), tool_call_id=tool_call.id)
+        return result, ToolMessage(
+            content=_clip_tool_message_text(str(result)),
+            tool_call_id=tool_call.id,
+        )
 
     async def _execute_single_tool_call(self, tool_call: ToolCall, session: Session,
                                         tag=None) -> Tuple[Any, ToolMessage]:

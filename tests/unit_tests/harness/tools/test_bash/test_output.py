@@ -1,6 +1,8 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+from pathlib import Path
+
 from openjiuwen.harness.tools.shell.bash._output import (
     CommandOutput,
     render_tool_content,
@@ -85,3 +87,21 @@ class TestRenderToolContentErrorPath:
         content, is_error = render_tool_content(output, True)
         assert is_error is True
         assert content == "Exit code 1\nboom"
+
+
+def test_error_persisted_file_matches_preview_order() -> None:
+    output = CommandOutput(
+        stdout="STDOUT-END",
+        stderr="STDERR-START",
+        exit_code=1,
+        max_output_chars=10,
+    )
+    content, _ = render_tool_content(output, True)
+    path = content.split("Full output saved to: ", 1)[1].split("\n", 1)[0].strip()
+    saved = Path(path)
+    try:
+        text = saved.read_text(encoding="utf-8")
+        assert text.startswith("STDERR-START")
+        assert "STDOUT-END" in text
+    finally:
+        saved.unlink(missing_ok=True)
