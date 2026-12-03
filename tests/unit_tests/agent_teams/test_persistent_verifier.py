@@ -7,11 +7,15 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from openjiuwen.agent_teams.agent.scheduling.persistent_verifier import (
     CandidateArtifact,
     DeterministicCandidateArbitrator,
     PersistentVerifierLoop,
 )
+
+pytestmark = pytest.mark.level0
 
 
 def test_persistent_multi_round_peer_rejection_then_pass() -> None:

@@ -26,11 +26,10 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import logging
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Literal, Sequence
 
-logger = logging.getLogger(__name__)
+from openjiuwen.core.common.logging import team_logger
 
 CheckStatus = Literal["pass", "fail", "unknown"]
 DecisionVerdict = Literal["pass", "reject_rework", "escalate_exhausted"]
@@ -374,13 +373,13 @@ class PersistentVerifierLoop:
         )
 
         evaluated: list[CandidateArtifact] = []
-        for idx, (item, res) in enumerate(zip(submissions, raw_results), start=1):
+        for idx, (item, res) in enumerate(zip(submissions, raw_results, strict=True), start=1):
             if isinstance(res, CandidateArtifact):
                 evaluated.append(res)
             elif isinstance(res, BaseException):
                 if isinstance(res, asyncio.CancelledError):
                     raise res
-                logger.warning(
+                team_logger.warning(
                     "PersistentVerifierLoop verifier_fn failed on submission %d: %s",
                     idx,
                     res,
