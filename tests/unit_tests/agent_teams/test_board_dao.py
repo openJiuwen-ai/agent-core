@@ -20,6 +20,8 @@ from openjiuwen.agent_teams.tools.database.board_dao import (
     extract_ref_seqs,
 )
 
+pytestmark = pytest.mark.level0
+
 
 def test_extract_ref_seqs_edge_cases() -> None:
     assert extract_ref_seqs("") == ()

@@ -23,7 +23,6 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
-import logging
 import os
 import re
 import threading
@@ -33,7 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
-logger = logging.getLogger(__name__)
+from openjiuwen.core.common.logging import team_logger
 
 _REF_SEQ_RE = re.compile(r"(?<![A-Za-z0-9_])#(\d+)\b")
 _NON_FSYNCABLE_ERRNOS = frozenset(e for e in (errno.EINVAL, getattr(errno, "EOPNOTSUPP", errno.EINVAL), errno.EBADF))
@@ -189,7 +188,8 @@ class BoardDao:
 
     def _hydrate_from_jsonl(self) -> None:
         """Hydrate messages from JSONL, tolerating a truncated trailing line."""
-        assert self._jsonl_path is not None
+        if self._jsonl_path is None:
+            return
         loaded: list[BoardMessage] = []
         skipped = 0
         raw_lines = self._jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -200,13 +200,13 @@ class BoardDao:
             try:
                 data = json.loads(line)
                 if not isinstance(data, dict):
-                    raise ValueError("JSONL entry is not an object")
+                    raise TypeError("JSONL entry is not an object")
                 msg = BoardMessage.from_dict(data)
                 if msg.team_id == self.team_id:
                     loaded.append(msg)
-            except Exception as exc:
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
                 skipped += 1
-                logger.warning(
+                team_logger.warning(
                     "BoardDao(%s) skipped corrupt JSONL line %d: %s",
                     self.team_id,
                     idx + 1,
@@ -278,7 +278,7 @@ class BoardDao:
             try:
                 os.fsync(fh.fileno())
             except OSError as exc:
-                logger.error(
+                team_logger.error(
                     "BoardDao(%s) fsync failed for seq=%d: %s",
                     self.team_id,
                     msg.seq,
