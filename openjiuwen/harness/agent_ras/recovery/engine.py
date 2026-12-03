@@ -437,6 +437,19 @@ class RecoveryExecutor:
             await inject_steering(ctx, plan.steering_text)
 
         if plan.terminate_message and self._allowed(RecoveryAction.TERMINATE):
+            # 终止只经 session.write_stream 下发，不落日志；补一条带检测器上下文的
+            # warning，避免现场只能靠上层 error 日志反推熔断原因。
+            evidence = anomaly.evidence or {}
+            logger.warning(
+                "[RecoveryExecutor] terminate kind=%s severity=%s detector=%s "
+                "tool=%s count=%s msg=%s",
+                anomaly.kind.value,
+                anomaly.severity.value,
+                evidence.get("detector_kind", ""),
+                evidence.get("tool_name", ""),
+                evidence.get("count", ""),
+                plan.terminate_message,
+            )
             await terminate(
                 ctx,
                 plan.terminate_message,
