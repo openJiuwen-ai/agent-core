@@ -42,6 +42,7 @@ from openjiuwen.extensions.observability.otlp_codec import encode_span_to_otlp_j
 # Cleanup runs at most every N export cycles to keep latency low.
 _CLEANUP_INTERVAL = 64
 _SECONDS_PER_DAY = 86400
+_DEFAULT_MAX_TOTAL_BYTES = 512 * 1024 * 1024
 
 
 def _encode_span_line(span: ReadableSpan) -> str:
@@ -57,13 +58,20 @@ class TraceFileExporter(SpanExporter):
     per-trace file separation is needed.
     """
 
-    def __init__(self, root_dir: str = "./traces", retention_days: int = 7) -> None:
+    def __init__(
+        self,
+        root_dir: str = "./traces",
+        retention_days: int = 7,
+        max_total_bytes: int = _DEFAULT_MAX_TOTAL_BYTES,
+    ) -> None:
         self.root_dir = root_dir
         self.retention_days = max(0, int(retention_days))
+        self.max_total_bytes = int(max_total_bytes)
         # Serialize appends: BatchSpanProcessor may call export() from its
         # worker thread while shutdown runs on the main thread.
         self._lock = threading.Lock()
         self._write_count = 0
+        self._budget_warned_file: str | None = None
         try:
             os.makedirs(self.root_dir, exist_ok=True)
         except Exception as exc:
@@ -84,12 +92,23 @@ class TraceFileExporter(SpanExporter):
 
         if lines:
             file_path = os.path.join(self.root_dir, f"traces-{time.strftime('%Y-%m-%d')}.jsonl")
+            incoming_bytes = sum(len(line.encode("utf-8")) + 1 for line in lines)
             try:
                 with self._lock:
-                    with open(file_path, "a", encoding="utf-8") as f:
-                        for line in lines:
-                            f.write(line)
-                            f.write("\n")
+                    if not self._enforce_disk_budget(active_file=file_path, incoming_bytes=incoming_bytes):
+                        if self._budget_warned_file != file_path:
+                            self._budget_warned_file = file_path
+                            team_logger.warning(
+                                "file_exporter: skip append to {} because max_total_bytes={} is exceeded",
+                                file_path,
+                                self.max_total_bytes,
+                            )
+                    else:
+                        self._budget_warned_file = None
+                        with open(file_path, "a", encoding="utf-8") as f:
+                            for line in lines:
+                                f.write(line)
+                                f.write("\n")
             except OSError as exc:
                 team_logger.warning("file_exporter: append failed to {} - {}", file_path, exc)
 
@@ -117,8 +136,60 @@ class TraceFileExporter(SpanExporter):
         except Exception as exc:
             team_logger.warning("file_exporter: cleanup failed - {}", exc)
 
+    def _list_jsonl_stats(self) -> list[tuple[str, float, int]]:
+        """List ``*.jsonl`` files sorted oldest-first by ``(mtime, path)``."""
+        try:
+            entries = os.listdir(self.root_dir)
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            team_logger.warning("file_exporter: cannot list {} - {}", self.root_dir, exc)
+            return []
+
+        records: list[tuple[str, float, int]] = []
+        for entry in entries:
+            if not entry.endswith(".jsonl"):
+                continue
+            file_path = os.path.join(self.root_dir, entry)
+            try:
+                stat_result = os.stat(file_path)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                team_logger.warning("file_exporter: cannot stat {} - {}", file_path, exc)
+                continue
+            if os.path.isfile(file_path):
+                records.append((file_path, stat_result.st_mtime, stat_result.st_size))
+        records.sort(key=lambda item: (item[1], item[0]))
+        return records
+
+    def _enforce_disk_budget(self, active_file: str | None = None, incoming_bytes: int = 0) -> bool:
+        """Prune oldest historical trace files until total size fits ``max_total_bytes``."""
+        if self.max_total_bytes <= 0:
+            return True
+        records = self._list_jsonl_stats()
+        total_bytes = sum(item[2] for item in records)
+        if total_bytes + incoming_bytes <= self.max_total_bytes:
+            return True
+
+        protected_path = active_file or os.path.join(self.root_dir, f"traces-{time.strftime('%Y-%m-%d')}.jsonl")
+        protected_abs = os.path.abspath(protected_path)
+        for file_path, _mtime, size in records:
+            if os.path.abspath(file_path) == protected_abs:
+                continue
+            try:
+                os.remove(file_path)
+                total_bytes -= size
+            except FileNotFoundError:
+                total_bytes -= size
+            except OSError as exc:
+                team_logger.warning("file_exporter: cannot prune {} - {}", file_path, exc)
+            if total_bytes + incoming_bytes <= self.max_total_bytes:
+                return True
+        return total_bytes + incoming_bytes <= self.max_total_bytes
+
     def _cleanup_old_files(self) -> None:
-        """Delete trace files whose mtime predates the retention cutoff.
+        """Delete expired trace files and enforce ``max_total_bytes`` budget.
 
         ``FileNotFoundError`` is silently ignored in both the listdir and
         per-file steps (the dir may not exist yet; a file may have been
@@ -126,28 +197,19 @@ class TraceFileExporter(SpanExporter):
         other OSError is logged once and skipped so a single bad file
         can't abort the whole sweep.
         """
-        if self.retention_days <= 0:
+        if self.retention_days <= 0 and self.max_total_bytes <= 0:
             return
-        try:
-            entries = os.listdir(self.root_dir)
-        except FileNotFoundError:
-            return
-        except OSError as exc:
-            team_logger.warning("file_exporter: cannot list {} - {}", self.root_dir, exc)
-            return
-
-        cutoff = time.time() - self.retention_days * _SECONDS_PER_DAY
-        for entry in entries:
-            if not entry.endswith(".jsonl"):
-                continue
-            file_path = os.path.join(self.root_dir, entry)
-            if not os.path.isfile(file_path):
-                continue
-            try:
-                if os.path.getmtime(file_path) < cutoff:
-                    os.remove(file_path)
-            except FileNotFoundError:
-                # removed by another process between listdir and now
-                continue
-            except OSError as exc:
-                team_logger.warning("file_exporter: cannot prune {} - {}", file_path, exc)
+        with self._lock:
+            if self.retention_days > 0:
+                cutoff = time.time() - self.retention_days * _SECONDS_PER_DAY
+                for file_path, mtime, _size in self._list_jsonl_stats():
+                    if mtime >= cutoff:
+                        continue
+                    try:
+                        os.remove(file_path)
+                    except FileNotFoundError:
+                        # removed by another process between listdir and now
+                        continue
+                    except OSError as exc:
+                        team_logger.warning("file_exporter: cannot prune {} - {}", file_path, exc)
+            self._enforce_disk_budget()

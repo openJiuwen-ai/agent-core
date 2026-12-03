@@ -1727,3 +1727,73 @@ class TestStreamMissingFinishReasonNormalization:
         acc = await _accumulate(chunks)
         assert acc.finish_reason == "null"
         assert acc.metadata.get("finish_reason_detail") is None
+
+
+class TestMemoryErrorAndSensitiveErrorLogging:
+
+    @pytest.mark.asyncio
+    async def test_stream_memory_error_respects_sensitive_and_preserves_type(self):
+        from openjiuwen.core.common.logging import llm_logger
+
+        client = _make_client()
+        sdk_client = _mock_sdk_client(MemoryError(), MemoryError())
+        tools = [{"type": "function", "function": {"name": "search", "parameters": {}}}]
+
+        with (
+            patch.object(client, "_create_async_openai_client", return_value=sdk_client),
+            patch(
+                "openjiuwen.core.common.security.user_config.UserConfig.is_sensitive",
+                return_value=True,
+            ),
+            patch.object(llm_logger, "error") as mock_error,
+        ):
+            with pytest.raises(BaseError) as stream_exc_info:
+                _ = [chunk async for chunk in client.stream("secret prompt", tools=tools)]
+            mock_error.assert_called_once()
+            assert "messages" not in mock_error.call_args.kwargs
+            assert "tools" not in mock_error.call_args.kwargs
+
+            mock_error.reset_mock()
+            with pytest.raises(BaseError) as invoke_exc_info:
+                await client.invoke("secret prompt", tools=tools)
+            mock_error.assert_called_once()
+            assert "messages" not in mock_error.call_args.kwargs
+            assert "tools" not in mock_error.call_args.kwargs
+
+        for exc_info in (stream_exc_info, invoke_exc_info):
+            assert "MemoryError" in str(exc_info.value)
+            assert isinstance(exc_info.value.__cause__, MemoryError)
+
+    @pytest.mark.asyncio
+    async def test_stream_build_request_params_memory_error_no_unbound_local(self):
+        client = _make_client()
+
+        with patch.object(client, "_build_request_params", side_effect=MemoryError()):
+            with pytest.raises(BaseError) as stream_exc_info:
+                _ = [chunk async for chunk in client.stream("hello")]
+            with pytest.raises(BaseError) as invoke_exc_info:
+                await client.invoke("hello")
+
+        assert "MemoryError" in str(stream_exc_info.value)
+        assert isinstance(stream_exc_info.value.__cause__, MemoryError)
+        assert "MemoryError" in str(invoke_exc_info.value)
+        assert isinstance(invoke_exc_info.value.__cause__, MemoryError)
+
+    @pytest.mark.asyncio
+    async def test_stream_logger_oom_does_not_mask_primary_error(self):
+        client = _make_client()
+        sdk_client = _mock_sdk_client(MemoryError())
+
+        with (
+            patch.object(client, "_create_async_openai_client", return_value=sdk_client),
+            patch(
+                "openjiuwen.core.foundation.llm.model_clients.openai_model_client.llm_logger.error",
+                side_effect=[MemoryError(), None],
+            ) as mock_error,
+        ):
+            with pytest.raises(BaseError) as exc_info:
+                _ = [chunk async for chunk in client.stream("hello")]
+
+        assert "MemoryError" in str(exc_info.value)
+        assert isinstance(exc_info.value.__cause__, MemoryError)
+        assert mock_error.call_count == 2
