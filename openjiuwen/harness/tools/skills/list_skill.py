@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional
 
 from openjiuwen.core.foundation.llm.model import Model
@@ -16,6 +15,11 @@ from openjiuwen.harness.prompts.sections.skills import (
 )
 from openjiuwen.harness.prompts.tools import build_tool_card
 from openjiuwen.harness.tools.base_tool import ToolOutput
+from openjiuwen.harness.tools.skills.skill_paths import (
+    build_skill_file_path,
+    is_remote_skill,
+    skill_directory_str,
+)
 
 
 class ListSkillTool(Tool):
@@ -105,7 +109,10 @@ class ListSkillTool(Tool):
         results: List[Dict[str, Any]] = []
         for skill in skills:
             skill_dict = skill.asdict(include_directory=True)
-            skill_dict["skill_md_path"] = str(Path(skill.directory) / "SKILL.md")
+            skill_dict["skill_md_path"] = build_skill_file_path(skill, "SKILL.md")
+            if is_remote_skill(skill):
+                # Remote paths are POSIX strings on every host OS (see skill_paths).
+                skill_dict["directory"] = skill_directory_str(skill)
             results.append(skill_dict)
         return results
 
