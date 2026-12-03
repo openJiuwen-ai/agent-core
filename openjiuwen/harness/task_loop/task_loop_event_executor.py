@@ -11,6 +11,7 @@ import asyncio
 
 from typing import (
     Any,
+    AsyncGenerator,
     AsyncIterator,
     Callable,
     Dict,
@@ -36,12 +37,15 @@ from openjiuwen.core.controller.schema.event import (
     EventType,
     InputEvent,
 )
+from openjiuwen.core.controller.schema.task import TaskStatus
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     AgentCallbackEvent,
     TaskIterationInputs,
 )
+
+from openjiuwen.core.sys_operation.execution_runtime import ExecutionScopeExpired, runtime as execution_runtime
 
 if TYPE_CHECKING:
     from openjiuwen.harness.deep_agent import (
@@ -75,6 +79,7 @@ class TaskLoopEventExecutor(TaskExecutor):
         """Restore the trusted MoA work binding across the scheduler boundary."""
         tasks = await self._task_manager.get_task(task_filter=self._make_filter(task_id))
         metadata = (tasks[0].metadata or {}) if tasks else {}
+        required = metadata.get("_execution_bound") is True
         identity = metadata.get("_moa_work_binding")
         owner = getattr(self._deep_agent, "_moa_scope_owner", None)
         tokens = None
@@ -92,8 +97,26 @@ class TaskLoopEventExecutor(TaskExecutor):
                 return
             tokens = owner.activate(identity, internal=metadata.get("_moa_input_origin") == "internal")
         try:
-            async for chunk in self._execute_bound_ability(task_id, session, tasks):
+            ability = self._execute_bound_ability(task_id, session, tasks)
+            while True:
+                try:
+                    with execution_runtime.task_scope(task_id, session, required=required):
+                        chunk = await anext(ability)
+                        terminal = required and chunk.last_chunk
+                        if terminal:
+                            await ability.aclose()
+                except StopAsyncIteration:
+                    break
+                except ExecutionScopeExpired:
+                    await self._task_manager.update_task_status(task_id, TaskStatus.CANCELED)
+                    handler = self._deep_agent.event_handler
+                    if handler is not None:
+                        await handler.on_abort(task_id=task_id)
+                    return
+                # The consumer can close this generator from another task.
                 yield chunk
+                if terminal:
+                    return
         finally:
             if tokens is not None:
                 owner.reset(tokens)
@@ -103,7 +126,7 @@ class TaskLoopEventExecutor(TaskExecutor):
         task_id: str,
         session: Session,
         tasks: list,
-    ) -> AsyncIterator[ControllerOutputChunk]:
+    ) -> AsyncGenerator[ControllerOutputChunk, None]:
         """Execute a task via the inner ReActAgent.
 
         Args:

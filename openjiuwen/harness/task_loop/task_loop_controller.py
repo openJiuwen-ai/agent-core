@@ -14,6 +14,7 @@ from openjiuwen.core.common.run_context import RunContext
 from openjiuwen.core.controller.base import Controller
 from openjiuwen.core.controller.schema.event import InputEvent
 from openjiuwen.core.session.agent import Session
+from openjiuwen.core.sys_operation.execution_runtime import runtime as execution_runtime
 from openjiuwen.harness.task_loop.loop_queues import (
     LoopQueues,
 )
@@ -102,6 +103,8 @@ class TaskLoopController(Controller):
             event.metadata["run_context"] = run_context
         if task_id is not None:
             event.metadata["task_id"] = task_id
+            if execution_runtime.task_is_bound(task_id):
+                event.metadata["_execution_bound"] = True
         if turn_number is not None:
             event.metadata["_turn_number"] = turn_number
         if resume_continuation:

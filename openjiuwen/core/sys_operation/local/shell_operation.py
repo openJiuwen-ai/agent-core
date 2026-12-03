@@ -14,6 +14,7 @@ from typing import Optional, Dict, Any, AsyncIterator, Callable, List, Literal, 
 import pathlib
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import LogEventType, sys_operation_logger
+from openjiuwen.core.sys_operation.execution_io import start_shell_process
 from openjiuwen.core.sys_operation.local.utils import OperationUtils, StreamEvent, StreamEventType
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.sys_operation.result.base_result import build_operation_error_result
@@ -413,14 +414,10 @@ class ShellOperation(BaseShellOperation):
                 # Detach only the command's tty, then exec in the anchored group.
                 args = wrap_posix_command(["/bin/sh", "-c", args] if use_shell else args)
                 use_shell = False
-            if use_shell:
-                creation = asyncio.create_task(asyncio.create_subprocess_shell(
-                    args, cwd=str(cwd), env=env, stdin=stdin, stdout=stdout, stderr=stderr, **subprocess_kw,
-                ))
-            else:
-                creation = asyncio.create_task(asyncio.create_subprocess_exec(
-                    *args, cwd=str(cwd), env=env, stdin=stdin, stdout=stdout, stderr=stderr, **subprocess_kw,
-                ))
+            creation = start_shell_process(
+                args, shell=use_shell, capture=not background, cwd=str(cwd), env=env,
+                stdin=stdin, stdout=stdout, stderr=stderr, **subprocess_kw,
+            )
             # Cancellation must not lose a newly created process before it can
             # be assigned to its owner (especially a suspended Windows process).
             process = await asyncio.shield(creation)
