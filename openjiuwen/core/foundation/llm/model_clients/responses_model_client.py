@@ -3,6 +3,8 @@
 
 """Model client for the OpenAI Responses API (``api_mode="responses"``) with an API key."""
 
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, AsyncIterator, Iterable, List, Mapping, Optional, Tuple, Union
 
 from openjiuwen.core.common.exception.codes import StatusCode
@@ -37,12 +39,43 @@ from openjiuwen.core.runner.callback import trigger
 from openjiuwen.core.runner.callback.events import LLMCallEvents
 
 
+@dataclass(frozen=True)
+class ResponsesRequestDefaults:
+    """What a Responses client sends for the request-body settings a call leaves out.
+
+    A call overrides the first three with keyword arguments of the same name.
+
+    Attributes:
+        send_sampling_params: Send temperature and top_p.
+        send_max_output_tokens: Send ``max_output_tokens``.
+        include_reasoning_encrypted_content: Ask for encrypted reasoning, which later turns can send back.
+        reasoning: Reasoning to send when neither the call nor the model config sets it. Held as a
+            read-only copy, since one defaults object serves every client of its class.
+        drop_top_p_for_openai_com: When ``api_base`` contains ``openai.com`` and both temperature
+            and top_p are set, send only temperature.
+    """
+
+    send_sampling_params: bool = True
+    send_max_output_tokens: bool = True
+    include_reasoning_encrypted_content: bool = False
+    reasoning: Optional[Mapping[str, Any]] = None
+    drop_top_p_for_openai_com: bool = True
+
+    def __post_init__(self):
+        if self.reasoning is not None:
+            object.__setattr__(self, "reasoning", MappingProxyType(dict(self.reasoning)))
+
+
 class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
     """Client for the OpenAI Responses API: ``POST {api_base}/responses`` with an API key.
 
     :class:`Model` and ``create_model_client`` use it for ``client_provider="OpenAI"``
     (and the provider names that map to it) with ``api_mode="responses"``. Chat
     Completions stays with :class:`OpenAIModelClient`.
+
+    The ChatGPT-login client, :class:`OpenAIAccountModelClient`, subclasses it: it
+    overrides ``_request_defaults``, ``_access_token``, ``_forward_session_headers``
+    and the two send methods, ``_create_response`` and ``_stream_response``.
     """
     # Chosen by create_model_client from api_mode, never registered by provider name.
     __client_name__ = None
@@ -50,6 +83,11 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
     # Process-wide cache of long-lived httpx clients, borrowed by each per-call
     # transport and keyed by ``connection_key``, with one client per event loop.
     _responses_client_cache: SharedResponsesClients = SharedResponsesClients()
+
+    # Log messages; a subclass for another backend names that backend.
+    _response_received_log = "Responses API response received."
+    _call_error_log = "Responses API call error."
+    _parser_error_log = "OpenAI Responses output parser error."
 
     def __init__(self, model_config: ModelRequestConfig, model_client_config: ModelClientConfig):
         super().__init__(model_config, model_client_config)
@@ -78,7 +116,9 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
 
         The request body takes its reasoning rules from ``api_mode``: without it they would be
         Chat Completions'. A config that leaves it unset is used on a copy with
-        ``api_mode="responses"``; any other value is refused.
+        ``api_mode="responses"``; any other value is refused. ``OpenAIAccountModelClient``
+        overrides this method and leaves ``api_mode`` alone, as before: its provider or auth
+        mode already selects the Responses rules.
         """
         super()._validate_config()
         api_mode = getattr(self.model_client_config, "api_mode", None)
@@ -149,7 +189,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
         kv_cache = getattr(getattr(self.model_client_config, "extensions", None), "kv_cache", None)
         if getattr(kv_cache, "mode", None) == "affinity" and not self._affinity_warning_logged:
             self._affinity_warning_logged = True
-            llm_logger.warning(
+            self._logger().warning(
                 "KV-cache affinity is off: the affinity gateway supports Chat Completions only, "
                 "not the Responses API."
             )
@@ -172,8 +212,9 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
         if not final_model:
             raise build_error(StatusCode.MODEL_CONFIG_ERROR, error_msg="The model cannot be empty.")
 
-        send_sampling_params = bool(kwargs.pop("send_sampling_params", True))
-        send_max_output_tokens = bool(kwargs.pop("send_max_output_tokens", True))
+        defaults = self._request_defaults()
+        send_sampling_params = bool(kwargs.pop("send_sampling_params", defaults.send_sampling_params))
+        send_max_output_tokens = bool(kwargs.pop("send_max_output_tokens", defaults.send_max_output_tokens))
 
         final_temperature = (
             (temperature if temperature is not None else self.model_config.temperature)
@@ -187,7 +228,12 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
         )
         # For api.openai.com keep only one of temperature/top_p, and temperature wins.
         api_base = (self.model_client_config.api_base or "").lower()
-        if "openai.com" in api_base and final_temperature is not None and final_top_p is not None:
+        if (
+            defaults.drop_top_p_for_openai_com
+            and "openai.com" in api_base
+            and final_temperature is not None
+            and final_top_p is not None
+        ):
             final_top_p = None
         configured_max_tokens = max_tokens if max_tokens is not None else self.model_config.max_tokens
         final_stop = stop if stop is not None else self.model_config.stop
@@ -199,7 +245,9 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
         extra_body = kwargs.pop("extra_body", None)
         tool_choice = kwargs.pop("tool_choice", "auto")
         parallel_tool_calls = kwargs.pop("parallel_tool_calls", True)
-        include_reasoning = kwargs.pop("include_reasoning_encrypted_content", False)
+        include_reasoning = kwargs.pop(
+            "include_reasoning_encrypted_content", defaults.include_reasoning_encrypted_content
+        )
 
         request_extra = self.model_config.model_dump(
             exclude={
@@ -226,6 +274,18 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             ),
         )
         reasoning = reasoning_params.get("reasoning")
+        if (
+            "reasoning" not in reasoning_params
+            and defaults.reasoning is not None
+            and explicit_reasoning is UNSET_REASONING
+            and getattr(self.model_config, "reasoning", None) is None
+        ):
+            # Neither the call nor the model config sets reasoning: send this backend's default.
+            reasoning = dict(defaults.reasoning)
+        # Body fields from the reasoning plan first; the model config and then the call override them.
+        resolved_extra_body = dict(reasoning_params.get("extra_body") or {})
+        resolved_extra_body.update(request_extra)
+        resolved_extra_body.update(extra_body or {})
 
         return build_request_body(
             model=final_model,
@@ -239,7 +299,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             include_reasoning_encrypted_content=include_reasoning,
             tool_choice=tool_choice,
             parallel_tool_calls=parallel_tool_calls,
-            extra_body={**request_extra, **(extra_body or {})} or None,
+            extra_body=resolved_extra_body or None,
         )
 
     def _make_responses_transport(self, *, timeout: Optional[float]) -> OpenAIAccountResponsesTransport:
@@ -268,22 +328,90 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             shared_client_key=self._client_cache_key() if use_shared else None,
         )
 
-    def _responses_access_token(self) -> Optional[str]:
-        """Bearer token for Responses requests; None sends no ``Authorization`` header, as Chat mode does."""
+    def _request_defaults(self) -> ResponsesRequestDefaults:
+        """Request-body settings for a call that leaves them out (see :class:`ResponsesRequestDefaults`)."""
+        return ResponsesRequestDefaults()
+
+    async def _access_token(self, force_refresh: bool = False) -> Optional[str]:
+        """Bearer token for Responses requests; None sends no ``Authorization`` header, as Chat mode does.
+
+        An API key cannot be refreshed, so ``force_refresh`` changes nothing here.
+        """
         if should_omit_authorization(self.model_client_config):
             return None
         return self.model_client_config.api_key
 
-    def _sends_responses_session_headers(self) -> bool:
+    def _forward_session_headers(self) -> bool:
         """Whether ``session_id`` / ``x-client-request-id`` headers go out: only to OpenAI's own API hosts."""
         return is_openai_api_host(self.model_client_config.api_base)
+
+    @staticmethod
+    def _logger():
+        """The logger for this client's call logs: ``llm_logger``, looked up in the client's own module."""
+        return llm_logger
+
+    @staticmethod
+    def _wrap_model_error(error: Exception, operation: str) -> Exception:
+        """The error raised to the caller when an ``invoke`` or ``stream`` call fails."""
+        return build_error(
+            StatusCode.MODEL_CALL_FAILED,
+            error_msg=f"Responses API {operation} error: {format_provider_exception(error)}",
+        )
+
+    async def _create_response(
+            self,
+            *,
+            body: dict[str, Any],
+            timeout: Optional[float],
+            session_id: Optional[str],
+            extra_headers: dict[str, str],
+    ) -> AssistantMessage:
+        """Send the request body and read the whole reply."""
+        transport = self._make_responses_transport(timeout=timeout)
+        try:
+            return await transport.create_response(
+                body=body,
+                access_token=await self._access_token(),
+                model_name=str(body.get("model") or ""),
+                session_id=session_id,
+                extra_headers=extra_headers,
+            )
+        finally:
+            # Closes only a client the transport owns (fallback path); a
+            # borrowed shared client stays open.
+            await transport.aclose()
+
+    async def _stream_response(
+            self,
+            *,
+            body: dict[str, Any],
+            timeout: Optional[float],
+            session_id: Optional[str],
+            extra_headers: dict[str, str],
+    ) -> AsyncIterator[AssistantMessageChunk]:
+        """Send the request body and yield the reply's chunks as they arrive."""
+        transport = self._make_responses_transport(timeout=timeout)
+        try:
+            async with closing_quietly(transport.stream_response(
+                body=body,
+                access_token=await self._access_token(),
+                model_name=str(body.get("model") or ""),
+                session_id=session_id,
+                extra_headers=extra_headers,
+            )) as chunks:
+                async for chunk in chunks:
+                    yield chunk
+        finally:
+            # Closes only a client the transport owns (fallback path); a
+            # borrowed shared client stays open.
+            await transport.aclose()
 
     async def _parse_responses_content(self, content: str, output_parser: BaseOutputParser) -> Any:
         try:
             return await output_parser.parse(content)
         except Exception as exc:
-            llm_logger.warning(
-                "OpenAI Responses output parser error.",
+            self._logger().warning(
+                self._parser_error_log,
                 event_type=LogEventType.LLM_CALL_ERROR,
                 model_name=self.model_config.model_name,
                 model_provider=self.model_client_config.client_provider,
@@ -312,7 +440,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             timeout: Optional[float] = None,
             **kwargs
     ) -> AssistantMessage:
-        """Invoke the OpenAI Responses endpoint with an api_key bearer token."""
+        """Call the Responses endpoint and return the whole reply."""
         tracer_record_data = kwargs.pop("tracer_record_data", None)
         request_custom_headers = kwargs.pop("custom_headers", None)
         session_id = kwargs.pop("session_id", None)
@@ -344,32 +472,21 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             is_stream=False,
         )
 
-        transport = None
         try:
             # Inside the try: unusable custom_headers fail the call like any other request error.
             request_headers = self._build_request_headers(self._base_headers, request_custom_headers)
-            transport = self._make_responses_transport(timeout=timeout)
-            response = await transport.create_response(
+            response = await self._create_response(
                 body=body,
-                access_token=self._responses_access_token(),
-                model_name=str(body.get("model") or ""),
-                session_id=session_id if self._sends_responses_session_headers() else None,
+                timeout=timeout,
+                session_id=session_id if self._forward_session_headers() else None,
                 extra_headers=request_headers,
             )
         except Exception as exc:
             await self._emit_responses_error(body, messages, tools, exc, is_stream=False)
-            raise build_error(
-                StatusCode.MODEL_CALL_FAILED,
-                error_msg=f"Responses API invoke error: {format_provider_exception(exc)}",
-            ) from exc
-        finally:
-            # Closes only a client the transport owns (fallback path); a
-            # borrowed shared client stays open.
-            if transport is not None:
-                await transport.aclose()
+            raise self._wrap_model_error(exc, "invoke") from exc
 
-        llm_logger.info(
-            "Responses API response received.",
+        self._logger().info(
+            self._response_received_log,
             event_type=LogEventType.LLM_CALL_END,
             model_name=body.get("model"),
             model_provider=self.model_client_config.client_provider,
@@ -396,6 +513,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             reasoning_content=response.reasoning_content,
             usage=response.usage_metadata,
             tool_calls=response.tool_calls,
+            is_stream=False,
         )
         return response
 
@@ -413,7 +531,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             timeout: Optional[float] = None,
             **kwargs
     ) -> AsyncIterator[AssistantMessageChunk]:
-        """Stream from the OpenAI Responses endpoint with an api_key bearer token."""
+        """Call the Responses endpoint and yield the reply as it streams."""
         tracer_record_data = kwargs.pop("tracer_record_data", None)
         request_custom_headers = kwargs.pop("custom_headers", None)
         session_id = kwargs.pop("session_id", None)
@@ -447,18 +565,15 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
 
         final_message = None
         accumulated_for_parser = ""
-        transport = None
         try:
             # Inside the try: unusable custom_headers fail the call like any other request error.
             request_headers = self._build_request_headers(self._base_headers, request_custom_headers)
-            transport = self._make_responses_transport(timeout=timeout)
             # closing_quietly: when the reader stops early, the HTTP response
             # is closed at once instead of waiting for garbage collection.
-            async with closing_quietly(transport.stream_response(
+            async with closing_quietly(self._stream_response(
                 body=body,
-                access_token=self._responses_access_token(),
-                model_name=str(body.get("model") or ""),
-                session_id=session_id if self._sends_responses_session_headers() else None,
+                timeout=timeout,
+                session_id=session_id if self._forward_session_headers() else None,
                 extra_headers=request_headers,
             )) as chunks:
                 async for chunk in chunks:
@@ -479,15 +594,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
                     yield chunk
         except Exception as exc:
             await self._emit_responses_error(body, messages, tools, exc, is_stream=True)
-            raise build_error(
-                StatusCode.MODEL_CALL_FAILED,
-                error_msg=f"Responses API stream error: {format_provider_exception(exc)}",
-            ) from exc
-        finally:
-            # Closes only a client the transport owns (fallback path); a
-            # borrowed shared client stays open.
-            if transport is not None:
-                await transport.aclose()
+            raise self._wrap_model_error(exc, "stream") from exc
 
         if tracer_record_data:
             await tracer_record_data(llm_response=final_message)
@@ -522,8 +629,8 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
                 format_provider_exception(error) if not str(error).strip() else None
             ),
         )
-        llm_logger.error(
-            "Responses API call error.",
+        self._logger().error(
+            self._call_error_log,
             event_type=LogEventType.LLM_CALL_ERROR,
             model_name=body.get("model"),
             model_provider=self.model_client_config.client_provider,

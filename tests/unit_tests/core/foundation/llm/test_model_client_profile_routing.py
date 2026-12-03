@@ -162,7 +162,8 @@ def test_openai_responses_api_key_shape_routes_to_responses_client():
 
     client = create_model_client(config, _request_config())
 
-    assert isinstance(client, ResponsesModelClient)
+    # The exact class: OpenAIAccountModelClient is a ResponsesModelClient too.
+    assert type(client) is ResponsesModelClient
 
 
 def test_vendor_aliases_route_to_responses_client_when_api_mode_requests_responses():
@@ -182,7 +183,7 @@ def test_vendor_aliases_route_to_responses_client_when_api_mode_requests_respons
 
         client = create_model_client(config, _request_config())
 
-        assert isinstance(client, ResponsesModelClient)
+        assert type(client) is ResponsesModelClient
         assert client.model_client_config.client_provider == ProviderType.OpenAI.value
         assert client.model_client_config.endpoint_profile == profile
         assert client.model_client_config.legacy_client_provider == provider

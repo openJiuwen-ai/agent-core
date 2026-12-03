@@ -1,6 +1,6 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Responses mode diagnostics: error text (status, provider detail) and the success log."""
+"""Responses mode diagnostics: error text (status, provider detail), the success log and the output event."""
 
 from __future__ import annotations
 
@@ -334,6 +334,43 @@ async def test_account_invoke_logs_success():
     assert logged[0]["max_tokens"] is None
     assert logged[0]["is_stream"] is False
     assert "Kyoto" in logged[0]["metadata"]["response"]
+
+
+# Both Responses clients send LLM_OUTPUT with the same fields, from invoke and from stream.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["invoke", "stream"])
+@pytest.mark.parametrize("client", ["api_key", "account"])
+async def test_llm_output_event_has_the_same_fields_in_both_clients(monkeypatch, client, call):
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return _sse(_OK_STREAM)
+
+    if client == "api_key":
+        _use_mock_transport(monkeypatch, handler)
+        model = _model()
+    else:
+        model = _account_client(handler)
+    events: list[dict] = []
+
+    async def capture(session=None, **kwargs):  # the callback framework adds the session
+        events.append(kwargs)
+
+    framework = Runner.callback_framework
+    framework.register_sync(LLMCallEvents.LLM_OUTPUT, capture, namespace="test-responses-llm-output")
+    try:
+        if call == "invoke":
+            await model.invoke("Name a city.")
+        else:
+            async for _ in model.stream("Name a city."):
+                pass
+    finally:
+        framework.unregister_sync(LLMCallEvents.LLM_OUTPUT, capture)
+
+    assert len(events) == 1
+    assert set(events[0]) == {
+        "model_name", "model_provider", "response", "reasoning_content", "usage", "tool_calls", "is_stream",
+    }
+    assert events[0]["response"] == "Kyoto"
+    assert events[0]["is_stream"] is (call == "stream")
 
 
 # Unusable custom_headers fail the call in both clients: after LLM_INPUT, with LLM_CALL_ERROR and a wrapped error.

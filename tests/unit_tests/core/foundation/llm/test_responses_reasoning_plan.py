@@ -12,7 +12,11 @@ import pytest
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.foundation.llm import Model, ModelClientConfig, ModelRequestConfig
-from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
+from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client import _ACCOUNT_REQUEST_DEFAULTS
+from openjiuwen.core.foundation.llm.model_clients.responses_model_client import (
+    ResponsesModelClient,
+    ResponsesRequestDefaults,
+)
 from openjiuwen.core.foundation.llm.schema.config import LLMApiMode, ReasoningConfig
 from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
 
@@ -175,6 +179,19 @@ def test_client_refuses_another_api_mode(api_mode):
 
     with pytest.raises(BaseError, match="needs api_mode='responses'"):
         ResponsesModelClient(ModelRequestConfig(model="gpt-5.6-luna"), client_config)
+
+
+def test_reasoning_default_cannot_be_changed_in_place():
+    """One defaults object serves every client of a class, such as every ChatGPT-login client."""
+    source = {"effort": "medium"}
+    defaults = ResponsesRequestDefaults(reasoning=source)
+    source["effort"] = "high"
+
+    assert defaults.reasoning == {"effort": "medium"}
+    with pytest.raises(TypeError):
+        defaults.reasoning["effort"] = "high"
+    with pytest.raises(TypeError):
+        _ACCOUNT_REQUEST_DEFAULTS.reasoning["effort"] = "high"
 
 
 def _responses_model(sent_bodies: list[dict], reasoning: Any) -> Model:
