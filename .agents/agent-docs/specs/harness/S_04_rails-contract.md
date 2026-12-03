@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/rails/` |
-| 最近一次修订日期 | 2026-12-01 |
+| 最近一次修订日期 | 2026-12-03 |
 | 关联 feature | `F_01_ask-user-otel-events.md`、`F_02_genai-semconv-tool-spans.md`、`F_21_cua-desktop-subagent.md`、`F_22_cli-jiuwen-memory-rail-mount-and-switch.md` |
 
 ## 范围 / 边界
@@ -181,6 +181,15 @@ author_email: yangzequ1@huawei.com
     和元数据投影保留紧凑表示。消费者可读取所需属性，`Trajectory.to_otlp()` 导出完整、自包含的
     标准属性。采集时已失效的序列使用既有缺失占位。查找与容量契约见
     [S_14](../agent_teams/S_14_monitor-and-observability.md) 不变量 19。
+
+17. **团队 Skill 演进按角色挂载**。团队 Leader 使用 `TeamSkillEvolutionRail`，保留团队自检，
+    在显式演进中按 Skill 的原类型准备、调用专用评审并提交。团队成员使用
+    `TeamMemberSkillEvolutionRail`，提供经验查询和被动演进。收到误派的显式请求时，
+    成员提示要求通过 `send_message` 在当轮向 Leader 回报目标和意图。
+18. **团队成员演进轨迹在分发时隔离**。有活动 Team 根 span 时，
+    `TeamMemberSkillEvolutionRail` 按 trace ID 和成员名订阅，同一匹配条件限制 span 和转换错误。
+    处理器优先读取 `agentteam.member.name`，缺失时读取 `gen_ai.agent.name`。
+    独立 Agent 订阅和 Team 全轨迹订阅仍按各自的原有路由工作。
 
 ## 接口契约
 
