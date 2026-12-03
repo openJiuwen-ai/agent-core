@@ -178,6 +178,17 @@ class EventBus:
         if not self._running:
             return
         team_logger.info("EventBus[{}] stopping", self._role.value)
+        # Snapshot before the first await: a concurrent start() is
+        # admitted the moment ``_running`` flips to False, and while this
+        # coroutine is suspended that start() bumps ``_generation`` and
+        # replaces ``_loop_task`` / the poll tasks. Sampling after it
+        # would arm the sentinel with the NEW generation (the restarted
+        # loop would honor it and die — the born-dead zombie again), and
+        # the unconditional cleanup would wipe the new references.
+        stopped_generation = self._generation
+        loop_task = self._loop_task
+        mailbox_poll_task = self._mailbox_poll_task
+        task_poll_task = self._task_poll_task
         self._running = False
         # Reset pause flag before touching the poll tasks so partial failures
         # below still leave the state machine consistent: a subsequent start()
@@ -186,37 +197,43 @@ class EventBus:
         self._polls_paused = False
 
         # Cancel polling timers
-        for task in (self._mailbox_poll_task, self._task_poll_task):
+        for task in (mailbox_poll_task, task_poll_task):
             if task is not None:
                 task.cancel()
                 try:
                     await task
                 except asyncio.CancelledError:
                     pass
-        self._mailbox_poll_task = None
-        self._task_poll_task = None
+        # Clear only what this stop() still owns: an interleaved start()
+        # may have installed fresh poll tasks while we were suspended.
+        if self._mailbox_poll_task is mailbox_poll_task:
+            self._mailbox_poll_task = None
+        if self._task_poll_task is task_poll_task:
+            self._task_poll_task = None
 
         # Stop event loop
-        if self._loop_task is not None:
+        if loop_task is not None:
             await self._event_queue.put(
                 InnerEventMessage(
                     event_type=InnerEventType.SHUTDOWN,
-                    payload={"generation": self._generation},
+                    payload={"generation": stopped_generation},
                 ),
             )
             try:
                 await asyncio.wait_for(
-                    self._loop_task,
+                    loop_task,
                     timeout=EVENT_BUS_STOP_TIMEOUT_SECONDS,
                 )
             except (
                 asyncio.TimeoutError,
                 asyncio.CancelledError,
             ):
-                self._loop_task.cancel()
+                loop_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
-                    await self._loop_task
-            self._loop_task = None
+                    await loop_task
+            # Same ownership check as the poll tasks above.
+            if self._loop_task is loop_task:
+                self._loop_task = None
 
     async def pause_polls(self) -> None:
         """Stop periodic poll tasks but keep the main event loop running.
@@ -294,6 +311,13 @@ class EventBus:
 
     async def _run_loop(self) -> None:
         """Background task: drain queue, invoke callback."""
+        # Capture the generation at spawn time: a concurrent start() /
+        # stop() interleaving shifts ``self._generation`` mid-flight, and
+        # this loop must judge the sentinel against the generation it
+        # was spawned for, not whatever the instance currently holds
+        # (the stopped loop would otherwise honor the NEW generation it
+        # never ran under, or vice versa).
+        generation = self._generation
         while self._running:
             try:
                 event = await asyncio.wait_for(
@@ -305,7 +329,7 @@ class EventBus:
 
             if isinstance(event, InnerEventMessage) and event.event_type == InnerEventType.SHUTDOWN:
                 self._event_queue.task_done()
-                if event.payload.get("generation") == self._generation:
+                if event.payload.get("generation") == generation:
                     break
                 # Stale sentinel from an earlier stop() whose loop had
                 # already exited (get-timeout path) or was cancelled while
@@ -321,6 +345,23 @@ class EventBus:
             try:
                 if self._wake_callback:
                     await self._wake_callback(event)
+            except asyncio.CancelledError:
+                # Distinguish a cancellation aimed at the loop task
+                # itself (the stop() timeout path cancels it) — which
+                # must be honored and re-raised — from one leaking out
+                # of the callback while this task has no pending cancel
+                # request. Swallowing the latter keeps the bus alive:
+                # re-raising it would kill the consumer while
+                # ``is_running`` stays True, the same zombie as a
+                # stranded sentinel via an independent path.
+                task = asyncio.current_task()
+                if task is None or task.cancelling() > 0:
+                    raise
+                team_logger.warning(
+                    "EventBus[{}] swallowed cancellation leaked from wake_callback for {}",
+                    self._role.value,
+                    getattr(event, "event_type", "unknown"),
+                )
             except Exception:
                 event_type = getattr(event, "event_type", "unknown")
                 team_logger.exception(
