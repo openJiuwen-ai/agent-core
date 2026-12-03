@@ -164,7 +164,7 @@ class TeamWorkspaceRail(DeepAgentRail):
 
                 cwd = Path(get_cwd())
                 mount = cwd / ".team"
-                if mount.exists() or mount.is_symlink():
+                if (mount.exists() or mount.is_symlink()) and mount.resolve() != root:
                     candidate = cwd / candidate
                 else:
                     _, _, relative = normalized.partition(self.TEAM_PREFIX)

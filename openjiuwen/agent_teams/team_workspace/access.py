@@ -9,16 +9,27 @@ import stat
 import tempfile
 from pathlib import Path
 
+from openjiuwen.core.common.logging import team_logger
+
 
 def _alias_root() -> Path | None:
     if os.name == "nt":
-        # Use the current user's private temp tree and its inherited ACL.
+        # Inherit the ACL of an existing temp directory in the user profile.
+        home = Path.home().resolve()
         parent = Path(tempfile.gettempdir()).resolve()
-        if not parent.is_relative_to(Path.home().resolve()):
+        if not parent.is_relative_to(home):
+            local_app_data = Path(os.environ.get("LOCALAPPDATA") or home / "AppData" / "Local")
+            parent = (local_app_data / "Temp").resolve()
+        if parent == home or not parent.is_relative_to(home) or not parent.is_dir():
             return None
         return parent / "ojt"
     if os.name == "posix":
-        return Path("/tmp") / f"ojt-{os.getuid()}"
+        parent = Path(tempfile.gettempdir()).resolve()
+        info = parent.stat()
+        uid = os.getuid()
+        if info.st_uid not in (0, uid) or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
+            return None
+        return parent / f"ojt-{uid}"
     return None
 
 
@@ -54,28 +65,46 @@ def team_workspace_access_path(workspace_path: str) -> str:
     try:
         target = original.resolve()
         root = _alias_root()
-        if root is None or not target.is_dir():
+        if root is None:
+            team_logger.warning("Team workspace short path unavailable: no trusted temporary directory")
+            return str(original)
+        if not target.is_dir():
+            team_logger.debug("Team workspace short path unavailable: workspace directory does not exist")
             return str(original)
         link = _alias_for(root, target)
         if len(str(link)) >= len(str(original)) or not re.fullmatch(r"[A-Za-z0-9_.:/\\-]+", str(link)):
+            team_logger.debug("Team workspace short path unavailable: alias is not shorter or shell-safe")
             return str(original)
-        root.mkdir(mode=0o700, exist_ok=True)
+        if os.name == "nt":
+            root.mkdir(exist_ok=True)
+        else:
+            root.mkdir(mode=0o700, exist_ok=True)
         if not _private_root(root):
+            team_logger.warning("Team workspace short path unavailable: unsafe alias directory")
             return str(original)
         if not os.path.lexists(link):
             try:
                 if os.name == "nt":
-                    import _winapi  # pylint: disable=import-error,import-outside-toplevel
+                    try:
+                        from _winapi import CreateJunction  # pylint: disable=import-error,import-outside-toplevel
+                    except ImportError as exc:
+                        raise OSError("Windows junction creation is unavailable") from exc
 
-                    _winapi.CreateJunction(str(target), str(link))
+                    CreateJunction(str(target), str(link))
                 else:
                     link.symlink_to(target, target_is_directory=True)
             except FileExistsError:
                 pass
         if _link_matches(link, target):
             return str(link)
-    except (ImportError, OSError, RuntimeError):
-        pass
+        team_logger.warning("Team workspace short path unavailable: alias slot already occupied")
+    except (OSError, RuntimeError) as exc:
+        team_logger.warning(
+            "Team workspace short path unavailable: %s (errno=%s, winerror=%s)",
+            type(exc).__name__,
+            getattr(exc, "errno", None),
+            getattr(exc, "winerror", None),
+        )
     return str(original)
 
 
