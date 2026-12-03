@@ -4213,7 +4213,7 @@ class ReActAgent(BaseAgent):
         Each tool call group is kept: results already in the context stay, results the
         batch obtained but did not write yet are added from ``journal`` in call order, and
         calls still without a result are left for the caller to resolve. Orphan tool
-        results are dropped and a bare trailing UserMessage gets the abort marker, as in
+        results are dropped and the turn ends with the abort marker, as in
         ``_sanitize_cancelled_turn_messages``.
         """
         kept: List[Any] = []
@@ -4247,8 +4247,15 @@ class ReActAgent(BaseAgent):
             kept.append(msg)
             i += 1
 
-        if kept and isinstance(kept[-1], UserMessage):
-            kept.append(AssistantMessage(content=marker))
+        if kept:
+            last = kept[-1]
+            already_marked = (
+                isinstance(last, AssistantMessage)
+                and not last.tool_calls
+                and last.content == marker
+            )
+            if not already_marked:
+                kept.append(AssistantMessage(content=marker))
         return kept
 
     @staticmethod
@@ -4259,8 +4266,8 @@ class ReActAgent(BaseAgent):
         """Return a LLM-safe prefix of an aborted turn's messages.
 
         Keeps user text and completed assistant/tool pairs. Drops incomplete
-        tool_call blocks. Ensures the turn does not end on a bare UserMessage
-        by appending the supplied abort marker when needed.
+        tool_call blocks. Appends the supplied abort marker unless it already
+        ends the retained turn.
         """
         kept: List[Any] = []
         i = 0
@@ -4294,8 +4301,15 @@ class ReActAgent(BaseAgent):
             kept.append(msg)
             i += 1
 
-        if kept and isinstance(kept[-1], UserMessage):
-            kept.append(AssistantMessage(content=marker))
+        if kept:
+            last = kept[-1]
+            already_marked = (
+                isinstance(last, AssistantMessage)
+                and not last.tool_calls
+                and last.content == marker
+            )
+            if not already_marked:
+                kept.append(AssistantMessage(content=marker))
         return kept
 
 
