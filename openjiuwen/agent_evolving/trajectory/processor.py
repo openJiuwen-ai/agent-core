@@ -11,12 +11,11 @@ from __future__ import annotations
 
 import json
 import logging
-from contextlib import suppress
 import threading
 import uuid
 from collections import deque
 from collections.abc import Collection
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
@@ -74,6 +73,7 @@ class _SubscriptionState:
     handle: _SubscriptionHandle
     categories: frozenset[str]
     trace_id: str | None
+    member_name: str | None
     pending: deque[_PendingSpan]
     pending_ids: set[tuple[str, str]]
     issues: list[Mapping[str, object]]
@@ -330,6 +330,7 @@ class TrajectorySpanProcessor(SpanProcessor):
         *,
         include_span_categories: Collection[str],
         trace_id: str | None = None,
+        member_name: str | None = None,
     ) -> object:
         categories = frozenset(
             {include_span_categories} if isinstance(include_span_categories, str) else include_span_categories
@@ -344,12 +345,15 @@ class TrajectorySpanProcessor(SpanProcessor):
         normalized_trace_id = _normalise_trace_id(trace_id)
         if trace_id is not None and normalized_trace_id is None:
             raise ValueError("trace_id must not be empty")
+        if member_name is not None and (not member_name or normalized_trace_id is None):
+            raise ValueError("member subscriptions require a member name and trace_id")
         with self._lock:
             handle = _SubscriptionHandle()
             self._subscriptions[handle] = _SubscriptionState(
                 handle=handle,
                 categories=categories,
                 trace_id=normalized_trace_id,
+                member_name=member_name,
                 pending=deque(),
                 pending_ids=set(),
                 issues=[],
@@ -444,6 +448,8 @@ class TrajectorySpanProcessor(SpanProcessor):
             return
         current_handles = set(_ACTIVE_SUBSCRIPTIONS.get())
         trace_id = identity[0]
+        attrs = getattr(span, "attributes", None) or {}
+        member_name = attrs.get(semconv.AT_MEMBER_NAME) or attrs.get(semconv.GEN_AI_AGENT_NAME)
         with self._lock:
             matched: list[_SubscriptionState] = []
             for state in self._subscriptions.values():
@@ -453,6 +459,8 @@ class TrajectorySpanProcessor(SpanProcessor):
                     if state.handle not in current_handles:
                         continue
                 elif state.trace_id != trace_id:
+                    continue
+                if state.member_name is not None and state.member_name != member_name:
                     continue
                 matched.append(state)
             for state in matched:
@@ -587,6 +595,8 @@ class TrajectorySpanProcessor(SpanProcessor):
         )
         current_handles = set(_ACTIVE_SUBSCRIPTIONS.get())
         trace_id = identity[0]
+        attrs = getattr(span, "attributes", None) or {}
+        member_name = attrs.get(semconv.AT_MEMBER_NAME) or attrs.get(semconv.GEN_AI_AGENT_NAME)
         with self._lock:
             for state in self._subscriptions.values():
                 if not state.active:
@@ -597,6 +607,8 @@ class TrajectorySpanProcessor(SpanProcessor):
                     if state.handle not in current_handles:
                         continue
                 elif trace_id is None or state.trace_id != trace_id:
+                    continue
+                if state.member_name is not None and state.member_name != member_name:
                     continue
                 self._append_issue(state, issue)
 

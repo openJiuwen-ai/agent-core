@@ -17,8 +17,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import uuid
 import threading
+import uuid
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
@@ -54,8 +54,6 @@ from openjiuwen.agent_evolving.trajectory.spans import (
 )
 from openjiuwen.agent_evolving.trajectory.team import span_category
 from openjiuwen.agent_evolving.trajectory.windows import OnlineTrajectoryWindow
-from openjiuwen.extensions.observability import semconv as observability_semconv
-from openjiuwen.extensions.observability.span_context import get_root_span
 from openjiuwen.core.common.background_tasks import BackgroundTask
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.call_scope import LlmObservationSuppression
@@ -68,6 +66,8 @@ from openjiuwen.core.single_agent.rail.base import (
     ModelCallInputs,
     ToolCallInputs,
 )
+from openjiuwen.extensions.observability import semconv as observability_semconv
+from openjiuwen.extensions.observability.span_context import get_root_span
 from openjiuwen.harness.rails.base import DeepAgentRail
 from openjiuwen.harness.rails.evolution.contracts import EvolutionHostEventMeta
 
@@ -370,10 +370,7 @@ class EvolutionRail(DeepAgentRail):
             raise ValueError("trajectory session_id is required")
         member_id, team_id, trace_id = self._capture_route(ctx)
         scope_key = self._scope_key(session_id=session_id, member_id=member_id, team_id=team_id)
-        subscription = self._trajectory_span_processor.subscribe(
-            include_span_categories=self._subscription_categories(),
-            trace_id=trace_id,
-        )
+        subscription = self._subscribe_trajectory(ctx, session_id=session_id, trace_id=trace_id)
         capture = _InvokeCapture(
             subscription=subscription,
             scope_key=scope_key,
@@ -389,6 +386,19 @@ class EvolutionRail(DeepAgentRail):
         except Exception:
             self._unsubscribe_capture(capture)
             raise
+
+    def _subscribe_trajectory(
+        self,
+        ctx: AgentCallbackContext,
+        *,
+        session_id: str,
+        trace_id: str | None,
+    ) -> object:
+        """Subscribe using the capture route selected for this invoke."""
+        return self._trajectory_span_processor.subscribe(
+            include_span_categories=self._subscription_categories(),
+            trace_id=trace_id,
+        )
 
     async def after_model_call(self, ctx: AgentCallbackContext) -> None:
         """Drain the current subscription, enrich RL fields, then hook."""
