@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 from typing import Any, Dict, Optional, TYPE_CHECKING
 
@@ -15,24 +16,56 @@ if TYPE_CHECKING:
     from openjiuwen.harness.workspace.workspace import Workspace
 
 
+def _posix_join(*parts: Any) -> Optional[str]:
+    """Join path segments with POSIX separators.
+
+    Memory paths are consumed by sandbox ``sys_operation`` backends where the
+    filesystem is POSIX. ``os.path.join`` on a Windows host emits ``\\``
+    separators, which POSIX treats as filename characters and corrupts every
+    memory write. Forward slashes remain valid for local Windows file IO.
+    """
+    normalized = []
+    first = True
+    for part in parts:
+        if not part:
+            continue
+        segment = str(part).replace("\\", "/")
+        if not first and segment.startswith("/"):
+            # A leading slash makes posixpath.join discard everything before
+            # it, so a segment like "/etc/evil.md" would escape the memory
+            # root entirely; strip it to keep the result under the root.
+            segment = segment.lstrip("/")
+        normalized.append(segment)
+        first = False
+    if not normalized:
+        return None
+    return posixpath.join(*normalized)
+
+
 def validate_memory_path(path: str, workspace: "Workspace") -> tuple[bool, str]:
     """Validate that path is within the memory directory. ``workspace`` is required."""
     if workspace is None:
         return (False, "Workspace not initialized")
+    # Normalise separators up front: a backslash-absolute path such as
+    # "\etc\evil.md" must hit the same traversal guard as "/etc/evil.md", and
+    # os.path.basename is host-dependent ("\etc\x.md" survives basename intact
+    # on POSIX hosts, where "\" is not a separator).
+    path = str(path).replace("\\", "/")
     if ".." in path or path.startswith("/"):
         return (False, "Invalid path: directory traversal not allowed")
     basename = os.path.basename(path)
     memory_dir = workspace.get_node_path("memory")
     if basename == "USER.md":
-        resolved_path = workspace.get_node_path("USER.md")
+        node_path = workspace.get_node_path("USER.md")
+        resolved_path = str(node_path).replace("\\", "/") if node_path is not None else None
     elif basename == "MEMORY.md":
         memory_rel = workspace.get_directory("MEMORY.md")
-        resolved_path = os.path.join(memory_dir, memory_rel) if memory_dir and memory_rel else None
+        resolved_path = _posix_join(memory_dir, memory_rel) if memory_dir and memory_rel else None
     elif re.match(r"^\d{4}-\d{2}-\d{2}\.md$", basename):
         daily_rel = workspace.get_directory("daily_memory")
-        resolved_path = os.path.join(memory_dir, daily_rel, basename) if memory_dir and daily_rel else None
+        resolved_path = _posix_join(memory_dir, daily_rel, basename) if memory_dir and daily_rel else None
     else:
-        resolved_path = os.path.join(memory_dir, basename) if memory_dir else None
+        resolved_path = _posix_join(memory_dir, basename) if memory_dir else None
     if resolved_path is None:
         return (False, f"Cannot resolve path: {path}")
     return (True, str(resolved_path))
