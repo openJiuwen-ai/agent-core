@@ -877,8 +877,9 @@ class SkillEvolutionRail(SkillEvolutionSharingMixin, EvolutionRail):
                 await self._evaluate_presented_entries(presented_entries, messages)
                 return
 
-            all_skill_names = self._evolution_store.list_skill_names()
-            skill_names = [name for name in all_skill_names if self._is_regular_skill(name)]
+            all_skill_names, skill_names = await asyncio.to_thread(
+                self._collect_regular_skill_names
+            )
             if self._disabled_skills:
                 skill_names = [name for name in skill_names if name not in self._disabled_skills]
             logger.info(
@@ -892,9 +893,10 @@ class SkillEvolutionRail(SkillEvolutionSharingMixin, EvolutionRail):
                 f"(filtered from {len(all_skill_names)} local skill(s))",
             )
 
-            detector = SignalDetector(
-                existing_skills={name for name in skill_names if self._evolution_store.skill_exists(name)}
-            ).bind_llm(
+            existing_skills = await asyncio.to_thread(
+                lambda: {name for name in skill_names if self._evolution_store.skill_exists(name)}
+            )
+            detector = SignalDetector(existing_skills=existing_skills).bind_llm(
                 llm=self._evolver.llm,
                 model=self._evolver.model,
                 language=self._language,
@@ -1115,7 +1117,7 @@ class SkillEvolutionRail(SkillEvolutionSharingMixin, EvolutionRail):
                     "has selfEvolution=off (including capabilities source:builtin)"
                 ),
             )
-        if not self._evolution_store.skill_exists(skill_name) or not self._is_regular_skill(skill_name):
+        if await asyncio.to_thread(self._is_missing_or_non_regular_skill, skill_name):
             return OnlineEvolutionResult(
                 skill_name=skill_name,
                 status="skipped_skill_not_found",
@@ -1430,6 +1432,24 @@ class SkillEvolutionRail(SkillEvolutionSharingMixin, EvolutionRail):
             skill_tool_payloads=skill_tool_payloads,
             texts=texts,
         )
+
+    def _collect_regular_skill_names(self) -> tuple[List[str], List[str]]:
+        """Return ``(all_skill_names, regular_skill_names)`` from the store.
+
+        ``list_skill_names`` walks every skills directory and
+        :meth:`_is_regular_skill` reads each ``SKILL.md``.  With many installed
+        skills this is measurable blocking filesystem I/O, so async callers run
+        this through ``asyncio.to_thread`` instead of the event loop.
+        """
+        all_skill_names = self._evolution_store.list_skill_names()
+        regular_skill_names = [
+            name for name in all_skill_names if self._is_regular_skill(name)
+        ]
+        return all_skill_names, regular_skill_names
+
+    def _is_missing_or_non_regular_skill(self, name: str) -> bool:
+        """Blocking membership/kind check used off the event loop."""
+        return not self._evolution_store.skill_exists(name) or not self._is_regular_skill(name)
 
     def _is_regular_skill(self, name: str) -> bool:
         """Exclude team/swarm skills from 1D skill evolution detection.

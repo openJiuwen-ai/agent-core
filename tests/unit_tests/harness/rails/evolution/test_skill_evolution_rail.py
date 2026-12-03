@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from contextvars import Context
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -3892,3 +3893,49 @@ async def test_run_evolution_regular_signal_uses_online_updater_without_passive_
         await rail.run_evolution(_prepared_input(_trajectory_with_messages([{"role": "user", "content": "trigger"}])))
 
     rail._stage_evolution_from_signals.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_run_evolution_collects_skill_names_off_event_loop(tmp_path):
+    """Skill enumeration reads every SKILL.md; it must not run on the loop thread.
+
+    ``run_evolution`` is scheduled on the running event loop, so a synchronous
+    ``list_skill_names`` + ``_is_regular_skill`` pass blocks frame delivery with
+    many installed skills.  Both collection steps must hop to a worker thread.
+    """
+    rail = _make_rail(tmp_path, signal_trigger=True, auto_save=True)
+    loop_thread = threading.current_thread()
+    io_threads: list[threading.Thread] = []
+
+    def _list_skill_names():
+        io_threads.append(threading.current_thread())
+        return ["skill-a"]
+
+    def _is_regular_skill(_name):
+        io_threads.append(threading.current_thread())
+        return True
+
+    def _skill_exists(_name):
+        io_threads.append(threading.current_thread())
+        return True
+
+    rail._evolution_store.list_skill_names = Mock(side_effect=_list_skill_names)
+    rail._evolution_store.skill_exists = Mock(side_effect=_skill_exists)
+    rail._is_regular_skill = Mock(side_effect=_is_regular_skill)
+    rail._evaluate_presented_entries = AsyncMock()
+    detector = _active_request_detector()
+
+    with patch(
+        "openjiuwen.harness.rails.evolution.skill_evolution_rail.SignalDetector",
+        return_value=detector,
+    ):
+        await rail.run_evolution(
+            _prepared_input(
+                _trajectory_with_messages([{"role": "user", "content": "hello"}]),
+                messages=[{"role": "user", "content": "hello"}],
+            )
+        )
+
+    assert io_threads, "skill enumeration did not run"
+    assert all(thread is not loop_thread for thread in io_threads)
+    rail._evaluate_presented_entries.assert_awaited_once()

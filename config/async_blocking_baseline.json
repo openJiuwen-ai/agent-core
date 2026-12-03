@@ -1,0 +1,110 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "file": "openjiuwen/harness/cli/cli.py",
+      "function": "_run_auto_harness",
+      "call": "Path.read_text",
+      "count": 1,
+      "reason": "存量：本次只加门禁，不修改现有热路径代码；后续按文件清理"
+    },
+    {
+      "file": "openjiuwen/harness/cli/cli.py",
+      "function": "_run_auto_harness",
+      "call": "Path.write_text",
+      "count": 2,
+      "reason": "存量：本次只加门禁，不修改现有热路径代码；后续按文件清理"
+    },
+    {
+      "file": "openjiuwen/harness/lsp/core/manager.py",
+      "function": "change_file",
+      "call": "Path.read_text",
+      "count": 1,
+      "reason": "存量：本次只加门禁，不修改现有热路径代码；后续按文件清理"
+    },
+    {
+      "file": "openjiuwen/harness/lsp/core/manager.py",
+      "function": "open_file",
+      "call": "Path.read_text",
+      "count": 1,
+      "reason": "存量：本次只加门禁，不修改现有热路径代码；后续按文件清理"
+    },
+    {
+      "file": "openjiuwen/harness/personal_context/context_pipeline.py",
+      "function": "_apply_rules_increment",
+      "call": "Path.read_text",
+      "count": 1,
+      "reason": "存量：本次只加门禁，不修改现有热路径代码；后续按文件清理"
+    },
+    {
+      "file": "openjiuwen/harness/personal_context/context_pipeline.py",
+      "function": "_filesystem_balanced_model_attempt",
+      "call": "Path.read_text",
+      "count": 1,
+      "reason": "存量：本次只加门禁，不修改现有热路径代码；后续按文件清理"
+    },
+    {
+      "file": "openjiuwen/harness/personal_context/context_pipeline.py",
+      "function": "_filesystem_balanced_model_attempt",
+      "call": "requests.append",
+      "count": 1,
+      "reason": "存量：本次只加门禁，不修改现有热路径代码；后续按文件清理"
+    },
+    {
+      "file": "openjiuwen/harness/personal_context/context_pipeline.py",
+      "function": "_retain_valid_related_documents",
+      "call": "Path.read_text",
+      "count": 1,
+      "reason": "存量：本次只加门禁，不修改现有热路径代码；后续按文件清理"
+    },
+    {
+      "file": "openjiuwen/harness/personal_context/fetch/feishu.py",
+      "function": "download_once",
+      "call": "Path.read_bytes",
+      "count": 1,
+      "reason": "存量：本次只加门禁，不修改现有热路径代码；后续按文件清理"
+    },
+    {
+      "file": "openjiuwen/harness/personal_context/personal_context.py",
+      "function": "snapshot",
+      "call": "Path.read_text",
+      "count": 1,
+      "reason": "存量：本次只加门禁，不修改现有热路径代码；后续按文件清理"
+    },
+    {
+      "file": "openjiuwen/harness/rails/evolution/ttse_rail.py",
+      "function": "_export_trajectory_for_bench",
+      "call": "Path.write_text",
+      "count": 2,
+      "reason": "存量：本次只加门禁，不修改现有热路径代码；后续按文件清理"
+    },
+    {
+      "file": "openjiuwen/harness/tools/agent_mode_tools.py",
+      "function": "invoke",
+      "call": "Path.read_text",
+      "count": 1,
+      "reason": "存量：本次只加门禁，不修改现有热路径代码；后续按文件清理"
+    },
+    {
+      "file": "openjiuwen/harness/tools/mobile_gui/coordinate_action_tools.py",
+      "function": "type_text_action",
+      "call": "time.sleep",
+      "count": 1,
+      "reason": "存量：本次只加门禁，不修改现有热路径代码；后续按文件清理"
+    },
+    {
+      "file": "openjiuwen/harness/tools/worktree/git.py",
+      "function": "find_canonical_git_root",
+      "call": "open",
+      "count": 1,
+      "reason": "存量：本次只加门禁，不修改现有热路径代码；后续按文件清理"
+    },
+    {
+      "file": "openjiuwen/harness/tools/worktree/git.py",
+      "function": "read_worktree_head_sha",
+      "call": "open",
+      "count": 5,
+      "reason": "存量：本次只加门禁，不修改现有热路径代码；后续按文件清理"
+    }
+  ]
+}
