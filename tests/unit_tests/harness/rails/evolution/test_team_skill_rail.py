@@ -43,6 +43,7 @@ from openjiuwen.agent_evolving.trajectory.model import Trajectory
 from openjiuwen.agent_evolving.trajectory.processor import TrajectorySpanProcessor
 from openjiuwen.agent_evolving.trajectory.spans import attributes_from_map
 from openjiuwen.core.session.agent_team import Session as AgentTeamSession
+from openjiuwen.core.session.stream import OutputSchema
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     InvokeInputs,
@@ -50,7 +51,8 @@ from openjiuwen.core.single_agent.rail.base import (
     TaskIterationInputs,
     ToolCallInputs,
 )
-from openjiuwen.core.session.stream import OutputSchema
+from openjiuwen.harness.prompts.builder import SystemPromptBuilder
+from openjiuwen.harness.prompts.sections import SectionName
 from openjiuwen.harness.rails.evolution.approval_runtime import EvolutionApprovalRuntime
 from openjiuwen.harness.rails.evolution.contracts import (
     EvolutionRequestResult,
@@ -58,20 +60,17 @@ from openjiuwen.harness.rails.evolution.contracts import (
 )
 from openjiuwen.harness.rails.evolution.evolution_rail import EvolutionTriggerPoint
 from openjiuwen.harness.rails.evolution.review.runtime import EvolutionReviewRuntime
-from openjiuwen.harness.rails.evolution.skill_evolution_rail import _SkillPreparedEvolutionInput, SkillEvolutionRail
+from openjiuwen.harness.rails.evolution.skill_evolution_rail import SkillEvolutionRail, _SkillPreparedEvolutionInput
 from openjiuwen.harness.rails.evolution.team_skill_evolution_rail import (
     _TEAM_COMPLETION_FOLLOWUP_PROMPT_CN,
     _TEAM_COMPLETION_FOLLOWUP_PROMPT_EN,
     infer_team_skill_from_trajectory,
     is_completed_team_task_view,
 )
-from openjiuwen.harness.prompts.builder import SystemPromptBuilder
-from openjiuwen.harness.prompts.sections import SectionName
-from openjiuwen.harness.rails.subagent import SubagentRail
 from openjiuwen.harness.rails.skills.team_skill_rail import (
     TeamSkillRail,
 )
-
+from openjiuwen.harness.rails.subagent import SubagentRail
 
 _REAL_TEAM_SKILL_RAIL = TeamSkillRail
 
@@ -178,16 +177,31 @@ async def test_team_evolution_protocol_section_handles_confirmation_followup(tmp
 
     section = builder.get_section(SectionName.EVOLUTION_TEAM_PROTOCOL)
     assert section is not None
-    assert "## 团队 Skill 演进自检" in section.content["cn"]
-    for heading in ("目标与边界", "决策顺序", "用户可见输出", "用户确认", "能力交接"):
-        assert section.content["cn"].count(f"### {heading}") == 1
-    assert "#### 运行时 follow-up" not in section.content["cn"]
-    assert "角色、路由、交接、共享上下文、汇总或验收缺口" in section.content["cn"]
-    assert "高优先级用户意图" in section.content["cn"]
-    assert "创建确认不能启动团队演进" in section.content["cn"]
-    assert "只在普通最终回复末尾追加一至两句" in section.content["cn"]
-    assert "必须同时包含" in section.content["cn"]
-    assert "prepare_skill_evolution" not in section.content["cn"]
+    for language, self_check_heading, route_precedence, approval_settings in (
+        ("cn", "## 团队 Skill 演进自检", "优先于团队起手规则", "按当前审批配置处理"),
+        ("en", "## Team Skill Evolution Self-Check", "takes precedence over the team opening rules",
+         "current approval settings"),
+    ):
+        leader_workflow, self_check = section.render(language).split(self_check_heading)
+        assert "/evolve" in leader_workflow
+        assert route_precedence in leader_workflow
+        assert approval_settings in leader_workflow
+        assert "swarmflow" in leader_workflow
+        tool_names = ("prepare_skill_evolution", "evolve_review_task", "evolve_skill_experiences")
+        tool_positions = [leader_workflow.index(name) for name in tool_names]
+        assert leader_workflow.index("SKILL.md") < tool_positions[0]
+        assert tool_positions == sorted(tool_positions)
+        assert all(name not in self_check for name in tool_names)
+
+    content = section.content["cn"]
+    for heading in ("目标与边界", "决策顺序", "用户可见输出", "用户确认"):
+        assert content.count(f"### {heading}") == 1
+    assert "#### 运行时 follow-up" not in content
+    assert "角色、路由、交接、共享上下文、汇总或验收缺口" in content
+    assert "高优先级用户意图" in content
+    assert "创建确认不能启动团队演进" in content
+    assert "只在普通最终回复末尾追加一至两句" in content
+    assert "必须同时包含" in content
 
 
 @pytest.fixture(autouse=True)
@@ -205,8 +219,8 @@ def _team_skill_evolution_runtime_injection():
 @pytest.fixture(autouse=True)
 def _active_team_span_for_invoke_callback_tests():
     """Provide the explicit team root required by TeamSkillEvolutionRail."""
-    from openjiuwen.extensions.observability import semconv
     import openjiuwen.harness.rails.evolution.evolution_rail as evolution_rail_module
+    from openjiuwen.extensions.observability import semconv
 
     root = SimpleNamespace(
         context=SimpleNamespace(trace_id=1),
@@ -229,7 +243,7 @@ _PATCH_RESPONSE = """\
     "target": "body",
     "section": "Workflow",
     "summary": "分配研究任务时应明确统一风格约束以便后续合并。",
-    "content": "### 经验: PPT风格统一\\n- 在分配任务时明确要求 Researcher 使用统一颜色主题和字体。\\n- 合并前由 reviewer 检查风格差异并要求返工。",
+    "content": "### 经验: PPT风格统一\\n- 分配任务时统一主题和字体。\\n- 合并前检查风格差异。",
     "merge_target": null
   }
 ]"""
@@ -412,8 +426,8 @@ def _trajectory_from_steps(
         TRAJECTORY_ID,
         TRAJECTORY_SOURCE,
     )
-    from openjiuwen.extensions.observability import semconv
     from openjiuwen.agent_evolving.trajectory.spans import write_llm_exchange
+    from openjiuwen.extensions.observability import semconv
 
     resource_attrs: dict[str, Any] = {TRAJECTORY_ID: execution_id, TRAJECTORY_SOURCE: source}
     if session_id is not None:
@@ -448,7 +462,9 @@ def _trajectory_from_steps(
             detail = step.detail
             attrs[semconv.GEN_AI_TOOL_NAME] = detail.tool_name
             if detail.call_args is not None:
-                attrs[semconv.GEN_AI_TOOL_CALL_ARGUMENTS] = json.dumps(detail.call_args, ensure_ascii=False, default=str)
+                attrs[semconv.GEN_AI_TOOL_CALL_ARGUMENTS] = json.dumps(
+                    detail.call_args, ensure_ascii=False, default=str
+                )
             if detail.call_result is not None:
                 attrs[semconv.GEN_AI_TOOL_CALL_RESULT] = json.dumps(detail.call_result, ensure_ascii=False, default=str)
             if detail.tool_call_id is not None:
@@ -2170,7 +2186,8 @@ def test_detect_used_team_skill_prefers_skill_tool_and_filters_non_team_skill():
         swarm_dir = tmp / "swarm-research"
         swarm_dir.mkdir(parents=True)
         (swarm_dir / "SKILL.md").write_text(
-            "---\nname: swarm-research\nkind: swarm-skill\nroles:\n  - name: planner\n    kind: ai_agent\n---\n# Swarm Skill",
+            "---\nname: swarm-research\nkind: swarm-skill\nroles:\n"
+            "  - name: planner\n    kind: ai_agent\n---\n# Swarm Skill",
             encoding="utf-8",
         )
 
@@ -2454,7 +2471,8 @@ def test_is_team_skill_checks_frontmatter_kind_only():
         swarm_dir = tmp / "real-swarm"
         swarm_dir.mkdir(parents=True)
         (swarm_dir / "SKILL.md").write_text(
-            "---\nname: real-swarm\nkind: swarm-skill\nroles:\n  - name: planner\n    kind: ai_agent\n---\n# Body",
+            "---\nname: real-swarm\nkind: swarm-skill\nroles:\n"
+            "  - name: planner\n    kind: ai_agent\n---\n# Body",
             encoding="utf-8",
         )
 
