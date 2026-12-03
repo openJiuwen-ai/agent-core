@@ -1143,3 +1143,125 @@ class TestDirectImageGetRunExemption:
             assert anomaly is None
 
         assert detector._histories == {}
+
+_READ_ARGS = {
+    "tool_name": "read_slide",
+    "arguments": {"slideIndex": 30, "detail": "elements"},
+}
+
+# 四键业务视图为空的三种真实结果形状。
+_RESULT_SHAPES = {
+    "wrapper": lambda body: {
+        "success": True,
+        "tool_name": "read_slide",
+        "result": {"result": body},
+        "status": "success",
+    },
+    "native_mcp": lambda body: {"result": body},
+    "nested_data": lambda body: {"success": True, "data": {"content": body}},
+}
+
+
+async def _observe_read(det: RepeatToolCallDetector, result: object):
+    await det.observe(_before_model())
+    return await det.observe(
+        _after_tool("invoke_tool", _READ_ARGS, tool_result=result)
+    )
+
+
+class TestOutcomeHashProgress:
+    """业务视图为空时，结果哈希必须反映嵌套正文。"""
+
+    _CFG = RepeatToolConfig(
+        warning_threshold=100,
+        critical_threshold=100,
+        unknown_tool_threshold=100,
+    )
+
+    @staticmethod
+    def _detector() -> RepeatToolCallDetector:
+        det = RepeatToolCallDetector(TestOutcomeHashProgress._CFG)
+        det._schema_keys = lambda name: ("tool_name", "arguments")
+        return det
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("shape", sorted(_RESULT_SHAPES))
+    async def test_nested_payload_changes_are_progress(self, shape):
+        det = self._detector()
+        build = _RESULT_SHAPES[shape]
+        for index in range(12):
+            assert await _observe_read(det, build(f"page {index}")) is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("shape", sorted(_RESULT_SHAPES))
+    async def test_nested_payload_identical_trips(self, shape):
+        det = self._detector()
+        build = _RESULT_SHAPES[shape]
+        anomaly = None
+        for index in range(10):
+            anomaly = await _observe_read(det, build("page"))
+            if index < 9:
+                assert anomaly is None
+        assert anomaly is not None
+        assert anomaly.evidence["detector_kind"] == "global_circuit_breaker"
+        assert anomaly.evidence["count"] == 10
+
+    @pytest.mark.asyncio
+    async def test_hitl_resume_with_changing_nested_payload_is_progress(self):
+        session = _mock_session(pending_interrupt=True)
+        build = _RESULT_SHAPES["wrapper"]
+        first = self._detector()
+        first.reset(session)
+        await _observe_read(first, build("state 0"))
+        first.reset(session)
+        second = self._detector()
+        second.reset(session)
+        for index in range(1, 10):
+            assert await _observe_read(second, build(f"state {index}")) is None
+
+    @pytest.mark.asyncio
+    async def test_null_business_keys_fall_back_to_payload_hash(self):
+        def shaped(body: str) -> dict:
+            return {
+                "success": True,
+                "tool_name": "read_slide",
+                "result": {"result": body},
+                "content": None,
+                "output": None,
+                "error": None,
+                "status": "success",
+            }
+
+        normalized = RepeatToolCallDetector._normalize_result(shaped("x"))
+        assert normalized["content"] == ""
+        assert normalized["output"] == ""
+        assert normalized["error"] == ""
+        assert "payload_hash" in normalized
+
+        placeholder = RepeatToolCallDetector._normalize_result(
+            {"error": "none", "result": {"r": 1}},
+        )
+        assert placeholder["error"] == ""
+        assert "payload_hash" in placeholder
+
+        det = self._detector()
+        for index in range(12):
+            assert await _observe_read(det, shaped(f"page {index}")) is None
+
+    def test_payload_hash_failure_is_fail_open(self):
+        with patch(
+            "openjiuwen.harness.agent_ras.detectors.repeat_tool.stable_result_hash",
+            side_effect=RuntimeError("boom"),
+        ):
+            normalized = RepeatToolCallDetector._normalize_result({"result": {"r": 1}})
+        assert "payload_hash" not in normalized
+
+    def test_business_text_view_keeps_legacy_hash(self):
+        plain = RepeatToolCallDetector._normalize_result(
+            {"content": "x", "status": "success"},
+        )
+        assert "payload_hash" not in plain
+        failure = RepeatToolCallDetector._normalize_result(
+            {"error": "boom", "status": "error"},
+        )
+        assert "payload_hash" not in failure
