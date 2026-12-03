@@ -10,6 +10,10 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 _OPEN_MODE = 0o600
+_LINK_REPARSE_TAGS = (
+    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+)
 
 
 def open_regular_file_no_follow(path: Path, *, root: Path | None = None) -> int | None:
@@ -30,10 +34,12 @@ def open_regular_file_no_follow(path: Path, *, root: Path | None = None) -> int 
 
 
 def supports_anchored_open() -> bool:
+    """Return whether this platform supports descriptor-relative no-follow opens."""
     return hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd
 
 
 def open_directory_no_follow(path: Path, *, root: Path) -> int | None:
+    """Open a directory beneath the root using anchored descriptors."""
     if not supports_anchored_open():
         return None
     with ExitStack() as descriptors:
@@ -107,31 +113,24 @@ def is_checked_path_beneath(root: Path, path: Path, *, directory: bool = False) 
     path_absolute = Path(os.path.abspath(path))
     try:
         relative = path_absolute.relative_to(root_absolute)
-    except ValueError:
-        return False
-    if not relative.parts and not directory:
-        return False
-    try:
+        if not relative.parts and not directory:
+            return False
         resolved_root = root_absolute.resolve(strict=True)
         resolved_path = path_absolute.resolve(strict=True)
         resolved_path.relative_to(resolved_root)
+        directories = [root_absolute]
+        for part in relative.parts if directory else relative.parts[:-1]:
+            directories.append(directories[-1] / part)
+        return all(_is_non_link_directory(ancestor.lstat()) for ancestor in directories)
     except (OSError, RuntimeError, ValueError):
         return False
-    directories = [root_absolute]
-    for part in relative.parts if directory else relative.parts[:-1]:
-        directories.append(directories[-1] / part)
-    for ancestor in directories:
-        try:
-            path_stat = ancestor.lstat()
-            junction_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
-            symlink_tag = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
-            if not stat.S_ISDIR(path_stat.st_mode) or getattr(path_stat, "st_reparse_tag", None) in (
-                junction_tag, symlink_tag
-            ):
-                return False
-        except OSError:
-            return False
-    return True
+
+
+def _is_non_link_directory(path_stat: os.stat_result) -> bool:
+    return (
+        stat.S_ISDIR(path_stat.st_mode)
+        and getattr(path_stat, "st_reparse_tag", None) not in _LINK_REPARSE_TAGS
+    )
 
 
 def _open_regular_file(path: Path) -> int | None:
@@ -154,4 +153,9 @@ def _open_regular_file(path: Path) -> int | None:
     return file_descriptor
 
 
-__all__ = ["open_directory_no_follow", "open_regular_file_no_follow", "supports_anchored_open"]
+__all__ = [
+    "is_checked_path_beneath",
+    "open_directory_no_follow",
+    "open_regular_file_no_follow",
+    "supports_anchored_open",
+]
