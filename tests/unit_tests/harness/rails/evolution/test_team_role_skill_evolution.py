@@ -64,6 +64,47 @@ async def test_member_and_single_agent_evolution_capabilities(tmp_path):
         single.uninit(agent)
 
 
+@pytest.mark.level1
+def test_unnamed_member_falls_back_to_own_trace(tmp_path):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.trace import set_span_in_context
+
+    from openjiuwen.extensions.observability.semconv import AT_TEAM_NAME, GEN_AI_OPERATION_NAME
+    from openjiuwen.extensions.observability.span_context import bind_root_span_context
+
+    processor = TrajectorySpanProcessor()
+    rail = TeamMemberSkillEvolutionRail(
+        str(tmp_path), llm=object(), model="mock-model", trajectory_span_processor=processor,
+        review_runtime=EvolutionReviewRuntime(),
+    )
+    provider = TracerProvider()
+    provider.add_span_processor(processor)
+    tracer = provider.get_tracer(__name__)
+    team = tracer.start_span("team.test", attributes={AT_TEAM_NAME: "test"})
+    own = tracer.start_span("agent.unnamed")
+    ctx = SimpleNamespace(agent=SimpleNamespace(card=SimpleNamespace(id="member-id")))
+    try:
+        with bind_root_span_context(team, session_id="session"):
+            handle = rail._subscribe_trajectory(ctx, session_id="session", trace_id=f"{own.context.trace_id:032x}")
+        try:
+            for root in (team, own):
+                tracer.start_span(
+                    "chat model", context=set_span_in_context(root), attributes={GEN_AI_OPERATION_NAME: "chat"},
+                ).end()
+                trajectory, issues = processor.drain(handle)
+                assert not issues
+                if root is team:
+                    assert trajectory is None
+                else:
+                    assert trajectory is not None
+        finally:
+            processor.unsubscribe(handle)
+    finally:
+        team.end()
+        own.end()
+        provider.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_member_evolution_captures_scheduled_harness_round(tmp_path, monkeypatch):
     import asyncio

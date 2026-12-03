@@ -29,11 +29,13 @@ class TeamMemberSkillEvolutionRail(SkillEvolutionRail):
 
             # The scheduler runs in a separate context from the invoke that
             # subscribed. Use the Team trace and filter before buffering spans.
-            return self._trajectory_span_processor.subscribe(
-                include_span_categories=self._subscription_categories(),
-                trace_id=f"{root.context.trace_id:032x}",
-                member_name=AgentObservabilityRail.resolve_agent_name(ctx.agent),
-            )
+            member_name = AgentObservabilityRail.resolve_agent_name(ctx.agent)
+            if member_name:
+                return self._trajectory_span_processor.subscribe(
+                    include_span_categories=self._subscription_categories(),
+                    trace_id=f"{root.context.trace_id:032x}",
+                    member_name=member_name,
+                )
         return super()._subscribe_trajectory(ctx, session_id=session_id, trace_id=trace_id)
 
     def _register_evolution_tools(self, agent: Any) -> list[Any]:
