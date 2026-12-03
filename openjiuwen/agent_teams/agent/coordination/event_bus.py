@@ -247,6 +247,12 @@ class EventBus:
         """Push an event into the processing queue."""
         await self._event_queue.put(event)
 
+    def discard_pending_events(self) -> None:
+        """Drop undispatched events from a failed coordination start."""
+        while not self._event_queue.empty():
+            self._event_queue.get_nowait()
+            self._event_queue.task_done()
+
     # ------------------------------------------------------
     # Internal
     # ------------------------------------------------------

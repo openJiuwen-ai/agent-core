@@ -51,6 +51,7 @@ class CoordinationKernel:
     def __init__(self, host: "TeamAgent") -> None:
         self._host = host
         self._subscribed_topics: list[str] = []
+        self._transport_subscription: object | None = None
         self._event_bus: Optional[EventBus] = None
         self._dispatcher: Optional["EventDispatcher"] = None
         # Leader-only scheduled-dispatch decision engine (F_62). Constructed
@@ -135,9 +136,36 @@ class CoordinationKernel:
         return self._event_bus is not None and self._event_bus.is_running
 
     async def start(self, session: Any = None) -> None:
-        host = self._host
-        if self._event_bus is None:
+        event_bus = self._event_bus
+        if event_bus is None:
             return
+        bus_was_running = event_bus.is_running
+        had_transport = self._transport_subscription is not None
+        scheduler = self._scheduler
+        scheduler_was_active = scheduler is not None and scheduler.is_active
+        previous_state = self._lifecycle_state
+        try:
+            await self._start(session)
+        except (Exception, asyncio.CancelledError):
+            # Once running, Runner finalization owns pause/stop. Leave the
+            # state and resources intact so that cleanup can complete.
+            if self._lifecycle_state == "running" or self._lifecycle_state != previous_state:
+                raise
+            # activate() can be interrupted in its first scan, before start
+            # reaches running but after the scheduler becomes active.
+            if scheduler is not None and scheduler.is_active and not scheduler_was_active:
+                scheduler.deactivate()
+            if not had_transport and self._transport_subscription is not None:
+                await self.unsubscribe_transport()
+            if not bus_was_running:
+                event_bus.discard_pending_events()
+                if event_bus.is_running:
+                    await event_bus.stop()
+                    event_bus.discard_pending_events()
+            raise
+
+    async def _start(self, session: Any) -> None:
+        host = self._host
         member_name = host.member_name or "?"
         team_logger.info("[{}] coordination starting", member_name)
 
@@ -176,6 +204,7 @@ class CoordinationKernel:
                 memory_manager.bind_session_id(None)
 
         team_row_present = False
+        recovering_team = False
         if host.role == TeamRole.LEADER and infra.team_backend:
             backend = infra.team_backend
             existing = await backend.db.team.get_team(backend.team_name)
@@ -189,6 +218,7 @@ class CoordinationKernel:
                 # clean_team tool, or the operator's delete_agent_team.
                 team_row_present = True
                 await host.recover_team()
+                recovering_team = True
             elif blueprint is not None and blueprint.spec.bootstrap_mode == "framework":
                 # The symmetric branch (F_122): no row and the spec asks the
                 # framework to build the team, so it is built right here —
@@ -257,6 +287,14 @@ class CoordinationKernel:
                     memory_manager,
                     query=host.state.pending_user_query or "",
                 )
+
+        # On recovery, receive notifications before snapshotting the roster.
+        # A teammate can become READY during that read. The event bus queues
+        # its notification until dispatch starts below, after the seed.
+        if recovering_team and not self._event_bus.is_running:
+            team_name = host.team_name
+            if team_name and infra.messager and not self._subscribed_topics:
+                await self.subscribe_transport(team_name)
 
         # Re-baseline the leader's member activity view before reporting
         # READY: that first status update is what can produce this cycle's
@@ -690,8 +728,16 @@ class CoordinationKernel:
         # per-session DB tables resolve the session through the contextvar, so
         # the whole delivery runs with it bound.
         session_id = get_session_id()
+        subscription = object()
+        self._transport_subscription = subscription
+
+        async def _enqueue_transport(event: Any) -> None:
+            if self._transport_subscription is subscription:
+                await self._event_bus.enqueue(event)
 
         async def _filter_self(event: EventMessage) -> None:
+            if self._transport_subscription is not subscription:
+                return
             token = set_session_id(session_id)
             try:
                 await _deliver(event)
@@ -723,19 +769,20 @@ class CoordinationKernel:
                     and self._scheduler.is_active
                     and str(event.event_type).startswith("task_")
                 ):
-                    await self._event_bus.enqueue(
+                    await _enqueue_transport(
                         InnerEventMessage(event_type=InnerEventType.SCHEDULER_SCAN)
                     )
                 return
-            await self._event_bus.enqueue(event)
+            await _enqueue_transport(event)
 
-        await messager.register_direct_message_handler(self._event_bus.enqueue)
+        await messager.register_direct_message_handler(_enqueue_transport)
         for topic in TeamTopic:
             topic_str = topic.build(session_id, team_name)
-            await messager.subscribe(topic_str, _filter_self)
             self._subscribed_topics.append(topic_str)
+            await messager.subscribe(topic_str, _filter_self)
 
     async def unsubscribe_transport(self) -> None:
+        self._transport_subscription = None
         host = self._host
         messager = host.infra.messager
         if not messager:
