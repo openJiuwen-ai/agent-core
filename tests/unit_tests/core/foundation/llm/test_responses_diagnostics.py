@@ -10,6 +10,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 
+from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.common.logging import LogEventType
 from openjiuwen.core.foundation.llm import Model, ModelClientConfig, ModelRequestConfig
@@ -17,7 +18,7 @@ from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client im
     DEFAULT_OPENAI_ACCOUNT_BASE_URL,
     OpenAIAccountModelClient,
 )
-from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
+from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
 from openjiuwen.core.foundation.llm.schema.config import ProviderType
 from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
 from openjiuwen.core.foundation.llm.utils.responses_utils import (
@@ -25,6 +26,8 @@ from openjiuwen.core.foundation.llm.utils.responses_utils import (
     ResponsesStreamParser,
     raise_for_http_error,
 )
+from openjiuwen.core.runner import Runner
+from openjiuwen.core.runner.callback.events import LLMCallEvents
 
 _URL = "https://openrouter.example/api/v1/responses"
 _OPENAI_UNKNOWN_FIELD = {
@@ -98,7 +101,7 @@ def _use_mock_transport(monkeypatch, handler) -> list[dict]:
         return await handler(request)
 
     monkeypatch.setattr(
-        OpenAIModelClient,
+        ResponsesModelClient,
         "_make_responses_transport",
         lambda self, *, timeout: OpenAIAccountResponsesTransport(transport=httpx.MockTransport(recording_handler)),
     )
@@ -272,7 +275,7 @@ async def test_responses_invoke_logs_success(monkeypatch):
 
     bodies = _use_mock_transport(monkeypatch, handler)
 
-    with patch("openjiuwen.core.foundation.llm.model_clients.openai_model_client.llm_logger") as logger:
+    with patch("openjiuwen.core.foundation.llm.model_clients.responses_model_client.llm_logger") as logger:
         response = await _model().invoke("Name a city.")
 
     assert response.content == "Kyoto"
@@ -298,7 +301,7 @@ async def test_responses_invoke_error_does_not_log_success(monkeypatch):
 
     _use_mock_transport(monkeypatch, handler)
 
-    with patch("openjiuwen.core.foundation.llm.model_clients.openai_model_client.llm_logger") as logger:
+    with patch("openjiuwen.core.foundation.llm.model_clients.responses_model_client.llm_logger") as logger:
         with pytest.raises(BaseError):
             await _model().invoke("Name a city.")
 
@@ -331,3 +334,47 @@ async def test_account_invoke_logs_success():
     assert logged[0]["max_tokens"] is None
     assert logged[0]["is_stream"] is False
     assert "Kyoto" in logged[0]["metadata"]["response"]
+
+
+# Unusable custom_headers fail the call in both clients: after LLM_INPUT, with LLM_CALL_ERROR and a wrapped error.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["invoke", "stream"])
+@pytest.mark.parametrize("client", ["api_key", "account"])
+async def test_custom_headers_error_is_reported_as_a_failed_call(monkeypatch, client, call):
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _sse(_OK_STREAM)
+
+    if client == "api_key":
+        _use_mock_transport(monkeypatch, handler)
+        model = _model()
+    else:
+        model = _account_client(handler)
+    events: list[str] = []
+
+    async def capture_input(session=None, **kwargs):  # the callback framework adds the session
+        events.append("input")
+
+    async def capture_error(session=None, **kwargs):
+        events.append("error")
+
+    framework = Runner.callback_framework
+    framework.register_sync(LLMCallEvents.LLM_INPUT, capture_input, namespace="test-responses-header-error")
+    framework.register_sync(LLMCallEvents.LLM_CALL_ERROR, capture_error, namespace="test-responses-header-error")
+    try:
+        with pytest.raises(BaseError) as caught:
+            if call == "invoke":
+                await model.invoke("Name a city.", custom_headers=["not", "a", "mapping"])
+            else:
+                async for _ in model.stream("Name a city.", custom_headers=["not", "a", "mapping"]):
+                    pass
+    finally:
+        framework.unregister_sync(LLMCallEvents.LLM_INPUT, capture_input)
+        framework.unregister_sync(LLMCallEvents.LLM_CALL_ERROR, capture_error)
+
+    assert caught.value.code == StatusCode.MODEL_CALL_FAILED.code
+    assert isinstance(caught.value.__cause__, AttributeError)
+    assert events == ["input", "error"]
+    assert requests == []

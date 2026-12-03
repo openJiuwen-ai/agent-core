@@ -10,9 +10,10 @@ from typing import Any
 import httpx
 import pytest
 
+from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.foundation.llm import Model, ModelClientConfig, ModelRequestConfig
-from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
-from openjiuwen.core.foundation.llm.schema.config import ReasoningConfig
+from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
+from openjiuwen.core.foundation.llm.schema.config import LLMApiMode, ReasoningConfig
 from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
 
 _RESPONSES_SSE = (
@@ -36,7 +37,7 @@ def _client_config() -> ModelClientConfig:
 
 def _body(configured: Any = None, **call_kwargs: Any) -> dict[str, Any]:
     config = ModelRequestConfig(model="gpt-5.6-luna", reasoning=configured)
-    client = OpenAIModelClient(config, _client_config())
+    client = ResponsesModelClient(config, _client_config())
     return client._build_responses_request_body(
         messages="hello",
         tools=None,
@@ -124,7 +125,7 @@ def test_other_request_extras_are_still_forwarded():
         reasoning=ReasoningConfig(effort="high"),
         prompt_cache_key="cache-1",
     )
-    client = OpenAIModelClient(config, _client_config())
+    client = ResponsesModelClient(config, _client_config())
     body = client._build_responses_request_body(
         messages="hello",
         tools=None,
@@ -139,6 +140,41 @@ def test_other_request_extras_are_still_forwarded():
     assert body["reasoning"] == {"effort": "high"}
     assert body["prompt_cache_key"] == "cache-1"
     assert body["text"] == {"verbosity": "low"}
+
+
+@pytest.mark.parametrize(
+    "provider, api_base",
+    [
+        ("OpenAI", "https://api.openai.com/v1"),
+        ("DeepSeek", "https://api.deepseek.com/v1"),
+        ("DashScope", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+    ],
+)
+def test_client_without_api_mode_uses_the_responses_rules_on_a_config_copy(provider, api_base):
+    """Without ``api_mode`` the Chat rules used to apply: no effort for OpenAI, Chat-only fields for the others."""
+    client_config = ModelClientConfig(client_provider=provider, api_key="sk-test", api_base=api_base, verify_ssl=False)
+    client = ResponsesModelClient(
+        ModelRequestConfig(model="gpt-5.6-luna", reasoning=ReasoningConfig(effort="high")), client_config
+    )
+
+    body = client._build_responses_request_body(
+        messages="hello", tools=None, temperature=None, top_p=None, model=None, max_tokens=None, stop=None
+    )
+
+    assert body["reasoning"] == {"effort": "high"}
+    assert not {"thinking", "enable_thinking", "thinking_budget"} & body.keys()
+    assert client.model_client_config.api_mode == LLMApiMode.Responses
+    assert client_config.api_mode is None
+
+
+@pytest.mark.parametrize("api_mode", ["chat_completions", "anthropic_messages"])
+def test_client_refuses_another_api_mode(api_mode):
+    client_config = ModelClientConfig(
+        client_provider="OpenAI", api_key="sk-test", api_base="https://api.openai.com/v1", api_mode=api_mode
+    )
+
+    with pytest.raises(BaseError, match="needs api_mode='responses'"):
+        ResponsesModelClient(ModelRequestConfig(model="gpt-5.6-luna"), client_config)
 
 
 def _responses_model(sent_bodies: list[dict], reasoning: Any) -> Model:

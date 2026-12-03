@@ -10,7 +10,9 @@ import pytest
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.foundation.llm import ModelClientConfig, ModelRequestConfig, UserMessage
+from openjiuwen.core.foundation.llm.model_clients import create_model_client
 from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
+from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
 
 _API_BASE = "https://dashscope.aliyuncs.com/api/v1"
 
@@ -128,6 +130,32 @@ async def test_generate_video_sends_configured_key_model_and_base_url(monkeypatc
     assert (result.video_url, result.duration, result.resolution, result.format) == (
         "https://example.test/clip.mp4", 10, "1280*720", "mp4",
     )
+
+
+@pytest.mark.asyncio
+async def test_responses_mode_client_generates_images_too(monkeypatch):
+    calls = _fake_dashscope(
+        monkeypatch,
+        _ok(output={"choices": [{"message": {"content": [{"image": "https://example.test/out.png"}]}}]}),
+    )
+    client = create_model_client(
+        ModelClientConfig(
+            client_provider="DashScope",
+            api_mode="responses",
+            api_key="sk-test-key",
+            api_base=_API_BASE,
+            verify_ssl=False,
+        ),
+        ModelRequestConfig(model="configured-model"),
+    )
+
+    result = await client.generate_image([UserMessage(content="a red kite")])
+
+    assert isinstance(client, ResponsesModelClient)
+    assert [(call["sdk"], call["base_url"], call["api_key"], call["model"]) for call in calls] == [
+        ("MultiModalConversation", _API_BASE, "sk-test-key", "configured-model"),
+    ]
+    assert result.images == ["https://example.test/out.png"]
 
 
 _GENERATE_CALLS = [

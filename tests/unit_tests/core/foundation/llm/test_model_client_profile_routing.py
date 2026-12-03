@@ -1,6 +1,8 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+from unittest.mock import patch
+
 from openjiuwen.core.foundation.llm import Model
 from openjiuwen.core.foundation.llm.model_clients import create_model_client
 from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client import (
@@ -8,8 +10,15 @@ from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client im
     OpenAIAccountModelClient,
 )
 from openjiuwen.core.foundation.llm.model_clients.anthropic_model_client import AnthropicModelClient
+from openjiuwen.core.foundation.llm.model_clients.intelli_router_model_client import (
+    IntelliRouterModelClient,
+    _router_cache,
+)
 from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
+from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
 from openjiuwen.core.foundation.llm.schema.config import (
+    IntelliRouterConfig,
+    IntelliRouterDeploymentConfig,
     LLMAuthMode,
     LLMApiMode,
     ModelClientConfig,
@@ -142,7 +151,7 @@ def test_openai_account_alias_applies_when_default_auth_mode_was_materialized():
     assert isinstance(client, OpenAIAccountModelClient)
 
 
-def test_openai_responses_api_key_shape_stays_on_openai_client():
+def test_openai_responses_api_key_shape_routes_to_responses_client():
     config = ModelClientConfig(
         client_provider="OpenAI",
         api_mode=LLMApiMode.Responses,
@@ -153,7 +162,73 @@ def test_openai_responses_api_key_shape_stays_on_openai_client():
 
     client = create_model_client(config, _request_config())
 
-    assert isinstance(client, OpenAIModelClient)
+    assert isinstance(client, ResponsesModelClient)
+
+
+def test_vendor_aliases_route_to_responses_client_when_api_mode_requests_responses():
+    for provider, profile in (
+        ("OpenRouter", "openrouter"),
+        ("DeepSeek", "deepseek"),
+        ("DashScope", "dashscope"),
+        ("Moonshot", "moonshot"),
+    ):
+        config = ModelClientConfig(
+            client_provider=provider,
+            api_mode=LLMApiMode.Responses,
+            api_key="sk-test",
+            api_base="https://example.test/v1",
+            verify_ssl=False,
+        )
+
+        client = create_model_client(config, _request_config())
+
+        assert isinstance(client, ResponsesModelClient)
+        assert client.model_client_config.client_provider == ProviderType.OpenAI.value
+        assert client.model_client_config.endpoint_profile == profile
+        assert client.model_client_config.legacy_client_provider == provider
+
+
+def test_clients_without_a_responses_mode_keep_their_protocol_and_warn():
+    anthropic_config = ModelClientConfig(
+        client_provider="Anthropic",
+        api_mode=LLMApiMode.Responses,
+        api_key="sk-test",
+        api_base="https://api.anthropic.com",
+        verify_ssl=False,
+    )
+    router_config = ModelClientConfig(
+        client_provider="intelli_router",
+        api_mode=LLMApiMode.Responses,
+        verify_ssl=False,
+        intelli_router=IntelliRouterConfig(
+            model_group_id="group-1",
+            deployments=[
+                IntelliRouterDeploymentConfig(
+                    route_id="route-1",
+                    model_name="qwen-turbo",
+                    api_key="sk-test",
+                    api_base="https://dashscope.aliyuncs.com",
+                    provider="dashscope",
+                )
+            ],
+        ),
+    )
+    routers_before = set(_router_cache)
+    try:
+        for config, expected_client in (
+            (anthropic_config, AnthropicModelClient),
+            (router_config, IntelliRouterModelClient),
+        ):
+            with patch("openjiuwen.core.foundation.llm.model_clients.llm_logger") as logger:
+                client = create_model_client(config, _request_config())
+
+            assert isinstance(client, expected_client)
+            logger.warning.assert_called_once()
+            assert "api_mode='responses' is ignored" in logger.warning.call_args.args[0]
+    finally:
+        # The IntelliRouter client caches its router for the whole process.
+        for key in set(_router_cache) - routers_before:
+            _router_cache.pop(key, None)
 
 
 def test_anthropic_provider_routes_to_anthropic_client():
