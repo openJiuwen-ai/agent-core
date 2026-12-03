@@ -33,8 +33,8 @@
 
 1. **Workspace 与 worktree 路径不相交**。Workspace 路径由 `paths.team_home(team_name) / "team-workspace"` 派生（或 config 显式指定 `root_path`）；worktree 路径由 `WorktreeManager.config` 决定。两者不能互相覆盖也不能互为子目录。`.team` 符号链接挂在**成员 workspace** 里（`mount_into_workspace`）——worktree 隔离只移动 cwd、不移动 workspace（[[F_69]]），所以挂载点跟着 workspace 走。`mount_into_worktree` 目前无调用方。
 2. **`paths.py` 是路径布局唯一真相源**。Workspace 的默认根、artifact 子目录、挂载点都从 `team_home(team_name)` 推出；`agent_configurator.create_workspace_manager` 不绕开 `team_home`。Config 的 `root_path` 是用户覆盖入口，不是新增散落硬编码的理由。
-3. **本地成员使用短绝对路径**。`team_workspace_access_path` 从物理根派生同一台机器上稳定的文件系统链接。POSIX 使用当前用户专用目录内的符号链接，Windows 使用用户临时目录下的 junction。创建受限、链接冲突、路径含空格或没有缩短时公告物理绝对路径。沙箱工具使用物理绝对路径。成员工作区的 `.team` 挂载和旧参数仍受支持。清理团队时仅移除经目标校验的短链接。
-4. **Windows 兜底用 junction，不静默忽略**。`os.symlink` 在 Windows 因权限失败时退到 `mklink /J`；junction 创建失败抛 `OSError`，不允许 catch-all 当成功处理。
+3. **本地成员使用短绝对路径**。`team_workspace_access_path` 从物理根派生同一台机器上稳定的文件系统链接。POSIX 在可信的系统或用户临时目录内创建当前用户专用的符号链接目录，Windows 在用户配置文件内的临时目录创建 junction，别名目录继承父目录 ACL。若系统临时目录位于用户配置文件外，尝试使用用户的 LocalAppData Temp。创建受限、链接冲突、路径不适合 Shell 或没有缩短时记录原因并公告物理绝对路径。内置沙箱成员仍收到物理路径，实际可见性由沙箱挂载决定。宿主机上的外部 CLI 使用本地路径，跨执行环境交接需使用接收方可见的路径。成员工作区的 `.team` 挂载和旧参数仍受支持。清理团队时仅移除经目标校验的短链接。
+4. **成员工作区的 `.team` 挂载失败必须显式处理**。`os.symlink` 在 Windows 因权限失败时退到 `mklink /J`；junction 创建失败抛 `OSError`，不允许 catch-all 当成功处理。
 5. **文件锁是单一权威，按文件路径粒度**。LOCAL 模式：`TeamWorkspaceManager._locks` 是唯一权威。DISTRIBUTED 模式：leader 节点是唯一权威，远端通过 `WorkspaceLockRequestEvent` 走 messager 请求 leader 决议。同一文件不存在两个并发持锁人。
 6. **过期锁自动回收，可重入刷新**。`WorkspaceFileLock.is_expired()` 由 `acquired_at + timeout_seconds` 与当前时间判定。`acquire_lock` 遇到他人过期锁直接覆盖；遇到自己持的锁刷新时间，不算冲突。
 7. **锁失败必须显式表达**。`acquire_lock` 返回 `False` 而非抛异常；`release_lock` 释放他人锁返回 `False`。`TeamWorkspaceRail.before_tool_call` 把 lock 拒绝写到 `ctx.extra["workspace_lock_rejected"]`，下游决定是否阻断写入——manager 层不静默吞写请求。
