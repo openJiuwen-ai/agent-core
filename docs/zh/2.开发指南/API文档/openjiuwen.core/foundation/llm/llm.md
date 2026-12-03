@@ -227,6 +227,10 @@ class openjiuwen.core.foundation.llm.model_clients.openai_model_client.OpenAIMod
 
 继承 `BaseModelClient`，对接兼容OpenAI格式的API，使用 `ModelClientConfig` 的 api_key、api_base、timeout、verify_ssl、ssl_cert 等；实现 `invoke`、`stream`，支持 tool_calls、output_parser。
 
+`api_base` 应填写带 `http://` 或 `https://` 的完整基础地址。仅填写主机（可含端口）时，客户端默认追加 `/v1`。已填写的路径会原样保留，完整地址末尾的 `/chat/completions` 会在拼接请求前去掉。
+
+**升级说明**：如果原先配置了 `https://gateway.example/llm`，并依赖客户端自动请求 `/llm/v1/chat/completions`，请将 `api_base` 更新为 `https://gateway.example/llm/v1`。如果服务实际使用 `/llm/chat/completions`，继续使用 `https://gateway.example/llm`。
+
 **参数**：
 
 * **model_config**(ModelRequestConfig)：模型请求参数。
