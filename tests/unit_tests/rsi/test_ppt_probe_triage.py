@@ -99,7 +99,7 @@ def test_unconfirmed_triage_does_not_invent_a_verdict():
     )
     found, triage = partition_probe_issues([checked, skipped, fresh], {"old", "missed"})
     assert [item.issue_id for item in found] == ["new"]
-    assert triage == [{"issue_id": "old", "verdict": "resolved", "evidence": "还在"}]
+    assert triage == [{"issue_id": "old", "verdict": "resolved", "evidence": "还在", "severity": "major"}]
 
 
 def test_acceptance_is_committed_before_the_fresh_scan(monkeypatch):
@@ -158,7 +158,9 @@ def test_failed_fresh_scan_keeps_the_committed_acceptance():
     assert record["issues"] == []
     assert record["status"] == "error"
     assert "not a pass" in record["reason"]
-    assert record["triage"] == [{"issue_id": "old", "verdict": "resolved", "evidence": "numbered badges"}]
+    assert record["triage"] == [
+        {"issue_id": "old", "verdict": "resolved", "evidence": "numbered badges", "severity": "minor"},
+    ]
 
 
 def test_verdict_payload_is_separate_from_a_fresh_probe_reply():

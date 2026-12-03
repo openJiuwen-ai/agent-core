@@ -112,7 +112,7 @@ def scoring_identity(file_hash: str | None, *, coverage_reference_sha256: str | 
     templates = [path for path in PROMPTS.glob("*.md") if path.name.split("_")[0] in DEFAULT_PROBES]
     templates.extend((PROMPTS / "_shared").glob("*.md"))
     templates.append(PROMPTS / "probe_registry.json")
-    identity = ["probe_pass_rate", VERSION, PROBE_INPUT_VERSION, file_hash, DEFAULT_PROBES,
+    identity = ["probe_part_score", VERSION, PROBE_INPUT_VERSION, file_hash, DEFAULT_PROBES,
                 {path.relative_to(PROMPTS).as_posix(): probe_hash(path) for path in templates}]
     if coverage_reference_sha256 is not None:
         identity.append(coverage_reference_sha256)
@@ -461,6 +461,7 @@ def _assess(
                 reason="\n".join(item.description for item in findings) or "No violation reported",
                 evidence="\n".join(item.evidence for item in findings if item.evidence),
                 affected_slides=sorted({number for item in findings for number in item.affected_slides}),
+                severities=[item.severity for item in findings],
             )
             issues.extend(findings)
             results[key] = result
@@ -487,6 +488,27 @@ def _aggregate(key: str, dimension: str, parts: list[ProbeJudgment]) -> ScoredPr
     )
 
 
+def _severity_name(value: object) -> str:
+    if hasattr(value, "value"):
+        value = value.value
+    return value.strip().lower() if isinstance(value, str) else ""
+
+
+def _record_severities(record: dict) -> list[str]:
+    found = []
+    for issue in record.get("issues") or []:
+        if isinstance(issue, dict):
+            name = _severity_name(issue.get("severity"))
+            if name:
+                found.append(name)
+    for item in record.get("triage") or []:
+        if isinstance(item, dict) and item.get("verdict") == "open":
+            name = _severity_name(item.get("severity"))
+            if name:
+                found.append(name)
+    return found
+
+
 def _fixed_part(record: dict) -> ProbeJudgment:
     raw_status = record.get("status")
     issues = record.get("issues", [])
@@ -497,13 +519,15 @@ def _fixed_part(record: dict) -> ProbeJudgment:
             value = value.get("description", "")
         if isinstance(value, str) and value.strip():
             evidence.append(value.strip())
+    status = raw_status if raw_status in {"passed", "failed"} else "incomplete"
     return ProbeJudgment(
-        status=raw_status if raw_status in {"passed", "failed"} else "incomplete",
+        status=status,
         reason=record.get("reason") or "\n".join(evidence) or (
             "Fixed probe found no violation in the checked scope" if raw_status == "passed"
             else "Fixed probe reported a violation" if raw_status == "failed" else "No valid fixed-probe judgment"
         ),
         evidence="\n".join(evidence), affected_slides=record.get("scope_slide_ids") or [],
+        severities=_record_severities(record) if status == "failed" else [],
     )
 
 
@@ -531,10 +555,35 @@ def _fixed_records(records: list[dict], slide_ids: set[int]) -> list[ScoredProbe
     return results
 
 
+# Passed 1. Incomplete is an unfinished call, so it stays in the denominator at 0.5.
+# A failed part uses its worst issue: minor 0.7, major 0.3, critical 0.
+_INCOMPLETE_CREDIT = 0.5
+_SEVERITY_CREDIT = {
+    "low": 0.7, "medium": 0.7, "minor": 0.7,
+    "high": 0.3, "major": 0.3,
+    "critical": 0.0,
+}
+
+
+def _part_credit(part: ProbeJudgment) -> float:
+    if part.status == "incomplete":
+        return _INCOMPLETE_CREDIT
+    if part.status != "failed":
+        return 1.0
+    credits = [_SEVERITY_CREDIT[item] for item in part.severities if item in _SEVERITY_CREDIT]
+    return min(credits) if credits else 0.0
+
+
+def _probe_credit(probe: ScoredProbe) -> float:
+    if not probe.parts:
+        return _INCOMPLETE_CREDIT
+    return sum(_part_credit(part) for part in probe.parts) / len(probe.parts)
+
+
 def _score(probes: list[ScoredProbe], scale: int, *, incomplete_as_zero: bool = False) -> float | None:
     if not probes or (not incomplete_as_zero and any(item.status == "incomplete" for item in probes)):
         return None
-    return round(sum(item.status == "passed" for item in probes) * scale / len(probes), 6)
+    return round(sum(_probe_credit(item) for item in probes) * scale / len(probes), 6)
 
 
 def _still_open(parts: list[ProbeJudgment], scopes: list[tuple[int, ...]], pending: list[Issue]) -> list[ProbeJudgment]:
@@ -542,15 +591,21 @@ def _still_open(parts: list[ProbeJudgment], scopes: list[tuple[int, ...]], pendi
     updated = list(parts)
     for issue in pending:
         for index, scope in enumerate(scopes):
-            if updated[index].status != "passed":
+            current = updated[index]
+            if current.status == "incomplete":
                 continue
             if issue.affected_slides and not set(issue.affected_slides) & set(scope):
                 continue
-            note = f"{issue.issue_id}: {issue.description}".strip()
-            updated[index] = ProbeJudgment(
-                status="failed", reason=note, evidence=issue.evidence or note,
-                affected_slides=sorted(set(issue.affected_slides) & set(scope) or scope),
-            )
+            severities = [*current.severities, issue.severity]
+            if current.status == "passed":
+                note = f"{issue.issue_id}: {issue.description}".strip()
+                updated[index] = ProbeJudgment(
+                    status="failed", reason=note, evidence=issue.evidence or note,
+                    affected_slides=sorted(set(issue.affected_slides) & set(scope) or scope),
+                    severities=severities,
+                )
+            else:
+                updated[index] = current.model_copy(update={"severities": severities})
     return updated
 
 

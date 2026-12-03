@@ -84,6 +84,7 @@ class ProbeJudgment(BaseModel):
     reason: str
     evidence: str = ""
     affected_slides: list[int] = Field(default_factory=list)
+    severities: list[str] = Field(default_factory=list)
 
 
 class ScoredProbe(ProbeJudgment):
@@ -99,7 +100,7 @@ class ProbeTally(BaseModel):
 
 class ProbeGradeReport(BaseModel):
     status: Literal["complete", "incomplete"]
-    scoring_method: Literal["probe_pass_rate"] = "probe_pass_rate"
+    scoring_method: Literal["probe_pass_rate", "probe_part_score"] = "probe_part_score"
     probe_file: str
     probe_sha256: str | None
     scoring_sha256: str | None

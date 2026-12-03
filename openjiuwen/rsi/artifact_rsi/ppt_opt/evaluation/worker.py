@@ -145,7 +145,10 @@ def partition_probe_issues(issues, prior_ids):
             continue
         verdict = "resolved" if issue.status == IssueStatus.RESOLVED else "open"
         evidence = issue.planned_fix or (issue.evidence.description if issue.evidence else "")
-        triage.append({"issue_id": issue.issue_id, "verdict": verdict, "evidence": evidence.strip()})
+        severity = issue.severity.value if hasattr(issue.severity, "value") else str(issue.severity)
+        triage.append({
+            "issue_id": issue.issue_id, "verdict": verdict, "evidence": evidence.strip(), "severity": severity,
+        })
     return fresh, triage
 
 

@@ -58,15 +58,15 @@ def test_equal_probe_scores_and_saved_definitions(tmp_path, monkeypatch):
         ([2], ["PPT05"]),
         ([2], ["PPT06"]),
     ])
-    assert first.scores.comprehensiveness == 5
-    assert first.scores.readability == 5
+    assert first.scores.comprehensiveness == pytest.approx(8.5)
+    assert first.scores.readability == pytest.approx(9.25)
     assert first.scores.fixed_probes == pytest.approx(10 * 13 / 16)
     assert first.report.dynamic.model_dump() == {"passed": 5, "total": 7}
     assert {probe.probe_id for probe in first.report.probes if probe.dimension == grade.FIXED_DIMENSION} == {
         "A01", "A02", "A03", "A04", "A06", "B01", "B07", "B09", "B10", "C01", "C02", "C05", "D02", "D04", "D05", "D06",
     }
     assert first.report.fixed.model_dump() == {"passed": 13, "total": 16}
-    assert first.total_score == pytest.approx(100 * 18 / 23)
+    assert first.total_score == pytest.approx(100 * 19.55 / 23)
     layout = next(item for item in first.report.probes if item.probe_id == "PPT05")
     assert [item.status for item in layout.parts] == ["passed", "failed"]
     assert layout.affected_slides == [2] and "slide 2" in layout.evidence
@@ -225,7 +225,7 @@ def test_one_dynamic_probe_failure_leaves_the_others_running(tmp_path, monkeypat
     assert insight.status == "passed" and "Counted as passed" in insight.reason
     assert insight.parts[0].status == "incomplete" and "BudgetExceeded" in insight.parts[0].reason
     assert other.status == "passed"
-    assert result.total_score == 100 and result.report.status == "incomplete"
+    assert result.total_score == pytest.approx(100 * 22.5 / 23) and result.report.status == "incomplete"
 
 
 @pytest.mark.parametrize(("statuses", "expected", "reason"), [
@@ -242,16 +242,31 @@ def test_probe_aggregation_uses_completed_judgments(statuses, expected, reason):
     assert result.parts == parts
 
 
+def test_part_credit_uses_the_worst_issue_and_keeps_incomplete_in_the_average():
+    assert grade._part_credit(ProbeJudgment(status="passed", reason="ok")) == 1
+    assert grade._part_credit(ProbeJudgment(status="incomplete", reason="missing")) == 0.5
+    assert grade._part_credit(ProbeJudgment(status="failed", reason="bad", severities=["minor", "critical"])) == 0
+    assert grade._part_credit(ProbeJudgment(status="failed", reason="bad", severities=["low"])) == 0.7
+    assert grade._part_credit(ProbeJudgment(status="failed", reason="bad", severities=["high"])) == 0.3
+    assert grade._part_credit(ProbeJudgment(status="failed", reason="bad")) == 0
+    probe = grade._aggregate("B07", "fixed_probes", [
+        ProbeJudgment(status="passed", reason="ok"),
+        ProbeJudgment(status="incomplete", reason="missing"),
+        ProbeJudgment(status="failed", reason="bad", severities=["major"]),
+    ])
+    assert grade._probe_credit(probe) == pytest.approx((1 + 0.5 + 0.3) / 3)
+
+
 def test_incomplete_parts_contribute_scores_but_leave_coverage_incomplete(tmp_path, monkeypatch):
     GradeJudge(monkeypatch, omit="PPT04")
     fixed = fixed_records(missing=["C01"])
     result = _grade(tmp_path, omit_slide=True, fixed=fixed)
-    assert result.total_score == 100
+    assert result.total_score == pytest.approx(100 * 22 / 23)
     assert result.report.status == "incomplete"
     assert result.scores.comprehensiveness == 10
-    assert result.scores.readability == 10
+    assert result.scores.readability == pytest.approx(7.5)
     assert result.scores.layout_aesthetics is None
-    assert result.scores.fixed_probes == 10
+    assert result.scores.fixed_probes == pytest.approx(10 * 15.5 / 16)
     assert result.report.fixed.passed == result.report.fixed.total == 16
     assert not flow._passed(_report(result), FlowConfig(quality_target=0))
 
@@ -267,7 +282,7 @@ def test_empty_parts_contribute_scores_but_leave_coverage_incomplete(tmp_path, m
 
     monkeypatch.setattr(grade, "_judge", slide_only)
     result = grade.grade_deck(tmp_path, 1, {}, [], ([], {}), "model", fixed_records=fixed_records(slides=[]))
-    assert result.total_score == 100 and result.report.status == "incomplete"
+    assert result.total_score == pytest.approx(100 * 19.5 / 23) and result.report.status == "incomplete"
     dynamic = [probe for probe in result.report.probes if probe.dimension != grade.FIXED_DIMENSION]
     assert dynamic and all(probe.status == "passed" and not probe.parts for probe in dynamic)
 
@@ -283,12 +298,12 @@ def test_fixed_probe_counts_all_required_parts_once(tmp_path, monkeypatch, probe
          "issues": [{"evidence": {"description": "Missing a key chart"}}]},
     ])
     result = _grade(tmp_path, fixed=fixed)
-    assert result.total_score == pytest.approx(100 * 22 / 23)
+    assert result.total_score == pytest.approx(100 * 22.5 / 23)
     assert next(item for item in result.report.probes if item.probe_id == probe_id).reason == "Missing a key chart"
     record["parts"][0]["status"] = "skipped"
     result = _grade(tmp_path, fixed=fixed)
-    assert result.total_score == pytest.approx(100 * 22 / 23)
-    assert result.report.status == "incomplete" and result.scores.fixed_probes == pytest.approx(10 * 15 / 16)
+    assert result.total_score == pytest.approx(100 * 22.25 / 23)
+    assert result.report.status == "incomplete" and result.scores.fixed_probes == pytest.approx(10 * 15.25 / 16)
 
 
 def test_corrupt_probe_file_is_preserved(tmp_path, monkeypatch):
@@ -394,7 +409,7 @@ def test_empty_deck_judgment_logs_diagnostics(tmp_path, monkeypatch, generation_
         result = _grade(tmp_path)
 
     assert result.report.status == "incomplete"
-    assert result.scores.comprehensiveness == 10
+    assert result.scores.comprehensiveness == pytest.approx(7.5)
     assert result.scores.insight == 10
     assert result.scores.layout_aesthetics is None
     log_text = log_path.read_text(encoding="utf-8")
