@@ -691,6 +691,8 @@ class SpawnTeammateTool(_SpawnToolBase):
     #: argument it has no way to pass.
     _FORK_PARAMS = ("fork", "fork_source", "fork_mode")
     _FORK_SLOTS = frozenset({"fork_usage", "fork_param_rows"})
+    #: Fork prose for a leader without a local conversation to inherit.
+    _MEMBER_SOURCE_FORK_SLOTS = frozenset({"fork_member_source"})
     #: Properties that only a local teammate can take.
     _LOCAL_ONLY_PARAMS = ("isolation", "permissions", *_FORK_PARAMS)
     _EXTERNAL_CLI_SLOTS = frozenset({"external_cli_usage"})
@@ -717,8 +719,10 @@ class SpawnTeammateTool(_SpawnToolBase):
         """
         external_cli_enabled = bool(team.external_cli_kinds())
         builtin_models_enabled = external_cli_enabled and team.builtin_models_enabled()
+        member_source_fork = fork_enabled and not team.leader_forkable()
         omit_slots = frozenset().union(
             () if fork_enabled else self._FORK_SLOTS,
+            () if member_source_fork else self._MEMBER_SOURCE_FORK_SLOTS,
             () if external_cli_enabled else self._EXTERNAL_CLI_SLOTS,
             () if builtin_models_enabled else self._BUILTIN_MODEL_SLOTS,
         )
@@ -769,7 +773,10 @@ class SpawnTeammateTool(_SpawnToolBase):
                 },
                 "fork_source": {
                     "type": "string",
-                    "description": t("spawn_teammate", "fork_source"),
+                    "description": t(
+                        "spawn_teammate",
+                        "fork_source_member_only" if member_source_fork else "fork_source",
+                    ),
                 },
                 "fork_mode": {
                     "type": "string",
@@ -824,6 +831,11 @@ class SpawnTeammateTool(_SpawnToolBase):
                     "disabled (enable_fork=False on TeamAgentSpec). Spawn the "
                     "teammate without these arguments, or enable fork in the team spec."
                 )
+        fork_value = inputs.get("fork")
+        if self._fork_enabled and fork_value and fork_value not in ("false", False):
+            err = self.team.fork_source_error(inputs.get("fork_source"))
+            if err:
+                return self._fail(err)
         goal = inputs.get("goal")
         if goal is not None and not self._member_goal_enabled:
             return self._fail(
@@ -861,7 +873,6 @@ class SpawnTeammateTool(_SpawnToolBase):
             permissions_override=inputs.get("permissions"),
             goal=goal,
         )
-        fork_value = inputs.get("fork")
         if result.ok and fork_value and fork_value not in ("false", False):
             self.team.mark_fork_on_spawn(
                 member_name,

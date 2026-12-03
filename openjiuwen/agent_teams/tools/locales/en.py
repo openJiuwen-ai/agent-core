@@ -131,6 +131,11 @@ STRINGS: dict[str, str] = {
         "Set to a teammate name (e.g. 'understander') to fork from that member. "
         "The source member must already be spawned and running in-process"
     ),
+    "spawn_teammate.fork_source_member_only": (
+        "Name of the member whose context to fork from; required when forking. Must be a native "
+        "teammate already spawned in-process, never the leader (the leader runs on a third-party "
+        "harness and holds no context to inherit)"
+    ),
     "spawn_teammate.fork_mode": (
         "Which side of the checkpoint to keep. Options: 'full' (the source's "
         "whole context, default for fork=true), 'before' (messages before the "
@@ -306,6 +311,10 @@ STRINGS: dict[str, str] = {
     "spawn_expert.fork_source": (
         "Requires fork=true. Omit or name the leader for live self-context, "
         "or name an idle native teammate for its last completed turn"
+    ),
+    "spawn_expert.fork_source_member_only": (
+        "Required with fork=true. Name an idle in-process native teammate to inherit its last "
+        "completed turn; never the leader, which runs on a third-party harness"
     ),
     "spawn_expert.expert": (
         "Required. A single expert's package name; with group, a member name of that group (not leader)"
