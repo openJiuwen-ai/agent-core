@@ -432,11 +432,12 @@ def _read_directory_entries(
         _raise_inventory_error("Skill scan exceeds the configured directory limit")
     budget.directories += 1
     entries: list[_SafeDirectoryEntry] = []
-    anchored = supports_anchored_open()
-    directory_fd = open_directory_no_follow(directory, root=root) if anchored else None
-    if (anchored and directory_fd is None) or (
-        not anchored and not is_checked_path_beneath(root, directory, directory=True)
-    ):
+    directory_fd = None
+    if supports_anchored_open():
+        directory_fd = open_directory_no_follow(directory, root=root)
+        if directory_fd is None:
+            raise OSError("directory could not be opened beneath the configured root")
+    elif not is_checked_path_beneath(root, directory, directory=True):
         raise OSError("directory could not be opened beneath the configured root")
     try:
         iterator_source = directory_fd if directory_fd is not None else directory
