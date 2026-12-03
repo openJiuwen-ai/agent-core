@@ -316,6 +316,78 @@ def test_stream_parser_ignores_deltas_for_unknown_items():
     assert parser.parse({"type": "response.function_call_arguments.delta", "item_id": "fc_x", "delta": "{"}) is None
 
 
+# ---------------------------------------------------------------------------
+# FEAT-147: output_index propagation
+# ---------------------------------------------------------------------------
+
+
+def test_stream_parser_uses_output_index_from_added_event():
+    """output_index from the protocol event is used, not hardcoded 0."""
+    parser = ResponsesStreamParser()
+    events = [
+        {"type": "response.output_item.added", "output_index": 0,
+         "item": _function_call_item("fc_1", "call_1", "read", "")},
+        {"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": '{"p":1}'},
+        {"type": "response.output_item.done",
+         "item": _function_call_item("fc_1", "call_1", "read", '{"p":1}')},
+    ]
+    chunks = [parser.parse(e) for e in events]
+    assert chunks[0].tool_calls[0].index == 0
+    assert chunks[1].tool_calls[0].index == 0
+    assert chunks[2].tool_calls[0].index == 0
+
+
+def test_stream_parser_parallel_tools_have_distinct_indices():
+    """Two tool calls (sequential in stream) get indices 0 and 1 from output_index."""
+    parser = ResponsesStreamParser()
+    events = [
+        # Tool 1: added → delta → done
+        {"type": "response.output_item.added", "output_index": 0,
+         "item": _function_call_item("fc_1", "call_1", "read", "")},
+        {"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": '{"p":1}'},
+        {"type": "response.output_item.done",
+         "item": _function_call_item("fc_1", "call_1", "read", '{"p":1}')},
+        # Tool 2: added → delta → done
+        {"type": "response.output_item.added", "output_index": 1,
+         "item": _function_call_item("fc_2", "call_2", "write", "")},
+        {"type": "response.function_call_arguments.delta", "item_id": "fc_2", "delta": '{"p":2}'},
+        {"type": "response.output_item.done",
+         "item": _function_call_item("fc_2", "call_2", "write", '{"p":2}')},
+    ]
+    chunks = [parser.parse(e) for e in events]
+
+    # added chunks
+    assert chunks[0].tool_calls[0].index == 0
+    assert chunks[3].tool_calls[0].index == 1
+    # delta chunks
+    assert chunks[1].tool_calls[0].index == 0
+    assert chunks[4].tool_calls[0].index == 1
+    # done chunks
+    assert chunks[2].tool_calls[0].index == 0
+    assert chunks[5].tool_calls[0].index == 1
+
+    message = _accumulate(chunks)
+    assert len(message.tool_calls) == 2
+    assert message.tool_calls[0].index == 0
+    assert message.tool_calls[1].index == 1
+    assert message.tool_calls[0].arguments == '{"p":1}'
+    assert message.tool_calls[1].arguments == '{"p":2}'
+
+
+def test_stream_parser_missing_output_index_falls_back_to_sequence():
+    """When output_index is absent, fall back to sequential assignment."""
+    parser = ResponsesStreamParser()
+    events = [
+        {"type": "response.output_item.added",
+         "item": _function_call_item("fc_1", "call_1", "read", "")},
+        {"type": "response.output_item.added",
+         "item": _function_call_item("fc_2", "call_2", "write", "")},
+    ]
+    chunks = [parser.parse(e) for e in events]
+    assert chunks[0].tool_calls[0].index == 0
+    assert chunks[1].tool_calls[0].index == 1
+
+
 @pytest.mark.asyncio
 async def test_create_response_posts_to_openai_account_backend():
     async def handler(request: httpx.Request) -> httpx.Response:

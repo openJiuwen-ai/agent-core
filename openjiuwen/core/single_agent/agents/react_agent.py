@@ -2206,6 +2206,32 @@ class ReActAgent(BaseAgent):
                         )
                     )
                     chunk_index += 1
+
+                # Emit tool-call argument deltas as llm_output frames so the
+                # frontend can display tool parameters arriving token-by-token.
+                # Only non-empty deltas are emitted; the trailing empty delta
+                # that closes a tool call is filtered here (same gate as content).
+                if chunk.tool_calls:
+                    tool_call_deltas = []
+                    for tc in chunk.tool_calls:
+                        if not tc.name and not tc.arguments:
+                            continue
+                        delta = tc.model_dump(exclude_none=True)
+                        delta.pop("response_item_id", None)
+                        tool_call_deltas.append(delta)
+                    if tool_call_deltas:
+                        ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = True
+                        await session.write_stream(
+                            OutputSchema(
+                                type="llm_output",
+                                index=chunk_index,
+                                payload={
+                                    "tool_calls": tool_call_deltas,
+                                    "result_type": "answer",
+                                },
+                            )
+                        )
+                        chunk_index += 1
         except Exception as exc:
             if image_input_present and self._is_image_input_unsupported_error(exc):
                 ai_message = self._build_image_input_unsupported_message()

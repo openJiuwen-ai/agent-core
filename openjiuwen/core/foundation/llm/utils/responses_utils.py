@@ -271,6 +271,8 @@ class ResponsesStreamParser:
         self._model_name = model_name
         # Response item id -> (tool call id, arguments emitted so far).
         self._streamed_calls: dict[str, tuple[str, str]] = {}
+        # Response item id -> output_index from the protocol event.
+        self._item_indices: dict[str, int] = {}
         # Whether a function call was emitted, so the terminal event can report
         # ``tool_calls`` as Chat Completions does.
         self._has_function_call = False
@@ -321,7 +323,11 @@ class ResponsesStreamParser:
             # Without an item id the deltas cannot be attributed; the done
             # event will deliver the whole call instead.
             return None
-        tool_call = _tool_call_from_response_item(item, index=0)
+        output_index = event.get("output_index")
+        if output_index is None:
+            output_index = len(self._item_indices)
+        self._item_indices[item_id] = output_index
+        tool_call = _tool_call_from_response_item(item, index=output_index)
         initial_arguments = _json_argument_string(item.get("arguments") or "")
         tool_call.arguments = initial_arguments
         self._streamed_calls[item_id] = (tool_call.id or "", initial_arguments)
@@ -344,7 +350,7 @@ class ResponsesStreamParser:
                     type="function",
                     name="",
                     arguments=delta,
-                    index=0,
+                    index=self._item_indices.get(item_id, 0),
                     response_item_id=item_id,
                 ),
             ],
@@ -356,8 +362,8 @@ class ResponsesStreamParser:
         if not isinstance(item, dict) or item.get("type") != "function_call":
             return None
 
-        tool_call = _tool_call_from_response_item(item, index=0)
         item_id = str(item.get("id") or "").strip()
+        tool_call = _tool_call_from_response_item(item, index=self._item_indices.get(item_id, 0))
         streamed = self._streamed_calls.pop(item_id, None)
         if streamed is not None:
             _, emitted_arguments = streamed
