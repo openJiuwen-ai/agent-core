@@ -8,6 +8,10 @@ from typing import List, Optional
 from openjiuwen.core.foundation.store.base_embedding import EmbeddingConfig
 
 
+class EmbeddingAuthError(RuntimeError):
+    """Embedding endpoint rejected credentials; retrying every chunk cannot succeed."""
+
+
 class EmbeddingProvider(ABC):
     """Base class for embedding providers."""
 
@@ -123,6 +127,8 @@ class OpenAICompatibleEmbeddingProvider(EmbeddingProvider):
             }
         )
         
+        if response.status_code in (401, 403):
+            raise EmbeddingAuthError(f"Embedding API rejected credentials: {response.text}")
         if response.status_code != 200:
             raise RuntimeError(f"Embedding API failed: {response.text}")
         
