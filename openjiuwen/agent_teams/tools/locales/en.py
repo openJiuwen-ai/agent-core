@@ -594,6 +594,7 @@ STRINGS: dict[str, str] = {
     "claim_task.upstream_note_hint": (
         "For an upstream task's full completion note, call `view_task(action='note', task_id=...)`."
     ),
+    "claim_task.unblocked_header": "This completion unblocked the following tasks (ready to start or claim):",
     # ===== member_complete_task ===============================================
     # member_complete_task._desc lives in descs/en/task/member_complete_task.md
     "member_complete_task.task_id": (
