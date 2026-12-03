@@ -18,7 +18,7 @@ author_email: chengshuo5@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/external/member_runtime.py`、`openjiuwen/agent_teams/external/cli_agent/spawn.py`、`openjiuwen/agent_teams/spawn/external_cli_spawn.py` |
-| 最近一次修订日期 | 2026-11-23 |
+| 最近一次修订日期 | 2026-12-03 |
 | 关联 feature | F_95_dsh-external-harness-adapter.md、F_96_protocol-harness-providers-and-member-migration.md、F_113_external-harness-builtin-model-selection.md、F_114_swarmflow-thirdparty-agent.md、F_115_external-session-fork.md、F_116_swarmflow-thirdparty-model-source.md、F_117_third-party-harness-provider-members.md、harness F_08_provider-owned-model-config.md、harness F_09_auth-fallback-as-a-protocol-capability.md、F_125_team-expert-catalog-and-spawn.md、F_20261110_1851_leader-external-harness.md、F_20261123_1059_external-member-execution-environment.md |
 
 ## 范围 / 边界
@@ -142,8 +142,10 @@ runtime 何时构建、session 相关的绑定何时发生。
     backend 上的回调（成员拉起、模型分配、`on_team_built`），stdio MCP 只有最小 backend 接不住，所以
     `leader.cli_agent` 的 `backend_for(...).kind` 必须是 `sdk`（claude / codex），由 spec 校验保证。工具集与
     leader 提示词按同一组模式轴解析（`dispatch_mode` / `team_mode` / `bootstrap_mode` / `lifecycle` /
-    `teammate_mode`），并排除要对本地 DeepAgent 对话做快照的 `checkpoint` / `list_checkpoints`；
-    `enable_fork` 与 `leader.cli_agent` 同开时 spec 校验拒绝。Leader 不绑定可靠性上下文与认证 fallback 持久化；
+    `teammate_mode`），并排除要对本地 DeepAgent 对话做快照的 `checkpoint`。`enable_fork` 可与
+    `leader.cli_agent` 同开：Leader 保留 `list_checkpoints`，fork 来源只能是进程内原生队友，
+    `TeamBackend.leader_forkable()` 为 False，`spawn_teammate` / `spawn_expert` 在登记成员前拒绝省略
+    `fork_source` 或以 Leader 为来源的 fork。Leader 不绑定可靠性上下文与认证 fallback 持久化；
     它没有上级可报，所以构建时打开 `surface_turn_failures`：FAILED turn 由
     `HarnessIOAdapter(emit_turn_failure=True)` 投影成 DeepAgent 的 `task_failed` 帧进入 Leader 的输出流。
     teammate 默认关闭，失败仍走 leader 邮箱。
