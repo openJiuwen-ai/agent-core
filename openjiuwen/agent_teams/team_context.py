@@ -71,6 +71,7 @@ TEAM_CONTEXT_STATE_KEY = "team_prompt_context"
 # Baseline fields.
 _IDENTITY_EMITTED = "identity_emitted"
 _TEAM_INFO_MTIME = "team_info_mtime"
+_TEAM_WORKSPACE_REFERENCE = "team_workspace_reference"
 _ROSTER_MTIME = "roster_mtime"
 _ROSTER = "roster"
 
@@ -247,9 +248,11 @@ class TeamContextTracker:
         if self._team_backend is None:
             return None
         mtime = await self._team_backend.get_team_updated_at()
-        if mtime == baseline.get(_TEAM_INFO_MTIME):
+        reference = self._team_workspace_path or self._team_workspace_mount
+        if mtime == baseline.get(_TEAM_INFO_MTIME) and reference == baseline.get(_TEAM_WORKSPACE_REFERENCE):
             return None
         updated[_TEAM_INFO_MTIME] = mtime
+        updated[_TEAM_WORKSPACE_REFERENCE] = reference
         info = await self._team_backend.get_team_info()
         if info is None:
             return None

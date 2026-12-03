@@ -4,8 +4,8 @@
 
 """Workspace metadata tool for lock management and version history.
 
-File I/O goes through standard read_file/write_file/glob via the .team/
-mount point. This tool ONLY handles lock management and version history
+File I/O goes through standard read_file/write_file/glob against the shared
+workspace. This tool ONLY handles lock management and version history
 queries that have no filesystem equivalent.
 """
 
@@ -25,8 +25,8 @@ if TYPE_CHECKING:
 class WorkspaceMetaTool(TeamTool):
     """Workspace metadata operations (lock management and version history).
 
-    File I/O goes through standard read_file/write_file/glob via the .team/
-    mount point. This tool ONLY handles lock management and version history
+    File I/O goes through standard read_file/write_file/glob against the shared
+    workspace. This tool ONLY handles lock management and version history
     queries that have no filesystem equivalent.
     """
 

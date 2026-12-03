@@ -517,6 +517,7 @@ class TeamPermissionRail(PermissionInterruptRail):
 |---|---|---|
 | `identity_emitted` | `bool` | 身份段是否已投递（恒定内容，一次性）|
 | `team_info_mtime` | `int` | 最后一次投递对应的 `get_team_updated_at()` 值 |
+| `team_workspace_reference` | `str \| None` | 最后一次公告的共享目录路径。旧会话恢复时，路径变化会触发重新公告 |
 | `roster_mtime` | `int` | 最后一次投递对应的 `get_members_max_updated_at()` 值 |
 | `roster` | `list[dict[str, str]]` | 最后一次告知该成员的 peer 名册；增量 diff 的 old 侧。**key 不存在**表示还没发过快照，与"存了一个空列表"语义不同 |
 
