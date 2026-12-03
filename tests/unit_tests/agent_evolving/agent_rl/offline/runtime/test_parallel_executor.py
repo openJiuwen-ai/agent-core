@@ -24,7 +24,17 @@ def rl_executor(rl_task_queue):
 
 @pytest.fixture(autouse=True)
 def observability_lifecycle(monkeypatch):
-    state = {"initialized": False, "init_calls": [], "shutdown_calls": 0}
+    state = {
+        "initialized": False,
+        "init_calls": [],
+        "shutdown_calls": 0,
+        # Harness-tier gate. Defaults to "already enabled" so the pre-existing
+        # tests keep exercising only the provider layer; the rollback test flips
+        # it to a gate that never opens.
+        "tracing_enabled": True,
+        "acquire_calls": 0,
+        "release_calls": 0,
+    }
 
     def init(config, *, additional_span_processors=()):
         state["initialized"] = True
@@ -34,10 +44,33 @@ def observability_lifecycle(monkeypatch):
         state["initialized"] = False
         state["shutdown_calls"] += 1
 
+    def is_tracing_enabled():
+        return state["tracing_enabled"]
+
+    def acquire_observability(config, *, export=True):
+        state["acquire_calls"] += 1
+
+    def release_observability():
+        state["release_calls"] += 1
+
     monkeypatch.setattr(parallel_executor_module, "is_initialized", lambda: state["initialized"])
     monkeypatch.setattr(parallel_executor_module, "get_config", lambda: None)
     monkeypatch.setattr(parallel_executor_module, "init_observability", init)
     monkeypatch.setattr(parallel_executor_module, "shutdown_observability", shutdown)
+    # The tracing helpers are imported inside _prepare_observability, so the
+    # source modules are the patch targets.
+    monkeypatch.setattr(
+        "openjiuwen.harness.observability.setup.is_tracing_enabled",
+        is_tracing_enabled,
+    )
+    monkeypatch.setattr(
+        "openjiuwen.harness.observability.setup.release_observability",
+        release_observability,
+    )
+    monkeypatch.setattr(
+        "openjiuwen.harness.observability.acquire_observability",
+        acquire_observability,
+    )
     return state
 
 
@@ -128,3 +161,49 @@ async def test_setters_affect_execution(rl_task_queue):
     collected_rollouts = await rl_task_queue.get_rollouts()
     assert len(collected_rollouts) >= 1
     assert any(r.task_id == "tid1" for r in collected_rollouts.values())
+
+
+@pytest.mark.asyncio
+async def test_tracing_gate_failure_rolls_back_acquire(rl_executor, observability_lifecycle) -> None:
+    """acquire() ran but the gate never opened: nothing may stay owned.
+
+    ``_prepare_observability`` is called outside ``start()``'s try block, so
+    ``start()``'s rollback cannot cover this failure. Leaving the ownership
+    flags set would make the next ``start()`` init/acquire on top of a provider
+    nobody shuts down.
+    """
+    from openjiuwen.core.common.exception.errors import BaseError
+
+    observability_lifecycle["tracing_enabled"] = False
+
+    with pytest.raises(BaseError):
+        await rl_executor.start()
+
+    assert observability_lifecycle["acquire_calls"] == 1
+    assert observability_lifecycle["release_calls"] == 1
+    assert observability_lifecycle["shutdown_calls"] == 1
+    assert rl_executor._owns_harness_tracing is False
+    assert rl_executor._owns_observability_runtime is False
+    assert rl_executor.is_running() is False
+
+    # A retry must start clean rather than double-acquire.
+    observability_lifecycle["tracing_enabled"] = True
+    await rl_executor.start()
+    await rl_executor.stop()
+    assert observability_lifecycle["acquire_calls"] == 1
+
+
+@pytest.mark.asyncio
+async def test_rollback_releases_only_owned_layers(rl_task_queue, observability_lifecycle) -> None:
+    """An externally initialised runtime is not shut down by our rollback."""
+    observability_lifecycle["initialized"] = True  # someone else owns it
+
+    executor = ParallelRuntimeExecutor(data_store=rl_task_queue, num_workers=1)
+    observability_lifecycle["tracing_enabled"] = False
+
+    with pytest.raises(Exception):
+        await executor.start()
+
+    assert observability_lifecycle["release_calls"] == 1
+    assert observability_lifecycle["shutdown_calls"] == 0
+    assert executor._owns_observability_runtime is False
