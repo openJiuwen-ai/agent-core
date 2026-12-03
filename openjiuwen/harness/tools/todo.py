@@ -45,6 +45,10 @@ class TodoWriteTool(Tool):
             raise ValueError("Invalid todo session ID")
         return str(self.workspace.joinpath(*session_path.parts, "todo.json"))
 
+    def get_file_path(self, session_id: str) -> str:
+        """Expose the todo file path to step-resume coordination helpers."""
+        return self._path(session_id)
+
     async def _read(self, path: str) -> tuple[list[TodoItem], str | None]:
         try:
             result = await self.fs.read_file(path, mode="bytes")

@@ -17,6 +17,7 @@ from openjiuwen.core.session.session import BaseSession
 
 if TYPE_CHECKING:
     from openjiuwen.core.context_engine.schema.conversation import SessionConversationStore
+    from openjiuwen.core.session.checkpointer.step_storage import StepResume
 
 
 class Checkpointer(ABC):
@@ -144,6 +145,43 @@ class Checkpointer(ABC):
     def graph_store(self) -> Store:
         ...
 
+    async def save_agent_step(
+        self,
+        session: BaseSession,
+        iteration: int,
+        query: str = "",
+        final: bool = False,
+    ) -> None:
+        """Append one completed ReAct iteration as a durable increment.
+
+        Default: no-op, so backends that do not keep step records keep their
+        current behavior. Implemented by ``PersistenceCheckpointer``.
+
+        Args:
+            session: The agent session whose state is being recorded.
+            iteration: Iteration index of the completed step.
+            query: User query of the run; inherited from the last record when
+                empty and no iteration is known.
+            final: Record the task as finished instead of an intermediate step.
+        """
+        return None
+
+    def begin_agent_steps(self, session: BaseSession) -> "StepResume | None":
+        """Take the pending resume point (once) and mark the run active."""
+        return None
+
+    def peek_agent_step_resume(self, session: BaseSession) -> "StepResume | None":
+        """Read the pending resume point without consuming it."""
+        return None
+
+    async def end_agent_steps(self, session: BaseSession, interrupted: bool) -> None:
+        """Close the current run, recording whether it stopped for confirmation."""
+        return None
+
+    def settle_agent_steps(self, session: BaseSession) -> None:
+        """Mark a replayed run idle when this run does not write step records."""
+        return None
+
 
 class Storage(ABC):
     @abstractmethod
@@ -172,6 +210,24 @@ SESSION_NAMESPACE_AGENT_TEAM = "agent-team"
 SESSION_NAMESPACE_WORKFLOW = "workflow"
 # Namespace for graph state under workflow (separated from workflow's own state)
 WORKFLOW_NAMESPACE_GRAPH = "workflow-graph"
+
+
+def safe_agent_id(session: BaseSession) -> str | None:
+    """Return the session's agent id, or None when the session has none.
+
+    Standalone agent sessions may be built without a card, and
+    ``AgentSession.agent_id()`` raises ``AttributeError`` for them. Checkpoint
+    receivers treat such a session as non-persistent instead of failing the
+    turn, so every caller that needs an agent id goes through this helper.
+    """
+    try:
+        agent_id = session.agent_id()
+    except Exception:  # noqa: BLE001 - card-less sessions are a supported shape
+        session_logger.debug(
+            "agent id unavailable for session %s", session.session_id(), exc_info=True
+        )
+        return None
+    return agent_id or None
 
 
 def build_key(*parts: str) -> str:
