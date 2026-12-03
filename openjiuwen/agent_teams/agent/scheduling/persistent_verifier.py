@@ -122,7 +122,7 @@ class VerificationDecision:
     feedback: str = ""
 
 
-class DeterministicCandidateArbitrator:
+class CandidateArbitrator:
     """Zero-LLM-token arbitrator ranking eligible candidates deterministically."""
 
     def __init__(
@@ -231,12 +231,12 @@ class PersistentVerifierLoop:
         max_rounds: int = DEFAULT_MAX_ROUNDS,
         coordinator_name: str = "coordinator",
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
-        arbitrator: DeterministicCandidateArbitrator | None = None,
+        arbitrator: CandidateArbitrator | None = None,
     ) -> None:
         self.max_rounds = max(1, int(max_rounds))
         self.coordinator_name = str(coordinator_name or "coordinator")
         self.max_concurrency = max(1, int(max_concurrency))
-        self.arbitrator = arbitrator or DeterministicCandidateArbitrator()
+        self.arbitrator = arbitrator or CandidateArbitrator()
         self._round_index = 0
         self._history: list[CandidateArtifact] = []
         self._round_decisions: list[VerificationDecision] = []
@@ -425,7 +425,7 @@ __all__ = [
     "DEFAULT_MAX_ROUNDS",
     "DEFAULT_MAX_SELECTED",
     "DecisionVerdict",
-    "DeterministicCandidateArbitrator",
+    "CandidateArbitrator",
     "PersistentVerifierLoop",
     "RankedCandidate",
     "VerificationDecision",

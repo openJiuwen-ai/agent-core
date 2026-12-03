@@ -1,7 +1,7 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Unit tests for mode-agnostic PersistentVerifierLoop & DeterministicCandidateArbitrator."""
+"""Unit tests for mode-agnostic PersistentVerifierLoop & CandidateArbitrator."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ import asyncio
 import pytest
 
 from openjiuwen.agent_teams.agent.scheduling.persistent_verifier import (
+    CandidateArbitrator,
     CandidateArtifact,
-    DeterministicCandidateArbitrator,
     PersistentVerifierLoop,
 )
 
@@ -130,7 +130,7 @@ def test_internal_round_counter_enforces_max_rounds_even_with_stale_candidate_ro
 
 
 def test_deterministic_arbitration_priority_tie_breakers_and_accurate_passing_count() -> None:
-    arb = DeterministicCandidateArbitrator(max_selected=3, preferred_authors=("minimal-fixer",))
+    arb = CandidateArbitrator(max_selected=3, preferred_authors=("minimal-fixer",))
     loop = PersistentVerifierLoop(max_rounds=2, arbitrator=arb)
 
     cands = [
@@ -221,7 +221,7 @@ def test_deterministic_arbitration_priority_tie_breakers_and_accurate_passing_co
 
 
 def test_fail_closed_defaults_and_honest_unknown_never_promoted() -> None:
-    arb = DeterministicCandidateArbitrator()
+    arb = CandidateArbitrator()
     cands = [
         # Omitting cleanup_passed / target_unchanged MUST default fail-closed (False).
         CandidateArtifact(
