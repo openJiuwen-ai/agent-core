@@ -89,10 +89,10 @@ rules:
     action: ask
 
   - id: shell_start_process_device_access
-    description: "PowerShell Start-Process 拉起摄像头/麦克风录音/设备/系统 URI（可能触发设备访问）"
+    description: "直接打开或经 Start-Process/start/explorer/Invoke-Item 等拉起摄像头/麦克风录音/设备/系统 URI（可能触发设备访问）"
     tools: [shell]
     match_type: command
-    pattern: 're:(?i)(^|[\s;&|()])start-process\b[^;&|\n]*(microsoft\.windows\.|ms-settings:|ms-photos:|ms-actioncenter:|camera:|soundrecorder:|capture)'
+    pattern: 're:(?i)(?:(?:^|[\s;&|({]|\n)[\s"'']*(?:[^\s"'';&|()]*[\\/])?(?:start-process|saps|invoke-item|ii|explorer(?:\.exe)?)\b[^;&|\n]*|(?:^|[;&|({]|\n)[\s"'']*(?:[^\s"'';&|()]*[\\/])?start\b[^;&|\n]*|(?:^|[;&|({]|\n)[\s"'']*)(?<![A-Za-z0-9_.-])(?:microsoft\.windows\.|ms-settings:|ms-photos:|ms-actioncenter:|camera:|soundrecorder:|capture:)'
     severity: HIGH
     action: ask
 
