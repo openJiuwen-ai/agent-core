@@ -663,9 +663,10 @@ async def test_candidate_report_reuse_checks_probe_and_approved_context(tmp_path
     monkeypatch.setattr(flow, "resolve_artifact", lambda *_: tmp_path / "v1.pptx")
     calls = []
 
-    async def assess(root, task, settings, budget, stage, key, callback, *args):
+    async def assess(root, task, settings, budget, stage, key, callback, *args, artifact_id):
         calls.append(callback.keywords["brief_revision"])
         assert callback.keywords["approved_context"] == approved
+        assert artifact_id == candidate["artifact_id"]
         return _report(result)
 
     monkeypatch.setattr(flow, "_call", assess)

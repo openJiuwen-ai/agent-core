@@ -192,8 +192,8 @@ async def test_incomplete_coverage_keeps_the_candidate(tmp_path, monkeypatch):
         "status": "EVALUATE", "pending_target_slides": [1], "current_iteration": 1, "requirement": "Req",
     }
 
-    async def assess(root, task, settings, budget, stage, key, callback, *args):
-        return _report(args[4], closed, coverage_complete=False, score_is_measured=False)
+    async def assess(root, task, settings, budget, stage, key, callback, *args, artifact_id):
+        return _report(artifact_id, closed, coverage_complete=False, score_is_measured=False)
 
     monkeypatch.setattr(flow, "_call", assess)
     budget = Budget(tmp_path / "budget")
@@ -220,12 +220,16 @@ async def test_candidate_does_not_close_official_issue_before_acceptance(tmp_pat
             "status": "EVALUATE", "pending_target_slides": [1, 2], "current_iteration": 1, "requirement": "Req"}
     evaluations, restores = [], []
 
-    async def assess(root, task, settings, budget, stage, key, callback, *args):
-        artifact = args[4]
-        evaluations.append(artifact)
-        if artifact == candidate["artifact_id"]:
-            return _report(artifact, closed, regression_check=RegressionCheck(passed=False, regressions=["New issue"]), regression_slides=[1])
-        return _report(artifact, fresh)
+    async def assess(root, task, settings, budget, stage, key, callback, *args, artifact_id):
+        evaluations.append(artifact_id)
+        if artifact_id == candidate["artifact_id"]:
+            return _report(
+                artifact_id,
+                closed,
+                regression_check=RegressionCheck(passed=False, regressions=["New issue"]),
+                regression_slides=[1],
+            )
+        return _report(artifact_id, fresh)
 
     async def restore(root, budget, round_number, trial, old, pages):
         restores.append(pages)
