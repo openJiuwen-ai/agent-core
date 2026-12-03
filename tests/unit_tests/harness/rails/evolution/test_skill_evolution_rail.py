@@ -3939,3 +3939,28 @@ async def test_run_evolution_collects_skill_names_off_event_loop(tmp_path):
     assert io_threads, "skill enumeration did not run"
     assert all(thread is not loop_thread for thread in io_threads)
     rail._evaluate_presented_entries.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_evolve_from_external_signals_checks_skill_kind_off_event_loop(tmp_path):
+    """The external-signal entry point reads SKILL.md too; keep it off the loop."""
+    rail = _make_rail(tmp_path, signal_trigger=False, auto_save=False)
+    loop_thread = threading.current_thread()
+    io_threads: list[threading.Thread] = []
+
+    def _skill_exists(_name):
+        io_threads.append(threading.current_thread())
+        return True
+
+    def _is_regular_skill(_name):
+        io_threads.append(threading.current_thread())
+        return True
+
+    rail._evolution_store.skill_exists = Mock(side_effect=_skill_exists)
+    rail._is_regular_skill = Mock(side_effect=_is_regular_skill)
+    rail._handle_evolution_from_signals = AsyncMock(return_value=_no_records_result())
+
+    await rail.evolve_from_external_signals(signals=[_make_signal("skill-a")])
+
+    assert io_threads, "skill kind check did not run"
+    assert all(thread is not loop_thread for thread in io_threads)
