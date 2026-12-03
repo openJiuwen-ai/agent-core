@@ -74,6 +74,7 @@ generated: true
 | [B_20261117_1626_directed-assignment-notice-dropped](agent_teams/B_20261117_1626_directed-assignment-notice-dropped.md) | B | 定向指派/改派的通知被接收端 pending 判据丢弃，新 owner 永不唤醒 | xiajing | 无独立 D：缺陷修复只改消费端投递判据，不新增契约与机制；依据见 S_03（TASK_CLAIMED 定向投递）与 jiuwenswarm 问题 |
 | [B_20261118_1142_shared-templates-name-leader-only-tools](agent_teams/B_20261118_1142_shared-templates-name-leader-only-tools.md) | B | 全员共享提示词模板点名 leader 专属工具误导 teammate | zhanglongmin | 无独立 D：日常文案修复，无独立设计文档；行为依据 F_76（提示词分层与渐进式披露）、F_122（framework 建队的 <team-policy> 投递）与 prompts/AGENTS.md 编辑规则 2。 |
 | [B_20261125_1733_team_stopped_approval_mail](agent_teams/B_20261125_1733_team_stopped_approval_mail.md) | B | 停止成员的审批回执阻塞持久化 Team 完成 | MaxMadMax | [D-20261125-1414-team-stopped-approval-recovery](../designs/active/D-20261125-1414-team-stopped-approval-recovery/design.md)<br>[D-20261126-1704-team-lifecycle-boundaries](../designs/active/D-20261126-1704-team-lifecycle-boundaries/design.md) |
+| [B_20261203_2009_shutdown-member-blocks-respawn](agent_teams/B_20261203_2009_shutdown-member-blocks-respawn.md) | B | SHUTDOWN 成员行保留阻塞同名重新 spawn | DaiYuxin511 | 无独立 D：功能缺失修复，无独立设计文档；行为依据 B_10（SHUTDOWN 不可复活）与 S_05 / S_08（spawn_member 契约）。与 B_10 的"禁复活"正交：B_10 禁的是不删行改状态复活，本次是删行后重新 spawn 全新成员。 |
 
 <a id="module-agent_teams-group_chat"></a>
 

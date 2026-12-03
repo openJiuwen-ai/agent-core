@@ -2291,3 +2291,53 @@ async def test_delete_unstarted_member_releases_workspace(db, message_bus, monke
     assert calls == [("release", "tmp-1"), ("delete", "tmp-1")]
     assert primed == [("tmp-1", "desc", None), ("tmp-1", "prompt", None)]
     assert not await backend.member_exists("tmp-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_spawn_member_replaces_shutdown_member(db, message_bus):
+    """A SHUTDOWN member's row is cleared so the same name can be re-created (issue #7590)."""
+    await db.team.create_team(team_name="respawn_team", display_name="r", leader_member_name="leader1")
+    backend = TeamBackend(team_name="respawn_team", member_name="leader1", db=db, messager=message_bus, is_leader=True)
+    card = AgentCard(name="X", description="x", version="1.0.0")
+    await backend.spawn_member(member_name="dev-1", display_name="Dev 1", agent_card=card)
+    # Simulate a fully-settled shutdown (the two-phase flow lands here after round-end).
+    await db.member.update_member_status("dev-1", "respawn_team", MemberStatus.SHUTDOWN.value)
+    assert (await db.member.get_member("dev-1", "respawn_team")).status == MemberStatus.SHUTDOWN.value
+
+    result = await backend.spawn_member(member_name="dev-1", display_name="Dev 1 reborn", agent_card=card)
+    assert result.ok, f"re-spawn should succeed after shutdown, got: {result.reason}"
+    member = await db.member.get_member("dev-1", "respawn_team")
+    assert member is not None
+    assert member.status == MemberStatus.UNSTARTED.value
+    assert member.display_name == "Dev 1 reborn"
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_spawn_member_rejects_live_member_name(db, message_bus):
+    """A non-SHUTDOWN member still blocks re-spawn under the same name."""
+    await db.team.create_team(team_name="live_team", display_name="l", leader_member_name="leader1")
+    backend = TeamBackend(team_name="live_team", member_name="leader1", db=db, messager=message_bus, is_leader=True)
+    card = AgentCard(name="X", description="x", version="1.0.0")
+    await backend.spawn_member(member_name="dev-1", display_name="Dev 1", agent_card=card)
+    await db.member.update_member_status("dev-1", "live_team", MemberStatus.READY.value)
+
+    result = await backend.spawn_member(member_name="dev-1", display_name="Dev 1 dup", agent_card=card)
+    assert not result.ok
+    assert "already exists" in result.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_delete_member_removes_any_status_row(db, message_bus):
+    """delete_member removes a row regardless of status (issue #7590)."""
+    await db.team.create_team(team_name="del_team", display_name="d", leader_member_name="leader1")
+    backend = TeamBackend(team_name="del_team", member_name="leader1", db=db, messager=message_bus, is_leader=True)
+    card = AgentCard(name="X", description="x", version="1.0.0")
+    await backend.spawn_member(member_name="dev-1", display_name="Dev 1", agent_card=card)
+    await db.member.update_member_status("dev-1", "del_team", MemberStatus.SHUTDOWN.value)
+
+    assert await backend.delete_member("dev-1") is True
+    assert not await backend.member_exists("dev-1")
+    assert await backend.delete_member("dev-1") is False

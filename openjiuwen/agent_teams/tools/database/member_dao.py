@@ -436,6 +436,29 @@ class MemberDao:
             await session.commit()
             return result.rowcount == 1
 
+    async def delete_member_row(self, member_name: str, team_name: str) -> bool:
+        """Delete a member row regardless of its status.
+
+        Unlike :meth:`delete_unstarted_member`, this removes a row in any
+        status. Used by :meth:`TeamBackend.spawn_member` to clear a
+        ``SHUTDOWN`` row so the same member name can be re-created cleanly
+        (issue #2504). Callers must ensure the member is already in a
+        departed state (``SHUTDOWN`` / ``SHUTDOWN_REQUESTED``) — a live
+        member's task / message references would be orphaned.
+
+        Returns ``True`` when a row was deleted, ``False`` when the member
+        did not exist.
+        """
+        async with self._sessions.write() as session:
+            result = await session.execute(
+                delete(TeamMember).where(
+                    TeamMember.member_name == member_name,
+                    TeamMember.team_name == team_name,
+                )
+            )
+            await session.commit()
+            return result.rowcount == 1
+
     async def get_members_max_updated_at(self, team_name: str) -> int:
         """Probe MAX(``team_member.updated_at``) for the team.
 

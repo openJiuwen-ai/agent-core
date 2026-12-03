@@ -976,7 +976,14 @@ class TeamBackend:
         """
         existing = await self.db.member.get_member(member_name, self.team_name)
         if existing is not None:
-            return MemberOpResult.fail(f"Member {member_name} already exists in team {self.team_name}")
+            # A SHUTDOWN member is permanently retired but its DB row is
+            # kept for history. Clear it so the same name can be re-created
+            # cleanly (issue #2504). This is "delete + re-create", not
+            # "revive" (B_10 forbids flipping SHUTDOWN back to UNSTARTED).
+            if MemberStatus(existing.status) is MemberStatus.SHUTDOWN:
+                await self.delete_member(member_name)
+            else:
+                return MemberOpResult.fail(f"Member {member_name} already exists in team {self.team_name}")
         if isolation is not None and isolation != "worktree":
             return MemberOpResult.fail("Invalid isolation: expected 'worktree' or None")
         if isolation == "worktree":
@@ -3000,7 +3007,31 @@ class TeamBackend:
         deleted = await self.db.member.delete_unstarted_member(member_name, self.team_name)
         if not deleted:
             return False
-        # An external-CLI member also left its CLI kind mapping behind.
+        self._cleanup_member_after_deletion(member_name)
+        return True
+
+    async def delete_member(self, member_name: str) -> bool:
+        """Delete a member row regardless of status and clean up its workspace.
+
+        Unlike :meth:`delete_unstarted_member`, this removes a row in any
+        status. Used by :meth:`spawn_member` to clear a ``SHUTDOWN`` row so
+        the same member name can be re-created (issue #2504). The member must
+        already be in a departed state — a live member's task / message
+        references would be orphaned.
+        """
+        deleted = await self.db.member.delete_member_row(member_name, self.team_name)
+        if not deleted:
+            return False
+        self._cleanup_member_after_deletion(member_name)
+        return True
+
+    def _cleanup_member_after_deletion(self, member_name: str) -> None:
+        """Release workspace / cache side effects left by a deleted member.
+
+        Shared by :meth:`delete_unstarted_member` (UNSTARTED rollback) and
+        :meth:`delete_member` (any-status deletion). Filesystem cleanup is
+        best-effort; a leftover directory is logged, never raised.
+        """
         self._external_cli_specs.pop(member_name, None)
         self._pending_forks.pop(member_name, None)
         if self._spec_evolution_enabled and self.workspace_cache is not None:
@@ -3013,10 +3044,9 @@ class TeamBackend:
                     self.team_name, member_name, member_workspace_prefix=self._member_workspace_prefix
                 )
             except Exception as exc:
-                team_logger.warning("Workspace of rolled-back member {} was not removed: {}", member_name, exc)
+                team_logger.warning("Workspace of deleted member {} was not removed: {}", member_name, exc)
             self.workspace_cache.fill_member_field(member_name, "desc", None)
             self.workspace_cache.fill_member_field(member_name, "prompt", None)
-        return True
 
     async def register_human_agent_inbound(
         self,
