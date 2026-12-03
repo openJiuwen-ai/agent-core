@@ -106,9 +106,13 @@ async def find_git_root(cwd: str) -> str | None:
 
     Returns:
         Absolute path to the repository root, or None if not in a repo.
+        Uses the platform's native separators (git prints forward
+        slashes on Windows, callers compare against os-native paths).
     """
     r = await _run_git(["rev-parse", "--show-toplevel"], cwd=cwd)
-    return r.stdout if r.ok else None
+    # Guard empty stdout: normpath("") would return "." and masquerade as a
+    # repo root, breaking the None-for-no-repo contract.
+    return os.path.normpath(r.stdout) if r.ok and r.stdout else None
 
 
 async def get_current_branch(cwd: str) -> str | None:
