@@ -769,6 +769,42 @@ class AgentRASMonitor:
                 self._session_id,
             )
             return "fail_open"
+        # Programmatic progress evidence (bf337187): the reviewer must see the
+        # detector's measurements and the first judge's self-report —
+        # same-model same-excerpt review otherwise just re-confirms the first
+        # verdict (four 0.85-0.9 confirmations in the incident). The novelty
+        # ratio measures LITERAL repetition vs previously evaluated windows,
+        # not progress: semantic deadlock rephrases, so novelty stays high;
+        # with zero baseline windows it is trivially 1.0 and carries no
+        # information, so the ratio is withheld.
+        progress_evidence: dict[str, Any] = {}
+        if pending.is_plan_execution:
+            has_progress = pending.extra.get("skill_has_progress")
+            novelty = pending.extra.get("progress_novelty")
+            baseline_windows = pending.extra.get(
+                "progress_novelty_baseline_windows"
+            )
+            if has_progress is not None:
+                progress_evidence["first_verdict_has_progress"] = has_progress
+            if novelty is not None:
+                has_baseline = (
+                    isinstance(baseline_windows, int) and baseline_windows > 0
+                )
+                if has_baseline:
+                    progress_evidence["clause_novelty_ratio"] = novelty
+                    progress_evidence["novelty_note"] = (
+                        "clause_novelty_ratio = share of this window's "
+                        "clauses never seen verbatim in previously "
+                        "evaluated windows; it measures literal repetition, "
+                        "not progress (semantic deadlock rephrases the same "
+                        "points, so a high ratio is NOT progress evidence)"
+                    )
+                else:
+                    progress_evidence["novelty_note"] = (
+                        "no historical clause baseline (first evaluated "
+                        "window of this model call): the novelty ratio is "
+                        "trivially 1.0 and carries no information"
+                    )
         payload = json.dumps(
             {
                 "first_verdict": {
@@ -781,6 +817,7 @@ class AgentRASMonitor:
                     "repetition_count": pending.count,
                     "repetition_threshold": pending.extra.get("threshold"),
                 },
+                "progress_evidence": progress_evidence,
                 "thinking_excerpt": (
                     pending.thinking_excerpt or pending.scanned_text or ""
                 ),
