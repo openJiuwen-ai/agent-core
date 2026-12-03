@@ -404,11 +404,12 @@ class TestReActAgentToolCallsDeltaEmit(unittest.IsolatedAsyncioTestCase):
             f for f in written_frames
             if hasattr(f, "type") and f.type == "llm_output" and "tool_calls" in f.payload
         ]
-        # 4 non-empty deltas → 4 frames; trailing empty delta is filtered
-        self.assertEqual(len(tc_frames), 4)
-        # Each frame is an incremental delta, not cumulative
+        # Pass-through: every chunk with tool_calls yields one frame, including
+        # the trailing empty delta (the frontend decides what to render).
+        self.assertEqual(len(tc_frames), 5)
+        # Each frame carries that chunk's fragment, not a cumulative value
         args = [f.payload["tool_calls"][0]["arguments"] for f in tc_frames]
-        self.assertEqual(args, ["", '{"q":', '"hello"', "}"])
+        self.assertEqual(args, ["", '{"q":', '"hello"', "}", ""])
         # result_type is present
         for f in tc_frames:
             self.assertEqual(f.payload.get("result_type"), "answer")
@@ -454,12 +455,12 @@ class TestReActAgentToolCallsDeltaEmit(unittest.IsolatedAsyncioTestCase):
             if hasattr(f, "type") and f.type == "llm_output" and "tool_calls" in f.payload
         ]
         self.assertEqual(len(tc_frames), 2)
-        # First frame: id=None → no "id" key
-        first = tc_frames[0].payload["tool_calls"][0]
-        self.assertIsInstance(first, dict)
-        self.assertNotIn("id", first)
-        self.assertNotIn("response_item_id", first)
-        # Second frame: id="" → "id": "" kept
+        # Pass-through: elements are model_dump(exclude_none=True), nothing stripped
+        self.assertEqual(
+            tc_frames[0].payload["tool_calls"],
+            [{"type": "function", "name": "f", "arguments": "", "index": 0}],
+        )
+        # id=None → no "id" key; id="" → "id": "" kept
         second = tc_frames[1].payload["tool_calls"][0]
         self.assertEqual(second.get("id"), "")
 
@@ -611,9 +612,9 @@ class TestReActAgentToolCallsDeltaEmit(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             [frame.type for frame in written_frames],
-            ["llm_reasoning", "llm_output", "llm_output", "llm_output"],
+            ["llm_reasoning", "llm_output", "llm_output", "llm_output", "llm_output"],
         )
-        self.assertEqual([frame.index for frame in written_frames], [0, 1, 2, 3])
+        self.assertEqual([frame.index for frame in written_frames], [0, 1, 2, 3, 4])
 
     @pytest.mark.asyncio
     async def test_anthropic_chunks_emit_incremental_react_frames(self):
@@ -625,7 +626,7 @@ class TestReActAgentToolCallsDeltaEmit(unittest.IsolatedAsyncioTestCase):
                 type="content_block_start",
                 index=0,
                 content_block=SimpleNamespace(
-                    type="tool_use", id="tu_1", name="search", input=None
+                    type="tool_use", id="tu_1", name="search", input={}
                 ),
             ),
             SimpleNamespace(
@@ -677,11 +678,20 @@ class TestReActAgentToolCallsDeltaEmit(unittest.IsolatedAsyncioTestCase):
             result = await agent._railed_model_call(ctx)
 
         tool_frames = [frame for frame in written_frames if "tool_calls" in frame.payload]
+        # Three argument deltas mirrored on provider_metadata, then the complete
+        # call at block stop — forwarded as-is, four frames in total.
         self.assertEqual(len(tool_frames), 4)
         self.assertEqual(
             [frame.payload["tool_calls"][0]["arguments"] for frame in tool_frames],
-            ["", '{"q":', '"hello"', "}"],
+            ['{"q":', '"hello"', "}", '{"q":"hello"}'],
         )
+        # The delta frames are self-describing (id/name on each), the final
+        # frame is the assembled ToolCall.
+        self.assertEqual(
+            [frame.payload["tool_calls"][0]["name"] for frame in tool_frames],
+            ["search", "search", "search", "search"],
+        )
+        # Accumulation is untouched by the display mirror.
         self.assertEqual(result.tool_calls[0].name, "search")
         self.assertEqual(result.tool_calls[0].arguments, '{"q":"hello"}')
 
@@ -761,9 +771,17 @@ class TestReActAgentToolCallsDeltaEmit(unittest.IsolatedAsyncioTestCase):
             result = await agent._railed_model_call(ctx)
 
         tool_frames = [frame for frame in written_frames if "tool_calls" in frame.payload]
+        # Pass-through: every chunk with tool_calls yields one frame. The parser
+        # emits three per call (item added / arguments delta / item done), so
+        # the done-frame for call 1 sits between the two calls' index values.
         self.assertEqual(
             [frame.payload["tool_calls"][0]["index"] for frame in tool_frames],
-            [0, 0, 1, 1],
+            [0, 0, 0, 1, 1, 1],
+        )
+        # response_item_id is not stripped: pass-through means pass-through.
+        self.assertEqual(
+            [frame.payload["tool_calls"][0].get("response_item_id") for frame in tool_frames],
+            ["fc_1", "fc_1", "fc_1", "fc_2", "fc_2", "fc_2"],
         )
         self.assertEqual(len(result.tool_calls), 2)
         self.assertEqual([call.index for call in result.tool_calls], [0, 1])

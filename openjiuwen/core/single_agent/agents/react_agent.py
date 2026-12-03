@@ -67,6 +67,7 @@ from openjiuwen.core.foundation.llm.schema.config import (
     ModelClientConfig,
     ModelRequestConfig,
 )
+from openjiuwen.core.foundation.llm.schema.message_chunk import TOOL_CALL_DELTA_PROVIDER_METADATA_KEY
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.foundation.prompt import PromptTemplate
 from openjiuwen.core.foundation.tool import ToolInfo
@@ -2207,31 +2208,39 @@ class ReActAgent(BaseAgent):
                     )
                     chunk_index += 1
 
-                # Emit tool-call argument deltas as llm_output frames so the
-                # frontend can display tool parameters arriving token-by-token.
-                # Only non-empty deltas are emitted; the trailing empty delta
-                # that closes a tool call is filtered here (same gate as content).
+                # Forward tool-call argument deltas as llm_output frames, the
+                # same pass-through as content/reasoning above. Two sources:
+                # OpenAI-shaped clients already stream fragments on
+                # ``chunk.tool_calls``; Anthropic mirrors each argument
+                # fragment on ``provider_metadata`` and assembles the call
+                # itself at block stop, so ``tool_calls`` stays untouched there.
                 if chunk.tool_calls:
-                    tool_call_deltas = []
-                    for tc in chunk.tool_calls:
-                        if not tc.name and not tc.arguments:
-                            continue
-                        delta = tc.model_dump(exclude_none=True)
-                        delta.pop("response_item_id", None)
-                        tool_call_deltas.append(delta)
-                    if tool_call_deltas:
-                        ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = True
-                        await session.write_stream(
-                            OutputSchema(
-                                type="llm_output",
-                                index=chunk_index,
-                                payload={
-                                    "tool_calls": tool_call_deltas,
-                                    "result_type": "answer",
-                                },
-                            )
+                    ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = True
+                    await session.write_stream(
+                        OutputSchema(
+                            type="llm_output",
+                            index=chunk_index,
+                            payload={
+                                "tool_calls": [tc.model_dump(exclude_none=True) for tc in chunk.tool_calls],
+                                "result_type": "answer",
+                            },
                         )
-                        chunk_index += 1
+                    )
+                    chunk_index += 1
+                tool_call_delta = (chunk.provider_metadata or {}).get(TOOL_CALL_DELTA_PROVIDER_METADATA_KEY)
+                if tool_call_delta:
+                    ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = True
+                    await session.write_stream(
+                        OutputSchema(
+                            type="llm_output",
+                            index=chunk_index,
+                            payload={
+                                "tool_calls": [tool_call_delta],
+                                "result_type": "answer",
+                            },
+                        )
+                    )
+                    chunk_index += 1
         except Exception as exc:
             if image_input_present and self._is_image_input_unsupported_error(exc):
                 ai_message = self._build_image_input_unsupported_message()

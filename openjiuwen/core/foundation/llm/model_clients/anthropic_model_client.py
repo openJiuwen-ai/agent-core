@@ -70,7 +70,10 @@ from openjiuwen.core.foundation.llm.schema.message import (
     UsageMetadata,
     UserMessage,
 )
-from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
+from openjiuwen.core.foundation.llm.schema.message_chunk import (
+    TOOL_CALL_DELTA_PROVIDER_METADATA_KEY,
+    AssistantMessageChunk,
+)
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.runner.callback import trigger
@@ -1485,35 +1488,13 @@ class AnthropicModelClient(BaseModelClient):
                 return None
             block_type = getattr(block, "type", None)
             if block_type == "tool_use":
-                block_input = getattr(block, "input", None)
-                # Anthropic uses input={} as the start placeholder when JSON deltas follow.
-                # Defer it so the placeholder is not concatenated with those deltas.
-                defer_empty_input = block_input == {}
-                args_str = "" if defer_empty_input or block_input is None else json.dumps(block_input)
-                if block_input is None:
-                    block_input = {}
                 tool_use_acc[idx] = {
                     "type": "tool_use",
                     "id": getattr(block, "id", "") or "",
                     "name": getattr(block, "name", "") or "",
-                    "input": block_input,
-                    "args_str": args_str,
-                    "tool_call_emitted": not defer_empty_input,
+                    "input": getattr(block, "input", None) or {},
+                    "args_str": "",
                 }
-                if defer_empty_input:
-                    return None
-                return AssistantMessageChunk(
-                    content="",
-                    tool_calls=[ToolCall(
-                        id=tool_use_acc[idx]["id"],
-                        type="function",
-                        name=tool_use_acc[idx]["name"],
-                        arguments=args_str,
-                        index=idx,
-                    )],
-                    metadata=_stream_blocks_metadata(tool_use_acc),
-                    finish_reason="null",
-                )
             elif block_type == "thinking":
                 tool_use_acc[idx] = {
                     "type": "thinking",
@@ -1594,17 +1575,23 @@ class AnthropicModelClient(BaseModelClient):
                 block["args_str"] += partial
                 if not partial:
                     return None
-                first_delta = not block.get("tool_call_emitted", True)
-                block["tool_call_emitted"] = True
+                # ``tool_calls`` stays empty on purpose: the call is assembled
+                # at ``content_block_stop`` exactly as before, so accumulation
+                # (``__add__``) is untouched. This frame only mirrors the
+                # argument fragment for display, the same way ``content`` and
+                # ``reasoning_content`` mirror text and thinking deltas.
                 return AssistantMessageChunk(
                     content="",
-                    tool_calls=[ToolCall(
-                        id=block["id"],
-                        type="function",
-                        name=block["name"] if first_delta else "",
-                        arguments=partial,
-                        index=idx,
-                    )],
+                    tool_calls=None,
+                    provider_metadata={
+                        TOOL_CALL_DELTA_PROVIDER_METADATA_KEY: {
+                            "id": block["id"],
+                            "type": "function",
+                            "name": block["name"],
+                            "index": idx,
+                            "arguments": partial,
+                        }
+                    },
                     metadata=_stream_blocks_metadata(tool_use_acc),
                     finish_reason="null",
                 )
@@ -1622,25 +1609,21 @@ class AnthropicModelClient(BaseModelClient):
                     finish_reason="null",
                 )
             args_str = block.get("args_str") or "{}"
-            emit_tool_call = not block.get("tool_call_emitted", True)
             try:
                 block["input"] = json.loads(args_str)
             except (TypeError, ValueError):
                 block["input"] = {"_raw_arguments": args_str}
-            tool_calls = None
-            if emit_tool_call:
-                # A deferred empty input has produced no earlier ToolCall.
-                tool_calls = [ToolCall(
+            return AssistantMessageChunk(
+                content="",
+                tool_calls=[ToolCall(
                     id=block["id"],
                     type="function",
                     name=block["name"],
                     arguments=args_str,
                     index=idx,
-                )]
-            return AssistantMessageChunk(
-                content="",
-                tool_calls=tool_calls,
+                )],
                 metadata=_stream_blocks_metadata(tool_use_acc),
+                usage_metadata=None,
                 finish_reason="null",
             )
 

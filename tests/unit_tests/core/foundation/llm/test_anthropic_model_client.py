@@ -24,6 +24,8 @@ from openjiuwen.core.foundation.llm import (
 )
 from openjiuwen.core.foundation.llm.request_context import disabled_thinking_fallback_scope
 from openjiuwen.core.foundation.llm.schema.config import LLMAuthMode
+from openjiuwen.core.foundation.llm.schema.message_chunk import TOOL_CALL_DELTA_PROVIDER_METADATA_KEY
+from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.foundation.llm.model_clients.anthropic_model_client import (
     _ANTHROPIC_CONTENT_BLOCKS_METADATA_KEY,
     AnthropicModelClient,
@@ -1248,12 +1250,18 @@ class TestDefaultMaxTokens:
 
 
 # ---------------------------------------------------------------------------
-# G. Streaming tool_use: incremental delta emission (FEAT-147)
+# G. Streaming tool_use: display-only argument deltas (FEAT-147)
 # ---------------------------------------------------------------------------
 
 
 class TestStreamingToolUse:
-    """Verify that tool_use blocks emit chunks incrementally, not only at stop."""
+    """``tool_calls`` is assembled at ``content_block_stop`` exactly as before.
+
+    Each ``input_json_delta`` additionally returns a chunk whose
+    ``provider_metadata[TOOL_CALL_DELTA_PROVIDER_METADATA_KEY]`` mirrors the
+    fragment for display. ``__add__`` ignores that key, so accumulation is the
+    pre-FEAT-147 behaviour byte for byte.
+    """
 
     def _start_event(self, idx: int = 0, *, tool_id: str = "tu_1", name: str = "search", input_=None):
         ev = MagicMock(type="content_block_start", index=idx)
@@ -1272,69 +1280,91 @@ class TestStreamingToolUse:
     def _stop_event(self, idx: int = 0):
         return MagicMock(type="content_block_stop", index=idx)
 
-    def test_start_emits_chunk_with_id_and_name(self):
-        client = _make_client()
-        state = {}
-        chunk = client._event_to_chunk(self._start_event(tool_id="tu_1", name="search"), state)
-        assert chunk is not None
-        assert chunk.tool_calls is not None
-        assert len(chunk.tool_calls) == 1
-        tc = chunk.tool_calls[0]
-        assert tc.id == "tu_1"
-        assert tc.name == "search"
-        assert tc.arguments == ""
-        assert tc.index == 0
+    @staticmethod
+    def _accumulate(chunks):
+        acc = None
+        for chunk in chunks:
+            if chunk is not None:
+                acc = acc + chunk if acc is not None else chunk
+        return acc
 
-    def test_delta_emits_chunk_with_partial_json(self):
+    @staticmethod
+    def _delta_of(chunk):
+        return chunk.provider_metadata[TOOL_CALL_DELTA_PROVIDER_METADATA_KEY]
+
+    def test_start_returns_none_and_records_block(self):
+        """Block start only registers id/name; no ToolCall, no delta (unchanged)."""
         client = _make_client()
         state = {}
-        client._event_to_chunk(self._start_event(), state)
+        chunk = client._event_to_chunk(self._start_event(input_={}), state)
+        assert chunk is None
+        assert state[0]["id"] == "tu_1"
+        assert state[0]["name"] == "search"
+        assert state[0]["args_str"] == ""
+        assert "tool_call_emitted" not in state[0]
+
+    def test_delta_mirrors_fragment_without_tool_calls(self):
+        client = _make_client()
+        state = {}
+        client._event_to_chunk(self._start_event(input_={}), state)
         chunk = client._event_to_chunk(self._delta_event(partial_json='{"q":'), state)
         assert chunk is not None
-        assert chunk.tool_calls is not None
-        assert chunk.tool_calls[0].arguments == '{"q":'
-        assert chunk.tool_calls[0].id == "tu_1"
-        assert chunk.tool_calls[0].name == ""
-        assert chunk.tool_calls[0].index == 0
+        assert chunk.tool_calls is None
+        assert chunk.content == ""
+        assert self._delta_of(chunk) == {
+            "id": "tu_1",
+            "type": "function",
+            "name": "search",
+            "index": 0,
+            "arguments": '{"q":',
+        }
+
+    def test_every_delta_carries_id_and_name(self):
+        """Each fragment is self-describing: id/name on every delta, not only the first."""
+        client = _make_client()
+        state = {}
+        client._event_to_chunk(self._start_event(input_={}), state)
+        second = client._event_to_chunk(self._delta_event(partial_json='"x"}'), state)
+        assert self._delta_of(second)["id"] == "tu_1"
+        assert self._delta_of(second)["name"] == "search"
+        assert self._delta_of(second)["arguments"] == '"x"}'
 
     def test_empty_delta_returns_none_but_accumulates(self):
         client = _make_client()
         state = {}
-        client._event_to_chunk(self._start_event(), state)
-        chunk = client._event_to_chunk(self._delta_event(partial_json=""), state)
-        assert chunk is None
-        # args_str is still accumulated (no data loss)
+        client._event_to_chunk(self._start_event(input_={}), state)
+        assert client._event_to_chunk(self._delta_event(partial_json=""), state) is None
         assert state[0]["args_str"] == ""
 
-    def test_stop_emits_metadata_only_no_tool_calls(self):
+    def test_stop_emits_the_complete_tool_call(self):
+        """Stop assembles the call as before; metadata has parsed input."""
         client = _make_client()
         state = {}
-        client._event_to_chunk(self._start_event(), state)
+        client._event_to_chunk(self._start_event(input_={}), state)
         client._event_to_chunk(self._delta_event(partial_json='{"q":"x"}'), state)
         chunk = client._event_to_chunk(self._stop_event(), state)
-        assert chunk is not None
-        assert chunk.tool_calls is None or len(chunk.tool_calls) == 0
-        # metadata has parsed input
+        assert chunk.tool_calls == [
+            ToolCall(id="tu_1", type="function", name="search", arguments='{"q":"x"}', index=0)
+        ]
+        assert TOOL_CALL_DELTA_PROVIDER_METADATA_KEY not in chunk.provider_metadata
         blocks = chunk.metadata.get(_ANTHROPIC_CONTENT_BLOCKS_METADATA_KEY, [])
-        assert len(blocks) == 1
         assert blocks[0]["input"] == {"q": "x"}
 
-    def test_empty_input_tool_produces_one_chunk(self):
-        """Tool with input={} and no deltas produces exactly one arguments='{}' chunk."""
+    def test_empty_input_tool_without_deltas_produces_one_call(self):
+        """input={} and no deltas: stop alone yields arguments={}."""
         client = _make_client()
         state = {}
         chunks = [
             client._event_to_chunk(self._start_event(input_={}), state),
             client._event_to_chunk(self._stop_event(), state),
         ]
-        tool_chunks = [chunk for chunk in chunks if chunk is not None and chunk.tool_calls]
-        assert len(tool_chunks) == 1
-        assert tool_chunks[0].tool_calls[0].arguments == "{}"
-        blocks = chunks[-1].metadata.get(_ANTHROPIC_CONTENT_BLOCKS_METADATA_KEY, [])
-        assert blocks[0]["input"] == {}
+        acc = self._accumulate(chunks)
+        assert acc.tool_calls == [
+            ToolCall(id="tu_1", type="function", name="search", arguments="{}", index=0)
+        ]
 
     def test_empty_input_placeholder_with_deltas_preserves_json(self):
-        """The SDK's input={} start placeholder must not prefix argument deltas."""
+        """The SDK's input={} start placeholder never prefixes the argument deltas."""
         client = _make_client()
         state = {}
         chunks = [
@@ -1343,74 +1373,55 @@ class TestStreamingToolUse:
             client._event_to_chunk(self._delta_event(partial_json='"x"}'), state),
             client._event_to_chunk(self._stop_event(), state),
         ]
+        acc = self._accumulate(chunks)
+        assert acc.tool_calls == [
+            ToolCall(id="tu_1", type="function", name="search", arguments='{"q":"x"}', index=0)
+        ]
 
-        acc = None
-        for chunk in chunks:
-            if chunk is not None:
-                acc = acc + chunk if acc is not None else chunk
-
-        assert acc is not None
-        assert len(acc.tool_calls) == 1
-        assert acc.tool_calls[0].name == "search"
-        assert acc.tool_calls[0].arguments == '{"q":"x"}'
-        blocks = chunks[-1].metadata.get(_ANTHROPIC_CONTENT_BLOCKS_METADATA_KEY, [])
-        assert blocks[0]["input"] == {"q": "x"}
-
-    def test_accumulation_matches_full_arguments(self):
-        """Accumulated tool_calls match pre-change behaviour."""
+    def test_streamed_deltas_do_not_enter_accumulated_arguments(self):
+        """The display mirror is transparent to ``__add__``: the complete call
+        is concatenated exactly once, regardless of how many deltas preceded it."""
         client = _make_client()
         state = {}
-        chunks = []
-        chunks.append(client._event_to_chunk(self._start_event(tool_id="tu_1", name="search"), state))
-        chunks.append(client._event_to_chunk(self._delta_event(partial_json='{"q":'), state))
-        chunks.append(client._event_to_chunk(self._delta_event(partial_json='"hello"'), state))
-        chunks.append(client._event_to_chunk(self._delta_event(partial_json='}'), state))
-        chunks.append(client._event_to_chunk(self._stop_event(), state))
+        chunks = [
+            client._event_to_chunk(self._start_event(input_={}), state),
+            client._event_to_chunk(self._delta_event(partial_json='{"q":'), state),
+            client._event_to_chunk(self._delta_event(partial_json='"hello"'), state),
+            client._event_to_chunk(self._delta_event(partial_json="}"), state),
+            client._event_to_chunk(self._stop_event(), state),
+        ]
+        acc = self._accumulate(chunks)
+        assert acc.tool_calls == [
+            ToolCall(id="tu_1", type="function", name="search", arguments='{"q":"hello"}', index=0)
+        ]
 
-        # Accumulate non-None chunks
-        acc = None
-        for c in chunks:
-            if c is not None:
-                acc = acc + c if acc is not None else c
-
-        assert acc is not None
-        assert len(acc.tool_calls) == 1
-        assert acc.tool_calls[0].id == "tu_1"
-        assert acc.tool_calls[0].name == "search"
-        assert acc.tool_calls[0].arguments == '{"q":"hello"}'
-
-    def test_parallel_tools_not_interleaved(self):
-        """Two sequential tool_use blocks accumulate as separate ToolCalls."""
+    def test_parallel_tools_accumulate_as_separate_calls(self):
         client = _make_client()
         state = {}
-        chunks = []
-
-        # Tool 1
-        chunks.append(client._event_to_chunk(self._start_event(idx=0, tool_id="tu_1", name="read"), state))
-        chunks.append(client._event_to_chunk(self._delta_event(idx=0, partial_json='{"p":1}'), state))
-        chunks.append(client._event_to_chunk(self._stop_event(idx=0), state))
-
-        # Tool 2
-        chunks.append(client._event_to_chunk(self._start_event(idx=1, tool_id="tu_2", name="write"), state))
-        chunks.append(client._event_to_chunk(self._delta_event(idx=1, partial_json='{"p":2}'), state))
-        chunks.append(client._event_to_chunk(self._stop_event(idx=1), state))
-
-        acc = None
-        for c in chunks:
-            if c is not None:
-                acc = acc + c if acc is not None else c
-
-        assert acc is not None
-        assert len(acc.tool_calls) == 2
-        assert acc.tool_calls[0].id == "tu_1"
-        assert acc.tool_calls[0].arguments == '{"p":1}'
-        assert acc.tool_calls[1].id == "tu_2"
-        assert acc.tool_calls[1].arguments == '{"p":2}'
+        chunks = [
+            client._event_to_chunk(self._start_event(idx=0, tool_id="tu_1", name="read", input_={}), state),
+            client._event_to_chunk(self._delta_event(idx=0, partial_json='{"p":1}'), state),
+            client._event_to_chunk(self._stop_event(idx=0), state),
+            client._event_to_chunk(self._start_event(idx=1, tool_id="tu_2", name="write", input_={}), state),
+            client._event_to_chunk(self._delta_event(idx=1, partial_json='{"p":2}'), state),
+            client._event_to_chunk(self._stop_event(idx=1), state),
+        ]
+        acc = self._accumulate(chunks)
+        assert [(tc.id, tc.arguments) for tc in acc.tool_calls] == [
+            ("tu_1", '{"p":1}'),
+            ("tu_2", '{"p":2}'),
+        ]
+        deltas = [
+            self._delta_of(c)
+            for c in chunks
+            if c is not None and TOOL_CALL_DELTA_PROVIDER_METADATA_KEY in c.provider_metadata
+        ]
+        assert [(d["id"], d["index"]) for d in deltas] == [("tu_1", 0), ("tu_2", 1)]
 
     def test_stop_invalid_json_stores_raw_arguments(self):
         client = _make_client()
         state = {}
-        client._event_to_chunk(self._start_event(), state)
+        client._event_to_chunk(self._start_event(input_={}), state)
         client._event_to_chunk(self._delta_event(partial_json="not-json"), state)
         chunk = client._event_to_chunk(self._stop_event(), state)
         blocks = chunk.metadata.get(_ANTHROPIC_CONTENT_BLOCKS_METADATA_KEY, [])

@@ -8,6 +8,12 @@ from pydantic import ConfigDict
 from openjiuwen.core.foundation.llm.schema.message import BaseMessage, AssistantMessage, ToolMessage
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 
+#: Key on ``AssistantMessageChunk.provider_metadata`` carrying one display-only
+#: tool-call argument fragment. Providers that assemble the call themselves
+#: (``tool_calls`` only complete at block stop) mirror each streamed fragment
+#: here so the agent layer can forward it without touching accumulation.
+TOOL_CALL_DELTA_PROVIDER_METADATA_KEY = "tool_call_delta"
+
 
 def merge_parser_content(left: Any, right: Any) -> Any:
     """
