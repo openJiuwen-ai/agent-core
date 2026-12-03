@@ -1,7 +1,11 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-from openjiuwen.harness.tools.shell.bash._output import truncate_output
+from openjiuwen.harness.tools.shell.bash._output import (
+    CommandOutput,
+    render_tool_content,
+    truncate_output,
+)
 
 
 class TestTruncateOutput:
@@ -48,3 +52,36 @@ class TestTruncateOutput:
         result = truncate_output(text, 60)
         # the gap marker should report how many newlines were in the omitted region
         assert "lines omitted" in result
+
+
+class TestRenderToolContentErrorPath:
+    def test_error_output_over_limit_is_persisted(self) -> None:
+        """失败命令同样受 max_output_chars 约束。
+
+        回归：``render_tool_content`` 的 is_error 分支曾直接返回全文，
+        失败命令因此绕过 20000 字符默认上限（8.36M 字符的 dir 报错把
+        tool_result 撑到 16.7MB）。
+        """
+        output = CommandOutput(
+            stdout="",
+            stderr="e" * 50_000,
+            exit_code=1,
+            max_output_chars=1_000,
+        )
+        content, is_error = render_tool_content(output, True)
+        assert is_error is True
+        assert content.startswith("Exit code 1")
+        assert "<persisted-output>" in content
+        assert "Output too large" in content
+        assert len(content) < 5_000
+
+    def test_error_output_within_limit_is_unchanged(self) -> None:
+        output = CommandOutput(
+            stdout="",
+            stderr="boom",
+            exit_code=1,
+            max_output_chars=1_000,
+        )
+        content, is_error = render_tool_content(output, True)
+        assert is_error is True
+        assert content == "Exit code 1\nboom"

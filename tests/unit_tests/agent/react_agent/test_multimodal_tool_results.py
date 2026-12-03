@@ -475,3 +475,52 @@ def test_react_agent_does_not_evict_when_no_budget_configured() -> None:
     assert result is messages
     assert message.content[0] == _img_block("aaa")
     assert message.content[1] == _img_block("bbb")
+
+
+# ── tool message text cap ─────────────────────────────────────
+
+def test_tool_message_content_clips_huge_error(monkeypatch) -> None:
+    monkeypatch.setenv("OPENJIUWEN_TOOL_MESSAGE_MAX_CHARS", "60000")
+    error = "E" * 8_000_000
+    result = ToolOutput(success=False, error=error)
+
+    content = AbilityManager._build_tool_message_content(result)
+
+    assert len(content) <= 60_000
+    assert "truncated" in content
+    assert content.startswith("E")
+    assert content.endswith("E")
+
+
+def test_tool_message_content_clips_huge_data_content(monkeypatch) -> None:
+    monkeypatch.setenv("OPENJIUWEN_TOOL_MESSAGE_MAX_CHARS", "60000")
+    content = "C" * 8_000_000
+    result = ToolOutput(success=True, data={"content": content})
+
+    rendered = AbilityManager._build_tool_message_content(result)
+
+    assert len(rendered) <= 60_000
+    assert "truncated" in rendered
+    assert rendered.startswith("C")
+    assert rendered.endswith("C")
+
+
+def test_tool_message_content_clips_huge_fallback_str(monkeypatch) -> None:
+    monkeypatch.setenv("OPENJIUWEN_TOOL_MESSAGE_MAX_CHARS", "60000")
+    result = ToolOutput(success=True, data={"stdout": "S" * 8_000_000})
+
+    rendered = AbilityManager._build_tool_message_content(result)
+
+    assert len(rendered) <= 60_000
+    assert "truncated" in rendered
+
+
+def test_tool_message_cap_can_be_disabled(monkeypatch) -> None:
+    monkeypatch.setenv("OPENJIUWEN_TOOL_MESSAGE_MAX_CHARS", "0")
+    error = "E" * 70_000
+
+    rendered = AbilityManager._build_tool_message_content(
+        ToolOutput(success=False, error=error)
+    )
+
+    assert rendered == error

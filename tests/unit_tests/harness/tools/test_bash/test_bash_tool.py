@@ -259,6 +259,28 @@ async def test_small_output_not_persisted(sys_op) -> None:
     assert "hello" in res.data["content"]
 
 
+@pytest.mark.asyncio
+async def test_failed_large_output_persisted(sys_op) -> None:
+    """失败命令的超大输出同样要截断并落盘。
+
+    回归：is_error 分支曾绕过 max_output_chars，8.36M 字符的失败输出
+    直接把 tool_result 撑到 16.7MB。
+    """
+    tool = BashTool(sys_op)
+    py = "python" if os.name == "nt" else "python3"
+    res = await tool.invoke({
+        "command": (
+            f'{py} -c "import sys; sys.stderr.write(\'e\' * 50000); sys.exit(1)"'
+        ),
+        "max_output_chars": 1000,
+    })
+    assert res.success is False
+    assert res.data is not None
+    assert res.data["content"].startswith("Exit code 1")
+    assert "<persisted-output>" in res.data["content"]
+    assert len(res.data["content"]) < 5000
+
+
 # ── timeout surfaces collected output ─────────────────────────
 
 @pytest.mark.asyncio

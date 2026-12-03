@@ -137,9 +137,18 @@ def render_tool_content(
         The ``(content, is_error)`` pair for the Anthropic tool_result shape.
     """
     if is_error:
-        # Error path: stderr leads so the failure detail comes first.
+        # Error path: stderr leads so the failure detail comes first. Oversized
+        # error output must be bounded exactly like the success path: a failing
+        # command can dump far more text than a successful one, and returning it
+        # verbatim bypasses ``max_output_chars`` and can kill the session with a
+        # multi-megabyte tool_result (persist the full text for later reads).
         merged = _merge(output.stderr, output.stdout)
-        parts = [f"Exit code {output.exit_code}", merged]
+        processed = merged
+        if output.max_output_chars > 0 and len(merged) > output.max_output_chars:
+            path, size = persist_large_output(output.stdout, output.stderr)
+            preview, has_more = _generate_preview(processed, _PREVIEW_SIZE_BYTES)
+            processed = _build_persisted_message(path, size, preview, has_more)
+        parts = [f"Exit code {output.exit_code}", processed]
         return "\n".join(p for p in parts if p), True
 
     # Data path: stdout leads.

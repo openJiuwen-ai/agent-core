@@ -61,6 +61,41 @@ TOOL_SKIPPED_PREFIX = "[TOOL_SKIPPED]"
 # the registry (dev-review CR-001).
 _ABILITY_OWNER_TAG_PREFIX = "ability-owner:"
 
+# Hard cap for a single tool message that enters the model context. A tool can
+# return multi-megabyte text (failing shell command, full-disk scan, large file
+# read); without a bound it is copied into every prompt, token-counted on the
+# event loop, and may overflow the endpoint. Keep a head/tail preview with an
+# omitted-count marker; the tool layer is responsible for persisting the full
+# text (e.g. shell's ``<persisted-output>``). 0 disables the cap.
+_DEFAULT_TOOL_MESSAGE_MAX_CHARS = 60_000
+
+
+def _tool_message_max_chars() -> int:
+    raw = os.getenv("OPENJIUWEN_TOOL_MESSAGE_MAX_CHARS")
+    if raw is None or raw == "":
+        return _DEFAULT_TOOL_MESSAGE_MAX_CHARS
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_TOOL_MESSAGE_MAX_CHARS
+    return max(0, value)
+
+
+def _clip_tool_message_text(text: str) -> str:
+    limit = _tool_message_max_chars()
+    if limit <= 0 or len(text) <= limit:
+        return text
+    marker = (
+        f"\n...[truncated {len(text) - limit} chars; "
+        f"original {text.count(chr(10))} lines]...\n"
+    )
+    budget = limit - len(marker)
+    if budget <= 0:
+        return text[:limit]
+    head_chars = (budget * 3) // 5
+    tail_chars = budget - head_chars
+    return f"{text[:head_chars]}{marker}{text[-tail_chars:] if tail_chars else ''}"
+
 
 def _ability_owner_tag(owner_id: str) -> str:
     """Build the namespaced tag isolating ability-owner sweeps from card.id."""
@@ -318,12 +353,12 @@ class AbilityManager:
         success = getattr(result, "success", None)
 
         if success is False and error:
-            return str(error)
+            return _clip_tool_message_text(str(error))
 
         if isinstance(data, dict) and "content" in data:
             content = str(data.get("content") or "")
             if content:
-                return content
+                return _clip_tool_message_text(content)
             if success is True:
                 path = data.get("path")
                 suffix = f" path={path}" if path else ""
@@ -346,8 +381,10 @@ class AbilityManager:
         if isinstance(multimodal, list) and multimodal:
             fallback = str(result)
             if "base64," in fallback:
-                return _MULTIMODAL_DATA_URL_RE.sub(_MULTIMODAL_PAYLOAD_PLACEHOLDER, fallback)
-        return str(result)
+                return _clip_tool_message_text(
+                    _MULTIMODAL_DATA_URL_RE.sub(_MULTIMODAL_PAYLOAD_PLACEHOLDER, fallback)
+                )
+        return _clip_tool_message_text(str(result))
 
     def set_context_engine(self, context_engine) -> None:
         self._context_engine = context_engine
