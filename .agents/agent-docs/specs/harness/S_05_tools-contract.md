@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-12-01 |
+| 最近一次修订日期 | 2026-12-03 |
 | 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
 
 ## 范围 / 边界
@@ -158,8 +158,9 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
       浏览器 runtime 工具例外——`BrowserRuntimeRail` 按 JSON 解析其消息，保持默认 JSON。
     - 返回裸 dict 的工具（todo / goal）不改返回形态（CLI todo 视图解析其 `str()`），只覆写渲染。
     - 函数式工具经 `LocalFunction(..., render=...)` 定制，无需子类化。
-    - 自定义渲染抛异常时记录日志并回落默认渲染：工具已执行（可能有副作用），不能因渲染失败
-      转成执行错误并触发重试。
+    - 自定义渲染抛异常时记录日志并回落默认渲染；返回缺失或纯空白文本时也回落默认渲染。
+      空结果的说明使用已有的成功/失败状态，没有明确状态则使用中性说明；失败无错误说明但有载荷时，
+      保留失败提示及载荷。工具已执行（可能有副作用），不能因渲染失败转成执行错误并触发重试。
     - **渲染只作用于发给模型的 `ToolMessage.content`，绝不改写结构化结果**：流式出口
       （`ToolTrackingRail` 的 `str(tool_result)`、native harness `_ObservationRail` 的
       `to_json_safe(tool_result)`）与 observability 读的都是 `tool_result`，上层服务依赖其结构做
