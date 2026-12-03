@@ -10,6 +10,7 @@ route (unicast / multicast / broadcast), in both variants, for every
 recipient including the user, and that a rejected call delivers nothing.
 """
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -26,6 +27,7 @@ from openjiuwen.agent_teams.tools.database import (
 from openjiuwen.agent_teams.tools.team import TeamBackend
 from openjiuwen.agent_teams.tools.tool_factory import create_team_tools
 from openjiuwen.agent_teams.tools.tool_message import MAX_CONTENT_CHARS
+from openjiuwen.agent_teams.tools.message_manager import read_delivery
 from openjiuwen.core.single_agent import AgentCard
 
 TEAM_NAME = "message_team"
@@ -138,6 +140,20 @@ async def test_abort_and_resume_are_ordered_even_with_same_clock_tick(db, monkey
     stop = (await send.invoke({"to": DEV_1, "content": "Stop", "mode": "abort"})).data["message_id"]
     resume = (await send.invoke({"to": DEV_1, "content": "New work", "mode": "steer"})).data["message_id"]
     assert (await db.message.get_message(resume)).timestamp > (await db.message.get_message(stop)).timestamp
+
+
+@pytest.mark.asyncio
+async def test_abort_to_busy_member_records_current_task_version(db, monkeypatch):
+    send = _leader_send(db)
+    task = SimpleNamespace(task_id="A", updated_at=123, status="in_progress")
+    monkeypatch.setattr(send._team, "get_member_status", AsyncMock(return_value=MemberStatus.BUSY.value))
+    monkeypatch.setattr(send._team.task_manager, "get_tasks_by_assignee", AsyncMock(return_value=[task]))
+
+    result = await send.invoke({"to": DEV_1, "content": "Stop task A", "mode": "abort"})
+
+    assert result.success
+    row = await db.message.get_message(result.data["message_id"])
+    assert read_delivery(row) == ("abort", {"A": 123})
 
 
 def _member_send(db, dispatch_mode: str = "autonomous"):

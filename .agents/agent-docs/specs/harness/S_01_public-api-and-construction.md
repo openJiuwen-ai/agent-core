@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/__init__.py`、`openjiuwen/harness/factory.py`、`openjiuwen/harness/schema/config.py`、`openjiuwen/harness/extension_binder.py` |
-| 最近一次修订日期 | 2026-11-11 |
+| 最近一次修订日期 | 2026-12-01 |
 | 关联 feature | [F_27 tool.register 启动登记](../features/F_27_tool-registration-event-bridge.md) |
 
 ## 范围 / 边界
@@ -222,3 +222,5 @@ def create_deep_agent(
   异步子代理运行时见 `S_10_subagent-runtime`。
 - 顶层懒加载 `__getattr__` 模式与 `task_loop/__init__.py` / `schema/__init__.py` 的子包懒加载
   同构，但各自独立维护，不共享实现。
+
+`DeepAgentSpec.enable_model_anomaly_detection_rail` 默认 True，透传工厂已有同名开关；显式 False 时不装配 ModelAnomalyDetectionRail。它不控制权限 Rail 或上下文压缩，既有不传该字段的调用方保持默认行为。

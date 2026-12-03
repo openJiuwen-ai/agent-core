@@ -48,6 +48,12 @@ class ContextEngineConfig(BaseModel):
         for round-based truncation. Must be > 0 if set; None (default) disables
         round-based windowing.
 
+    enable_iteration_checkpoint : bool, default True
+        Persist the agent step checkpoint after each completed ReAct
+        iteration. With the default, a killed process that restarts with the
+        same session resumes from the next iteration; disabling it writes no
+        step records and keeps the pre-feature loop behavior.
+
     enable_reload : bool, default False
         Whether to enable automatic reloading of offloaded messages when the
         model requests them via reload hints (e.g., [[HANDLE:xxx]]). When enabled,
@@ -126,6 +132,13 @@ class ContextEngineConfig(BaseModel):
         Directory for context-debug records. When None, falls back to the
         ``OPENJIUWEN_CONTEXT_DEBUG_DIR`` env var, then to
         ``{workspace}/context/{session_id}_context/context_debug/``.
+
+    compression_timeout : float, optional, default 600.0
+        Timeout in seconds for a single context-processor operation
+        (compression / offload). When an operation exceeds this limit it is
+        aborted and reported as ``failed`` so the main loop can proceed
+        instead of hanging forever. ``None`` disables the timeout (legacy
+        behavior, not recommended).
     """
 
     max_context_message_num: Optional[int] = Field(default=None, gt=0)
@@ -133,6 +146,10 @@ class ContextEngineConfig(BaseModel):
     default_window_round_num: Optional[int] = Field(default=None, gt=0)
     enable_reload: bool = Field(default=False)
     enable_tiktoken_counter: bool = Field(default=False)
+    # Persist a durable agent step checkpoint after every completed ReAct
+    # iteration so a killed process can resume from the last completed
+    # step. On by default; each iteration adds one incremental KV write.
+    enable_iteration_checkpoint: bool = Field(default=True)
     context_window_tokens: Optional[int] = Field(default=None, gt=0)
     model_name: Optional[str] = Field(default=None)
     model_provider: Optional[str] = Field(default=None)
@@ -150,3 +167,4 @@ class ContextEngineConfig(BaseModel):
     )
     enable_context_debug: bool = Field(default=False)
     context_debug_dir: Optional[str] = Field(default=None)
+    compression_timeout: Optional[float] = Field(default=600.0, gt=0)

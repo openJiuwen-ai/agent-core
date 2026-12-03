@@ -14,7 +14,7 @@ import re
 import shlex
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Any
 
 from openjiuwen.harness.security.literal_shell import (
     is_script_interpreter,
@@ -26,6 +26,8 @@ from openjiuwen.harness.security.permission_engine.fileguard.file_tool_specs imp
     FileToolSpec,
     lookup_file_tool_specs,
 )
+from openjiuwen.harness.security.permission_engine.fileguard.shell_paths import FileAction
+from openjiuwen.harness.security.permission_engine.shell_path_context import current_shell_path_analysis
 from openjiuwen.harness.security.permission_engine.toolguard.command_canonicalize import (
     canonicalize_shell_command_for_permission,
 )
@@ -33,8 +35,6 @@ from openjiuwen.harness.security.permission_engine.toolguard.shell_ast import pa
 from openjiuwen.harness.security.permission_engine.toolguard.tool_policy import _PATH_TOOLS, _iter_path_strings
 
 logger = logging.getLogger(__name__)
-
-FileAction = Literal["read", "write", "exec"]
 
 _SEPARATOR_RESIDUE_RE = re.compile(r"[;|&]+$")
 
@@ -69,6 +69,13 @@ _READ_CMDS = frozenset({
     "test", "[",
     "get-content", "gc",
 })
+_BARE_PATH_OPERAND_COMMANDS = frozenset({
+    "cd", "rm", "cp", "mv", "mkdir", "touch", "cat", "type", "del",
+    "erase", "rd", "rmdir", "copy", "move", "md", "head", "tail",
+    "more", "less", "vim", "nano", "gedit", "notepad",
+})
+_HEAD_TAIL_VALUE_OPTIONS = frozenset({"-n", "--lines", "-c", "--bytes"})
+_LINE_JUMP_COMMANDS = frozenset({"more", "less", "vim", "nano", "gedit", "notepad"})
 _WRITE_CMDS = frozenset({
     "rm", "mkdir", "touch", "chmod", "chown", "del", "erase", "rd", "rmdir", "md",
     "set-content", "add-content", "out-file", "tee-object", "sc",
@@ -292,6 +299,31 @@ def _segments_for_extract(command: str) -> list[str]:
     return [text]
 
 
+def _path_operand_tokens(cmd0: str, tokens: list[str]) -> list[tuple[int, str]]:
+    """Operands of ``cmd0`` that may name a file, as ``(index, raw token)``.
+
+    Skips flags, the value of ``head``/``tail`` count options (``-n 5``) and
+    pager/editor line jumps (``less +10``). Raw tokens are returned so
+    ``_append_path_token`` can tell quoted separators from glued ones.
+    """
+    operands: list[tuple[int, str]] = []
+    skip_option_value = False
+    for idx, tok in enumerate(tokens[1:]):
+        bare = tok.strip().strip('"').strip("'")
+        if skip_option_value:
+            skip_option_value = False
+            continue
+        if cmd0 in {"head", "tail"} and bare.lower() in _HEAD_TAIL_VALUE_OPTIONS:
+            skip_option_value = True
+            continue
+        if not bare or _is_shell_flag_token(tok, cmd0=cmd0):
+            continue
+        if cmd0 in _LINE_JUMP_COMMANDS and bare.startswith("+"):
+            continue
+        operands.append((idx, tok))
+    return operands
+
+
 def _path_aware_one_segment(
     segment: str, cwd: Path, *, include_cd_reads: bool = True,
 ) -> tuple[list[tuple[Path, FileAction]], Path | None]:
@@ -328,10 +360,8 @@ def _path_aware_one_segment(
         except (OSError, RuntimeError):
             return
 
-    for idx, tok in enumerate(tokens[1:]):
-        if not tok.strip() or _is_shell_flag_token(tok, cmd0=cmd0):
-            continue
-        _append_path_token(tok, idx, require_path_shape=True)
+    for idx, tok in _path_operand_tokens(cmd0, tokens):
+        _append_path_token(tok, idx, require_path_shape=cmd0 not in _BARE_PATH_OPERAND_COMMANDS)
 
     if cmd0 in (
         "get-content", "gc", "set-content", "add-content", "out-file",
@@ -368,7 +398,8 @@ def _path_aware_one_segment(
         else:
             try:
                 home = Path.home().resolve()
-                results.append((home, "read"))
+                if include_cd_reads:
+                    results.append((home, "read"))
                 new_cwd = home
             except (OSError, RuntimeError):
                 pass
@@ -523,6 +554,8 @@ def extract_accesses_native(
     tool_args: Mapping[str, Any],
     workspace: Path,
     permission_config: Mapping[str, Any] | None = None,
+    *,
+    include_cd_reads: bool = True,
 ) -> list[tuple[Path, FileAction, str]]:
     """Native 抽取：``(path, action, source)``；source 为 ``tool_arg`` / ``shlex``。"""
     out: list[tuple[Path, FileAction, str]] = []
@@ -533,6 +566,16 @@ def extract_accesses_native(
     )
 
     if is_shell_tool(tool_name, shell_tools_from_config(permission_config)):
+        analysis = current_shell_path_analysis(tool_name, tool_args)
+        if analysis is not None:
+            candidates = dict.fromkeys(
+                (entry.path, entry.action, "shell_ast")
+                for entry in analysis.accesses
+                if include_cd_reads or entry.kind == "file_io"
+            )
+            out.extend(candidates)
+            if analysis.coverage == "complete":
+                return out
         workdir = tool_args.get("workdir", "")
         try:
             workdir_resolved = (workspace / str(workdir)).resolve() if workdir else workspace
@@ -549,8 +592,16 @@ def extract_accesses_native(
                 pass
         cmd = str(tool_args.get("command", "") or tool_args.get("cmd", ""))
         literal_enabled = literal_shell_enabled(permission_config, tool_name, tool_args)
-        for p, act in extract_shell_path_accesses(cmd, workdir_resolved, skill_authorization=literal_enabled):
+        for p, act in extract_shell_path_accesses(
+            cmd, workdir_resolved, include_cd_reads=include_cd_reads, skill_authorization=literal_enabled,
+        ):
             out.append((p, act, "shlex"))
+        if analysis is not None:
+            # Compatibility rules remain a floor during partial analysis.
+            unique = {}
+            for path, action, source in out:
+                unique.setdefault((path, action), source)
+            return [(path, action, source) for (path, action), source in unique.items()]
         return out
 
     specs = _specs_for_tool(tool_name)

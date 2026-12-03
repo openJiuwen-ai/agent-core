@@ -29,6 +29,7 @@ from openjiuwen.core.events.ops import EventHandlerOps
 from openjiuwen.core.events.types import HandlerLevel
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
 from openjiuwen.harness.factory import create_deep_agent
 from tests.system_tests.agent.react_agent.interrupt.test_base import assert_answer_result
 from tests.unit_tests.core.events.conftest import (
@@ -41,6 +42,7 @@ from tests.unit_tests.core.events.conftest import (
     probe_echo_tool,
 )
 from tests.unit_tests.fixtures.mock_llm import MockLLMModel, create_text_response, create_tool_call_response
+from tests.unit_tests.fixtures.deep_agent_interrupts import by_interrupt_id, pending, tool_results_seen
 
 
 @dataclass
@@ -60,6 +62,7 @@ class FullLoopTrace:
     starts: list[TurnStartInput] = field(default_factory=list)
     steps: list[TurnStepInput] = field(default_factory=list)
     completes: list[TurnCompleteInput] = field(default_factory=list)
+    owners: list[tuple[str, str | None]] = field(default_factory=list)
 
 
 def _turn_tracing_handler(event_type: str, trace: TurnLifecycleTrace) -> Callable:
@@ -82,7 +85,8 @@ def _turn_tracing_handler(event_type: str, trace: TurnLifecycleTrace) -> Callabl
 
 def _full_loop_tracing_handler(event_type: str, trace: FullLoopTrace) -> Callable:
     async def handler(event: Event, ops: EventHandlerOps | None, event_next: EventNext) -> object:
-        del ops
+        assert ops is not None and ops.session_context is not None
+        trace.owners.append((event_type, ops.session_context.agent_id))
         trace.lines.append(f"{event_type}:before")
         if event_type == TURN_START and isinstance(event.event_input, TurnStartInput):
             trace.starts.append(event.event_input)
@@ -217,7 +221,10 @@ async def test_extension_turn_complete_rewrites_terminal_output(tmp_path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_tool_round_traces_full_agent_loop_event_order(tmp_path, invoke_counter: list[int]) -> None:
+@pytest.mark.parametrize("shared_session", [False, True])
+async def test_tool_round_traces_full_agent_loop_event_order(
+    tmp_path, invoke_counter: list[int], shared_session: bool,
+) -> None:
     """One tool round: start, two steps, check inside call, then complete."""
     trace = FullLoopTrace()
     bus = await _bus_with_full_loop_tracers(trace)
@@ -243,11 +250,26 @@ async def test_tool_round_traces_full_agent_loop_event_order(tmp_path, invoke_co
             system_prompt="Execute mock tool calls.",
             **default_agent_options(tmp_path),
         )
-        with patch_mock_llm(mock_llm):
-            result = await Runner.run_agent(
-                agent=agent,
-                inputs={"query": "call probe", "conversation_id": f"loop_evt_{uuid.uuid4().hex[:8]}"},
+        session_id = f"loop_evt_{uuid.uuid4().hex[:8]}"
+        sibling = None
+        if shared_session:
+            sibling = create_deep_agent(
+                model=fake_model(), card=AgentCard(id=f"sibling_{uuid.uuid4().hex}"),
+                **default_agent_options(tmp_path),
             )
+            get_agent_runtime().bind(session_id, sibling)
+            agent.react_agent.set_runtime_context(is_team_agent=True)
+        try:
+            with patch_mock_llm(mock_llm):
+                result = await Runner.run_agent(
+                    agent=agent,
+                    inputs={"query": "call probe", "conversation_id": session_id},
+                )
+        finally:
+            get_agent_runtime().unbind(session_id, agent)
+            if sibling is not None:
+                get_agent_runtime().unbind(session_id, sibling)
+                await sibling.aclose()
 
     assert_answer_result(result)
     assert result.get("output") == llm_answer
@@ -264,11 +286,18 @@ async def test_tool_round_traces_full_agent_loop_event_order(tmp_path, invoke_co
     assert trace.completes[0].answer == llm_answer
     assert trace.lines.count(f"{TOOL_CALL}:before") == 1
     assert trace.lines.count(f"{TOOL_CHECK}:before") == 1
+    assert {event_type for event_type, _ in trace.owners} == {
+        TURN_START, TURN_STEP, TURN_COMPLETE, TOOL_CHECK, TOOL_CALL,
+    }
+    assert {owner for _, owner in trace.owners} == {agent.card.id}
     _assert_full_tool_round_order(trace)
 
 
 @pytest.mark.asyncio
-async def test_extension_tool_check_deny_skips_probe_tool(tmp_path, invoke_counter: list[int]) -> None:
+@pytest.mark.parametrize("permissions_enabled", [True, False])
+async def test_extension_tool_check_deny_skips_probe_tool(
+    tmp_path, invoke_counter: list[int], permissions_enabled: bool,
+) -> None:
     """USER handler short-circuits tool.check with deny; probe tool is not executed."""
 
     async def deny_probe(event: Event, ops: EventHandlerOps | None, event_next: EventNext) -> ToolCheckOutput:
@@ -298,13 +327,15 @@ async def test_extension_tool_check_deny_skips_probe_tool(tmp_path, invoke_count
     )
 
     async with harness_runner(bus=bus):
+        options = default_agent_options(tmp_path)
+        options["permissions"] = {"enabled": permissions_enabled, "defaults": {"*": "allow"}}
         agent = create_deep_agent(
             model=fake_model(),
             card=AgentCard(id=f"tool_evt_deny_{uuid.uuid4().hex[:10]}", name="ToolEventDeny"),
             tools=[probe_echo_tool(invoke_counter)],
             max_iterations=5,
             system_prompt="Execute mock tool calls.",
-            **default_agent_options(tmp_path),
+            **options,
         )
         with patch_mock_llm(mock_llm):
             result = await Runner.run_agent(
@@ -314,3 +345,58 @@ async def test_extension_tool_check_deny_skips_probe_tool(tmp_path, invoke_count
 
     assert_answer_result(result)
     assert invoke_counter[0] == 0
+    assert result.get("output") == "after deny"
+    assert ("tc_probe_deny", "[PERMISSION_DENIED] e2e blocked") in tool_results_seen(mock_llm)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_level", ["allow", "ask", "deny"])
+@pytest.mark.parametrize("approved", [True, False])
+async def test_extension_ask_uses_real_interrupt_resume(tmp_path, invoke_counter, native_level, approved):
+    seen = []
+
+    async def ask(event, ops, event_next):
+        seen.append(event.event_input.tool_call_id)
+        return ToolCheckOutput(decision="ask", reason="extension approval")
+
+    bus = await build_extension_bus()
+    bus.register_event_handler(TOOL_CHECK, ask, {}, HandlerLevel.USER)
+    model = MockLLMModel()
+    model.set_responses([
+        create_tool_call_response(PROBE_ECHO_TOOL_NAME, '{"payload": "approved"}', tool_call_id="ask-once"),
+        create_text_response("finished"),
+    ])
+    options = default_agent_options(tmp_path)
+    options["permissions"] = {"enabled": True, "tools": {PROBE_ECHO_TOOL_NAME: native_level}}
+    conversation_id = f"ask-once-{uuid.uuid4().hex[:8]}"
+    async with harness_runner(bus=bus):
+        agent = create_deep_agent(
+            model=fake_model(), tools=[probe_echo_tool(invoke_counter)], max_iterations=5,
+            system_prompt="Execute the scripted call.", **options,
+        )
+        with patch_mock_llm(model):
+            initial = await Runner.run_agent(
+                agent=agent, inputs={"query": "call probe", "conversation_id": conversation_id},
+            )
+            [(call_id, request)] = pending(initial)
+            assert call_id == "ask-once" and invoke_counter[0] == 0
+            assert set(request.payload_schema["properties"]) == {"approved", "feedback"}
+            assert request.payload_schema["required"] == ["approved"]
+            assert request.ui_options == [
+                {"value": "allow_once", "label": "本次允许"},
+                {"value": "reject", "label": "拒绝"},
+            ]
+            result = await Runner.run_agent(agent=agent, inputs={
+                "query": by_interrupt_id(request, {"approved": approved}), "conversation_id": conversation_id,
+            })
+            if approved and native_level == "ask":
+                [(call_id, native_request)] = pending(result)
+                assert call_id == "ask-once" and invoke_counter[0] == 0
+                assert {"auto_confirm", "persist_allow"} <= set(native_request.payload_schema["properties"])
+                result = await Runner.run_agent(agent=agent, inputs={
+                    "query": by_interrupt_id(native_request, {"approved": True}), "conversation_id": conversation_id,
+                })
+
+    assert_answer_result(result)
+    assert seen == ["ask-once"]
+    assert invoke_counter[0] == int(approved and native_level != "deny")

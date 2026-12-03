@@ -233,7 +233,7 @@ class _SendMessageBase(TeamTool, ABC):
         options = {}
         if mode is not None:
             target_tasks = {}
-            if mode == "follow_up" and await self._team.get_member_status(to) == MemberStatus.BUSY.value:
+            if mode in ("follow_up", "abort") and await self._team.get_member_status(to) == MemberStatus.BUSY.value:
                 tasks = await self._team.task_manager.get_tasks_by_assignee(to)
                 target_tasks = {task.task_id: task.updated_at for task in tasks if task.status in ACTIVE_TASKS}
             options["meta"] = {MODE_KEY: mode, "target_tasks": target_tasks}

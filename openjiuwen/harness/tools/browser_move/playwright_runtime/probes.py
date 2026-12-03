@@ -1216,7 +1216,7 @@ async (page) => {
       return raw.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
     };
 
-    const isVisible = (el, rect) => {
+    const isRendered = (el, rect) => {
       if (!el || !rect) return false;
       if (rect.width < 20 || rect.height < 20) return false;
 
@@ -1226,7 +1226,16 @@ async (page) => {
       if (style.visibility === 'hidden') return false;
       if (Number(style.opacity) === 0) return false;
 
-      if (viewportOnly) {
+      return true;
+    };
+
+    // Off only while the scan for cards outside the window runs; see outsideViewport below.
+    let windowFilter = viewportOnly;
+
+    const isVisible = (el, rect) => {
+      if (!isRendered(el, rect)) return false;
+
+      if (windowFilter) {
         if (rect.bottom < 0) return false;
         if (rect.right < 0) return false;
         if (rect.top > window.innerHeight) return false;
@@ -3315,6 +3324,148 @@ async (page) => {
       };
     });
 
+    // viewport_only drops off-window cards while candidates are collected, so the counts
+    // above never see them. Estimate how many cards this read left out above and below the
+    // window, so the reply can say the list continues there.
+    const outsideViewport = {above: 0, below: 0};
+    let outsideViewportKnown = true;
+    if (viewportOnly) {
+      const counted = new Set();
+      const tally = (el, rect) => {
+        counted.add(el);
+        if (rect.bottom < 0) outsideViewport.above += 1;
+        else if (rect.top > window.innerHeight) outsideViewport.below += 1;
+      };
+      const containsLink = (el) => el.tagName === 'A' || Boolean(el.querySelector('a[href]'));
+      const depthBelow = (el, region) => {
+        let depth = 0;
+        for (let node = el; node && node !== region; node = node.parentElement) depth += 1;
+        return depth;
+      };
+      // Group known cards by list, tag and depth, then count the rendered elements of the
+      // same shape and size in that list that sit above or below the window.
+      const countSameShape = (knownCards, skip) => {
+        const shapeGroups = [];
+        for (const {el, region} of knownCards) {
+          const tag = el.tagName;
+          const depth = depthBelow(el, region);
+          let group = shapeGroups.find((g) => g.region === region && g.tag === tag && g.depth === depth);
+          if (!group) {
+            group = {region, tag, depth, els: []};
+            shapeGroups.push(group);
+          }
+          group.els.push(el);
+        }
+        for (const group of shapeGroups) {
+          const first = group.els[0];
+          // Several cards: require the class tokens they all share (none when each has its own).
+          // One card: any shared token will do, since it may carry a modifier such as "first".
+          const sharedTokens = Array.from(first.classList).filter((token) =>
+            group.els.every((el) => el.classList.contains(token)));
+          const sameShape = (el) => {
+            if (group.els.length > 1) return sharedTokens.every((token) => el.classList.contains(token));
+            if (!first.classList.length) return !el.classList.length;
+            return sharedTokens.some((token) => el.classList.contains(token));
+          };
+          // Class tokens can be missing or shared with other boxes of the list (a promo, a
+          // banner), so a card must also hold a link when every known card holds one.
+          const needsLink = group.els.every(containsLink);
+          const areas = group.els.map((el) => {
+            const rect = el.getBoundingClientRect();
+            return rect.width * rect.height;
+          }).sort((x, y) => x - y);
+          const typicalArea = areas[Math.floor(areas.length / 2)] || 1;
+          for (const el of group.region.getElementsByTagName(group.tag)) {
+            if (counted.has(el) || skip.has(el)) continue;
+            if (depthBelow(el, group.region) !== group.depth || !sameShape(el)) continue;
+            const rect = el.getBoundingClientRect();
+            if (!isRendered(el, rect)) continue;
+            const area = rect.width * rect.height;
+            if (area * 3 < typicalArea || area > typicalArea * 3) continue;
+            if (needsLink && !containsLink(el)) continue;
+            if (query && !directText(el).toLowerCase().includes(query)) continue;
+            tally(el, rect);
+          }
+        }
+      };
+
+      const returnedCards = [];
+      for (const item of resultItems) {
+        const region = itemRegions.get(item);
+        if (region && (!primaryRegion || region === primaryRegion)) returnedCards.push({el: item.el, region});
+      }
+      countSameShape(returnedCards, new Set(resultItems.map((item) => item.el)));
+
+      if (!returnedCards.length) {
+        // No result card is in the window (a tall banner, a scroll that stopped between two
+        // rows, only an ad in view), so there is no shape to match and an empty read must not
+        // look like a page without further results. Find result cards outside the window with
+        // the candidate rules used above, nearest first and on a bounded sample, then count
+        // their lists by shape like any other.
+        const sampleStep = 24;
+        const sampleLimit = 120;
+        try {
+          windowFilter = false;
+          const sides = {above: [], below: []};
+          for (const el of queryAllSafe(
+            [...cachedContainerSelectors, ...profileContainerSelectors, ...genericContainerSelectors]
+          )) {
+            const rect = el.getBoundingClientRect();
+            if (rect.width < 20 || rect.height < 20) continue;
+            if (rect.bottom < 0) sides.above.push({el, gap: -rect.bottom});
+            else if (rect.top > window.innerHeight) sides.below.push({el, gap: rect.top - window.innerHeight});
+          }
+          const found = [];
+          for (const side of [sides.above, sides.below]) {
+            side.sort((x, y) => x.gap - y.gap);
+            let cardsOfSide = [];
+            let start = 0;
+            for (; start < side.length && start < sampleLimit && !cardsOfSide.length; start += sampleStep) {
+              const sample = side.slice(start, start + sampleStep).map((entry) => entry.el);
+              cardsOfSide = buildCandidatesFromContainers(sample, 'generic').filter((item) => {
+                if (item.data.region !== 'main_result' || item.data.is_ad) return false;
+                if (!['result', 'product', 'hotel'].includes(item.data.kind)) return false;
+                if (looksLikePageChrome(item.data)) return false;
+                const rect = item.el.getBoundingClientRect();
+                return rect.bottom < 0 || rect.top > window.innerHeight;
+              });
+            }
+            // The sample ran out before the page did: cards may lie further away.
+            if (!cardsOfSide.length && start < side.length) outsideViewportKnown = false;
+            found.push(...cardsOfSide);
+          }
+          // A list wrapper and its cards can both be candidates. Keep one per nest, preferring
+          // the repeated, richer and smaller element, as the card selection above does.
+          const repeats = new Map();
+          for (const item of found) repeats.set(item.signature, (repeats.get(item.signature) || 0) + 1);
+          found.sort((x, y) =>
+            (repeats.get(y.signature) - repeats.get(x.signature)) ||
+            (y.fieldCount - x.fieldCount) || (x.area - y.area));
+          const outsideCards = [];
+          for (const item of found) {
+            // contains() is also true for the element itself, which drops a repeated find.
+            const nested = outsideCards.some((kept) => item.el.contains(kept.el) || kept.el.contains(item.el));
+            if (!nested) outsideCards.push(item);
+          }
+          for (const item of outsideCards) tally(item.el, item.el.getBoundingClientRect());
+          countSameShape(outsideCards.map((item) => {
+            let region = item.el.parentElement;
+            while (region && region.parentElement && region !== document.body &&
+                   !outsideCards.some((other) => other !== item && region.contains(other.el))) {
+              region = region.parentElement;
+            }
+            return {el: item.el, region};
+          }), new Set());
+        } catch (_) {
+          // The count could not be made: report it as unknown rather than as zero.
+          outsideViewportKnown = false;
+        } finally {
+          windowFilter = viewportOnly;
+        }
+      }
+    }
+    const outsideViewportCount = outsideViewport.above + outsideViewport.below;
+
     return {
       ok: true,
       url: window.location.href,
@@ -3327,6 +3478,7 @@ async (page) => {
       },
       query,
       viewport_only: viewportOnly,
+      outside_viewport: viewportOnly && outsideViewportKnown ? outsideViewport : null,
       generation_id: generationId,
       profile_ids: activeProfiles.map((profile) => profile.id || '').filter(Boolean),
       cache_records_used: activeCacheRecords.length,
@@ -3348,7 +3500,7 @@ async (page) => {
       ),
       returned: cards.length,
       observed_count: resultItems.length,
-      truncated: resultItems.length > cards.length,
+      truncated: resultItems.length > cards.length || outsideViewportCount > 0 || !outsideViewportKnown,
       read_scope: {viewport_only: viewportOnly, query, max_cards: maxCards},
       recurring_signatures: recurringSignatures,
       cards,

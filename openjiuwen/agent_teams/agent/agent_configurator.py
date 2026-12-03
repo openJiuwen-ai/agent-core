@@ -595,10 +595,18 @@ class AgentConfigurator:
             # manager (no second attach path).
             resolved_language = self._blueprint.language if self._blueprint else "cn"
             self._attach_workspace_cache(spec, ctx, resolved_language)
+            self._bind_external_execution_environment(spec, ctx, member_runtime, resolved_language)
             return member_runtime
 
         agent_spec = self.resolve_agent_spec(
             spec, ctx.role, ctx.member_name, agent_template_spec=ctx.agent_template_spec
+        )
+        from openjiuwen.agent_teams.experts.template_connectors import attach_template_connectors
+
+        agent_spec = attach_template_connectors(
+            agent_spec,
+            team_name=(ctx.team_spec.team_name if ctx.team_spec else None) or spec.team_name,
+            member_name=ctx.member_name or "",
         )
         resolved_language = self._blueprint.language if self._blueprint else _resolve_language(agent_spec.language)
         member_name = ctx.member_name
@@ -884,6 +892,8 @@ class AgentConfigurator:
                 member_card_id=self._card.id,
                 project_dir=member_project_dir,
             )
+        if ctx.agent_template_ref:
+            member_build_context.extras["team.agent_template_ref"] = dict(ctx.agent_template_ref)
         # Swarmflow shared infrastructure (worker-model resolver / worker +
         # human base specs / concurrency governor / budget ledger /
         # external-CLI allowlist / expert table). It is a team-level
@@ -1282,6 +1292,10 @@ class AgentConfigurator:
             on_member_started=self._on_teammate_created,
             on_member_restarted=on_member_restarted,
             on_member_stopped=on_member_stopped,
+            on_explicit_member_change=(
+                spec.build_context.extras.get("team.on_explicit_member_change")
+                if spec.build_context is not None else None
+            ),
             validate_worktree_isolation=validate_worktree_isolation,
             leader_member_name=ctx.team_spec.leader_member_name if ctx.team_spec else None,
             org_task_manager=org_task_manager,
@@ -1479,6 +1493,37 @@ class AgentConfigurator:
         # manager's resident instance.
         if self.team_backend is not None:
             self.team_backend.attach_workspace_manager(self.workspace_manager)
+
+    def _bind_external_execution_environment(
+        self,
+        spec: TeamAgentSpec,
+        ctx: TeamRuntimeContext,
+        member_runtime: "MemberRuntime",
+        language: str,
+    ) -> None:
+        """Give an external harness member the same environment policy as a native one.
+
+        A native member's ``BuildContext.resolve_execution_environment`` is
+        bound to its ``AbilityManager``; a third-party harness has none, so the
+        same per-member resolver is handed to the runtime and applied to the
+        provider process on every start. Without a platform build context
+        there is no policy to resolve.
+        """
+        bind = getattr(member_runtime, "bind_execution_environment", None)
+        if bind is None or spec.build_context is None:
+            return
+        from openjiuwen.agent_teams.rails.team_context import inject_team_handles
+
+        member_build_context = spec.build_context.derive(
+            member_name=ctx.member_name or "",
+            role=ctx.role.value,
+            language=language,
+            member_card_id=self._card.id,
+        )
+        # Per-member extras, as for a native member: never share the base dict.
+        member_build_context.extras = dict(member_build_context.extras)
+        inject_team_handles(member_build_context.extras, team_backend=self.team_backend)
+        bind(member_build_context.resolve_execution_environment)
 
     def _prepare_external_cli_workspace(
         self,

@@ -430,3 +430,37 @@ async def test_disabled_group_delivery_uses_original_mention_wakeup(group, monke
     await group.handler.on_poll_mailbox(None)
     assert group.host.deliver_input.call_args.kwargs["use_steer"] is True
     decide.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sender", ["user", "alice"])
+async def test_group_mentions_reject_leader(tmp_path, sender):
+    home = set_task_openjiuwen_home(tmp_path)
+    token = set_session_id("session-real-leader")
+    db = TeamDatabase(DatabaseConfig(connection_string=":memory:"))
+    await db.initialize()
+    try:
+        backend = TeamBackend("group-real", "team-leader", True, db, SimpleNamespace(publish=AsyncMock()))
+        backend.group_chat_spec = SimpleNamespace(language="cn", workspace=None)
+        backend.conversation_mode = "group_chat"
+        backend.bind_group_session("session-real-leader")
+        await backend.build_team(
+            display_name="Group", desc="Group", leader_display_name="Leader", leader_desc="Leader",
+        )
+        await db.member.create_member("alice", "group-real", "Alice", "{}", "ready", role="teammate")
+
+        leader_name = await backend.resolve_leader_member_name()
+        leader_row = await db.member.get_member(leader_name, "group-real")
+        assert leader_row is not None
+        assert leader_row.role == TeamRole.TEAMMATE.value
+
+        with pytest.raises(ValueError, match="Group leader cannot be mentioned"):
+            await backend.append_group_message(
+                sender, "ping leader", client_message_id=f"ping-{sender}", mentions=[leader_name],
+            )
+        assert await db.message.get_team_messages("group-real", broadcast=True) == []
+        assert await db.message.get_unread_group_members("group-real") == []
+    finally:
+        reset_session_id(token)
+        await db.close()
+        reset_task_openjiuwen_home(home)
