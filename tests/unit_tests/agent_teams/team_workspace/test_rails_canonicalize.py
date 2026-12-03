@@ -89,6 +89,24 @@ async def test_shared_handoff_from_project_cwd(tmp_path, handoff_path, monkeypat
 
 
 @pytest.mark.asyncio
+async def test_legacy_hub_path_uses_flat_member_mount(tmp_path):
+    member = tmp_path / "member"
+    shared = tmp_path / "team-workspace"
+    shared.mkdir()
+    manager = TeamWorkspaceManager(
+        config=TeamWorkspaceConfig(), workspace_path=str(shared), team_name="alpha"
+    )
+    manager.mount_into_workspace(str(member))
+    init_cwd(str(member))
+    rail = TeamWorkspaceRail(manager, "reader")
+    call = _context("read_file", file_path=".team/alpha/report.md")
+
+    await rail.before_tool_call(call)
+
+    assert json.loads(call.inputs.tool_args)["file_path"] == str(shared.resolve() / "report.md")
+
+
+@pytest.mark.asyncio
 async def test_relative_project_team_directory_keeps_its_own_files(tmp_path):
     project = tmp_path / "project"
     (project / ".team").mkdir(parents=True)
