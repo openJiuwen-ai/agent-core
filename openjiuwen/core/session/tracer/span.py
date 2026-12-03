@@ -133,8 +133,30 @@ class SpanManager:
         span.update(data)
         self.refresh_span_record(span.invoke_id, {span.invoke_id: span})
 
-    def end_span(self):
-        pass
+    def end_span(self, invoke_id: str) -> None:
+        """Drop the payload a finished span was holding, keep the record.
+
+        ``_session_spans`` also carries the parent/child bookkeeping that
+        ``last_span`` depends on, so the Span object itself has to stay. Only
+        the large fields are released, and only after the final event for this
+        span has already been emitted to the trace stream.
+        """
+        span = self._session_spans.get(invoke_id)
+        if span is None:
+            return
+        span.inputs = None
+        span.outputs = None
+        span.on_invoke_data = None
+        span.error = None
+        meta_data = getattr(span, "meta_data", None)
+        if isinstance(meta_data, dict):
+            span.meta_data = {
+                key: meta_data[key] for key in ("class_name", "type") if key in meta_data
+            } or None
+        for field in ("llm_invoke_data", "stream_inputs", "stream_outputs",
+                      "interactive_inputs", "inner_error"):
+            if hasattr(span, field):
+                setattr(span, field, None)
 
     @property
     def last_span(self):
