@@ -5,7 +5,7 @@
 
 from typing import TYPE_CHECKING, Any, Callable
 
-from openjiuwen.agent_teams.message_template import task_links, upstream_lines
+from openjiuwen.agent_teams.message_template import task_links, unblocked_lines, upstream_lines
 from openjiuwen.agent_teams.schema.status import MEMBER_DEPARTED_STATUSES, MemberMode, MemberStatus, TaskStatus
 from openjiuwen.agent_teams.schema.task import TaskGraphSpec
 from openjiuwen.agent_teams.timefmt import format_time_context
@@ -2108,6 +2108,13 @@ class ClaimTaskTool(TeamTool):
                 else TaskStatus.COMPLETED.value
             )
             status_change = {"from": task.status, "to": to_status}
+            # The completer never receives its own TASK_UNBLOCKED events (the
+            # kernel self-filter drops them), so the unblocked dependents are
+            # rendered into this tool result — the one channel guaranteed to
+            # reach the member that just completed.
+            unblocked = (complete_result.data or {}).get("unblocked") or []
+            if unblocked:
+                extra["unblocked"] = unblocked_lines(unblocked)
 
         else:
             return ToolOutput(success=False, error=f"Invalid status: {status}")
@@ -2149,7 +2156,11 @@ class ClaimTaskTool(TeamTool):
         """Map claim_task result with behavior guidance on completion.
 
         A claim also lists the direct upstream deliveries (completion summaries)
-        so the member starts with what it builds on (F_120).
+        so the member starts with what it builds on (F_120). A completion lists
+        the dependents this completion unblocked: the completer's own
+        TASK_UNBLOCKED events are dropped by the kernel self-filter, so the
+        tool text is the only channel that tells it what just became
+        actionable.
         """
         if not output.success:
             return output.error or "Task not found"
@@ -2163,6 +2174,9 @@ class ClaimTaskTool(TeamTool):
         if d.get("fields_ignored"):
             result += "\n\n" + self._t("claim_task", "fields_ignored")
         if sc["to"] == TaskStatus.COMPLETED.value:
+            if d.get("unblocked"):
+                lines = [self._t("claim_task", "unblocked_header"), *d["unblocked"]]
+                result += "\n\n" + "\n".join(lines)
             result += "\n\nTask completed. Call view_task now to find your next available task."
         return result
 

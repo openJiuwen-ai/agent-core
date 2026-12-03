@@ -432,6 +432,7 @@ STRINGS: dict[str, str] = {
     "claim_task.fields_ignored": "summary / note 仅在 status=completed 时生效，本次领取已忽略。",
     "claim_task.upstream_header": "上游交付（本任务的直接依赖）：",
     "claim_task.upstream_note_hint": "需要某个上游任务的详细完成说明时，用 `view_task(action='note', task_id=...)` 查看。",
+    "claim_task.unblocked_header": "本次完成解锁了以下任务（已可开始/认领）：",
     # ===== member_complete_task ===============================================
     # member_complete_task._desc lives in descs/cn/task/member_complete_task.md
     "member_complete_task.task_id": "要标记完成的任务 ID（必须是 leader 已经指派给你的任务）",
