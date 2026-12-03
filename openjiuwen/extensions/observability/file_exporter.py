@@ -22,8 +22,12 @@ buffer, so there is nothing to flush; ``force_flush`` / ``shutdown``
 are no-ops.
 
 Trace files (``*.jsonl``) whose mtime predates ``retention_days`` are
-lazily pruned at most every ``_CLEANUP_INTERVAL`` exports; cleanup never
-raises.
+lazily pruned at most every ``_CLEANUP_INTERVAL`` exports. The total-size
+budget (``max_total_bytes``) is checked on every ``export()``: the oldest
+historical files are removed first, the active day file is never pruned,
+and a batch that still does not fit is dropped with one warning per file
+while ``export()`` returns ``SUCCESS`` (so the processor neither retries
+nor raises). Cleanup never raises.
 """
 
 from __future__ import annotations
@@ -80,8 +84,14 @@ class TraceFileExporter(SpanExporter):
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         """Append every ended span (one OTLP JSON line each) to today's file.
 
-        Writes straight to disk — no buffering, so nothing is held back
-        for a later flush. Called asynchronously by BatchSpanProcessor.
+        Writes straight to disk — no buffering, so nothing is held back for a
+        later flush. Called asynchronously by BatchSpanProcessor.
+
+        The total-size budget is enforced on every call. The active day file
+        is never pruned; if the directory (or that file alone) is still over
+        ``max_total_bytes``, this batch is dropped, a warning is logged once
+        per file, and ``SUCCESS`` is returned so the processor neither retries
+        nor raises.
         """
         lines: list[str] = []
         for span in spans or ():
@@ -164,7 +174,13 @@ class TraceFileExporter(SpanExporter):
         return records
 
     def _enforce_disk_budget(self, active_file: str | None = None, incoming_bytes: int = 0) -> bool:
-        """Prune oldest historical trace files until total size fits ``max_total_bytes``."""
+        """Enforce the total-size budget and return whether the batch can be appended.
+
+        The active day file is protected from pruning. Returns ``False`` when
+        the budget is still exceeded after pruning (the caller drops the
+        batch), and ``True`` when appending is allowed, including when the cap
+        is disabled.
+        """
         if self.max_total_bytes <= 0:
             return True
         records = self._list_jsonl_stats()

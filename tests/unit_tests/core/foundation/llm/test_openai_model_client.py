@@ -1737,7 +1737,25 @@ class TestMemoryErrorAndSensitiveErrorLogging:
 
         client = _make_client()
         sdk_client = _mock_sdk_client(MemoryError(), MemoryError())
-        tools = [{"type": "function", "function": {"name": "search", "parameters": {}}}]
+        prompt_sentinel = "secret prompt SENTINEL_7f3a"
+        tool_sentinel = "secret_tool_SENTINEL"
+        tools = [
+            {
+                "type": "function",
+                "function": {"name": tool_sentinel, "parameters": {}},
+            }
+        ]
+
+        def assert_sensitive_payload_not_logged() -> None:
+            kwargs = mock_error.call_args.kwargs
+            assert "messages" not in kwargs
+            assert "tools" not in kwargs
+            # Guard the actual logged payload, not just kwarg key names: a
+            # positional arg, extra={...}, or f-string interpolation must also
+            # fail this regression test.
+            logged = repr(mock_error.call_args)
+            assert prompt_sentinel not in logged
+            assert tool_sentinel not in logged
 
         with (
             patch.object(client, "_create_async_openai_client", return_value=sdk_client),
@@ -1748,17 +1766,15 @@ class TestMemoryErrorAndSensitiveErrorLogging:
             patch.object(llm_logger, "error") as mock_error,
         ):
             with pytest.raises(BaseError) as stream_exc_info:
-                _ = [chunk async for chunk in client.stream("secret prompt", tools=tools)]
+                _ = [chunk async for chunk in client.stream(prompt_sentinel, tools=tools)]
             mock_error.assert_called_once()
-            assert "messages" not in mock_error.call_args.kwargs
-            assert "tools" not in mock_error.call_args.kwargs
+            assert_sensitive_payload_not_logged()
 
             mock_error.reset_mock()
             with pytest.raises(BaseError) as invoke_exc_info:
-                await client.invoke("secret prompt", tools=tools)
+                await client.invoke(prompt_sentinel, tools=tools)
             mock_error.assert_called_once()
-            assert "messages" not in mock_error.call_args.kwargs
-            assert "tools" not in mock_error.call_args.kwargs
+            assert_sensitive_payload_not_logged()
 
         for exc_info in (stream_exc_info, invoke_exc_info):
             assert "MemoryError" in str(exc_info.value)

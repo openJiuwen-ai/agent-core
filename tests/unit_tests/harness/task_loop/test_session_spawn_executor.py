@@ -80,9 +80,7 @@ async def test_task_failed_non_empty_for_empty_str_exception() -> None:
     )
     session = MagicMock()
     session.get_session_id.return_value = "sess-mem"
-    state = SimpleNamespace(
-        task_plan=SimpleNamespace(mark_in_progress=MagicMock(), mark_cancelled=MagicMock())
-    )
+    state = SimpleNamespace(task_plan=SimpleNamespace(mark_in_progress=MagicMock(), mark_cancelled=MagicMock()))
     with (
         patch.object(TaskLoopEventExecutor, "_get_state", return_value=state),
         patch.object(
