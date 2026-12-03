@@ -60,9 +60,8 @@ class TestRenderToolContentErrorPath:
     def test_error_output_over_limit_is_persisted(self) -> None:
         """失败命令同样受 max_output_chars 约束。
 
-        回归：``render_tool_content`` 的 is_error 分支曾直接返回全文，
-        失败命令因此绕过 20000 字符默认上限（8.36M 字符的 dir 报错把
-        tool_result 撑到 16.7MB）。
+        不变量：``render_tool_content`` 的 is_error 分支不能直接返回全文；
+        超过上限时必须落盘并返回 ``<persisted-output>`` 预览。
         """
         output = CommandOutput(
             stdout="",
