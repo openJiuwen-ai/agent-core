@@ -384,3 +384,102 @@ def test_an_incomplete_review_resumes_the_existing_deck(tmp_path: Path) -> None:
     assert result.artifact is not None
     assert result.artifact.artifact is not None
     assert result.artifact.artifact.artifact_id == "ppt-v2"
+@pytest.mark.skipif(os.name != "nt", reason="Windows read-only attribute")
+@pytest.mark.parametrize("committed", [False, True])
+def test_readonly_edit_recovery_uses_checkpoint(tmp_path, committed):
+    import stat
+    import subprocess
+
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import _new
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.readonly_recovery import (
+        ReadonlyEditError,
+        can_resume_readonly_edit,
+    )
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import FlowConfig, load_task, write_json
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.versions.index import commit_run, resolve_artifact
+
+    base = _result("ppt-v1").artifact.model_dump()
+    saved_report = report_from_review(_review(), "ppt-v1", "existing-eval")
+    saved_path = "rounds/2/evaluation_report.json"
+    write_json(tmp_path / saved_path, saved_report.model_dump())
+    write_json(tmp_path / "brief.json", _brief().model_dump())
+    task = _new("make a deck", 2, FlowConfig())
+    task.update(
+        status="PLAN", current_iteration=1, inflight="modify", inflight_index_size=1,
+        current_artifact=base, accepted_artifact=base, accepted_report_path=saved_path,
+    )
+    write_json(tmp_path / "task.json", task)
+
+    def publish(artifact_id, request_id, operation):
+        artifact = _result(artifact_id).artifact
+        path = resolve_artifact(tmp_path, artifact.file_uri)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("ppt/presentation.xml", "<presentation/>")
+        commit_run(
+            tmp_path, request_id=request_id, operation=operation, status="success",
+            artifact_id=artifact_id, version=f"V{artifact_id[-1]}", file_uri=artifact.file_uri,
+        )
+
+    publish("ppt-v1", "prior", "modify")
+    if committed:
+        publish("ppt-v2", "new-commit", "modify")
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import Budget
+    Budget(tmp_path / "budget").initialize(None, 43200)
+    thought = tmp_path / "stage_thought.txt"
+    thought.write_text("last attempt", encoding="utf-8")
+    readonly = stat.FILE_ATTRIBUTE_READONLY
+    try:
+        legacy_reason = f"[WinError 5] access denied: 'tmp' -> '{tmp_path / 'task.json'}'"
+        if committed:
+            subprocess.run(["attrib.exe", "+R"], cwd=tmp_path, check=True)
+            assert not can_resume_readonly_edit(tmp_path, f"access denied: {tmp_path / 'task.json'}")
+            recovery_reason = legacy_reason
+        else:
+            # Fail inside the edit rather than before the controller takes the lock.
+            # This verifies the first error survives even though task.json is read-only too.
+            write_json(tmp_path / "task.json", {**task, "inflight": None})
+
+            async def forbidden_evaluation(*args):
+                pytest.fail("The existing evaluation must be reused")
+
+            async def fail_edit(*args):
+                subprocess.run(["attrib.exe", "+R"], cwd=tmp_path, check=True)
+                thought.write_text("blocked", encoding="utf-8")
+
+            with pytest.raises(ReadonlyEditError, match="stage_thought.txt") as failure:
+                asyncio.run(_run_rounds(
+                    "make a deck", workspace=tmp_path, evaluate_deck=forbidden_evaluation,
+                    plan_deck=plan_deck, modify_deck=fail_edit,
+                ))
+            recovery_reason = str(failure.value)
+        assert can_resume_readonly_edit(tmp_path, recovery_reason)
+        write_json(tmp_path / "cancel.json", {})
+        assert not can_resume_readonly_edit(tmp_path, recovery_reason)
+        (tmp_path / "cancel.json").unlink()
+
+        calls = []
+        async def evaluate(*args):
+            calls.append("evaluate")
+            assert args[4] == "ppt-v2"
+            return report_from_review(_review(), args[4], "new-eval")
+
+        async def modify(plan, artifact, workspace, request_id, model):
+            calls.append("modify")
+            assert artifact.name == "ppt-v1.pptx"
+            thought.write_text("new attempt", encoding="utf-8")
+            publish("ppt-v2", request_id, "modify")
+            return _result("ppt-v2")
+
+        result = asyncio.run(_run_rounds(
+            "make a deck", workspace=tmp_path, evaluate_deck=evaluate,
+            plan_deck=plan_deck, modify_deck=modify, readonly_resume="automatic", failure_reason=recovery_reason,
+        ))
+        assert result.status == "STOPPED"
+        assert calls == (["evaluate"] if committed else ["modify", "evaluate"])
+        assert load_task(tmp_path)["current_iteration"] == 2
+        assert json.loads((tmp_path / "budget" / "readonly_recovery.json").read_text())["automatic_used"]
+        assert not (thought.stat().st_file_attributes & readonly)
+        assert len(json.loads((tmp_path / "artifact_index.json").read_text())["runs"]) == 2
+    finally:
+        subprocess.run(["attrib.exe", "-R"], cwd=tmp_path, check=True)

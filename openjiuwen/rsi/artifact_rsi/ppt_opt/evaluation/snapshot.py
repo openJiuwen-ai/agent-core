@@ -18,6 +18,13 @@ def file_hash(path):
 
 
 def capture_page(source, png_path, *, pages_root=None):
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import analysis_stage
+
+    with analysis_stage("evaluation_preparation"):
+        return _capture_page(source, png_path, pages_root=pages_root)
+
+
+def _capture_page(source, png_path, *, pages_root=None):
     from playwright.sync_api import Error as PlaywrightError
     from playwright.sync_api import sync_playwright
 

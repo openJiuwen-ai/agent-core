@@ -173,3 +173,53 @@ def test_vision_tools_share_budget(monkeypatch, tmp_path):
 
     asyncio.run(run())
     assert budget.snapshot()["used_tokens"] == 15
+
+def test_stage_analysis_separates_preparation_and_worker_usage(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from openjiuwen.rsi.artifact_rsi.ppt_opt import budget as accounting
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.analysis import read_analysis
+
+    clock = iter([0, 10, 12, 17, 23, 28, 30, 31])
+    monkeypatch.setattr(accounting, "time", SimpleNamespace(time=lambda: 100, monotonic=lambda: next(clock)))
+    directory = tmp_path / "budget"
+    budget = accounting.Budget(directory)
+    budget.initialize(None, 3600, analyze=True)
+    budget.start()
+    with accounting.budget_scope(directory):
+        with accounting.analysis_stage("brief"):
+            brief = budget.begin()
+            budget.finish(brief, {"total_tokens": 8})
+        with accounting.analysis_stage("evaluate", iteration=1, artifact_id="ppt-v1"):
+            with accounting.analysis_stage("evaluation_preparation"):
+                pass
+            attempt_id = accounting.current_attempt_id()
+            with accounting.budget_scope(directory, attempt_id=attempt_id) as worker:
+                call = worker.begin()
+                worker.finish(call, {"total_tokens": 7})
+                worker.finish(call, {"total_tokens": 7})
+                worker.finish(worker.begin(), None)
+        with accounting.analysis_stage("modify", iteration=1, artifact_id="ppt-v1") as measurement:
+            measurement["output_artifact_id"] = "ppt-v2"
+    budget.pause()
+    report = read_analysis(directory)
+    stages = {row["kind"]: row for row in report["stages"]}
+    assert stages["brief"]["duration_seconds"] == 10
+    assert stages["evaluation_preparation"]["duration_seconds"] == 6
+    assert stages["evaluation_preparation"]["tokens"] == 0
+    assert stages["evaluate"]["duration_seconds"] == 10
+    assert stages["evaluate"]["tokens"] == 7
+    assert stages["evaluate"]["token_status"] == "partial"
+    assert stages["modify"]["output_artifact_id"] == "ppt-v2"
+    assert report["total_tokens"] == 15
+    assert report["unassigned_tokens"] == 0
+
+
+def test_existing_ppt_budget_has_no_stage_analysis(tmp_path):
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.analysis import read_analysis
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import Budget
+
+    budget = Budget(tmp_path)
+    budget.initialize(None, 3600)
+    budget.initialize(None, 3600, analyze=True)
+    assert read_analysis(tmp_path) is None

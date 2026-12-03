@@ -408,7 +408,7 @@ def run(request):
                 ledger = issues_for_probe(request.get("open_issues"), probe_id, definition, scope)
                 prior_ids = {item.issue_id for item in ledger}
                 with (
-                    budget_scope(request.get("budget_dir")),
+                    budget_scope(request.get("budget_dir"), attempt_id=request.get("budget_attempt_id")),
                     request_scope(request.get("request_limit_dir"), request.get("request_limit", 4)),
                 ):
                     issues = runner.run_probe(

@@ -15,6 +15,7 @@ from filelock import FileLock
 from openjiuwen.core.foundation.llm import Model
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import write_json
 
+_STAGE: ContextVar[str | None] = ContextVar("ppt_analysis_attempt", default=None)
 _CURRENT: ContextVar[Budget | None] = ContextVar("ppt_budget", default=None)
 
 
@@ -35,7 +36,7 @@ class Budget:
             yield data
             write_json(path, data)
 
-    def initialize(self, max_tokens: int | None, max_runtime_seconds: float) -> None:
+    def initialize(self, max_tokens: int | None, max_runtime_seconds: float, *, analyze=False) -> None:
         """Keep the legacy argument compatible; tokens are accounting only."""
         with self._data() as data:
             if not data:
@@ -49,12 +50,14 @@ class Budget:
                     complete=True,
                     calls={},
                 )
+                if analyze:
+                    data["analysis_attempts"] = {}
             # Also remove caps persisted by earlier task versions.
             data["max_tokens"] = None
 
     def snapshot(self) -> dict:
         with self._data() as data:
-            result = {key: value for key, value in data.items() if key != "calls"}
+            result = {key: value for key, value in data.items() if key not in {"calls", "analysis_attempts"}}
             if data.get("active_since") is not None:
                 result["used_runtime_seconds"] += max(0, time.time() - data["active_since"])
             return result
@@ -87,7 +90,11 @@ class Budget:
         self.check()
         call_id = uuid4().hex
         with self._data() as data:
-            data["calls"][call_id] = {"status": "pending"}
+            stage = _STAGE.get()
+            record = {"status": "pending"}
+            if stage is not None and stage in data.get("analysis_attempts", {}):
+                record["attempt_id"] = stage
+            data["calls"][call_id] = record
         return call_id
 
     def finish(self, call_id: str, usage) -> None:
@@ -107,7 +114,7 @@ class Budget:
         with self._data() as data:
             if data["calls"].get(call_id, {}).get("status") == "done":
                 return
-            record = {"status": "done", "tokens": total}
+            record = {**data["calls"].get(call_id, {}), "status": "done", "tokens": total}
             data["calls"][call_id] = record
             if total is None or not isinstance(total, int) or total < 0:
                 data["complete"] = False
@@ -126,12 +133,57 @@ def current_budget() -> Budget | None:
 
 
 @contextmanager
-def budget_scope(directory):
+def budget_scope(directory, *, attempt_id=None):
+    stage_token = _STAGE.set(attempt_id)
     token = _CURRENT.set(Budget(directory) if directory else None)
     try:
         yield _CURRENT.get()
     finally:
         _CURRENT.reset(token)
+        _STAGE.reset(stage_token)
+
+
+def current_attempt_id() -> str | None:
+    return _STAGE.get()
+
+
+@contextmanager
+def analysis_stage(kind, *, iteration=None, artifact_id=None):
+    budget = current_budget()
+    result = {}
+    if budget is None:
+        yield result
+        return
+    parent = _STAGE.get()
+    attempt = uuid4().hex
+    with budget._data() as data:
+        attempts = data.get("analysis_attempts")
+        enabled = attempts is not None and (
+            kind != "evaluation_preparation" or attempts.get(parent, {}).get("kind") == "evaluate"
+        )
+        if enabled:
+            attempts[attempt] = {
+                "kind": kind, "iteration": iteration, "artifact_id": artifact_id, "parent_id": parent,
+                "status": "interrupted",
+            }
+    if not enabled:
+        yield result
+        return
+    marker = _STAGE.set(attempt)
+    started = time.monotonic()
+    status = "completed"
+    try:
+        yield result
+    except BaseException:
+        status = "failed"
+        raise
+    finally:
+        elapsed = time.monotonic() - started
+        _STAGE.reset(marker)
+        with budget._data() as data:
+            data["analysis_attempts"][attempt].update(
+                started=started, elapsed_seconds=elapsed, status=status, **result,
+            )
 
 
 def budget_model(model):

@@ -3,7 +3,7 @@
 import asyncio
 
 import pytest
-from filelock import FileLock, Timeout
+from filelock import Timeout
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt import cancel_task, confirm_brief, revise_brief
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.brief import PptTaskSpec
@@ -196,7 +196,9 @@ def test_stagnation_keeps_earlier_best(tmp_path):
 def test_cancellation_and_exclusive_execution(tmp_path):
     options, seen = callbacks()
     run(tmp_path, options)
-    with FileLock(str(tmp_path / ".task.lock")):
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import task_lock
+
+    with task_lock(tmp_path):
         with pytest.raises(Timeout):
             run(tmp_path, options)
     cancel_task(tmp_path)

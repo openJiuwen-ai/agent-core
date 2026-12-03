@@ -82,7 +82,10 @@ _NEXT = {
 def task_lock(root: Path) -> FileLock:
     """Share the same nonblocking workspace lock across task entry points."""
     root.mkdir(parents=True, exist_ok=True)
-    return FileLock(str(root / ".task.lock"), timeout=0)
+    # The control lock stays outside the top-level files affected by attrib +R.
+    lock_dir = root / "budget" if os.name == "nt" else root
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    return FileLock(str(lock_dir / ".task.lock"), timeout=0)
 
 
 def write_json(path: Path, value: dict) -> None:
@@ -96,8 +99,15 @@ def write_json(path: Path, value: dict) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def load_json(root: Path, name: str) -> dict:
+    path = (root / name).resolve()
+    if not path.is_relative_to(root.resolve()):
+        raise ValueError("PPT state path outside workspace")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def load_task(root: Path) -> dict:
-    data = json.loads((root / "task.json").read_text(encoding="utf-8"))
+    data = load_json(root, "task.json")
     if data.get("schema_version") == 2:
         TaskState.model_validate(data)
     return data

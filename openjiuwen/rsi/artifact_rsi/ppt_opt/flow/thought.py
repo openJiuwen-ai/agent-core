@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from contextlib import aclosing, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -69,23 +70,25 @@ async def invoke_with_thought(agent: Any, inputs: dict, workspace: str | Path) -
     output_parts: list[str] = []
     answer = ""
     pending = 0
-    async for chunk in stream(inputs):
-        piece = reasoning_piece(chunk)
-        if piece:
-            parts.append(piece)
-            pending += len(piece)
-            text = "".join(parts)
-            if len(text) > _LIMIT:
-                text = text[-_LIMIT:]
-                parts[:] = [text]
-            if pending >= 80:
-                path.write_text("".join(parts), encoding="utf-8")
-                pending = 0
-        kind, text = answer_piece(chunk)
-        if kind == "answer":
-            answer = text
-        elif kind == "output" and text:
-            output_parts.append(text)
+    chunks = stream(inputs)
+    async with (aclosing(chunks) if hasattr(chunks, "aclose") else nullcontext()):
+        async for chunk in chunks:
+            piece = reasoning_piece(chunk)
+            if piece:
+                parts.append(piece)
+                pending += len(piece)
+                text = "".join(parts)
+                if len(text) > _LIMIT:
+                    text = text[-_LIMIT:]
+                    parts[:] = [text]
+                if pending >= 80:
+                    path.write_text("".join(parts), encoding="utf-8")
+                    pending = 0
+            kind, text = answer_piece(chunk)
+            if kind == "answer":
+                answer = text
+            elif kind == "output" and text:
+                output_parts.append(text)
     if parts:
         path.write_text("".join(parts), encoding="utf-8")
     return {"output": answer or "".join(output_parts)}
