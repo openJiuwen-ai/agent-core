@@ -1894,8 +1894,8 @@ class OpenAIModelClient(BaseModelClient):
                 is_stream=is_stream,
                 error=error,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("LLM_CALL_ERROR trigger failed: %s", exc)
 
         log_kwargs: Dict[str, Any] = {
             "event_type": LogEventType.LLM_CALL_ERROR,
@@ -1922,8 +1922,11 @@ class OpenAIModelClient(BaseModelClient):
                     is_stream=is_stream,
                     exception=error_detail,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed to emit fallback LLM_CALL_ERROR log: %s",
+                    exc,
+                )
 
     async def stream(
             self,
