@@ -36,6 +36,10 @@ from openjiuwen.core.common.logging import team_logger
 
 
 EVENT_BUS_STOP_TIMEOUT_SECONDS = 5.0
+# How long ``_run_loop`` may block waiting for an event before re-checking
+# the ``_running`` flag. Purely a lifecycle liveness tick, not a business
+# timeout.
+EVENT_BUS_GET_TIMEOUT_SECONDS = 1.0
 
 
 # ------------------------------------------------------
@@ -108,6 +112,14 @@ class EventBus:
         self._wake_callback: Optional[WakeCallback] = None
         self._running = False
         self._polls_paused = False
+        # Generation of the currently running loop, incremented by each
+        # ``start()``. Shutdown sentinels carry the generation they were
+        # created for, and a loop only honors a sentinel whose generation
+        # matches its own. This keeps a sentinel stranded by a ``stop()``
+        # race window (the loop had already exited via the get-timeout
+        # path, or was cancelled while the sentinel was still queued)
+        # from instantly killing the NEXT loop.
+        self._generation = 0
         # Human-agent avatars never run periodic polls: their POLL_MAILBOX
         # / POLL_TASK inner events are muted at the dispatcher, so a timer
         # would only spin uselessly. Derive the capability from role once
@@ -156,6 +168,7 @@ class EventBus:
         if wake_callback is not None:
             self._wake_callback = wake_callback
         team_logger.info("EventBus[{}] starting", self._role.value)
+        self._generation += 1
         self._running = True
         self._loop_task = asyncio.create_task(self._run_loop())
         self._start_poll_tasks()
@@ -186,7 +199,10 @@ class EventBus:
         # Stop event loop
         if self._loop_task is not None:
             await self._event_queue.put(
-                InnerEventMessage(event_type=InnerEventType.SHUTDOWN),
+                InnerEventMessage(
+                    event_type=InnerEventType.SHUTDOWN,
+                    payload={"generation": self._generation},
+                ),
             )
             try:
                 await asyncio.wait_for(
@@ -276,14 +292,25 @@ class EventBus:
             try:
                 event = await asyncio.wait_for(
                     self._event_queue.get(),
-                    timeout=1.0,
+                    timeout=EVENT_BUS_GET_TIMEOUT_SECONDS,
                 )
             except asyncio.TimeoutError:
                 continue
 
             if isinstance(event, InnerEventMessage) and event.event_type == InnerEventType.SHUTDOWN:
                 self._event_queue.task_done()
-                break
+                if event.payload.get("generation") == self._generation:
+                    break
+                # Stale sentinel from an earlier stop() whose loop had
+                # already exited (get-timeout path) or was cancelled while
+                # the sentinel was still queued. The current generation
+                # must keep serving events.
+                team_logger.warning(
+                    "EventBus[{}] dropped stale shutdown sentinel (generation {})",
+                    self._role.value,
+                    event.payload.get("generation"),
+                )
+                continue
 
             try:
                 if self._wake_callback:
