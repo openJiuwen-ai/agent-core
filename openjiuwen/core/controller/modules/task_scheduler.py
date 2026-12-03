@@ -363,8 +363,9 @@ class TaskScheduler:
             )
 
         except Exception as e:
-            logger.error(f"Task {task_id} execution failed: {e}", exc_info=True)
-            await self._handle_task_execution_failure(task_id, session, str(e))
+            error_msg = str(e).strip() or type(e).__name__
+            logger.error(f"Task {task_id} execution failed: {error_msg}", exc_info=True)
+            await self._handle_task_execution_failure(task_id, session, error_msg)
 
         finally:
             # Cleanup: remove from running tasks (if not already removed by pause/cancel)

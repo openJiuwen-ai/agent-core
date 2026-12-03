@@ -548,6 +548,7 @@ def build_span_exporter(config: ObservabilityConfig) -> SpanExporter:
         return TraceFileExporter(
             root_dir=config.traces_dir,
             retention_days=config.file_retention_days,
+            max_total_bytes=config.file_max_total_bytes,
         )
     if config.exporter == "otlp_grpc":
         from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter

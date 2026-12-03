@@ -48,6 +48,9 @@ class ObservabilityConfig(BaseModel):
             span-end does not block the business thread.
         file_retention_days: Trace files older than this (by mtime) are
             lazily deleted by the ``file`` exporter. Default 7 days.
+        file_max_total_bytes: Maximum total byte budget across all
+            ``*.jsonl`` files under ``traces_dir`` (<= 0 disables cap).
+            Default 512 MiB.
     """
 
     enabled: bool = True
@@ -67,3 +70,4 @@ class ObservabilityConfig(BaseModel):
     # file exporter
     traces_dir: str = "./traces"
     file_retention_days: int = 7
+    file_max_total_bytes: int = 512 * 1024 * 1024

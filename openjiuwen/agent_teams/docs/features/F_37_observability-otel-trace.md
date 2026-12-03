@@ -7,6 +7,7 @@
 | 日期 | 2026-07-23 |
 | 范围 | `openjiuwen/agent_teams/observability/` + `openjiuwen/harness/observability/`（agent 层 span 的归属层） |
 | Refs | #1013 |
+| 修订 | 2026-12-03：补充 file_max_total_bytes 容量上限字段 |
 
 ## 设计目标
 
@@ -343,6 +344,7 @@ class ObservabilityConfig(BaseModel):
     # file exporter
     traces_dir: str = "./traces"
     file_retention_days: int = 7
+    file_max_total_bytes: int = 512 * 1024 * 1024  # 总容量上限，<=0 不限制
 ```
 
 ## 关键机制
