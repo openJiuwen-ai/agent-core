@@ -254,3 +254,20 @@ def test_self_hosted_host_without_profile_falls_back_to_model_name_wire() -> Non
     )
     assert plan.sdk_params == {}
     assert plan.extra_body == {"thinking": {"type": "disabled"}}
+
+
+@pytest.mark.parametrize("model", ["deepseek-flash", "deepseek-pro", "deepseek-v4.1-flash"])
+def test_deepseek_official_aliases_and_minor_versions_expose_deepseek_v4_levels(model: str) -> None:
+    official = get_reasoning_capability(
+        provider="OpenAI",
+        model=model,
+        api_base="https://api.deepseek.com/v1",
+    )
+    custom = get_reasoning_capability(
+        provider="OpenAI",
+        model=model,
+        api_base="http://10.0.0.1:8080/v1",
+    )
+    expected = {"options": ["off", "low", "high", "max"], "recommended": "high"}
+    assert official.to_dict() == expected
+    assert custom.to_dict() == expected
