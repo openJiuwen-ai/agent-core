@@ -103,6 +103,10 @@ STRINGS: dict[str, str] = {
         "上下文来源成员名。不填默认从 leader 取。填某 teammate 名（如 'understander'）"
         "则从该成员取上下文。该成员必须已通过 spawn_teammate 拉起来，且为 in-process 模式"
     ),
+    "spawn_teammate.fork_source_member_only": (
+        "上下文来源成员名，fork 时必填。必须是已通过 spawn_teammate 拉起的 in-process 原生队友，"
+        "不能是 leader 自己（leader 运行在三方 harness 上，没有可继承的上下文）"
+    ),
     "spawn_teammate.fork_mode": (
         "保留 checkpoint 的哪一侧。可选值：'full'（源成员全部上下文，fork=true 时的默认）、"
         "'before'（checkpoint 之前的消息，命名 fork 时的默认）、"
@@ -232,6 +236,10 @@ STRINGS: dict[str, str] = {
     # spawn_expert._desc lives in descs/cn/expert/spawn_expert.md
     "spawn_expert.fork": "设为 true 时，在本地专家首次启动时注入登记时选定的上下文",
     "spawn_expert.fork_source": "仅在 fork=true 时可填。省略或指定 Leader 时继承实时对话，指定其他成员时继承空闲原生队友最近完成的 Turn",
+    "spawn_expert.fork_source_member_only": (
+        "fork=true 时必填。指定一个空闲的进程内原生队友，继承它最近完成的 Turn；"
+        "不能指定 Leader（Leader 运行在三方 harness 上，没有可继承的上下文）"
+    ),
     "spawn_expert.expert": (
         "必填。单个专家的包名；给了 group 时是该专家团内的成员名（不能是 leader）"
     ),

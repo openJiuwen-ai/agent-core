@@ -1282,6 +1282,7 @@ class AgentConfigurator:
             enable_member_messaging=spec.enable_member_messaging,
             max_subtask_depth=spec.max_subtask_depth,
             enable_fork=spec.enable_fork,
+            leader_forkable=spec.leader.cli_agent is None,
             enable_member_goal=spec.member_goal is not None,
             evolution_enabled=spec.evolution_enabled,
             member_workspace_prefix=spec.member_workspace_prefix,
