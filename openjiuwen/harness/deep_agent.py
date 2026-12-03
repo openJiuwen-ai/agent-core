@@ -1664,6 +1664,21 @@ class DeepAgent(BaseAgent):
             chunk_type = chunk.get("type", chunk_type)
             payload = chunk.get("payload", payload)
 
+        if chunk_type == "controller_output" and payload is not None:
+            event_type = payload.get("type") if isinstance(payload, dict) else getattr(payload, "type", None)
+            if getattr(event_type, "value", event_type) != "task_failed":
+                return None
+            data = payload.get("data", []) if isinstance(payload, dict) else getattr(payload, "data", [])
+            texts = []
+            for item in data or []:
+                text = item.get("text") if isinstance(item, dict) else getattr(item, "text", None)
+                if isinstance(text, str):
+                    texts.append(text)
+            # The task controller already classified the terminal failure.
+            # Preserve it for AFTER_INVOKE without changing the emitted chunk
+            # or mistaking recoverable tool errors for a failed outer invoke.
+            return {"output": "\n".join(texts), "result_type": "error"}
+
         if not isinstance(payload, dict):
             return None
 

@@ -2,6 +2,8 @@
 
 Built-in guardrails that hook into the `DeepAgent` lifecycle. Rails are registered via `DeepAgent.add_rail()` or through the `rails` parameter in [`create_deep_agent`](../factory.md#function-openjiuwenharnesscreate_deep_agent).
 
+For streaming calls, outer `AFTER_INVOKE` hooks should inspect both `ctx.exception` and `ctx.inputs.result`. A final error answer and an explicit `controller_output/task_failed` are represented as structured results with `result_type="error"`; the latter preserves actual text without changing the emitted chunk. Controller progress and recoverable tool errors do not become outer failures. Handle cancellation separately rather than treating a missing exception as success.
+
 ## Overview
 
 | Rail | Description |
