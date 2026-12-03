@@ -9,7 +9,10 @@ from typing import Any, List, Optional, Tuple, Union, TYPE_CHECKING
 from openjiuwen.core.common.logging import multi_agent_logger as logger
 from openjiuwen.core.foundation.llm import ToolCall, ToolMessage
 from openjiuwen.core.session.agent import Session
-from openjiuwen.core.single_agent.ability_manager import AbilityManager
+from openjiuwen.core.single_agent.ability_manager import (
+    AbilityManager,
+    _clip_tool_message_text,
+)
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
 
 if TYPE_CHECKING:
@@ -208,7 +211,7 @@ class P2PAbilityManager(AbilityManager):
             raise self._build_execution_error(tool_call, error_msg) from exc
 
         tool_message = ToolMessage(
-            content=str(result),
+            content=_clip_tool_message_text(str(result)),
             tool_call_id=tool_call.id,
         )
         return result, tool_message

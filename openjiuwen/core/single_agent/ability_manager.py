@@ -5,11 +5,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
+import tempfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import List, Any, Union, Optional, Tuple, Dict, Iterable, ClassVar
 
 import anyio
@@ -60,6 +63,58 @@ TOOL_SKIPPED_PREFIX = "[TOOL_SKIPPED]"
 # owner tag in teardown_tools would sweep shared/cross-cycle MCP tools out of
 # the registry (dev-review CR-001).
 _ABILITY_OWNER_TAG_PREFIX = "ability-owner:"
+
+# Hard cap for a single tool message that enters the model context. A tool can
+# return multi-megabyte text (failing shell command, full-disk scan, large file
+# read); without a bound it is copied into every prompt, token-counted on the
+# event loop, and may overflow the endpoint. Keep a head/tail preview with an
+# omitted-count marker; the tool layer is responsible for persisting the full
+# text (e.g. shell's ``<persisted-output>``). 0 disables the cap.
+_DEFAULT_TOOL_MESSAGE_MAX_CHARS = 60_000
+_TOOL_MESSAGE_PERSIST_DIR = Path(tempfile.gettempdir()) / "openjiuwen_tool_messages"
+
+
+def _tool_message_max_chars() -> int:
+    raw = os.getenv("OPENJIUWEN_TOOL_MESSAGE_MAX_CHARS")
+    if raw is None or raw == "":
+        return _DEFAULT_TOOL_MESSAGE_MAX_CHARS
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_TOOL_MESSAGE_MAX_CHARS
+    return max(0, value)
+
+
+def _persist_tool_message_text(text: str) -> str | None:
+    """Persist the full text so a clipped middle stays recoverable."""
+    try:
+        content = text.encode("utf-8", errors="replace")
+        digest = hashlib.sha256(content).hexdigest()[:12]
+        _TOOL_MESSAGE_PERSIST_DIR.mkdir(parents=True, exist_ok=True)
+        path = _TOOL_MESSAGE_PERSIST_DIR / f"tool_message_{digest}.txt"
+        if not path.exists():
+            path.write_bytes(content)
+        return str(path)
+    except OSError:
+        return None
+
+
+def _clip_tool_message_text(text: str) -> str:
+    limit = _tool_message_max_chars()
+    if limit <= 0 or len(text) <= limit:
+        return text
+    persisted = _persist_tool_message_text(text)
+    saved = f"; full output saved to: {persisted}" if persisted else ""
+    marker = (
+        f"\n...[truncated {len(text) - limit} chars; "
+        f"original {text.count(chr(10))} lines{saved}]...\n"
+    )
+    budget = limit - len(marker)
+    if budget <= 0:
+        return text[:limit]
+    head_chars = (budget * 3) // 5
+    tail_chars = budget - head_chars
+    return f"{text[:head_chars]}{marker}{text[-tail_chars:] if tail_chars else ''}"
 
 
 def _ability_owner_tag(owner_id: str) -> str:
@@ -318,12 +373,12 @@ class AbilityManager:
         success = getattr(result, "success", None)
 
         if success is False and error:
-            return str(error)
+            return _clip_tool_message_text(str(error))
 
         if isinstance(data, dict) and "content" in data:
             content = str(data.get("content") or "")
             if content:
-                return content
+                return _clip_tool_message_text(content)
             if success is True:
                 path = data.get("path")
                 suffix = f" path={path}" if path else ""
@@ -346,8 +401,10 @@ class AbilityManager:
         if isinstance(multimodal, list) and multimodal:
             fallback = str(result)
             if "base64," in fallback:
-                return _MULTIMODAL_DATA_URL_RE.sub(_MULTIMODAL_PAYLOAD_PLACEHOLDER, fallback)
-        return str(result)
+                return _clip_tool_message_text(
+                    _MULTIMODAL_DATA_URL_RE.sub(_MULTIMODAL_PAYLOAD_PLACEHOLDER, fallback)
+                )
+        return _clip_tool_message_text(str(result))
 
     def set_context_engine(self, context_engine) -> None:
         self._context_engine = context_engine
@@ -619,7 +676,7 @@ class AbilityManager:
             msg=message,
             error_msg=message,
             tool_message=ToolMessage(
-                content=message,
+                content=_clip_tool_message_text(message),
                 tool_call_id=tool_call.id,
             ),
         )
@@ -1649,7 +1706,7 @@ class AbilityManager:
 
                 if tool_message is None:
                     tool_message = ToolMessage(
-                        content=error_msg,
+                        content=_clip_tool_message_text(error_msg),
                         tool_call_id=tool_calls[i].id
                     )
 
@@ -1672,7 +1729,7 @@ class AbilityManager:
 
                 if tool_msg is None:
                     tool_msg = ToolMessage(
-                        content=str(force_finish_result),
+                        content=_clip_tool_message_text(str(force_finish_result)),
                         tool_call_id=tool_calls[i].id,
                     )
 
@@ -1684,7 +1741,7 @@ class AbilityManager:
                 force_finish_result = ff.result if ff is not None else result
                 force_finish_requests[i] = force_finish_result
                 tool_msg = ToolMessage(
-                    content=str(force_finish_result),
+                    content=_clip_tool_message_text(str(force_finish_result)),
                     tool_call_id=tool_calls[i].id,
                 )
                 tool_result = force_finish_result
@@ -1993,7 +2050,10 @@ class AbilityManager:
             return workflow_output, None
 
         result = workflow_output.result if isinstance(workflow_output, WorkflowOutput) else workflow_output
-        return result, ToolMessage(content=str(result), tool_call_id=tool_call.id)
+        return result, ToolMessage(
+            content=_clip_tool_message_text(str(result)),
+            tool_call_id=tool_call.id,
+        )
 
     async def _execute_single_tool_call(self, tool_call: ToolCall, session: Session,
                                         tag=None) -> Tuple[Any, ToolMessage]:

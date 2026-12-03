@@ -29,22 +29,26 @@ def truncate_output(text: str, max_chars: int, *, head_ratio: float = 0.8) -> st
 _OUTPUT_DIR: Path = Path(tempfile.gettempdir()) / "openjiuwen_powershell_outputs"
 
 
-def persist_large_output(stdout: str, stderr: str) -> tuple[str, int]:
-    """Write raw command output to a temp file for later retrieval."""
-    combined = stdout
-    if stderr:
-        combined += f"\n--- stderr ---\n{stderr}"
-
+def _persist_output_text(combined: str, prefix: str) -> tuple[str, int]:
+    """Persist exactly *combined* so preview and file share the same order."""
     content_bytes = combined.encode("utf-8", errors="replace")
     digest = hashlib.sha256(content_bytes).hexdigest()[:12]
 
     _OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    path = _OUTPUT_DIR / f"powershell_{digest}.txt"
+    path = _OUTPUT_DIR / f"{prefix}_{digest}.txt"
 
     if not path.exists():
         path.write_bytes(content_bytes)
 
     return str(path), len(content_bytes)
+
+
+def persist_large_output(stdout: str, stderr: str) -> tuple[str, int]:
+    """Write raw command output to a temp file for later retrieval."""
+    combined = stdout
+    if stderr:
+        combined += f"\n--- stderr ---\n{stderr}"
+    return _persist_output_text(combined, "powershell")
 
 
 # ── model-facing result rendering ────────────────────────────
@@ -137,9 +141,18 @@ def render_tool_content(
         The ``(content, is_error)`` pair for the Anthropic tool_result shape.
     """
     if is_error:
-        # Error path: stderr leads so the failure detail comes first.
+        # Error path: stderr leads so the failure detail comes first. Oversized
+        # error output must be bounded exactly like the success path: a failing
+        # command can dump far more text than a successful one, and returning it
+        # verbatim bypasses ``max_output_chars`` and can kill the session with a
+        # multi-megabyte tool_result (persist the full text for later reads).
         merged = _merge(output.stderr, output.stdout)
-        parts = [f"Exit code {output.exit_code}", merged]
+        processed = merged
+        if output.max_output_chars > 0 and len(merged) > output.max_output_chars:
+            path, size = _persist_output_text(merged, "powershell")
+            preview, has_more = _generate_preview(processed, _PREVIEW_SIZE_BYTES)
+            processed = _build_persisted_message(path, size, preview, has_more)
+        parts = [f"Exit code {output.exit_code}", processed]
         return "\n".join(p for p in parts if p), True
 
     # Data path: stdout leads.
