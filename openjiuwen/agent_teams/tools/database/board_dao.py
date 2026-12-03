@@ -204,7 +204,7 @@ class BoardDao:
                 msg = BoardMessage.from_dict(data)
                 if msg.team_id == self.team_id:
                     loaded.append(msg)
-            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            except (KeyError, TypeError, ValueError) as exc:
                 skipped += 1
                 team_logger.warning(
                     "BoardDao(%s) skipped corrupt JSONL line %d: %s",
@@ -383,29 +383,35 @@ class BoardDao:
         skip unread messages.
         """
         with self._thread_lock:
+            result: list[BoardMessage] = []
             if seqs is not None:
                 wanted = {int(s) for s in seqs}
-                result = [
-                    m
-                    for m in self._messages
-                    if m.seq in wanted
-                    and (channel is None or m.channel == channel)
-                    and (message_type is None or m.message_type == message_type)
-                ]
+                for msg in self._messages:
+                    if msg.seq not in wanted:
+                        continue
+                    if channel is not None and msg.channel != channel:
+                        continue
+                    if message_type is not None and msg.message_type != message_type:
+                        continue
+                    result.append(msg)
             else:
                 since_int = max(0, int(since))
-                filtered = [
-                    m
-                    for m in self._messages
-                    if m.seq > since_int
-                    and (channel is None or m.channel == channel)
-                    and (message_type is None or m.message_type == message_type)
-                ]
-                result = filtered[: max(1, int(limit))]
-                if member_name and result and channel is None and message_type is None:
+                max_items = max(1, int(limit))
+                for msg in self._messages:
+                    if msg.seq <= since_int:
+                        continue
+                    if channel is not None and msg.channel != channel:
+                        continue
+                    if message_type is not None and msg.message_type != message_type:
+                        continue
+                    result.append(msg)
+                    if len(result) >= max_items:
+                        break
+                is_unfiltered = channel is None and message_type is None
+                if member_name and result and is_unfiltered:
                     self.advance_cursor(member_name, result[-1].seq)
 
-            return list(result)
+            return result
 
 
 __all__ = [
