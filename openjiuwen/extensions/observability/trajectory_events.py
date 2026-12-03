@@ -14,6 +14,8 @@ from opentelemetry import context as otel_context
 from opentelemetry.trace import Span, SpanKind, Status, StatusCode, Tracer, set_span_in_context
 
 from openjiuwen.extensions.observability.semconv import (
+    AT_MEMBER_NAME,
+    GEN_AI_AGENT_NAME,
     GEN_AI_CONVERSATION_ID,
     OJ_REQUEST_ID,
     OJ_RUN_ID,
@@ -101,6 +103,8 @@ def emit_native_trajectory_event(
         OJ_TRAJECTORY_RECORD_KIND: "event",
     }
     for routing_key in (
+        AT_MEMBER_NAME,
+        GEN_AI_AGENT_NAME,
         OJ_TURN_ID,
         OJ_STEP_ID,
         OJ_REQUEST_ID,
