@@ -666,7 +666,11 @@ class TeamAgent(BaseAgent):
         harness = self.harness
         if harness is None:
             return
-        if run_context is None:
+        # Only TeamHarness carries a request-local context into its model
+        # loop; MemberRuntime.send has no such argument, so an external
+        # harness (a leader or member on a third-party CLI) takes the input
+        # alone, as resume_interrupt already does.
+        if run_context is None or not isinstance(harness, TeamHarness):
             await harness.send(content, immediate=use_steer)
             return
         await harness.send(
