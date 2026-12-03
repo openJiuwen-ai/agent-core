@@ -1,0 +1,70 @@
+[
+  {
+    "dimension": "layout_aesthetics",
+    "dimension_weight": 0.2,
+    "criterions": [
+      {
+        "criterion": "布局与空间一致性",
+        "criterion_en": "Layout and spatial consistency",
+        "weight": 0.3,
+        "explanation": "同时考察元素对齐精度与页面信息密度，决定页面是否整洁、有序且不拥挤。对齐：单页内文本框、图片、形状等是否在水平/竖直方向整齐排列，跨页页边距是否统一。留白/密度：所有元素总面积与页面总面积的比值，合理范围10%-70%；空白分布是否均匀、是否形成舒适呼吸空间（如标题与正文间距）。analysis 建议分「对齐」「留白」两段后给出综合 0-10 分。",
+        "explanation_en": "Assess alignment precision and information density together. Alignment: whether text boxes, images, and shapes align horizontally/vertically on each slide and whether margins are consistent across slides. Whitespace/density: ratio of element area to slide area (reasonable range 10%-70%); whether whitespace is evenly distributed with comfortable breathing room. Split analysis into alignment and whitespace sections, then one combined 0-10 score."
+      },
+      {
+        "criterion": "色彩和谐与对比度",
+        "criterion_en": "Color harmony and contrast",
+        "weight": 0.2,
+        "explanation": "分析全篇主色、辅色、强调色搭配是否符合基础色彩理论（互补、近似、三角色等），避免刺眼或冲突。对比度（重点）：严格遵循 WCAG 2.1 — 正常文本对比度≥4.5:1，大号文本（≥18pt 或 14pt 加粗）≥3:1；任何低于标准的情况均标记为缺陷。",
+        "explanation_en": "Evaluate primary/secondary/accent palette for harmony (complementary, analogous, triadic, etc.) and avoid harsh clashes. Contrast (critical): WCAG 2.1 — normal text ≥4.5:1, large text (≥18pt or 14pt bold) ≥3:1; flag any failing regions."
+      },
+      {
+        "criterion": "字体层级与统一性",
+        "criterion_en": "Typography hierarchy and consistency",
+        "weight": 0.2,
+        "explanation": "识别标题、副标题、正文、标注等层级；字号、字重、行距是否形成清晰视觉递进（如标题≥28pt、正文≥12pt）。全篇字体家族≤3种（建议≤2种）；相同层级样式须完全一致。混乱层级会严重削弱信息获取效率。",
+        "explanation_en": "Identify title, subtitle, body, and caption levels; whether size, weight, and line spacing form clear progression (e.g. title≥28pt, body≥12pt). At most 3 font families deck-wide (≤2 preferred); same level must use identical styles."
+      },
+      {
+        "criterion": "元素重叠与边界安全",
+        "criterion_en": "Element overlap and boundary safety",
+        "weight": 0.3,
+        "explanation": "先正确，再美观。字体重叠：任意两文本块或文本与形状/图片边界框重叠导致字符交叉、无法正常阅读，为严重功能性缺陷，出现则大幅扣分。元素越界：文本框/图片/形状/表格是否超出幻灯片画布（1280×720）；核心内容（文字、图表、LOGO）越界为硬错误；装饰性阴影轻微溢出可酌情豁免。analysis 分「重叠」「越界」两段后给出综合 0-10 分。",
+        "explanation_en": "Correctness before beauty. Text overlap: any overlapping text blocks or text vs shapes/images that make text unreadable is a severe functional defect. Boundary: whether elements extend outside the 1280×720 canvas; core content overflow is a hard error; minor decorative shadow bleed may be exempt. Split analysis into overlap and boundary sections, then one combined 0-10 score."
+      }
+    ]
+  },
+  {
+    "dimension": "visual_text_consistency",
+    "dimension_weight": 0.1,
+    "criterions": [
+      {
+        "criterion": "语义一致",
+        "criterion_en": "Semantic alignment",
+        "weight": 0.4,
+        "explanation": "图片的核心含义须与相邻或同页文本的核心主题高度相关，能准确反映或补充文本的关键论点，不得主题错位或仅表面相关。无图或纯装饰性底图可注明后给中性分。例：文本讲「人工智能发展历程」，图应为技术演进时间线、相关芯片/机器人等；若图为无关风景或另一行业场景，视为严重不一致。",
+        "explanation_en": "The image's core meaning must strongly match the main theme of adjacent or same-slide text, reflecting or substantively supplementing key points rather than being merely superficially related. For decorative-only backgrounds or slides without meaningful imagery, note this and use a neutral score. For example, text about AI development history should show a technology timeline, chips, robots, or related imagery; unrelated scenery or another industry scene is a severe mismatch."
+      },
+      {
+        "criterion": "实体与细节一致",
+        "criterion_en": "Entity and detail alignment",
+        "weight": 0.3,
+        "explanation": "图中可辨认对象（产品型号、人物/角色、动作、场景、数量、时间、图表年份/指标等）须与文本中的明确描述一致；文本未提及的实体不得被图暗示为事实。例：文本写「iPhone 15」须为 iPhone 15 产品图而非其他机型；文本写「2023 年数据」图表轴/图例须为 2023 而非其他年份。图标/示意图若无法核对具体实体，按可验证部分评分并说明不确定性。",
+        "explanation_en": "Identifiable entities in the image (product model, people, roles, actions, scenes, counts, dates, chart years or metrics) must match explicit text claims; the image must not imply unstated facts. For example, text saying iPhone 15 requires iPhone 15 imagery, and 2023 data requires 2023 on chart axes or legends. For generic icons or abstract diagrams, score the verifiable parts and state uncertainty."
+      },
+      {
+        "criterion": "情感与氛围一致",
+        "criterion_en": "Tone and atmosphere alignment",
+        "weight": 0.2,
+        "explanation": "图的色调、风格、情绪（明亮/暗沉、活泼/严肃、喜庆/警示等）须与文本语境与受众预期协调。例：「产品发布会喜报」宜用明亮积极视觉；「安全警示说明」宜用严肃、高对比、醒目风格。情绪轻微偏差扣分；与文本情绪明显相反（如哀悼文案配欢庆插画）视为严重不一致。",
+        "explanation_en": "Image palette, style, and mood (bright/dim, lively/serious, celebratory/warning) must fit the text context and audience expectations. For example, a launch celebration should use bright positive visuals, while a safety warning should use serious, high-contrast, alert styling. Minor tone mismatch should be penalized; stark emotional opposition is a severe mismatch."
+      },
+      {
+        "criterion": "信息互补与无冗余",
+        "criterion_en": "Complementary information without redundancy",
+        "weight": 0.1,
+        "explanation": "图应提供与文本互补的可视化信息（步骤示意、结构图、对比图等），不产生歧义、误导或与文本冲突的额外信息；避免无关装饰、多余步骤/标签、与正文重复的纯文字墙。例：文本列「三种操作步骤」，图应恰好展示三步示意，不得多出第四步或与文字矛盾的流程。若图信息可完全由正文替代且无新增价值，酌情降分。",
+        "explanation_en": "Images should complement the text with useful visual information (steps, structures, comparisons) without ambiguity, misleading extras, or conflicts with the copy. Avoid irrelevant ornament, extra steps or labels, and redundant text walls. For example, text listing three operation steps should be paired with a diagram showing exactly those three steps, not a fourth step or a contradictory flow. If the image adds no value beyond duplicating the text, lower the score."
+      }
+    ]
+  }
+]

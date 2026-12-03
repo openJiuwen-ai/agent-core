@@ -6,7 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal, TypeAlias
 
-ArtifactType: TypeAlias = Literal["program", "paper"]
+ArtifactType: TypeAlias = Literal["program", "paper", "presentation"]
 RsiScenario: TypeAlias = Literal["harness", "artifact"]
 RsiStatus: TypeAlias = Literal[
     "created",

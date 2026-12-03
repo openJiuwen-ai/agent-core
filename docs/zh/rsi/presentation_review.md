@@ -1,0 +1,142 @@
+# Presentation RSI Review 评估
+
+生成、Brief 用户确认、预算和多轮优化入口见 [有状态优化流程](presentation_rsi_flow.md)。
+
+同步评审入口位于 `openjiuwen.rsi.artifact_rsi.ppt_opt`。
+
+```python
+from openjiuwen.rsi.artifact_rsi.ppt_opt import review_run, check_step
+```
+
+## 安装和模型配置
+
+安装 `openjiuwen[ppt-review]` 并运行 `python -m playwright install chromium`。
+通过 `OPENAI_API_KEY`、`OPENAI_BASE_URL` 配置 OpenAI 或兼容服务。
+默认模型为设计稿中的 `gpt-5.5`；必须按服务实际支持情况配置。
+当前迁移版模型传输支持 `api="openai"`；其他服务须提供 OpenAI 兼容地址。
+模型调用使用有限超时、禁用 SDK 自动重试，内容输出协议错误最多补试一次。
+
+接口是同步、可能耗时的函数。异步应用应使用后台作业或 `asyncio.to_thread`，
+HTTP 层负责鉴权、业务资源解析和请求幂等，不接收客户端任意本地路径。
+
+## 输入目录
+
+```text
+run_path/
+  run_manifest.json
+  blueprint.json
+  source_pack/
+    paper_full.md
+    figures/                 # 可选：源图和 sidecar
+    tables/                  # 可选：源表和元数据
+  slide_code/
+    slide_01.html
+  slide_png/                 # 可选：PNG 与同名 .state.json
+  judge_context.json         # 可选：生成时冻结的上下文
+```
+
+manifest 示例：
+
+```json
+{"case":"deck_001","blueprint":"blueprint.json","source_dir":"source_pack"}
+```
+
+blueprint 示例：
+
+```json
+{"slides":[{"slide_id":1,"role":"method","primary_proposition":"Agent has three layers.","must_cover_subset":["User","Orchestration","Tool"]}]}
+```
+
+页码从 1 开始。页面需为静态 HTML；真实浏览器视口为 1280×720，页面 JavaScript
+禁用，HTTP/HTTPS 资源请求被阻断。图片、CSS、字体应作为可读取的本地资源提供。
+接口冻结本地资源图，核验原文件与冻结文件的哈希；没有证据时不会构造空的源材料。
+PPTX 转换及解析不属于本模块，PNG 也不能替代 HTML 和源材料输入。
+
+## 评审入口
+
+### 内容评估
+
+```python
+report = review_run(run_path, output_dir, options={
+    "model": "gpt-5.5", "content_workers": 3,
+    "request_limit": 4, "timeout": 1800, "cache_enabled": True,
+})
+```
+
+默认执行 A01、A02、A03、A04、A06、B01、B07、B09、B10、C01、C02、C05、D02、D04、D05、D06 和 `content.editorial_copy`。
+`slides` 可选择页码，`probes` 可选择内容检查项；缩减覆盖不能成为完整通过。
+`mode="off"` 不运行内容检查，返回 incomplete。
+`source_run` 始终绑定 run_path。
+
+### 操作检查
+
+```python
+page_before = {"slide_id": 1, "html_path": "/server/before.html"}
+page_candidate = {"slide_id": 1, "html_path": "/server/candidate.html"}
+step = check_step({
+    "schema_version": "1.0", "step_id": "step-1", "edit_kind": "layout",
+    "before": page_before, "candidate": page_candidate,
+    "semantic_base_html_path": page_before["html_path"],
+    "edit_contract_path": None, "output_dir": "/server/reviews/step-1",
+})
+```
+
+layout 要求语义基线与 before 一致。content/joint 还要求可信上游生成的
+`edit_contract_path`，含 `removed_tokens` 和 `added_tokens` 非负计数字典。
+接口核对候选和语义基线的渲染文本是否均符合合同，不批准合同本身。
+操作检查使用页面和渲染证据，无需模型凭据。
+
+## 状态和运行输出
+
+有确认阻断问题为 failed；无阻断问题但执行或证据不完整为 incomplete；
+所有适用检查完成且没有阻断问题才 passed。`coverage_complete` 与质量是否通过独立。
+内容报告和操作检查报告各使用 1.0 版 schema。
+报告不输出总分，不生成 EditPlan，不改变 current/best 或任务、版本状态。
+
+```text
+output_dir/
+  request.json
+  report.json                # 与返回 dict 内容一致
+  frozen/                    # 页面、依赖资源和源材料
+  snapshots/                 # PNG 与 state
+  result.json                # 内容评估的 worker 结果
+  worker.log                 # 内容评估的 worker 日志
+  input_integrity.json       # 操作检查的输入哈希
+```
+
+目录与文件按实际执行生成，失败时不保证存在所有文件。
+输入协议错误、资源不可读取、输出目录已存在，通过框架 BaseError 抛出；
+执行中可报告的渲染、模型和完整性错误落入报告。报告写入失败直接抛错。
+每次重试必须使用新目录，幂等结果复用由外层应用负责。
+
+## 源码和验证
+
+核心文件为 `evaluation/coordinator.py`、`checks.py`、`snapshot.py`、
+`source_context.py`、`probes.py`、`worker.py`、`guards.py`、`regression.py`。
+ReDeck 源模型、证据索引和 prompt 放在私有 `_source/`，保留其相对资源布局，
+避免复制后找不到 prompt。`third_party/` 保存 MIT 许可证与原文件 SHA-256。
+运行时不依赖 ReDeck 仓库、CLI 或本地源路径。
+
+验证命令：
+
+```powershell
+python -m pytest tests/unit_tests/rsi/artifact_rsi/ppt_opt/evaluation tests/system_tests/rsi/artifact_rsi/ppt_opt/evaluation -q
+```
+
+浏览器集成测试使用真实 Chromium 和模拟模型响应；真实模型效果及服务支持的模型名，
+需在部署环境中另行验收。
+
+## 优化轮次中的旧问题复核
+
+每个 trial 的本轮评估目录会生成 `issue_verification.json`，评估报告通过
+`native_reports.verification` 指向它。按 `issue_id` 查询即可看到该旧问题的检查来源、
+目标页、指令 ID、结论和证据。复核覆盖基线中状态为 `open`、`planned`、`regressed` 的问题。
+
+确定性布局检查使用本轮目标页的计数。指令检查关联 `requirement_id`、要求定义和实际检查范围。
+本地文案检查复用目标页的规则扫描结果。
+固定和动态探针按旧 ID 回传结论；多个来源都确认修复才可关闭。证据缺失或调用失败时，
+复核记录保留 `uncertain` 和原因，问题继续显示为未关闭。
+
+动态探针的旧问题优先按受影响页集合分组，每批最多 10 条。单页复核使用该页文字和必要截图，
+整套探针保留整套文字。端点支持时启用 JSON 模式。复核保留有效结论，把缺失或无效的条目拆批重试，
+单条重试仍失败时记录为 `uncertain`。响应日志包含批内 issue ID、结束原因、输出 token 数和 JSON 解析错误位置。

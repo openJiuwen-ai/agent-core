@@ -16,11 +16,18 @@ from openjiuwen.rsi.schema import (
 
 @dataclass(frozen=True, slots=True)
 class ArtifactEngineRequest:
-    """Provider-facing request shared by program and paper optimizers.
+    """Provider-facing request shared by artifact optimizers.
 
     ``model`` is a process-local, initialized ``Model`` service.  The public
     task request carries only a model resource ID; AgentServer resolves that
     ID before constructing this provider-facing request.
+
+    Presentation requests are assembled by the jiuwenswarm AgentServer
+    artifact adapter and routed to its ``PresentationArtifactProvider``
+    (integration: https://gitcode.com/openJiuwen/jiuwenswarm/merge_requests/11490).
+    That provider passes ``template_path`` and ``materials_path`` to
+    ``ppt_opt.run_rounds`` as ``templates`` and ``materials``, and uses
+    ``max_runtime_seconds`` for ``FlowConfig.max_runtime_seconds``.
     """
 
     task_id: str
@@ -30,6 +37,9 @@ class ArtifactEngineRequest:
     max_iterations: int
     optimization_instruction: str | None
     web_proxy: str | None = None
+    template_path: str | None = None
+    materials_path: str | None = None
+    max_runtime_seconds: float | None = None
 
 
 def _error(code: str, message: str) -> dict[str, str]:
@@ -57,11 +67,11 @@ def validate_artifact_task_request(request: RsiTaskCreateRequest) -> ArtifactVal
                 'artifact optimization requests must set scenario to "artifact"',
             )
         )
-    if request.artifact_type not in ("program", "paper"):
+    if request.artifact_type not in ("program", "paper", "presentation"):
         errors.append(
             _error(
                 "ARTIFACT_TYPE_REQUIRED",
-                'artifact optimization requests must set artifact_type to "program" or "paper"',
+                'artifact optimization requests must set artifact_type to "program", "paper", or "presentation"',
             )
         )
     if request.web_proxy and request.artifact_type != "paper":
@@ -108,6 +118,14 @@ def validate_artifact_task_request(request: RsiTaskCreateRequest) -> ArtifactVal
                 _error(
                     "PAPER_INPUT_REQUIRED",
                     "paper optimization requires artifact_path or optimization_instruction",
+                )
+            )
+    elif request.artifact_type == "presentation":
+        if not _non_empty(request.artifact_path) and not _non_empty(request.optimization_instruction):
+            errors.append(
+                _error(
+                    "PRESENTATION_INPUT_REQUIRED",
+                    "presentation optimization requires artifact_path or optimization_instruction",
                 )
             )
 

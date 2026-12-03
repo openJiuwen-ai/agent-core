@@ -172,6 +172,19 @@ def _normalize_headers(headers: Optional[Dict[str, str]]) -> Optional[Dict[str, 
     }
 
 
+async def build_image_content(
+    image_path_or_url: str,
+    operation: Optional[SysOperation] = None,
+) -> Dict[str, Any]:
+    """Build an OpenAI image content part for the configured path or URL."""
+    return await _build_image_content(image_path_or_url, operation)
+
+
+def resolve_vision_headers(headers: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
+    """Resolve vision relay headers and normalize the authorization key."""
+    return _normalize_headers(headers or _vision_default_headers_from_env())
+
+
 def _invoke_chat_completion(
     config: VisionModelConfig,
     prompt: str,
@@ -185,9 +198,7 @@ def _invoke_chat_completion(
     client = OpenAI(
         api_key=config.api_key,
         base_url=config.base_url,
-        default_headers=_normalize_headers(
-            config.default_headers or _vision_default_headers_from_env()
-        ),
+        default_headers=resolve_vision_headers(config.default_headers),
     )
     response = client.chat.completions.create(
         model=config.model,
@@ -395,4 +406,6 @@ __all__ = [
     "ImageOCRTool",
     "VisualQuestionAnsweringTool",
     "create_vision_tools",
+    "build_image_content",
+    "resolve_vision_headers",
 ]
