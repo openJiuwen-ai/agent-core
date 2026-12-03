@@ -2,6 +2,7 @@
 
 """Literal arguments must not authorize extra commands or evade path restrictions."""
 
+import os
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
@@ -15,6 +16,12 @@ from openjiuwen.harness.security.permission_engine.fileguard.file_guard import e
 from openjiuwen.harness.security.permission_engine.fileguard.path_extract import extract_accesses_native
 from openjiuwen.harness.security.skill_authorization import compose_skill_permissions
 from openjiuwen.harness.security.permission_engine.toolguard import tool_policy
+
+# parse_literal_shell deliberately fails closed on Windows (os.name == "nt"
+# returns None before any parsing), so every expectation built on literal
+# evidence — allowances, deny markers, path supplementation — cannot hold
+# there. Cover the feature only where the POSIX parser actually runs.
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="literal shell authorization is POSIX-only by design")
 
 
 async def assert_develop_behavior_preserved(policy, arguments):
