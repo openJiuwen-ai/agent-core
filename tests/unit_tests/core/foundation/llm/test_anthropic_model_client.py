@@ -375,8 +375,10 @@ class TestMidConversationSystemSupport:
             {"role": "tool", "tool_call_id": "t1", "content": ""},
         ])
         tool_result = messages[0]["content"][0]
-        # Anthropic requires non-empty content for tool_result; should be padded
-        assert tool_result["content"] == [{"type": "text", "text": ""}]
+        # Preserve the result fact without constructing an invalid empty text block.
+        assert tool_result["content"] == [{
+            "type": "text", "text": "Tool returned no readable content; execution status is unspecified."
+        }]
 
     def test_unknown_role_treated_as_user(self):
         _, messages = _convert_message_schemas([

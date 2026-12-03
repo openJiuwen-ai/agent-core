@@ -15,6 +15,7 @@ from openjiuwen.core.foundation.tool.base import (
     Tool,
     ToolCard,
     render_payload_text,
+    render_tool_output,
 )
 from openjiuwen.core.foundation.tool.schema import McpToolInfo
 from openjiuwen.core.runner.callback import trigger
@@ -239,5 +240,7 @@ class MCPTool(Tool):
         the value itself (text as-is, structured values as JSON) instead of the
         wrapper. A multimodal ``McpToolResult`` renders its ``content`` text.
         """
-        payload = output.data if isinstance(output, McpToolResult) else output["result"]
-        return render_payload_text(payload) or EMPTY_SUCCESS_TEXT
+        if isinstance(output, McpToolResult):
+            return render_tool_output(output)
+        text = render_payload_text(output["result"])
+        return text if text.strip() else EMPTY_SUCCESS_TEXT
