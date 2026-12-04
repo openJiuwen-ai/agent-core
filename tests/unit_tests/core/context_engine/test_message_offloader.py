@@ -342,6 +342,30 @@ class TestMessageOffloader:
         assert offload_msg.tool_call_id == "critical-tc-123"
         assert_offload_saved(ctx, offload_msg, "Very long tool response")
 
+    # ---------- a stored Responses reply keeps its saved items ----------
+    @pytest.mark.asyncio
+    async def test_offload_keeps_saved_reply_items(self):
+        config = MessageOffloaderConfig(
+            messages_threshold=1,
+            large_message_threshold=10,
+            trim_size=5,
+            offload_message_type=["assistant"],
+            messages_to_keep=None,
+            keep_last_round=False,
+        )
+        ctx = await create_context_with_offloader(config)
+        saved = {"version": 1, "items": [{"type": "reasoning", "encrypted_content": "gAAAA"}]}
+        reply = AssistantMessage(
+            content="Long answer: " + "x" * 100, metadata={"responses_items": saved}, response_id="resp_1"
+        )
+        await ctx.add_messages([UserMessage(content="u"), reply])
+        offload_msg = ctx.get_messages()[1]
+        assert isinstance(offload_msg, OffloadMixin)
+        original = ctx.save_state()["offload_messages"][offload_msg.offload_handle][0]
+        # Both the trimmed reply left in the context and the original kept for reloading.
+        for message in (offload_msg, original):
+            assert (message.metadata["responses_items"], message.response_id) == (saved, "resp_1")
+
     # ========== Complex end-to-end functional tests ==========
 
     @pytest.mark.asyncio
