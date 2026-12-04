@@ -2,6 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 import os
 import platform
+import re
 import threading
 from pathlib import Path
 from typing import Optional, Set, Union
@@ -10,6 +11,11 @@ _WIN32_EXTENDED_PREFIX = "\\\\?\\"
 _WIN32_EXTENDED_UNC_PREFIX = "\\\\?\\UNC\\"
 _WIN32_DEVICE_PREFIX = "\\\\.\\"
 _WIN32_UNC_TAG = "unc\\"
+# Matches the ``UNC\`` tag at the start of the payload that follows the
+# ``\\?\`` extended prefix; used to rewrite it back to a plain UNC root.
+_WIN32_UNC_TAG_RE = re.compile(r"^unc\\", re.IGNORECASE)
+# The plain UNC root a rewritten path must start with (``\\server\share``).
+_WIN32_UNC_ROOT = "\\\\"
 
 _LOCAL_HOST_NAMES: Optional[frozenset] = None
 
@@ -18,13 +24,12 @@ def _local_host_names() -> frozenset:
     """Names that identify this machine in UNC paths (cached)."""
     global _LOCAL_HOST_NAMES
     if _LOCAL_HOST_NAMES is None:
+        # platform.node() returns "" when the hostname is unavailable,
+        # which the falsy check below already covers; it does not raise.
+        node = platform.node()
         names = {"localhost", "127.0.0.1", "::1"}
-        try:
-            node = platform.node()
-            if node:
-                names.add(node.lower())
-        except Exception:
-            pass
+        if node:
+            names.add(node.lower())
         _LOCAL_HOST_NAMES = frozenset(names)
     return _LOCAL_HOST_NAMES
 
@@ -32,6 +37,11 @@ def _local_host_names() -> frozenset:
 def _is_drive_spec(text: str) -> bool:
     """Check whether ``text`` starts with a drive spec like ``C:``."""
     return len(text) >= 2 and text[0].isascii() and text[0].isalpha() and text[1] == ":"
+
+
+def _is_admin_share_name(share: str) -> bool:
+    """Check whether ``share`` is a drive-letter admin share like ``C$``."""
+    return len(share) == 2 and share[0].isascii() and share[0].isalpha() and share[1] == "$"
 
 
 def _strip_win32_path_prefix(path: str) -> str:
@@ -53,12 +63,12 @@ def _strip_win32_path_prefix(path: str) -> str:
     lowered = path.lower()
     extended_len = len(_WIN32_EXTENDED_PREFIX)
     device_len = len(_WIN32_DEVICE_PREFIX)
-    unc_len = len(_WIN32_UNC_TAG)
     if lowered.startswith(_WIN32_EXTENDED_PREFIX):
         rest = path[extended_len:]
-        if rest[:unc_len].lower() == _WIN32_UNC_TAG:
-            # \\?\UNC\server\share -> \\server\share
-            return "\\\\" + rest[unc_len:]
+        if _WIN32_UNC_TAG_RE.match(rest):
+            # \\?\UNC\server\share -> \\server\share: rewrite the UNC tag
+            # back to the two leading separators the prefix consumed
+            return _WIN32_UNC_ROOT + _WIN32_UNC_TAG_RE.sub("", rest, count=1)
         return rest
     if lowered.startswith(_WIN32_DEVICE_PREFIX):
         rest = path[device_len:]
@@ -84,7 +94,7 @@ def _fold_local_admin_share(path: str) -> str:
     if parts[2].lower() not in _local_host_names():
         return path
     share = parts[3]
-    if len(share) == 2 and share[1] == "$" and share[0].isascii() and share[0].isalpha():
+    if _is_admin_share_name(share):
         # drive letter must carry a separator, or os.path.join yields a
         # drive-relative path ("C:Windows") instead of an absolute one
         return os.path.join(share[0].upper() + ":" + os.sep, *parts[4:])
@@ -133,7 +143,8 @@ class PathChecker:
             self._sensitive_paths = self._load_config()
             self._initialized = True
 
-    def _load_config(self) -> Set[str]:
+    @staticmethod
+    def _load_config() -> Set[str]:
         sensitive_paths_set: Set[str] = set()
 
         try:
