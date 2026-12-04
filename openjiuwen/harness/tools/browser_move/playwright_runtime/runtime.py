@@ -17,6 +17,8 @@ from typing import Any, Dict, Iterable, Optional
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urljoin, urlsplit
 from weakref import WeakSet
 
+from pydantic import BaseModel
+
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError, build_error
 from openjiuwen.core.common.logging import logger
@@ -2780,6 +2782,8 @@ class BrowserRuntimeRail(AgentRail):
         super().__init__()
         self._runtime = runtime
         self._recall_tool = recall_tool
+        # Decided in before_invoke from the browser DeepAgent; see _image_input_supported.
+        self._image_input_answer: bool | None = None
         self._status_logger = BrowserSubagentStatusLogger() if is_browser_subagent_status_log_enabled() else None
         browser_agent_log_info(
             "[BROWSER_SUBAGENT_BOOT] enabled=%s logger=%s",
@@ -3515,15 +3519,20 @@ class BrowserRuntimeRail(AgentRail):
         normalized_args = self._normalize_playwright_ref_args(tool_name, tool_args)
         if normalized_args is not tool_args:
             inputs.tool_args = normalized_args
-        if "browser_batch_interact" in tool_name.strip().lower() and not self._image_input_supported(
-            getattr(ctx, "agent", None)
-        ):
+        if "browser_batch_interact" in tool_name.strip().lower():
             batch_args = self._coerce_tool_args(normalized_args)
             steps = batch_args.get("steps")
             if any(
                 isinstance(step, dict) and str(step.get("op") or "").strip().lower() == "screenshot"
                 for step in (steps if isinstance(steps, list) else [])
             ):
+                # A batch step's screenshot never reaches the model as an image.
+                if self._image_input_supported(getattr(ctx, "agent", None)):
+                    raise ValueError(
+                        "browser_batch_interact cannot show screenshots to the model. "
+                        "Remove the screenshot batch step and call browser_take_screenshot "
+                        "to see the page."
+                    )
                 raise ValueError(
                     "Screenshot input is unavailable for this browser agent. "
                     "Remove the screenshot batch step and use DOM probes or "
@@ -3689,6 +3698,40 @@ class BrowserRuntimeRail(AgentRail):
                 "observation_invalidated": invalidated, "observation_error": result.get("observation_error")})
 
     async def after_tool_call(self, ctx: AgentCallbackContext) -> None:
+        # The rail copies the result into the tool message text, receipts and
+        # evidence. Keep screenshot images out of all of those, and hand them
+        # back afterwards so the agent still sends them to the model.
+        inputs = getattr(ctx, "inputs", None)
+        images = self._take_tool_result_images(inputs)
+        try:
+            await self._after_browser_tool_call(ctx)
+        finally:
+            if images:
+                self._put_back_tool_result_images(inputs, images)
+
+    @staticmethod
+    def _take_tool_result_images(inputs: Any) -> list[Any]:
+        """Remove the ``multimodal`` items from the tool result and return them."""
+        result = getattr(inputs, "tool_result", None)
+        data = result if isinstance(result, dict) else getattr(result, "data", None)
+        if not isinstance(data, dict) or not isinstance(data.get("multimodal"), list):
+            return []
+        text_only = {key: value for key, value in data.items() if key != "multimodal"}
+        if isinstance(result, BaseModel):
+            inputs.tool_result = result.model_copy(update={"data": text_only})
+        else:
+            inputs.tool_result = text_only
+        return data["multimodal"]
+
+    @staticmethod
+    def _put_back_tool_result_images(inputs: Any, images: list[Any]) -> None:
+        result = getattr(inputs, "tool_result", None)
+        if isinstance(result, dict):
+            inputs.tool_result = {**result, "multimodal": images}
+        elif isinstance(result, BaseModel) and isinstance(getattr(result, "data", None), dict):
+            inputs.tool_result = result.model_copy(update={"data": {**result.data, "multimodal": images}})
+
+    async def _after_browser_tool_call(self, ctx: AgentCallbackContext) -> None:
         self._emit_status("after_tool_call", ctx)
         inputs = getattr(ctx, "inputs", None)
         tool_name = str(getattr(inputs, "tool_name", "") or "").strip()
@@ -7390,8 +7433,17 @@ class BrowserRuntimeRail(AgentRail):
             }
         )
 
-    @staticmethod
-    def _image_input_supported(agent: Any) -> bool:
+    def _image_input_supported(self, agent: Any) -> bool:
+        """Whether the browser agent's model may receive screenshots.
+
+        Decided once per run in ``before_invoke``, on the browser DeepAgent.
+        Model and tool hooks get the inner ReActAgent, which has no
+        ``deep_config`` and would always answer False, so they reuse that
+        answer: the tool list, the system prompt and the batch-screenshot
+        check agree.
+        """
+        if self._image_input_answer is not None:
+            return self._image_input_answer
         return should_enable_read_image_multimodal(agent)
 
     async def _effective_browser_tool_allowlist(
@@ -7408,6 +7460,11 @@ class BrowserRuntimeRail(AgentRail):
 
     async def _ensure_browser_mcp_ability(self, ctx: AgentCallbackContext) -> None:
         agent = getattr(ctx, "agent", None)
+        # before_invoke runs on the browser DeepAgent: decide its image support once
+        # for this run. The later model and tool hooks only see the inner ReActAgent,
+        # and the worker that browser_task starts has no rail, so both use this answer.
+        self._image_input_answer = should_enable_read_image_multimodal(agent)
+        self._runtime.service.image_input_supported = self._image_input_answer
         ability_manager = getattr(agent, "ability_manager", None)
         if ability_manager is None:
             return

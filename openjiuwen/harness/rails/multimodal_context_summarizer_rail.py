@@ -18,12 +18,21 @@ ARCHIVED_SCREEN_PLACEHOLDER = (
     "The UI may have changed since then; rely on the latest user message with an image for the current screen. "
     "If you need to reason about that past state, summarize what you already inferred from it in prior turns."
 )
+# ReActAgent gives the model tool-result images in a user message that starts
+# with one of these texts (see ReActAgent._build_multimodal_message_from_items).
+_TOOL_IMAGE_MESSAGE_PREFIXES = ("Image loaded from ", "Images loaded by tool results:")
 
 
 def _has_image_url(msg) -> bool:
     if not isinstance(msg.content, list):
         return False
     return any(isinstance(b, dict) and b.get("type") == "image_url" for b in msg.content)
+
+
+def _is_tool_image_message(msg) -> bool:
+    first = msg.content[0] if isinstance(msg.content, list) and msg.content else None
+    text = first.get("text") if isinstance(first, dict) and first.get("type") == "text" else None
+    return isinstance(text, str) and text.startswith(_TOOL_IMAGE_MESSAGE_PREFIXES)
 
 
 def _replace_archived_screenshot_images(msg) -> None:
@@ -42,7 +51,11 @@ def _replace_archived_screenshot_images(msg) -> None:
 
 
 class MultimodalContextSummarizerRail(AgentRail):
-    """Replace image_url on older screenshot user turns with a fixed placeholder."""
+    """Replace image_url on older screenshot user turns with a fixed placeholder.
+
+    With ``tool_images_only``, only the user turns that carry tool-result images
+    count and get archived, so images the user sent stay in context.
+    """
 
     priority: int = 85
 
@@ -51,10 +64,12 @@ class MultimodalContextSummarizerRail(AgentRail):
         screenshots_to_keep: int = 3,
         *,
         protected_user_message_names: Iterable[str] = (),
+        tool_images_only: bool = False,
     ) -> None:
         super().__init__()
         self._screenshots_to_keep = screenshots_to_keep
         self._protected_user_message_names = frozenset(protected_user_message_names)
+        self._tool_images_only = tool_images_only
 
     async def before_model_call(self, ctx: AgentCallbackContext) -> None:
         if not isinstance(ctx.inputs, ModelCallInputs):
@@ -75,6 +90,8 @@ class MultimodalContextSummarizerRail(AgentRail):
             if not _has_image_url(msg):
                 continue
             if getattr(msg, "name", None) in self._protected_user_message_names:
+                continue
+            if self._tool_images_only and not _is_tool_image_message(msg):
                 continue
             screenshot_indices.append(i)
 
