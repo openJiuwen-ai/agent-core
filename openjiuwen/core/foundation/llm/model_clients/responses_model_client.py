@@ -16,10 +16,16 @@ from openjiuwen.core.foundation.llm.headers_helper import build_base_headers
 from openjiuwen.core.foundation.llm.model_clients.base_model_client import BaseModelClient
 from openjiuwen.core.foundation.llm.model_clients.dashscope_media import DashScopeMediaMixin
 from openjiuwen.core.foundation.llm.output_parsers.output_parser import BaseOutputParser
-from openjiuwen.core.foundation.llm.reasoning import UNSET_REASONING, apply_reasoning_plan, resolve_reasoning_plan
-from openjiuwen.core.foundation.llm.schema.config import LLMApiMode, ModelClientConfig, ModelRequestConfig
+from openjiuwen.core.foundation.llm.reasoning import (
+    UNSET_REASONING,
+    apply_reasoning_plan,
+    provider_key,
+    resolve_reasoning_plan,
+)
+from openjiuwen.core.foundation.llm.schema.config import LLMApiMode, ModelClientConfig, ModelRequestConfig, ProviderType
 from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, BaseMessage
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
+from openjiuwen.core.foundation.llm.utils.endpoint_profiles import CHATGPT_RESPONSES_RULES, resolve_responses_rules
 from openjiuwen.core.foundation.llm.utils.openai_urls import is_openai_api_host
 from openjiuwen.core.foundation.llm.utils.provider_error import format_provider_exception
 from openjiuwen.core.foundation.llm.utils.provider_utils import (
@@ -28,6 +34,7 @@ from openjiuwen.core.foundation.llm.utils.provider_utils import (
     should_omit_authorization,
 )
 from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
+from openjiuwen.core.foundation.llm.utils.responses_items import reply_origin
 from openjiuwen.core.foundation.llm.utils.responses_plan import resolve_request_plan
 from openjiuwen.core.foundation.llm.utils.responses_transport import (
     OpenAIAccountResponsesTransport,
@@ -349,6 +356,20 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
         """Whether ``session_id`` / ``x-client-request-id`` headers go out: only to OpenAI's own API hosts."""
         return is_openai_api_host(self.model_client_config.api_base)
 
+    def _reply_origin(self, body: Mapping[str, Any]) -> dict[str, str]:
+        """Where the reply to ``body`` comes from, saved with its items (see ``responses_items``).
+
+        The provider is named as the rules row is picked, so the ChatGPT login is
+        ``openaiaccount`` whether it is set by provider or by auth mode.
+        """
+        config = self.model_client_config
+        chatgpt_login = resolve_responses_rules(config) is CHATGPT_RESPONSES_RULES
+        return reply_origin(
+            provider=ProviderType.OpenAIAccount.value.lower() if chatgpt_login else provider_key(config),
+            api_base=config.api_base,
+            model=str(body.get("model") or ""),
+        )
+
     @staticmethod
     def _logger():
         """The logger for this client's call logs: ``llm_logger``, looked up in the client's own module."""
@@ -379,6 +400,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
                 model_name=str(body.get("model") or ""),
                 session_id=session_id,
                 extra_headers=extra_headers,
+                reply_origin=self._reply_origin(body),
             )
         finally:
             # Closes only a client the transport owns (fallback path); a
@@ -402,6 +424,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
                 model_name=str(body.get("model") or ""),
                 session_id=session_id,
                 extra_headers=extra_headers,
+                reply_origin=self._reply_origin(body),
             )) as chunks:
                 async for chunk in chunks:
                     yield chunk
