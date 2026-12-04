@@ -375,29 +375,22 @@ class ResponsesStreamParser:
                 remainder = ""
             else:
                 remainder = tool_call.arguments[len(emitted_arguments):]
-            self._has_function_call = True
-            if not remainder:
+            if remainder:
+                tool_call.name = ""
+                tool_call.arguments = remainder
+                tool_calls: Optional[list[ToolCall]] = [tool_call]
+            else:
                 # Omit empty tool_calls so deferred done events do not append ghost calls in __add__.
-                return AssistantMessageChunk(
-                    content="",
-                    tool_calls=None,
-                    finish_reason="tool_calls",
-                )
-            tool_call.name = ""
-            tool_call.arguments = remainder
-            return AssistantMessageChunk(
-                content="",
-                tool_calls=[tool_call],
-                finish_reason="tool_calls",
-            )
+                tool_calls = None
+        else:
+            call_index = self._next_tool_call_index
+            self._next_tool_call_index += 1
+            tool_calls = [_tool_call_from_response_item(item, index=call_index)]
 
-        call_index = self._next_tool_call_index
-        self._next_tool_call_index += 1
-        tool_call = _tool_call_from_response_item(item, index=call_index)
         self._has_function_call = True
         return AssistantMessageChunk(
             content="",
-            tool_calls=[tool_call],
+            tool_calls=tool_calls,
             finish_reason="tool_calls",
         )
 

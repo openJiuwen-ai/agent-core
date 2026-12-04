@@ -1077,15 +1077,52 @@ class TestStreamToolCallDeltas:
 
         assert client._event_to_chunk(self._json_delta(0, ""), state) is None
 
-    def test_no_argument_tool_use_emits_no_tool_call_frames(self):
+    def test_no_argument_tool_use_emits_tool_call_on_stop(self):
         client = _make_client()
         state = {}
         self._start_tool_use(state)
 
         stop_chunk = client._event_to_chunk(MagicMock(type="content_block_stop", index=0), state)
 
-        assert stop_chunk.tool_calls is None
+        assert stop_chunk is not None
+        assert stop_chunk.tool_calls == [
+            ToolCall(id="toolu_1", type="function", name="lookup", arguments="{}", index=0)
+        ]
         assert state[0]["input"] == {}
+
+    def test_start_populated_input_without_deltas_emits_tool_call_on_stop(self):
+        client = _make_client()
+        state = {}
+        block = MagicMock(type="tool_use", id="toolu_2", input={"city": "北京"})
+        block.name = "lookup"
+        start = MagicMock(type="content_block_start", index=0)
+        start.content_block = block
+        assert client._event_to_chunk(start, state) is None
+
+        stop_chunk = client._event_to_chunk(MagicMock(type="content_block_stop", index=0), state)
+
+        assert stop_chunk is not None
+        assert stop_chunk.tool_calls == [
+            ToolCall(id="toolu_2", type="function", name="lookup", arguments='{"city": "北京"}', index=0)
+        ]
+
+    def test_input_json_delta_skips_metadata_snapshot_until_stop(self):
+        client = _make_client()
+        state = {}
+        self._start_tool_use(state)
+
+        delta_chunk = client._event_to_chunk(self._json_delta(0, '{"x": 1}'), state)
+        stop_chunk = client._event_to_chunk(MagicMock(type="content_block_stop", index=0), state)
+
+        assert delta_chunk.metadata == {}
+        assert stop_chunk.metadata[_ANTHROPIC_CONTENT_BLOCKS_METADATA_KEY] == [
+            {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"x": 1}}
+        ]
+        accumulated = delta_chunk + stop_chunk
+        assert accumulated.metadata == stop_chunk.metadata
+        assert accumulated.tool_calls == [
+            ToolCall(id="toolu_1", type="function", name="lookup", arguments='{"x": 1}', index=0)
+        ]
 
     def test_content_block_stop_no_longer_emits_assembled_tool_call(self):
         client = _make_client()
