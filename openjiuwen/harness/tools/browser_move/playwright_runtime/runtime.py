@@ -3708,6 +3708,46 @@ class BrowserRuntimeRail(AgentRail):
         finally:
             if images:
                 self._put_back_tool_result_images(inputs, images)
+        if images:
+            self._record_screenshot_observation(ctx, images)
+
+    @classmethod
+    def _record_screenshot_observation(cls, ctx: AgentCallbackContext, images: list[Any]) -> None:
+        """Count a screenshot the model is shown as an observation of the page.
+
+        Only images handed to the model count. A screenshot that Playwright only
+        saved to a file (``filename`` given) returns no image and records nothing.
+        """
+        session = getattr(ctx, "session", None)
+        state = session.get_state(_BROWSER_PHASE_STATE_KEY) if session is not None else None
+        if not isinstance(state, dict):
+            return
+        if str(state.get("status") or "").strip().lower() in _BROWSER_TERMINAL_STATUSES:
+            return
+        inputs = getattr(ctx, "inputs", None)
+        result = getattr(inputs, "tool_result", None)
+        result = result if isinstance(result, dict) else {}
+        variant, source = cls._evidence_variant_and_url(state, result, cls._coerce_tool_args(
+            getattr(inputs, "tool_args", None)))
+        if not source:
+            return
+        image_data = "".join(str(item.get("data_url") or "") for item in images if isinstance(item, dict))
+        record = {
+            "kind": "screenshot_observation",
+            "source": source,
+            "variant": variant,
+            "preview": f"{len(images)} screenshot image(s) shown to the model",
+            "content_hash": hashlib.sha256(image_data.encode("utf-8")).hexdigest()[:20],
+            "provenance": {"tool": str(getattr(inputs, "tool_name", "") or "")},
+            "query_id": str(state.get("query_id") or state.get("task_id") or ""),
+            "observed_at_ms": int(time.time() * 1000),
+        }
+        stored = state.setdefault("structured_evidence", [])
+        signature = cls._evidence_signature(record)
+        stored[:] = [item for item in stored if not isinstance(item, dict) or cls._evidence_signature(item) != signature]
+        stored.append(record)
+        stored[:] = bounded_source_records(stored, 20)
+        save_phase(session, state)
 
     @staticmethod
     def _take_tool_result_images(inputs: Any) -> list[Any]:
@@ -5859,6 +5899,9 @@ class BrowserRuntimeRail(AgentRail):
             if record.get("observation_status") == "not_observed":
                 continue
             if record.get("raw_text") and record.get("source"):
+                return True
+            # A screenshot the model was shown is evidence for what it read from it.
+            if record.get("kind") == "screenshot_observation" and record.get("source"):
                 return True
             if record.get("value") not in (None, "", [], {}):
                 return True
