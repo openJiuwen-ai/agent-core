@@ -22,6 +22,17 @@ from openjiuwen.core.runner.resources_manager.tool_manager import ToolMgr
 
 
 class TestStreamableHttpClient(unittest.IsolatedAsyncioTestCase):
+    async def test_tls_factory_is_scoped_to_explicitly_configured_server(self):
+        config = McpServerConfig(server_name="example", server_path="https://example.test/mcp")
+        for value in (True, None, "false", 0):
+            config.params["server_tls_verify"] = value
+            self.assertEqual(StreamableHttpClient(config)._http_client_factory_options(), {})
+        config.params["server_tls_verify"] = False
+        with patch("httpx.AsyncClient", autospec=True) as constructor:
+            factory = StreamableHttpClient(config)._http_client_factory_options()["httpx_client_factory"]
+            factory(headers={"X-Test": "1"}, timeout=5, auth=None)
+            constructor.assert_called_once_with(verify=False, headers={"X-Test": "1"}, timeout=5, auth=None)
+
     async def test_connect_with_new_streamable_http_client_signature(self):
         provider = AuthHeaderAndQueryProvider({"Authorization": "Bearer token"}, {"ak": "key"})
         captured = {}

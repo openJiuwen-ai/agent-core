@@ -209,7 +209,10 @@ class SseClient(McpClient):
             )
             self._auth_provider = self._extract_auth_provider(auth_result)
             actual_timeout = self._resolve_timeout(timeout)
-            self._client = sse_client(self._server_path, timeout=actual_timeout, auth=self._auth_provider)
+            self._client = sse_client(
+                self._server_path, timeout=actual_timeout, auth=self._auth_provider,
+                **self._http_client_factory_options(),
+            )
             self._read, self._write = await self._exit_stack.enter_async_context(self._client)
             self._session = await self._exit_stack.enter_async_context(ClientSession(
                 self._read, self._write, sampling_callback=None
