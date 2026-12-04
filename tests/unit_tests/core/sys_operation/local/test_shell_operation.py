@@ -603,17 +603,41 @@ def test_allowlist_rejects_shell_redirection_operators(command):
     "echo hello",
     'echo "a > b"',
     'echo "hello && world"',
-    "echo 'hello && world'",
-    "echo 'a; b | c'",
-    "echo '$(id)'",
-    "echo '`id`'",
     'lark-cli docs +create --title "a > b"',
     'lark-cli docs +create --title="x"',
 ])
-def test_allowlist_allows_operators_inside_quoted_arguments(command):
+def test_allowlist_allows_operators_inside_double_quotes(command):
     op = _make_shell_op(restrict=False)
     op._run_config.shell_allowlist = ["echo", "lark-cli"]
     assert op._check_allowlist(command)
+
+
+@pytest.mark.parametrize("command", [
+    "echo 'a > b'",
+    "echo 'hello && world'",
+    "echo '$(id)'",
+    "echo '`id`'",
+])
+def test_allowlist_allows_operators_inside_single_quotes_on_posix(monkeypatch, command):
+    monkeypatch.setattr(os, "name", "posix")
+    op = _make_shell_op(restrict=False)
+    op._run_config.shell_allowlist = ["echo"]
+    assert op._check_allowlist(command)
+
+
+@pytest.mark.parametrize("command", [
+    # cmd.exe does not treat single quotes as quoting, so these still redirect.
+    "echo PWNED '> escaped.txt'",
+    "echo PWNED '>> escaped.txt'",
+    "echo PWNED '2> escaped.txt'",
+    "echo PWNED '< escaped.txt'",
+    r"echo PWNED '> ..\outside.txt'",
+])
+def test_allowlist_rejects_redirection_inside_single_quotes_on_windows(monkeypatch, command):
+    monkeypatch.setattr(os, "name", "nt")
+    op = _make_shell_op(restrict=False)
+    op._run_config.shell_allowlist = ["echo"]
+    assert not op._check_allowlist(command)
 
 
 def test_get_sandbox_roots_disabled():

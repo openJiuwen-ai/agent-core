@@ -933,8 +933,12 @@ class ShellOperation(BaseShellOperation):
         or ``sort < /etc/shadow``. The first-token check never sees that, so
         redirection has to be rejected before the allowlist decision.
 
-        The scan respects single quotes, double quotes and POSIX backslash
-        escapes. Chaining and command substitution are handled separately.
+        The scan respects double quotes and POSIX backslash escapes. Single
+        quotes only quote on POSIX: Windows commands default to ``cmd.exe /c``,
+        which does not treat ``'`` as a quoting character, so a ``>`` inside
+        single quotes is still a redirection there. Windows commands routed to
+        bash are rejected conservatively for the same reason. Chaining and
+        command substitution are handled separately.
         """
         in_single = False
         in_double = False
@@ -959,7 +963,8 @@ class ShellOperation(BaseShellOperation):
                 i += 2
                 continue
             if ch == "'":
-                in_single = True
+                if os.name != "nt":
+                    in_single = True
             elif ch == '"':
                 in_double = True
             elif ch in "<>":
