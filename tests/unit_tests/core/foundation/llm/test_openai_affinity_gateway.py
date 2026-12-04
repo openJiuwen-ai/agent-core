@@ -453,7 +453,7 @@ def test_parse_stream_chunk_reads_token_text():
     assert parsed.reasoning_content == "think"
 
 
-def _mock_http_client(response):
+def _mock_http_client(response, requests=None):
     class _Client:
         async def __aenter__(self):
             return self
@@ -462,6 +462,8 @@ def _mock_http_client(response):
             return None
 
         def stream(self, *_args, **_kwargs):
+            if requests is not None:
+                requests.append(_kwargs)
             return response
 
     return lambda **_kwargs: _Client()
@@ -529,6 +531,144 @@ async def test_affinity_stream_rejects_usage_only_response(monkeypatch):
             chunk
             async for chunk in client._iter_affinity_gateway_stream({"model": "qwen"})
         ]
+
+
+@pytest.mark.parametrize("with_content", [False, True])
+def test_gateway_parser_preserves_usage(with_content):
+    choices = [{"delta": {"content": "answer"}, "finish_reason": "stop"}] if with_content else []
+    chunk = _parse_gateway_stream_line(json.dumps({
+        "model": "served-model",
+        "choices": choices,
+        "usage": {"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105},
+    }))
+
+    assert chunk is not None
+    assert chunk.content == ("answer" if with_content else "")
+    assert chunk.finish_reason == ("stop" if with_content else "null")
+    assert chunk.usage_metadata.model_name == "served-model"
+    assert chunk.usage_metadata.input_tokens == 100
+    assert chunk.usage_metadata.output_tokens == 5
+    assert chunk.usage_metadata.total_tokens == 105
+
+
+@pytest.mark.parametrize("usage", [None, {}])
+def test_gateway_parser_does_not_invent_missing_usage(usage):
+    assert _parse_gateway_stream_line(json.dumps({"choices": [], "usage": usage})) is None
+    chunk = _parse_gateway_stream_line(json.dumps({
+        "choices": [{"delta": {"content": "answer"}}], "usage": usage,
+    }))
+    assert chunk.content == "answer"
+    assert chunk.usage_metadata is None
+
+
+def test_gateway_parser_preserves_explicit_zero_usage_and_model_fallback():
+    chunk = _parse_gateway_stream_line(json.dumps({
+        "choices": [],
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+    }), model_name="requested-model")
+    assert chunk.usage_metadata is not None
+    assert chunk.usage_metadata.model_name == "requested-model"
+    assert chunk.usage_metadata.total_tokens == 0
+    assert chunk.usage_metadata.cache_read_tokens is None
+    assert chunk.usage_metadata.cache_creation_input_tokens is None
+
+
+@pytest.mark.parametrize("cost", [
+    {"cost": 0.3},
+    {"cost": {"input_cost": 0.1, "output_cost": 0.2, "total_cost": 0.3}},
+    {"usage_cost": {"prompt_cost": 0.1, "completion_cost": 0.2, "total_cost": 0.3}},
+    {"cost_details": {"upstream_inference_prompt_cost": 0.1,
+                      "upstream_inference_completions_cost": 0.2,
+                      "upstream_inference_cost": 0.3}},
+])
+def test_gateway_and_sdk_usage_mapping_agree(cost):
+    usage = {
+        "prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105,
+        "prompt_tokens_details": {"cached_tokens": 0},
+        "prompt_cache_miss_tokens": 100,
+        "cache_creation_input_tokens": 7,
+        "completion_tokens_details": {"reasoning_tokens": 2},
+        **cost,
+    }
+    gateway = _parse_gateway_stream_line(json.dumps({
+        "model": "served-model", "choices": [], "usage": usage,
+    }))
+    sdk_usage = _Obj(**{
+        key: _Obj(**value) if isinstance(value, dict) else value
+        for key, value in usage.items()
+    })
+    sdk = _affinity_client()._parse_stream_chunk(_Obj(
+        model="served-model", choices=[], usage=sdk_usage,
+    ))
+
+    assert gateway.usage_metadata == sdk.usage_metadata
+    assert gateway.usage_metadata.cache_read_tokens == 0
+    assert gateway.usage_metadata.cache_miss_tokens == 100
+    assert gateway.usage_metadata.cache_write_tokens == 7
+    assert gateway.usage_metadata.cache_creation_input_tokens == 7
+    assert gateway.usage_metadata.cache_authoritative is True
+    assert gateway.usage_metadata.reasoning_tokens == 2
+    assert gateway.usage_metadata.total_cost == pytest.approx(0.3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sse", "wrong-content-type", "json"])
+@pytest.mark.parametrize("tool_call", [False, True])
+async def test_affinity_public_stream_keeps_final_usage(monkeypatch, transport, tool_call):
+    client = _affinity_client()
+    delta = {"tool_calls": [{"id": "call-1", "index": 0, "type": "function",
+                             "function": {"name": "read_file", "arguments": '{"path":"a"}'}}]} if tool_call else {
+        "content": "answer", "reasoning_content": "thinking",
+    }
+    finish_reason = "tool_calls" if tool_call else "stop"
+    usage = {"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105,
+             "prompt_tokens_details": {"cached_tokens": 40}}
+    # An earlier cumulative usage must not be added to the final usage.
+    payloads = [
+        {"choices": [{"delta": delta, "finish_reason": None}],
+         "usage": {"prompt_tokens": 100, "completion_tokens": 1, "total_tokens": 101}},
+        {"choices": [{"delta": {}, "finish_reason": finish_reason}]},
+        {"choices": [], "usage": usage},
+    ]
+    lines = [f"data: {json.dumps(payload)}" for payload in payloads] + ["data: [DONE]"]
+    if transport == "json":
+        payload = {"choices": [{"message": delta, "finish_reason": finish_reason}], "usage": usage}
+        response = _FakeResponse(headers={"Content-Type": "application/json"},
+                                 body=json.dumps(payload).encode())
+    else:
+        response = _FakeResponse(
+            headers={"Content-Type": "text/event-stream" if transport == "sse" else "application/octet-stream"},
+            lines=lines, body="\n\n".join(lines).encode(),
+        )
+    requests = []
+    events = AsyncMock()
+    monkeypatch.setattr(
+        "openjiuwen.core.foundation.llm.model_clients.openai_model_client.httpx.AsyncClient",
+        _mock_http_client(response, requests),
+    )
+    monkeypatch.setattr("openjiuwen.core.foundation.llm.model_clients.openai_model_client.trigger", events)
+    monkeypatch.setattr(client, "_create_async_openai_client", MagicMock())
+
+    chunks = [chunk async for chunk in client.stream(messages="hello", model="requested-model")]
+    final = chunks[0]
+    for chunk in chunks[1:]:
+        final = final + chunk
+
+    assert requests[0]["json"]["stream_options"]["include_usage"] is True
+    assert final.finish_reason == finish_reason
+    assert final.content == ("" if tool_call else "answer")
+    assert (final.reasoning_content or "") == ("" if tool_call else "thinking")
+    if tool_call:
+        assert len(final.tool_calls) == 1
+        assert final.tool_calls[0].arguments == '{"path":"a"}'
+    assert final.usage_metadata.model_name == "requested-model"
+    assert final.usage_metadata.input_tokens == 100
+    assert final.usage_metadata.output_tokens == 5
+    assert final.usage_metadata.total_tokens == 105
+    assert final.usage_metadata.cache_tokens == 40
+    outputs = [call for call in events.await_args_list if "usage" in call.kwargs]
+    assert len(outputs) == 1
+    assert outputs[0].kwargs["usage"] == final.usage_metadata
 
 
 @pytest.mark.asyncio

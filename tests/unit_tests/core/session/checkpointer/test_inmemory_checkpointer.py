@@ -78,6 +78,13 @@ def test_core_and_harness_imports_do_not_eagerly_import_pymilvus_or_load_dotenv(
             [repo_root, *(p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p)]
         ),
     }
+    if os.name == "nt":
+        # Without SYSTEMROOT the Windows socket stack (imported by asyncio,
+        # which openjiuwen.core.session pulls in) fails WinError 10106, and
+        # without USERPROFILE Path.home() raises inside dotenv's import path.
+        # Both would crash the probe before it can report its findings.
+        env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", os.environ.get("SystemRoot", r"C:\Windows"))
+        env["USERPROFILE"] = str(tmp_path)
     probe = (
         "import json, os, sys, dotenv\n"
         "calls = []\n"

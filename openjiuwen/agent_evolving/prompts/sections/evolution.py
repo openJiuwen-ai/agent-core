@@ -98,11 +98,24 @@ Skill. Do not treat a creation request as evolution."""
 
 EVOLUTION_PROTOCOL_PROMPT = {"cn": EVOLUTION_PROTOCOL_PROMPT_CN, "en": EVOLUTION_PROTOCOL_PROMPT_EN}
 
-TEAM_EVOLUTION_PROTOCOL_PROMPT_CN = """## 团队 Skill 演进自检
+TEAM_EVOLUTION_PROTOCOL_PROMPT_CN = """## Leader 直接处理技能演进
+
+用户明确要求演进既有 Skill（含 /evolve）、确认演进建议，或成员转回该请求时，由 Leader 当轮处理，
+保留目标名称和类型（skill 或 swarm-skill）。此流程优先于团队起手规则；即使尚未建队，也跳过建队、派单和 swarmflow。
+
+1. 按用户意图确定审查重点。若用户只指定了技能，且本轮缺少使用证据，先读取目标 SKILL.md 和相关说明，再准备评审。
+   区分正文中发现的缺口与实际发生的执行失败。
+2. 调用 prepare_skill_evolution 冻结证据，将返回的 evolution_review_ref、用户意图和审查重点传给 evolve_review_task。
+   该工具会启动专用 reviewer。
+3. 有通过评审的提案时，用 evolve_skill_experiences 提交原提案，按当前审批配置处理；否则汇报评审结果。
+
+## 团队 Skill 演进自检
+
+以下规则用于普通团队任务结束后判断是否建议演进。
 
 ### 目标与边界
 
-只更新本轮使用或可明确归因的既有 Team/Swarm Skill，沉淀未来可复用的协作协议、角色、交接、共享上下文、
+自检只针对本轮使用或可明确归因的既有 Team/Swarm Skill，沉淀未来可复用的协作协议、角色、交接、共享上下文、
 汇总或验收；不创建团队 Skill，也不写入成员个人经验。自检不得打断团队任务；不演进时自然回复，
 不提自检、无需演进或内部判断。
 
@@ -130,21 +143,34 @@ TEAM_EVOLUTION_PROTOCOL_PROMPT_CN = """## 团队 Skill 演进自检
 
 只有上一条普通回复已经明确询问当前目标 Team/Swarm Skill 的演进后，用户的明确肯定才构成确认。
 拒绝则结束；含糊、目标不清或意图冲突时，用普通文本最小澄清。不要自动演进或使用交互式确认。
-创建确认不能启动团队演进。
+创建确认不能启动团队演进。"""
 
-### 能力交接
+TEAM_EVOLUTION_PROTOCOL_PROMPT_EN = """## Leader-Owned Skill Evolution
 
-确认后交给团队技能演进能力并遵循其契约，保持目标范围；
-不要因任务使用团队协作就把普通 Skill 写成团队 Skill。"""
+When the user explicitly requests evolution of an existing Skill (including /evolve), confirms an evolution
+suggestion, or a member returns the request, the Leader handles it in the current turn and keeps the target name
+and kind (skill or swarm-skill). This flow takes precedence over the team opening rules. Skip team creation,
+task assignment, and swarmflow even if the team has yet to be created.
 
-TEAM_EVOLUTION_PROTOCOL_PROMPT_EN = """## Team Skill Evolution Self-Check
+1. Set the review focus from the user's intent. If the user only names the Skill and this turn lacks usage evidence,
+   read the target's SKILL.md and relevant instructions before preparing the review. Distinguish gaps found in the
+   documentation from failures that actually occurred during execution.
+2. Call prepare_skill_evolution to freeze the evidence, then pass the returned evolution_review_ref, the user's
+   intent, and the review focus to evolve_review_task. This tool launches the dedicated reviewer.
+3. If any proposal passes review, submit the original proposals with evolve_skill_experiences and follow the
+   current approval settings. Otherwise, report the review outcome.
+
+## Team Skill Evolution Self-Check
+
+Use these rules after ordinary team work to decide whether to suggest evolution.
 
 ### Purpose And Boundaries
 
-Update only an existing Team/Swarm Skill used by or clearly attributable to the team task, capturing collaboration
-protocols, roles, handoff, shared context, synthesis, or acceptance reusable by future similar team tasks. Do not
-create a team Skill or write member-local experience. Never interrupt the current team task. When evolution is not
-appropriate, reply naturally without mentioning the self-check, no evolution needed, or internal judgment.
+Limit the self-check to an existing Team/Swarm Skill used by or clearly attributable to the team task, capturing
+collaboration protocols, roles, handoff, shared context, synthesis, or acceptance reusable by future team tasks.
+Do not create a team Skill or write member-local experience. Never interrupt the current team task.
+When evolution is not appropriate, reply naturally without mentioning the self-check,
+no evolution needed, or internal judgment.
 
 ### Decision Order
 
@@ -177,17 +203,34 @@ appropriate, reply naturally without mentioning the self-check, no evolution nee
 A clear affirmative confirms evolution only when the previous normal reply explicitly asked about evolving the current
 target Team/Swarm Skill. Refusal ends the suggestion; ambiguity, an unclear target, or conflicting intent gets a minimal
 clarification in normal text. Do not evolve automatically or use interactive confirmation. Creation confirmation cannot
-start team evolution.
-
-### Capability Handoff
-
-After confirmation, hand the team context to the team Skill evolution capability and follow its contract within the
-target scope. Do not turn a regular Skill into a team Skill merely because the task used collaboration."""
+start team evolution."""
 
 TEAM_EVOLUTION_PROTOCOL_PROMPT = {
     "cn": TEAM_EVOLUTION_PROTOCOL_PROMPT_CN,
     "en": TEAM_EVOLUTION_PROTOCOL_PROMPT_EN,
 }
+
+
+TEAM_MEMBER_EVOLUTION_PROTOCOL_PROMPT_CN = """## 成员技能演进
+
+技能经验只读。收到演进、评审、提交或简化技能经验的任务时，当轮用 send_message 告知 Leader
+目标技能的名称、类型和用户意图，由 Leader 接手。不要直接修改经验文件。"""
+
+TEAM_MEMBER_EVOLUTION_PROTOCOL_PROMPT_EN = """## Team Member Skill Evolution
+
+Treat Skill experiences as read-only. If asked to evolve, review, submit, or simplify Skill experiences,
+use send_message in the current turn to give the Leader the target Skill name, kind, and user intent.
+Leave the update to the Leader. Do not edit experience files directly."""
+
+
+def build_team_member_evolution_protocol_section() -> PromptSection:
+    """Build the read-only member protocol and handoff instructions."""
+    return PromptSection(
+        name=SectionName.EVOLUTION_PROTOCOL,
+        content={"cn": TEAM_MEMBER_EVOLUTION_PROTOCOL_PROMPT_CN, "en": TEAM_MEMBER_EVOLUTION_PROTOCOL_PROMPT_EN},
+        priority=98,
+        category="skills",
+    )
 
 
 def build_evolution_protocol_section(language: str = "cn") -> PromptSection:
@@ -204,7 +247,7 @@ def build_team_evolution_protocol_section(language: str = "cn") -> PromptSection
     """Build the Team/Swarm Skill evolution protocol section."""
     return PromptSection(
         name=SectionName.EVOLUTION_TEAM_PROTOCOL,
-        content={"cn": TEAM_EVOLUTION_PROTOCOL_PROMPT_CN, "en": TEAM_EVOLUTION_PROTOCOL_PROMPT_EN},
+        content=TEAM_EVOLUTION_PROTOCOL_PROMPT,
         priority=99,
         category="skills",
     )

@@ -328,7 +328,9 @@ def _gateway_nested_error_message(payload: Any) -> Optional[str]:
     return None
 
 
-def _parse_gateway_stream_line(line: str) -> Optional[AssistantMessageChunk]:
+def _parse_gateway_stream_line(
+        line: str, *, model_name: str = "",
+) -> Optional[AssistantMessageChunk]:
     """Parse one SSE or JSON line from an OpenAI-compatible / affinity gateway."""
     raw = (line or "").strip()
     if not raw or raw == "data: [DONE]" or raw == "data:[DONE]":
@@ -349,8 +351,13 @@ def _parse_gateway_stream_line(line: str) -> Optional[AssistantMessageChunk]:
     if top_error and not payload.get("choices"):
         raise ValueError(top_error)
 
+    usage_metadata = BaseModelClient.parse_openai_usage_metadata(
+        payload.get("usage"), model_name=str(payload.get("model") or model_name),
+    )
     choices = payload.get("choices") or []
     if not choices:
+        if usage_metadata is not None:
+            return AssistantMessageChunk(content="", usage_metadata=usage_metadata, finish_reason="null")
         return None
     choice = choices[0] if isinstance(choices[0], dict) else {}
     delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
@@ -388,6 +395,7 @@ def _parse_gateway_stream_line(line: str) -> Optional[AssistantMessageChunk]:
         content=content or "",
         reasoning_content=reasoning_content,
         tool_calls=tool_calls or None,
+        usage_metadata=usage_metadata,
         finish_reason=finish_reason,
     )
 
@@ -452,9 +460,16 @@ async def _close_response_stream(response_stream: Any) -> None:
 class _AffinityGatewayStream:
     """Opened affinity gateway HTTP stream owning its response and httpx.AsyncClient."""
 
-    def __init__(self, response: httpx.Response, exit_stack: contextlib.AsyncExitStack) -> None:
+    def __init__(
+            self,
+            response: httpx.Response,
+            exit_stack: contextlib.AsyncExitStack,
+            *,
+            model_name: str = "",
+    ) -> None:
         self._response = response
         self._exit_stack = exit_stack
+        self._model_name = model_name
         self._closed = False
 
     async def aclose(self) -> None:
@@ -474,7 +489,7 @@ class _AffinityGatewayStream:
                     continue
                 if len(raw_samples) < 4:
                     raw_samples.append(line[:300])
-                chunk = _parse_gateway_stream_line(line)
+                chunk = _parse_gateway_stream_line(line, model_name=self._model_name)
                 if chunk is None:
                     continue
                 parsed_chunks += 1
@@ -487,7 +502,7 @@ class _AffinityGatewayStream:
             stripped = raw.strip()
             if stripped:
                 raw_samples.append(stripped[:300])
-            chunk = _parse_gateway_stream_line(stripped)
+            chunk = _parse_gateway_stream_line(stripped, model_name=self._model_name)
             if chunk is not None:
                 parsed_chunks += 1
                 has_model_output = bool(
@@ -499,7 +514,7 @@ class _AffinityGatewayStream:
                     line = line.strip()
                     if not line:
                         continue
-                    parsed = _parse_gateway_stream_line(line)
+                    parsed = _parse_gateway_stream_line(line, model_name=self._model_name)
                     if parsed is None:
                         continue
                     parsed_chunks += 1
@@ -716,7 +731,11 @@ class OpenAIModelClient(BaseModelClient):
         except BaseException:
             await stack.aclose()
             raise
-        return _AffinityGatewayStream(response=response, exit_stack=stack)
+        return _AffinityGatewayStream(
+            response=response,
+            exit_stack=stack,
+            model_name=str(params.get("model") or ""),
+        )
 
     async def _iter_affinity_gateway_stream(
             self,
@@ -2825,23 +2844,10 @@ class OpenAIModelClient(BaseModelClient):
         # Some OpenAI-compatible providers send a final usage-only chunk with no
         # choices. Keep that chunk so usage_metadata can propagate to the final
         # accumulated AssistantMessage.
-        usage_metadata = None
-        if hasattr(chunk, 'usage') and chunk.usage:
-            input_cost, output_cost, total_cost = self._extract_cost_info(chunk.usage)
-            usage_metadata = UsageMetadata(
-                model_name=self._served_model_name(chunk)
-                or self.model_config.model_name,
-                input_tokens=getattr(chunk.usage, 'prompt_tokens', 0) or 0,
-                output_tokens=getattr(chunk.usage, 'completion_tokens', 0) or 0,
-                total_tokens=getattr(chunk.usage, 'total_tokens', 0) or 0,
-                cache_tokens=self._extract_cache_tokens(chunk.usage),
-                **self._cache_usage_metadata(chunk.usage),
-                cache_creation_input_tokens=self._extract_cache_creation_tokens(chunk.usage),
-                reasoning_tokens=self._extract_reasoning_tokens(chunk.usage),
-                input_cost=input_cost,
-                output_cost=output_cost,
-                total_cost=total_cost,
-            )
+        usage_metadata = self.parse_openai_usage_metadata(
+            getattr(chunk, "usage", None),
+            model_name=self._served_model_name(chunk) or self.model_config.model_name,
+        )
 
         # vLLM's return_token_ids streams prompt_token_ids only on the first
         # chunk at the top level; surface it whether or not choices is empty.
