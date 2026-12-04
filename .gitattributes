@@ -1,0 +1,2 @@
+.agents/agent-docs/INDEX.md merge=union
+.agents/agent-docs/*/INDEX.md merge=union
