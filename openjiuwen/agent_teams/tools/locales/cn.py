@@ -386,10 +386,19 @@ STRINGS: dict[str, str] = {
         "'note'（单个任务完整的完成摘要与详情，需传 task_id）、"
         "'claimable'（可认领的 pending 任务）、'in_review'（指派给你验证、正在 in_review 的任务）"
     ),
+    "view_task.action_unreviewed": (
+        "查看模式：'list'（默认，所有任务摘要）、'get'（单个任务详情，需传 task_id）、"
+        "'note'（单个任务完整的完成摘要与详情，需传 task_id）、"
+        "'claimable'（可认领的 pending 任务）"
+    ),
     "view_task.task_id": "任务 ID — action=get / note 时必填，其他模式忽略",
     "view_task.status": (
         "仅 action=list 时使用的状态过滤："
         "pending/blocked/planning/in_progress/in_review/completed/cancelled，不传则返回全部"
+    ),
+    "view_task.status_unreviewed": (
+        "仅 action=list 时使用的状态过滤："
+        "pending/blocked/planning/in_progress/completed/cancelled，不传则返回全部"
     ),
     # ===== update_task =========================================================
     # update_task._desc lives in descs/cn/task/update_task.md

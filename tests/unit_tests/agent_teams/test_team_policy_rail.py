@@ -2139,3 +2139,70 @@ async def test_the_inner_agent_gets_the_very_session_the_native_holds():
     await agent.invoke("hello", session)
 
     assert fake.invoke_calls[0]["session"] is session
+
+
+@pytest.mark.level0
+@pytest.mark.parametrize("language", ["cn", "en"])
+def test_scheduled_leader_policy_drops_every_reviewer_passage_when_verification_is_off(language: str):
+    """Task verification off: the disclosure says nothing about a gate the tools drop."""
+    on = build_leader_policy_disclosure(dispatch_mode="scheduled", language=language, task_verification=True)
+    off = build_leader_policy_disclosure(dispatch_mode="scheduled", language=language, task_verification=False)
+
+    assert "reviewer" in on and "in_review" in on
+    for marker in ("reviewer", "in_review", "max_review_rounds", "enable_task_verification", "{{"):
+        assert marker not in off, marker
+    # The rest of the scheduled conventions are untouched.
+    assert "depends_on" in off and "approve_plan" in off
+
+
+@pytest.mark.level1
+def test_verification_flag_leaves_autonomous_policy_unchanged():
+    """Autonomous dispatch has no verify gate to drop, so the flag changes nothing."""
+    assert build_leader_policy_disclosure(language="cn", task_verification=False) == build_leader_policy_disclosure(
+        language="cn", task_verification=True
+    )
+
+
+_VERIFY_MARKERS = ("reviewer", "in_review", "verify_task", "验证者", "验收（")
+
+
+@pytest.mark.level0
+@pytest.mark.parametrize("language", ["cn", "en"])
+@pytest.mark.parametrize("dispatch_mode", ["autonomous", "scheduled"])
+@pytest.mark.parametrize("variant", ["native", "external"])
+def test_member_prompt_drops_the_verify_gate_when_verification_is_off(language: str, dispatch_mode: str, variant: str):
+    """A member of a team without task verification reads nothing about reviewing."""
+    def render(task_verification: bool) -> str:
+        return build_team_member_system_prompt(
+            role=TeamRole.TEAMMATE,
+            member_name="dev-1",
+            dispatch_mode=dispatch_mode,
+            language=language,
+            workspace_prompt_variant=variant,
+            task_verification=task_verification,
+        )
+
+    on, off = render(True), render(False)
+    assert "in_review" in on and "verify_task" in on
+    for marker in _VERIFY_MARKERS:
+        assert marker not in off, marker
+    assert "{{" not in off
+    assert "completed" in off and "planning" in off
+
+
+@pytest.mark.level1
+@pytest.mark.parametrize("language", ["cn", "en"])
+def test_human_agent_prompt_drops_the_reviewer_duty_when_verification_is_off(language: str):
+    """The avatar's reviewer paragraph follows the same flag."""
+    def render(task_verification: bool) -> str:
+        return build_team_member_system_prompt(
+            role=TeamRole.HUMAN_AGENT,
+            member_name="human-1",
+            language=language,
+            hitt_enabled=True,
+            task_verification=task_verification,
+        )
+
+    assert "verify_task" in render(True)
+    off = render(False)
+    assert "verify_task" not in off and "in_review" not in off and "{{" not in off

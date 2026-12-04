@@ -226,6 +226,7 @@ class ExternalTeamClient:
             messager=self._messager,
             enable_message_delivery_modes=self._descriptor.enable_message_delivery_modes,
             enable_member_messaging=self._descriptor.enable_member_messaging,
+            enable_task_verification=self._descriptor.enable_task_verification,
             max_subtask_depth=self._descriptor.max_subtask_depth,
         )
         from types import SimpleNamespace

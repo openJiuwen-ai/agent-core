@@ -14,5 +14,4 @@
 
 - 把子任务的结果汇总进本任务的交付，完成后调用 `member_complete_task(task_id='{{task.task_id}}', summary=..., note=...)` 提交——子任务的结果不会单独报给 Leader，你的 `summary` / `note` 就是整体交接。
 - 下游（等待你交付的任务）：
-{{task.downstream_brief}}
-- 该任务的验证者：{{task.reviewer}}。提交后由调度框架转交验收，你不需要联系验证者。
+{{task.downstream_brief}}{{task.review_line}}

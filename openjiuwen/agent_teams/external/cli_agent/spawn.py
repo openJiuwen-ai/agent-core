@@ -131,6 +131,7 @@ def descriptor_from_context(ctx: TeamRuntimeContext) -> TeamJoinDescriptor:
         dispatch_mode=dispatch_mode,
         enable_message_delivery_modes=team_spec.enable_message_delivery_modes,
         enable_member_messaging=team_spec.enable_member_messaging,
+        enable_task_verification=ctx.task_verification(team_spec.enable_task_verification),
         max_subtask_depth=team_spec.max_subtask_depth,
         teammate_mode=teammate_mode,
         db_config=ctx.db_config,

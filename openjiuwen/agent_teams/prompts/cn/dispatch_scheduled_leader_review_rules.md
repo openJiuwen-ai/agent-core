@@ -1,0 +1,1 @@
+- 每个关键交付任务必须指派 1~N 个 `reviewer`（琐碎任务可不配）；多验证者按一票否决制判定（任一 reviewer 投 fail 即打回），可用 `max_review_rounds` 限制返工轮数。reviewer 是结构化对象 `{type, reviewer_id, instruction}`，调度框架会根据 type 自动创建对应类型的临时验证智能体

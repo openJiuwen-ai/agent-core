@@ -269,6 +269,7 @@ async def _build_member_system_prompt(
                     expose_human_agents_to_teammates=spec.expose_human_agents_to_teammates,
                     member_messaging=getattr(spec, "enable_member_messaging", False) is True,
                     member_subtasks=getattr(spec, "max_subtask_depth", 0) > 0,
+                    task_verification=ctx.task_verification(getattr(spec, "enable_task_verification", False) is True),
                 ),
                 loader=loader,
                 bus=extension_bus,
@@ -291,6 +292,7 @@ async def _build_member_system_prompt(
         mcp_server_name=None if ctx.cli_agent == "codex" else TEAM_MCP_SERVER_NAME,
         loader=loader,
         sections=sections,
+        task_verification=ctx.task_verification(getattr(spec, "enable_task_verification", False) is True),
     )
     if ctx.team_spec and ctx.team_spec.conversation_mode == "group_chat":
         from openjiuwen.agent_teams.group_chat.tools import group_chat_prompt

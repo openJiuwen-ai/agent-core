@@ -522,10 +522,21 @@ STRINGS: dict[str, str] = {
         "'claimable' (pending tasks ready to claim), "
         "'in_review' (tasks assigned to you to verify, currently in_review)"
     ),
+    "view_task.action_unreviewed": (
+        "View mode: 'list' (default, summary of all tasks), "
+        "'get' (single task detail, requires task_id), "
+        "'note' (a task's full completion summary and note, requires task_id), "
+        "'claimable' (pending tasks ready to claim)"
+    ),
     "view_task.task_id": "Task ID — required when action=get or note, ignored otherwise",
     "view_task.status": (
         "Status filter for action=list only: "
         "pending/blocked/planning/in_progress/in_review/completed/cancelled. "
+        "Omit to list all."
+    ),
+    "view_task.status_unreviewed": (
+        "Status filter for action=list only: "
+        "pending/blocked/planning/in_progress/completed/cancelled. "
         "Omit to list all."
     ),
     # ===== update_task =========================================================

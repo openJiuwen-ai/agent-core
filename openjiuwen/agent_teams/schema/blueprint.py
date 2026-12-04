@@ -957,6 +957,7 @@ class TeamAgentSpec(BaseModel):
             dispatch_mode=self.dispatch_mode,
             enable_message_delivery_modes=self.enable_message_delivery_modes,
             enable_member_messaging=self.enable_member_messaging,
+            enable_task_verification=self.enable_task_verification,
             max_subtask_depth=self.max_subtask_depth,
             teammate_mode=str(self.teammate_mode),
             model_pool=team_pool,
