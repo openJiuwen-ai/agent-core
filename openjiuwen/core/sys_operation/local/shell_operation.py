@@ -519,7 +519,7 @@ class ShellOperation(BaseShellOperation):
             if blocked:
                 return _create_exec_cmd_err(error_msg=f"command rejected for safety: {blocked}",
                                             data=ExecuteCmdData(command=command, cwd=str(actual_cwd)))
-            if not self._check_allowlist(command):
+            if not self._check_allowlist(command, shell_type_enum):
                 return _create_exec_cmd_err(error_msg="command not allowed by allowlist",
                                             data=ExecuteCmdData(command=command, cwd=str(actual_cwd)))
 
@@ -666,7 +666,7 @@ class ShellOperation(BaseShellOperation):
                     error_msg=f"command rejected for safety: {blocked}",
                     data=ExecuteCmdChunkData(chunk_index=chunk_index, exit_code=-1))
                 return
-            if not self._check_allowlist(command):
+            if not self._check_allowlist(command, shell_type_enum):
                 yield _create_exec_cmd_stream_err(
                     error_msg="command not allowed by allowlist",
                     data=ExecuteCmdChunkData(chunk_index=chunk_index, exit_code=-1))
@@ -853,7 +853,7 @@ class ShellOperation(BaseShellOperation):
                 return _create_exec_cmd_background_err(
                     error_msg=f"command rejected for safety: {blocked}",
                     data=ExecuteCmdBackgroundData(command=command, cwd=str(actual_cwd)))
-            if not self._check_allowlist(command):
+            if not self._check_allowlist(command, shell_type_enum):
                 return _create_exec_cmd_background_err(
                     error_msg="command not allowed by allowlist",
                     data=ExecuteCmdBackgroundData(command=command, cwd=str(actual_cwd)))
@@ -923,23 +923,47 @@ class ShellOperation(BaseShellOperation):
         return None
 
     @staticmethod
-    def _has_shell_redirection(text: str) -> bool:
-        """Return True when an unquoted redirection operator appears in *text*.
+    def _has_shell_redirection(text: str, shell_name: str) -> bool:
+        """Return True when *shell_name* would treat ``<``/``>`` as redirection.
 
         Allowlist mode authorises a single executable by its first token, but
-        the command still runs through ``cmd.exe /c`` or ``/bin/sh -c``. An
-        unquoted ``>``/``<`` is therefore interpreted by the shell and can
-        write or read arbitrary paths, e.g. ``echo PWNED > ~/.ssh/authorized_keys``
-        or ``sort < /etc/shadow``. The first-token check never sees that, so
-        redirection has to be rejected before the allowlist decision.
+        the command string is still parsed by a shell. Which characters quote
+        or escape depends on that shell:
 
-        The scan respects double quotes and POSIX backslash escapes. Single
-        quotes only quote on POSIX: Windows commands default to ``cmd.exe /c``,
-        which does not treat ``'`` as a quoting character, so a ``>`` inside
-        single quotes is still a redirection there. Windows commands routed to
-        bash are rejected conservatively for the same reason. Chaining and
-        command substitution are handled separately.
+        * ``cmd``: only ``"`` quotes; ``^`` escapes outside quotes; ``\\`` is
+          literal and ``'`` is not a quote.
+        * ``bash``/``sh``: ``'`` and ``"`` quote; ``\\`` escapes outside
+          single quotes.
+        * ``powershell``: ``'`` and ``"`` quote; backtick escapes outside
+          single quotes.
+
+        Matching the model to the shell that will actually run the command
+        avoids both bypasses (cmd's ``^"`` keeps a quote literal) and false
+        rejects (bash's ``\\"`` is a literal quote). Chaining and command
+        substitution are handled separately.
         """
+        if shell_name == "cmd":
+            in_double = False
+            i = 0
+            length = len(text)
+            while i < length:
+                ch = text[i]
+                if in_double:
+                    if ch == '"':
+                        in_double = False
+                    i += 1
+                    continue
+                if ch == "^" and i + 1 < length:
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_double = True
+                elif ch in "<>":
+                    return True
+                i += 1
+            return False
+
+        escape = "`" if shell_name == "powershell" else "\\"
         in_single = False
         in_double = False
         i = 0
@@ -952,19 +976,18 @@ class ShellOperation(BaseShellOperation):
                 i += 1
                 continue
             if in_double:
-                if ch == '"':
-                    in_double = False
-                elif os.name != "nt" and ch == "\\" and i + 1 < length:
+                if ch == escape and i + 1 < length:
                     i += 2
                     continue
+                if ch == '"':
+                    in_double = False
                 i += 1
                 continue
-            if os.name != "nt" and ch == "\\" and i + 1 < length:
+            if ch == escape and i + 1 < length:
                 i += 2
                 continue
             if ch == "'":
-                if os.name != "nt":
-                    in_single = True
+                in_single = True
             elif ch == '"':
                 in_double = True
             elif ch in "<>":
@@ -972,7 +995,7 @@ class ShellOperation(BaseShellOperation):
             i += 1
         return False
 
-    def _check_allowlist(self, command: str) -> bool:
+    def _check_allowlist(self, command: str, shell_type: ShellType = ShellType.AUTO) -> bool:
         """Check if command is in allowlist."""
         if not hasattr(self._run_config, 'shell_allowlist') or not self._run_config.shell_allowlist:
             return True
@@ -980,8 +1003,16 @@ class ShellOperation(BaseShellOperation):
         text = command.strip()
         if os.name == "nt" and text.startswith("&") and not text.startswith("&&"):
             text = text[1:].lstrip()
-        if self._has_shell_redirection(text):
-            return False
+        try:
+            _, _, shell_name = self._resolve_execution_plan(text, shell_type)
+            if self._has_shell_redirection(text, shell_name):
+                return False
+        except Exception:
+            # The execution path will report the resolution error. Before that,
+            # fail closed on every model plausible for the host.
+            models = ("cmd", "powershell", "bash") if os.name == "nt" else ("sh",)
+            if any(self._has_shell_redirection(text, name) for name in models):
+                return False
         try:
             tokens = shlex.split(text, posix=False)
         except ValueError:
