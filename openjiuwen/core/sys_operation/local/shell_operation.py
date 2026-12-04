@@ -922,6 +922,51 @@ class ShellOperation(BaseShellOperation):
                 return label
         return None
 
+    @staticmethod
+    def _has_shell_redirection(text: str) -> bool:
+        """Return True when an unquoted redirection operator appears in *text*.
+
+        Allowlist mode authorises a single executable by its first token, but
+        the command still runs through ``cmd.exe /c`` or ``/bin/sh -c``. An
+        unquoted ``>``/``<`` is therefore interpreted by the shell and can
+        write or read arbitrary paths, e.g. ``echo PWNED > ~/.ssh/authorized_keys``
+        or ``sort < /etc/shadow``. The first-token check never sees that, so
+        redirection has to be rejected before the allowlist decision.
+
+        The scan respects single quotes, double quotes and POSIX backslash
+        escapes. Chaining and command substitution are handled separately.
+        """
+        in_single = False
+        in_double = False
+        i = 0
+        length = len(text)
+        while i < length:
+            ch = text[i]
+            if in_single:
+                if ch == "'":
+                    in_single = False
+                i += 1
+                continue
+            if in_double:
+                if ch == '"':
+                    in_double = False
+                elif os.name != "nt" and ch == "\\" and i + 1 < length:
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if os.name != "nt" and ch == "\\" and i + 1 < length:
+                i += 2
+                continue
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch in "<>":
+                return True
+            i += 1
+        return False
+
     def _check_allowlist(self, command: str) -> bool:
         """Check if command is in allowlist."""
         if not hasattr(self._run_config, 'shell_allowlist') or not self._run_config.shell_allowlist:
@@ -930,6 +975,8 @@ class ShellOperation(BaseShellOperation):
         text = command.strip()
         if os.name == "nt" and text.startswith("&") and not text.startswith("&&"):
             text = text[1:].lstrip()
+        if self._has_shell_redirection(text):
+            return False
         try:
             tokens = shlex.split(text, posix=False)
         except ValueError:

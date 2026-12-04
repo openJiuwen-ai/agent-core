@@ -577,6 +577,45 @@ def test_allowlist_preserves_explicit_executable_path_scope(monkeypatch):
     assert not op._check_allowlist(r'"C:\untrusted\node.exe" --version')
 
 
+@pytest.mark.parametrize("command", [
+    # I/O redirection: write outside the allowlist, or read a file as stdin.
+    "echo PWNED > escaped.txt",
+    "echo PWNED >> escaped.txt",
+    "echo PWNED 2> escaped.txt",
+    "echo PWNED 2>> escaped.txt",
+    "echo PWNED &> escaped.txt",
+    "echo PWNED >| escaped.txt",
+    "echo PWNED <> escaped.txt",
+    "echo PWNED < escaped.txt",
+    "sort < /etc/passwd",
+    r"sort < C:\Windows\win.ini",
+    # Adhesion forms must be caught too (no spaces around the operator).
+    "echo PWNED>escaped.txt",
+    "sort</etc/passwd",
+])
+def test_allowlist_rejects_shell_redirection_operators(command):
+    op = _make_shell_op(restrict=False)
+    op._run_config.shell_allowlist = ["echo", "sort"]
+    assert not op._check_allowlist(command)
+
+
+@pytest.mark.parametrize("command", [
+    "echo hello",
+    'echo "a > b"',
+    'echo "hello && world"',
+    "echo 'hello && world'",
+    "echo 'a; b | c'",
+    "echo '$(id)'",
+    "echo '`id`'",
+    'lark-cli docs +create --title "a > b"',
+    'lark-cli docs +create --title="x"',
+])
+def test_allowlist_allows_operators_inside_quoted_arguments(command):
+    op = _make_shell_op(restrict=False)
+    op._run_config.shell_allowlist = ["echo", "lark-cli"]
+    assert op._check_allowlist(command)
+
+
 def test_get_sandbox_roots_disabled():
     op = _make_shell_op(restrict=False)
     assert op._get_sandbox_roots() is None
