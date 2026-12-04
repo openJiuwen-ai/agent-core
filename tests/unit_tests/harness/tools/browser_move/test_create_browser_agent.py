@@ -10,10 +10,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from openjiuwen.core.foundation.llm import UserMessage
 from openjiuwen.core.foundation.llm.model import Model
 from openjiuwen.core.foundation.llm.schema.config import ModelRequestConfig
 from openjiuwen.core.foundation.tool import McpServerConfig
+from openjiuwen.core.single_agent.agents.react_agent import ReActAgent
 from openjiuwen.harness.rails.context_engineer import ContextProcessorRail
+from openjiuwen.harness.rails.multimodal_context_summarizer_rail import MultimodalContextSummarizerRail
 from openjiuwen.harness.schema.config import SubAgentConfig
 from openjiuwen.harness.subagents.browser_agent import (
     BROWSER_AGENT_FACTORY_NAME,
@@ -391,6 +394,50 @@ def test_caller_context_processor_rail_is_augmented_with_browser_state() -> None
     processor_map = dict(caller_rail._user_processors)
     assert processor_map["ToolResultWindowProcessor"].keep_last_k == 2
     assert "browser_find" in processor_map["ToolResultWindowProcessor"].tool_names
+
+
+def test_default_wiring_keeps_only_recent_screenshots_in_context() -> None:
+    calls, fake = _capture_create_deep_agent()
+    with _patch_all(fake)[0]:
+        create_browser_agent(_fake_model(), settings=_fake_settings())
+
+    rails = calls[0].get("rails", [])
+    summarizers = [rail for rail in rails if isinstance(rail, MultimodalContextSummarizerRail)]
+    assert len(summarizers) == 1
+    assert summarizers[0]._screenshots_to_keep == 3
+
+
+def test_caller_multimodal_context_summarizer_rail_is_not_duplicated() -> None:
+    calls, fake = _capture_create_deep_agent()
+    caller_rail = MultimodalContextSummarizerRail(screenshots_to_keep=1)
+    with _patch_all(fake)[0]:
+        create_browser_agent(_fake_model(), settings=_fake_settings(), rails=[caller_rail])
+
+    rails = calls[0].get("rails", [])
+    assert [rail for rail in rails if isinstance(rail, MultimodalContextSummarizerRail)] == [caller_rail]
+
+
+def test_default_summarizer_never_archives_the_users_task_photo() -> None:
+    calls, fake = _capture_create_deep_agent()
+    with _patch_all(fake)[0]:
+        create_browser_agent(_fake_model(), settings=_fake_settings())
+    summarizer = next(rail for rail in calls[0]["rails"] if isinstance(rail, MultimodalContextSummarizerRail))
+    photo = UserMessage(
+        content=[
+            {"type": "text", "text": "Find this product on the site."},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,UEhPVE8="}},
+        ]
+    )
+    # Four screenshots, added the way ReActAgent adds tool-result images.
+    screenshot = {"type": "image", "source": "mcp", "source_path": "browser_take_screenshot",
+                  "data_url": "data:image/png;base64,QQ=="}
+    messages = [photo, *[ReActAgent._build_multimodal_message_from_items([screenshot]) for _ in range(4)]]
+    context = SimpleNamespace(get_messages=lambda: messages, set_messages=lambda items: None)
+
+    summarizer._archive_old_screenshot_images(SimpleNamespace(context=context))
+
+    image_parts = [sum(block["type"] == "image_url" for block in message.content) for message in messages]
+    assert image_parts == [1, 0, 1, 1, 1]
 
 
 def test_default_wiring_does_not_add_sys_operation_rail() -> None:

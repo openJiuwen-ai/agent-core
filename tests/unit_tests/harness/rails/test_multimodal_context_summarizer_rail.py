@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from openjiuwen.core.foundation.llm import UserMessage
+from openjiuwen.core.single_agent.agents.react_agent import ReActAgent
 from openjiuwen.harness.rails.multimodal_context_summarizer_rail import (
     ARCHIVED_SCREEN_PLACEHOLDER,
     MultimodalContextSummarizerRail,
@@ -20,6 +21,14 @@ def _image_user(*, name: str | None = None) -> UserMessage:
             {"type": "text", "text": "stub"},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,QQ=="}},
         ],
+    )
+
+
+def _tool_image_user(*sources: str) -> UserMessage:
+    """A user turn as ReActAgent adds it for tool-result images."""
+    return ReActAgent._build_multimodal_message_from_items(
+        [{"type": "image", "source": "mcp", "source_path": source, "data_url": "data:image/png;base64,QQ=="}
+         for source in sources]
     )
 
 
@@ -92,6 +101,24 @@ def test_protected_names_are_excluded_from_retention_budget():
         assert updated[idx].content[1].get("type") == "image_url"
     assert updated[4].content[1].get("type") == "text"
     assert updated[5].content[1].get("type") == "image_url"
+
+
+def test_tool_images_only_never_archives_images_the_user_sent():
+    messages = [
+        _image_user(),
+        _tool_image_user("browser_take_screenshot"),
+        _tool_image_user("a.png", "b.png"),
+        _image_user(),
+        _tool_image_user("browser_take_screenshot"),
+    ]
+    ctx = _fake_message_context(messages)
+
+    rail = MultimodalContextSummarizerRail(screenshots_to_keep=1, tool_images_only=True)
+    rail._archive_old_screenshot_images(ctx)
+
+    updated = ctx.context.get_messages()
+    image_parts = [sum(block.get("type") == "image_url" for block in message.content) for message in updated]
+    assert image_parts == [1, 0, 0, 1, 1]
 
 
 def test_mobile_shim_subclasses_shared_rail_and_protects_skill_turns():
