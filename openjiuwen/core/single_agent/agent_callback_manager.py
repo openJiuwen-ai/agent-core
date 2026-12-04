@@ -3,6 +3,7 @@
 """AgentCallbackManager Class Definition"""
 
 import asyncio
+from types import BuiltinMethodType, MethodType
 from typing import Optional
 
 from openjiuwen.core.single_agent.rail.base import AgentCallbackEvent, AgentRail, AnyAgentCallback, AgentCallbackContext
@@ -17,6 +18,7 @@ class AgentCallbackManager:
     def __init__(self, agent_id, event_namespace: Optional[str] = None):
         self.agent_id = agent_id
         self.event_namespace = event_namespace or agent_id
+        self._sync_callbacks: dict[AgentCallbackEvent, list[tuple[AnyAgentCallback, AnyAgentCallback]]] = {}
 
     async def register_callback(
         self, event: AgentCallbackEvent, callback: AnyAgentCallback, priority: int = 100
@@ -31,14 +33,20 @@ class AgentCallbackManager:
         Returns:
             self for chaining
         """
-        # Wrap sync callbacks to async
         if not asyncio.iscoroutinefunction(callback):
-            original = callback
+            wrappers = self._sync_callbacks.setdefault(event, [])
+            for original, wrapper in wrappers:
+                if self._same_callback(original, callback):
+                    callback = wrapper
+                    break
+            else:
+                original = callback
 
-            async def async_wrapper(ctx: AgentCallbackContext):
-                original(ctx)
+                async def async_wrapper(ctx: AgentCallbackContext, sync_callback=original):
+                    sync_callback(ctx)
 
-            callback = async_wrapper
+                wrappers.append((original, async_wrapper))
+                callback = async_wrapper
 
         agent_event = self._get_agent_event(event)
         from openjiuwen.core.runner import Runner
@@ -81,7 +89,17 @@ class AgentCallbackManager:
         agent_event = self._get_agent_event(event)
         from openjiuwen.core.runner import Runner
 
+        wrappers = self._sync_callbacks.get(event, [])
+        for original, wrapper in wrappers:
+            if self._same_callback(original, callback):
+                callback = wrapper
+                break
         await Runner.callback_framework.unregister(agent_event, callback)
+        remaining = [(original, wrapper) for original, wrapper in wrappers if wrapper is not callback]
+        if remaining:
+            self._sync_callbacks[event] = remaining
+        else:
+            self._sync_callbacks.pop(event, None)
 
     async def clear(self, event: Optional[AgentCallbackEvent] = None) -> None:
         """Clear hooks.
@@ -94,10 +112,12 @@ class AgentCallbackManager:
         if event:
             agent_event = self._get_agent_event(event)
             await Runner.callback_framework.unregister_event(agent_event)
+            self._sync_callbacks.pop(event, None)
         else:
             for e in AgentCallbackEvent:
                 agent_event = self._get_agent_event(e)
                 await Runner.callback_framework.unregister_event(agent_event)
+            self._sync_callbacks.clear()
 
     def has_hooks(self, event: AgentCallbackEvent) -> bool:
         """Check if any hooks are registered for an event.
@@ -132,6 +152,16 @@ class AgentCallbackManager:
         agent_event = self._get_agent_event(event)
         await Runner.callback_framework.trigger(agent_event, ctx)
         return ctx
+
+    @staticmethod
+    def _same_callback(original: AnyAgentCallback, callback: AnyAgentCallback) -> bool:
+        if original is callback:
+            return True
+        if not isinstance(original, (MethodType, BuiltinMethodType)):
+            return False
+        if type(original) is not type(callback):
+            return False
+        return original.__self__ is callback.__self__ and original == callback
 
     def _get_agent_event(self, event: AgentCallbackEvent) -> str:
         """Unified generation of event name with instance prefix to avoid duplicate name
