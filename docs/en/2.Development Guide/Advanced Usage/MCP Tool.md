@@ -18,6 +18,11 @@ MCP (Model Context Protocol) is a protocol for communication between AI agents a
 
 ## 2. Environment Setup and Core Dependencies
 
+SSE and Streamable HTTP verify the remote server's HTTPS certificate by default.
+For a server that requires an explicit exception, set `params={"server_tls_verify": False}`
+on its `McpServerConfig`. That connection can no longer authenticate the server.
+Omit the parameter or set it to `True` to restore verification on new connections.
+
 ### Install Dependencies
 
 ```bash

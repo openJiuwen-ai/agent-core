@@ -71,6 +71,20 @@ async def test_add_tool_server_returns_cached_cards_when_server_id_already_regis
 
 
 @pytest.mark.asyncio
+async def test_cached_connection_does_not_cross_tls_policies() -> None:
+    mgr = ToolMgr()
+    cfg = McpServerConfig(server_name="demo", server_path="https://example.test/sse",
+                          params={"server_tls_verify": False})
+    client = MagicMock(connect=AsyncMock(return_value=True), list_tools=AsyncMock(return_value=[]))
+    with patch.object(ToolMgr, "_create_client", return_value=client):
+        await mgr.add_tool_server(cfg)
+        cfg.params.clear()
+        with pytest.raises(BaseError, match="server_tls_verify"):
+            await mgr.add_tool_server(cfg)
+    assert client.connect.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_add_tool_server_serializes_concurrent_calls_for_same_server_id() -> None:
     """Two concurrent ``add_tool_server`` calls must not both hit the registration path."""
     mgr = ToolMgr()

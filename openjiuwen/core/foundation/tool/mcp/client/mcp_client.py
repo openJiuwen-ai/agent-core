@@ -1,7 +1,10 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 from abc import abstractmethod
+from functools import partial
 from typing import Any, List, Optional
+
+import httpx
 
 from openjiuwen.core.foundation.tool.mcp.base import McpServerConfig, NO_TIMEOUT
 from openjiuwen.core.common.clients import BaseClient
@@ -13,8 +16,15 @@ class McpClient(BaseClient):
     def __init__(self, config: McpServerConfig):
         super().__init__()
         self._server_path = config.server_path
+        self._server_tls_verify = config.server_tls_verify
         self._include_image_content = bool(getattr(config, "include_image_content", False))
         self._last_connect_error: Optional[BaseException] = None
+
+    def _http_client_factory_options(self) -> dict:
+        """Keep the SDK's default factory unless this server explicitly opts out."""
+        if self._server_tls_verify:
+            return {}
+        return {"httpx_client_factory": partial(httpx.AsyncClient, verify=False)}
 
     @abstractmethod
     async def connect(self, *, retry_times: int = 1, timeout: float = NO_TIMEOUT) -> bool:
