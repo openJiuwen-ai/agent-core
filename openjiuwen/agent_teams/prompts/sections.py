@@ -531,7 +531,8 @@ def build_team_dispatch_section(
             inline_member = ""
             if constants.INLINE_TASK_MEMBER_ENABLED:
                 inline_member = loader("dispatch_scheduled_leader_inline_member", language).content.strip() + "\n\n"
-            template = template.format({"inline_member": inline_member, **_scheduled_review_slots(task_verification, language, loader)})
+            review_slots = _scheduled_review_slots(task_verification, language, loader)
+            template = template.format({"inline_member": inline_member, **review_slots})
     dispatch_text = template.content.strip()
     body = f"{labels['dispatch_heading']}\n\n{dispatch_text}\n"
     return PromptSection(
