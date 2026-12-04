@@ -14,7 +14,7 @@ import pytest
 
 from openjiuwen.core.foundation.llm import ToolCall
 from openjiuwen.core.foundation.llm.schema.message import ToolMessage, UserMessage
-from openjiuwen.core.foundation.tool import McpServerConfig, ToolInfo
+from openjiuwen.core.foundation.tool import McpServerConfig, McpToolResult, ToolInfo
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent.ability_manager import AbilityManager
 from openjiuwen.core.single_agent.prompts.builder import SystemPromptBuilder
@@ -380,12 +380,12 @@ def test_before_tool_call_rewrites_card_primary_link_click_to_navigation() -> No
     assert ctx.inputs.tool_args == {"url": "https://example.com/item/1"}
 
 
-def test_before_tool_call_rejects_batch_screenshot_without_image_support() -> None:
+def _batch_screenshot_call(*, image_support: bool) -> tuple[BrowserRuntimeRail, AgentCallbackContext]:
     runtime = MagicMock(spec=BrowserAgentRuntime)
     runtime.normalize_model_batch_steps.side_effect = lambda steps: steps
     rail = BrowserRuntimeRail(runtime)
     agent = MagicMock()
-    agent.deep_config = SimpleNamespace(enable_read_image_multimodal=False)
+    agent.deep_config = SimpleNamespace(enable_read_image_multimodal=image_support)
     ctx = AgentCallbackContext(
         agent=agent,
         inputs=ToolCallInputs(
@@ -398,6 +398,11 @@ def test_before_tool_call_rejects_batch_screenshot_without_image_support() -> No
             },
         ),
     )
+    return rail, ctx
+
+
+def test_before_tool_call_rejects_batch_screenshot_without_image_support() -> None:
+    rail, ctx = _batch_screenshot_call(image_support=False)
 
     _run(rail.before_tool_call(ctx))
 
@@ -405,6 +410,121 @@ def test_before_tool_call_rejects_batch_screenshot_without_image_support() -> No
     assert ctx.inputs.tool_result["error"]["code"] == "browser_image_input_unavailable"
     assert ctx.inputs.tool_msg is not None
     assert ctx.extra["_skip_tool_calls"]
+
+
+@pytest.mark.parametrize("screenshot_tool_offered", [True, False])
+def test_before_tool_call_sends_vision_models_from_batch_screenshots_to_the_screenshot_tool(
+    screenshot_tool_offered: bool,
+) -> None:
+    # A batch step's screenshot never reaches the model as an image, even a vision model.
+    # The refusal names browser_take_screenshot only when the run offers it.
+    rail, ctx = _batch_screenshot_call(image_support=True)
+    _invoke_on_browser_deep_agent(rail, image_support=True, allowed_tool_names=(
+        ("browser_click", "browser_take_screenshot") if screenshot_tool_offered else ("browser_click",)))
+
+    _run(rail.before_tool_call(ctx))
+
+    assert ctx.inputs.tool_result["status"] == "denied"
+    message = ctx.inputs.tool_result["error"]["message"]
+    assert ("call browser_take_screenshot to see the page" in message) is screenshot_tool_offered
+    assert ctx.extra["_skip_tool_calls"]
+
+
+def _invoke_on_browser_deep_agent(
+    rail: BrowserRuntimeRail,
+    *,
+    image_support: bool,
+    allowed_tool_names: tuple[str, ...] = ("browser_click", "browser_take_screenshot"),
+) -> None:
+    """Run before_invoke as DeepAgent does: on the outer agent, which carries deep_config."""
+    rail._runtime.ensure_runtime_ready = AsyncMock()
+    rail._runtime.service = MagicMock()
+    rail._runtime.service.mcp_cfg = _playwright_mcp_config()
+    rail._runtime.service.allowed_tool_names = allowed_tool_names
+    ctx = _make_ctx()
+    ctx.agent.deep_config.enable_read_image_multimodal = image_support
+    ctx.agent.ability_manager = MagicMock()
+    _run(rail.before_invoke(ctx))
+
+
+@pytest.mark.parametrize("image_support", [True, False])
+def test_model_and_tool_hooks_use_the_browser_deep_agent_image_support(image_support: bool) -> None:
+    # Model and tool hooks receive the inner ReActAgent, which has no deep_config.
+    rail = BrowserRuntimeRail(MagicMock(spec=BrowserAgentRuntime))
+    rail._runtime.normalize_model_batch_steps.side_effect = lambda steps: steps
+    _invoke_on_browser_deep_agent(rail, image_support=image_support)
+    builder = SystemPromptBuilder(language="en")
+    inner_agent = SimpleNamespace(system_prompt_builder=builder)
+    batch_call = AgentCallbackContext(
+        agent=inner_agent,
+        inputs=ToolCallInputs(tool_name="browser_batch_interact", tool_args={"steps": [{"op": "screenshot"}]}),
+    )
+
+    _run(rail.before_model_call(AgentCallbackContext(agent=inner_agent)))
+    _run(rail.before_tool_call(batch_call))
+
+    prompt = builder.build()
+    assert ("The current model can inspect image input" in prompt) is image_support
+    assert ("Image input is unavailable or unverified" in prompt) is not image_support
+    assert rail._image_input_supported(inner_agent) is image_support
+    # Batch screenshots are refused either way; only a vision model is sent to the screenshot tool.
+    assert batch_call.inputs.tool_result["status"] == "denied"
+    assert ("call browser_take_screenshot" in batch_call.inputs.tool_result["error"]["message"]) is image_support
+    # The worker that browser_task starts has no rail: the service carries the same answer to it.
+    assert rail._runtime.service.image_input_supported is image_support
+
+
+_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+_SCREENSHOT_IMAGE = {
+    "type": "image",
+    "source": "mcp",
+    "source_path": "browser_take_screenshot",
+    "mime_type": "image/png",
+    "data_url": f"data:image/png;base64,{_PNG}",
+}
+
+
+def _screenshot_tool_call() -> tuple[McpToolResult, ToolMessage, AgentCallbackContext]:
+    tool_result = McpToolResult(
+        data={
+            "content": "### Result\n- [Screenshot of viewport](page.png)\n\n1 image(s) attached as multimodal input.",
+            "multimodal": [_SCREENSHOT_IMAGE],
+        }
+    )
+    tool_message = ToolMessage(tool_call_id="shot", content=tool_result.data["content"])
+    ctx = AgentCallbackContext(
+        agent=MagicMock(),
+        inputs=ToolCallInputs(
+            tool_name="mcp_playwright-official_browser_take_screenshot",
+            tool_args={},
+            tool_result=tool_result,
+            tool_msg=tool_message,
+        ),
+    )
+    return tool_result, tool_message, ctx
+
+
+def test_after_tool_call_keeps_screenshot_data_out_of_tool_text() -> None:
+    tool_result, tool_message, ctx = _screenshot_tool_call()
+
+    _run(BrowserRuntimeRail(_make_bare_runtime()).after_tool_call(ctx))
+
+    assert _PNG not in tool_message.content
+    assert json.loads(tool_message.content)["execution_state"] == "acknowledged"
+    assert "Screenshot of viewport" in tool_message.content
+    assert ctx.inputs.tool_result["multimodal"] == [_SCREENSHOT_IMAGE]
+    assert tool_result.data["multimodal"] == [_SCREENSHOT_IMAGE]
+
+
+def test_after_tool_call_puts_the_screenshot_back_when_the_rail_fails() -> None:
+    _, _, ctx = _screenshot_tool_call()
+    rail = BrowserRuntimeRail(_make_bare_runtime())
+    rail._after_browser_tool_call = AsyncMock(side_effect=RuntimeError("receipt failed"))
+
+    with pytest.raises(RuntimeError, match="receipt failed"):
+        _run(rail.after_tool_call(ctx))
+
+    assert ctx.inputs.tool_result.data["multimodal"] == [_SCREENSHOT_IMAGE]
 
 
 def test_navigation_invalidates_snapshot_refs_from_older_generation() -> None:
@@ -2079,23 +2199,25 @@ def test_before_model_call_explains_screenshot_is_disabled_without_image_support
 
     prompt = builder.build()
     assert "Image input is unavailable or unverified" in prompt
-    assert "browser_take_screenshot" in prompt
-    assert "op=screenshot" in prompt
+    # The screenshot tools are hidden from such a model, so the prompt doesn't name them.
+    assert "browser_take_screenshot" not in prompt
+    assert "op=screenshot" not in prompt
 
 
-def test_before_model_call_limits_screenshot_use_for_multimodal_model() -> None:
-    runtime = MagicMock(spec=BrowserAgentRuntime)
+@pytest.mark.parametrize("screenshot_tool_offered", [True, False])
+def test_before_model_call_limits_screenshot_use_for_multimodal_model(screenshot_tool_offered: bool) -> None:
+    rail = BrowserRuntimeRail(MagicMock(spec=BrowserAgentRuntime))
+    _invoke_on_browser_deep_agent(rail, image_support=True, allowed_tool_names=(
+        ("browser_click", "browser_take_screenshot") if screenshot_tool_offered else ("browser_click",)))
     builder = SystemPromptBuilder(language="en")
-    agent = MagicMock()
-    agent.deep_config = SimpleNamespace(enable_read_image_multimodal=True)
-    agent.system_prompt_builder = builder
-    rail = BrowserRuntimeRail(runtime)
 
-    _run(rail.before_model_call(AgentCallbackContext(agent=agent)))
+    _run(rail.before_model_call(AgentCallbackContext(agent=SimpleNamespace(system_prompt_builder=builder))))
 
     prompt = builder.build()
     assert "The current model can inspect image input" in prompt
-    assert "pixel-level visual evidence" in prompt
+    # The prompt recommends browser_take_screenshot only when the run offers it.
+    assert ("pixel-level visual evidence" in prompt) is screenshot_tool_offered
+    assert ("browser_take_screenshot" in prompt) is screenshot_tool_offered
 
 
 def test_before_model_call_initializes_runtime_task_state_without_progress_attachment() -> None:

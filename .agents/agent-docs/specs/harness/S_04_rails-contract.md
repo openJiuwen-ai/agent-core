@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/rails/` |
-| 最近一次修订日期 | 2026-12-03 |
+| 最近一次修订日期 | 2026-12-04 |
 | 关联 feature | `F_01_ask-user-otel-events.md`、`F_02_genai-semconv-tool-spans.md`、`F_21_cua-desktop-subagent.md`、`F_22_cli-jiuwen-memory-rail-mount-and-switch.md`、`F_20261124_1707_checkpoint-step-resume-develop.md` |
 
 ## 范围 / 边界
@@ -117,11 +117,13 @@ author_email: yangzequ1@huawei.com
     `openjiuwen.tool.resource_id`。Evolution rail 只清洗这套标准字段；历史输入兼容属于
     trajectory 读取边界，不属于 rail producer。
 13. **多模态截图归档 rail 是共享实现**：`rails/multimodal_context_summarizer_rail.py` 的
-    `MultimodalContextSummarizerRail(screenshots_to_keep=3, *, protected_user_message_names=())`
+    `MultimodalContextSummarizerRail(screenshots_to_keep=3, *, protected_user_message_names=(), tool_images_only=False)`
     在 `before_model_call` 中把较早的带 `image_url` 的 user 消息图像替换为
     `ARCHIVED_SCREEN_PLACEHOLDER` 文本，保留最近 `screenshots_to_keep` 条；`name` 在
-    `protected_user_message_names` 中的消息不参与计数也不被替换。cua_agent 始终使用它
-    （`S_18`）；`tools/mobile_gui/rails/multimodal_context_summarizer_rail.py` 保留原导入路径，
+    `protected_user_message_names` 中的消息不参与计数也不被替换；`tool_images_only=True` 时只计数并归档
+    ReActAgent 为工具结果图片追加的 user 消息（按元数据 source kind `tool_result_images` 识别，
+    不看说明文字），用户自己发送的图片不被归档。cua_agent 始终使用它；
+    browser_agent 在调用方未传入同类 rail 时注入 `tool_images_only=True` 的默认实例（`S_18`）；`tools/mobile_gui/rails/multimodal_context_summarizer_rail.py` 保留原导入路径，
     是预置 mobile 受保护消息名的子类。
 14. **中断带 id、类型和发起者，答复只给发起它的 rail**：
     - 每个中断请求有 `interrupt_id`（中断处理器收集暂停的调用时分配，`after_tool_call` 里还没有；

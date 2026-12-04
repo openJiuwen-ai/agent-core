@@ -55,8 +55,10 @@ from openjiuwen.core.events.builtins.event_types.prompt_compose import (
 )
 from openjiuwen.core.foundation.llm import (
     OPENJIUWEN_MESSAGE_ORIGIN_EXTERNAL_USER,
+    OPENJIUWEN_MESSAGE_ORIGIN_HARNESS_INTERNAL,
     OPENJIUWEN_MESSAGE_ORIGIN_METADATA,
     OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA,
+    OPENJIUWEN_MESSAGE_SOURCE_KIND_TOOL_RESULT_IMAGES,
     AssistantMessage,
     Model,
     SystemMessage,
@@ -2814,7 +2816,11 @@ class ReActAgent(BaseAgent):
             ]
             content.insert(0, {"type": "text", "text": "\n".join(summary_lines)})
 
-        metadata = {}
+        # Mark the message as framework-made, so nothing reads its caption as a user request.
+        metadata: dict[str, Any] = {
+            OPENJIUWEN_MESSAGE_ORIGIN_METADATA: OPENJIUWEN_MESSAGE_ORIGIN_HARNESS_INTERNAL,
+            OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA: OPENJIUWEN_MESSAGE_SOURCE_KIND_TOOL_RESULT_IMAGES,
+        }
         if shown_once:
             metadata[_IMAGE_PARTS_SHOWN_ONCE_METADATA] = [
                 index for index, part in enumerate(content) if id(part) in shown_once
@@ -2823,7 +2829,9 @@ class ReActAgent(BaseAgent):
 
     @staticmethod
     def _iter_multimodal_image_items(tool_result: Any) -> List[dict[str, Any]]:
-        data = getattr(tool_result, "data", None)
+        # Images sit in ``ToolOutput.data`` / ``McpToolResult.data``, or directly in a
+        # plain dict result (rails such as BrowserRuntimeRail unwrap results to dicts).
+        data = tool_result if isinstance(tool_result, dict) else getattr(tool_result, "data", None)
         if not isinstance(data, dict):
             return []
 

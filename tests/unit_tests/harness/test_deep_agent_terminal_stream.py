@@ -15,8 +15,8 @@ import pytest_asyncio
 
 from openjiuwen.core.common.constants.constant import INTERACTION
 from openjiuwen.core.events.builtins.event_types.turn import TURN_START, TurnStartOutput
-from openjiuwen.core.foundation.llm import AssistantMessage
-from openjiuwen.core.foundation.tool import ToolCard
+from openjiuwen.core.foundation.llm import AssistantMessage, AssistantMessageChunk, ToolCall, UserMessage
+from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.session.stream.base import OutputSchema
@@ -24,6 +24,7 @@ from openjiuwen.core.single_agent.rail.base import AgentRail, reset_termination_
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.harness.deep_agent import DeepAgent
 from openjiuwen.harness.schema.config import DeepAgentConfig
+from openjiuwen.harness.tools.base_tool import ToolOutput
 from openjiuwen.harness.tools.browser_move.playwright_runtime.runtime import (
     BrowserAgentRuntime,
     BrowserRuntimeRail,
@@ -342,6 +343,83 @@ async def test_real_browser_rail_stream_reaches_tasktool(monkeypatch, outcome, e
         assert "26 C" in authority["observations"][0]["raw_text"]
         assert authority["observations"][0]["source"] == "https://www.bing.com/search?q=Singapore+weather"
         assert authority["observations"][0]["generation_id"] == "g1"
+
+
+@pytest.mark.asyncio
+async def test_screenshot_answer_reaches_tasktool_as_completed(monkeypatch):
+    # The page shows its code only in an image, so the screenshot is the only source.
+    page_url = "http://127.0.0.1:8766/index.html"
+    image = {"type": "image", "source": "mcp", "source_path": "browser_take_screenshot",
+             "data_url": "data:image/png;base64,iVBORw0KGgo="}
+    screenshot_tool = LocalFunction(
+        card=ToolCard(id="terminal-browser-screenshot", name="browser_take_screenshot",
+                      description="Take a screenshot.", input_params={"type": "object", "properties": {}}),
+        func=lambda: ToolOutput(success=True, data={
+            "content": "### Result\n- [Screenshot of viewport](page.png)", "multimodal": [image]}),
+    )
+    browser = DeepAgent(AgentCard(id="openjiuwen.browser_agent", name="browser_agent")).configure(
+        DeepAgentConfig(model=_create_dummy_model(), enable_task_loop=False, tools=[], mcps=[], skills=[])
+    )
+    Runner.resource_mgr.add_tool(screenshot_tool, tag=browser.card.id)
+    browser.react_agent.ability_manager.add(screenshot_tool.card)
+    runtime = MagicMock(spec=BrowserAgentRuntime)
+    runtime.ensure_runtime_ready = AsyncMock()
+    runtime.service.guardrails.timeout_s = 600
+    runtime.export_page_state.return_value = {"url": page_url}
+    runtime.decision_policy = None
+    rail = BrowserRuntimeRail(runtime)
+    monkeypatch.setattr(rail, "_ensure_browser_mcp_ability", AsyncMock())
+    turns = []
+    rail_before_model_call = rail.before_model_call
+
+    async def before_model_call(ctx):
+        # The real rail picks the task from the model input; record what it kept.
+        await rail_before_model_call(ctx)
+        state = ctx.session.get_state("__browser_phase_budget_state__")
+        if not turns:
+            state["last_page"] = {"url": page_url}
+            ctx.session.update_state({"__browser_phase_budget_state__": state})
+        image_messages = [message for message in ctx.inputs.messages if isinstance(message, UserMessage)
+                          and any(isinstance(part, dict) and part.get("type") == "image_url"
+                                  for part in message.content or [])]
+        turns.append({"task_id": state["task_id"], "task": state["task"], "image_messages": len(image_messages),
+                      "evidence": [item["kind"] for item in state.get("structured_evidence") or []]})
+
+    monkeypatch.setattr(rail, "before_model_call", before_model_call)
+    browser.add_rail(rail)
+
+    async def model_stream(*_args, **_kwargs):
+        # Two screenshots, then the answer. The rail reads the model input of the
+        # previous turn, so it first meets the screenshot's image message on turn 3.
+        if len(turns) < 3:
+            yield AssistantMessageChunk(content="", finish_reason="tool_calls", tool_calls=[
+                ToolCall(id=f"shot-{len(turns)}", type="function", name="browser_take_screenshot", arguments="{}")])
+        else:
+            yield AssistantMessageChunk(content="K7Q-42M", finish_reason="stop")
+
+    # TaskTool runs the subagent as a stream.
+    monkeypatch.setattr(browser.react_agent._get_llm(), "stream", model_stream)
+    parent = SimpleNamespace(create_subagent=lambda *_args, **_kwargs: browser)
+    tool = TaskTool(card=ToolCard(id="screenshot-task", name="task_tool"), parent_agent=parent)
+    try:
+        result = await tool.invoke(
+            {"subagent_type": "browser_agent", "task_description": "Read the code shown in the image"},
+            session=Session(session_id="parent"),
+        )
+    finally:
+        Runner.resource_mgr.remove_tool(screenshot_tool.card.id)
+
+    # Later model turns: the screenshot's image message is in the model input, but the task
+    # stays and the screenshot the model saw is kept as evidence.
+    first, _, third = turns
+    assert third["image_messages"] >= 1
+    assert (third["task_id"], third["task"]) == (first["task_id"], first["task"])
+    assert third["evidence"] == ["screenshot_observation"]
+    # What the parent receives: the answer, completed.
+    authority = result.data["browser_result"]
+    assert authority["status"] == "completed"
+    assert authority["summary"] == "K7Q-42M"
+    assert authority["observations"][0]["source"] == page_url
 
 
 @pytest.mark.asyncio

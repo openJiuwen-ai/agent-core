@@ -25,6 +25,7 @@ from openjiuwen.core.foundation.tool import McpServerConfig
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent.agents.react_agent import ReActAgent
 
+from ..clients.result_content import image_input_allowed
 from ..drivers.managed_browser import ManagedBrowserDriver, _default_chrome_user_data_dir
 from ..utils.parsing import extract_json_object
 from .agents import build_browser_worker_agent
@@ -232,6 +233,9 @@ class BrowserService:
             else tuple(dict.fromkeys(allowed_tool_names))
         )
         self._cancel_store: BaseKVStore = cancel_store or InMemoryKVStore()
+        # Whether the browser model accepts images. BrowserRuntimeRail sets it from the
+        # browser DeepAgent each run. The worker gets screenshot images only when True.
+        self.image_input_supported = False
 
         self.started = False
         self._browser_agent: Optional[ReActAgent] = None
@@ -1542,6 +1546,7 @@ class BrowserService:
         worker_conversation_id = self._build_worker_conversation_id(session_id, request_id)
         token_session = _ctx_observer_session_id.set(session_id)
         token_request = _ctx_observer_request_id.set(request_id)
+        token_images = image_input_allowed.set(self.image_input_supported)
         try:
             result = await Runner.run_agent(
                 self._browser_agent,
@@ -1550,6 +1555,7 @@ class BrowserService:
         finally:
             _ctx_observer_session_id.reset(token_session)
             _ctx_observer_request_id.reset(token_request)
+            image_input_allowed.reset(token_images)
         output_text = result.get("output") if isinstance(result, dict) else result
         parsed = extract_json_object(output_text)
         exhausted = isinstance(result, dict) and result.get("termination_reason") == "max_iterations"
