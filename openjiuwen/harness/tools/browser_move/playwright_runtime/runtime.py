@@ -349,7 +349,7 @@ _BROWSER_ZERO_COMMENT_RE = re.compile(
     re.IGNORECASE,
 )
 _BROWSER_IMAGE_CAPABILITY_GUIDANCE = {
-    True: {
+    "screenshot_tool": {
         "en": (
             "The current model can inspect image input. Use browser_take_screenshot only when "
             "pixel-level visual evidence is required and DOM probes, accessibility snapshots, "
@@ -360,17 +360,19 @@ _BROWSER_IMAGE_CAPABILITY_GUIDANCE = {
             "定向脚本无法解决时，才使用 browser_take_screenshot。"
         ),
     },
-    False: {
+    "no_screenshot_tool": {
         "en": (
-            "Image input is unavailable or unverified for this run. Do not request screenshots, "
-            "including browser_take_screenshot or browser_batch_interact with op=screenshot. "
+            "The current model can inspect image input, but no screenshot tool is offered in this run. "
+            "Use DOM probes, accessibility snapshots, and targeted evaluation."
+        ),
+        "cn": "当前模型可以理解图片输入，但本次运行未提供截图工具。请使用 DOM 探测、无障碍快照和定向脚本。",
+    },
+    "no_image_input": {
+        "en": (
+            "Image input is unavailable or unverified for this run. Do not request screenshots. "
             "Use DOM probes, accessibility snapshots, and targeted evaluation instead."
         ),
-        "cn": (
-            "本次运行的图片输入能力不可用或尚未确认。不要请求截图，包括 "
-            "browser_take_screenshot 或 browser_batch_interact 的 op=screenshot；"
-            "请改用 DOM 探测、无障碍快照和定向脚本。"
-        ),
+        "cn": "本次运行的图片输入能力不可用或尚未确认。不要请求截图，请改用 DOM 探测、无障碍快照和定向脚本。",
     },
 }
 _BROWSER_PHASE_DEFINITIONS = {
@@ -2807,6 +2809,8 @@ class BrowserRuntimeRail(AgentRail):
         self._recall_tool = recall_tool
         # Decided in before_invoke from the browser DeepAgent; see _image_input_supported.
         self._image_input_answer: bool | None = None
+        # Whether browser_take_screenshot is in this run's tool list; set with the answer above.
+        self._screenshot_tool_offered = False
         self._status_logger = BrowserSubagentStatusLogger() if is_browser_subagent_status_log_enabled() else None
         browser_agent_log_info(
             "[BROWSER_SUBAGENT_BOOT] enabled=%s logger=%s",
@@ -2946,11 +2950,14 @@ class BrowserRuntimeRail(AgentRail):
         if str(state.get("status") or "").strip().lower() not in _BROWSER_TERMINAL_STATUSES:
             builder.remove_section("browser_terminal_synthesis")
 
-        image_input_supported = self._image_input_supported(ctx.agent)
+        if not self._image_input_supported(ctx.agent):
+            guidance = "no_image_input"
+        else:
+            guidance = "screenshot_tool" if self._screenshot_tool_offered else "no_screenshot_tool"
         builder.add_section(
             PromptSection(
                 name=_BROWSER_IMAGE_CAPABILITY_SECTION_NAME,
-                content=_BROWSER_IMAGE_CAPABILITY_GUIDANCE[image_input_supported],
+                content=_BROWSER_IMAGE_CAPABILITY_GUIDANCE[guidance],
                 priority=85,
             )
         )
@@ -3555,9 +3562,10 @@ class BrowserRuntimeRail(AgentRail):
                 # A batch step's screenshot never reaches the model as an image.
                 if self._image_input_supported(getattr(ctx, "agent", None)):
                     raise ValueError(
-                        "browser_batch_interact cannot show screenshots to the model. "
-                        "Remove the screenshot batch step and call browser_take_screenshot "
-                        "to see the page."
+                        "browser_batch_interact cannot show screenshots to the model. Remove the screenshot "
+                        "batch step and " + ("call browser_take_screenshot to see the page."
+                                             if self._screenshot_tool_offered
+                                             else "use DOM probes or structured extraction.")
                     )
                 raise ValueError(
                     "Screenshot input is unavailable for this browser agent. "
@@ -7483,6 +7491,7 @@ class BrowserRuntimeRail(AgentRail):
         # and the worker that browser_task starts has no rail, so both use this answer.
         self._image_input_answer = should_enable_read_image_multimodal(agent)
         self._runtime.service.image_input_supported = self._image_input_answer
+        self._screenshot_tool_offered = False
         ability_manager = getattr(agent, "ability_manager", None)
         if ability_manager is None:
             return
@@ -7494,3 +7503,4 @@ class BrowserRuntimeRail(AgentRail):
         )
         if allowed_tool_names is not None:
             ability_manager.set_mcp_tool_allowlist(mcp_cfg, allowed_tool_names)
+        self._screenshot_tool_offered = "browser_take_screenshot" in (allowed_tool_names or ())
