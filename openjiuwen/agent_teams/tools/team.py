@@ -46,6 +46,7 @@ from openjiuwen.agent_teams.schema.events import (
     ToolApprovalResultEvent,
 )
 from openjiuwen.agent_teams.schema.status import (
+    MEMBER_DEPARTED_STATUSES,
     MEMBER_SETTLED_STATUSES,
     ExecutionStatus,
     MemberMode,
@@ -976,14 +977,18 @@ class TeamBackend:
         """
         existing = await self.db.member.get_member(member_name, self.team_name)
         if existing is not None:
-            # A SHUTDOWN member is permanently retired but its DB row is
-            # kept for history. Clear it so the same name can be re-created
-            # cleanly (issue #2504). This is "delete + re-create", not
-            # "revive" (B_10 forbids flipping SHUTDOWN back to UNSTARTED).
-            if MemberStatus(existing.status) is MemberStatus.SHUTDOWN:
-                await self.delete_member(member_name)
-            else:
+            # A departed member (SHUTDOWN / SHUTDOWN_REQUESTED) is permanently
+            # retired but its DB row is kept for history. Clear it so the same
+            # name can be re-created cleanly (issue #2504). This is "delete +
+            # re-create", not "revive" (B_10 forbids flipping SHUTDOWN back to
+            # UNSTARTED). The actual delete runs only after all validations
+            # pass — see the ``create_member`` call below — so a bad isolation
+            # argument or a missing team never costs the history row.
+            if MemberStatus(existing.status) not in MEMBER_DEPARTED_STATUSES:
                 return MemberOpResult.fail(f"Member {member_name} already exists in team {self.team_name}")
+            stale_row_needs_clearing = True
+        else:
+            stale_row_needs_clearing = False
         if isolation is not None and isolation != "worktree":
             return MemberOpResult.fail("Invalid isolation: expected 'worktree' or None")
         if isolation == "worktree":
@@ -1052,6 +1057,19 @@ class TeamBackend:
             if resolved_prompt is not None:
                 prompt_to_write = resolved_prompt
 
+        # All validations passed and the workspace is primed — now it is safe
+        # to clear the departed row. The delete + create is not one transaction,
+        # so a create_member failure leaves the history row already gone; report
+        # that explicitly rather than hiding it behind a generic "rejected"
+        # message. The return value is checked so a concurrent respawn that
+        # already deleted the row surfaces here instead of failing at
+        # create_member with a misleading "duplicate" error.
+        if stale_row_needs_clearing:
+            if not await self.delete_member(member_name):
+                return MemberOpResult.fail(
+                    f"Member {member_name} departed row vanished while re-spawning; retry"
+                )
+
         success = await self.db.member.create_member(
             member_name=member_name,
             team_name=self.team_name,
@@ -1066,6 +1084,11 @@ class TeamBackend:
             options=options,
         )
         if not success:
+            if stale_row_needs_clearing:
+                return MemberOpResult.fail(
+                    f"Database rejected create_member for {member_name} in team {self.team_name}; "
+                    f"the prior departed row was already cleared, retry the spawn"
+                )
             return MemberOpResult.fail(f"Database rejected create_member for {member_name} in team {self.team_name}")
 
         team_logger.info(f"Member {member_name} created successfully")
@@ -3011,14 +3034,41 @@ class TeamBackend:
         return True
 
     async def delete_member(self, member_name: str) -> bool:
-        """Delete a member row regardless of status and clean up its workspace.
+        """Delete a departed member row and clean up its workspace / tasks.
 
-        Unlike :meth:`delete_unstarted_member`, this removes a row in any
-        status. Used by :meth:`spawn_member` to clear a ``SHUTDOWN`` row so
-        the same member name can be re-created (issue #2504). The member must
-        already be in a departed state — a live member's task / message
-        references would be orphaned.
+        The member must already be in a departed state
+        (:data:`MEMBER_DEPARTED_STATUSES`); the DAO enforces this in its
+        ``WHERE`` clause. Used by :meth:`spawn_member` to clear a departed
+        row so the same member name can be re-created (issue #2504).
+
+        Before the row goes, any non-terminal tasks still assigned to the
+        member are reset back to the claimable pool (``PENDING`` with
+        assignee cleared). A departed member's tasks are left in place by
+        ``shutdown_member`` so the leader can reassign them to a *named*
+        replacement via the directed-pending path; but once the row is
+        deleted and the name is about to be re-spawned, those tasks would
+        otherwise silently attach to the new member — who never claimed
+        them and would be blocked from claiming new work by the
+        one-active-task-per-member invariant. Resetting them makes the
+        tasks claimable by anyone (including the re-spawned member) without
+        silent inheritance.
         """
+        # Reset non-terminal tasks (PLANNING / IN_PROGRESS / IN_REVIEW) so
+        # they do not silently attach to a re-spawned member of the same
+        # name. Terminal tasks (COMPLETED / CANCELLED) keep their assignee
+        # as a historical record — they are done and never block a claim.
+        active_statuses = {
+            TaskStatus.PLANNING.value,
+            TaskStatus.IN_PROGRESS.value,
+            TaskStatus.IN_REVIEW.value,
+        }
+        owned_tasks = await self.task_manager.get_tasks_by_assignee(member_name=member_name)
+        for task in owned_tasks:
+            if task.status not in active_statuses:
+                continue
+            if await self.task_manager.reset(task.task_id):
+                team_logger.info(f"Reset task {task.task_id} from departed member {member_name}")
+
         deleted = await self.db.member.delete_member_row(member_name, self.team_name)
         if not deleted:
             return False

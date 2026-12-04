@@ -37,7 +37,7 @@ mutate the session directly; checkpoint lifecycle writes stay behind the
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/tools/` |
-| 最近一次修订日期 | 2026-12-03 |
+| 最近一次修订日期 | 2026-12-04 |
 | 关联 feature | F_10_temporary-leader-clean-team-stream-end.md、F_13_human-agent-send-message.md、F_24_agent-time-awareness.md、F_38_team-teammate-worktree-isolation-agenttool.md、F_55_create-task-atomic-graph-and-depended-by-contract.md、F_57_tool-variants-and-templated-descriptions.md、F_59_condition-named-task-state-machine-with-verify-gate.md、F_62_scheduled-dispatch-runtime-and-review-voting.md、F_64_message-channel-policy-and-content-size-guard.md、F_75_fork-context-inheritance.md、F_76_leader-progressive-policy-disclosure.md、F_82_reassign-before-a-task-starts.md、F_109_send-message-recipient-parameter-split.md、F_113_external-harness-builtin-model-selection.md、F_118_task-scoped-member-lifetime.md、F_119_scheduled-completion-handoff-via-note.md、F_120_autonomous-completion-summary-and-note.md、F_123_team-tools-direct-under-progressive-exposure.md、F_125_team-expert-catalog-and-spawn.md、F_20261022_2319_inline-member-worktree-isolation.md、F_128_scheduled-member-subtasks.md、F_129_task-revision-and-staleness.md |
 
 ## 范围 / 边界
@@ -457,12 +457,16 @@ mutate the session directly; checkpoint lifecycle writes stay behind the
     `invoke` 顺序：批内纯校验（承担者冲突、命名模式、
     批内不重名、非 leader、lifetime 合法）→ 把 `member_name` 绑为 spec 的 `assignee` → 既有
     review / reviewer / assignee 校验 → `spawn_member(..., lifetime=)` 落 `UNSTARTED` 行 →
-    `add_graph`；图写入失败经 `TeamBackend.delete_unstarted_member`（仓库唯一删成员路径，
-    `status == UNSTARTED` 守卫）补偿：删行，并在可演进工作区开启时释放 `spawn_member` 准备的
-    成员工作区（`MemberWorkspaceBinder.release` + `delete_if_zero`）、清掉它预热的 cache 字段——
-    与 `spawn_member` 互为精确逆操作。`delete_unstarted_member` 与任意状态删行的 `delete_member`
-    共用 `_cleanup_member_after_deletion`（workspace/cache 清理）。`spawn_member` 入口对
-    `SHUTDOWN` 状态的 existing 行先调 `delete_member` 删行再新建（B_20261203_2009），不报
+    `add_graph`；图写入失败经 `TeamBackend.delete_unstarted_member`（`UNSTARTED` 守卫）补偿：
+    删行，并在可演进工作区开启时释放 `spawn_member` 准备的成员工作区
+    （`MemberWorkspaceBinder.release` + `delete_if_zero`）、清掉它预热的 cache 字段——
+    与 `spawn_member` 互为精确逆操作。`delete_unstarted_member` 与已退场成员删行的 `delete_member`
+    共用 `_cleanup_member_after_deletion`（workspace/cache 清理）。`delete_member` 在 DAO 层
+    （`delete_member_row`）用 `status IN (SHUTDOWN, SHUTDOWN_REQUESTED)` 守卫，且在删行前
+    重置该成员名下非终态任务（`PLANNING` / `IN_PROGRESS` / `IN_REVIEW` → `PENDING` + 清 assignee），
+    避免删行 + 同名重建后新成员静默继承旧化身的在途任务。`spawn_member` 入口对
+    `MEMBER_DEPARTED_STATUSES`（`SHUTDOWN` / `SHUTDOWN_REQUESTED`）状态的 existing 行在所有
+    参数校验通过后、`create_member` 之前调 `delete_member` 删行再新建（B_20261203_2009），不报
     "already exists"——`SHUTDOWN` 是永久退场终态（行保留是历史记录），同名重建是合法操作
     （删行 + 全新 spawn，非"复活"，与 B_10 的禁复活正交）。两条注册路径共用 `tool_member.register_teammate`
     （card id / mode / options 只在一处推导）。注册与拉起分离不变——内联成员由调度器交接

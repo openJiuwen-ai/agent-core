@@ -38,18 +38,18 @@ design_note: 功能缺失修复，无独立设计文档；行为依据 B_10（SH
 
 根因：agent-core **功能缺失**——没有"真删任意状态成员"的公开接口。`SHUTDOWN` 成员行保留是设计意图（历史记录），但 `spawn_member` 入口未对 `SHUTDOWN` 状态做"先删再建"的处理，导致同名重建路径被堵。
 
-修复（`spawn_member` 入口对 `SHUTDOWN` 状态先删行再新建）：
+修复（`spawn_member` 入口对已退场状态先删行再新建）：
 
-1. `member_dao.py` 新增 `delete_member_row(member_name, team_name)`（`member_dao.py:439-460`）：删任意状态行（不加 status where），返回 `rowcount == 1`。与 `delete_unstarted_member` 并列，docstring 说明用途与调用方。
-2. `team.py` 提取 `_cleanup_member_after_deletion(member_name)` 私有方法（`team.py:3028-3049`，workspace/cache 清理）：原 `delete_unstarted_member` 的清理逻辑抽出，`delete_unstarted_member`（UNSTARTED 回滚）和新增的 `delete_member`（任意状态删行）共用。
-3. `team.py` 新增 `delete_member(member_name)` backend 方法（`team.py:3013-3026`）：封装 DAO `delete_member_row` + `_cleanup_member_after_deletion`。
-4. `team.py` 改 `spawn_member` 入口（`team.py:977-986`）：`existing.status == SHUTDOWN` 时先调 `self.delete_member(member_name)` 删行，再走正常 spawn 流程，不报 "already exists"。其他状态（`READY` / `BUSY` / `UNSTARTED` 等）仍按原逻辑拒绝。
+1. `member_dao.py` 新增 `delete_member_row(member_name, team_name)`（`member_dao.py:439-460`）：删已退场状态行（`WHERE status IN (SHUTDOWN, SHUTDOWN_REQUESTED)` 守卫），返回 `rowcount == 1`。状态守卫在 SQL `WHERE` 子句里，调用方漏判状态时行不会被删。与 `delete_unstarted_member`（`UNSTARTED` 守卫）并列，docstring 说明用途与调用方。
+2. `team.py` 提取 `_cleanup_member_after_deletion(member_name)` 私有方法（`team.py:3028-3049`，workspace/cache 清理）：原 `delete_unstarted_member` 的清理逻辑抽出，`delete_unstarted_member`（UNSTARTED 回滚）和新增的 `delete_member`（已退场状态删行）共用。
+3. `team.py` 新增 `delete_member(member_name)` backend 方法（`team.py:3013-3026`）：删行前先重置该成员名下非终态任务（`PLANNING` / `IN_PROGRESS` / `IN_REVIEW` → `PENDING` + 清 assignee），避免删行 + 同名重建后新成员静默继承旧化身的在途任务；随后调 DAO `delete_member_row`（已退场状态守卫）+ `_cleanup_member_after_deletion`。
+4. `team.py` 改 `spawn_member` 入口（`team.py:977-1000`）：判据扩为 `MEMBER_DEPARTED_STATUSES`（`SHUTDOWN` / `SHUTDOWN_REQUESTED`），覆盖两阶段关停尚未落终态的窄窗口。`delete_member` 调用推迟到所有参数校验（isolation / worktree / team_exists）通过后、`create_member` 之前——校验失败时历史行不丢。检查 `delete_member` 返回值（并发同名重建时对手已删行则显式报错重试）。`create_member` 失败时报"旧行已删、新行未建"的显式错误。其他状态（`READY` / `BUSY` / `UNSTARTED` 等）仍按原逻辑拒绝。
 
 拒绝的备选：
 
 - **让 `shutdown_member(force=True)` 走真删除**：force 路径同时承担"立即 teardown runtime"和"真删 DB 行"两件事，语义变重；且需全量梳理 force 调用方影响面。本次保持 `shutdown_member` 语义不变，把"真删"收敛在 `spawn_member` 入口。
 - **让 `spawn_member` 对 `SHUTDOWN` 状态成员允许"重置复活"**：直接违反 B_10 的核心决策（禁复活），需更大幅度的设计变更，影响冷恢复路径、任务锁阈值、收件人阈值等多处 spec。
-- **cascade 清理 task/message 悬空引用**：`SHUTDOWN` 成员已退场，task.assignee / message.to_member_name / from_member_name 是普通字符串列（无 FK 约束），查询层靠 `member_exists` / status 过滤容错，与 `SHUTDOWN` 行保留时行为一致。主动 cascade 清理增加复杂度且不解决用户可见问题，留待后续按需补充。
+- **cascade 清理 task/message 悬空引用**（已调整为部分实现）：`SHUTDOWN` 成员已退场，task.assignee / message.to_member_name / from_member_name 是普通字符串列（无 FK 约束）。原方案完全不清理，但同名重建后新成员会静默继承旧化身的非终态任务（IN_PROGRESS / PLANNING / IN_REVIEW）——既不上报为滞留任务，又因"每成员至多一个活跃任务"约束挡住新成员认领新任务。本次在 `delete_member` 删行前重置这些任务回 `PENDING` + 清 assignee；终态任务（COMPLETED / CANCELLED）的 assignee 保留为历史记录，PENDING+assignee 任务（scheduled 模式的"已分配未开工"）保留不动（新成员可正常开工）。message 的 `to_member_name` / `from_member_name` 仍不清理——靠查询层 `member_exists` / status 过滤容错，与 `SHUTDOWN` 行保留时行为一致。
 
 ## 回归证据与适用范围
 
@@ -70,6 +70,7 @@ design_note: 功能缺失修复，无独立设计文档；行为依据 B_10（SH
 
 ## 遗留与后续
 
-- task/message 悬空引用未主动清理：靠查询层 `member_exists` / status 过滤容错，与 `SHUTDOWN` 行保留时行为一致。如需更干净的 cascade 清理，后续可在 `delete_member` 中补充 task assignee 释放逻辑。
+- message 的 `to_member_name` / `from_member_name` 悬空引用未主动清理：靠查询层 `member_exists` / status 过滤容错，与 `SHUTDOWN` 行保留时行为一致。如需更干净的 cascade 清理，后续可在 `delete_member` 中补充 message 释放逻辑。
 - jiuwenswarm 仓配套修复：`_db_member_roles`（`enterprise/team/membership.py`）过滤 `SHUTDOWN` 成员，修复 `_spawn_seat` 短路逻辑导致 web 端 HITT 加入路径绕过 agent-core 改动的问题（见 jiuwenswarm 仓 commit）。
+- 排查发现 `task_dao.py:1706` `delete_task` 无状态守卫（当前仓库内无调用方），属潜在风险，后续按需补充终态守卫。
 - 其余无遗留。

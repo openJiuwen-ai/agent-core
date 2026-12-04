@@ -1687,6 +1687,8 @@ async def test_shutdown_member_passive_with_active_task_refused(built_team, db):
     # force bypasses the guard (leader's explicit recourse)
     forced = await built_team.shutdown_member("pm-1", force=True)
     assert forced.ok
+    member = await db.member.get_member("pm-1", "hitt_team")
+    assert member.status == MemberStatus.SHUTDOWN.value
 
 
 @pytest.mark.asyncio

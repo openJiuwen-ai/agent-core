@@ -437,23 +437,26 @@ class MemberDao:
             return result.rowcount == 1
 
     async def delete_member_row(self, member_name: str, team_name: str) -> bool:
-        """Delete a member row regardless of its status.
+        """Delete a member row that has already departed.
 
-        Unlike :meth:`delete_unstarted_member`, this removes a row in any
-        status. Used by :meth:`TeamBackend.spawn_member` to clear a
-        ``SHUTDOWN`` row so the same member name can be re-created cleanly
-        (issue #2504). Callers must ensure the member is already in a
-        departed state (``SHUTDOWN`` / ``SHUTDOWN_REQUESTED``) — a live
-        member's task / message references would be orphaned.
+        Unlike :meth:`delete_unstarted_member` (which guards on
+        ``UNSTARTED``), this guards on :data:`MEMBER_DEPARTED_STATUSES`
+        (``SHUTDOWN`` / ``SHUTDOWN_REQUESTED``). Used by
+        :meth:`TeamBackend.spawn_member` to clear a departed row so the
+        same member name can be re-created cleanly (issue #2504). The
+        status guard is in the ``WHERE`` clause so a live member's task /
+        message references cannot be orphaned by a caller that forgot to
+        check — the row simply stays put and the method returns ``False``.
 
-        Returns ``True`` when a row was deleted, ``False`` when the member
-        did not exist.
+        Returns ``True`` when a departed row was deleted, ``False`` when
+        the member did not exist or was not yet in a departed state.
         """
         async with self._sessions.write() as session:
             result = await session.execute(
                 delete(TeamMember).where(
                     TeamMember.member_name == member_name,
                     TeamMember.team_name == team_name,
+                    TeamMember.status.in_(_DEPARTED_STATUS_VALUES),
                 )
             )
             await session.commit()
