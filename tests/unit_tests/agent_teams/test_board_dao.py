@@ -148,6 +148,41 @@ def test_fsync_io_error_is_logged_and_propagated(tmp_path: Path, monkeypatch: py
     assert dao.message_count() == 0
 
 
+def test_failed_fsync_rolls_back_append_so_retry_keeps_its_seq(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    jsonl = tmp_path / "fsync_retry.jsonl"
+    dao = BoardDao("team-fsync-retry", jsonl_path=jsonl)
+    dao.post_sync("leader", "first")
+    size_before = jsonl.stat().st_size
+
+    real_fsync = os.fsync
+    calls = {"n": 0}
+
+    def _fail_once(fd: int) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError(errno.EIO, "simulated disk I/O error")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", _fail_once)
+    with pytest.raises(OSError):
+        dao.post_sync("leader", "lost write")
+    # The bytes of the failed append must not stay in the file.
+    assert jsonl.stat().st_size == size_before
+
+    retried = dao.post_sync("leader", "retried write")
+    assert retried.seq == 2
+
+    reloaded = BoardDao("team-fsync-retry", jsonl_path=jsonl)
+    assert reloaded.corrupt_lines_skipped == 0
+    assert [(m.seq, m.content) for m in reloaded.read_board(since=0, limit=10)] == [
+        (1, "first"),
+        (2, "retried write"),
+    ]
+
+
 def test_budget_cap_and_content_truncation() -> None:
     dao = BoardDao("team-cap", max_messages=2, max_content_chars=24)
     m1 = dao.post_sync("a", "x" * 100, mentions=["*", "verifier", "verifier"])
