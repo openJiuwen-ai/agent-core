@@ -14,6 +14,7 @@ import pytest
 from openjiuwen.core.foundation.llm import Model, ModelClientConfig, ModelRequestConfig
 from openjiuwen.core.foundation.llm.model_clients.base_model_client import BaseModelClient
 from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client import DEFAULT_OPENAI_ACCOUNT_BASE_URL
+from openjiuwen.core.foundation.llm.utils.responses_items import reply_items_summary
 from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
 from openjiuwen.core.foundation.llm.utils.responses_utils import (
     ResponsesStreamInterruptedError,
@@ -300,3 +301,14 @@ def test_chat_sends_a_plain_dict_history_without_what_agent_core_stored_on_a_rep
 
     assert sent == [question, {"role": "assistant", "content": "Hi", "metadata": {"transient": True}}]
     assert reply == before
+
+
+@pytest.mark.parametrize(("saved", "summary"), [
+    pytest.param({**_saved(_REASONING)["responses_items"], "version": 2}, {"version": 2, "count": 1},
+                 id="later_version"),
+    pytest.param("gAAAA-sealed", {"version": None, "count": 0}, id="damaged"),
+])
+def test_traces_show_only_the_version_and_count_of_a_value_they_do_not_know(saved, summary):
+    metadata = {"responses_items": saved, "transient": True}
+
+    assert reply_items_summary(metadata) == {"responses_items": summary, "transient": True}

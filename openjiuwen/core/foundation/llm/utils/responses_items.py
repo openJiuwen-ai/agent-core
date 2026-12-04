@@ -24,7 +24,8 @@ and ``phase``: its text is the message's ``content``. A function-call item keeps
 ``ToolCall``. The value is plain JSON, so it survives every message store.
 
 Stores keep the items whole. A Chat request and the logs leave them out
-(:func:`without_reply_items`).
+(:func:`without_reply_items`); exported traces show their count and types
+(:func:`reply_items_summary`).
 """
 
 from __future__ import annotations
@@ -80,6 +81,26 @@ def without_reply_items(messages: Any) -> Any:
         kept = [_without_items(message) for message in messages]
         return messages if all(new is old for new, old in zip(kept, messages)) else kept
     return _without_items(messages)
+
+
+def reply_items_summary(metadata: Any) -> Any:
+    """``metadata`` with its saved reply items cut down to their count and types, for traces.
+
+    Any other value under the key (another version, or a damaged store) is cut down to its
+    ``version`` and the length of its ``items`` list (0 without one). Metadata without the key
+    comes back as it is.
+    """
+    if not isinstance(metadata, Mapping) or RESPONSES_ITEMS_KEY not in metadata:
+        return metadata
+    saved = metadata[RESPONSES_ITEMS_KEY]
+    version = saved.get("version") if isinstance(saved, Mapping) else None
+    items = saved.get("items") if isinstance(saved, Mapping) else None
+    count = len(items) if isinstance(items, list) else 0
+    if version == RESPONSES_ITEMS_VERSION and isinstance(items, list):
+        summary = {"count": count, "types": [item.get("type") for item in items if isinstance(item, Mapping)]}
+    else:
+        summary = {"version": version, "count": count}
+    return {**metadata, RESPONSES_ITEMS_KEY: summary}
 
 
 def _without_items(message: Any) -> Any:
