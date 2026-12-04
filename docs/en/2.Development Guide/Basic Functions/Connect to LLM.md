@@ -109,6 +109,7 @@ model = Model(
 > - `ModelClientConfig` validation only requires `api_key` for providers other than `OpenAIAccount`. However, `api_base` is required for every built-in provider, including `OpenAIAccount` — it is never auto-filled, and omitting it raises an error as soon as `ModelClientConfig` is constructed.
 > - The address used above matches the built-in default used by `OpenAIAccountAuthManager` / `OpenAIAccountModelCatalog`. The `OPENJIUWEN_OPENAI_ACCOUNT_BASE_URL` environment variable only affects the default `base_url` for those two classes when it isn't passed explicitly — it does not substitute for the required `ModelClientConfig.api_base` field.
 > - Use `OpenAIAccountModelCatalog.list_model_ids()` to fetch the models currently available to the account; if the live endpoint is unreachable, it falls back to the local cache and then to the built-in model list.
+> - When an agent (`ReActAgent`, and `DeepAgent` through it) runs on this provider, each model call of its agent loop carries the session's cache identity as the `session_id` header (the session id; in an agent team, each member's own id), so the backend can reuse its prompt cache from one turn to the next. An id that can't be sent as it is (non-ASCII or control characters, or more than 256 characters) is sent as a hash of it. With an API key in Responses mode (`api_mode="responses"`), the header goes only to OpenAI's own API hosts such as `api.openai.com`.
 
 ### Configure Custom Headers
 
