@@ -10,6 +10,7 @@ from typing import Callable, Self, Union, Optional, Dict, Any
 
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.logging import workflow_logger as logger
 from openjiuwen.core.common.utils.dict_utils import flatten_dict
 from openjiuwen.core.graph.pregel import PregelConfig, GraphInterrupt
 from openjiuwen.core.graph.pregel.config import InnerPregelConfig
@@ -140,8 +141,16 @@ async def execute_single_component(
         result = result if result else {}
         try:
             await workflow_session.checkpointer().post_workflow_execute(workflow_session, result, exception=exception)
-        except Exception:
-            pass
+        except GraphInterrupt:
+            # The checkpointer re-raises the interrupt after saving the checkpoint;
+            # this is expected control flow for HITL, not a failure. Keep the
+            # return value from the try block intact.
+            logger.debug("post_workflow_execute re-raised GraphInterrupt after checkpoint save")
+        except Exception as exc:
+            logger.warning(
+                "post_workflow_execute failed; checkpoint state may be inconsistent",
+                exc_info=exc,
+            )
     return result.get(component_id)
 
 
