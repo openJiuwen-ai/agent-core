@@ -2578,3 +2578,66 @@ async def test_nested_branch_barrier_cnf_merge():
 
     result = await flow.invoke({"route": "inner", "val": 1}, create_workflow_session())
     assert result.result == {"count": 1}
+
+
+async def test_single_component_checkpoint_failure_logs_warning(monkeypatch):
+    """post_workflow_execute 失败时应记录 warning，且不改变本次返回结果。"""
+    from unittest.mock import MagicMock
+
+    from openjiuwen.core.session import WorkflowSession
+    from openjiuwen.core.workflow import _workflow as workflow_module
+
+    class OkComponent(WorkflowComponent):
+        async def invoke(self, inputs: Input, session: Session, context: ModelContext):
+            return {"result": "ok"}
+
+    class FailingCheckpointer:
+        async def pre_workflow_execute(self, session, inputs):
+            return None
+
+        async def post_workflow_execute(self, session, result, exception):
+            raise RuntimeError("checkpoint write failed")
+
+    monkeypatch.setattr(WorkflowSession, "checkpointer", lambda self: FailingCheckpointer())
+    mock_logger = MagicMock()
+    monkeypatch.setattr(workflow_module, "logger", mock_logger)
+
+    result = await execute_single_component(
+        component_id="checkpoint_failure_component",
+        session=create_workflow_session(session_id="checkpoint-failure"),
+        executor=OkComponent(),
+        inputs={"a": "input"},
+        inputs_schema={"a": "${a}"},
+    )
+
+    assert result == {"result": "ok"}
+    mock_logger.warning.assert_called_once()
+    _, kwargs = mock_logger.warning.call_args
+    assert kwargs.get("exc_info") is not None
+
+
+async def test_single_component_hitl_interrupt_not_logged_as_failure(monkeypatch):
+    """checkpointer 保存后 re-raise 的 GraphInterrupt 属正常控制流，不应记 warning。"""
+    from unittest.mock import MagicMock
+
+    from openjiuwen.core.workflow import _workflow as workflow_module
+
+    class InterruptingComponent(WorkflowComponent):
+        async def invoke(self, inputs: Input, session: Session, context: ModelContext):
+            result = await session.interact("please input:")
+            return {"result": result}
+
+    mock_logger = MagicMock()
+    monkeypatch.setattr(workflow_module, "logger", mock_logger)
+
+    result = await execute_single_component(
+        component_id="hitl_component",
+        session=create_workflow_session(session_id="hitl-interrupt"),
+        executor=InterruptingComponent(),
+        inputs={"a": "input"},
+        inputs_schema={"a": "${a}"},
+    )
+
+    assert result.payload is not None
+    assert result.payload.value is not None
+    mock_logger.warning.assert_not_called()
