@@ -153,6 +153,48 @@ def _inline_member_schema(
     return schema
 
 
+def _verification_off_error(passed: list[str]) -> str:
+    """Rejection for verify-gate arguments when the team's verification is off."""
+    return (
+        f"Cannot use {', '.join(passed)}: task verification is switched off for this team, "
+        "so tasks carry no reviewers and complete without review. Write the acceptance "
+        "criteria into the task content and check the result yourself."
+    )
+
+
+def _scheduled_review_properties(t: Translator) -> dict[str, Any]:
+    """The verify-gate properties of a scheduled task node.
+
+    ``reviewer`` is a list of structured objects; the model passes ``type``
+    (+ ``instruction``) and ``reviewer_id`` is numbered per type in code
+    (verifier_1, inspector_1, ...) when omitted.
+    """
+    return {
+        "reviewer": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "type": {
+                        "type": "string",
+                        "enum": ["verifier", "inspector", "challenger"],
+                        "description": t("create_task", "task.reviewer_type"),
+                    },
+                    "reviewer_id": {"type": "string", "description": t("create_task", "task.reviewer_id")},
+                    "instruction": {"type": "string", "description": t("create_task", "task.reviewer_instruction")},
+                },
+                "required": ["type"],
+            },
+            "description": t("create_task", "task.reviewer"),
+        },
+        "max_review_rounds": {
+            "type": "integer",
+            "minimum": 1,
+            "description": t("create_task", "task.max_review_rounds"),
+        },
+    }
+
+
 def _scheduled_task_node_schema(
     t: Translator,
     *,
@@ -160,6 +202,7 @@ def _scheduled_task_node_schema(
     member_model_description: str | None = None,
     expert_enabled: bool = False,
     external_cli_properties: dict[str, Any] | None = None,
+    review_enabled: bool = True,
 ) -> dict:
     """Build the scheduled create_task node schema.
 
@@ -167,38 +210,14 @@ def _scheduled_task_node_schema(
     exactly one per task, enforced in ``invoke`` (JSON schema has no clean
     "one of two keys" without ``anyOf``, which the team schemas avoid). The
     ``member`` property is gated like ``spawn_teammate`` itself: a predefined
-    roster cannot grow, so the property and its prose both disappear.
+    roster cannot grow, so the property and its prose both disappear. The
+    verify-gate properties (``reviewer`` / ``max_review_rounds``) follow the
+    team's task-verification flag the same way.
     """
     properties = _base_task_node_properties(t)
-    properties.update(
-        {
-            "assignee": {"type": "string", "description": t("create_task_scheduled", "task.assignee")},
-            # reviewer 结构化对象数组。model 只传 type + description，
-            # reviewer_id 由代码按类型自动编号（verifier_1, inspector_1 等）。
-            "reviewer": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "type": {
-                            "type": "string",
-                            "enum": ["verifier", "inspector", "challenger"],
-                            "description": t("create_task", "task.reviewer_type"),
-                        },
-                        "reviewer_id": {"type": "string", "description": t("create_task", "task.reviewer_id")},
-                        "instruction": {"type": "string", "description": t("create_task", "task.reviewer_instruction")},
-                    },
-                    "required": ["type"],
-                },
-                "description": t("create_task", "task.reviewer"),
-            },
-            "max_review_rounds": {
-                "type": "integer",
-                "minimum": 1,
-                "description": t("create_task", "task.max_review_rounds"),
-            },
-        }
-    )
+    properties["assignee"] = {"type": "string", "description": t("create_task_scheduled", "task.assignee")}
+    if review_enabled:
+        properties.update(_scheduled_review_properties(t))
     if inline_member_enabled:
         properties["member"] = {
             **_inline_member_schema(
@@ -856,6 +875,10 @@ class ScheduledTaskCreateTool(TeamTool):
     #: ``spawn_teammate``'s fork slot: the model never reads about an
     #: argument it has no way to pass.
     _INLINE_MEMBER_SLOT = frozenset({"create_task_inline_member"})
+    #: Verify-gate properties and the description slot documenting them, gated
+    #: together on the team's task-verification flag.
+    _REVIEW_PARAMS = ("reviewer", "max_review_rounds")
+    _REVIEW_SLOT = frozenset({"create_task_review_fields"})
 
     def __init__(
         self,
@@ -866,19 +889,24 @@ class ScheduledTaskCreateTool(TeamTool):
         model_config_allocator: "Callable[[str | None], Allocation | None] | None" = None,
         expert_resolver: "ExpertTemplateResolver | None" = None,
     ):
+        # The verify gate follows the team's task-verification flag: with it
+        # off, reviewers are dropped on write, so neither the properties nor
+        # the prose about them reach the model.
+        review_enabled = agent_team.task_verification_enabled()
+        omit = (frozenset() if inline_member_enabled else self._INLINE_MEMBER_SLOT) | (
+            frozenset() if review_enabled else self._REVIEW_SLOT
+        )
         super().__init__(
             ToolCard(
                 id="team.create_task",
                 name="create_task",
-                description=t(
-                    "create_task_scheduled",
-                    omit=None if inline_member_enabled else self._INLINE_MEMBER_SLOT,
-                ),
+                description=t("create_task_scheduled", omit=omit or None),
             )
         )
         self.agent_team = agent_team
         self.task_manager = agent_team.task_manager
         self._inline_member_enabled = inline_member_enabled
+        self._review_enabled = review_enabled
         self._allocate_model_config = model_config_allocator
         # Same gate as spawn_expert: inline members may name an expert only
         # when the host injected an expert catalog.
@@ -904,6 +932,7 @@ class ScheduledTaskCreateTool(TeamTool):
                         member_model_description=model_name_description(agent_team, t),
                         expert_enabled=self._expert_resolver is not None,
                         external_cli_properties=external_cli_properties,
+                        review_enabled=review_enabled,
                     ),
                     "description": t("create_task", "tasks"),
                 },
@@ -931,6 +960,15 @@ class ScheduledTaskCreateTool(TeamTool):
         tasks = inputs.get("tasks", [])
         if not tasks:
             return ToolOutput(success=False, error="'tasks' is required")
+
+        # Second-layer enforcement of the verify-gate gate for MCP clients,
+        # which call ``invoke`` without validating against ``input_params``.
+        if not self._review_enabled:
+            passed = sorted(
+                {key for spec in tasks if isinstance(spec, dict) for key in self._REVIEW_PARAMS if spec.get(key) is not None}
+            )
+            if passed:
+                return ToolOutput(success=False, error=_verification_off_error(passed))
 
         error = _validate_task_batch(tasks)
         if error:
@@ -1391,12 +1429,16 @@ class ViewTaskToolV2(TeamTool):
         *,
         desc_key: str = "view_task",
         language: str | None = None,
+        review_enabled: bool = True,
     ):
+        # ``in_review`` lists the tasks a reviewer has to rule on; with the
+        # team's task verification off no task ever gets there, so the action
+        # and the prose about it are dropped together.
         super().__init__(
             ToolCard(
                 id="team.view_task",
                 name="view_task",
-                description=t(desc_key),
+                description=t(desc_key, omit=None if review_enabled else frozenset({"view_task_in_review"})),
             )
         )
         self.task_manager = task_manager
@@ -1409,13 +1451,13 @@ class ViewTaskToolV2(TeamTool):
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["get", "note", "list", "claimable", "in_review"],
-                    "description": t("view_task", "action"),
+                    "enum": ["get", "note", "list", "claimable", *(["in_review"] if review_enabled else [])],
+                    "description": t("view_task", "action" if review_enabled else "action_unreviewed"),
                 },
                 "task_id": {"type": "string", "description": t("view_task", "task_id")},
                 "status": {
                     "type": "string",
-                    "description": t("view_task", "status"),
+                    "description": t("view_task", "status" if review_enabled else "status_unreviewed"),
                 },
             },
             "required": [],
@@ -1573,7 +1615,9 @@ class UpdateTaskTool(TeamTool):
     signal. The gate is not cosmetic — that mode has no scheduling runtime to
     summon reviewers (``TeamScheduler`` is built only for a scheduled-dispatch
     leader), so a task pushed into ``IN_REVIEW`` there would stall forever and
-    hold its assignee's only active-task slot.
+    hold its assignee's only active-task slot. Under scheduled dispatch the
+    same unit also follows the team's task-verification flag: switched off,
+    reviewers are dropped on write, so the model is told nothing about them.
     """
 
     #: Verify-gate properties and the description slot documenting them.
@@ -1589,10 +1633,14 @@ class UpdateTaskTool(TeamTool):
             agent_team: Backend the tool mutates tasks through.
             t: Locale-bound translator.
             dispatch_mode: How tasks reach members. ``"scheduled"`` wires the
-                verify-gate properties and their description section;
+                verify-gate properties and their description section (unless
+                the team's task verification is off);
                 ``"autonomous"`` drops both as one unit.
         """
-        review_enabled = dispatch_mode == "scheduled"
+        # The gate needs both: a scheduling runtime to summon reviewers, and
+        # the team's task-verification flag (F_62) not switched off.
+        review_enabled = dispatch_mode == "scheduled" and agent_team.task_verification_enabled()
+        self._scheduled = dispatch_mode == "scheduled"
         super().__init__(
             ToolCard(
                 id="team.update_task",
@@ -1687,6 +1735,8 @@ class UpdateTaskTool(TeamTool):
         # and it would go on waiting for a verdict that is never coming.
         if not self._review_enabled:
             passed = [key for key in self._REVIEW_PARAMS if inputs.get(key) is not None]
+            if passed and self._scheduled:
+                return ToolOutput(success=False, error=_verification_off_error(passed))
             if passed:
                 return ToolOutput(
                     success=False,
@@ -1947,8 +1997,8 @@ class UpdateTaskTool(TeamTool):
         if not task.assignee or task.status in TASK_TERMINAL_STATUSES or task.status == TaskStatus.IN_REVIEW.value:
             return None
         if task.status in TASK_WORKING_STATUSES:
-            return "pushed" if self._review_enabled else "notified"
-        if self._review_enabled and task.status == TaskStatus.BLOCKED.value and task.resume_pending:
+            return "pushed" if self._scheduled else "notified"
+        if self._scheduled and task.status == TaskStatus.BLOCKED.value and task.resume_pending:
             return "review_requested"
         return "on_start"
 

@@ -1,0 +1,1 @@
+- 被指派为验证者（reviewer）时同理：可以用 `view_task(action=in_review)` 把待验证的任务读给控制者看，但 `verify_task` 的裁决结论必须来自控制者，不要自己判定通过或打回。

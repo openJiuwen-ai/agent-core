@@ -181,6 +181,11 @@ class _TeamPolicyRailBase(DeepAgentRail):
         member_messaging = team_backend.member_messaging_enabled() is True if team_backend is not None else False
         # Member subtasks (F_128): the gate that grants members ``create_task``.
         member_subtasks = team_backend.member_subtasks_enabled() is True if team_backend is not None else False
+        # Task verification (F_62): the flag the tool factory reads to keep
+        # ``verify_task`` and the verify-gate parameters. A backend without the
+        # gate keeps the verify-gate prose, as before the flag existed.
+        verification_getter = getattr(team_backend, "task_verification_enabled", None)
+        task_verification = verification_getter() is True if callable(verification_getter) else True
         self._static_sections: list[PromptSection] = self._build_static_sections(
             role=role,
             member_prompt=member_prompt,
@@ -195,6 +200,7 @@ class _TeamPolicyRailBase(DeepAgentRail):
             member_subtasks=member_subtasks,
             base_prompt=base_prompt,
             hitt_enabled=hitt_enabled,
+            task_verification=task_verification,
             swarmflow_enabled=swarmflow_enabled,
             bootstrap_mode=bootstrap_mode,
             bound_group_name=bound_group_name,
@@ -218,6 +224,7 @@ class _TeamPolicyRailBase(DeepAgentRail):
                     member_subtasks=member_subtasks,
                     language=language,
                     hitt_enabled=hitt_enabled,
+                    task_verification=task_verification,
                     loader=self._loader,
                 ),
             )
@@ -539,6 +546,7 @@ class _TeamPolicyRailBase(DeepAgentRail):
         member_subtasks: bool,
         base_prompt: str | None,
         hitt_enabled: bool,
+        task_verification: bool,
         swarmflow_enabled: bool,
         bootstrap_mode: str,
         bound_group_name: str | None,
@@ -574,6 +582,7 @@ class _TeamPolicyRailBase(DeepAgentRail):
                 language=self._language,
                 hitt_enabled=hitt_enabled,
                 expose_human_agents_to_teammates=self._expose_human_agents_to_teammates,
+                task_verification=task_verification,
                 loader=self._loader,
             )
         team_logger.info(

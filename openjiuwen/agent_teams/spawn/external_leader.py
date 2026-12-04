@@ -222,6 +222,7 @@ def _leader_policy_text(spec: "TeamAgentSpec", ctx: "TeamRuntimeContext", team_b
         member_subtasks=team_backend.member_subtasks_enabled() is True,
         language=language,
         hitt_enabled=team_backend.hitt_enabled(),
+        task_verification=team_backend.task_verification_enabled(),
         loader=loader,
     )
     server = _tool_namespace(ctx)

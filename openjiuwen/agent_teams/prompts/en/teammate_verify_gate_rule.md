@@ -1,0 +1,1 @@
+- **Verify gate**: if your task has reviewers, completing it does not finish it directly — it enters `in_review` to await verification; it reaches `completed` only once a reviewer passes it, and a reviewer failure sends it back to `in_progress` for you to rework per the feedback and resubmit
