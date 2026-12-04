@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from typing import (
     TYPE_CHECKING,
@@ -18,6 +19,7 @@ from openjiuwen.agent_teams.agent.coordination.event_bus import (
     InnerEventType,
 )
 from openjiuwen.agent_teams.harness.state import HarnessState
+from openjiuwen.agent_teams.harness.team_harness import TeamHarness
 from openjiuwen.agent_teams.i18n import t
 from openjiuwen.agent_teams.schema.status import MemberStatus
 from openjiuwen.agent_teams.schema.team import TeamRole
@@ -29,6 +31,7 @@ if TYPE_CHECKING:
     from openjiuwen.agent_teams.agent.coordination.dispatcher import EventDispatcher
     from openjiuwen.agent_teams.agent.scheduling import TeamScheduler
     from openjiuwen.agent_teams.agent.team_agent import TeamAgent
+    from openjiuwen.agent_teams.harness.team_harness import _MemberApprovalCheckpoint
 
 
 class CoordinationKernel:
@@ -48,6 +51,7 @@ class CoordinationKernel:
     def __init__(self, host: "TeamAgent") -> None:
         self._host = host
         self._subscribed_topics: list[str] = []
+        self._transport_subscription: object | None = None
         self._event_bus: Optional[EventBus] = None
         self._dispatcher: Optional["EventDispatcher"] = None
         # Leader-only scheduled-dispatch decision engine (F_62). Constructed
@@ -132,9 +136,36 @@ class CoordinationKernel:
         return self._event_bus is not None and self._event_bus.is_running
 
     async def start(self, session: Any = None) -> None:
-        host = self._host
-        if self._event_bus is None:
+        event_bus = self._event_bus
+        if event_bus is None:
             return
+        bus_was_running = event_bus.is_running
+        had_transport = self._transport_subscription is not None
+        scheduler = self._scheduler
+        scheduler_was_active = scheduler is not None and scheduler.is_active
+        previous_state = self._lifecycle_state
+        try:
+            await self._start(session)
+        except (Exception, asyncio.CancelledError):
+            # Once running, Runner finalization owns pause/stop. Leave the
+            # state and resources intact so that cleanup can complete.
+            if self._lifecycle_state == "running" or self._lifecycle_state != previous_state:
+                raise
+            # activate() can be interrupted in its first scan, before start
+            # reaches running but after the scheduler becomes active.
+            if scheduler is not None and scheduler.is_active and not scheduler_was_active:
+                scheduler.deactivate()
+            if not had_transport and self._transport_subscription is not None:
+                await self.unsubscribe_transport()
+            if not bus_was_running:
+                event_bus.discard_pending_events()
+                if event_bus.is_running:
+                    await event_bus.stop()
+                    event_bus.discard_pending_events()
+            raise
+
+    async def _start(self, session: Any) -> None:
+        host = self._host
         member_name = host.member_name or "?"
         team_logger.info("[{}] coordination starting", member_name)
 
@@ -173,6 +204,7 @@ class CoordinationKernel:
                 memory_manager.bind_session_id(None)
 
         team_row_present = False
+        recovering_team = False
         if host.role == TeamRole.LEADER and infra.team_backend:
             backend = infra.team_backend
             existing = await backend.db.team.get_team(backend.team_name)
@@ -186,6 +218,7 @@ class CoordinationKernel:
                 # clean_team tool, or the operator's delete_agent_team.
                 team_row_present = True
                 await host.recover_team()
+                recovering_team = True
             elif blueprint is not None and blueprint.spec.bootstrap_mode == "framework":
                 # The symmetric branch (F_122): no row and the spec asks the
                 # framework to build the team, so it is built right here —
@@ -194,13 +227,21 @@ class CoordinationKernel:
                 # capability at its spec ceiling: there is no leader choice
                 # to honour. ``build_team`` fires ``on_team_built`` as usual,
                 # which latches the checkpoint ``db_state`` (the session is
-                # already bound above) and arms the scheduler.
+                # already bound above) and arms the scheduler. The build-time
+                # events (member_spawned for identity-only members, then
+                # team_created) are buffered instead of published — this
+                # kernel has not subscribed to its topics yet, and the bus
+                # drops subscriber-less publishes without replay. The buffer
+                # parks on the backend and is published below, after
+                # ``subscribe_transport`` — this start, or the next one when
+                # anything in between fails.
                 spec = blueprint.spec
                 await backend.build_team(
                     display_name=spec.team_display_name or t("blueprint.generic_team_display_name"),
                     desc=spec.team_desc or t("blueprint.generic_team_desc"),
                     leader_display_name=spec.leader.display_name,
                     leader_desc=spec.leader.desc,
+                    defer_event_publish=True,
                 )
                 team_row_present = True
 
@@ -247,12 +288,23 @@ class CoordinationKernel:
                     query=host.state.pending_user_query or "",
                 )
 
+        # On recovery, receive notifications before snapshotting the roster.
+        # A teammate can become READY during that read. The event bus queues
+        # its notification until dispatch starts below, after the seed.
+        if recovering_team and not self._event_bus.is_running:
+            team_name = host.team_name
+            if team_name and infra.messager and not self._subscribed_topics:
+                await self.subscribe_transport(team_name)
+
         # Re-baseline the leader's member activity view before reporting
         # READY: that first status update is what can produce this cycle's
         # team-idle edge, so it must be evaluated against the roster the
         # database actually holds. No-op for every other role.
         await host.seed_member_registry()
-        await host.update_status(MemberStatus.READY)
+        harness = resources.harness
+        approval_startup = harness.pending_approval_startup() if isinstance(harness, TeamHarness) else None
+        if approval_startup is None:
+            await host.update_status(MemberStatus.READY)
         # Re-base the idle clock before the poll timers come back. A member
         # that was already idle when the team paused keeps its idle stamp
         # while the monotonic clock runs through the entire pause window, and
@@ -265,11 +317,20 @@ class CoordinationKernel:
         if not self._event_bus.is_running:
             if self._dispatcher is None:
                 raise RuntimeError("CoordinationKernel.start() requires setup() before start()")
-            await self._event_bus.start(wake_callback=self._build_wake_callback())
+            if approval_startup is None:
+                await self._event_bus.start(wake_callback=self._build_wake_callback())
         if infra.messager:
             team_name = host.team_name
             if team_name and not self._subscribed_topics:
                 await self.subscribe_transport(team_name)
+            # Publish build-time events ``build_team`` buffered because the
+            # framework bootstrapper runs before these subscriptions exist.
+            # The buffer lives on the backend, so a mid-``start`` failure that
+            # skipped this flush is retried by the next start — recovery
+            # included. No-op for leader mode (events already published) and
+            # for an empty buffer.
+            if infra.team_backend:
+                await infra.team_backend.flush_pending_build_events()
         await self._event_bus.enqueue(InnerEventMessage(event_type=InnerEventType.REFRESH_TEAM_CONTEXT))
         # Re-arm the team-completion rising-edge guard on every start (cold
         # start / resume / recover) so each run cycle evaluates completion
@@ -283,16 +344,49 @@ class CoordinationKernel:
         if self._scheduler is not None and team_row_present:
             await self._scheduler.activate()
         self._lifecycle_state = "running"
+        if host.role == TeamRole.LEADER:
+            host.spawn_manager.arm_approval_recovery()
         # Warm / cold resume: a lifecycle pause left this member's round
         # suspended at a clean boundary. Now that the session, stream and
         # event bus are back, continue it in place instead of idling until a
         # new message arrives. Runs last, once the kernel is fully live, and
         # is a no-op when there is nothing suspended to resume.
         await self.resume_paused_round()
+        if approval_startup is not None:
+            await self._complete_approval_startup(harness, approval_startup)
         if host.role == TeamRole.LEADER:
             # Everything a consumer needs before interacting has completed
             # by this point, so publish it on the stream (no-op without one).
             host.stream_controller.emit_team_recovered()
+
+    async def _complete_approval_startup(self, harness: TeamHarness, binding: _MemberApprovalCheckpoint) -> None:
+        """Take over the restart claim only after the member can read its mailbox."""
+        member = self._host.team_member
+        claim = asyncio.create_task(member.db.member.try_transition_member_status(
+            member.member_name, member.team_name, MemberStatus.RESTARTING, MemberStatus.READY,
+        ))
+        # Confirm ownership before propagating even repeated cancellation so
+        # teardown can undo READY if the write committed during cancellation.
+        cancelled = None
+        while not claim.done():
+            try:
+                await asyncio.shield(claim)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+            except Exception:
+                break
+        try:
+            binding.ready_written = claim.result()
+        finally:
+            if cancelled is not None:
+                raise cancelled
+        if not binding.ready_written:
+            raise RuntimeError("Member approval recovery lost its restart claim")
+        await member.publish_status_changed(MemberStatus.RESTARTING, MemberStatus.READY)
+        # Transport can enqueue during startup, but it must not dispatch to
+        # the restored harness before this runtime owns the restart claim.
+        await self._event_bus.start(wake_callback=self._build_wake_callback())
+        harness.confirm_approval_startup()
 
     def _build_wake_callback(self):
         """Compose the bus wake callback: coordination first, scheduler second.
@@ -333,6 +427,14 @@ class CoordinationKernel:
         if self._lifecycle_state != "running":
             return
         host = self._host
+        if host.role == TeamRole.LEADER:
+            host.spawn_manager.disarm_approval_recovery()
+        if self._dispatcher is not None:
+            bus_was_running = self.is_running
+            await self._dispatcher.team_completion.wait_for_completion_publish()
+            # An explicit stop can cancel the publish before finishing teardown.
+            if self._lifecycle_state != "running" or (bus_was_running and not self.is_running):
+                return
         team_logger.info("[{}] coordination pausing (persistent)", host.member_name or "?")
         if self._scheduler is not None:
             self._scheduler.deactivate()
@@ -349,6 +451,7 @@ class CoordinationKernel:
         if memory_manager:
             await memory_manager.extract_after_round()
         if host.role == TeamRole.LEADER:
+            await host.spawn_manager.cancel_approval_recovery_tasks()
             paused_teammates = tuple(host.spawn_manager.spawned_handles)
             await self._mark_live_teammates(MemberStatus.PAUSED)
             await host.spawn_manager.cancel_recovery_tasks()
@@ -381,6 +484,8 @@ class CoordinationKernel:
         await self.unsubscribe_transport()
         if self._event_bus:
             await self._event_bus.stop()
+        if self._dispatcher is not None:
+            await self._dispatcher.group_message.cancel_host_notifications()
         self.close_stream()
         host.session_manager.release_session()
         # team_member status update is owned by ``TeamRuntimeManager.finalize_member``
@@ -543,11 +648,15 @@ class CoordinationKernel:
         original Team stop path.
         """
         # Idempotent: terminal state. Pause -> stop is allowed (resources
-        # still need close), running -> stop is the normal path, idle/stopped
-        # are no-ops.
-        if self._lifecycle_state in ("idle", "stopped"):
-            return
+        # still need close), running -> stop is the normal path. An interrupted
+        # approval restore can leave resources to dispose before reaching running.
         host = self._host
+        harness = host.resources.harness
+        failed_approval_startup = isinstance(harness, TeamHarness) and harness.pending_approval_startup() is not None
+        if self._lifecycle_state == "stopped" or (self._lifecycle_state == "idle" and not failed_approval_startup):
+            return
+        if host.role == TeamRole.LEADER:
+            host.spawn_manager.disarm_approval_recovery()
         team_logger.info("[{}] coordination stopping", host.member_name or "?")
         if self._scheduler is not None:
             self._scheduler.deactivate()
@@ -566,6 +675,7 @@ class CoordinationKernel:
         if memory_manager and self._lifecycle_state == "running":
             await memory_manager.extract_after_round()
         if host.role == TeamRole.LEADER:
+            await host.spawn_manager.cancel_approval_recovery_tasks()
             # Mirror of the pause path: mark every spawned teammate so the
             # persistence layer captures why the runtime went away. STOPPED
             # is a non-disbanding teardown — ``recover_team`` re-spawns from
@@ -579,6 +689,8 @@ class CoordinationKernel:
             await memory_manager.close()
         if self._event_bus is not None:
             await self._event_bus.stop()
+        if self._dispatcher is not None:
+            await self._dispatcher.group_message.cancel_host_notifications()
         self.close_stream()
         # Permanent teardown (not round-end): stop the native and drop its
         # process-global sys_operation so a stopped/discarded member does not
@@ -616,8 +728,16 @@ class CoordinationKernel:
         # per-session DB tables resolve the session through the contextvar, so
         # the whole delivery runs with it bound.
         session_id = get_session_id()
+        subscription = object()
+        self._transport_subscription = subscription
+
+        async def _enqueue_transport(event: Any) -> None:
+            if self._transport_subscription is subscription:
+                await self._event_bus.enqueue(event)
 
         async def _filter_self(event: EventMessage) -> None:
+            if self._transport_subscription is not subscription:
+                return
             token = set_session_id(session_id)
             try:
                 await _deliver(event)
@@ -649,19 +769,20 @@ class CoordinationKernel:
                     and self._scheduler.is_active
                     and str(event.event_type).startswith("task_")
                 ):
-                    await self._event_bus.enqueue(
+                    await _enqueue_transport(
                         InnerEventMessage(event_type=InnerEventType.SCHEDULER_SCAN)
                     )
                 return
-            await self._event_bus.enqueue(event)
+            await _enqueue_transport(event)
 
-        await messager.register_direct_message_handler(self._event_bus.enqueue)
+        await messager.register_direct_message_handler(_enqueue_transport)
         for topic in TeamTopic:
             topic_str = topic.build(session_id, team_name)
-            await messager.subscribe(topic_str, _filter_self)
             self._subscribed_topics.append(topic_str)
+            await messager.subscribe(topic_str, _filter_self)
 
     async def unsubscribe_transport(self) -> None:
+        self._transport_subscription = None
         host = self._host
         messager = host.infra.messager
         if not messager:

@@ -17,8 +17,8 @@ author_email: yangzequ1@huawei.com
 | 项 | 值 |
 |---|---|
 | 类型 | spec |
-| 关联模块 | `openjiuwen/harness/rails/`（70 文件，7 个子目录） |
-| 最近一次修订日期 | 2026-11-14 |
+| 关联模块 | `openjiuwen/harness/rails/` |
+| 最近一次修订日期 | 2026-12-03 |
 | 关联 feature | `F_01_ask-user-otel-events.md`、`F_02_genai-semconv-tool-spans.md`、`F_21_cua-desktop-subagent.md`、`F_22_cli-jiuwen-memory-rail-mount-and-switch.md` |
 
 ## 范围 / 边界
@@ -75,7 +75,7 @@ author_email: yangzequ1@huawei.com
    BaseSecurityRail / VerificationRail` → `85 AgentModeRail / SafetyPromptRail /
    ContextAssembleRail / Context*ProcessorRail / MultimodalContextSummarizerRail / Skill*CreateRail` →
    `80 MemoryRail / CodingMemoryRail / HeartbeatRail / Skill*EvolutionRail` →
-   `75 ExternalMemoryRail / JiuwenMemoryRail`（外接记忆 rail，在 MemoryRail(80) 之后、
+   `75 ExternalMemoryRail / JiuwenMemoryRail / JiuwenMemoryCodingRail`（外接记忆 rail，在 MemoryRail(80) 之后、
    LLMRetry(70) 之前） →
    `70 LLMRetryRail / ToolCallResilienceRail` → `60 EvolutionRail / LspRail` →
    `50 core 默认`（含 `tools/cua/rails.py` 的 Cua*Rail） → `10 TrajectoryRail / TaskCompletionRail`。
@@ -153,8 +153,10 @@ author_email: yangzequ1@huawei.com
       `after_tool_call`（带结果）；答复后的调用不再经过 `before_tool_call`。
     - 宿主可用 `pending_interrupts(state)` 列出暂停的中断，用 `match_answers(user_input, pending)`
       按处理器同一规则换算 `InteractiveInput` 并找出过期答复。
-15. **JiuwenMemoryRail 按逻辑轮次沉淀交互输入**：
-    - 以实际 `Session.get_session_id()` 隔离暂存，缺失时退到 `InvokeInputs.conversation_id`；
+15. **JiuwenMemoryRail 与 JiuwenMemoryCodingRail 共用逻辑轮次聚合**：
+    - `memory/memory_turn.py` 的 `MemoryTurnBuffer` 统一处理开始、回答收集和结束；
+      Coding 每个挂载 Agent 独立持有缓冲，并将内层 ReAct 回调归属到对应外层 Agent。
+      以实际 `Session.get_session_id()` 隔离暂存，缺失时退到 `InvokeInputs.conversation_id`；
       provider 的 `session_id=""` 仍表示跨会话共享，不作暂存键。无标识时普通轮次照常沉淀，
       中断轮次不暂存。
     - 保存用户原始请求；存在待处理中断时普通文本属于续接，追加而不覆盖原请求。
@@ -167,11 +169,27 @@ author_email: yangzequ1@huawei.com
       不等于 task 取消；本 rail 不改写宿主的交互控制语义，也不保证抽取器总能排除这些标记。
     - 用户侧聚合文本上限 16,000 字符（含截断标记）。超长原请求保留首尾；
       加入问答需腾出空间时原请求最多占剩余预算的一半，补充按完整条目保留最近内容，
-      单条放不下则跳过。缓存最多 128 个会话、每轮最多记住最近 128 个回答标识，
+      单条放不下则跳过。每个缓冲最多 128 个会话、每轮最多记住最近 128 个回答标识，
       30 分钟未活动的暂存于下一次前台调用时淘汰。后台心跳和 cron 不读写暂存；
-      熔断期间仍维护轮次，结束后清理，仅跳过提交。
-    - 暂存仅属于 rail 实例，不进入 checkpoint；`end_session()` 和 `uninit()` 清空该 rail
-      的暂存。既有超时、失败处理及 provider 接口不变，不承诺外部写入成功或重启续接。
+      Work 的熔断期间仍维护轮次，结束后清理，仅跳过提交。
+    - 暂存不进入 checkpoint；Work 的 `end_session()` 和 `uninit()` 清空其缓冲；
+      Coding 的 `uninit(agent)` 仅清空对应 Agent 的缓冲，其余使用者继续运行。
+      既有超时、失败处理及 provider 接口不变，不承诺外部写入成功或重启续接。
+
+16. **演进轨迹持有采集到的 GenAI 序列**。采集时直接持有 observability 登记的序列头，pending、窗口和快照
+    随对应记录持有该头。快照可在 observability 注册表清空后继续读取。合并、裁剪、事件链重建
+    和元数据投影保留紧凑表示。消费者可读取所需属性，`Trajectory.to_otlp()` 导出完整、自包含的
+    标准属性。采集时已失效的序列使用既有缺失占位。查找与容量契约见
+    [S_14](../agent_teams/S_14_monitor-and-observability.md) 不变量 19。
+
+17. **团队 Skill 演进按角色挂载**。团队 Leader 使用 `TeamSkillEvolutionRail`，保留团队自检，
+    在显式演进中按 Skill 的原类型准备、调用专用评审并提交。团队成员使用
+    `TeamMemberSkillEvolutionRail`，提供经验查询和被动演进。收到误派的显式请求时，
+    成员提示要求通过 `send_message` 在当轮向 Leader 回报目标和意图。
+18. **团队成员演进轨迹在分发时隔离**。有活动 Team 根 span 时，
+    `TeamMemberSkillEvolutionRail` 按 trace ID 和成员名订阅，同一匹配条件限制 span 和转换错误。
+    处理器优先读取 `agentteam.member.name`，缺失时读取 `gen_ai.agent.name`。
+    独立 Agent 订阅和 Team 全轨迹订阅仍按各自的原有路由工作。
 
 ## 接口契约
 
@@ -180,7 +198,7 @@ author_email: yangzequ1@huawei.com
 AgentModeRail, AskUserPayload, AskUserRail, BaseInterruptRail, BaseSecurityRail,
 CodingMemoryRail, ConfirmInterruptRail, ContextEvolutionRail, DeepAgentRail,
 EvolutionRail, EvolutionInterruptRail, ExternalMemoryRail, HeartbeatRail,
-JiuwenMemoryRail, ModelAnomalyDetectionRail, LspRail, McpRail, MemoryRail, MemberSkillEvolutionRail,
+JiuwenMemoryRail, JiuwenMemoryCodingRail, JiuwenTeamMemoryRail, ModelAnomalyDetectionRail, LspRail, McpRail, MemoryRail, MemberSkillEvolutionRail,
 MultimodalContextSummarizerRail, ARCHIVED_SCREEN_PLACEHOLDER,
 PermissionInterruptRail, ProgressiveToolRail, SafetyPromptRail, SecurityAllow,
 SecurityCheckContext, SecurityDecision, SecurityInterrupt, SecurityReject, SecurityRail,
@@ -262,3 +280,55 @@ class BaseSecurityRail(AgentRail):
   `request_retry` / `request_force_finish`）在 `openjiuwen/core/single_agent/rail/base.py`，
   属 core 规约管辖，不在本 spec 展开。
 - 子模块本地扩展（每一个坑的展开、加 rail 清单）见 `openjiuwen/harness/rails/AGENTS.md`。
+
+
+## Coding 文档记忆
+
+`JiuwenMemoryCodingRail(provider, *, user_id="__default__", scope_id="__default__", agent_id="jiuwenswarm", session_id="")` 从 `openjiuwen.harness.rails` 导出。
+
+- init 注册 Provider 工具和静态提示词；首次 before_invoke 初始化 Provider，普通调用 prefetch(top_k=5)，后台调用传 background=True。
+- 同一轮只召回一次；before_model_call 向对应 Agent 的 PromptAttachmentManager 写入记忆来源上下文，整体召回预算 6 秒。
+- before_invoke 保存原始请求，after_tool_call 收集有效 ask_user 回答；after_invoke 按不变量 15 聚合完整轮次，仅正常完成且问答非空、非后台时排队 sync_turn。中断只暂存，异常或取消清理；同一 Provider 的写入串行，每次最多 130 秒。
+- `attached_agents` 是当前使用者快照。每个 Agent 的工具、静态/动态提示词及缓存独立；移除工具核对 card 身份。
+- `uninit(agent)` 不阻塞事件循环；`drain()` 等待写入，`wait_closed()` 等待清理，`aclose()` 卸载全部使用者并等待关闭。Provider 只在最后使用者退出后关闭。
+- Provider 初始化失败不会回退到其他 Rail；此处不决定宿主的模式选择、项目标识或数据迁移。
+
+
+### Coding 记忆异常隔离与共享辅助入口
+
+`JiuwenMemoryCodingRail.init` 跳过没有有效名称的工具 schema；工具注册或静态提示词装配异常时，撤回该 owner 的部分注册，Agent 主流程继续运行。卸载单项工具、静态提示词或动态上下文失败，不中断其余清理及最后一个 owner 的排空写入、关闭 Provider。
+
+`JiuwenMemoryRail` 提供静态辅助入口 `resolve_user_text_for_memory`、`is_background_run`、`build_memory_context_block`、`extract_assistant_output`、`unwrap_jiuwenswarm_envelope`，供同层记忆 Rail 共享上下文解析；保留原带下划线名称兼容既有调用，解析与返回语义不变。
+
+## Team 文档记忆
+
+`JiuwenTeamMemoryRail` 从 `openjiuwen.harness.rails` 导出，沿用 Coding Rail 的身份、工具、写队列和排空机制。每位回答者持有自己的 Rail。宿主 Provider 使用 `sync_turn(..., sources=...)` 接收结构化来源。`sources[].id` 在单次提交内唯一，用于引用本次来源证据。Core 不决定成员权、项目键、落点、模型或共享 Runtime。
+
+含可信真人来源的成功回合可触发回写。宿主标记的原文和已接受的 `ask_user` 答复属于真人来源，问题正文属于 Agent 上下文。匹配卡片选项时，来源额外提供已选项说明和问题，上送的证据正文仍是用户答复。异常、取消、暂停中的回合和纯内部对话不触发人机回写。
+
+子任务验收可触发回写。验收以任务 ID、任务修订号和评审轮次去重。任务提交与成功执行回复可精确关联时一起提交，验收可等待该轮的最后回复，任务状态流转和通知照常进行。没有实质交付文本时跳过抽取。回合退出时清理活动交付记录，包括所有者解绑和来源处理异常。团队收尾不等待记忆写入。`close_in_background() -> None` 立即停止新提交并幂等托管旧 Rail，不暴露可取消的清理 Task；后台按原顺序排空已有写入，再关闭 Provider。托管任务由进程级集合持有并观察异常，单项失败或超时不阻断后续写入。需要等待时统一使用 `aclose()`，等待者取消或超时不取消同一次清理；退役 Rail 不可重新挂载。
+
+任务交接不保证抽取成功、下一轮立即可见或进程退出后恢复。运行中的事件循环和 Provider 须保留到任务结束；SDK 已受理的操作在外层超时后仍可能执行，资源实际释放遵循宿主契约。普通 Work、Coding 的关闭语义不变。
+
+## JiuwenMemoryRail 的卸载清理
+
+`uninit(agent)` 同步移除所属工具、提示词与轮次缓存，并立即将 Rail 标记为未初始化。
+有运行中事件循环时，Provider 清理由该循环的后台 Task 执行，Rail 保存任务引用，
+不得在循环线程内同步等待 Future；无运行中循环时使用 `asyncio.run()` 完成同一清理流程。
+同一挂载周期内重复卸载只调度一次清理。会话末抽取开关及卸载前的初始化状态在调度前捕获，
+先执行可选 `on_session_end`，再关闭 Provider；关闭保留 10 秒超时与异常日志。
+`await wait_closed()` 等待已调度的清理流程结束；尚未调度时直接返回，可以重复等待。
+宿主须在结束事件循环或复用 Provider 前调用它；`uninit()`/`unregister_rail()` 返回不代表
+异步清理完成。取消等待者不会取消清理任务，但宿主仍需保持循环运行并再次等待收尾。
+`init()` 在旧清理仍进行时抛出 `RuntimeError`，且不改变工具、提示词或挂载状态；
+宿主先 `await wait_closed()`，再重新挂载。同一实例不允许跨周期并发清理，单任务引用足够。
+不同 Rail 共用同一 Provider 时，由宿主保证旧 Rail 收尾后再交给新 Rail。
+
+```python
+await agent.unregister_rail(rail)
+await rail.wait_closed()
+# 此后可以结束事件循环，或重新挂载/复用 Provider。
+```
+
+这只约束 Work 的 JiuwenMemoryRail，不改变通用 Rail 接口或 Coding/Team 的关闭契约。
+宿主自身对后台写入和 Provider 的等待仍可能产生实际耗时，不能把非阻塞卸载等同于瞬时释放。

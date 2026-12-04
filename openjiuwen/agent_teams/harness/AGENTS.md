@@ -44,6 +44,26 @@ harness/
 才拼成一条 user message。拼早了 rail 就只能对着正文做字符串解析——team 侧正是靠这个整条剔除
 被后来者覆盖的任务看板。
 
+**收尾时两条队列都要交接**（[[B_20261201_1222_steer-settle-race]]，jiuwenswarm#7296）：steer 落在
+ReAct 最后一次 `has_pending_steering()` 检查之后、`_settle_round_done` 之前就再无 model call
+可投递——mailbox 已标读，无人重投。follow-up 一直由 `_drain_pending_follow_ups` 交接；steering
+侧 settle 决策链在检查 `pending_queue` 之前用 `drain_steering()` 把残留转进去（immediate 降级、
+`run_context` 保留、FIFO append），由既有 FOLLOW_UP 分支接住。三个例外：协作暂停的 settle 走
+`pause_requested` 分支提前返回，残留留给 `resume()` 的 round 照常 drain；graceful abort 由
+`_drain_follow_ups_discard` 连同 follow-up 一起丢；`_on_send` 的 PAUSING 分支一律排队不 steer——
+用户已要求停，晚到消息等 resume 之后的收尾再进 FOLLOW_UP。
+
+## Goal round
+
+`enable_goal(stop_config, ready=None)` 之后 harness 在 `start()` 里构造 `GoalManager`（状态仍独占于它，
+harness `S_11`）。收尾优先级变成 **排队输入 > goal 续跑 > task-plan 续跑 > IDLE**：goal 未完成时不进
+IDLE，而是起一轮 `run_kind=GOAL` 的 round，评估回路原样复用 `TaskCompletionRail`。`ready` 让宿主把
+goal round 压到自己的前提成立之后，`nudge_goal()` 请求 supervisor 重查（只有 IDLE 才会起轮）。
+BLOCKED 的 goal 只在一轮**外部输入**收尾时被重新打开，goal round 收尾不会——goal 不能自己解除阻塞。
+`DeepAgent` 的事件管理器只被当作 goal 队列用：round 由本 supervisor 串行，出队即清掉它的
+in-flight 记账，否则同一代 goal 永远排不进续跑。未调用 `enable_goal` 时以上路径全部不可达。
+细则见 `S_18` 的 Goal round 段与 F_20261110_1922。
+
 ## pause / abort / resume（两个正交动词）
 
 停止点一律落在 **inner ReAct iteration 边界**。`abort` 丢弃当前 round（→ IDLE，下次 `send` 起
@@ -74,6 +94,9 @@ round 在跑之前 `session.commit()` 一次，进程中途死掉也不会复用
 `active_round.turn` 作为 `openjiuwen.turn.id/number` 放进 agent span decoration，Step / LLM / tool /
 v2 event 再从 span 父链继承。外部 CLI 成员（`external/member_runtime.py`）每个 provider turn 开一个
 新 turn，经 `start_turn(turn=...)` 交给 claude/codex bridge 打到 turn span 及其子 span 上。
+
+团队开启进程内 fork 时，原生队友在 Turn 正常结束、进入空闲或切换到下一个 Turn 前保存 fork 快照。
+运行中、已暂停或等待交互的队友拒绝被 fork。中止和中断保留上一次正常结束的快照。
 
 ## 异步工具框架（`async_tools.py`）
 
@@ -152,3 +175,18 @@ pause/resume。`checkpoint.py` 使用 JSON 信封和现有 VCS context codec 保
 统一工厂 `provider="native_v2"` 惰性加载本目录的 `NativeV2HarnessProvider`，复用同一 manifest
 装配逻辑，card/checkpoint provider 均为 native_v2。`provider="native"` 仍对应 DeepAgent。
 见 [F_97](../../../.agents/agent-docs/features/agent_teams/F_97_native-harness-protocol-adapter.md)。
+
+## 成员工具环境
+
+NativeHarness 装配绑定成员 BuildContext 的 `resolve_execution_environment`，由 AbilityManager
+在每次工具调用开始时解析。team 会话设置由 `TeamDatabase.session_settings` 保存版本，
+平台可按调用读取，因此冷恢复和跨进程成员不依赖首轮请求上下文。见 `F_20261104_1721_session-execution-settings`。
+三方 harness 成员没有 AbilityManager：同一 resolver 由 `AgentConfigurator` 绑定到
+`ExternalHarnessMemberRuntime`，每次 provider `start` 时并入 `HarnessContext.env`（S_27 不变量 20）。
+
+## Team 记忆释放
+
+成员永久退出及 TeamHarness.start/run_once 替换 TERMINATED 实例时，close_team_memory
+仅调用 JiuwenTeamMemoryRail.close_in_background 交接任务，不等待抽取或 Provider 关闭。
+退役 Rail 拒绝新任务且不可复用；后台保留已有写入及 Provider，排空后交还宿主 Runtime 引用。
+暂停或普通轮次结束保留可复用的 Rail；不直接关闭其他成员正在使用的共享 Runtime。契约见 S_18、S_04。

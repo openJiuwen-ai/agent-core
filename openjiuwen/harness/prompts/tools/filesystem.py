@@ -123,10 +123,10 @@ _LEGACY_READ_FILE_PARAMS: Dict[str, Dict[str, str]] = {
 READ_FILE_PARAMS: Dict[str, Dict[str, str]] = {
     "file_path": {"cn": "要读取的文件绝对路径", "en": "The absolute path to the file to read"},
     "offset": {
-        "cn": "开始读取的行号。仅当文件太大、无法一次读取，或已知道要读取的位置时提供。",
+        "cn": "先跳过的行数，默认0表示从第1行读取。返回行号为原文件绝对行号；读完第N行后，使用offset=N继续。",
         "en": (
-            "The line number to start reading from. "
-            "Only provide if the file is too large to read at once or you already know the needed location."
+            "Number of lines to skip; defaults to 0 (read from line 1). "
+            "Returned line numbers refer to the original file. After line N, continue with offset=N."
         ),
     },
     "limit": {
@@ -252,8 +252,8 @@ def get_read_file_input_params(language: str = "cn") -> Dict[str, Any]:
         "type": "object",
         "properties": {
             "file_path": {"type": "string", "description": _desc(p, "file_path", language)},
-            "offset": {"type": "integer", "description": _desc(p, "offset", language)},
-            "limit": {"type": "integer", "description": _desc(p, "limit", language)},
+            "offset": {"type": "integer", "minimum": 0, "description": _desc(p, "offset", language)},
+            "limit": {"type": "integer", "minimum": 1, "description": _desc(p, "limit", language)},
             "pages": {"type": "string", "description": _desc(p, "pages", language)},
             "caption": {"type": "string", "description": _desc(p, "caption", language)},
         },

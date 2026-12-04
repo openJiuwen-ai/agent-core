@@ -88,6 +88,10 @@ STRINGS: dict[str, str] = {
         "键为工具名，值为权限级别：'allow'、'ask' 或 'deny'。"
         "示例：{\"bash\": \"deny\", \"write_file\": \"ask\"}"
     ),
+    "spawn_teammate.goal": (
+        "该 teammate 是否以目标模式工作：开工的任务未提交前不会停下，提交前会被评估是否真的完成。"
+        "省略即跟随团队默认（开启）；仅在该成员只做答疑、待命等无需坚持到底的工作时传 false。"
+    ),
     "spawn_teammate.fork": (
         "从已有成员继承上下文，跳过重复的文件读取和搜索。"
         "true：继承调用者当前全部上下文。"
@@ -226,6 +230,8 @@ STRINGS: dict[str, str] = {
     "view_expert_groups.member": "仅 get 使用，可选：只展开该专家团内这一个成员的详情",
     # ===== spawn_expert ========================================================
     # spawn_expert._desc lives in descs/cn/expert/spawn_expert.md
+    "spawn_expert.fork": "设为 true 时，在本地专家首次启动时注入登记时选定的上下文",
+    "spawn_expert.fork_source": "仅在 fork=true 时可填。省略或指定 Leader 时继承实时对话，指定其他成员时继承空闲原生队友最近完成的 Turn",
     "spawn_expert.expert": (
         "必填。单个专家的包名；给了 group 时是该专家团内的成员名（不能是 leader）"
     ),
@@ -426,6 +432,7 @@ STRINGS: dict[str, str] = {
     "claim_task.fields_ignored": "summary / note 仅在 status=completed 时生效，本次领取已忽略。",
     "claim_task.upstream_header": "上游交付（本任务的直接依赖）：",
     "claim_task.upstream_note_hint": "需要某个上游任务的详细完成说明时，用 `view_task(action='note', task_id=...)` 查看。",
+    "claim_task.unblocked_header": "本次完成解锁了以下任务（已可开始/认领）：",
     # ===== member_complete_task ===============================================
     # member_complete_task._desc lives in descs/cn/task/member_complete_task.md
     "member_complete_task.task_id": "要标记完成的任务 ID（必须是 leader 已经指派给你的任务）",

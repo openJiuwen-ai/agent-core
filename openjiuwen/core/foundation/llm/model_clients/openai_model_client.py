@@ -326,7 +326,9 @@ def _gateway_nested_error_message(payload: Any) -> Optional[str]:
     return None
 
 
-def _parse_gateway_stream_line(line: str) -> Optional[AssistantMessageChunk]:
+def _parse_gateway_stream_line(
+        line: str, *, model_name: str = "",
+) -> Optional[AssistantMessageChunk]:
     """Parse one SSE or JSON line from an OpenAI-compatible / affinity gateway."""
     raw = (line or "").strip()
     if not raw or raw == "data: [DONE]" or raw == "data:[DONE]":
@@ -347,8 +349,13 @@ def _parse_gateway_stream_line(line: str) -> Optional[AssistantMessageChunk]:
     if top_error and not payload.get("choices"):
         raise ValueError(top_error)
 
+    usage_metadata = BaseModelClient.parse_openai_usage_metadata(
+        payload.get("usage"), model_name=str(payload.get("model") or model_name),
+    )
     choices = payload.get("choices") or []
     if not choices:
+        if usage_metadata is not None:
+            return AssistantMessageChunk(content="", usage_metadata=usage_metadata, finish_reason="null")
         return None
     choice = choices[0] if isinstance(choices[0], dict) else {}
     delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
@@ -386,6 +393,7 @@ def _parse_gateway_stream_line(line: str) -> Optional[AssistantMessageChunk]:
         content=content or "",
         reasoning_content=reasoning_content,
         tool_calls=tool_calls or None,
+        usage_metadata=usage_metadata,
         finish_reason=finish_reason,
     )
 
@@ -435,7 +443,7 @@ class OpenAIModelClient(BaseModelClient):
             model_client_config.client_provider, "OpenAI-compatible",
         )
         self._responses_request_fallback = RequestParameterFallback(
-            model_client_config.client_provider, "OpenAI Responses",
+            model_client_config.client_provider, "OpenAI Responses", retry_without_stop=True,
         )
 
     def _use_shared_client(self) -> bool:
@@ -591,7 +599,7 @@ class OpenAIModelClient(BaseModelClient):
                             continue
                         if len(raw_samples) < 4:
                             raw_samples.append(line[:300])
-                        chunk = _parse_gateway_stream_line(line)
+                        chunk = _parse_gateway_stream_line(line, model_name=params.get("model") or "")
                         if chunk is None:
                             continue
                         parsed_chunks += 1
@@ -604,7 +612,7 @@ class OpenAIModelClient(BaseModelClient):
                     stripped = raw.strip()
                     if stripped:
                         raw_samples.append(stripped[:300])
-                    chunk = _parse_gateway_stream_line(stripped)
+                    chunk = _parse_gateway_stream_line(stripped, model_name=params.get("model") or "")
                     if chunk is not None:
                         parsed_chunks += 1
                         has_model_output = bool(
@@ -616,7 +624,7 @@ class OpenAIModelClient(BaseModelClient):
                             line = line.strip()
                             if not line:
                                 continue
-                            parsed = _parse_gateway_stream_line(line)
+                            parsed = _parse_gateway_stream_line(line, model_name=params.get("model") or "")
                             if parsed is None:
                                 continue
                             parsed_chunks += 1
@@ -1302,17 +1310,40 @@ class OpenAIModelClient(BaseModelClient):
         configured_max_tokens = max_tokens if max_tokens is not None else self.model_config.max_tokens
         final_stop = stop if stop is not None else self.model_config.stop
 
-        reasoning = kwargs.pop("reasoning", None)
+        explicit_reasoning = kwargs.pop("reasoning", UNSET_REASONING)
+        reasoning_kwargs = dict(kwargs)
+        if explicit_reasoning is not UNSET_REASONING:
+            reasoning_kwargs["reasoning"] = explicit_reasoning
         extra_body = kwargs.pop("extra_body", None)
         tool_choice = kwargs.pop("tool_choice", "auto")
         parallel_tool_calls = kwargs.pop("parallel_tool_calls", True)
         include_reasoning = kwargs.pop("include_reasoning_encrypted_content", False)
 
         request_extra = self.model_config.model_dump(
-            exclude={"model_name", "model", "temperature", "top_p", "max_tokens", "stop"},
+            exclude={
+                "model_name",
+                "model",
+                "temperature",
+                "top_p",
+                "max_tokens",
+                "stop",
+                "context_window",
+                "reasoning",
+            },
             exclude_none=True,
         )
         request_extra.update(kwargs)
+        reasoning_params: dict[str, Any] = {}
+        apply_reasoning_plan(
+            reasoning_params,
+            resolve_reasoning_plan(
+                self.model_client_config,
+                self.model_config,
+                request_model=model,
+                explicit_kwargs=reasoning_kwargs,
+            ),
+        )
+        reasoning = reasoning_params.get("reasoning")
 
         return build_request_body(
             model=final_model,
@@ -2540,7 +2571,8 @@ class OpenAIModelClient(BaseModelClient):
             input_cost, output_cost, total_cost = self._extract_cost_info(response.usage)
 
             usage_metadata = UsageMetadata(
-                model_name=self.model_config.model_name,
+                model_name=self._served_model_name(response)
+                or self.model_config.model_name,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
                 total_tokens=total_tokens,
@@ -2653,22 +2685,10 @@ class OpenAIModelClient(BaseModelClient):
         # Some OpenAI-compatible providers send a final usage-only chunk with no
         # choices. Keep that chunk so usage_metadata can propagate to the final
         # accumulated AssistantMessage.
-        usage_metadata = None
-        if hasattr(chunk, 'usage') and chunk.usage:
-            input_cost, output_cost, total_cost = self._extract_cost_info(chunk.usage)
-            usage_metadata = UsageMetadata(
-                model_name=self.model_config.model_name,
-                input_tokens=getattr(chunk.usage, 'prompt_tokens', 0) or 0,
-                output_tokens=getattr(chunk.usage, 'completion_tokens', 0) or 0,
-                total_tokens=getattr(chunk.usage, 'total_tokens', 0) or 0,
-                cache_tokens=self._extract_cache_tokens(chunk.usage),
-                **self._cache_usage_metadata(chunk.usage),
-                cache_creation_input_tokens=self._extract_cache_creation_tokens(chunk.usage),
-                reasoning_tokens=self._extract_reasoning_tokens(chunk.usage),
-                input_cost=input_cost,
-                output_cost=output_cost,
-                total_cost=total_cost,
-            )
+        usage_metadata = self.parse_openai_usage_metadata(
+            getattr(chunk, "usage", None),
+            model_name=self._served_model_name(chunk) or self.model_config.model_name,
+        )
 
         # vLLM's return_token_ids streams prompt_token_ids only on the first
         # chunk at the top level; surface it whether or not choices is empty.

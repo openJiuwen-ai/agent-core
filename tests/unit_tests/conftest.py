@@ -2,7 +2,23 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Shared fixtures; load harness dependencies only when MoA tests request them."""
 
+import pytest
 import pytest_asyncio
+
+
+@pytest.fixture(autouse=True)
+def _reset_termination_reason_carrier():
+    """Keep the module-level termination-reason carrier from leaking across tests.
+
+    The carrier lives in a ContextVar that the main thread keeps between tests,
+    so a test that records a reason outside any invoke would otherwise be read
+    by a later test's frame writer.
+    """
+    from openjiuwen.core.single_agent.rail.base import reset_termination_reason
+
+    reset_termination_reason()
+    yield
+    reset_termination_reason()
 
 
 @pytest_asyncio.fixture
@@ -28,6 +44,7 @@ async def deep_factory(tmp_path):
         mode="aggregator_on_demand",
         task_loop=False,
         skill_dir=None,
+        persist_reference_proposals=True,
     ):
         sys_operation = (
             SysOperation(SysOperationCard(id=f"moa-skill-operation-{uuid4().hex}"))
@@ -36,6 +53,7 @@ async def deep_factory(tmp_path):
         )
         reference = reference or mock_model(AssistantMessage(content=_REFERENCE_PROPOSAL))
         moa = MoAConfig(
+            persist_reference_proposals=persist_reference_proposals,
             reference_models=(reference,),
             mode=mode,
             scorer=(lambda *_: 0.5) if mode == "verifier_routed" else None,

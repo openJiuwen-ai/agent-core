@@ -17,8 +17,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import uuid
 import threading
+import uuid
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
@@ -47,14 +47,13 @@ from openjiuwen.agent_evolving.trajectory.schema import (
 )
 from openjiuwen.agent_evolving.trajectory.spans import (
     attributes_from_map,
+    attributes_to_map,
     iter_payload_spans,
     span_attributes,
     span_sort_key,
 )
 from openjiuwen.agent_evolving.trajectory.team import span_category
 from openjiuwen.agent_evolving.trajectory.windows import OnlineTrajectoryWindow
-from openjiuwen.extensions.observability import semconv as observability_semconv
-from openjiuwen.extensions.observability.span_context import get_root_span
 from openjiuwen.core.common.background_tasks import BackgroundTask
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.call_scope import LlmObservationSuppression
@@ -67,6 +66,8 @@ from openjiuwen.core.single_agent.rail.base import (
     ModelCallInputs,
     ToolCallInputs,
 )
+from openjiuwen.extensions.observability import semconv as observability_semconv
+from openjiuwen.extensions.observability.span_context import get_root_span
 from openjiuwen.harness.rails.base import DeepAgentRail
 from openjiuwen.harness.rails.evolution.contracts import EvolutionHostEventMeta
 
@@ -369,10 +370,7 @@ class EvolutionRail(DeepAgentRail):
             raise ValueError("trajectory session_id is required")
         member_id, team_id, trace_id = self._capture_route(ctx)
         scope_key = self._scope_key(session_id=session_id, member_id=member_id, team_id=team_id)
-        subscription = self._trajectory_span_processor.subscribe(
-            include_span_categories=self._subscription_categories(),
-            trace_id=trace_id,
-        )
+        subscription = self._subscribe_trajectory(ctx, session_id=session_id, trace_id=trace_id)
         capture = _InvokeCapture(
             subscription=subscription,
             scope_key=scope_key,
@@ -388,6 +386,19 @@ class EvolutionRail(DeepAgentRail):
         except Exception:
             self._unsubscribe_capture(capture)
             raise
+
+    def _subscribe_trajectory(
+        self,
+        ctx: AgentCallbackContext,
+        *,
+        session_id: str,
+        trace_id: str | None,
+    ) -> object:
+        """Subscribe using the capture route selected for this invoke."""
+        return self._trajectory_span_processor.subscribe(
+            include_span_categories=self._subscription_categories(),
+            trace_id=trace_id,
+        )
 
     async def after_model_call(self, ctx: AgentCallbackContext) -> None:
         """Drain the current subscription, enrich RL fields, then hook."""
@@ -568,7 +579,7 @@ class EvolutionRail(DeepAgentRail):
     def _with_scope_metadata(trajectory: Trajectory, metadata: Mapping[str, Any]) -> Trajectory:
         """Replace producer resource attributes with the canonical envelope."""
 
-        payload = trajectory.to_otlp()
+        payload = trajectory.copy_compact_payload()
         for resource_span in payload.get("resourceSpans") or []:
             resource = resource_span.setdefault("resource", {})
             resource["attributes"] = attributes_from_map(metadata)
@@ -757,7 +768,7 @@ class EvolutionRail(DeepAgentRail):
         if trajectory is None:
             return ()
         issues: list[Mapping[str, object]] = []
-        for span in iter_payload_spans(trajectory.to_otlp()):
+        for span in iter_payload_spans(trajectory.copy_compact_payload()):
             if span_category(span) != "tool":
                 continue
             attrs = span_attributes(span)
@@ -798,7 +809,7 @@ class EvolutionRail(DeepAgentRail):
                 increment is not None
                 and any(
                     span_category(span) == required_category
-                    for span in iter_payload_spans(increment.to_otlp())
+                    for span in iter_payload_spans(increment.copy_compact_payload())
                 )
             )
             if not has_required:
@@ -833,7 +844,7 @@ class EvolutionRail(DeepAgentRail):
         _, prompt_ids, completion_ids, logprobs = _split_response_token_fields(response)
         if prompt_ids is None and completion_ids is None and logprobs is None:
             return trajectory
-        payload = trajectory.to_otlp()
+        payload = trajectory.copy_compact_payload()
         target: dict[str, Any] | None = None
         # ``iter_spans`` intentionally returns detached projections.  Locate
         # the mutable copy in the private payload tree instead, then wrap the
@@ -849,14 +860,14 @@ class EvolutionRail(DeepAgentRail):
                         target = span
         if target is None:
             return trajectory
-        attrs = span_attributes(target)
+        attrs = attributes_to_map(target.get("attributes"), preserve_sequences=True)
         if prompt_ids is not None:
             attrs[RL_PROMPT_TOKEN_IDS] = deepcopy(prompt_ids)
         if completion_ids is not None:
             attrs[RL_COMPLETION_TOKEN_IDS] = deepcopy(completion_ids)
         if logprobs is not None:
             attrs[RL_LOGPROBS] = deepcopy(logprobs)
-        target["attributes"] = attributes_from_map(attrs)
+        target["attributes"] = attributes_from_map(attrs, preserve_sequences=True)
         return Trajectory.from_otlp(payload)
 
     async def _trigger_evolution(

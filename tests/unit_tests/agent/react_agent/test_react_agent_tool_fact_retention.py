@@ -48,13 +48,15 @@ def test_retain_keeps_the_group_and_adds_results_from_the_journal_in_call_order(
     messages = [UserMessage(content="upload both"), group, in_context, stray]
     journal = {"c": journaled, "x": ToolMessage(content="?", tool_call_id="x")}
     kept = ReActAgent._retain_cancelled_turn_messages(messages, journal)
-    assert kept == [messages[0], group, in_context, journaled], "b stays without a result; the stray result is dropped"
+    assert kept == [messages[0], group, in_context, journaled, AssistantMessage(content=MARKER)]
 
 
 def test_retain_keeps_an_incomplete_group_that_cleanup_would_drop():
     group = AssistantMessage(content="", tool_calls=[_call("a")])
     messages = [UserMessage(content="upload"), group]
-    assert ReActAgent._retain_cancelled_turn_messages(messages, {}) == messages
+    assert ReActAgent._retain_cancelled_turn_messages(messages, {}) == [
+        *messages, AssistantMessage(content=MARKER),
+    ]
     dropped = ReActAgent._sanitize_cancelled_turn_messages(messages)
     assert [type(message) for message in dropped] == [UserMessage, AssistantMessage] and not dropped[1].tool_calls
 
@@ -83,7 +85,10 @@ async def test_abort_cleanup_uses_the_switch_and_always_drops_the_journal(retain
     await agent._cleanup_context_after_abort(_session(), marker=MARKER)
     kept = context.set_messages.call_args.args[0]
     if retain:
-        assert kept == [UserMessage(content="upload"), group, ToolMessage(content="a done", tool_call_id="a")]
+        assert kept == [
+            UserMessage(content="upload"), group, ToolMessage(content="a done", tool_call_id="a"),
+            AssistantMessage(content=MARKER),
+        ]
     else:
         assert all(not getattr(message, "tool_calls", None) for message in kept), "personal cleanup is unchanged"
     assert "session-1" not in agent._tool_fact_journals

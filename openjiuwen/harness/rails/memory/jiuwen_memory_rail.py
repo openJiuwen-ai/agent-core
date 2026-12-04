@@ -13,8 +13,8 @@ provider 由宿主注入——典型为 agent-memory 适配包的
 ``agent-memory:jiuwen_memory_adapter/jiuwenswarm/jiuwen_memory_rail_design.md`` §6.1.2）：
 
 1. **``on_session_end`` 接线**：基线从不调用 ``provider.on_session_end``（ABC 方法成
-   死代码）。本 rail 在 ``uninit`` 撤销前（``session_end_extract=True`` 时）触发批量
-   EXTRACT，并暴露 ``end_session()`` 供宿主在会话正常关闭时显式调用。缺省
+   死代码）。本 rail 在 ``uninit`` 时（``session_end_extract=True`` 时）调度批量
+   EXTRACT，运行中事件循环内不阻塞等待清理；并暴露 ``end_session()`` 供宿主在会话正常关闭时显式调用。缺省
    ``False``：``sync_turn`` 已用 ``infer=true`` 同步抽取，会话末再跑一次批量 EXTRACT
    是重复的 LLM 开销；仅当 sync 改为原文存储（infer=false）时才需要打开。
 2. **可用性预检**：``init`` 时调 ``provider.is_available()``，不可用则 warning 一条
@@ -38,19 +38,12 @@ import asyncio
 import json
 import os
 import time
-from dataclasses import dataclass, field
 from typing import Dict, Optional
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.tool.base import ToolCard
 from openjiuwen.core.foundation.tool.function.function import LocalFunction
 from openjiuwen.core.memory.external.provider import MemoryProvider
-from openjiuwen.core.session import InteractiveInput
-from openjiuwen.core.single_agent.interrupt.response import InterruptKind
-from openjiuwen.core.single_agent.interrupt.state import (
-    INTERRUPTION_KEY,
-    RESUME_INTERRUPT_ANSWERS_KEY,
-)
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, RunKind
 from openjiuwen.harness.prompts.prompt_attachment_manager import (
     PromptAttachmentKind,
@@ -60,6 +53,7 @@ from openjiuwen.harness.prompts.sections.external_memory import (
     build_external_memory_section,
 )
 from openjiuwen.harness.rails.base import DeepAgentRail
+from openjiuwen.harness.rails.memory.memory_turn import MemoryTurnBuffer
 
 EXTERNAL_MEMORY_PREFETCH_SECTION = "external_memory_prefetch"
 
@@ -69,53 +63,6 @@ _SYNC_BREAKER_COOLDOWN = 120.0
 # infer=true 抽取里的多轮 LLM 调用留余量；只兜 SDK 无 asyncio 超时的整体路径。
 # 超时即 cancel（不 shield），对齐 F02-jiuwenswarm-rail-sync-turn-timeout.md。
 _SYNC_TURN_TIMEOUT = 130.0
-
-_TURN_MAX_CHARS = 16_000
-_TURN_MAX_SESSIONS = 128
-_TURN_TTL = 1800.0
-_TURN_TRUNCATION = "\n[交互轮次内容已截断]\n"
-_TURN_CONTEXT_KEY = "_jiuwen_memory_turn"
-
-
-@dataclass
-class _MemoryTurn:
-    """Bounded user-side material for one logical turn, never a chat history."""
-
-    original: str
-    additions: list[str] = field(default_factory=list)
-    seen_answers: dict[str, None] = field(default_factory=dict)
-    updated: float = field(default_factory=time.monotonic)
-    truncated: bool = False
-
-    def __post_init__(self) -> None:
-        self.original = self._clip(self.original, _TURN_MAX_CHARS - len(_TURN_TRUNCATION))
-
-    def _clip(self, text: str, limit: int) -> str:
-        if len(text) <= limit:
-            return text
-        self.truncated = True
-        return text[:limit // 2] + text[-(limit - limit // 2):]
-
-    def append(self, text: str) -> None:
-        if not text:
-            return
-        self.updated = time.monotonic()
-        budget = _TURN_MAX_CHARS - len(_TURN_TRUNCATION)
-        # Reserve room for recent complete answers while retaining both ends
-        # of an unusually large original request.
-        if len(self.original) + len(text) + 2 > budget:
-            self.original = self._clip(self.original, budget // 2)
-        if len(self.original) + len(text) + 2 > budget:
-            self.truncated = True
-            return
-        self.additions.append(text)
-        while self.additions and len("\n\n".join([self.original, *self.additions])) > budget:
-            self.additions.pop(0)
-            self.truncated = True
-
-    def render(self) -> str:
-        text = "\n\n".join([self.original, *self.additions])
-        return text + _TURN_TRUNCATION if self.truncated else text
 
 
 class JiuwenMemoryRail(DeepAgentRail):
@@ -166,15 +113,26 @@ class JiuwenMemoryRail(DeepAgentRail):
         self._prefetch_invoke_id: Optional[int] = None
         # Serialized sync_turn + circuit breaker
         self._sync_task: Optional[asyncio.Task] = None
+        self._shutdown_task: asyncio.Task | None = None
+        self._shutdown_started = False
         self._sync_consecutive_failures: int = 0
         self._sync_breaker_until: float = 0.0
         # Project resolved from the current invoke context; injected into
         # provider tool calls (mem2_add/mem2_search) as routing coords.
         self._current_project: Optional[str] = None
-        self._memory_turns: dict[str, _MemoryTurn] = {}
+        self._turn_buffer = MemoryTurnBuffer(
+            resolve_user_text=self._resolve_user_text_for_memory,
+            extract_output=self._extract_assistant_output,
+            is_background=self._is_background_run,
+            unwrap_envelope=self._unwrap_jiuwenswarm_envelope,
+        )
 
     def init(self, agent) -> None:
+        if self._shutdown_task is not None and not self._shutdown_task.done():
+            raise RuntimeError("JiuwenMemoryRail is closing; await wait_closed() before init()")
         super().init(agent)
+        self._shutdown_task = None
+        self._shutdown_started = False
         # 保存 agent 引用，供工具调用时现读 project 坐标（见 _tool_func 注入逻辑，
         # 不依赖 before_invoke 缓存的 _current_project）。
         self._agent = agent
@@ -206,7 +164,7 @@ class JiuwenMemoryRail(DeepAgentRail):
                     self.system_prompt_builder.add_section(section)
 
     def uninit(self, agent) -> None:
-        self._memory_turns.clear()
+        self._turn_buffer.clear()
         # Unregister tools owned by this rail from the agent
         if hasattr(agent, "ability_manager"):
             for tool_name, tool_card in list(self._owned_tool_cards.items()):
@@ -228,39 +186,47 @@ class JiuwenMemoryRail(DeepAgentRail):
             self.system_prompt_builder = None
         self.attachment_manager = None
 
-        # 差异 1：撤销前触发会话末批量 EXTRACT（可选；provider 内部自捕获异常）。
-        async def _session_end_if_enabled() -> None:
-            if self._session_end_extract and self._initialized:
+        # Capture the extraction decision before returning control to the loop.
+        extract_on_close = self._session_end_extract and self._initialized
+        self._initialized = False
+        if self._shutdown_started:
+            return
+        self._shutdown_started = True
+
+        async def _shutdown_with_timeout() -> None:
+            if extract_on_close:
                 try:
                     await self._provider.on_session_end([])
                 except Exception as exc:
                     logger.warning(f"[JiuwenMemoryRail] on_session_end failed: {exc}")
+            try:
+                await asyncio.wait_for(self._provider.shutdown(), timeout=10.0)
+            except asyncio.TimeoutError:
+                logger.warning("[JiuwenMemoryRail] provider shutdown timed out")
+            except Exception as exc:
+                logger.warning(f"[JiuwenMemoryRail] provider shutdown error: {exc}")
 
-        # Async shutdown via LspRail pattern
         try:
             loop = asyncio.get_running_loop()
-
-            async def _shutdown_with_timeout():
-                await _session_end_if_enabled()
-                try:
-                    await asyncio.wait_for(self._provider.shutdown(), timeout=10.0)
-                except asyncio.TimeoutError:
-                    logger.warning("[JiuwenMemoryRail] provider shutdown timed out")
-                except Exception as e:
-                    logger.warning(f"[JiuwenMemoryRail] provider shutdown error: {e}")
-
-            future = asyncio.run_coroutine_threadsafe(_shutdown_with_timeout(), loop)
-            future.result(timeout=15.0)
         except RuntimeError:
             try:
-                asyncio.run(_session_end_if_enabled())
-                asyncio.run(self._provider.shutdown())
+                asyncio.run(_shutdown_with_timeout())
             except Exception as exc:
                 logger.warning(f"[JiuwenMemoryRail] shutdown failed: {exc}")
-        except Exception as exc:
-            logger.warning(f"[JiuwenMemoryRail] shutdown failed: {exc}")
+        else:
+            # The loop must keep running to execute shutdown; never wait on a
+            # concurrent Future from its own event-loop thread.
+            self._shutdown_task = loop.create_task(_shutdown_with_timeout())
 
-        self._initialized = False
+    async def wait_closed(self) -> None:
+        """Wait for scheduled cleanup before loop exit or provider reuse.
+
+        Call after uninit() or agent.unregister_rail(). Cancelling this waiter
+        does not cancel cleanup; the host must keep the loop alive to finish it.
+        """
+        task = self._shutdown_task
+        if task is not None:
+            await asyncio.shield(task)
 
     async def end_session(self, messages=None) -> None:
         """会话正常关闭时由宿主显式调用的批量 EXTRACT 入口（差异 1）。
@@ -268,7 +234,7 @@ class JiuwenMemoryRail(DeepAgentRail):
         与 ``session_end_extract`` 开关无关——开关只管 ``uninit`` 的隐式触发，
         这里是宿主的显式意图。provider 内部自捕获异常，失败不影响后续 shutdown。
         """
-        self._memory_turns.clear()
+        self._turn_buffer.clear()
         if not self._initialized:
             return
         try:
@@ -285,7 +251,7 @@ class JiuwenMemoryRail(DeepAgentRail):
         if not self._available:
             return
 
-        self._begin_memory_turn(ctx)
+        self._turn_buffer.begin(ctx)
 
         if not self._initialized:
             try:
@@ -374,80 +340,16 @@ class JiuwenMemoryRail(DeepAgentRail):
 
     async def after_tool_call(self, ctx: AgentCallbackContext) -> None:
         """Capture accepted ask_user results, after interrupt ownership routing."""
-        if not self._initialized or not self._available or self._is_background_run(ctx):
-            return
-        if (
-            getattr(ctx.inputs, "tool_name", "") != "ask_user"
-            or getattr(ctx, "exception", None) is not None
-            or getattr(ctx, "is_paused", False)
-        ):
-            return
-        turn = self._memory_turns.get(self._turn_session_id(ctx))
-        result = getattr(ctx.inputs, "tool_result", None)
-        if turn is None or not isinstance(result, str) or not result:
-            return
-        call_id = getattr(getattr(ctx.inputs, "tool_call", None), "id", "")
-        answers = ctx.extra.get(RESUME_INTERRUPT_ANSWERS_KEY, {}).get(call_id, {})
-        for answer in answers.values():
-            if answer.kind != InterruptKind.ASK_USER or answer.carried:
-                continue
-            answer_id = answer.request.interrupt_id
-            if answer_id in turn.seen_answers:
-                continue
-            # Replace a plain-text supplement with the accepted question/answer
-            # so values such as an authorization code retain their meaning.
-            if answer.unaddressed and isinstance(answer.value, str):
-                text = self._unwrap_jiuwenswarm_envelope(answer.value.strip())
-                if turn.additions and turn.additions[-1] == text:
-                    turn.additions.pop()
-            turn.append("用户交互回答：\n" + result)
-            turn.seen_answers[answer_id] = None
-            if len(turn.seen_answers) > 128:
-                turn.seen_answers.pop(next(iter(turn.seen_answers)))
+        if self._initialized and self._available:
+            self._turn_buffer.capture_answer(ctx)
 
     async def after_invoke(self, ctx: AgentCallbackContext) -> None:
         if not self._initialized or not self._available:
             return
-        if self._is_background_run(ctx):
+        completed = self._turn_buffer.finish(ctx)
+        if completed is None:
             return
-
-        session_id = self._turn_session_id(ctx)
-        turn = ctx.extra.pop(_TURN_CONTEXT_KEY, None)
-        result = getattr(ctx.inputs, "result", None)
-        interrupted = isinstance(result, dict) and result.get("result_type") == "interrupt"
-        output = "" if interrupted else self._extract_assistant_output(ctx)
-        task = asyncio.current_task()
-        cancelled = task is not None and task.cancelling() > 0
-        has_pending_interrupt = (
-            not output
-            and self._interruption_state(ctx) is not None
-            and getattr(ctx, "exception", None) is None
-        )
-        has_invocation_error = getattr(ctx, "exception", None) is not None
-        has_error_result = isinstance(result, dict) and result.get("result_type") in {
-            "error",
-            "cancelled",
-            "canceled",
-        }
-        if cancelled or has_invocation_error or has_error_result:
-            if self._memory_turns.get(session_id) is turn:
-                self._memory_turns.pop(session_id, None)
-            return
-        # Streaming interrupts carry no terminal answer. An empty output alone
-        # is insufficient: errors and cancelled streams must not become turns.
-        if interrupted or has_pending_interrupt:
-            if turn is not None:
-                turn.updated = time.monotonic()
-            return
-        if self._memory_turns.get(session_id) is turn:
-            self._memory_turns.pop(session_id, None)
-
-        query = turn.render() if turn is not None else (
-            "" if isinstance(getattr(ctx.inputs, "query", None), InteractiveInput)
-            else self._resolve_user_text_for_memory(ctx)
-        )
-        if not query or not output:
-            return
+        query, output = completed
         # Capture routing before awaiting the previous task: the host may
         # refresh its project binding for the next invocation meanwhile.
         project = self._resolve_project(ctx)
@@ -583,50 +485,6 @@ class JiuwenMemoryRail(DeepAgentRail):
             logger.error(f"[JiuwenMemoryRail] Failed to register provider tools: {e}")
 
     # ---- Helper methods ----
-
-    @staticmethod
-    def _turn_session_id(ctx: AgentCallbackContext) -> str:
-        session = getattr(ctx, "session", None)
-        if session is not None:
-            session_id = session.get_session_id()
-            if isinstance(session_id, str) and session_id:
-                return session_id
-        conversation_id = getattr(ctx.inputs, "conversation_id", None)
-        return conversation_id if isinstance(conversation_id, str) else ""
-
-    @staticmethod
-    def _interruption_state(ctx: AgentCallbackContext):
-        get_state = getattr(getattr(ctx, "session", None), "get_state", None)
-        return get_state(INTERRUPTION_KEY) if callable(get_state) else None
-
-    def _begin_memory_turn(self, ctx: AgentCallbackContext) -> None:
-        if self._is_background_run(ctx):
-            return
-        now = time.monotonic()
-        for key, turn in list(self._memory_turns.items()):
-            if now - turn.updated >= _TURN_TTL:
-                self._memory_turns.pop(key, None)
-        session_id = self._turn_session_id(ctx)
-        if not session_id:
-            return
-        query = getattr(ctx.inputs, "query", None)
-        resume = isinstance(query, InteractiveInput) or self._interruption_state(ctx) is not None
-        turn = self._memory_turns.get(session_id) if resume else None
-        if not isinstance(query, InteractiveInput):
-            text = self._resolve_user_text_for_memory(ctx)
-            if turn is None and text:
-                turn = _MemoryTurn(text)
-            elif turn is not None:
-                turn.append(text)
-        if turn is None:
-            self._memory_turns.pop(session_id, None)
-            return
-        self._memory_turns.pop(session_id, None)
-        if len(self._memory_turns) >= _TURN_MAX_SESSIONS:
-            self._memory_turns.pop(next(iter(self._memory_turns)))
-        turn.updated = now
-        self._memory_turns[session_id] = turn
-        ctx.extra[_TURN_CONTEXT_KEY] = turn
 
     @staticmethod
     def _is_background_run(ctx: AgentCallbackContext) -> bool:
@@ -858,6 +716,13 @@ class JiuwenMemoryRail(DeepAgentRail):
             f"{raw_context}\n"
             "</memory-context>"
         )
+
+    # Public context helpers shared by sibling memory rails; keep private names compatible.
+    resolve_user_text_for_memory = _resolve_user_text_for_memory
+    is_background_run = _is_background_run
+    build_memory_context_block = _build_memory_context_block
+    extract_assistant_output = _extract_assistant_output
+    unwrap_jiuwenswarm_envelope = _unwrap_jiuwenswarm_envelope
 
 
 __all__ = ["JiuwenMemoryRail"]

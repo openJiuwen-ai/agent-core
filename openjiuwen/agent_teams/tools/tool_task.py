@@ -5,7 +5,7 @@
 
 from typing import TYPE_CHECKING, Any, Callable
 
-from openjiuwen.agent_teams.message_template import task_links, upstream_lines
+from openjiuwen.agent_teams.message_template import task_links, unblocked_lines, upstream_lines
 from openjiuwen.agent_teams.schema.status import MEMBER_DEPARTED_STATUSES, MemberMode, MemberStatus, TaskStatus
 from openjiuwen.agent_teams.schema.task import TaskGraphSpec
 from openjiuwen.agent_teams.timefmt import format_time_context
@@ -1371,13 +1371,27 @@ class MemberSubtaskUpdateTool(TeamTool):
         return f"Subtask #{d['task_id']} confirmed as still valid against its parent."
 
 
+
+def _assignee_label(task: dict) -> str:
+    """Render a task's owner as ``name`` or ``name[member status]``."""
+    status = task.get("assignee_status")
+    return f"{task['assignee']}[{status}]" if status else task["assignee"]
+
+
 class ViewTaskToolV2(TeamTool):
     """Unified task viewing tool (V2).
 
     Explicit action enum instead of implicit param-based dispatch.
     """
 
-    def __init__(self, task_manager: TeamTaskManager, t: Translator, *, desc_key: str = "view_task"):
+    def __init__(
+        self,
+        task_manager: TeamTaskManager,
+        t: Translator,
+        *,
+        desc_key: str = "view_task",
+        language: str | None = None,
+    ):
         super().__init__(
             ToolCard(
                 id="team.view_task",
@@ -1386,6 +1400,10 @@ class ViewTaskToolV2(TeamTool):
             )
         )
         self.task_manager = task_manager
+        # ``None`` and any code other than ``cn`` / ``en`` follow the process-global
+        # language. Callers that know the team language pass it explicitly so an
+        # English team does not render Chinese relative times.
+        self._language = language if language in ("cn", "en") else None
         self.card.input_params = {
             "type": "object",
             "properties": {
@@ -1480,7 +1498,7 @@ class ViewTaskToolV2(TeamTool):
                 f"Content: {d['content']}",
             ]
             if d.get("assignee"):
-                lines.append(f"Assignee: {d['assignee']}")
+                lines.append(f"Assignee: {_assignee_label(d)}")
             if d.get("reviewer"):
                 lines.append(f"Reviewers: {', '.join(d['reviewer'])}")
             if d.get("summary"):
@@ -1488,7 +1506,9 @@ class ViewTaskToolV2(TeamTool):
             if d.get("note"):
                 lines.append(f"Note: {d['note']}")
             if d.get("updated_at") is not None:
-                lines.append(f"Updated: {format_time_context(d['updated_at'], now_ms)}")
+                lines.append(
+                    f"Updated: {format_time_context(d['updated_at'], now_ms, language=self._language)}"
+                )
             if d.get("blocked_by"):
                 lines.append(f"Blocked by: {', '.join(f'#{tid}' for tid in d['blocked_by'])}")
             if d.get("blocks"):
@@ -1513,9 +1533,11 @@ class ViewTaskToolV2(TeamTool):
         for task in tasks:
             parts = [f"#{task['task_id']} [{task['status']}] {task['title']}"]
             if task.get("assignee"):
-                parts.append(f"({task['assignee']})")
+                parts.append(f"assignee={_assignee_label(task)}")
             if task.get("updated_at") is not None:
-                parts.append(f"({format_time_context(task['updated_at'], now_ms)})")
+                parts.append(
+                    f"({format_time_context(task['updated_at'], now_ms, language=self._language)})"
+                )
             if task.get("blocked_by"):
                 parts.append(f"[blocked by {', '.join(f'#{tid}' for tid in task['blocked_by'])}]")
             if task.get("parent_task_id"):
@@ -2086,6 +2108,13 @@ class ClaimTaskTool(TeamTool):
                 else TaskStatus.COMPLETED.value
             )
             status_change = {"from": task.status, "to": to_status}
+            # The completer never receives its own TASK_UNBLOCKED events (the
+            # kernel self-filter drops them), so the unblocked dependents are
+            # rendered into this tool result — the one channel guaranteed to
+            # reach the member that just completed.
+            unblocked = (complete_result.data or {}).get("unblocked") or []
+            if unblocked:
+                extra["unblocked"] = unblocked_lines(unblocked)
 
         else:
             return ToolOutput(success=False, error=f"Invalid status: {status}")
@@ -2127,7 +2156,11 @@ class ClaimTaskTool(TeamTool):
         """Map claim_task result with behavior guidance on completion.
 
         A claim also lists the direct upstream deliveries (completion summaries)
-        so the member starts with what it builds on (F_120).
+        so the member starts with what it builds on (F_120). A completion lists
+        the dependents this completion unblocked: the completer's own
+        TASK_UNBLOCKED events are dropped by the kernel self-filter, so the
+        tool text is the only channel that tells it what just became
+        actionable.
         """
         if not output.success:
             return output.error or "Task not found"
@@ -2141,6 +2174,9 @@ class ClaimTaskTool(TeamTool):
         if d.get("fields_ignored"):
             result += "\n\n" + self._t("claim_task", "fields_ignored")
         if sc["to"] == TaskStatus.COMPLETED.value:
+            if d.get("unblocked"):
+                lines = [self._t("claim_task", "unblocked_header"), *d["unblocked"]]
+                result += "\n\n" + "\n".join(lines)
             result += "\n\nTask completed. Call view_task now to find your next available task."
         return result
 

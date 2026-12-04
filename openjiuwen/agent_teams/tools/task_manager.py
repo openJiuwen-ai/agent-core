@@ -9,6 +9,7 @@ This module provides task management functionality for agent teams.
 import json
 import shutil
 from collections import defaultdict
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
 import re
@@ -23,6 +24,7 @@ from openjiuwen.agent_teams.messager import Messager
 from openjiuwen.agent_teams.paths import team_workspace_dir
 from openjiuwen.agent_teams.schema.events import (
     EventMessage,
+    TaskAcceptedEvent,
     TaskCancelledEvent,
     TaskClaimedEvent,
     TaskCompletedEvent,
@@ -58,7 +60,9 @@ from openjiuwen.agent_teams.schema.task import (
     TaskSummary,
 )
 from openjiuwen.agent_teams.context import get_session_id
+from openjiuwen.agent_teams.schema.team import TeamRole
 from openjiuwen.agent_teams.tools.database import (
+    TASK_TERMINAL_STATUSES,
     TeamDatabase,
     TeamTaskBase,
     TeamTaskDependencyBase,
@@ -67,6 +71,18 @@ from openjiuwen.agent_teams.tools.database.graph import TASK_TERMINAL_STATUSES, 
 from openjiuwen.agent_teams.tools.models import TeamTaskReviewVoteBase
 from openjiuwen.agent_teams.tools.message_manager import TeamMessageManager
 from openjiuwen.core.common.logging import team_logger
+
+
+def _open_assignee_status(task: TeamTaskBase, member_statuses: dict[str, str]) -> str | None:
+    """Status of the member holding an open task, or ``None``.
+
+    Only an open task has an owner worth chasing: once the task is terminal
+    the assignee is history, and reporting that member's current status next
+    to it would read as a problem on a task that needs nothing.
+    """
+    if not task.assignee or task.status in TASK_TERMINAL_STATUSES:
+        return None
+    return member_statuses.get(task.assignee)
 
 
 def _now_iso() -> str:
@@ -146,6 +162,47 @@ class TeamTaskManager:
         self.team_plan_id = _safe_token(team_plan_id or get_session_id() or team_name, "team_plan")
         self.leader_member_name = str(leader_member_name or "").strip()
         self._dispatch_mode = dispatch_mode
+        self._acceptance_listener: Callable[[TaskAcceptedEvent], Awaitable[None]] | None = None
+        self._delivery_listener: Callable[[str, str], None] | None = None
+
+    def set_task_acceptance_listener(
+        self, listener: Callable[[TaskAcceptedEvent], Awaitable[None]],
+        *, on_delivery: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self._acceptance_listener = listener
+        self._delivery_listener = on_delivery
+
+    @staticmethod
+    def _acceptance_version(task: TeamTaskBase) -> str:
+        return f"{task.revision}:{task.review_round}"
+
+    def _notify_task_delivered(self, task_id: str, version: str) -> None:
+        if self._delivery_listener is not None:
+            try:
+                self._delivery_listener(task_id, version)
+            except Exception as exc:
+                team_logger.warning("Task delivery listener failed: %s", type(exc).__name__)
+
+    async def _notify_task_accepted(self, task: TeamTaskBase) -> None:
+        listener = self._acceptance_listener
+        if listener is None or task.assignee != self.member_name:
+            return
+        try:
+            await listener(TaskAcceptedEvent(
+                task.task_id, self._acceptance_version(task), task.content or "",
+                task.summary or "", task.note or "",
+            ))
+        except Exception as exc:
+            team_logger.warning("Task acceptance listener failed: %s", type(exc).__name__)
+
+    async def notify_task_acceptance(self, task_id: str, version: str) -> None:
+        """Load authored delivery from its committed record when a peer accepts it."""
+        if self._acceptance_listener is None:
+            return
+        task = await self.db.task.get_task(task_id)
+        if task is not None and task.team_name == self.team_name and task.status == TaskStatus.COMPLETED.value:
+            if self._acceptance_version(task) == version:
+                await self._notify_task_accepted(task)
 
     @property
     def dispatch_mode(self) -> str:
@@ -165,7 +222,7 @@ class TeamTaskManager:
             self.team_plan_id = _safe_token(team_plan_id, "team_plan")
 
     async def _validate_task_owner(self, member_name: str) -> TaskOpResult:
-        """Validate that a task owner exists and is not the team leader."""
+        """Validate that the named member can own a team task."""
         owner = str(member_name or "").strip()
         if not owner:
             return TaskOpResult.success()
@@ -178,6 +235,8 @@ class TeamTaskManager:
         member = await self.db.member.get_member(owner, self.team_name)
         if not member:
             return TaskOpResult.fail(f"Member {owner} not found in team {self.team_name}")
+        if member.role == TeamRole.HOST_MANAGED.value:
+            return TaskOpResult.fail(f"Host-managed member {owner} cannot be assigned team tasks")
         return TaskOpResult.success()
 
     async def add_graph(self, specs: list[TaskGraphSpec], *, suspend_parent: str | None = None) -> TaskGraphResult:
@@ -376,6 +435,7 @@ class TeamTaskManager:
         # hundreds of per-task queries / connection checkouts.
         tasks = await self.list_tasks(status=status)
         all_deps = await self.db.task.get_team_dependencies(self.team_name)
+        member_statuses = await self._member_statuses()
         unresolved_by_task: dict[str, list[str]] = defaultdict(list)
         for dep in all_deps:
             if not dep.resolved:
@@ -391,6 +451,7 @@ class TeamTaskManager:
                 title=task.title,
                 status=task.status,
                 assignee=task.assignee,
+                assignee_status=_open_assignee_status(task, member_statuses),
                 blocked_by=unresolved_by_task.get(task.task_id, []),
                 parent_task_id=task.parent_task_id,
                 stale_against=stale_against(task, revisions.get(task.parent_task_id or "")),
@@ -423,6 +484,7 @@ class TeamTaskManager:
         subtask_rows = await self.db.task.get_subtasks(self.team_name, task_id)
         subtasks = [row.task_id for row in subtask_rows]
         stale_subtasks = [row.task_id for row in subtask_rows if stale_against(row, task.revision or 0) is not None]
+        member_statuses = await self._member_statuses()
 
         return TaskDetail(
             task_id=task.task_id,
@@ -430,6 +492,7 @@ class TeamTaskManager:
             content=task.content,
             status=task.status,
             assignee=task.assignee,
+            assignee_status=_open_assignee_status(task, member_statuses),
             reviewer=task.reviewers(),
             review_round=task.review_round,
             max_review_rounds=task.max_review_rounds,
@@ -443,6 +506,11 @@ class TeamTaskManager:
             revision=task.revision or 0,
             updated_at=task.updated_at,
         )
+
+    async def _member_statuses(self) -> dict[str, str]:
+        """Map every team member to its current status (one roster projection)."""
+        rows = await self.db.member.get_member_roster(self.team_name)
+        return {name: status for name, _display_name, status in rows}
 
     async def list_review_tasks(self, reviewer_name: str) -> TaskListResult:
         """List IN_REVIEW tasks awaiting ``reviewer_name`` (verify-gate view).
@@ -595,6 +663,8 @@ class TeamTaskManager:
         member = await self.db.member.get_member(member_name, self.team_name)
         if not member:
             return TaskOpResult.fail(f"Member {member_name} not found in team {self.team_name}")
+        if member.role == TeamRole.HOST_MANAGED.value:
+            return TaskOpResult.fail(f"Host-managed member {member_name} cannot claim team tasks")
         if member.mode == MemberMode.PLAN_MODE.value:
             return TaskOpResult.fail(
                 "PLAN_MODE members must call submit_plan first; "
@@ -684,7 +754,10 @@ class TeamTaskManager:
                 the stored value.
 
         Returns:
-            ``TaskOpResult`` describing the outcome.
+            ``TaskOpResult`` describing the outcome. On success with unblocked
+            dependents, ``data["unblocked"]`` carries lightweight projections
+            (task_id / title / assignee) of the tasks this completion
+            unblocked, for the tool layer to render to the completing member.
         """
         # Get member to check mode (drives the plan-index write below).
         member = await self.db.member.get_member(self.member_name, self.team_name)
@@ -728,11 +801,15 @@ class TeamTaskManager:
 
         team_logger.info(f"Task {task_id} completed")
 
+        self._notify_task_delivered(task_id, self._acceptance_version(completed_task))
+        await self._notify_task_accepted(completed_task)
+
         await self._publish_task_event(
             TaskCompletedEvent(
                 team_name=self.team_name,
                 task_id=task_id,
                 member_name=completed_task.assignee,
+                acceptance_version=self._acceptance_version(completed_task),
             ),
             error_label=f"Task completed event for {task_id}",
         )
@@ -753,7 +830,19 @@ class TeamTaskManager:
             )
         await self._handle_unblocked_tasks(unblocked_tasks)
         await self._maybe_publish_task_list_drained()
-        return TaskOpResult.success()
+        # The unblocked dependents ride the result so the completing member
+        # learns them from the tool text itself: the TASK_UNBLOCKED events it
+        # just published are dropped by its own kernel self-filter, so the
+        # tool result is the only channel that reaches it.
+        data = None
+        if unblocked_tasks:
+            data = {
+                "unblocked": [
+                    {"task_id": t.task_id, "title": t.title, "assignee": t.assignee}
+                    for t in unblocked_tasks
+                ]
+            }
+        return TaskOpResult.success(data=data)
 
     async def _submit_for_review(
         self,
@@ -771,12 +860,13 @@ class TeamTaskManager:
         framework to dispatch/notify.
         """
         submitted = await self.db.task.submit_for_review(task.task_id, summary=summary, note=note)
-        if not submitted:
+        if submitted is None:
             return TaskOpResult.fail(
                 f"Task {task.task_id} cannot be submitted for review from status "
                 f"'{task.status}' (must be in_progress)"
             )
         team_logger.info("Task %s submitted for review", task.task_id)
+        self._notify_task_delivered(task.task_id, self._acceptance_version(submitted))
         await self._publish_task_event(
             TaskSubmittedForReviewEvent(
                 team_name=self.team_name,
@@ -931,9 +1021,10 @@ class TeamTaskManager:
         """Snapshot the current-round vote tally of one IN_REVIEW task.
 
         Groups reviewers by type: verifier and challenger form the binary
-        (pass/fail) pool; inspector votes are scored floats (0~1). Latest
-        vote per reviewer wins; votes from members no longer on the task's
-        reviewer list are ignored.
+        (pass/fail) pool; inspector votes are scored floats (0~1) that carry
+        their feedback bodies alongside the scores. Latest vote per reviewer
+        wins; votes from members no longer on the task's reviewer list are
+        ignored.
         """
         votes = await self.db.task.get_review_votes(task.task_id, task.review_round)
         reviewers = task.reviewers()
@@ -961,6 +1052,7 @@ class TeamTaskManager:
 
         # Inspector pool: scored votes
         inspector_scores: dict[str, float] = {}
+        inspector_feedback: dict[str, str] = {}
         inspector_count = 0
         inspector_voted = 0
 
@@ -974,6 +1066,9 @@ class TeamTaskManager:
                         inspector_scores[name] = float(latest_decision[name])
                     except (ValueError, TypeError):
                         pass
+                    feedback = latest_feedback[name]
+                    if feedback:
+                        inspector_feedback[name] = feedback
             else:
                 # verifier or challenger
                 verdict_total += 1
@@ -1011,6 +1106,7 @@ class TeamTaskManager:
             "inspector_count": inspector_count,
             "inspector_voted": inspector_voted,
             "inspector_scores": inspector_scores,
+            "inspector_feedback": inspector_feedback,
             "inspector_avg": inspector_avg,
         }
 
@@ -1055,11 +1151,13 @@ class TeamTaskManager:
         completed_task = result.get("task")
         unblocked_tasks = result.get("unblocked_tasks", [])
         team_logger.info("Task %s verified (passed) and completed", task.task_id)
+        await self._notify_task_accepted(completed_task)
         await self._publish_task_event(
             TaskVerifiedEvent(
                 team_name=self.team_name,
                 task_id=task.task_id,
                 member_name=completed_task.assignee,
+                acceptance_version=self._acceptance_version(completed_task),
             ),
             error_label=f"Task verified event for {task.task_id}",
         )

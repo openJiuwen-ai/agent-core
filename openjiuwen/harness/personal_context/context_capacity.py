@@ -6,9 +6,11 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import hashlib
 import json
 import os
 import posixpath
+import re
 import shutil
 import subprocess
 import sys
@@ -24,37 +26,40 @@ from filelock import FileLock, Timeout
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.common.logging import logger
+from openjiuwen.harness.personal_context._capacity_commit import _markdown_sizes
 from openjiuwen.harness.personal_context.context_pipeline import (
     _DIRECTORY_DESCRIPTION_END,
     _DIRECTORY_DESCRIPTION_START,
+    _DIRECTORY_OVERVIEW_END,
+    _DIRECTORY_OVERVIEW_START,
     _MARKDOWN_LINK,
+    _ROOT_NAVIGATION_END,
+    _ROOT_NAVIGATION_START,
+    _assert_canonical_description_names,
     _assert_no_symlinks,
     _assert_path_chain_no_symlinks,
     _atomic_write,
-    _copy_tree,
     _extended_path,
     _is_program_description,
     _managed_block_bounds,
-    _path_is_dir,
-    _path_is_file,
-    _render_context_navigation,
+    _markdown_heading,
+    _markdown_label,
+    _markdown_link_target,
+    _remove_tree,
+    _replace_managed_block,
     _split_markdown_destination,
-    _validate_description_coverage,
-    _walk_tree_paths,
 )
 from openjiuwen.harness.personal_context.context_usage import (
     _load_usage, _pages, _reconcile, _save_usage, _state_path, usage_lock,
 )
 from openjiuwen.harness.personal_context.source_markdown import rewrite_markdown_prose
+from openjiuwen.harness.personal_context.context_retirement import cleanup_retired
 
 
 _CAPACITY_WORKERS: dict[Path, dict] = {}
 _CAPACITY_WORKERS_LOCK = threading.Lock()
-# Keep the publication lock short, but leave room for subprocess import + disk
-# work under loaded CI (xdist). 100ms after .ready was flaking: parent killed
-# the child mid-unlink and tests saw status=failed / removed_count=0.
-_COMMIT_TIMEOUT_SECONDS = 3.0
-COMMIT_LOCK_SECONDS = 1.0
+_COMMIT_TIMEOUT_SECONDS = 1.0
+COMMIT_LOCK_SECONDS = 0.1
 _WORKER_STARTUP_SECONDS = 15.0
 _MIN_MAINTENANCE_SECONDS = 0.01
 _DEFAULT_MAINTENANCE_SECONDS = 5.0
@@ -225,7 +230,14 @@ def _warm_capacity_worker(home: Path) -> dict | None:
                   "loop": loop, "startup": None, "launch": None,
                   "io": concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="pcs-capacity-io")}
         _CAPACITY_WORKERS[home] = worker
-        worker["startup"] = loop.create_task(_start_worker(home, worker), name="pcs-capacity-startup")
+        startup = _start_worker(home, worker)
+        try:
+            worker["startup"] = loop.create_task(startup, name="pcs-capacity-startup")
+        except Exception:
+            startup.close()
+            _CAPACITY_WORKERS.pop(home, None)
+            worker["io"].shutdown(wait=False)
+            raise
         if worker["closing"]:
             _cancel_worker_startup(worker)
         return worker
@@ -245,10 +257,12 @@ def _cancel_worker_startup(worker: dict) -> None:
         worker["loop"].call_soon_threadsafe(cancel)
 
 
-def _cancel_capacity_worker(home: Path) -> None:
-    """Request immediate termination from synchronous Core shutdown."""
+def _cancel_capacity_worker(home: Path, *, only_busy: bool = False) -> None:
+    """Stop owned maintenance for shutdown or normal publication priority."""
     worker = _CAPACITY_WORKERS.get(home)
     if worker is None:
+        return
+    if only_busy and (not worker["busy"] or worker["closing"]):
         return
     _reap_worker(home, worker)
     _cancel_worker_startup(worker)
@@ -287,10 +301,12 @@ async def run_capacity_maintenance(
     completed = False
     warming = True
     try:
-        # Do not spend foreground collection time waiting for optional imports.
-        # Read-only startup retains its own deadline and can serve a later run.
-        if not worker["ready"].done():
-            return skipped
+        # Lightweight metadata checks and any later reclamation share this budget.
+        while not worker["ready"].done():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or cancelled() or worker["closing"]:
+                return skipped
+            await asyncio.wait({worker["ready"]}, timeout=min(0.05, remaining))
         if not worker["ready"].result()["ready"]:
             return {**skipped, "reason": worker["ready"].result()["reason"]}
         process = worker["process"]
@@ -364,6 +380,52 @@ def _cleanup_capacity_temporary(home: Path) -> None:
             continue
 
 
+def _cleanup_unused_baselines(home: Path, deadline: float) -> None:
+    """Drop private arrangement copies only after their physical run has gone."""
+    if time.monotonic() >= deadline:
+        return
+    try:
+        state = _state_path(home, "context_usage.json").parent
+        # Take this snapshot first. A newly created run can only create its
+        # own unique copy after the run directory exists.
+        copies = []
+        for path in state.glob("context-baseline-*"):
+            if time.monotonic() >= deadline:
+                return
+            match = re.fullmatch(r"context-baseline-([0-9a-f]{64})-[0-9a-f]{32}(?:\.[a-z0-9_]+)?", path.name)
+            if match:
+                copies.append((path, match[1]))
+        if not copies:
+            return
+        runs = home / "workspace" / "sandboxes"
+        _assert_path_chain_no_symlinks(runs)
+        active = set()
+        try:
+            services = list(runs.iterdir())
+        except FileNotFoundError:
+            services = []
+        for service in services:
+            if time.monotonic() >= deadline:
+                return
+            _assert_path_chain_no_symlinks(service)
+            for run in service.iterdir():
+                if time.monotonic() >= deadline:
+                    return
+                relative = run.relative_to(runs).as_posix()
+                active.add(hashlib.sha256(relative.encode("utf-8")).hexdigest())
+        for path, prefix in copies:
+            if time.monotonic() >= deadline:
+                return
+            if prefix not in active:
+                try:
+                    _assert_path_chain_no_symlinks(path)
+                    _remove_tree(path)
+                except (OSError, BaseError) as exc:
+                    logger.debug("PersonalContext baseline cleanup deferred (%s)", type(exc).__name__)
+    except (OSError, BaseError) as exc:
+        logger.debug("PersonalContext run enumeration deferred (%s)", type(exc).__name__)
+
+
 def _file_signature(path: Path) -> list[int]:
     info = _extended_path(path).stat()
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
@@ -373,9 +435,17 @@ def _commit_candidate(
     manifest: Path, *, deadline: float, cancelled: Callable[[], bool],
 ) -> dict[str, object]:
     """Only the disposable child can mutate published knowledge during GC."""
+    from openjiuwen.harness.personal_context._capacity_commit import _publication_waiting
+
     remaining = min(_COMMIT_TIMEOUT_SECONDS, deadline - time.monotonic())
     skipped = {"status": "failed", "reason": "commit_time_budget", "removed": []}
     if remaining <= 0 or cancelled():
+        return skipped
+    try:
+        state = Path(json.loads(manifest.read_text(encoding="utf-8"))["lock"]).parent
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return {"status": "failed", "reason": type(exc).__name__, "removed": []}
+    if _publication_waiting(state):
         return skipped
     end = min(deadline, time.monotonic() + remaining)
     ready_path = manifest.with_suffix(".ready")
@@ -391,7 +461,7 @@ def _commit_candidate(
             if not ready and ready_path.exists():
                 ready = True
                 end = min(end, time.monotonic() + COMMIT_LOCK_SECONDS)
-            if cancelled() or time.monotonic() >= end:
+            if cancelled() or time.monotonic() >= end or _publication_waiting(state):
                 process.kill()
                 return skipped
             try:
@@ -413,68 +483,125 @@ def _commit_candidate(
             process.stdout.close()
 
 
-def _markdown_sizes(root: Path) -> dict[str, int]:
-    _assert_path_chain_no_symlinks(root)
-    _assert_no_symlinks(root)
-    return {
-        page.relative_to(root).as_posix(): _extended_path(page).stat().st_size
-        for page in _walk_tree_paths(root)
-        if page.suffix.casefold() == ".md" and _path_is_file(page)
+def _remove_retired_links(markdown: str, relative: str, removed: set[str]) -> str:
+    def remove_link(match):
+        split = _split_markdown_destination(match.group(1))
+        if split is None:
+            return match.group(0)
+        parsed = urlsplit(split[0])
+        if parsed.scheme or parsed.netloc:
+            return match.group(0)
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(relative), unquote(parsed.path)))
+        if target not in removed:
+            return match.group(0)
+        return match.group(0)[1:].partition("](")[0]
+
+    return rewrite_markdown_prose(markdown, partial(_MARKDOWN_LINK.sub, remove_link))
+
+
+def _prepare_capacity_candidate(
+    root: Path, candidate: Path, removed: set[str], sizes: dict[str, int],
+) -> tuple[dict[str, int], set[str]]:
+    """Write only changed navigation and backlinks; never copy retained bodies."""
+    _assert_canonical_description_names(root)
+    _extended_path(candidate).mkdir(parents=True)
+    active = {Path()}
+
+    def retain_directory(directory):
+        active.update((directory, *directory.parents))
+
+    for relative in sizes.keys() - removed:
+        if not _is_program_description(relative):
+            retain_directory(Path(relative).parent)
+    # A topic containing unrelated files must not be retired with its navigation.
+    extended_root = _extended_path(root)
+    directories = set()
+    for current, _directories, files in os.walk(extended_root, followlinks=False):
+        directory = Path(current).relative_to(extended_root)
+        directories.add(directory)
+        if any(Path(name).suffix.casefold() != ".md" for name in files):
+            retain_directory(directory)
+    removed = removed | {
+        (directory / "description.md").as_posix() for directory in directories - active
     }
+    affected = {parent for relative in removed for parent in Path(relative).parents}
+    labels = {}
+    descriptions = {}
+    replacements = {}
 
+    def replace(relative, markdown):
+        data = markdown.encode("utf-8")
+        _atomic_write(candidate / relative, data)
+        replacements[relative] = len(data)
 
-def _repair_navigation(root: Path, removed: set[str]) -> None:
-    """Prune empty topics and repair links without a model or a new body usage event."""
-    for directory in sorted(
-        (entry for entry in _walk_tree_paths(root) if _path_is_dir(entry)),
-        key=lambda path: (-len(path.parts), path.as_posix()),
-    ):
-        entries = list(_extended_path(directory).iterdir())
-        if all(entry.name.casefold() == "description.md" for entry in entries):
-            for entry in entries:
-                removed.add((directory / entry.name).relative_to(root).as_posix())
-                entry.unlink()
-            _extended_path(directory).rmdir()
+    for relative in sorted(sizes.keys() - removed):
+        original = _extended_path(root / relative).read_bytes().decode("utf-8")
+        labels[relative] = _markdown_label(_markdown_heading(original, fallback=Path(relative).stem))
+        if _is_program_description(relative):
+            descriptions[relative] = original
+            continue
+        markdown = _remove_retired_links(original, relative, removed)
+        if markdown != original:
+            replace(relative, markdown)
 
-    affected = {"description.md"}
-    for relative in removed:
-        for parent in Path(relative).parents:
-            affected.add((parent / "description.md").as_posix())
-    for relative in _markdown_sizes(root):
-        page = _extended_path(root / relative)
-        original = page.read_text(encoding="utf-8")
-        markdown = original
-        if relative in affected and _is_program_description(relative):
-            # A model-written overview of removed knowledge is no longer current.
+    direct_pages = {directory: [] for directory in active}
+    child_topics = {directory: [] for directory in active}
+    for relative in sizes.keys() - removed:
+        if not _is_program_description(relative):
+            direct_pages[Path(relative).parent].append(relative)
+    for directory in active - {Path()}:
+        child_topics[directory.parent].append(directory)
+    for directory in sorted(active):
+        relative = (directory / "description.md").as_posix()
+        original = descriptions.get(relative, "")
+        heading = "PersonalContext" if directory == Path() else _markdown_label(directory.name)
+        markdown = _remove_retired_links(original, relative, removed) if original.strip() else f"# {heading}\n"
+        if directory in affected:
             bounds = _managed_block_bounds(
                 markdown, start=_DIRECTORY_DESCRIPTION_START, end=_DIRECTORY_DESCRIPTION_END,
             )
             if bounds is not None:
                 begin, finish = bounds
                 markdown = markdown[:begin] + markdown[finish:]
-
-        def remove_link(match, page_relative=relative):
-            split = _split_markdown_destination(match.group(1))
-            if split is None:
-                return match.group(0)
-            parsed = urlsplit(split[0])
-            if parsed.scheme or parsed.netloc:
-                return match.group(0)
-            target = posixpath.normpath(posixpath.join(posixpath.dirname(page_relative), unquote(parsed.path)))
-            if target not in removed:
-                return match.group(0)
-            return match.group(0)[1:].partition("](")[0]
-
-        markdown = rewrite_markdown_prose(markdown, partial(_MARKDOWN_LINK.sub, remove_link))
+        rows = []
+        for child in sorted(child_topics[directory]):
+            target = (Path(child.name) / "description.md").as_posix()
+            label = labels.get((child / "description.md").as_posix(), _markdown_label(child.name))
+            rows.append(f"- [{label}]({_markdown_link_target(target)})")
+        for page in sorted(direct_pages[directory]):
+            rows.append(f"- [{labels[page]}]({_markdown_link_target(Path(page).name)})")
+        markdown = _replace_managed_block(
+            markdown, start=_ROOT_NAVIGATION_START, end=_ROOT_NAVIGATION_END,
+            body="## 目录导航\n\n" + "\n".join(rows) if rows else None, default_heading=heading,
+        )
+        if directory in affected or not original.strip():
+            # Reclamation updates structural facts, not semantic summaries or
+            # content signatures that require rereading the whole directory.
+            markdown = _replace_managed_block(
+                markdown, start=_DIRECTORY_OVERVIEW_START, end=_DIRECTORY_OVERVIEW_END,
+                body=("## 目录概览\n\n"
+                      f"- 直属页面：{len(direct_pages[directory])}\n"
+                      f"- 子目录：{len(child_topics[directory])}"), default_heading=heading,
+            )
         if markdown != original:
-            _atomic_write(page, markdown.encode("utf-8"))
-    _render_context_navigation(root)
-    _validate_description_coverage(root)
+            replace(relative, markdown)
+    return replacements, removed
 
 
 def maintain_capacity(
     home: Path, *, limit_bytes: int, cancelled: Callable[[], bool] | None = None,
     deadline: float | None = None, commit_candidate: Callable | None = None,
+) -> dict[str, object]:
+    deadline = deadline if deadline is not None else time.monotonic() + _DEFAULT_MAINTENANCE_SECONDS
+    cancelled = cancelled or (lambda: False)
+    result = _maintain_capacity(home, limit_bytes, cancelled, deadline, commit_candidate or _commit_candidate)
+    if not cancelled():
+        _cleanup_unused_baselines(home, deadline)
+    return result
+
+
+def _maintain_capacity(
+    home: Path, limit_bytes: int, cancelled: Callable[[], bool], deadline: float, commit_candidate: Callable,
 ) -> dict[str, object]:
     """Prepare without a publication lock and try one short, optional commit.
 
@@ -484,14 +611,25 @@ def maintain_capacity(
     """
     _cleanup_capacity_temporary(home)
     root = home / "workspace" / "context"
-    commit_candidate = commit_candidate or _commit_candidate
-    deadline = deadline if deadline is not None else time.monotonic() + _DEFAULT_MAINTENANCE_SECONDS
-    cancelled = cancelled or (lambda: False)
 
     def expired():
         return cancelled() or time.monotonic() >= deadline
 
+    def cleanup():
+        if expired():
+            return
+        try:
+            cleanup_retired(home, seconds=min(0.02, deadline - time.monotonic()))
+        except Exception as exc:
+            logger.warning("PersonalContext retired cleanup failed (%s)", type(exc).__name__)
+
+    cleanup()
     # Preparation never owns a lock needed by normal publication or reads.
+    # Capture the publication generation before scanning or preparing any pages.
+    try:
+        generation = _file_signature(root / "description.md")
+    except FileNotFoundError:
+        generation = None
     sizes = _markdown_sizes(root)
     before_bytes = sum(sizes.values())
     result = {
@@ -502,7 +640,8 @@ def maintain_capacity(
         return result
     if expired():
         return {**result, "status": "over_limit", "reason": "time_budget"}
-    baseline = {relative: _file_signature(root / relative) for relative in sizes}
+    baseline = {relative: _file_signature(root / relative) for relative in sizes if relative != "description.md"}
+    baseline["description.md"] = generation
     try:
         with usage_lock(home).acquire(timeout=0):
             value = _load_usage(home)  # Invalid current records rebuild from the page scan below.
@@ -540,13 +679,9 @@ def maintain_capacity(
         Path(temporary) / ".owner.lock", timeout=0,
     ):
         candidate = Path(temporary) / "context"
-        _copy_tree(root, candidate)
-        if expired():
-            return {**result, "status": "over_limit", "reason": "time_budget"}
-        for relative in removed:
-            _extended_path(candidate / relative).unlink()
-        _repair_navigation(candidate, set(removed))
-        after_bytes = sum(_markdown_sizes(candidate).values())
+        replacements, deleted_paths = _prepare_capacity_candidate(root, candidate, set(removed), sizes)
+        after_bytes = (before_bytes - sum(sizes.get(path, 0) for path in deleted_paths)
+                       + sum(size - sizes.get(path, 0) for path, size in replacements.items()))
         if expired():
             return {**result, "status": "over_limit", "reason": "time_budget"}
         fingerprints = None
@@ -571,27 +706,15 @@ def maintain_capacity(
                 return {**result, "status": "over_limit", "reason": "usage_changed"}
             if expired():
                 return {**result, "status": "over_limit", "reason": "time_budget"}
-            candidate_paths = {
-                page.relative_to(candidate).as_posix(): page
-                for page in _walk_tree_paths(candidate)
-                if page.suffix.casefold() == ".md" and _path_is_file(page)
-            }
-            replacements = []
-            for relative, page in candidate_paths.items():
-                try:
-                    original = _extended_path(root / relative).read_bytes()
-                except FileNotFoundError:
-                    original = None
-                if _extended_path(page).read_bytes() != original:
-                    replacements.append(relative)
             manifest = Path(temporary) / "commit.json"
             manifest.write_text(json.dumps({
                 "root": str(root), "candidate": str(candidate),
                 "lock": str(_state_path(home, "context_update.lock")), "baseline": baseline,
                 "replace": sorted(replacements, key=lambda name: name == "description.md"),
-                "remove": sorted(set(sizes) - set(candidate_paths)),
+                "remove": sorted(deleted_paths),
             }), encoding="utf-8")
             outcome = commit_candidate(manifest, deadline=deadline, cancelled=cancelled)
+            cleanup()
             actually_removed = set(outcome.get("removed", []))
             if outcome["status"] != "succeeded":
                 result.update(

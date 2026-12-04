@@ -4,6 +4,7 @@ from abc import (
     ABC,
     abstractmethod,
 )
+from types import SimpleNamespace
 from typing import (
     Any,
     AsyncIterator,
@@ -38,6 +39,7 @@ from openjiuwen.core.foundation.llm.schema.message import (
     AssistantMessage,
     BaseMessage,
     ToolMessage,
+    UsageMetadata,
     UserMessage,
 )
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
@@ -81,6 +83,53 @@ class BaseModelClient(ABC):
         self.model_config = model_config
         self.model_client_config = model_client_config
         self._validate_config()
+
+    @classmethod
+    def parse_openai_usage_metadata(cls, usage: Any, *, model_name: str) -> Optional[UsageMetadata]:
+        """Map OpenAI-compatible SDK or HTTP usage to the shared metadata schema.
+
+        Args:
+            usage: Provider usage object or raw JSON dictionary, if reported.
+            model_name: Served model name, or the request model when absent.
+
+        Returns:
+            Normalized usage metadata, or None when no usage was reported.
+        """
+        if not usage:
+            return None
+        if isinstance(usage, dict):
+            # Cache helpers accept dicts; cost helpers also need attribute access
+            # on the nested cost/usage_cost objects returned by gateways.
+            usage = SimpleNamespace(**{
+                key: SimpleNamespace(**value)
+                if key in {"cost", "usage_cost"} and isinstance(value, dict) else value
+                for key, value in usage.items()
+            })
+        input_cost, output_cost, total_cost = cls._extract_cost_info(usage)
+        return UsageMetadata(
+            model_name=model_name,
+            input_tokens=getattr(usage, "prompt_tokens", 0) or 0,
+            output_tokens=getattr(usage, "completion_tokens", 0) or 0,
+            total_tokens=getattr(usage, "total_tokens", 0) or 0,
+            cache_tokens=cls._extract_cache_tokens(usage),
+            **cls._cache_usage_metadata(usage),
+            cache_creation_input_tokens=cls._extract_cache_creation_tokens(usage),
+            reasoning_tokens=cls._extract_reasoning_tokens(usage),
+            input_cost=input_cost,
+            output_cost=output_cost,
+            total_cost=total_cost,
+        )
+
+    @staticmethod
+    def _served_model_name(payload: Any) -> str:
+        """Read the served-model name from a provider response/chunk body.
+
+        gen_ai.response.model semantics: the model that actually served the
+        call. Gateways may route to a different backend than the request
+        config, so the response body wins when it carries a name. Returns ""
+        when absent, letting callers fall back to the request config.
+        """
+        return str(getattr(payload, "model", "") or "")
 
     @staticmethod
     def _extract_cache_tokens(obj: Any) -> int:
@@ -675,6 +724,10 @@ class BaseModelClient(ABC):
             )
 
         return params
+
+    def supports_reference_streaming(self) -> bool:
+        """Return False unless a client implements the reference invoke contract."""
+        return False
 
     @abstractmethod
     async def invoke(

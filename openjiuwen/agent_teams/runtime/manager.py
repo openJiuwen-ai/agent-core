@@ -88,12 +88,15 @@ from openjiuwen.core.session.agent_team import (
 )
 from openjiuwen.core.session.checkpointer import CheckpointerFactory
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
+from openjiuwen.harness_protocol.state import HarnessState
 
 if TYPE_CHECKING:
+    from openjiuwen.agent_teams import extensions as team_extensions
     from openjiuwen.agent_teams.agent.team_agent import TeamAgent
     from openjiuwen.agent_teams.experts.catalog import ExpertCatalog
     from openjiuwen.agent_teams.organization.runtime import OrganizationRuntimeManager
     from openjiuwen.agent_teams.schema.blueprint import TeamAgentSpec
+    from openjiuwen.core.events.protocol import ExtensionEventBusProtocol
 
 
 @dataclass(slots=True)
@@ -127,7 +130,11 @@ def _member_round_in_flight(agent: object) -> bool:
     if not callable(probe):
         return False
     try:
-        return bool(probe())
+        if probe():
+            return True
+        # PAUSING can still restore an interrupt cleared by its current round.
+        harness = getattr(agent, "harness", None)
+        return getattr(harness, "state", None) is HarnessState.PAUSING
     except Exception:
         team_logger.warning("interrupt resume could not read in-flight round state", exc_info=True)
         return False
@@ -136,10 +143,9 @@ def _member_round_in_flight(agent: object) -> bool:
 def _holds_a_different_interrupt(teammate: object) -> bool:
     """Return whether ``teammate`` is paused on an interrupt this answer did not select.
 
-    Admission already resumes a member that owns the answer, including a stale
-    permission card retargeted onto the only interrupt left. A member that
-    still has some other pending interrupt is not the round that cleared this
-    card.
+    Admission already resumes a member whose pending matches the answer.
+    A member with a different pending interrupt is not the round that may
+    restore this card.
     """
     probe = getattr(teammate, "has_pending_interrupt", None)
     if not callable(probe):
@@ -174,9 +180,9 @@ def _in_flight_teammate_may_own_answer(leader: "TeamAgent") -> bool:
 def _wait_for_sibling_interrupt(leader: "TeamAgent", result: DeliverResult) -> bool:
     """Return whether this rejection is the in-flight sibling-approval race.
 
-    A confirmed id mismatch is final. Busy means the member that was asked is
-    still in its resume round. An empty pending list is retried only while a
-    teammate round may write that state back.
+    A confirmed id mismatch is final. An empty pending list is retried only
+    while a teammate round may write that state back. Neither that round nor
+    its completion proves this answer was consumed.
     """
     if result.reason == "interrupt_resume_busy":
         return True
@@ -221,6 +227,15 @@ async def _admit_interactive_input(
             return DeliverResult.failure("interrupt_resume_unavailable")
         if member_result.ok or member_result.reason != "unsupported_interactive_input":
             return member_result
+    if result.reason != "unsupported_interactive_input":
+        return result
+    if (
+        callable(getattr(leader, "has_pending_interrupt", None))
+        and not _holds_a_different_interrupt(leader)
+        and _in_flight_teammate_may_own_answer(leader)
+    ):
+        # An empty leader cannot settle ownership while a member may restore it.
+        return DeliverResult.failure("interrupt_resume_unavailable")
     return result
 
 
@@ -256,7 +271,6 @@ async def _resume_interactive_input_when_ready(
     """
     busy_deadline: float | None = None
     unowned_deadline: float | None = None
-    saw_owner_in_flight = False
     while True:
         result = await attempt()
         if result.ok:
@@ -266,22 +280,15 @@ async def _resume_interactive_input_when_ready(
             and _in_flight_teammate_may_own_answer(leader)
         )
         if owner_in_flight:
-            # The running round clears sibling interrupts, then may raise the
-            # same call again. Keep the answer until that round is idle or the
-            # deadline passes. A session-level allow often runs the siblings
-            # inside this round, so the old cards never come back.
-            saw_owner_in_flight = True
+            # The running round may restore a sibling interrupt. Waiting only
+            # bounds retries; it does not establish this answer's consumption.
             now = time.monotonic()
             if unowned_deadline is None:
                 unowned_deadline = now + _INTERRUPT_RESUME_UNOWNED_WAIT_SECONDS
             if now < unowned_deadline:
                 await asyncio.sleep(_INTERRUPT_RESUME_RETRY_DELAY_SECONDS)
                 continue
-            return DeliverResult.failure("interrupt_already_resolved")
-        if saw_owner_in_flight and result.reason == "interrupt_resume_unavailable":
-            # The round that cleared the card has gone idle and did not leave
-            # an interrupt. The approval was consumed by that round.
-            return DeliverResult.failure("interrupt_already_resolved")
+            return result
         if not _wait_for_sibling_interrupt(leader, result):
             return result
         now = time.monotonic()
@@ -298,6 +305,7 @@ class TeamRuntimeManager:
     def __init__(self) -> None:
         self._pool: TeamRuntimePool = TeamRuntimePool()
         self._organization_runtime_manager: "OrganizationRuntimeManager | None" = None
+        self._extension_bus: "ExtensionEventBusProtocol | None" = None
 
     @staticmethod
     def set_expert_catalog(catalog: "ExpertCatalog | None") -> None:
@@ -323,6 +331,27 @@ class TeamRuntimeManager:
     def pool(self) -> TeamRuntimePool:
         """Process-local TeamRuntimePool tracking active team runtimes."""
         return self._pool
+
+    @property
+    def extension_bus(self) -> "ExtensionEventBusProtocol | None":
+        """The host-initialized extension bus injected for this Runner, if any.
+
+        None means no extension wiring: teams then run with the default
+        business behavior and no monitor-event bridge is mounted.
+        """
+        return self._extension_bus
+
+    def set_extension_bus(self, bus: "ExtensionEventBusProtocol | None") -> None:
+        """Inject the host-initialized extension bus (before first activate).
+
+        The bus must already have run ``ops.build`` — the team side only
+        triggers events and never registers on it. Passing None drops the
+        wiring; entries activated afterwards mount no bridge.
+
+        Args:
+            bus: A host-initialized bus, or None to unwire.
+        """
+        self._extension_bus = bus
 
     @property
     def organization_runtime_manager(self) -> "OrganizationRuntimeManager":
@@ -373,10 +402,7 @@ class TeamRuntimeManager:
         # and rebuilds it from the current model selection.  A running team is
         # intentionally left alone; its request is rejected by the normal
         # dispatch gate rather than being torn down mid-turn.
-        if (
-            pool_entry is not None
-            and pool_entry.state == RuntimeState.PAUSED
-        ):
+        if pool_entry is not None and pool_entry.state == RuntimeState.PAUSED:
             live_team_spec = pool_entry.agent.runtime_context.team_spec
             live_pool = list(live_team_spec.model_pool or []) if live_team_spec is not None else []
             live_strategy = live_team_spec.model_pool_strategy if live_team_spec is not None else None
@@ -385,8 +411,7 @@ class TeamRuntimeManager:
             live_pool_signature = [_entry_signature(entry) for entry in live_pool]
             requested_pool_signature = [_entry_signature(entry) for entry in requested_pool]
             selection_changed = live_pool_signature != requested_pool_signature or (
-                (live_pool_signature or requested_pool_signature)
-                and live_strategy != requested_strategy
+                (live_pool_signature or requested_pool_signature) and live_strategy != requested_strategy
             )
             if selection_changed:
                 change_reason = "pool" if live_pool_signature != requested_pool_signature else "strategy"
@@ -493,6 +518,7 @@ class TeamRuntimeManager:
                     shutdown_requested,
                     agent.lifecycle,
                 )
+                await self._stop_monitor_event_bridge(entry)
                 await agent.stop_coordination()
                 await self._pool.remove(team_name)
             else:
@@ -629,6 +655,7 @@ class TeamRuntimeManager:
         member = agent.team_member
         member_name = getattr(agent, "member_name", "?")
         try:
+
             async def _release_member_kvc() -> None:
                 harness = getattr(getattr(agent, "resources", None), "harness", None)
                 current_session = getattr(harness, "current_session", None)
@@ -687,6 +714,15 @@ class TeamRuntimeManager:
                 if member is not None:
                     await member.update_status(target)
                 return
+            from openjiuwen.agent_teams.harness.team_harness import TeamHarness
+
+            harness = getattr(getattr(agent, "resources", None), "harness", None)
+            if isinstance(harness, TeamHarness) and harness.pending_approval_startup() is not None:
+                # A targeted restart did not become live. The leader's recovery
+                # task owns the claim and will release it after this teardown.
+                await agent.stop_coordination()
+                return
+
             team_logger.info(
                 "finalize_member: pausing team member {}; marking READY for next assignment",
                 member_name,
@@ -1178,6 +1214,7 @@ class TeamRuntimeManager:
         mark_cancellation_cause(session_id, CancellationCause.CANCEL)
         token = set_session_id(session_id)
         try:
+            await self._stop_monitor_event_bridge(entry)
             if self._organization_runtime_manager is not None:
                 await self._organization_runtime_manager.release_team(team_id=team_name, session_id=session_id)
             await entry.agent.stop_coordination()
@@ -1550,6 +1587,77 @@ class TeamRuntimeManager:
         team_in_db = await db.team.team_exists(team_name)
         return team_in_session, team_in_db, team_db_state
 
+    def _inject_extension_bus(self, spec: "TeamAgentSpec") -> None:
+        """Seed the extension bus into the spec's build-context extras.
+
+        The cold build paths (create / new-in-session / cold recover) all
+        assemble the leader through the spec's build context, and the
+        per-member derive copies carry extras into the rail factories — so
+        one seed here reaches the policy rail of the freshly built runtime,
+        including its native rebuilds. A spec without a build context (nor
+        a seed to materialize one) stays unwired: its members run with the
+        default policy.
+        """
+        bus = self._extension_bus
+        if bus is None:
+            return
+        if spec.build_context is None:
+            spec.materialize_build_context()
+        build_context = spec.build_context
+        extras = getattr(build_context, "extras", None)
+        if isinstance(extras, dict):
+            from openjiuwen.agent_teams.rails.team_context import TeamHandleKey
+
+            extras[TeamHandleKey.EXTENSION_BUS] = bus
+
+    async def _start_monitor_event_bridge(
+        self,
+        agent: "TeamAgent",
+        team_name: str,
+        session_id: str,
+    ) -> "team_extensions.TeamMonitorEventBridge | None":
+        """Mount the extension monitor-event bridge for a freshly built entry.
+
+        No bus wiring means no bridge and no listener — the zero-overhead
+        no-extension path. The listener registers before the consumer task
+        starts so no enqueued notification waits for a task that is not yet
+        draining.
+
+        Lazy imports: the extensions package pulls the prompts chain, which
+        the rest of manager.py keeps out of import time (same convention as
+        the TeamAgent import below).
+        """
+        bus = self._extension_bus
+        if bus is None:
+            return None
+        from openjiuwen.agent_teams.extensions.events import build_monitor_event_dispatcher
+        from openjiuwen.agent_teams.extensions.monitor_event_bridge import TeamMonitorEventBridge
+
+        bridge = TeamMonitorEventBridge(
+            team_name=team_name,
+            session_id=session_id,
+            dispatcher=build_monitor_event_dispatcher(bus),
+        )
+        agent.add_event_listener(bridge.on_internal_event)
+        await bridge.start()
+        return bridge
+
+    async def _stop_monitor_event_bridge(self, entry: ActiveTeam) -> None:
+        """Dismount the entry's bridge: stop accepting, drain nothing, detach.
+
+        Stop order: the bridge stops accepting and its consumer exits
+        (unprocessed notifications count as dropped, never replayed), then
+        the listener detaches so the soon-to-be-torn-down coordination loop
+        no longer delivers into a closed bridge. A pause keeps the bridge —
+        only the stop paths call this.
+        """
+        bridge = entry.monitor_event_bridge
+        if bridge is None:
+            return
+        entry.monitor_event_bridge = None
+        await bridge.stop()
+        entry.agent.remove_event_listener(bridge.on_internal_event)
+
     async def _apply_action(
         self,
         action: RunAction,
@@ -1601,6 +1709,7 @@ class TeamRuntimeManager:
         # would relabel the new team's internal failures as user actions.
         clear_cancellation_cause(session_id)
         if kind is RunActionKind.COLD_RECOVER:
+            self._inject_extension_bus(spec)
             # Lazy import: TeamAgent's module pulls in heavy deps (rails,
             # prompts) that the rest of manager.py doesn't need at import time.
             from openjiuwen.agent_teams.agent.team_agent import TeamAgent
@@ -1621,10 +1730,9 @@ class TeamRuntimeManager:
             await backend.db.initialize()
             await backend.db.member.reset_cold_recovery_execution_status(team_name, (leader_name,))
         elif kind is RunActionKind.NEW_TEAM_IN_SESSION:
+            self._inject_extension_bus(spec)
             await self._pre_run_with_inputs(team_session, inputs)
-            agent = (
-                spec.build(conversation_mode="group_chat") if requested_mode == "group_chat" else spec.build()
-            )
+            agent = spec.build(conversation_mode="group_chat") if requested_mode == "group_chat" else spec.build()
             await agent.resume_for_new_session(team_session)
             # team_in_db is True at this point — the team row exists, so there
             # may be teammate rows left over from before the stop (status
@@ -1637,10 +1745,9 @@ class TeamRuntimeManager:
             # it has no dependency on teammates being spawned first.
             await self._flush_team_manifest(agent, team_session)
         elif kind is RunActionKind.CREATE:
+            self._inject_extension_bus(spec)
             await self._pre_run_with_inputs(team_session, inputs)
-            agent = (
-                spec.build(conversation_mode="group_chat") if requested_mode == "group_chat" else spec.build()
-            )
+            agent = spec.build(conversation_mode="group_chat") if requested_mode == "group_chat" else spec.build()
             await self._flush_team_manifest(agent, team_session)
         else:
             raise RuntimeError(f"Unhandled RunActionKind: {kind!r}")
@@ -1656,6 +1763,7 @@ class TeamRuntimeManager:
                 agent=agent,
                 current_session_id=session_id,
                 state=RuntimeState.RUNNING,
+                monitor_event_bridge=await self._start_monitor_event_bridge(agent, team_name, session_id),
             )
         )
         return TeamRuntimeActivation(agent=agent, session=team_session, action=action)

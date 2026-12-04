@@ -29,6 +29,7 @@ from openjiuwen.harness.rails.evolution import (
     SymphonyGraphEvolutionInput,
     SymphonyGraphEvolutionRail,
     TeamSymphonyGraphEvolutionRail,
+    TeamMemberSkillEvolutionRail,
     TeamSkillEvolutionRail,
     TeamContextEvolutionRail,
     TeamInsightBuffer,
@@ -54,6 +55,8 @@ from openjiuwen.harness.rails.memory import (
     CodingMemoryRail,
     ExternalMemoryRail,
     JiuwenMemoryRail,
+    JiuwenMemoryCodingRail,
+    JiuwenTeamMemoryRail,
     MemoryRail,
 )
 from openjiuwen.harness.rails.progressive_tool_rail import ProgressiveToolRail
@@ -106,6 +109,8 @@ __all__ = [
     "ExternalMemoryRail",
     "HeartbeatRail",
     "JiuwenMemoryRail",
+    "JiuwenMemoryCodingRail",
+    "JiuwenTeamMemoryRail",
     "ModelAnomalyDetectionRail",
     "ToolLoopCompactConfig",
     "LspRail",
@@ -139,6 +144,7 @@ __all__ = [
     "TaskCompletionRail",
     "TaskPlanningRail",
     "TeamSkillCreateRail",
+    "TeamMemberSkillEvolutionRail",
     "TeamSkillEvolutionRail",
     "TeamSymphonyGraphEvolutionRail",
     "TeamSkillRail",

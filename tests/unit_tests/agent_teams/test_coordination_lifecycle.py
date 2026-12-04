@@ -16,14 +16,20 @@ from openjiuwen.agent_teams.agent.coordination.event_bus import (
     InnerEventType,
 )
 from openjiuwen.agent_teams.agent.coordination.kernel import CoordinationKernel
+from openjiuwen.agent_teams.agent.scheduling.scheduler import TeamScheduler
 from openjiuwen.agent_teams.harness.state import HarnessState
+from openjiuwen.agent_teams.messager.base import MessagerTransportConfig
+from openjiuwen.agent_teams.messager.inprocess import InProcessMessager
 from openjiuwen.agent_teams.runtime.metadata import (
     merge_pending_resume,
     read_pending_resume,
 )
 from openjiuwen.agent_teams.schema.events import (
     EventMessage,
+    MemberRestartedEvent,
+    MemberStatusChangedEvent,
     TeamEvent,
+    TeamTopic,
 )
 from openjiuwen.agent_teams.schema.status import (
     EXECUTION_TRANSITIONS,
@@ -72,6 +78,9 @@ def _make_kernel_host(
         ),
         spawn_manager=SimpleNamespace(
             spawned_handles={},
+            arm_approval_recovery=MagicMock(),
+            disarm_approval_recovery=MagicMock(),
+            cancel_approval_recovery_tasks=AsyncMock(),
             cancel_recovery_tasks=AsyncMock(),
             shutdown_all_handles=AsyncMock(),
         ),
@@ -90,6 +99,36 @@ def _make_kernel_host(
         ),
         persist_allocator_state=MagicMock(),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+@pytest.mark.parametrize("operation", ["pause", "stop"])
+async def test_kernel_drains_host_notifications_before_session_release(operation):
+    host = _make_kernel_host()
+    kernel = CoordinationKernel(host)
+    kernel._lifecycle_state = "running"
+    kernel._event_bus = SimpleNamespace(stop=AsyncMock(), is_running=True)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def drain():
+        kernel._event_bus.stop.assert_awaited_once()
+        entered.set()
+        await release.wait()
+        host.session_manager.release_session.assert_not_called()
+
+    kernel._dispatcher = SimpleNamespace(
+        group_message=SimpleNamespace(cancel_host_notifications=drain),
+        team_completion=SimpleNamespace(wait_for_completion_publish=AsyncMock()),
+    )
+    task = asyncio.create_task(getattr(kernel, operation)())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        host.session_manager.release_session.assert_not_called()
+    finally:
+        release.set()
+        await task
+    host.session_manager.release_session.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -454,6 +493,70 @@ async def test_start_leaves_an_unpaused_round_alone():
 
 @pytest.mark.asyncio
 @pytest.mark.level0
+@pytest.mark.parametrize("cancel_at", ["scheduler_scan", "round_resume"])
+async def test_cancel_start_of_paused_scheduled_team(cancel_at):
+    host = _make_kernel_host()
+    session = _StubSession()
+    host.session_manager.team_session = session
+    host.resources.harness.state = HarnessState.PAUSED
+    host.resources.harness.paused_query = "continue the round"
+    host.infra.team_backend = _framework_backend(existing_team=object())
+    host.infra.team_backend.db.member = SimpleNamespace(reset_paused_member_execution_status=AsyncMock())
+    host.recover_team = AsyncMock()
+    kernel = _arm_kernel_for_start(host)
+    kernel._lifecycle_state = "paused"
+    bus = EventBus(role=TeamRole.LEADER)
+    kernel._event_bus = bus
+    kernel._dispatcher.dispatch = AsyncMock()
+    kernel._dispatcher.team_completion.wait_for_completion_publish = AsyncMock()
+    kernel._dispatcher.group_message = SimpleNamespace(cancel_host_notifications=AsyncMock())
+
+    entered = asyncio.Event()
+
+    async def wait_for_cancellation():
+        entered.set()
+        await asyncio.Future()
+
+    scheduler = TeamScheduler(
+        host,
+        blueprint=SimpleNamespace(spec=SimpleNamespace(
+            team_name=host.team_name, default_max_review_rounds=3, review_stall_timeout=60,
+        )),
+        infra=host.infra,
+    )
+    scheduler._scan = AsyncMock(side_effect=wait_for_cancellation if cancel_at == "scheduler_scan" else None)
+    kernel._scheduler = scheduler
+    host.stream_controller.resume_agent.side_effect = wait_for_cancellation
+    start = asyncio.create_task(kernel.start(session))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=3)
+        assert scheduler.is_active
+        assert bus.is_running
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start
+
+        if cancel_at == "round_resume":
+            assert kernel._lifecycle_state == "running"
+            assert bus.is_running
+            await kernel.pause()  # Persistent-team cleanup invoked by Runner finalization.
+            host.stream_controller.pause_agent.assert_awaited_once()
+            host.stream_controller.close_stream.assert_called_once()
+            host.session_manager.release_session.assert_called_once()
+        else:
+            host.stream_controller.resume_agent.assert_not_awaited()
+        assert kernel._lifecycle_state == "paused"
+        assert not scheduler.is_active
+        assert not bus.is_running
+    finally:
+        if not start.done():
+            start.cancel()
+            await asyncio.gather(start, return_exceptions=True)
+        await bus.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
 async def test_stop_extracts_memory_when_stopping_from_running():
     """Direct stop from running performs final memory extraction before teardown."""
     memory_manager = SimpleNamespace(
@@ -528,6 +631,7 @@ def _framework_backend(existing_team: object | None) -> SimpleNamespace:
             team=SimpleNamespace(get_team=AsyncMock(return_value=existing_team)),
         ),
         build_team=AsyncMock(),
+        flush_pending_build_events=AsyncMock(),
     )
 
 
@@ -635,3 +739,273 @@ async def test_start_never_builds_a_team_for_a_non_leader():
     await kernel.start(session)
 
     backend.build_team.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_start_flushes_pending_build_events_after_subscription():
+    """Framework bootstrap publishes the buffered build events once subscribed.
+
+    ``build_team`` runs before the kernel has subscribed to its topics, so
+    it buffers the build-time events on the backend instead of publishing
+    them (the bus drops subscriber-less publishes). ``start`` must flush the
+    parked buffer, and only after ``subscribe_transport`` succeeded.
+    """
+    session = _StubSession()
+    calls: list[str] = []
+    messager = SimpleNamespace(
+        subscribe=AsyncMock(side_effect=lambda *args: calls.append("subscribe")),
+        register_direct_message_handler=AsyncMock(),
+    )
+    host = _make_kernel_host(messager=messager)
+    host.session_manager.team_session = session
+    host.recover_team = AsyncMock()
+    kernel = _arm_kernel_for_start(host)
+    kernel._event_bus.is_running = False
+    kernel._dispatcher.dispatch = AsyncMock()
+    host.seed_member_registry.side_effect = lambda: calls.append("seed")
+    host.blueprint = SimpleNamespace(spec=_framework_spec())
+    backend = _framework_backend(existing_team=None)
+    backend.flush_pending_build_events = AsyncMock(side_effect=lambda: calls.append("flush"))
+    host.infra.team_backend = backend
+
+    await kernel.start(session)
+
+    assert backend.build_team.await_args.kwargs["defer_event_publish"] is True
+    backend.flush_pending_build_events.assert_awaited_once()
+    # The flush runs after every transport subscription, never before them.
+    assert calls.index("seed") < calls.index("subscribe")
+    assert calls[-1] == "flush"
+
+
+@pytest.mark.asyncio
+async def test_recovery_buffers_ready_published_during_member_snapshot():
+    from openjiuwen.agent_teams.context import get_session_id
+
+    leader = InProcessMessager(config=MessagerTransportConfig(node_id="leader-1"))
+    teammate = InProcessMessager(config=MessagerTransportConfig(node_id="recovering-teammate"))
+    host = _make_kernel_host(messager=leader)
+    host.state = SimpleNamespace(event_listeners=[])
+    host.infra.team_backend = _framework_backend(existing_team=object())
+    host.recover_team = AsyncMock()
+    kernel = _arm_kernel_for_start(host)
+    kernel._event_bus.is_running = False
+    kernel._dispatcher.dispatch = AsyncMock()
+    event = EventMessage.from_event(MemberStatusChangedEvent(
+        team_name=host.team_name,
+        member_name="recovering-teammate",
+        old_status=MemberStatus.RESTARTING.value,
+        new_status=MemberStatus.READY.value,
+    ))
+
+    async def seed_member_registry():
+        host.recover_team.assert_awaited_once()
+        kernel._event_bus.start.assert_not_awaited()
+        topic = TeamTopic.TEAM.build(get_session_id(), host.team_name)
+        await teammate.publish(topic, event)
+        await leader.publish(topic, EventMessage.from_event(MemberRestartedEvent(
+            team_name=host.team_name, member_name="recovering-teammate",
+        )))
+        kernel._event_bus.enqueue.assert_awaited_once()
+
+    host.seed_member_registry = seed_member_registry
+    try:
+        await kernel.start(_StubSession())
+        kernel._event_bus.start.assert_awaited_once()
+        received = kernel._event_bus.enqueue.await_args_list[0].args[0]
+        assert received.event_type == TeamEvent.MEMBER_STATUS_CHANGED
+        assert received.get_payload().new_status == MemberStatus.READY.value
+    finally:
+        await kernel.unsubscribe_transport()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_stage", ["task_subscription", "leader_ready", "build_flush"])
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+async def test_recovery_discards_failed_start_events_and_retries_same_kernel(monkeypatch, failure_stage, error):
+    from openjiuwen.agent_teams.context import get_session_id
+
+    leader = InProcessMessager(config=MessagerTransportConfig(node_id="leader-1"))
+    teammate = InProcessMessager(config=MessagerTransportConfig(node_id="retry-teammate"))
+    host = _make_kernel_host(messager=leader)
+    host.state = SimpleNamespace(event_listeners=[])
+    backend = _framework_backend(existing_team=object())
+    host.infra.team_backend = backend
+    host.recover_team = AsyncMock()
+    kernel = _arm_kernel_for_start(host)
+    bus = EventBus(role=TeamRole.LEADER)
+    kernel._event_bus = bus
+    dispatch = AsyncMock()
+    kernel._dispatcher.dispatch = dispatch
+    session = _StubSession()
+    topic = TeamTopic.TEAM.build(get_session_id(), host.team_name)
+    task_topic = TeamTopic.TASK.build(get_session_id(), host.team_name)
+    original_subscribe = leader.subscribe
+    attempts: list[str] = []
+    stale_handlers = []
+    failing = True
+
+    def ready_event(member_name: str) -> EventMessage:
+        return EventMessage.from_event(MemberStatusChangedEvent(
+            team_name=host.team_name,
+            member_name=member_name,
+            old_status=MemberStatus.RESTARTING.value,
+            new_status=MemberStatus.READY.value,
+        ))
+
+    async def fail_if(stage: str) -> None:
+        if failing and failure_stage == stage:
+            await teammate.publish(topic, ready_event("stale-member"))
+            raise error("startup interrupted")
+
+    async def subscribe(topic_id, handler):
+        attempts.append(topic_id)
+        await original_subscribe(topic_id, handler)
+        if failing and topic_id == topic:
+            stale_handlers.append(handler)
+        if topic_id == task_topic:
+            await fail_if("task_subscription")
+
+    monkeypatch.setattr(leader, "subscribe", subscribe)
+
+    async def update_status(_status):
+        await fail_if("leader_ready")
+
+    async def flush():
+        await fail_if("build_flush")
+
+    host.update_status.side_effect = update_status
+    backend.flush_pending_build_events.side_effect = flush
+    try:
+        with pytest.raises(error, match="startup interrupted"):
+            await kernel.start(session)
+        assert not kernel.is_running
+        assert not kernel.subscribed_topics
+        dispatch.assert_not_awaited()
+
+        failing = False
+        attempts.clear()
+        await kernel.start(session)
+        expected_topics = [value.build(get_session_id(), host.team_name) for value in TeamTopic]
+        assert attempts == expected_topics
+        assert kernel.subscribed_topics == expected_topics
+
+        await stale_handlers[0](ready_event("stale-member"))
+        await teammate.publish(topic, ready_event("fresh-member"))
+        await asyncio.wait_for(bus._event_queue.join(), timeout=1)
+        member_names = [
+            call.args[0].get_payload().member_name
+            for call in dispatch.await_args_list
+            if call.args[0].event_type == TeamEvent.MEMBER_STATUS_CHANGED
+        ]
+        assert member_names == ["fresh-member"]
+    finally:
+        await kernel.unsubscribe_transport()
+        await bus.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_start_retries_pending_flush_left_by_a_failed_start():
+    """A mid-``start`` failure parks the buffer; the next start flushes it.
+
+    Regression guard. The team row already exists after the failed start,
+    so the retry takes the recovery branch — without the parked buffer it
+    would never publish the one-shot build-time events again, and plugins
+    would miss ``team_created`` exactly like the original bug.
+    """
+    session = _StubSession()
+    messager = SimpleNamespace(
+        subscribe=AsyncMock(),
+        register_direct_message_handler=AsyncMock(),
+    )
+    host = _make_kernel_host(messager=messager)
+    host.session_manager.team_session = session
+    host.recover_team = AsyncMock()
+    kernel = _arm_kernel_for_start(host)
+    host.blueprint = SimpleNamespace(spec=_framework_spec())
+    backend = _framework_backend(existing_team=None)
+    host.infra.team_backend = backend
+
+    # First start: the team builds, then the tail of ``start`` fails.
+    host.update_status = AsyncMock(side_effect=RuntimeError("status backend down"))
+    with pytest.raises(RuntimeError, match="status backend down"):
+        await kernel.start(session)
+    backend.flush_pending_build_events.assert_not_awaited()
+
+    # Retry: the team row is there now, so this start takes the recovery
+    # branch — and must still flush what the failed start left parked.
+    backend.db.team.get_team.return_value = object()
+    host.update_status = AsyncMock()
+    await kernel.start(session)
+
+    backend.build_team.assert_awaited_once()
+    host.recover_team.assert_awaited_once()
+    backend.flush_pending_build_events.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_start_subscription_failure_leaves_pending_buffer_for_retry():
+    """A subscription failure surfaces the error; the parked buffer is retried later.
+
+    The flush runs strictly after the subscriptions succeed, so a transport
+    failure must never emit the team-created notice on the failing start —
+    the next start re-flushes the parked buffer instead.
+    """
+    session = _StubSession()
+    messager = SimpleNamespace(
+        subscribe=AsyncMock(side_effect=RuntimeError("transport down")),
+        register_direct_message_handler=AsyncMock(),
+    )
+    host = _make_kernel_host(messager=messager)
+    host.session_manager.team_session = session
+    host.recover_team = AsyncMock()
+    kernel = _arm_kernel_for_start(host)
+    host.blueprint = SimpleNamespace(spec=_framework_spec())
+    backend = _framework_backend(existing_team=None)
+    host.infra.team_backend = backend
+
+    with pytest.raises(RuntimeError, match="transport down"):
+        await kernel.start(session)
+
+    backend.flush_pending_build_events.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+@pytest.mark.parametrize("operation", ["pause", "stop"])
+@pytest.mark.parametrize("role", [TeamRole.LEADER, TeamRole.TEAMMATE])
+async def test_jiuwen_pending_write_does_not_delay_session_release(operation, role):
+    from openjiuwen.harness.rails import JiuwenTeamMemoryRail
+    from tests.unit_tests.harness.rails.test_jiuwen_memory_rail import MockAgent, MockMemoryProvider
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def write(*_args, **_kwargs):
+        started.set()
+        await release.wait()
+
+    provider = MockMemoryProvider()
+    provider.sync_turn = AsyncMock(side_effect=write)
+    provider.shutdown = AsyncMock()
+    rail = JiuwenTeamMemoryRail(provider)
+    rail.init(MockAgent())
+    rail._submit_sources([{"id": "turn", "role": "user", "text": "remember"}])
+    host = _make_kernel_host()
+    host.role = role
+    host.resources.harness.find_rails = MagicMock(return_value=[rail])
+    host.resources.harness.dispose.side_effect = rail.close_in_background
+    kernel = CoordinationKernel(host)
+    kernel._lifecycle_state = "running"
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(getattr(kernel, operation)(), 2)
+        host.session_manager.release_session.assert_called_once()
+        provider.shutdown.assert_not_awaited()
+        assert rail._writes
+    finally:
+        release.set()
+        await asyncio.wait_for(rail.aclose(), 2)
+    provider.sync_turn.assert_awaited_once()
+    provider.shutdown.assert_awaited_once()

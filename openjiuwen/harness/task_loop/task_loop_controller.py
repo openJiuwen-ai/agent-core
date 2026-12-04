@@ -14,6 +14,7 @@ from openjiuwen.core.common.run_context import RunContext
 from openjiuwen.core.controller.base import Controller
 from openjiuwen.core.controller.schema.event import InputEvent
 from openjiuwen.core.session.agent import Session
+from openjiuwen.core.single_agent.rail.base import SteeringInput
 from openjiuwen.harness.task_loop.loop_queues import (
     LoopQueues,
 )
@@ -143,6 +144,22 @@ class TaskLoopController(Controller):
         queues = self._get_interaction_queues()
         if queues is not None:
             return queues.drain_follow_up()
+        return []
+
+    def drain_steering(self) -> List["str | SteeringInput"]:
+        """Drain steering messages left unconsumed in handler queues.
+
+        A steer that landed after the ReAct loop's final queue check has no
+        next model call to deliver it. The round-settle path rescues those
+        into the follow-up admission so they are not stranded; nothing else
+        should read this queue — the inner loop drains it per model call.
+
+        Returns:
+            Queued steering inputs, oldest first.
+        """
+        queues = self._get_interaction_queues()
+        if queues is not None:
+            return queues.drain_steering()
         return []
 
     def enqueue_follow_up(self, msg: str) -> None:

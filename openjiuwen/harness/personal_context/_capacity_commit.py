@@ -12,23 +12,33 @@ import stat
 import sys
 import time
 from pathlib import Path
+from typing import Callable
 
 from filelock import FileLock, Timeout
 
+if __package__:
+    from .context_retirement import active_sandbox_ids, retire_empty_topic, retire_page
+else:
+    from context_retirement import active_sandbox_ids, retire_empty_topic, retire_page
 
-def _safe_path(root: Path, relative: str = "") -> Path:
+
+def _safe_path(root: Path, relative: str = "", *, checked_parents: set[Path] | None = None) -> Path:
     path = root / relative
     if relative:
         relative_path = Path(relative)
         if relative_path.anchor or ".." in relative_path.parts or ":" in relative:
             raise ValueError("invalid maintenance path")
     for item in (path, *path.parents):
+        if item != path and checked_parents is not None and item in checked_parents:
+            break
         try:
             info = item.lstat()
         except FileNotFoundError:
             continue
         if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
             raise ValueError("maintenance path is a link")
+        if checked_parents is not None and stat.S_ISDIR(info.st_mode):
+            checked_parents.add(item)
     if os.name == "nt" and not str(path).startswith("\\\\?\\"):
         value = str(path.absolute())
         if value.startswith("\\\\"):
@@ -43,34 +53,86 @@ def _signature(path: Path) -> list[int]:
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
-def commit(manifest: dict, *, seconds: float) -> dict:
+def _markdown_sizes(root: Path) -> dict[str, int]:
+    """Read only file metadata, using the same path guards as publication."""
+    root = _safe_path(root)
+    checked_parents: set[Path] = set()
+    sizes = {}
+    for current, directories, files in os.walk(root, followlinks=False):
+        for name in [*directories, *files]:
+            page = _safe_path(Path(current), name, checked_parents=checked_parents)
+            if page.suffix.casefold() == ".md" and page.is_file():
+                sizes[page.relative_to(root).as_posix()] = page.stat().st_size
+    return sizes
+
+
+def _publication_waiting(state: Path) -> bool:
+    """Observe normal publication intent across processes without waiting."""
+    priority = state / "context_priority.lock"
+    if not priority.exists():
+        return False
+    try:
+        with FileLock(priority, timeout=0):
+            return False
+    except (Timeout, OSError):
+        return True
+
+
+def commit(
+    manifest: dict, *, seconds: float, deadline: float | None = None,
+    on_commit: Callable[[], None] | None = None,
+) -> dict:
     """Apply only prepared changes, never rewrite the entire published tree."""
-    deadline = time.monotonic() + seconds
+    deadline = deadline if deadline is not None else time.monotonic() + seconds
     if seconds <= 0:
         return {"status": "over_limit", "reason": "time_budget", "removed": []}
     root = _safe_path(Path(manifest["root"]))
     candidate = _safe_path(Path(manifest["candidate"]))
     lock_path = _safe_path(Path(manifest["lock"]))
-    retired = _safe_path(candidate.parent / "retired")
-    retired.mkdir(exist_ok=True)
+    home = lock_path.parent.parent
+    if root != _safe_path(home, "workspace/context"):
+        raise ValueError("maintenance root does not match state")
     removed = []
+    if _publication_waiting(lock_path.parent):
+        return {"status": "over_limit", "reason": "publication_busy", "removed": removed}
+
+    def unchanged(relative, checked_parents=None):
+        try:
+            current = _signature(_safe_path(root, relative, checked_parents=checked_parents))
+        except FileNotFoundError:
+            current = None
+        return current == manifest["baseline"].get(relative)
+
+    # Only mutation targets can veto this optional batch. A reference in an
+    # unrelated page must not keep an otherwise unused body alive.
+    checked_parents: set[Path] = set()
+    for relative in set(manifest["replace"]) | set(manifest["remove"]) | {"description.md"}:
+        if time.monotonic() >= deadline:
+            return {"status": "over_limit", "reason": "time_budget", "removed": removed}
+        if not unchanged(relative, checked_parents):
+            return {"status": "over_limit", "reason": "context_changed", "removed": removed}
+    deadline = min(deadline, time.monotonic() + seconds)
+    if on_commit is not None:
+        on_commit()
     try:
         with FileLock(lock_path, timeout=0):
-            for relative, expected in manifest["baseline"].items():
-                if time.monotonic() >= deadline:
-                    return {"status": "over_limit", "reason": "time_budget", "removed": removed}
+            if _publication_waiting(lock_path.parent):
+                return {"status": "over_limit", "reason": "publication_busy", "removed": removed}
+            if not unchanged("description.md"):
+                return {"status": "over_limit", "reason": "context_changed", "removed": removed}
+            if manifest["remove"]:
                 try:
-                    current = _signature(_safe_path(root, relative))
-                except FileNotFoundError:
-                    current = None
-                if current != expected:
-                    return {"status": "over_limit", "reason": "context_changed", "removed": removed}
+                    active_sandbox_ids(home)
+                except (OSError, ValueError):
+                    return {"status": "over_limit", "reason": "sandbox_state_unavailable", "removed": removed}
             # Root replacement is the normal publication's generation marker.
             # Repair links first. An interrupted maintenance may leave extra
             # bodies, but must never delete before their references are repaired.
             for relative in manifest["replace"]:
                 if time.monotonic() >= deadline:
                     return {"status": "over_limit", "reason": "time_budget", "removed": removed}
+                if not unchanged(relative):
+                    return {"status": "over_limit", "reason": "context_changed", "removed": removed}
                 source = _safe_path(candidate, relative)
                 destination = _safe_path(root, relative)
                 os.replace(source, destination)
@@ -82,17 +144,21 @@ def commit(manifest: dict, *, seconds: float) -> dict:
             for relative in bodies:
                 if time.monotonic() >= deadline:
                     return {"status": "over_limit", "reason": "time_budget", "removed": removed}
-                _safe_path(root, relative).unlink(missing_ok=True)
+                if not unchanged(relative):
+                    return {"status": "over_limit", "reason": "context_changed", "removed": removed}
+                retire_page(home, relative)
                 removed.append(relative)
-            for index, relative in enumerate(descriptions):
+            for relative in descriptions:
                 if time.monotonic() >= deadline:
                     return {"status": "over_limit", "reason": "time_budget", "removed": removed}
+                if not unchanged(relative):
+                    return {"status": "over_limit", "reason": "context_changed", "removed": removed}
                 directory = _safe_path(root, relative).parent
                 # Move an empty topic together with its description. Interruption
                 # must never leave a published directory without navigation.
                 if any(item.name.casefold() != "description.md" for item in directory.iterdir()):
                     return {"status": "over_limit", "reason": "context_changed", "removed": removed}
-                os.replace(directory, retired / str(index))
+                retire_empty_topic(home, Path(relative).parent.as_posix())
                 removed.append(relative)
     except Timeout:
         return {"status": "over_limit", "reason": "publication_busy", "removed": removed}
@@ -102,10 +168,12 @@ def commit(manifest: dict, *, seconds: float) -> dict:
 if __name__ == "__main__":
     try:
         plan = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-        # Startup/imports run without the publication lock. Tell the parent
-        # when the short mutation window begins so it can enforce it by kill.
-        Path(sys.argv[1]).with_suffix(".ready").touch()
-        result = commit(plan, seconds=min(float(sys.argv[3]), max(0, float(sys.argv[2]) - time.monotonic())))
+        # Imports and snapshot checks use the overall budget. Signal the parent
+        # only when the short mutation window starts, immediately before locking.
+        result = commit(
+            plan, seconds=float(sys.argv[3]), deadline=float(sys.argv[2]),
+            on_commit=lambda: Path(sys.argv[1]).with_suffix(".ready").touch(),
+        )
     except Exception as exc:
         result = {"status": "failed", "reason": type(exc).__name__, "removed": []}
     # This stream is the parent's JSON result protocol, not a log sink.

@@ -18,6 +18,7 @@ from openjiuwen.agent_teams.agent.blueprint import TeamAgentBlueprint
 from openjiuwen.agent_teams.agent.infra import TeamInfra
 from openjiuwen.agent_teams.agent.payload import SpawnPayloadBuilder
 from openjiuwen.agent_teams.agent.resources import PrivateAgentResources
+from openjiuwen.agent_teams.goal import resolve_goal_spec, to_stop_config
 from openjiuwen.agent_teams.group_chat.tools import group_chat_prompt
 from openjiuwen.agent_teams.harness import TeamHarness
 from openjiuwen.agent_teams.messager import (
@@ -99,7 +100,7 @@ def _resolve_team_mode(spec: TeamAgentSpec) -> str:
     # "hybrid": the leader keeps its spawn_* tools so the roster can
     # still grow at runtime. Lock it down by setting an explicit
     # "predefined" team_mode.
-    avatar_roles = {TeamRole.HUMAN_AGENT, TeamRole.PASSIVE_HUMAN, TeamRole.BRIDGE_AGENT}
+    avatar_roles = {TeamRole.HUMAN_AGENT, TeamRole.PASSIVE_HUMAN, TeamRole.BRIDGE_AGENT, TeamRole.HOST_MANAGED}
     non_avatar_predefined = [m for m in spec.predefined_members if m.role_type not in avatar_roles]
     return "hybrid" if non_avatar_predefined else "default"
 
@@ -548,10 +549,31 @@ class AgentConfigurator:
 
         The default path builds a ``TeamHarness`` over DeepAgent. When
         ``member_runtime`` is supplied (e.g. an ``ExternalCliRuntime`` for an
-        external CLI member), it is adopted as-is and the DeepAgent / rail /
+        external CLI member) -- or built here for a leader whose spec names a
+        third-party harness -- it is adopted as-is and the DeepAgent / rail /
         memory setup is skipped — coordination still drives it
         through the same :class:`MemberRuntime` surface.
         """
+        leads_external_harness = ctx.role == TeamRole.LEADER and bool(ctx.cli_agent)
+        if member_runtime is None and leads_external_harness and self.team_backend is not None:
+            # A leader on a third-party harness (``LeaderSpec.cli_agent``).
+            # Unlike a spawned member, nobody hands it a runtime: it is built
+            # here, session-free, and bound to its session on every start.
+            from openjiuwen.agent_teams.spawn.external_leader import build_external_leader_runtime
+
+            member_runtime = build_external_leader_runtime(
+                spec,
+                ctx,
+                agent_id=self._card.id,
+                team_backend=self.team_backend,
+            )
+            if spec.enable_swarmflow and self.swarmflow is None:
+                # Same single construction point as the DeepAgent leader's:
+                # the team-level container every member's runs draw on.
+                from openjiuwen.agent_teams.rails.elements import observability_rail_specs
+                from openjiuwen.agent_teams.workflow.swarmflow_infra import build_swarmflow_infra
+
+                self.swarmflow = build_swarmflow_infra(spec, ctx, observability_rail_specs())
         if member_runtime is not None:
             self.harness = member_runtime
             self.memory_manager = None
@@ -573,10 +595,18 @@ class AgentConfigurator:
             # manager (no second attach path).
             resolved_language = self._blueprint.language if self._blueprint else "cn"
             self._attach_workspace_cache(spec, ctx, resolved_language)
+            self._bind_external_execution_environment(spec, ctx, member_runtime, resolved_language)
             return member_runtime
 
         agent_spec = self.resolve_agent_spec(
             spec, ctx.role, ctx.member_name, agent_template_spec=ctx.agent_template_spec
+        )
+        from openjiuwen.agent_teams.experts.template_connectors import attach_template_connectors
+
+        agent_spec = attach_template_connectors(
+            agent_spec,
+            team_name=(ctx.team_spec.team_name if ctx.team_spec else None) or spec.team_name,
+            member_name=ctx.member_name or "",
         )
         resolved_language = self._blueprint.language if self._blueprint else _resolve_language(agent_spec.language)
         member_name = ctx.member_name
@@ -694,6 +724,7 @@ class AgentConfigurator:
         # team config (predefined roster, plan-mode, reliability gating) stay
         # here; "can it build" gates (a missing handle) live in the factories.
         from openjiuwen.agent_teams.rails.elements import (
+            TEAM_GOAL,
             TEAM_PLAN_MODE,
             TEAM_POLICY,
             TEAM_RELIABILITY,
@@ -788,6 +819,13 @@ class AgentConfigurator:
         if is_team_plan_leader:
             team_rail_specs.append(RailSpec(type=TEAM_PLAN_MODE, params={}))
 
+        # Goal mode: a member's goal follows the task it started, so only
+        # members carry the task-tool rail; the leader's goal is the user's
+        # request and needs no tool hook.
+        goal_spec = resolve_goal_spec(spec, ctx)
+        if goal_spec is not None and ctx.role != TeamRole.LEADER and self.team_backend:
+            team_rail_specs.append(RailSpec(type=TEAM_GOAL, params={}))
+
         reliability_cfg = spec.reliability
         reliability_components = None
         if reliability_cfg and reliability_cfg.enabled and member_name:
@@ -854,6 +892,8 @@ class AgentConfigurator:
                 member_card_id=self._card.id,
                 project_dir=member_project_dir,
             )
+        if ctx.agent_template_ref:
+            member_build_context.extras["team.agent_template_ref"] = dict(ctx.agent_template_ref)
         # Swarmflow shared infrastructure (worker-model resolver / worker +
         # human base specs / concurrency governor / budget ledger /
         # external-CLI allowlist / expert table). It is a team-level
@@ -987,6 +1027,10 @@ class AgentConfigurator:
             initial_plan_mode=is_team_plan_leader,
             build_context=member_build_context,
             task_event_tracker=self._resources.task_event_tracker,
+            goal=to_stop_config(goal_spec) if goal_spec is not None else None,
+            track_completed_turn_fork=(
+                spec.enable_fork and spec.spawn_mode == "inprocess" and ctx.role == TeamRole.TEAMMATE
+            ),
         )
 
         # A member's own model calls (decision / tool use / script generation)
@@ -1237,6 +1281,7 @@ class AgentConfigurator:
             enable_member_messaging=spec.enable_member_messaging,
             max_subtask_depth=spec.max_subtask_depth,
             enable_fork=spec.enable_fork,
+            enable_member_goal=spec.member_goal is not None,
             evolution_enabled=spec.evolution_enabled,
             member_workspace_prefix=spec.member_workspace_prefix,
             external_cli_agents=spec.external_cli_agents,
@@ -1246,6 +1291,10 @@ class AgentConfigurator:
             on_member_started=self._on_teammate_created,
             on_member_restarted=on_member_restarted,
             on_member_stopped=on_member_stopped,
+            on_explicit_member_change=(
+                spec.build_context.extras.get("team.on_explicit_member_change")
+                if spec.build_context is not None else None
+            ),
             validate_worktree_isolation=validate_worktree_isolation,
             leader_member_name=ctx.team_spec.leader_member_name if ctx.team_spec else None,
             org_task_manager=org_task_manager,
@@ -1443,6 +1492,37 @@ class AgentConfigurator:
         # manager's resident instance.
         if self.team_backend is not None:
             self.team_backend.attach_workspace_manager(self.workspace_manager)
+
+    def _bind_external_execution_environment(
+        self,
+        spec: TeamAgentSpec,
+        ctx: TeamRuntimeContext,
+        member_runtime: "MemberRuntime",
+        language: str,
+    ) -> None:
+        """Give an external harness member the same environment policy as a native one.
+
+        A native member's ``BuildContext.resolve_execution_environment`` is
+        bound to its ``AbilityManager``; a third-party harness has none, so the
+        same per-member resolver is handed to the runtime and applied to the
+        provider process on every start. Without a platform build context
+        there is no policy to resolve.
+        """
+        bind = getattr(member_runtime, "bind_execution_environment", None)
+        if bind is None or spec.build_context is None:
+            return
+        from openjiuwen.agent_teams.rails.team_context import inject_team_handles
+
+        member_build_context = spec.build_context.derive(
+            member_name=ctx.member_name or "",
+            role=ctx.role.value,
+            language=language,
+            member_card_id=self._card.id,
+        )
+        # Per-member extras, as for a native member: never share the base dict.
+        member_build_context.extras = dict(member_build_context.extras)
+        inject_team_handles(member_build_context.extras, team_backend=self.team_backend)
+        bind(member_build_context.resolve_execution_environment)
 
     def _prepare_external_cli_workspace(
         self,
