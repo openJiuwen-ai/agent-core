@@ -27,6 +27,8 @@ from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.foundation.tool import Tool
 from openjiuwen.core.foundation.tool import ToolCard, ToolExposure
 from openjiuwen.core.foundation.tool.base import render_tool_output
+from openjiuwen.core.foundation.tool.schema import ToolOutput
+from openjiuwen.core.foundation.llm.utils.request_sanitizer import EMPTY_TOOL_RESULT_TEXT
 from openjiuwen.core.foundation.tool.client import (
     ClientTool,
     ClientToolContext,
@@ -39,7 +41,12 @@ from openjiuwen.core.foundation.tool.client import (
     is_client_tool,
 )
 from openjiuwen.core.foundation.tool import McpServerConfig
-from openjiuwen.core.foundation.tool.mcp.base import McpToolCard, mcp_model_tool_name, mcp_model_tool_prefix
+from openjiuwen.core.foundation.tool.mcp.base import (
+    McpToolCard,
+    McpToolResult,
+    mcp_model_tool_name,
+    mcp_model_tool_prefix,
+)
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
@@ -413,13 +420,23 @@ class AbilityManager:
         (and a retry). It is logged and the base rendering is used instead.
         """
         try:
-            return tool.render_for_llm(result)
+            text = tool.render_for_llm(result)
         except Exception:
             logger.exception(
                 "Tool '%s' failed to render its result, falling back to the default rendering",
                 tool_call.name,
             )
-            return Tool.render_for_llm(tool, result)
+            text = Tool.render_for_llm(tool, result)
+        if isinstance(text, str) and text.strip():
+            if result is None and text == "None":
+                return EMPTY_TOOL_RESULT_TEXT
+            return text
+        if isinstance(result, (ToolOutput, McpToolResult)):
+            fallback = render_tool_output(result)
+            if isinstance(fallback, str) and fallback.strip():
+                return fallback
+            return "Tool succeeded with empty output." if result.success else "Tool failed without an error message."
+        return EMPTY_TOOL_RESULT_TEXT
 
     def set_context_engine(self, context_engine) -> None:
         self._context_engine = context_engine

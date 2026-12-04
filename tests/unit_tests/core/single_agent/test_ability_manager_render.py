@@ -46,6 +46,11 @@ class _BrokenRenderTool(_EchoTool):
         return output.data["missing"]
 
 
+class _EmptyRenderTool(_EchoTool):
+    def render_for_llm(self, output: ToolOutput) -> str:
+        return " \n"
+
+
 async def _execute(monkeypatch: pytest.MonkeyPatch, tool: Tool) -> tuple[Any, Any]:
     manager = AbilityManager(owner_id="render-test")
     manager.add(tool.card)
@@ -88,6 +93,33 @@ async def test_failing_override_falls_back_to_default_rendering(monkeypatch: pyt
 
     assert result is output
     assert message.content == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("success", [True, False])
+@pytest.mark.parametrize("data", [None, "", {"content": None}, {"content": " \n"}])
+async def test_empty_custom_renderer_keeps_execution_status(monkeypatch, success, data):
+    output = ToolOutput(success=success, data=data)
+    result, message = await _execute(monkeypatch, _EmptyRenderTool(output))
+    assert result is output
+    assert message.content == ("Tool succeeded with empty output." if success else "Tool failed without an error message.")
+    assert message.tool_call_id == "call-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data", [0, False, [], {}, "null", "[]", "{}"])
+async def test_empty_custom_renderer_preserves_meaningful_payload(monkeypatch, data):
+    output = ToolOutput(success=True, data=data)
+    result, message = await _execute(monkeypatch, _EmptyRenderTool(output))
+    assert result is output
+    assert message.content not in ("Tool succeeded with empty output.", "")
+
+
+def test_plain_null_tool_result_is_not_reported_as_success():
+    tool = _EchoTool(ToolOutput(success=True))
+    call = ToolCall(id="call-1", type="function", name="echo_tool", arguments="{}")
+    text = AbilityManager._render_tool_result(tool, call, None)
+    assert text == "Tool returned no readable content; execution status is unspecified."
 
 
 @pytest.mark.level0

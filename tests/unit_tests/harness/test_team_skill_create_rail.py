@@ -19,9 +19,9 @@ from openjiuwen.agent_evolving.trajectory.model import Trajectory
 from openjiuwen.agent_evolving.trajectory.processor import TrajectorySpanProcessor
 from openjiuwen.agent_evolving.trajectory.schema import SESSION_ID, TRAJECTORY_ID
 from openjiuwen.agent_evolving.trajectory.spans import attributes_from_map, iter_spans, merge_trajectories
-from openjiuwen.extensions.observability import semconv
 from openjiuwen.core.single_agent.rail.base import InvokeInputs
 from openjiuwen.core.single_agent.skills.skill_manager import Skill
+from openjiuwen.extensions.observability import semconv
 from openjiuwen.harness.prompts.builder import SystemPromptBuilder
 from openjiuwen.harness.prompts.sections import SectionName
 from openjiuwen.harness.rails.evolution.evolution_rail import EvolutionTriggerPoint
@@ -281,7 +281,9 @@ class TestTeamSkillCreateRailPrompts:
         assert "确认后交给团队技能创建能力" in prompt
         assert "只在普通最终回复末尾追加一至两句" in prompt
         assert "创建确认不等于 Swarm Skill 演进确认" in prompt
-        assert "prepare_skill_evolution" not in prompt
+        evolution, creation = prompt.split("## 团队技能沉淀自检", maxsplit=1)
+        assert "prepare_skill_evolution" in evolution
+        assert "prepare_skill_evolution" not in creation
 
     def test_english_team_creation_guidance_overrides_evolution_confirmation_when_combined(self):
         builder = SystemPromptBuilder(language="en")
@@ -294,7 +296,9 @@ class TestTeamSkillCreateRailPrompts:
         assert "After confirmation, hand the team context to the team Skill creation capability" in prompt
         assert "append only one or two sentences" in prompt
         assert "Creation confirmation is not Swarm Skill evolution confirmation" in prompt
-        assert "prepare_skill_evolution" not in prompt
+        evolution, creation = prompt.split("## Team Skill Capture Self-Check", maxsplit=1)
+        assert "prepare_skill_evolution" in evolution
+        assert "prepare_skill_evolution" not in creation
 
 
 class TestTeamSkillCreateRailFollowUp:

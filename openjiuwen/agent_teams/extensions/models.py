@@ -104,6 +104,7 @@ class TeamPolicyContext:
     expose_human_agents_to_teammates: bool = False
     member_messaging: bool = False
     member_subtasks: bool = False
+    task_verification: bool = True
     bound_group_name: str | None = None
 
 

@@ -1,0 +1,4 @@
+## Verify-Gate Fields
+
+- **reviewer** (at least 1 per task): List of structured objects, each with required `type` (verifier / inspector / challenger) and `reviewer_id` (name, must differ from assignee), plus optional `instruction` (verification focus for verifier type). Example: `{"type": "verifier", "reviewer_id": "functional check", "instruction": "Run test cases..."}`. A reviewed task enters `in_review` on completion; any reviewer fail fails the round (one-vote veto). Reviewers do NOT need to be pre-spawned — the scheduling framework automatically creates the correct type of temporary verification agent based on `type`.
+- **max_review_rounds** (optional, requires reviewer): Rework-round ceiling for the verify gate; beyond it a failing round escalates to you instead of looping. Omitted uses the team default

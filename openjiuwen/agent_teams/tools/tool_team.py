@@ -51,7 +51,10 @@ class BuildTeamTool(TeamTool):
     section documenting it is dropped from the description, both off the one
     signal. Only a scheduled-dispatch leader owns a ``TeamScheduler``, and that
     scheduler is the only thing that summons reviewers — so under autonomous
-    dispatch there is no gate for the flag to switch, on or off.
+    dispatch there is no gate for the flag to switch, on or off. The same unit
+    is dropped when the user's configuration switched verification off: the
+    configuration is a ceiling the argument cannot raise, so it has nothing
+    left to choose.
     """
 
     #: The verify-gate property and the description slot documenting it. Schema
@@ -73,7 +76,7 @@ class BuildTeamTool(TeamTool):
         loader: TemplateLoader = load_template,
         extension_bus: "ExtensionEventBusProtocol | None" = None,
     ):
-        verify_gate_enabled = dispatch_mode == "scheduled"
+        verify_gate_enabled = dispatch_mode == "scheduled" and team.task_verification_enabled()
         super().__init__(
             ToolCard(
                 id="team.build_team",
@@ -147,7 +150,10 @@ class BuildTeamTool(TeamTool):
         # against ``input_params``. Rejected loudly rather than stripped: a
         # silently dropped flag would let the leader build its whole task plan
         # around a gate that was never going to exist.
-        if not self._verify_gate_enabled and inputs.get(self._VERIFY_PARAM) is not None:
+        # Under scheduled dispatch a configuration that switched verification
+        # off only hides the argument; one passed anyway is narrowed by the
+        # ceiling like any other, and the result reports the effective value.
+        if self._dispatch_mode != "scheduled" and inputs.get(self._VERIFY_PARAM) is not None:
             return ToolOutput(
                 success=False,
                 error=(
@@ -163,7 +169,7 @@ class BuildTeamTool(TeamTool):
         # spec ceiling. Explicit values set the runtime instance flag
         # (subject to the spec ceiling check).
         enable_hitt_arg = inputs.get("enable_hitt")
-        verification_arg = inputs.get(self._VERIFY_PARAM) if self._verify_gate_enabled else None
+        verification_arg = inputs.get(self._VERIFY_PARAM) if self._dispatch_mode == "scheduled" else None
         await self.team.build_team(
             display_name=display_name,
             desc=inputs.get("team_desc"),
@@ -185,7 +191,7 @@ class BuildTeamTool(TeamTool):
         # Reported only where the gate exists, and read back off the backend
         # rather than echoed: the spec ceiling may have narrowed what the leader
         # asked for, and that is precisely the value it has to plan against.
-        if self._verify_gate_enabled:
+        if self._dispatch_mode == "scheduled":
             data[self._VERIFY_PARAM] = self.team.task_verification_enabled()
         if self._extension_bus is not None:
             # Host wiring: run the disclosure through the policy build chain
@@ -264,6 +270,7 @@ class BuildTeamTool(TeamTool):
             member_subtasks=self.team.member_subtasks_enabled() is True,
             language=self._language,
             hitt_enabled=bool(d.get("enable_hitt")),
+            task_verification=self.team.task_verification_enabled(),
             loader=self._loader,
         )
         if not policy:

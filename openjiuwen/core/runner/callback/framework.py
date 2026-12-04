@@ -35,6 +35,7 @@ import anyio
 from openjiuwen.core.runner.callback.chain import CallbackChain
 from openjiuwen.core.runner.callback.decorator import (
     _TRANSFORM_NOOP,
+    _signature_cache_key,
     create_emit_after_decorator,
     create_emit_around_decorator,
     create_emit_before_decorator,
@@ -126,12 +127,43 @@ def _log_callback_chain_breakdown(event: str, timings: List[tuple]) -> None:
 
 
 @lru_cache(maxsize=4096)
-def _get_signature(func: Callable):
-    """Get the signature of a function, caching the result."""
+def _signature_from_source(source: Callable) -> Optional[inspect.Signature]:
+    """Cached ``inspect.signature`` of an instance-free callable key."""
     try:
-        return inspect.signature(func)
+        return inspect.signature(source)
     except (ValueError, TypeError):
         return None
+
+
+@lru_cache(maxsize=4096)
+def _signature_without_first(source: Callable) -> Optional[inspect.Signature]:
+    """Cached signature of *source* with its bound ``self`` parameter dropped.
+
+    Mirror ``inspect.signature`` on a bound method: only a leading
+    positional-only or positional-or-keyword parameter is the instance. A
+    leading ``*args`` belongs to the callable itself (e.g. a decorator wrapper
+    defined as ``wrapper(*args, **kwargs)`` without ``functools.wraps``) and
+    must be kept. Dropping it would make :func:`_narrow_call` believe the
+    callback accepts no positional arguments and silently trim them all.
+    """
+    sig = _signature_from_source(source)
+    if sig is None:
+        return None
+    params = list(sig.parameters.values())
+    if params and params[0].kind in (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    ):
+        params = params[1:]
+    return sig.replace(parameters=params)
+
+
+def _get_signature(func: Callable) -> Optional[inspect.Signature]:
+    """Get the signature of a callable, caching only instance-free keys."""
+    key, drop_first = _signature_cache_key(func)
+    if drop_first:
+        return _signature_without_first(key)
+    return _signature_from_source(key)
 
 
 def _narrow_call(

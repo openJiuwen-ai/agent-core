@@ -1,12 +1,16 @@
 ---
 name: python-testing
-description: Deep pytest guide for agent-core: fixtures, mocking, async tests, and TDD workflow.
+description: 'Deep pytest guide for agent-core: fixtures, mocking, async tests, and TDD workflow.'
 ---
 
 # Python Testing
 
 Comprehensive pytest patterns for agent-core. This skill extends
 `.claude/rules/python/testing.md` and `.claude/rules/testing.md`.
+
+## Document Governance Tasks
+
+For M/D/F/S/B/P governance and related skill/template/rule maintenance, follow [scoped document verification](../verification-loop/SKILL.md#document-governance-and-skill-maintenance). Text-only changes check instructions, links and applicable examples; actual document-validator or document-test changes need relevant authorized regressions. This document scope does not automatically enter the product TDD workflow or product-wide tests/coverage. Skill/template/rule files themselves do not trigger asset registration, migration, archival or write synchronization; actual M/D/F/S/B/P assets still follow their own governance rules. If product behavior also changes, verify that separate scope under its own rules. The generic programming examples below do not override this scope. [来源摘录](../../../.agents/agent-docs/history/document-governance/source-c9-document-governance-boundaries.md#python-testing-skill)。
 
 ## TDD Workflow
 

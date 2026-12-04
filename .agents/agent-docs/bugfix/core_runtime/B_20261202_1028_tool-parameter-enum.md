@@ -3,7 +3,7 @@ id: B_20261202_1028_tool-parameter-enum
 title: 工具参数在类型转换后仍须满足已声明的枚举
 type: B
 author: wangjianyu
-author_email: wangjianyuweg@gmail.com
+
 modules:
   - openjiuwen/core/common
 files:

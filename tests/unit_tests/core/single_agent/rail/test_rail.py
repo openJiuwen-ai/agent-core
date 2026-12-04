@@ -3,8 +3,11 @@
 """Tests for Rail & Callback framework."""
 
 import asyncio
+import gc
 import os
 import unittest
+import weakref
+from dataclasses import dataclass
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -221,6 +224,197 @@ def _make_agent():
 # ============================================================
 # Test Cases
 # ============================================================
+
+class TestCallbackUnregistration(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.agent = ReActAgent(AgentCard(id="callback-removal"))
+        self.manager = self.agent.agent_callback_manager
+        self.context = AgentCallbackContext(agent=self.agent)
+        self.event = AgentCallbackEvent.BEFORE_INVOKE
+
+    async def asyncTearDown(self):
+        await self.agent.aclose()
+
+    async def test_unregister_sync_function(self):
+        calls = []
+
+        def callback(ctx):
+            calls.append("removed")
+
+        async def remaining(ctx):
+            calls.append("remaining")
+
+        await self.agent.register_callback(self.event, callback, priority=200)
+        await self.agent.register_callback(self.event, remaining)
+        await self.context.fire(self.event)
+        await self.manager.unregister(self.event, callback)
+        await self.manager.unregister(self.event, callback)
+        await self.context.fire(self.event)
+
+        assert calls == ["removed", "remaining", "remaining"]
+        assert self.manager.has_hooks(self.event)
+
+    async def test_unregister_sync_bound_method(self):
+        calls = []
+
+        class Observer:
+            def callback(self, ctx):
+                calls.append(ctx.event)
+
+        observer = Observer()
+        await self.agent.register_callback(self.event, observer.callback)
+        await self.context.fire(self.event)
+        await self.manager.unregister(self.event, observer.callback)
+        await self.context.fire(self.event)
+
+        assert calls == [self.event]
+        assert not self.manager.has_hooks(self.event)
+
+    async def test_equal_callable_instances_stay_distinct(self):
+        calls = []
+
+        @dataclass
+        class Observer:
+            enabled: bool = True
+
+            def __call__(self, ctx):
+                calls.append(self)
+
+        first, second = Observer(), Observer()
+        await self.agent.register_callback(self.event, first)
+        await self.agent.register_callback(self.event, second)
+        await self.context.fire(self.event)
+        assert len(calls) == 2 and calls[0] is first and calls[1] is second
+        await self.manager.unregister(self.event, first)
+        await self.context.fire(self.event)
+        assert len(calls) == 3 and calls[2] is second
+
+    async def test_equal_bound_method_owners_stay_distinct(self):
+        calls = []
+
+        @dataclass
+        class Observer:
+            enabled: bool = True
+
+            def callback(self, ctx):
+                calls.append(self)
+
+        first, second = Observer(), Observer()
+        await self.agent.register_callback(self.event, first.callback)
+        await self.agent.register_callback(self.event, second.callback)
+        await self.context.fire(self.event)
+        assert len(calls) == 2 and calls[0] is first and calls[1] is second
+        await self.manager.unregister(self.event, first.callback)
+        await self.context.fire(self.event)
+        assert len(calls) == 3 and calls[2] is second
+
+    async def test_unregister_builtin_bound_method(self):
+        calls = []
+        await self.agent.register_callback(self.event, calls.append)
+        await self.context.fire(self.event)
+        await self.manager.unregister(self.event, calls.append)
+        await self.context.fire(self.event)
+        assert calls == [self.context]
+        assert not self.manager.has_hooks(self.event)
+
+    async def test_unregister_async_callback(self):
+        calls = []
+
+        async def callback(ctx):
+            calls.append(ctx.event)
+
+        await self.agent.register_callback(self.event, callback)
+        await self.context.fire(self.event)
+        await self.manager.unregister(self.event, callback)
+        await self.context.fire(self.event)
+
+        assert calls == [self.event]
+        assert not self.manager.has_hooks(self.event)
+
+    async def test_unregister_duplicate_sync_registrations(self):
+        calls = []
+
+        def callback(ctx):
+            calls.append(ctx.event)
+
+        await self.agent.register_callback(self.event, callback)
+        await self.agent.register_callback(self.event, callback)
+        await self.context.fire(self.event)
+        await self.manager.unregister(self.event, callback)
+        await self.context.fire(self.event)
+
+        assert calls == [self.event, self.event]
+        assert not self.manager.has_hooks(self.event)
+
+    async def test_unregister_preserves_other_events_and_agents(self):
+        calls = []
+        other_event = AgentCallbackEvent.AFTER_INVOKE
+        other_agent = ReActAgent(AgentCard(id="callback-removal"))
+        other_context = AgentCallbackContext(agent=other_agent)
+
+        def callback(ctx):
+            calls.append((ctx.agent, ctx.event))
+
+        try:
+            await self.agent.register_callback(self.event, callback)
+            await self.agent.register_callback(other_event, callback)
+            await other_agent.register_callback(self.event, callback)
+            await self.manager.unregister(self.event, callback)
+            await self.context.fire(self.event)
+            await self.context.fire(other_event)
+            await other_context.fire(self.event)
+            assert calls == [(self.agent, other_event), (other_agent, self.event)]
+        finally:
+            await other_agent.aclose()
+
+    async def test_clear_releases_sync_callback_owner(self):
+        class Observer:
+            __hash__ = None
+
+            def __call__(self, ctx):
+                pass
+
+        for event_to_clear in (self.event, None):
+            observer = Observer()
+            reference = weakref.ref(observer)
+            await self.agent.register_callback(self.event, observer)
+            del observer
+            assert reference() is not None
+            await self.manager.clear(event_to_clear)
+            gc.collect()
+            assert reference() is None
+            assert not self.manager.has_hooks(self.event)
+
+    async def test_sync_callback_can_be_registered_after_clear(self):
+        calls = []
+
+        def callback(ctx):
+            calls.append(ctx.event)
+
+        await self.agent.register_callback(self.event, callback)
+        await self.manager.clear(self.event)
+        await self.agent.register_callback(self.event, callback)
+        await self.context.fire(self.event)
+        await self.manager.unregister(self.event, callback)
+        await self.context.fire(self.event)
+        assert calls == [self.event]
+
+    async def test_unregister_sync_rail(self):
+        calls = []
+
+        class SyncRail(AgentRail):
+            def before_invoke(self, ctx):
+                calls.append(ctx.event)
+
+        rail = SyncRail()
+        await self.agent.register_rail(rail)
+        await self.context.fire(self.event)
+        await self.agent.unregister_rail(rail)
+        await self.context.fire(self.event)
+
+        assert calls == [self.event]
+        assert not self.manager.has_hooks(self.event)
+
 
 class TestRailRegistration(unittest.IsolatedAsyncioTestCase):
     """test_agent_rail_registration"""

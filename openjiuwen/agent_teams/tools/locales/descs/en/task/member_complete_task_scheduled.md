@@ -9,7 +9,7 @@ Mark a task assigned to you as complete.
 
 - `task_id` (required): ID of the task to complete.
 - `summary` (always fill it under scheduled dispatch): a one-sentence completion summary — what you delivered and where the main artifact is. The Leader's terminal digest and the upstream list in your downstream's start notice show only this.
-- `note` (optional): the full completion detail — artifact paths, key decisions, or anything the team should know; reviewers and `view_task(action='note')` read it in full.
+- `note` (optional): the full completion detail — artifact paths, key decisions, or anything the team should know; anyone who needs the full text reads it with `view_task(action='note')`.
 
 `summary` and `note` are your completion handoff — do **not** report completion via `send_message` after submitting.
 

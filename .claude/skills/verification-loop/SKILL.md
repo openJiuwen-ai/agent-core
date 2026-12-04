@@ -1,14 +1,24 @@
 ---
 name: verification-loop
-description: Formalizes agent-core's make check/type-check/test/fix pipeline into a structured 6-phase verification skill.
+description: Select the applicable implementation pipeline or scoped verification for M/D/F/S/B/P governance and related skill maintenance.
 disable-model-invocation: true
 ---
 
 # Verification Loop
 
-Runs the full verification pipeline before every meaningful commit.
-Use this skill whenever you have completed a feature, fixed a bug, or
-are about to submit a PR.
+For implementation work, select the applicable pipeline below subject to repository/local execution restrictions. M/D/F/S/B/P document governance and maintenance of related skills, templates or rules use the scoped section first.
+
+## Document Governance and Skill Maintenance
+
+For M/D/F/S/B/P governance and related skill maintenance, this section takes precedence over the generic six-phase pipeline and example report below:
+
+- For actual document assets, verify the changed naming, original time precision, stable IDs, metadata associations/backlinks, type, lifecycle, references and indexes under their current rules. Select the applicable existing document checks and document tests.
+- A skill, template or workflow/rule file itself is not an M/D/F/S/B/P asset. Its maintenance does not automatically create assets, assign IDs or trigger asset migration, original-text archival or write synchronization. Preserve source evidence when explicitly requested; do not infer a new mandatory archival process from this example.
+- Text-only maintenance checks the actual instructions, links and applicable examples. Changes to a document validator or document test need the authorized, relevant behavior regressions. Do not run product-wide tests, collect product-wide coverage, install tools or apply the generic build/lint/security pipeline solely for this document scope. Existing execution restrictions still apply.
+- If the same task changes product behavior, verify that separate scope using its applicable rules. Do not treat documentation checks as product verification.
+- Report the actual candidate, checks, results, evidence and limitations. Investigate a failed document check and fix within the authorized scope before claiming it passed; record unresolved or unavailable checks without copying the example PASS values below. Verification does not authorize commits, pushes or extra changes.
+
+Source excerpts are retained in the [C9 boundary record](../../../.agents/agent-docs/history/document-governance/source-c9-document-governance-boundaries.md#verification-loop).
 
 ## When to Run
 
@@ -126,7 +136,7 @@ unaffected. Use judgment:
 
 | Change type | Can skip phase 1-2? |
 |-------------|---------------------|
-| Doc-only change | Yes (phases 3, 4, 5, 6) |
+| M/D/F/S/B/P or related skill docs | Use the scoped section above; other documentation follows its actual task/project rules |
 | Test-only change | Yes (phases 3, 4, 6) |
 | Source code change | No (all phases) |
 | Dependency change | No (all phases, especially 5) |

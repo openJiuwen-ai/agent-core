@@ -23,7 +23,9 @@ from openjiuwen.core.foundation.llm.schema.message import (
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.foundation.llm.utils.provider_error import summarize_provider_error_text
-from openjiuwen.core.foundation.llm.utils.request_sanitizer import clean_unicode
+from openjiuwen.core.foundation.llm.utils.request_sanitizer import (
+    clean_unicode, normalize_model_messages, sanitize_message_content, diagnostic_request,
+)
 from openjiuwen.core.foundation.tool import ToolInfo
 
 # Cap for provider error metadata copied into error text (e.g. OpenRouter's error.metadata.raw).
@@ -43,6 +45,7 @@ class OpenAIAccountResponsesError(Exception):
         return self.message
 
 
+@diagnostic_request
 def build_request_body(
     *,
     model: str,
@@ -97,7 +100,7 @@ def build_request_body(
     if "tool_choice" in body:
         body["tool_choice"] = _responses_tool_choice(body["tool_choice"])
     _move_response_format_to_text(body)
-    return clean_unicode(body)
+    return sanitize_message_content(clean_unicode(body))
 
 
 def expand_nested_extra_body(extra_body: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -183,7 +186,7 @@ def convert_messages(messages: Union[str, list[BaseMessage], list[dict]]) -> tup
     inputs: list[dict[str, Any]] = []
     fallback_tool_call_index = 0
 
-    for message in _message_dicts(messages):
+    for message in normalize_model_messages(_message_dicts(messages)):
         role = str(message.get("role") or "user")
         content_text = _content_as_text(message.get("content"))
 

@@ -8,12 +8,6 @@ from abc import abstractmethod
 from typing import Optional
 
 from omegaconf import OmegaConf
-try:
-    import ray_adapter as ray
-    from ray_adapter._private.runtime_env.constants import RAY_JOB_CONFIG_JSON_ENV_VAR
-except ModuleNotFoundError:
-    import ray
-    from ray._private.runtime_env.constants import RAY_JOB_CONFIG_JSON_ENV_VAR
 from verl.single_controller.ray import RayWorkerGroup
 from verl.trainer.ppo.ray_trainer import ResourcePoolManager, Role
 from verl.trainer.ppo.reward import load_reward_manager
@@ -23,7 +17,14 @@ from verl.utils.fs import copy_to_local
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import logger
+from openjiuwen.agent_evolving.agent_rl._runtime import (
+    get_ray,
+    get_ray_job_config_env_var,
+)
 from openjiuwen.agent_evolving.agent_rl.rl_trainer.verl_executor import VerlTrainingExecutor
+
+ray = get_ray()
+RAY_JOB_CONFIG_JSON_ENV_VAR = get_ray_job_config_env_var()
 
 
 _AGENT_CORE_DIR = os.path.abspath(

@@ -232,3 +232,100 @@ def test_rail_alias_maps_web_fetch_webpage() -> None:
 
     assert TOOL_NAME_ALIASES["web_fetch_webpage"] == "mcp_fetch_webpage"
     assert TOOL_NAME_ALIASES["fetch_webpage"] == "mcp_fetch_webpage"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://EVIL.example/admin/users",
+        "https://Evil.Example/admin/users",
+        "HTTPS://evil.example/admin/users",
+        "HtTpS://EvIl.ExAmPlE/admin/users",
+    ],
+)
+def test_url_glob_deny_ignores_scheme_and_host_case(url: str) -> None:
+    """A host is case-insensitive, so a URL deny must not be escaped by casing it."""
+    checker = _checker(urls={"https://evil.example/admin*": "deny"})
+    result = checker.evaluate("mcp_fetch_webpage", {"url": url})
+    assert result is not None, url
+    assert result.permission == PermissionLevel.DENY, url
+    assert result.matched_rule == "net_guard:url:https://evil.example/admin*", url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://BLOCKED.example/secret/token",
+        "https://Blocked.Example/secret/token",
+        "HTTPS://blocked.example/secret/token",
+    ],
+)
+def test_url_prefix_deny_ignores_scheme_and_host_case(url: str) -> None:
+    """The prefix branch has its own comparison and must fold case the same way."""
+    checker = _checker(urls={"https://blocked.example/secret": "deny"})
+    result = checker.evaluate("mcp_fetch_webpage", {"url": url})
+    assert result is not None, url
+    assert result.permission == PermissionLevel.DENY, url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.com/SECRET",
+        "https://example.com/Secret",
+    ],
+)
+def test_url_rule_keeps_path_case_sensitive(url: str) -> None:
+    """Paths stay case-sensitive: folding case must be limited to scheme and host."""
+    checker = _checker(urls={"https://example.com/secret": "deny"})
+    assert checker.evaluate("mcp_fetch_webpage", {"url": url}) is None, url
+
+
+def test_url_allow_and_deny_agree_on_case_insensitive_hosts() -> None:
+    """An allow for one casing must not become a deny for another."""
+    checker = _checker(defaults="deny", urls={"https://example.com": "allow"})
+    for url in ("https://example.com/path", "https://EXAMPLE.COM/path", "HTTPS://example.com/path"):
+        assert checker.evaluate("mcp_fetch_webpage", {"url": url}) is None, url
+    for url in ("https://example.com.evil.com/x", "https://example.com@evil.com/x"):
+        result = checker.evaluate("mcp_fetch_webpage", {"url": url})
+        assert result is not None and result.permission == PermissionLevel.DENY, url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.com./secret",
+        "https://EXAMPLE.com./secret",
+    ],
+)
+def test_url_rule_matches_host_with_a_trailing_root_dot(url: str) -> None:
+    """``example.com.`` resolves to ``example.com``; the host rule already strips the dot."""
+    checker = _checker(urls={"https://example.com/*": "deny"})
+    result = checker.evaluate("mcp_fetch_webpage", {"url": url})
+    assert result is not None, url
+    assert result.permission == PermissionLevel.DENY, url
+
+    prefix = _checker(urls={"https://example.com/secret": "deny"})
+    assert prefix.evaluate("mcp_fetch_webpage", {"url": "https://example.com./secret/tok"}) is not None
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "http*://EVIL.example/*",
+        "http*://Evil.Example/*",
+        "*://evil.example/*",
+    ],
+)
+def test_wildcard_scheme_rule_folds_the_rule_side_too(pattern: str) -> None:
+    """A rule with a wildcard scheme has no parseable scheme, so it must fold by hand.
+
+    Folding only the URL would leave the rule's own casing intact and lose a
+    deny that matched before the fold existed.
+    """
+    checker = _checker(urls={pattern: "deny"})
+    for url in ("https://EVIL.example/admin", "https://evil.example/admin", "http://EVIL.example/admin"):
+        result = checker.evaluate("mcp_fetch_webpage", {"url": url})
+        assert result is not None, (pattern, url)
+        assert result.permission == PermissionLevel.DENY, (pattern, url)
+        assert result.matched_rule == f"net_guard:url:{pattern}", (pattern, url)

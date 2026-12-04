@@ -43,6 +43,7 @@ channel that can correct it.
 
 from __future__ import annotations
 
+import re
 from typing import Literal, Optional
 
 from openjiuwen.agent_teams import constants
@@ -323,6 +324,7 @@ def build_team_role_section(
     role: TeamRole,
     teammate_mode: str = "build_mode",
     workspace_prompt_variant: Literal["native", "external"] = "native",
+    task_verification: bool = True,
     language: str = "cn",
     loader: TemplateLoader = load_template,
 ) -> PromptSection:
@@ -350,6 +352,11 @@ def build_team_role_section(
         workspace_prompt_variant: Workspace wording variant. Native teammates
             receive the ``.team`` mount instructions; external CLI teammates
             receive path-based shared workspace instructions.
+        task_verification: The team's task-verification flag. Fills the
+            member policies' verify-gate slots (``{{verify_state}}`` /
+            ``{{verify_gate_rule}}`` / ``{{reviewer_duty}}``); off, a member
+            reads nothing about reviewers -- the same flag that keeps
+            ``verify_task`` out of its tool set. The leader policy has no slot.
         language: Prompt language ('cn' or 'en').
 
     Returns:
@@ -365,7 +372,12 @@ def build_team_role_section(
         policy_name = "teammate_policy_external"
     else:
         policy_name = "teammate_policy"
-    role_text = loader(policy_name, language).content.strip()
+    template = loader(policy_name, language)
+    # Only the member policies carry verify-gate slots; a workspace-evolved or
+    # stand-in template without them is used as is.
+    if role != TeamRole.LEADER and "{{" in template.content:
+        template = template.format(_member_verify_slots(role, task_verification, language, loader))
+    role_text = _collapse_blank_runs(template.content)
 
     # The execution mode describes how a member plans and completes work it
     # took on itself. An avatar never does — it acts only on its controller's
@@ -447,6 +459,7 @@ def build_team_dispatch_section(
     dispatch_mode: str = "autonomous",
     member_messaging: bool = False,
     member_subtasks: bool = False,
+    task_verification: bool = True,
     language: str = "cn",
     loader: TemplateLoader = load_template,
 ) -> Optional[PromptSection]:
@@ -470,6 +483,14 @@ def build_team_dispatch_section(
             subtasks (``TeamAgentSpec.max_subtask_depth > 0``, F_128). Fills the
             scheduled templates' ``{{member_subtasks}}`` capability slot — the
             same signal that grants members ``create_task``; empty when off.
+        task_verification: The team's effective task-verification flag
+            (``TeamBackend.task_verification_enabled()``, F_62). Fills the
+            scheduled leader template's ``{{review_rules}}`` /
+            ``{{review_escalation}}`` / ``{{review_guide}}`` slots; when off
+            the leader reads nothing about reviewers -- the same flag that
+            makes ``create_task`` / ``update_task`` drop them. The scheduled
+            teammate template's ``{{review_outcome}}`` slot follows it too.
+            Ignored under autonomous dispatch.
         language: Prompt language.
 
     Returns:
@@ -496,13 +517,22 @@ def build_team_dispatch_section(
                 ),
             }
         )
+        if slug == "teammate":
+            # Ends a sentence of the completion step, so the filler brings its
+            # own separator (none between CJK sentences).
+            review_outcome = ""
+            if task_verification:
+                separator = "" if language == "cn" else " "
+                review_outcome = separator + loader("dispatch_scheduled_teammate_review", language).content.strip()
+            template = template.format({"review_outcome": review_outcome})
         if slug == "leader":
             # Inline task members (F_118) sit behind a hard switch; when it is off
             # the passage that teaches `member` / `lifetime` / dormancy goes with it.
             inline_member = ""
             if constants.INLINE_TASK_MEMBER_ENABLED:
                 inline_member = loader("dispatch_scheduled_leader_inline_member", language).content.strip() + "\n\n"
-            template = template.format({"inline_member": inline_member})
+            review_slots = _scheduled_review_slots(task_verification, language, loader)
+            template = template.format({"inline_member": inline_member, **review_slots})
     dispatch_text = template.content.strip()
     body = f"{labels['dispatch_heading']}\n\n{dispatch_text}\n"
     return PromptSection(
@@ -510,6 +540,51 @@ def build_team_dispatch_section(
         content={language: body},
         priority=SECTION_PRIORITY[TeamSectionName.DISPATCH],
     )
+
+
+_BLANK_RUN_PATTERN = re.compile(r"\n{3,}")
+
+
+def _collapse_blank_runs(text: str) -> str:
+    """Strip a rendered template and fold the blank runs an empty slot leaves."""
+    return _BLANK_RUN_PATTERN.sub("\n\n", text).strip()
+
+
+def _member_verify_slots(role: TeamRole, enabled: bool, language: str, loader: TemplateLoader) -> dict[str, str]:
+    """Fill the verify-gate slots of a member role policy.
+
+    The teammate policies carry three (the ``in_review`` state, the verify-gate
+    rule that joins the state list, and the reviewer duty paragraph); the
+    human-agent policy carries only the reviewer duty, worded for an avatar.
+    With verification off every slot is empty.
+    """
+    if role == TeamRole.HUMAN_AGENT:
+        duty = loader("human_agent_reviewer", language).content.strip() if enabled else ""
+        return {"reviewer_duty": ("\n" + duty) if duty else ""}
+    if not enabled:
+        return {"verify_state": "", "verify_gate_rule": "", "reviewer_duty": ""}
+    return {
+        "verify_state": " / in_review",
+        "verify_gate_rule": "\n" + loader("teammate_verify_gate_rule", language).content.strip(),
+        "reviewer_duty": loader("teammate_reviewer_duty", language).content.strip(),
+    }
+
+
+def _scheduled_review_slots(enabled: bool, language: str, loader: TemplateLoader) -> dict[str, str]:
+    """Fill the scheduled leader template's three verify-gate slots.
+
+    The reviewer rule joins the handoff list as its own item and the
+    escalation clause joins the scheduler-input sentence, so both fillers
+    carry their own separator; with verification off every slot collapses to
+    empty and the leader is told nothing about a gate the tools will drop.
+    """
+    if not enabled:
+        return {"review_rules": "", "review_escalation": "", "review_guide": ""}
+    return {
+        "review_rules": "\n" + loader("dispatch_scheduled_leader_review_rules", language).content.strip(),
+        "review_escalation": loader("dispatch_scheduled_leader_review_escalation", language).content.strip(),
+        "review_guide": loader("dispatch_scheduled_leader_review", language).content.strip(),
+    }
 
 
 def _scheduled_member_messaging(slug: str, enabled: bool, language: str, loader: TemplateLoader) -> str:
@@ -531,6 +606,7 @@ def build_team_task_state_section(
     *,
     role: TeamRole,
     dispatch_mode: str = "autonomous",
+    task_verification: bool = True,
     language: str = "cn",
     loader: TemplateLoader = load_template,
 ) -> Optional[PromptSection]:
@@ -554,6 +630,10 @@ def build_team_task_state_section(
         role: Team role; only LEADER owns the board-level state machine.
         dispatch_mode: ``"autonomous"`` or ``"scheduled"``; unknown values fall
             back to ``"autonomous"``, matching ``build_team_dispatch_section``.
+        task_verification: The team's effective task-verification flag. A
+            scheduled team with it off has no verify gate either -- reviewers
+            are dropped on write -- so it takes ``task_state_scheduled_unreviewed``,
+            which, like the autonomous template, has no ``in_review``.
         language: Prompt language.
 
     Returns:
@@ -564,7 +644,10 @@ def build_team_task_state_section(
         return None
     mode = dispatch_mode if dispatch_mode in _DISPATCH_MODES else "autonomous"
     labels = _labels_for(language)
-    state_text = loader(f"task_state_{mode}", language).content.strip()
+    template_name = f"task_state_{mode}"
+    if mode == "scheduled" and not task_verification:
+        template_name = "task_state_scheduled_unreviewed"
+    state_text = loader(template_name, language).content.strip()
     body = f"{labels['task_state_heading']}\n\n{state_text}\n"
     return PromptSection(
         name=TeamSectionName.TASK_STATE,
@@ -801,6 +884,7 @@ def build_team_static_sections(
     hitt_enabled: bool = False,
     expose_human_agents_to_teammates: bool = False,
     workspace_prompt_variant: Literal["native", "external"] = "native",
+    task_verification: bool = True,
     loader: TemplateLoader = load_template,
 ) -> list[PromptSection]:
     """Build the never-changing team sections for one member.
@@ -835,6 +919,8 @@ def build_team_static_sections(
             HITT variant (and, via the caller, the ``[human]`` roster tag).
         workspace_prompt_variant: Workspace wording variant forwarded to the
             teammate role policy section.
+        task_verification: The team's effective task-verification flag;
+            forwarded to the role, dispatch and task-state sections.
 
     Returns:
         The non-None sections, unsorted (the caller orders by priority).
@@ -844,6 +930,7 @@ def build_team_static_sections(
             role=role,
             teammate_mode=teammate_mode,
             workspace_prompt_variant=workspace_prompt_variant,
+            task_verification=task_verification,
             language=language,
             loader=loader,
         ),
@@ -872,12 +959,14 @@ def build_team_static_sections(
             dispatch_mode=dispatch_mode,
             member_messaging=member_messaging,
             member_subtasks=member_subtasks,
+            task_verification=task_verification,
             language=language,
             loader=loader,
         ),
         build_team_task_state_section(
             role=role,
             dispatch_mode=dispatch_mode,
+            task_verification=task_verification,
             language=language,
             loader=loader,
         ),
@@ -911,6 +1000,7 @@ def build_leader_policy_disclosure(
     member_subtasks: bool = False,
     language: str = "cn",
     hitt_enabled: bool = False,
+    task_verification: bool = True,
     loader: TemplateLoader = load_template,
 ) -> str:
     """Render the leader's collaboration policy for the ``build_team`` result.
@@ -945,6 +1035,9 @@ def build_leader_policy_disclosure(
         language: Prompt language ("cn" / "en").
         hitt_enabled: The team's effective HITT flag, as resolved by this
             ``build_team`` call — not the spec ceiling.
+        task_verification: The team's effective task-verification flag, as
+            ``TeamBackend.task_verification_enabled()`` reports it once the
+            team exists; off drops every reviewer passage.
 
     Returns:
         The rendered policy text, or ``""`` when no section produced content.
@@ -961,6 +1054,7 @@ def build_leader_policy_disclosure(
         base_prompt=None,
         language=language,
         hitt_enabled=hitt_enabled,
+        task_verification=task_verification,
         loader=loader,
     )
     builder = SystemPromptBuilder(language=language)
@@ -987,6 +1081,7 @@ def build_team_member_system_prompt(
     mcp_server_name: str | None = None,
     loader: TemplateLoader = load_template,
     sections: tuple[PromptSection, ...] | None = None,
+    task_verification: bool = True,
 ) -> str:
     """Render a member's team sections into a single standalone system prompt.
 
@@ -1049,6 +1144,7 @@ def build_team_member_system_prompt(
         hitt_enabled=hitt_enabled,
         expose_human_agents_to_teammates=expose_human_agents_to_teammates,
         workspace_prompt_variant=workspace_prompt_variant,
+        task_verification=task_verification,
         loader=loader,
     )
     return _render_standalone_prompt(sections, language=language, mcp_server_name=mcp_server_name, loader=loader)

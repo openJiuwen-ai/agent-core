@@ -7,6 +7,10 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional
 
 from openjiuwen.core.common.logging import logger
+from openjiuwen.agent_evolving.agent_rl._runtime import (
+    get_ray as _ray,
+    get_ray_job_config_env_var as _ray_job_config_env_var,
+)
 from openjiuwen.agent_evolving.agent_rl.config.offline_config import RLConfig
 
 
@@ -43,7 +47,7 @@ class BaseRLOptimizer(ABC):
     def _init_ray(cfg) -> None:
         from omegaconf import OmegaConf
 
-        import ray_adapter as ray
+        ray = _ray()
         from openjiuwen.agent_evolving.agent_rl.optimizer.task_runner import (
             get_ppo_ray_runtime_env,
         )
@@ -235,7 +239,7 @@ class OfflineRLOptimizer(BaseRLOptimizer):
         return OmegaConf.merge(base_cfg, dynamic)
 
     def init_trainer(self) -> None:
-        import ray_adapter as ray
+        ray = _ray()
         from openjiuwen.agent_evolving.agent_rl.optimizer.task_runner import OfflineTaskRunner
 
         cfg = self._compose_hydra_config()
@@ -262,7 +266,7 @@ class OfflineRLOptimizer(BaseRLOptimizer):
         logger.info("Offline trainer initialized successfully")
 
     def start_training(self) -> None:
-        import ray_adapter as ray
+        ray = _ray()
         from openjiuwen.core.common.exception.codes import StatusCode
         from openjiuwen.core.common.exception.errors import build_error
 
@@ -279,7 +283,7 @@ class OfflineRLOptimizer(BaseRLOptimizer):
         logger.info("Offline training completed")
 
     def stop(self) -> None:
-        import ray_adapter as ray
+        ray = _ray()
 
         try:
             actor = ray.get_actor("ppo_task_runner")
@@ -313,7 +317,7 @@ class OnlineRLOptimizer(BaseRLOptimizer):
         return self
 
     def init_trainer(self) -> None:
-        import ray_adapter as ray
+        ray = _ray()
         from openjiuwen.agent_evolving.agent_rl.optimizer.task_runner import (
             get_ppo_ray_runtime_env,
         )
@@ -333,14 +337,14 @@ class OnlineRLOptimizer(BaseRLOptimizer):
         )
 
     def stop(self) -> None:
-        import ray_adapter as ray
+        ray = _ray()
 
         if ray.is_initialized():
             ray.shutdown()
         logger.info("Online RL stopped")
 
     def train_on_batch(self, samples: list[dict]) -> dict:
-        import ray_adapter as ray
+        ray = _ray()
         from openjiuwen.agent_evolving.agent_rl.online.scheduler.ppo_config import compose_online_ppo_config
         from openjiuwen.agent_evolving.agent_rl.optimizer.task_runner import OnlineTaskRunner
         from openjiuwen.agent_evolving.agent_rl.rl_trainer.verl_converter import VerlDataProtoConverter
@@ -378,7 +382,7 @@ class OnlineRLOptimizer(BaseRLOptimizer):
         return metrics
 
     def export_lora(self, output_dir: str) -> str:
-        import ray_adapter as ray
+        ray = _ray()
 
         if self._ppo_runner is None:
             raise RuntimeError(

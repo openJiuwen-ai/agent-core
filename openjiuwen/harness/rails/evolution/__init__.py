@@ -85,6 +85,7 @@ from openjiuwen.harness.rails.evolution.team_context_evolution_rail import (
     TeamInsightBuffer,
     TeamInsightEntry,
 )
+from openjiuwen.harness.rails.evolution.team_member_skill_evolution_rail import TeamMemberSkillEvolutionRail
 from openjiuwen.harness.rails.evolution.team_skill_evolution_rail import TeamSkillEvolutionRail
 from openjiuwen.harness.rails.evolution.trajectory_rail import TrajectoryRail
 from openjiuwen.harness.rails.skills.skill_create_rail import SkillCreateRail
@@ -122,6 +123,7 @@ __all__ = [
     "SymphonyGraphEvolutionRail",
     "TeamSymphonyGraphEvolutionRail",
     "TeamSkillCreateRail",
+    "TeamMemberSkillEvolutionRail",
     "TeamSkillEvolutionRail",
     "TrajectoryRail",
     "attach_evolution_meta",

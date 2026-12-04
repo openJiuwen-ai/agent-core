@@ -146,7 +146,7 @@ PostgreSQL / MySQL 后端（`engine.py`），不要用 SQLite。
 | `claim_task` | | ✓（仅 autonomous） | `status ∈ {claimed, completed}`（工具动词；claim 后任务落 `IN_PROGRESS`）；claim 前强制「本成员至多一个活跃任务」（活跃 = `{PLANNING, IN_PROGRESS, IN_REVIEW}`，见 F_54 / F_59）；完成路径追加一句下一步 nudge。可选 `summary` / `note` 仅在 `completed` 时生效，经 `complete(summary=, note=)` 落行；`claimed` 时传入则忽略并提示。领取成功后结果附本任务**直接上游**的完成摘要（`message_template.upstream_lines`）与 `view_task(action='note')` 提示（F_120）。认领时 `observed_revision` 对齐为当前版本；`completed` 受完成闸约束——任务在执行者看到后又被修改（`revision > observed_revision`）时拒绝，先 `view_task(get)` 再提交；在队人类成员不受此约束（F_129）。scheduled 下**不注册**——没有自主认领 |
 | `send_message` | ✓ | ✓ | **两个形态**：`SendMessageTool`（leader 全模式 + autonomous 成员）用 `to: string` 做单播 / `"*"` 广播、用 `targets: string[]` 做多播；两个字段必须二选一，schema 无 `anyOf`（唯一宽容：`targets` 是只含 `to` 本身的单元素数组时按单播投递并在结果里附提醒）。leader 调用会经 `TeamBackend.autostart_unstarted()` 自动拉起 UNSTARTED 成员（**写库之前**——成员得先订阅 bus，MessageEvent 才有人收）；单播/多播把目标成员视为显式点名，经 `TeamBackend.wake_member` 处理：ERROR / DORMANT 走 `recover_member` CAS 后重建 runtime，被撒网拉起跳过的 UNSTARTED 任务级成员经 `startup_member` 拉起（B_10），广播不盲目复活全部 ERROR。leader `to == "user"` 会被拒绝，直接普通输出即可。`ReportToLeaderTool`（scheduled 成员）只有 `to: enum ["leader", "user"]`（角色词，投递时翻译成真实 leader），无 `targets` / 多播 / 广播。团队开启成员间通信（`TeamAgentSpec.enable_member_messaging`，gate `TeamBackend.member_messaging_enabled()`）时 scheduled 成员改拿 `ScheduledPeerMessageTool`：与 `SendMessageTool` 同 reach，`to` / `targets` 里的 `"leader"` 仍按角色词解析，描述用 `send_message_scheduled_peers`（F_126）。也挂到 `human_agent` 作为一条用户驱动的转发通道 —— HITT prompt section 禁止自主使用；只有用户下达的"tell `<member>` …"指令才可触发。**`content` 硬上限** `MAX_CONTENT_CHARS`（2000 字符）：`invoke` 内、`_dispatch` 之前校验，一处覆盖两形态 × 三路径 + MCP 客户端；超限返回教 LLM 改走文件通道的错误（`write_file` → `.team/` → 重发路径 + 摘要）。**无收件人豁免**——约束的是内容形态，`user` 也一样（用户经自己的助手 agent 读文件）。见 F_64、F_109 与 `S_08` 不变量 22 / 24 |
 | `member_complete_task` | | ✓（仅 scheduled） | `human_agent` 全模式可用；scheduled 下也进 teammate 工具集，替代 `claim_task`。只能完成自己的任务。行为与模式无关，仅描述分化（`desc_key`）。`summary`（一句话摘要）/ `note`（完整详情）经 `complete(summary=, note=)` **落盘到任务行**（F_118 / F_119），传了就覆盖、不传保留；改派 / 重置时由 DAO 清空。结果不回显这两项；scheduled 下附一句「调度器会把结果和摘要转告 leader，不要另发完成汇报」（F_119）。**verify 闸**：任务配了 `reviewer` 时，完成落 `IN_REVIEW` 交验证而非 `COMPLETED`；完成后 re-fetch 据实反馈（F_59）。**完成闸**（F_129）：任务在执行者看到后又被修改时拒绝，先 `view_task(get)` 再提交；在队人类成员不受此约束 |
-| `verify_task` | | ✓（成员，非 leader） | reviewer 对 `IN_REVIEW` 任务裁决，语义按 dispatch_mode（静态 spec 配置）二分、描述随语义分离（desc_key：`verify_task` / `verify_task_scheduled`，F_62）：**autonomous** 首裁即决——`decision=pass` → `COMPLETED`（解依赖，发 `TASK_VERIFIED`）/ `fail` → `IN_PROGRESS`（返工，`feedback` 定向 author，发 `TASK_REVISION_REQUESTED`）；**scheduled** 只记一票——追加 `team_review_vote_*` 行（重复调用=改票取最新）+ 发 `TASK_REVIEW_VOTE`，不翻转状态，由 leader 调度器按票数判定并经 `settle_review` 翻转。守卫两模式相同：任务须 `IN_REVIEW`、caller ∈ 任务 `reviewer` 列且 ≠ author。进 autonomous / scheduled / human_agent 成员集，不进 leader 集。见 F_59 / F_62 与 `S_22` |
+| `verify_task` | | ✓（成员，非 leader） | reviewer 对 `IN_REVIEW` 任务裁决，语义按 dispatch_mode（静态 spec 配置）二分、描述随语义分离（desc_key：`verify_task` / `verify_task_scheduled`，F_62）：**autonomous** 首裁即决——`decision=pass` → `COMPLETED`（解依赖，发 `TASK_VERIFIED`）/ `fail` → `IN_PROGRESS`（返工，`feedback` 定向 author，发 `TASK_REVISION_REQUESTED`）；**scheduled** 只记一票——追加 `team_review_vote_*` 行（重复调用=改票取最新）+ 发 `TASK_REVIEW_VOTE`，不翻转状态，由 leader 调度器按票数判定并经 `settle_review` 翻转。守卫两模式相同：任务须 `IN_REVIEW`、caller ∈ 任务 `reviewer` 列且 ≠ author。进 autonomous / scheduled / human_agent 成员集，不进 leader 集；团队任务验证开关为假时工厂一并减掉（`view_task` 同时去掉 `in_review` action，B_20261204_0954）。见 F_59 / F_62 与 `S_22` |
 | `workspace_meta` | ✓ | ✓ | workspace 锁 + 版本历史 |
 | `async_tasks_list` | ✓ | | 列出后台 async 任务；仅 leader，始终接线 |
 | `async_task_output` | ✓ | | 取某任务的完整输出（`block`/`timeout`；读磁盘 spill） |
@@ -468,13 +468,16 @@ descs/<lang>/
 `test_tool_message.py` 断言，改常量必须同步改片段）、
 `create_task_edge_semantics`、`create_task_granularity`（两个 `create_task` 形态共用）、
 `fork_usage`（**capability 槽**，`spawn_teammate` 专用，gate `fork_enabled()`）、
+`fork_member_source` / `spawn_expert_fork_member_source`（**capability 槽**，分属 `spawn_teammate` / `spawn_expert`，
+gate 为 fork 开启且 `leader_forkable()` 为假，即 Leader 跑在三方 harness 上：补充 fork 只能以原生队友为来源的覆盖规则）、
 `spawn_expert_fork`（**capability 槽**，`spawn_expert` 专用，gate `expert_fork_enabled()`，
 同时暴露 `fork` / `fork_source`，登记时继承 Leader 的实时对话或空闲队友最近完成的 Turn，首次启动时注入）、
 `external_cli_usage`（**capability 槽**，`spawn_teammate` 专用，gate `external_cli_kinds()` 非空，F_127）、
 `builtin_model_param_rows` / `builtin_model_usage`（**capability 槽**，`spawn_teammate` 专用，
 gate `builtin_models_enabled()`，F_113；参数行紧跟在 `external_cli_usage` 片段末尾的参数表之后）、
-`update_task_verify_gate`（**capability 槽**，`update_task` 专用，gate `dispatch_mode == "scheduled"`，F_76）、
-`build_team_verify_gate`（**capability 槽**，`build_team` 专用，gate 同上，F_76；首个位于正文中间的
+`update_task_verify_gate`（**capability 槽**，`update_task` 专用，gate `dispatch_mode == "scheduled"` 且团队任务验证生效值为真，F_76 / B_20261204_0954）、
+`create_task_review_fields`（**capability 槽**，`create_task_scheduled` 专用，gate 团队任务验证生效值，与 `reviewer` / `max_review_rounds` 属性同生同灭，B_20261204_0954）、
+`build_team_verify_gate`（**capability 槽**，`build_team` 专用，gate 同上——配置关闭验证时参数无可选择，一并消失，F_76；首个位于正文中间的
 `##` 节级 capability 槽——间距归一化就是为它加的）、
 `create_task_inline_member`（**capability 槽**，`create_task_scheduled` 专用，gate `team_mode != "predefined"`，F_118）、
 `view_experts_bound_scope`（**capability 槽**，`view_experts` 专用，gate `dispatch_mode == "scheduled"` 且有绑定专家团——讲默认团内范围，F_125）、

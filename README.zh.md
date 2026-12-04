@@ -249,6 +249,8 @@ ReActAgent output result >>> 123 + 456 = 579
 
 ## 参与贡献
 
+Issue 模板与填写要求见 [Issue 提交指南](docs/zh/贡献指南.md)。
+
 我们欢迎所有形式的贡献，包括但不限于:
 - 提交问题和功能建议
 - 改进文档
@@ -270,6 +272,15 @@ ReActAgent output result >>> 123 + 456 = 579
 4. **推送分支**到你 fork 的仓库，并向本仓库的 `develop` 分支发起 Pull Request。
 5. **签署 CLA**。每条 commit 的作者邮箱都必须已被 CLA 覆盖。CLA 机器人会在你的 PR 下发布签署链接。签署完成（或修正邮箱后），在 PR 下评论 `/check-cla` 重新校验。
 6. **处理 review 意见**。维护者可能要求修改，请更新你的分支后再次推送。
+
+### 本地开发
+
+仓库使用 `uv` 管理依赖，默认的 `dev` 依赖组已包含测试工具链：
+
+```bash
+uv sync                  # 安装默认 dev 组依赖（pytest / ruff / mypy 等）
+uv run pytest -m level0  # 冒烟子集；标记定义见 pyproject.toml 的 markers
+```
 
 ### 贡献规范
 
