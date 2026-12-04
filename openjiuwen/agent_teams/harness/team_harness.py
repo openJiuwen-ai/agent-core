@@ -497,6 +497,7 @@ class TeamHarness:
     def set_leader_stop(self, marker: dict | None) -> None:
         if self._native is not None:
             self._native.set_leader_stop(marker)
+
     async def resume_interrupt(
         self, content: Any, *, run_context: RunContext | None = None,
     ) -> Any:
