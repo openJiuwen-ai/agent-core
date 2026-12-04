@@ -203,7 +203,7 @@ _BATCH_INTERACT_PARAMS: Dict[str, Any] = {
                 "autocomplete, select_visible_text, press, select_option, set_checked, "
                 "wait_for_selector, wait_for_text, wait_for_load_state, wait_for_url, "
                 "wait_for_sort_state, wait_for_tab, extract_text, "
-                "extract_value, screenshot. Common waits: wait_for_selector + target_id/ref; "
+                "extract_value. Common waits: wait_for_selector + target_id/ref; "
                 "wait_for_text + text; wait_for_url + url_contains (also checks this action's popups). "
                 "wait_for_sort_state requires the observed clicked target. Only wait for an observed URL or "
                 "known destination, never a guessed sort query parameter. If no expected change is known, "
@@ -235,7 +235,6 @@ _BATCH_INTERACT_PARAMS: Dict[str, Any] = {
                             "wait_for_tab",
                             "extract_text",
                             "extract_value",
-                            "screenshot",
                         ],
                     },
                     "target_id": {
@@ -444,14 +443,6 @@ _BATCH_INTERACT_PARAMS: Dict[str, Any] = {
                     "max_chars": {
                         "type": "integer",
                         "description": "Maximum characters for extract_text.",
-                    },
-                    "path": {
-                        "type": "string",
-                        "description": "Screenshot path for op=screenshot.",
-                    },
-                    "full_page": {
-                        "type": "boolean",
-                        "description": "When true, screenshot the full page.",
                     },
                     "description": {
                         "type": "string",
