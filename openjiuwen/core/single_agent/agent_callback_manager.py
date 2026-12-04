@@ -42,8 +42,8 @@ class AgentCallbackManager:
             else:
                 original = callback
 
-                async def async_wrapper(ctx: AgentCallbackContext):
-                    original(ctx)
+                async def async_wrapper(ctx: AgentCallbackContext, sync_callback=original):
+                    sync_callback(ctx)
 
                 wrappers.append((original, async_wrapper))
                 callback = async_wrapper
