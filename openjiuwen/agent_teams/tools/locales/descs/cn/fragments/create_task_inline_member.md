@@ -5,8 +5,7 @@
 ```
 {"task_id": "impl-api", "title": "...", "content": "...",
  "member": {"member_name": "api-dev-1", "display_name": "API 开发专家",
-            "desc": "...", "prompt": "...", "lifetime": "dormant"},
- "reviewer": [...]}
+            "desc": "...", "prompt": "...", "lifetime": "dormant"}}
 ```
 
 - `member_name` / `display_name` / `desc` / `prompt` / `model_name` / `isolation` 的含义与 `spawn_teammate` 完全相同（命名约束、公开/私有边界一并适用）；`member_name` 不能与现有成员重名。`isolation: "worktree"` 只在该成员要与他人并行修改仓库文件、否则会冲突时才设；外部 CLI 成员不支持

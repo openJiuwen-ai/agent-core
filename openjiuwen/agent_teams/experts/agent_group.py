@@ -12,10 +12,12 @@ one Team. The package rules live here only (moved from jiuwenswarm):
 * each member is ``agents/<member>/`` holding an AgentTemplate package; the
   member's identity is the directory name, never its manifest ``name``;
 * loading rewrites each member template: ``agent_card.id`` becomes the member
-  name, the group ``instruction`` is appended as the
-  ``agent_group_instruction`` prompt section, the group's shared skills are
-  merged in, and the leader's ``AGENT.md`` is mounted when its persona
-  directory does not already cover it.
+  name, the group ``instruction`` (string or ``{zh|en}`` map; legacy ``cn`` key
+  accepted) is appended as the ``agent_group_instruction`` prompt section
+  without mirroring monolingual text into both slots, the group's shared skills
+  are merged in, and the leader's ``AGENT.md`` / ``AGENT.{{zh|en}}.md`` (legacy
+  ``AGENT.cn.md`` accepted) is mounted when its persona directory does not
+  already cover it.
 
 Loading is synchronous (``pathlib``); ``aload_agent_group_package`` and
 ``read_agent_group_card`` run the same code in a worker thread so callers on
@@ -33,7 +35,12 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from openjiuwen.agent_teams.experts.catalog import ExpertRef
-from openjiuwen.harness.resources.extension_loader import load_agent_template_package
+from openjiuwen.harness.resources.extension_loader import (
+    language_slot,
+    load_agent_template_package,
+    localized_mapping_content,
+    localized_markdown_files,
+)
 from openjiuwen.harness.resources.template_card import (
     AgentTemplateCard,
     LocalizedText,
@@ -89,8 +96,13 @@ class LoadedAgentGroupPackage:
 
     @property
     def instruction(self) -> str:
+        """Plain-text view of the group instruction (Chinese / ``cn`` preferred)."""
         value = self.manifest.get("instruction", "")
-        return value.strip() if isinstance(value, str) else ""
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, Mapping):
+            return localized_text(normalize_localized(value), "cn")
+        return ""
 
     @property
     def capabilities(self) -> tuple[str, ...]:
@@ -131,7 +143,7 @@ class AgentGroupCard:
     description: str
     display_name: LocalizedText = ""
     display_description: LocalizedText = ""
-    instruction: str = ""
+    instruction: LocalizedText = ""
     capabilities: tuple[str, ...] = ()
     category: str = ""
     tags: tuple[LocalizedText, ...] = ()
@@ -191,7 +203,7 @@ def _group_card(
         description=manifest_text(manifest.get("description")),
         display_name=normalize_localized(manifest.get("display_name")),
         display_description=normalize_localized(manifest.get("display_description")),
-        instruction=manifest_text(manifest.get("instruction")),
+        instruction=_normalize_instruction(manifest.get("instruction")),
         capabilities=group_capabilities(manifest),
         category=manifest.get("category") if isinstance(manifest.get("category"), str) else "",
         tags=tuple(normalize_localized(tag) for tag in raw_tags if isinstance(tag, (str, Mapping))),
@@ -237,10 +249,20 @@ def load_agent_group_package_bundle(path: Path) -> LoadedAgentGroupPackage:
             f"{payload.get('name')!r} != {package_dir.name!r}"
         )
 
-    instruction = payload.get("instruction", "")
-    if not isinstance(instruction, str):
-        raise ValueError("agent_group manifest instruction must be a string")
-    instruction = instruction.strip()
+    raw_instruction = payload.get("instruction", "")
+    instruction_content = localized_mapping_content(
+        raw_instruction,
+        label="agent_group instruction",
+    )
+    # Whitespace-only strings count as unset (same as "" / None).
+    instruction_present = raw_instruction not in ("", None) and not (
+        isinstance(raw_instruction, str) and not raw_instruction.strip()
+    )
+    if instruction_present and not instruction_content:
+        raise ValueError(
+            "agent_group manifest instruction must be a string or "
+            "{zh|en: text} mapping"
+        )
     shared_skills = _shared_skills(package_dir, payload)
 
     templates: dict[str, AgentTemplateSpec] = {}
@@ -249,7 +271,7 @@ def load_agent_group_package_bundle(path: Path) -> LoadedAgentGroupPackage:
         if agent_name == LEADER_MEMBER and template.runtime is not None:
             raise ValueError("AgentGroup leader does not support external runtime")
         prompt_sections = list(template.prompt_sections)
-        if instruction:
+        if instruction_content:
             if any(
                 section.name == "agent_group_instruction"
                 for section in prompt_sections
@@ -261,7 +283,7 @@ def load_agent_group_package_bundle(path: Path) -> LoadedAgentGroupPackage:
             prompt_sections.append(
                 PromptSectionSpec(
                     name="agent_group_instruction",
-                    content={"cn": instruction, "en": instruction},
+                    content=instruction_content,
                     priority=20,
                 )
             )
@@ -281,6 +303,16 @@ def load_agent_group_package_bundle(path: Path) -> LoadedAgentGroupPackage:
         manifest=payload,
         templates=templates,
     )
+
+
+def _normalize_instruction(value: Any) -> LocalizedText:
+    """Card/instruction field: keep maps, strip string bodies (legacy card contract)."""
+    normalized = normalize_localized(value)
+    if isinstance(normalized, str):
+        return normalized.strip()
+    if isinstance(normalized, dict):
+        return {key: text.strip() for key, text in normalized.items()}
+    return ""
 
 
 def _read_mapping(path: Path, *, label: str) -> dict[str, Any]:
@@ -464,17 +496,24 @@ def _load_member_template(
             "package_type='agent_template'"
         )
     persona_dir = _persona_dir(agent_dir, manifest, agent_name=agent_name)
+    agent_md_files = _agent_markdown_files(agent_dir)
 
-    agent_md = agent_dir / "AGENT.md"
     if agent_name == LEADER_MEMBER:
-        agent_md = _package_file(
-            agent_md,
-            root=agent_dir,
-            label="AgentGroup leader AGENT.md",
-        )
-    elif agent_md.exists() or agent_md.is_symlink():
+        if not agent_md_files:
+            raise ValueError(
+                f"AgentGroup leader AGENT.md missing under {agent_dir}: "
+                "need AGENT.md or AGENT.{zh|en}.md"
+            )
+        for path in agent_md_files:
+            _package_file(
+                path,
+                root=agent_dir,
+                label="AgentGroup leader AGENT.md",
+            )
+    elif agent_md_files:
         raise ValueError(
-            f"AgentGroup member {agent_name!r} must not contain AGENT.md; "
+            f"AgentGroup member {agent_name!r} must not contain "
+            "AGENT.md or AGENT.{zh|en}.md; "
             "put its responsibilities in persona instead"
         )
 
@@ -491,22 +530,49 @@ def _load_member_template(
         )
 
     # A leader manifest normally uses persona.dir="." so the standard loader
-    # reads AGENT.md together with persona/*.md.  Preserve the contract for a
-    # narrower persona directory by mounting AGENT.md explicitly once.
-    if agent_name == LEADER_MEMBER and not agent_md.resolve().is_relative_to(persona_dir):
-        leader_rules_text = agent_md.read_text(encoding="utf-8")
-        leader_rules = PromptSectionSpec(
-            name="agent_group_leader_rules",
-            content={
-                "cn": leader_rules_text,
-                "en": leader_rules_text,
-            },
-            priority=15,
-        )
-        template = template.model_copy(
-            update={"prompt_sections": [*template.prompt_sections, leader_rules]}
-        )
+    # reads AGENT*.md together with persona/*.md.  Preserve the contract for a
+    # narrower persona directory by mounting external AGENT*.md once.
+    if agent_name == LEADER_MEMBER:
+        external_agent_md = [
+            path
+            for path in agent_md_files
+            if not path.resolve().is_relative_to(persona_dir)
+        ]
+        if external_agent_md:
+            leader_rules = PromptSectionSpec(
+                name="agent_group_leader_rules",
+                content=localized_markdown_files(
+                    external_agent_md,
+                    label=f"leader AGENT.md under {agent_dir}",
+                ),
+                priority=15,
+            )
+            template = template.model_copy(
+                update={"prompt_sections": [*template.prompt_sections, leader_rules]}
+            )
     return template
+
+
+def _is_agent_markdown(path: Path) -> bool:
+    """``AGENT.md`` or ``AGENT.{zh|en}.md`` (legacy ``AGENT.cn.md``) at the member root."""
+    if path.name == "AGENT.md":
+        return path.is_file() or path.is_symlink()
+    if path.suffix.lower() != ".md":
+        return False
+    stem = path.stem
+    if not stem.startswith("AGENT."):
+        return False
+    token = stem.removeprefix("AGENT.")
+    if language_slot(token) is None:
+        return False
+    return path.is_file() or path.is_symlink()
+
+
+def _agent_markdown_files(agent_dir: Path) -> list[Path]:
+    return sorted(
+        (path for path in agent_dir.iterdir() if _is_agent_markdown(path)),
+        key=lambda path: path.name,
+    )
 
 
 __all__ = [

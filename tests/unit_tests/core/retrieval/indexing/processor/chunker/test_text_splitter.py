@@ -121,6 +121,38 @@ class TestIndexSentenceSplitter:
     """Index sentence splitter tests"""
 
     @staticmethod
+    @pytest.mark.parametrize("overlap, expected_overlap, second_start", [(0, 0, 10), (None, 2, 8), (4, 4, 6)])
+    def test_explicit_chunk_overlap(overlap, expected_overlap, second_start):
+        text = "Alpha opens. Bravo builds. Charlie checks. Delta documents. Echo ends. Foxtrot finishes."
+        splitter = IndexSentenceSplitter(
+            tokenizer=str.split, chunk_size=10, chunk_overlap=overlap, language="en"
+        )
+        chunks = splitter.split(Document(id_="doc_overlap", text=text))
+
+        assert splitter._splitter.chunk_overlap == expected_overlap
+        assert [chunk.text.split() for chunk in chunks] == [text.split()[:10], text.split()[second_start:]]
+        assert all(chunk.doc_id == "doc_overlap" for chunk in chunks)
+
+    @staticmethod
+    def test_zero_overlap_long_sentence():
+        class Tokenizer:
+            model_max_length = 100
+
+            def encode(self, text, **kwargs):
+                return text.split()
+
+            def decode(self, tokens, **kwargs):
+                return " ".join(tokens)
+
+        words = [f"word{i}" for i in range(12)]
+        splitter = IndexSentenceSplitter(
+            tokenizer=Tokenizer(), chunk_size=5, chunk_overlap=0, language="en"
+        )
+        chunks = splitter.split(Document(text=" ".join(words)))
+
+        assert [chunk.text.split() for chunk in chunks] == [words[:5], words[5:10], words[10:]]
+
+    @staticmethod
     def test_init_with_default_splitter_config():
         """Test initialization with default splitter configuration"""
 

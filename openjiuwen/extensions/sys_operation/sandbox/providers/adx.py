@@ -22,6 +22,7 @@ import json
 import os
 import posixpath
 import shlex
+import shutil
 import tempfile
 import threading
 import time
@@ -1570,7 +1571,24 @@ class AdxFSProvider(_AdxProviderMixin, BaseFSProvider):
                     temporary_path.chmod(target.stat().st_mode & 0o777)
                 temporary_path.replace(target)
             else:
-                os.link(temporary_path, target)
+                try:
+                    os.link(temporary_path, target)
+                except OSError as link_error:
+                    # Hard links are unsupported on FAT32/exFAT and many network
+                    # mounts. Keep the non-overwrite promise and fall back to a
+                    # plain copy. Exclusive creation ("xb" = O_CREAT|O_EXCL)
+                    # fails when the target appeared in the meantime without a
+                    # check-then-write TOCTOU window, and a failed copy never
+                    # leaves a partial file behind for other processes to read.
+                    try:
+                        with open(temporary_path, "rb") as src, open(target, "xb") as dst:
+                            shutil.copyfileobj(src, dst)
+                        target.chmod(temporary_path.stat().st_mode & 0o777)
+                    except FileExistsError:
+                        raise FileExistsError(f"File already exists: {local_path}") from link_error
+                    except OSError as copy_error:
+                        target.unlink(missing_ok=True)
+                        raise
             return DownloadFileResult(
                 code=StatusCode.SUCCESS.code,
                 message=StatusCode.SUCCESS.errmsg,

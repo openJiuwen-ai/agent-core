@@ -14,5 +14,4 @@ Listed above are the completion summaries of your subtasks and of this task's ot
 
 - Fold the subtask results into this task's delivery, then call `member_complete_task(task_id='{{task.task_id}}', summary=..., note=...)` — subtask results are not reported to the leader on their own, so your `summary` / `note` is the whole handoff.
 - Downstream (waiting on your delivery):
-{{task.downstream_brief}}
-- Reviewers for this task: {{task.reviewer}}. The framework hands your submission over for review — do not contact the reviewers yourself.
+{{task.downstream_brief}}{{task.review_line}}

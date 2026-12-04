@@ -78,7 +78,7 @@ def test_non_string_content_and_models_render_as_json() -> None:
 
 
 @pytest.mark.level1
-@pytest.mark.parametrize("data", [None, {"content": ""}, {"content": None}, ""])
+@pytest.mark.parametrize("data", [None, {"content": ""}, {"content": None}, "", " \n", {"content": "\t"}])
 def test_empty_success_renders_placeholder(data: Any) -> None:
     assert render_tool_output(ToolOutput(success=True, data=data)) == EMPTY_SUCCESS_TEXT
 
@@ -86,7 +86,7 @@ def test_empty_success_renders_placeholder(data: Any) -> None:
 @pytest.mark.level1
 def test_failure_without_error_falls_back_to_payload_then_placeholder() -> None:
     assert render_tool_output(ToolOutput(success=False, data={"message": "cancel failed"})) == (
-        '{"message": "cancel failed"}'
+        EMPTY_FAILURE_TEXT + '\n{"message": "cancel failed"}'
     )
     assert render_tool_output(ToolOutput(success=False, error="")) == EMPTY_FAILURE_TEXT
 
@@ -105,6 +105,15 @@ def test_mcp_tool_renders_wrapped_result_value() -> None:
     assert tool.render_for_llm({"result": {"temp": 20}}) == '{"temp": 20}'
     assert tool.render_for_llm({"result": None}) == EMPTY_SUCCESS_TEXT
     assert tool.render_for_llm(McpToolResult(data={"content": "shot", "multimodal": [{"type": "image"}]})) == "shot"
+
+
+@pytest.mark.parametrize("data", [{}, {"content": None}, {"content": " \n"}])
+def test_empty_mcp_failure_is_not_reported_as_success(data):
+    tool = MCPTool(MagicMock(), McpToolCard(id="srv.echo", name="echo", server_name="srv"))
+    # Empty structured dictionaries are data, not a missing result.
+    expected = EMPTY_FAILURE_TEXT + "\n{}" if data == {} else EMPTY_FAILURE_TEXT
+    assert tool.render_for_llm(McpToolResult(success=False, data=data)) == expected
+    assert tool.render_for_llm(McpToolResult(success=False, data=data, error="boom")) == "boom"
     # The streamed structured result keeps its own shape, not ToolOutput's fields.
     assert set(McpToolResult(data={"content": "shot"}).model_dump()) == {"success", "data", "error"}
 

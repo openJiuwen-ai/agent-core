@@ -24,7 +24,7 @@ author_email: chengshuo5@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/prompts/`, `openjiuwen/agent_teams/rails/` |
-| 最近一次修订日期 | 2026-11-10 |
+| 最近一次修订日期 | 2026-12-04 |
 | 关联 feature | `F_18_hide-human-agent-role-from-teammate.md`、`F_25_external-cli-hardening-and-gemini.md`、`F_50_hitt-contract-roster-split-and-finish-md-externalization.md`、`F_51_external-cli-inbound-xml-and-tag-notice-relocation.md`、`F_52_unify-member-roster-and-static-sections.md`、`F_68_member-identity-out-of-prompt-prefix.md`、`F_70_team-context-into-history.md`、`F_72_nested-team-note-inside-annotated-block.md`、`F_73_avatar-controller-channel-separation.md`、`F_76_leader-progressive-policy-disclosure.md`、`F_78_steering-batch-quota-hook.md`、`F_80_fork-identity-conversion.md`、`F_122_framework-bootstrapped-generic-team.md`、`F_20261103_0928_model-group-routed-model.md` |
 
 ## 范围 / 边界
@@ -73,7 +73,19 @@ author_email: chengshuo5@huawei.com
    同样带它，所以附件通道压缩后的全量重注册自带准则；历史消息通道下由 `team_policy` 重注入器的第二种匹配
    （最新一条含 `<team-policy>…</team-policy>` 的 UserMessage，整块原样）兜底。`NEW_TEAM_IN_SESSION` 的
    leader 换 session 即空基线，准则随首条输入重发——F_76 记录的该遗留在本模式下消失。`dispatch_scheduled_leader.md`
-   因此不再提"build_team 的 `enable_task_verification` 参数"，改为模式中立的"团队配置的任务验证开关"。
+   因此不再提"build_team 的 `enable_task_verification` 参数"；验证闸文案改由下面 1a'' 的 capability 槽按生效值整体出现或消失。
+
+1a''. **调度模式 leader 的验证闸文案是 capability 槽，gate 是团队的任务验证生效值**（`TeamBackend.task_verification_enabled()`，
+   B_20261204_0954）：`dispatch_scheduled_leader.md` 的 `{{review_rules}}` / `{{review_escalation}}` / `{{review_guide}}`
+   分别填 `dispatch_scheduled_leader_review_rules.md`（交接列表里的 reviewer 规则）、`…_review_escalation.md`
+   （调度器输入里的验收升级分句）与 `…_review.md`（验证者类型、分配、示例、验收交接与升级处置），
+   `build_team_task_state_section` 在关闭时改用 `task_state_scheduled_unreviewed.md`（无 `in_review`、无验证边）。
+   开关关闭时 leader 准则里不出现 reviewer / `in_review` / 验收升级，也不再出现"开关为关时跳过本节"这类让模型自行判断的说明。
+   gate 与工具同源：`create_task`（scheduled 形态）/ `update_task` / `build_team` 构造期读同一个值，决定是否挂 verify 闸属性与描述槽。
+   各投递路径都传生效值：`build_team` 结果（建队后读 backend）、framework 建队的 `<team-policy>`（rail 与外部 Leader 各自读 backend）、
+   扩展链经 `TeamPolicyContext.task_verification`。成员侧同理：`teammate_policy(_external)` 的 `{{verify_state}}` /
+   `{{verify_gate_rule}}` / `{{reviewer_duty}}`、`human_agent_policy` 的 `{{reviewer_duty}}`、`dispatch_scheduled_teammate` 的
+   `{{review_outcome}}` 由 `build_team_role_section` / `build_team_dispatch_section` 按同一开关填充，关闭时成员读不到验证闸与验证者职责。
 
 1a'. **调度模式的成员通信规则是 capability 槽 `{{member_messaging}}`（[[F_126]]）**：只在
    `dispatch_scheduled_leader.md` / `dispatch_scheduled_teammate.md` 出现，由

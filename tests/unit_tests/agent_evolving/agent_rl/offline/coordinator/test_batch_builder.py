@@ -14,6 +14,7 @@ except ImportError:
     HAS_TORCH = False
 
 from openjiuwen.agent_evolving.agent_rl.offline.coordinator.batch_builder import RLBatchBuilder
+from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.agent_evolving.agent_rl.schemas import RolloutWithReward
 
 
@@ -99,11 +100,11 @@ class TestGenerateRlBatch:
         assert len(non_tensor["data_id_list"]) == 1
 
     @staticmethod
-    def test_generate_rl_batch_empty_dict_returns_empty_batch(builder):
+    def test_generate_rl_batch_empty_dict_raises(builder):
+        """An empty round must fail loudly: it means no rollout was collected."""
         device = torch.device("cpu")
-        batch, non_tensor = builder.generate_rl_batch({}, device)
-        assert batch.batch_size[0] == 0 or len(batch.get("prompts", [])) == 0
-        assert len(non_tensor["data_id_list"]) == 0
+        with pytest.raises(BaseError, match="0 samples collected"):
+            builder.generate_rl_batch({}, device)
 
     @staticmethod
     def test_generate_components_truncation_and_padding(builder):

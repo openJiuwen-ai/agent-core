@@ -9,12 +9,26 @@ parameters and registered tools, so users don't need to write one
 for standard use cases.
 """
 
-from typing import Any, List
+import os
+from typing import Any, List, Optional
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.agent_evolving.agent_rl.config.offline_config import AgentRuntimeConfig
 from openjiuwen.agent_evolving.agent_rl.schemas import RLTask
+
+
+def _read_image_multimodal_from_env() -> Optional[bool]:
+    """Return the DeepAgent image-input capability for RL agents.
+
+    The harness probes a model for image support with a real request (5 s
+    timeout, cached per endpoint). RL rollouts drive a local vLLM engine that
+    sleeps between steps, so the probe can hit a sleeping engine and retry
+    forever. Text-only scenarios should pin it off.
+    """
+    if os.environ.get("VERL_DISABLE_IMAGE_PROBE", "0") == "1":
+        return False
+    return None
 
 
 class AgentFactory:
@@ -97,8 +111,9 @@ class AgentFactory:
             model=model,
             card=agent_card,
             system_prompt=self._system_prompt,
-            max_iterations=10,
+            max_iterations=int(os.environ.get("VERL_AGENT_MAX_ITERATIONS", "10")),
             enable_task_loop=False,  # RL training requires single-round mode
+            enable_read_image_multimodal=_read_image_multimodal_from_env(),
         )
 
         agent = DeepAgent(card=agent_card)
