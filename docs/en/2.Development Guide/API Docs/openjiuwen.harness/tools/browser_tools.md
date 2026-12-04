@@ -191,7 +191,6 @@ Executes an ordered list of deterministic browser steps in a single tool call. I
 | `sleep` | Wait `ms` milliseconds. |
 | `extract_text` | Return the target's inner text (compacted to `max_chars`, default 500). |
 | `extract_value` | Return the target input's value. |
-| `screenshot` | Save a screenshot (`path`, `full_page`). |
 
 **Target resolution** per step, in priority order: `selector` (CSS/Playwright — prefer `selector_hint` from probes) → `role` (+ `name`, `exact`) → `label` → `placeholder` → `testid` → `text`. The first match is used.
 
