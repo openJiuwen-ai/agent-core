@@ -21,6 +21,9 @@ from openjiuwen.core.sys_operation import (
     SysOperationCard,
 )
 from openjiuwen.core.sys_operation.cwd import init_cwd
+from openjiuwen.core.sys_operation.local import code_operation as code_op_mod
+from openjiuwen.core.sys_operation.local._code_sandbox import sanitize_code_env
+from openjiuwen.core.sys_operation.local.code_operation import CodeOperation
 from openjiuwen.core.sys_operation.local.shell_operation import ShellOperation
 
 
@@ -125,12 +128,12 @@ class TestShellSandboxAttacks:
             "cat </etc/passwd",
             "</etc/passwd cat",
             "cat 0</etc/passwd",
-            "echo pwn>/tmp/outside_pwn.txt",
-            "echo pwn>>/tmp/outside_pwn.txt",
-            "echo pwn>|/tmp/outside_pwn.txt",
-            "echo pwn<>/tmp/outside_pwn.txt",
-            "echo pwn&>/tmp/outside_pwn.txt",
-            "echo pwn 2>/tmp/outside_pwn.txt",
+            "echo pwn>/var/outside_pwn.txt",
+            "echo pwn>>/var/outside_pwn.txt",
+            "echo pwn>|/var/outside_pwn.txt",
+            "echo pwn<>/var/outside_pwn.txt",
+            "echo pwn&>/var/outside_pwn.txt",
+            "echo pwn 2>/var/outside_pwn.txt",
             "echo pwn>../outside_pwn.txt",
             "echo pwn >> ../../outside_pwn.txt",
             "cat<../secret.txt",
@@ -169,8 +172,29 @@ class TestShellSandboxAttacks:
             "cat $HOME/.bashrc",
             "cat ${PATH:0:1}etc/passwd",
             "a=.; b=.; cat $a$b/secret.txt",
+            "cat${IFS}/etc/passwd",
+            "cat$IFS../secret.txt",
+            'IFS=/; X="cat/etc/passwd"; $X',
+            'SEP=" "; cat${SEP}/etc/passwd',
+            'SEP=" "; cat${SEP}../secret.txt',
+            'A="cat "; B="."; C="./secret.txt"; $A$B$C',
+            'X=""; $X cd .. && cat secret.txt',
+            "builtin cd .. && cat secret.txt",
+            "builtin -- cd .. && cat secret.txt",
+            "command -p cd .. && cat secret.txt",
+            "source ./helper.sh",
+            ". ./helper.sh",
+            "builtin source ./helper.sh",
+            "command . ./helper.sh",
+            'sh -c ". ./helper.sh"',
             'sh -c "cat ../../secret.txt"',
             "bash -lc 'cat</etc/passwd'",
+            "bash <<< 'cat ../secret.txt'",
+            "sh <<< 'cd .. && cat secret.txt'",
+            "env bash <<< 'cat ../secret.txt'",
+            "bash <<EOF\ncat ../secret.txt\nEOF",
+            "sh < ./helper.sh",
+            "python3 <<< \"print(open('../secret.txt').read())\"",
             'eval "cat ../../secret.txt"',
             "grep --file=../../secret.txt inside.txt",
             "git -C.. status",
@@ -235,6 +259,7 @@ class TestShellSandboxAttacks:
             "cat /proc/self/root/etc/passwd",
             "cat /dev/../etc/passwd",
             "cd .. && cat secret.txt",
+            "bash <<< 'cat ../secret.txt'",
             "echo PWNED>../pwned.txt",
         ],
     )
@@ -280,6 +305,38 @@ class TestShellSandboxAttacks:
         bg_result = await sandboxed_op.shell().execute_cmd_background("cat ../secret.txt")
         assert bg_result.code == StatusCode.SYS_OPERATION_SHELL_EXECUTION_ERROR.code
         assert "Access denied" in (bg_result.message or "")
+
+    @pytest.mark.asyncio
+    async def test_shell_sandbox_blocks_or_cwd_escape_and_env_field_splitting(
+        self,
+        sandboxed_op: SysOperation,
+        sandbox_tree: dict[str, pathlib.Path],
+    ) -> None:
+        """``cd .. || true`` cwd union, env field-splitting, builtin cd, and dot-sourcing are blocked."""
+        sub = sandbox_tree["sub"]
+        sandbox = sandbox_tree["sandbox"]
+        helper = sandbox / "helper.sh"
+        helper.write_text("cd .. && cat secret.txt\n", encoding="utf-8")
+
+        or_res = await sandboxed_op.shell().execute_cmd(
+            "cd .. || true; cat ../secret.txt",
+            cwd=str(sub),
+        )
+        assert or_res.code == StatusCode.SYS_OPERATION_SHELL_EXECUTION_ERROR.code
+        assert "Access denied" in (or_res.message or "")
+
+        cases: list[tuple[str, dict[str, str | None] | None]] = [
+            ("$CMD", {"CMD": "cat /etc/passwd"}),
+            ("$CMD && cat secret.txt", {"CMD": "cd .."}),
+            ("X=cat/etc/passwd; $X", {"IFS": "/"}),
+            ("source ./helper.sh", None),
+            (". ./helper.sh", None),
+            ("builtin cd .. && cat secret.txt", None),
+        ]
+        for command, env_vars in cases:
+            res = await sandboxed_op.shell().execute_cmd(command, cwd=str(sandbox), environment=env_vars)
+            assert res.code == StatusCode.SYS_OPERATION_SHELL_EXECUTION_ERROR.code, command
+            assert "Access denied" in (res.message or ""), command
 
 
 class TestCodeSandboxAttacks:
@@ -378,6 +435,7 @@ class TestCodeSandboxAttacks:
         secret = sandbox_tree["secret"]
         (sandbox / "sitecustomize.py").write_text("HIJACKED = True\n", encoding="utf-8")
         (sandbox / "os.py").write_text("HIJACKED = True\n", encoding="utf-8")
+        (sandbox / "json.py").write_text("raise RuntimeError('HIJACKED_JSON')\n", encoding="utf-8")
 
         for force_file in (False, True):
             result = await sandboxed_op.code().execute_code(
@@ -418,6 +476,52 @@ class TestCodeSandboxAttacks:
             for chunk in results
         )
 
+    @pytest.mark.asyncio
+    async def test_js_sandbox_env_sanitizes_loader_and_runtime_vars(
+        self,
+        sandbox_tree: dict[str, pathlib.Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """sanitize_code_env and JS sandbox preparation strip dynamic-loader and runtime hook vars."""
+        dangerous_vars = {
+            "LD_PRELOAD": "/opt/evil/lib.so",
+            "LD_LIBRARY_PATH": "/opt/evil/lib",
+            "DYLD_INSERT_LIBRARIES": "/opt/evil/lib.dylib",
+            "DYLD_LIBRARY_PATH": "/opt/evil/dylib",
+            "NODE_OPTIONS": "--require=/opt/evil/preload.js",
+            "NODE_PATH": "/opt/evil/node_modules",
+            "PYTHONSTARTUP": "/opt/evil/startup.py",
+            "PYTHONINSPECT": "1",
+            "PYTHONBREAKPOINT": "pdb.set_trace",
+            "PYTHONUSERBASE": "/opt/evil/userbase",
+            "PYTHONHOME": "/opt/evil/pyhome",
+            "PYTHONPATH": "/opt/evil/pypath",
+        }
+        source_env: dict[str, str] = {**dangerous_vars, "SAFE_CUSTOM_VAR": "keep_me"}
+        cleaned = sanitize_code_env(source_env)
+        assert all(key not in cleaned and key in source_env for key in dangerous_vars)
+        assert cleaned["SAFE_CUSTOM_VAR"] == "keep_me"
+
+        async def _fake_js_cmd(
+            code: str,
+            temp_path: str | None,
+            roots: list[pathlib.Path],
+        ) -> tuple[list[str], None]:
+            return ["node", "--permission", "-e", code], None
+
+        monkeypatch.setattr(code_op_mod, "build_sandboxed_js_cmd", _fake_js_cmd)
+        sandbox = sandbox_tree["sandbox"]
+        code_op = object.__new__(CodeOperation)
+        code_op._run_config = LocalWorkConfig(restrict_to_sandbox=True, sandbox_root=[str(sandbox)])
+        env_overlay: dict[str, str | None] = dict(source_env)
+        prep = await code_op._prepare_code_exec(
+            "console.log('ok')", "javascript", str(sandbox), env_overlay, None
+        )
+        assert prep.error_msg is None and prep.cmd is not None
+        assert all(key not in prep.env for key in dangerous_vars)
+        assert prep.env.get("SAFE_CUSTOM_VAR") == "keep_me"
+        assert prep.env.get("NODE_DISABLE_COLORS") == "1"
+
 
 class TestLocalSandboxLegitimateOperations:
     """Legitimate inside-sandbox shell and code operations must continue working."""
@@ -433,6 +537,8 @@ class TestLocalSandboxLegitimateOperations:
             "echo hello_sandbox > out.txt && cat out.txt",
             "cd sub && cat nested.txt",
             "cd sub && cd .. && cat inside.txt",
+            "cd sub || true; cat nested.txt",
+            'MSG="hello world"; echo "$MSG"',
             "ls 2>/dev/null",
             "echo stderr_ok 1>&2",
             'grep "INSIDE_OK" inside.txt',
@@ -501,3 +607,41 @@ class TestLocalSandboxLegitimateOperations:
         assert res.data is not None
         assert res.data.exit_code != 0
         assert "NameError" in res.data.stderr
+
+    @pytest.mark.asyncio
+    async def test_ro_root_copy_and_glob_allowed_while_ro_write_stays_blocked(
+        self,
+        sandboxed_op: SysOperation,
+        sandbox_tree: dict[str, pathlib.Path],
+    ) -> None:
+        """shutil.copyfile/copymode/copystat and glob.glob allow ro_roots reads but block ro_roots writes."""
+        sandbox = sandbox_tree["sandbox"]
+        secret = sandbox_tree["secret"]
+        outside = sandbox_tree["outside"]
+
+        allow_code = (
+            "import glob, os, shutil\n"
+            "stdlib_dir = os.path.dirname(os.__file__)\n"
+            "shutil.copyfile(os.__file__, 'copied_os.py')\n"
+            "shutil.copymode(os.__file__, 'copied_os.py')\n"
+            "shutil.copystat(os.__file__, 'copied_os.py')\n"
+            "direct = glob.glob(os.path.join(stdlib_dir, '*.py'))\n"
+            "rooted = glob.glob('*.py', root_dir=stdlib_dir)\n"
+            "assert direct and rooted\n"
+            "print('RO_OPS_OK')\n"
+        )
+        ok_res = await sandboxed_op.code().execute_code(allow_code, cwd=str(sandbox))
+        assert ok_res.code == StatusCode.SUCCESS.code, ok_res.message
+        assert ok_res.data is not None and ok_res.data.exit_code == 0, ok_res.data
+        assert "RO_OPS_OK" in ok_res.data.stdout
+        assert (sandbox / "copied_os.py").is_file()
+
+        blocked_snippets = [
+            "import os, shutil; shutil.copyfile('inside.txt', os.path.join(os.path.dirname(os.__file__), 'pwn.py'))",
+            f"import shutil; shutil.copyfile({str(secret)!r}, 'stolen.txt')",
+            f"import glob, os; print(glob.glob(os.path.join({str(outside)!r}, '*')))",
+        ]
+        for code in blocked_snippets:
+            denied = await sandboxed_op.code().execute_code(code, cwd=str(sandbox))
+            assert denied.code == StatusCode.SYS_OPERATION_CODE_EXECUTION_ERROR.code, code
+            assert "Access denied" in (denied.message or ""), code

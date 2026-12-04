@@ -8,8 +8,18 @@ from __future__ import annotations
 import os
 import pathlib
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Mapping, Optional
+
+from openjiuwen.core.sys_operation.local._shell_lexer import (
+    SandboxSyntaxError,
+    ShellToken,
+    SimpleCommand,
+    expand_token_fields,
+    expand_token_values,
+    split_commands,
+    tokenize_shell,
+)
 
 _QUOTED_WINDOWS_PATH_PATTERN = re.compile(r"(?P<quote>['\"])(?P<path>[A-Za-z]:\\[^'\"]+)(?P=quote)")
 _UNQUOTED_WINDOWS_PATH_PATTERN = re.compile(r"(?<![\w/])(?P<path>[A-Za-z]:\\[^\s|&;<>]+)")
@@ -18,73 +28,38 @@ _WINDOWS_UNC_PREFIX = re.compile(r"^\\\\[^\\]+\\[^\\]+")
 _UNIX_ABS_PATH_PATTERN = re.compile(r"(?:^|[\s\"'(=,<>])(/[A-Za-z0-9_.-][^\s\"'|&;()*?<>]*)")
 _EMBEDDED_UNIX_ABS_PATTERN = re.compile(r"(?:^|[\s\"'(=,<>]|file://)(/[A-Za-z0-9_.-][^\s\"'|&;()<>]*)")
 _EMBEDDED_QUOTED_ROOT_PATTERN = re.compile(r"(['\"])(/|\.{2})\1")
-_EMBEDDED_REL_DOTDOT_PATTERN = re.compile(
-    r"(?:^|[\s\"'(=,<>])((?:\.{2}[\\/][^\s\"'|&;()<>]*)|(?:[^\s\"'|&;()<>]*[\\/]\.{2}(?:[\\/][^\s\"'|&;()<>]*)?))"
-)
-_SIMPLE_VAR_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_ASSIGNMENT_PATTERN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
+_EMBEDDED_CHUNK_PATTERN = re.compile(r"[^\s\"'(=,<>|&;()]+")
+_PATH_SEP_PATTERN = re.compile(r"[/\\]")
+_MULTI_SLASH_PATTERN = re.compile(r"/+")
+
 _NESTED_SHELL_NAMES = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
+_STDIN_INTERPRETER_NAMES = frozenset({"python", "python3", "node", "perl", "ruby", "php", "awk", "gawk", "eval"})
+_STDIN_REDIRECT_OPS = frozenset({"<<<", "<<", "<<-", "<"})
 _CD_COMMAND_NAMES = frozenset({"cd", "chdir", "set-location"})
+_SOURCING_COMMAND_NAMES = frozenset({"source", "."})
+_OPTION_WRAPPER_NAMES = frozenset({"command", "builtin", "time"})
 _CMD_WRAPPER_NAMES = frozenset({
-    "command", "exec", "nohup", "time", "!", "{",
-    "if", "then", "elif", "else", "while", "until", "do",
+    "builtin",
+    "command",
+    "exec",
+    "nohup",
+    "time",
+    "!",
+    "{",
+    "if",
+    "then",
+    "elif",
+    "else",
+    "while",
+    "until",
+    "do",
 })
 _FORBIDDEN_VIRTUAL_ROOTS = ("/proc", "/sys")
 _GLOB_CHARS = frozenset({"*", "?", "["})
-_SIMPLE_ANSI_ESCAPES = {
-    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f",
-    "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"',
-}
-_MULTI_CHAR_OPS = (
-    ("<<<", "HERESTRING"), ("<<-", "HEREDOC"), ("<<", "HEREDOC"),
-    ("&>>", "REDIR"), ("&>", "REDIR"), (">>", "REDIR"),
-    ("<>", "REDIR"), (">|", "REDIR"), ("&&", "OP"), ("||", "OP"),
-    ("|&", "OP"), ("<(", "PROC_SUB"), (">(", "PROC_SUB"), ("$(", "CMD_SUB"),
-)
-_MAX_BRACE_EXPANSIONS = 64
+_DEFAULT_IFS_CHARS = frozenset({" ", "\t", "\n"})
 _MAX_CWD_STATES = 16
 _MAX_NESTED_DEPTH = 4
 _MAX_GLOB_CHECKS = 256
-
-
-class _SandboxSyntaxError(ValueError):
-    """Raised when a shell command cannot be safely parsed under sandbox mode."""
-
-
-@dataclass(frozen=True)
-class _WordSegment:
-    """Single quoted or unquoted slice of a shell word."""
-
-    text: str
-    quote: Optional[str] = None
-
-
-@dataclass(frozen=True)
-class _ShellToken:
-    """Token produced by the sandbox shell lexer."""
-
-    kind: str
-    raw: str
-    segments: tuple[_WordSegment, ...] = ()
-
-    @property
-    def text(self) -> str:
-        """Return joined segment text for WORD tokens or raw text otherwise."""
-        if self.segments:
-            return "".join(seg.text for seg in self.segments)
-        return self.raw
-
-
-@dataclass
-class _SimpleCommand:
-    """Single simple command parsed from a shell token stream."""
-
-    assignments: list[tuple[str, _ShellToken]] = field(default_factory=list)
-    words: list[_ShellToken] = field(default_factory=list)
-    redirects: list[tuple[str, _ShellToken]] = field(default_factory=list)
-    separator: str = ""
-    opens_subshell: int = 0
-    closes_subshell: int = 0
 
 
 @dataclass
@@ -109,6 +84,11 @@ def is_within(path: pathlib.Path, root: pathlib.Path) -> bool:
         return False
 
 
+def _is_within_any(path: pathlib.Path, roots: list[pathlib.Path]) -> bool:
+    """Return True when ``path`` falls within any configured sandbox root."""
+    return any(is_within(path, root) for root in roots)
+
+
 def is_sandbox_restricted(run_config: Any) -> bool:
     """Return whether ``restrict_to_sandbox`` is enabled on ``run_config``."""
     return bool(getattr(run_config, "restrict_to_sandbox", False))
@@ -121,10 +101,7 @@ def get_sandbox_roots(run_config: Any) -> Optional[list[pathlib.Path]]:
     from openjiuwen.core.sys_operation.cwd import get_cwd, get_project_root, get_workspace
 
     configured = getattr(run_config, "sandbox_root", None)
-    if configured:
-        raw_roots = list(configured)
-    else:
-        raw_roots = [p for p in (get_workspace(), get_project_root(), get_cwd()) if p]
+    raw_roots = list(configured) if configured else [p for p in (get_workspace(), get_project_root(), get_cwd()) if p]
     resolved = [pathlib.Path(r).expanduser().resolve(strict=False) for r in raw_roots]
     return resolved or None
 
@@ -149,20 +126,25 @@ def check_cwd_in_sandbox(
 ) -> Optional[str]:
     """Return an error string if ``actual_cwd`` resolves outside ``roots``."""
     cwd_resolved = pathlib.Path(actual_cwd).expanduser().resolve(strict=False)
-    if not any(is_within(cwd_resolved, root) for root in roots):
+    if not _is_within_any(cwd_resolved, roots):
         return f"{label} {actual_cwd} is outside sandbox {[str(r) for r in roots]}"
     return None
 
 
 def _is_forbidden_virtual_path(raw: str) -> bool:
     """Return True if ``raw`` targets ``/proc`` or ``/sys``."""
-    collapsed = re.sub(r"/+", "/", raw)
+    collapsed = _MULTI_SLASH_PATTERN.sub("/", raw)
     return any(collapsed == pfx or collapsed.startswith(pfx + "/") for pfx in _FORBIDDEN_VIRTUAL_ROOTS)
 
 
 def _is_safe_dev_null(raw: str) -> bool:
     """Return True only for an exact ``/dev/null`` path without traversal."""
     return raw == "/dev/null"
+
+
+def _has_custom_ifs(value: str) -> bool:
+    """Return True when ``value`` contains non-whitespace IFS delimiters."""
+    return any(ch not in _DEFAULT_IFS_CHARS for ch in value)
 
 
 def extract_abs_paths(command: str, *, is_windows: Optional[bool] = None) -> list[pathlib.PurePath]:
@@ -181,365 +163,11 @@ def extract_abs_paths(command: str, *, is_windows: Optional[bool] = None) -> lis
     return results
 
 
-def _decode_single_ansi_escape(text: str, idx: int) -> tuple[str, int]:
-    """Decode one backslash escape starting at ``idx`` inside an ANSI-C string."""
-    nxt = text[idx + 1]
-    if nxt in _SIMPLE_ANSI_ESCAPES:
-        return _SIMPLE_ANSI_ESCAPES[nxt], idx + 2
-    if nxt in {"x", "u", "U"}:
-        width = 2 if nxt == "x" else (4 if nxt == "u" else 8)
-        hex_match = re.match(rf"[0-9A-Fa-f]{{1,{width}}}", text[idx + 2:])
-        if not hex_match:
-            raise _SandboxSyntaxError("malformed hex/unicode escape in ANSI-C string")
-        return chr(int(hex_match.group(0), 16)), idx + 2 + len(hex_match.group(0))
-    if nxt in "01234567":
-        oct_match = re.match(r"[0-7]{1,3}", text[idx + 1:])
-        if oct_match:
-            return chr(int(oct_match.group(0), 8)), idx + 1 + len(oct_match.group(0))
-    return nxt, idx + 2
-
-
-def _decode_ansi_c_escapes(text: str) -> str:
-    """Decode POSIX ANSI-C ``$'...'`` escape sequences into literal characters."""
-    out: list[str] = []
-    idx = 0
-    length = len(text)
-    while idx < length:
-        if text[idx] != "\\" or idx + 1 >= length:
-            out.append(text[idx])
-            idx += 1
-        else:
-            decoded, idx = _decode_single_ansi_escape(text, idx)
-            out.append(decoded)
-    return "".join(out)
-
-
-def _read_ansi_c_segment(command: str, idx: int) -> tuple[_WordSegment, int]:
-    """Scan an ANSI-C ``$'...'`` quoted segment starting at ``idx``."""
-    idx += 2
-    length = len(command)
-    buf: list[str] = []
-    while idx < length:
-        ch = command[idx]
-        if ch == "\\" and idx + 1 < length:
-            buf.append(ch)
-            buf.append(command[idx + 1])
-            idx += 2
-        elif ch == "'":
-            return _WordSegment(_decode_ansi_c_escapes("".join(buf)), "$'"), idx + 1
-        else:
-            buf.append(ch)
-            idx += 1
-    raise _SandboxSyntaxError("unterminated ANSI-C quoted string")
-
-
-def _read_quoted_segment(command: str, idx: int, quote: str) -> tuple[_WordSegment, int]:
-    """Scan a single-quoted, double-quoted, or ANSI-C-quoted segment."""
-    if quote == "$'":
-        return _read_ansi_c_segment(command, idx)
-    idx += 1
-    length = len(command)
-    buf: list[str] = []
-    while idx < length:
-        ch = command[idx]
-        if quote == '"' and ch == "\\" and idx + 1 < length:
-            nxt = command[idx + 1]
-            if nxt in {'"', "\\", "$", "`", "\n"}:
-                if nxt != "\n":
-                    buf.append(nxt if nxt not in {"$", "`"} else f"\\{nxt}")
-                idx += 2
-                continue
-        if ch == quote:
-            return _WordSegment("".join(buf), quote), idx + 1
-        buf.append(ch)
-        idx += 1
-    raise _SandboxSyntaxError(f"unterminated {quote} quote")
-
-
-def _try_read_fd_redir(command: str, idx: int) -> Optional[tuple[_ShellToken, int]]:
-    """Read an FD-prefixed redirection such as ``2>``, ``1>&2``, or ``>&2``."""
-    rest = command[idx:]
-    fd_match = re.match(r"^(\d+)(>>|<>|>&|<&|>\|?|<)", rest)
-    if fd_match:
-        op = fd_match.group(0)
-        after = idx + len(op)
-    elif rest.startswith((">&", "<&")):
-        op = rest[:2]
-        after = idx + 2
-    else:
-        return None
-
-    if op.endswith((">&", "<&")):
-        dup = re.match(r"^(\d+|-)(?=$|[\s;|&()<>])", command[after:])
-        if dup:
-            return _ShellToken("REDIR_FD", op + dup.group(1)), after + len(dup.group(1))
-    return _ShellToken("REDIR", op), after
-
-
-def _try_read_operator(command: str, idx: int) -> Optional[tuple[_ShellToken, int]]:
-    """Read a shell control or redirection operator starting at ``idx``."""
-    fd_tok = _try_read_fd_redir(command, idx)
-    if fd_tok is not None:
-        return fd_tok
-    rest = command[idx:]
-    for op, kind in _MULTI_CHAR_OPS:
-        if rest.startswith(op):
-            return _ShellToken(kind, op), idx + len(op)
-    ch = command[idx]
-    if ch in {"<", ">"}:
-        return _ShellToken("REDIR", ch), idx + 1
-    if ch in {"|", "&", ";", "(", ")", "\n", "\r"}:
-        return _ShellToken("OP", ch), idx + 1
-    return None
-
-
-def _read_word_token(command: str, idx: int, *, is_windows: bool) -> tuple[_ShellToken, int]:
-    """Read one shell word composed of adjacent quoted and unquoted segments."""
-    length = len(command)
-    start = idx
-    segments: list[_WordSegment] = []
-    unquoted_buf: list[str] = []
-
-    def _flush_unquoted() -> None:
-        if unquoted_buf:
-            segments.append(_WordSegment("".join(unquoted_buf), None))
-            unquoted_buf.clear()
-
-    while idx < length and command[idx] not in {" ", "\t", "|", "&", ";", "(", ")", "<", ">", "\n", "\r"}:
-        ch = command[idx]
-        if ch == "`" or (ch == "$" and idx + 1 < length and command[idx + 1] == "("):
-            raise _SandboxSyntaxError("command substitution is not allowed in sandbox mode")
-        if ch == "$" and idx + 1 < length and command[idx + 1] == "'":
-            _flush_unquoted()
-            seg, idx = _read_quoted_segment(command, idx, "$'")
-            segments.append(seg)
-        elif ch in {"'", '"'}:
-            _flush_unquoted()
-            seg, idx = _read_quoted_segment(command, idx, ch)
-            segments.append(seg)
-        elif ch == "\\" and not is_windows and idx + 1 < length:
-            nxt = command[idx + 1]
-            if nxt != "\n":
-                unquoted_buf.append(nxt if nxt not in {"$", "`"} else f"\\{nxt}")
-            idx += 2
-        else:
-            unquoted_buf.append(ch)
-            idx += 1
-
-    _flush_unquoted()
-    return _ShellToken("WORD", command[start:idx], tuple(segments)), idx
-
-
-def _tokenize_shell(command: str, *, is_windows: bool) -> list[_ShellToken]:
-    """Tokenize a shell command string while preserving quoting context."""
-    tokens: list[_ShellToken] = []
-    idx = 0
-    length = len(command)
-    while idx < length:
-        ch = command[idx]
-        if ch in {" ", "\t"}:
-            idx += 1
-        elif ch == "#" and (not tokens or tokens[-1].kind == "OP"):
-            nl = command.find("\n", idx)
-            idx = length if nl == -1 else nl
-        else:
-            op_res = _try_read_operator(command, idx)
-            if op_res is not None:
-                tok, idx = op_res
-                if tok.kind == "PROC_SUB":
-                    raise _SandboxSyntaxError("process substitution is not allowed in sandbox mode")
-                if tok.kind == "CMD_SUB":
-                    raise _SandboxSyntaxError("command substitution is not allowed in sandbox mode")
-                tokens.append(tok)
-            else:
-                tok, idx = _read_word_token(command, idx, is_windows=is_windows)
-                tokens.append(tok)
-    return tokens
-
-
-def _has_unescaped_substitution(text: str) -> bool:
-    """Return True if ``text`` contains unescaped ``$(`` or backticks."""
-    idx = 0
-    length = len(text)
-    while idx < length:
-        if text[idx] == "\\" and idx + 1 < length:
-            idx += 2
-            continue
-        if text[idx] == "`" or (text[idx] == "$" and idx + 1 < length and text[idx + 1] == "("):
-            return True
-        idx += 1
-    return False
-
-
-def _lookup_var(
-    var_name: str,
-    shell_vars: Mapping[str, str],
-    env: Mapping[str, str],
-    current_cwd: pathlib.Path,
-) -> str:
-    """Resolve a variable name against tracked vars, PWD, and environment."""
-    if var_name == "PWD":
-        return str(current_cwd)
-    if var_name == "OLDPWD":
-        raise _SandboxSyntaxError("$OLDPWD cannot be verified inside sandbox")
-    if var_name in shell_vars:
-        return shell_vars[var_name]
-    return env.get(var_name, "")
-
-
-def _consume_var_reference(
-    text: str,
-    idx: int,
-    shell_vars: Mapping[str, str],
-    env: Mapping[str, str],
-    current_cwd: pathlib.Path,
-) -> tuple[str, int]:
-    """Consume one ``$VAR`` or ``${VAR}`` reference starting at ``idx``."""
-    nxt = text[idx + 1]
-    if nxt == "{":
-        close = text.find("}", idx + 2)
-        if close == -1:
-            raise _SandboxSyntaxError("unterminated parameter expansion")
-        inner = text[idx + 2:close]
-        if not _SIMPLE_VAR_NAME_PATTERN.match(inner):
-            raise _SandboxSyntaxError(f"complex parameter expansion ${{{inner}}} is not allowed in sandbox")
-        return _lookup_var(inner, shell_vars, env, current_cwd), close + 1
-    name_match = re.match(r"^[A-Za-z_][A-Za-z0-9_]*", text[idx + 1:])
-    if name_match:
-        var_name = name_match.group(0)
-        return _lookup_var(var_name, shell_vars, env, current_cwd), idx + 1 + len(var_name)
-    return "$", idx + 1
-
-
-def _expand_variables_in_segment(
-    text: str,
-    shell_vars: Mapping[str, str],
-    env: Mapping[str, str],
-    current_cwd: pathlib.Path,
-) -> str:
-    """Expand plain ``$VAR`` / ``${VAR}`` references; reject dynamic forms."""
-    if _has_unescaped_substitution(text):
-        raise _SandboxSyntaxError("command substitution is not allowed in sandbox mode")
-    out: list[str] = []
-    idx = 0
-    length = len(text)
-    while idx < length:
-        if text[idx] == "\\" and idx + 1 < length and text[idx + 1] in {"$", "`"}:
-            out.append(text[idx + 1])
-            idx += 2
-        elif text[idx] == "$" and idx + 1 < length:
-            val, idx = _consume_var_reference(text, idx, shell_vars, env, current_cwd)
-            out.append(val)
-        else:
-            out.append(text[idx])
-            idx += 1
-    return "".join(out)
-
-
-def _expand_braces(text: str) -> list[str]:
-    """Expand bounded comma brace expressions such as ``/etc/{passwd,shadow}``."""
-    match = re.search(r"\{([^{}]*,[^{}]*)\}", text)
-    if not match:
-        return [text]
-    prefix = text[:match.start()]
-    suffix = text[match.end():]
-    results: list[str] = []
-    for part in match.group(1).split(","):
-        for expanded in _expand_braces(prefix + part + suffix):
-            results.append(expanded)
-            if len(results) > _MAX_BRACE_EXPANSIONS:
-                raise _SandboxSyntaxError("brace expansion exceeds sandbox limit")
-    return results
-
-
-def _expand_token_values(
-    token: _ShellToken,
-    shell_vars: Mapping[str, str],
-    env: Mapping[str, str],
-    current_cwd: pathlib.Path,
-) -> list[str]:
-    """Evaluate a word token into concrete candidate strings for path checking."""
-    pieces: list[tuple[str, bool]] = []
-    for seg in token.segments:
-        if seg.quote in {"'", "$'"}:
-            pieces.append((seg.text, False))
-        else:
-            expanded = _expand_variables_in_segment(seg.text, shell_vars, env, current_cwd)
-            pieces.append((expanded, seg.quote is None))
-
-    has_unquoted_brace = any(unquoted and "{" in val and "," in val for val, unquoted in pieces)
-    joined = "".join(val for val, _ in pieces)
-    if has_unquoted_brace:
-        return _expand_braces(joined)
-    return [joined]
-
-
-def _has_content(cmd: _SimpleCommand) -> bool:
-    """Return True if ``cmd`` holds any words, redirects, assignments, or subshell markers."""
-    return bool(cmd.words or cmd.redirects or cmd.assignments or cmd.opens_subshell or cmd.closes_subshell)
-
-
-def _apply_op_token(
-    tok: _ShellToken,
-    cur: _SimpleCommand,
-    commands: list[_SimpleCommand],
-) -> _SimpleCommand:
-    """Handle one control/subshell operator token while splitting commands."""
-    if tok.raw == "(":
-        if cur.words or cur.redirects or cur.assignments:
-            commands.append(cur)
-            cur = _SimpleCommand()
-        cur.opens_subshell += 1
-        return cur
-    if tok.raw == ")":
-        cur.closes_subshell += 1
-    else:
-        cur.separator = tok.raw
-    commands.append(cur)
-    return _SimpleCommand()
-
-
-def _append_word_or_assignment(cur: _SimpleCommand, tok: _ShellToken) -> None:
-    """Classify a leading unquoted ``NAME=VAL`` token as an assignment or plain word."""
-    if not cur.words and tok.segments and tok.segments[0].quote is None and "=" in tok.segments[0].text:
-        assign = _ASSIGNMENT_PATTERN.match(tok.text)
-        if assign:
-            cur.assignments.append((assign.group(1), tok))
-            return
-    cur.words.append(tok)
-
-
-def _split_commands(tokens: list[_ShellToken]) -> list[_SimpleCommand]:
-    """Group shell tokens into a linear sequence of simple commands."""
-    commands: list[_SimpleCommand] = []
-    cur = _SimpleCommand()
-    idx = 0
-    total = len(tokens)
-    while idx < total:
-        tok = tokens[idx]
-        if tok.kind == "OP":
-            cur = _apply_op_token(tok, cur, commands)
-            idx += 1
-        elif tok.kind == "REDIR_FD":
-            idx += 1
-        elif tok.kind in {"REDIR", "HEREDOC", "HERESTRING"}:
-            if idx + 1 >= total or tokens[idx + 1].kind != "WORD":
-                raise _SandboxSyntaxError(f"redirection {tok.raw} missing target")
-            cur.redirects.append((tok.raw, tokens[idx + 1]))
-            idx += 2
-        else:
-            _append_word_or_assignment(cur, tok)
-            idx += 1
-    if _has_content(cur):
-        commands.append(cur)
-    return commands
-
-
 def _expand_tilde_strict(raw_path: str) -> pathlib.Path:
     """Expand ``~`` / ``~user``; fail closed if expansion cannot resolve."""
     expanded = os.path.expanduser(raw_path)
     if expanded.startswith("~"):
-        raise _SandboxSyntaxError(f"cannot resolve home directory reference {raw_path}")
+        raise SandboxSyntaxError(f"cannot resolve home directory reference {raw_path}")
     return pathlib.Path(expanded)
 
 
@@ -555,8 +183,7 @@ def _check_glob_symlinks(
     try:
         for matched in current_cwd.glob(raw_path):
             checked += 1
-            resolved = matched.resolve(strict=False)
-            if not any(is_within(resolved, root) for root in roots):
+            if not _is_within_any(matched.resolve(strict=False), roots):
                 return f"glob pattern {raw_path} resolves outside sandbox {[str(r) for r in roots]}"
             if checked >= _MAX_GLOB_CHECKS:
                 break
@@ -577,6 +204,33 @@ def _resolve_candidate_path(raw_path: str, current_cwd: pathlib.Path, *, is_wind
     return candidate.resolve(strict=False)
 
 
+def _check_windows_drive_or_unc(
+    raw_path: str,
+    roots: list[pathlib.Path],
+    *,
+    is_windows: bool,
+) -> Optional[str]:
+    """Validate Windows drive/UNC paths; reject them unconditionally on POSIX."""
+    if is_windows and _is_within_any(pathlib.Path(raw_path).resolve(strict=False), roots):
+        return None
+    return f"command references path {raw_path} outside sandbox {[str(r) for r in roots]}"
+
+
+def _is_restricted_raw_path(raw_path: str, *, is_windows: bool) -> bool:
+    """Return True if ``raw_path`` contains NUL bytes or targets virtual POSIX paths."""
+    return "\x00" in raw_path or (not is_windows and _is_forbidden_virtual_path(raw_path))
+
+
+def _is_skippable_raw_path(raw_path: str, *, is_windows: bool, allow_dev_null: bool) -> bool:
+    """Return True when ``raw_path`` is empty or an explicitly allowed ``/dev/null``."""
+    return not raw_path or (not is_windows and allow_dev_null and _is_safe_dev_null(raw_path))
+
+
+def _is_windows_abs_raw_path(raw_path: str) -> bool:
+    """Return True when ``raw_path`` starts with a Windows drive letter or UNC share."""
+    return bool(_WINDOWS_DRIVE_PREFIX.match(raw_path) or _WINDOWS_UNC_PREFIX.match(raw_path))
+
+
 def _validate_path_value(
     raw_path: str,
     current_cwd: pathlib.Path,
@@ -586,22 +240,26 @@ def _validate_path_value(
     allow_dev_null: bool = True,
 ) -> Optional[str]:
     """Validate a single candidate path string against ``roots``."""
-    if not raw_path or (not is_windows and allow_dev_null and _is_safe_dev_null(raw_path)):
+    if _is_skippable_raw_path(raw_path, is_windows=is_windows, allow_dev_null=allow_dev_null):
         return None
-    if "\x00" in raw_path or (not is_windows and _is_forbidden_virtual_path(raw_path)):
+    if _is_restricted_raw_path(raw_path, is_windows=is_windows):
         return f"command references restricted path {raw_path!r} outside sandbox {[str(r) for r in roots]}"
-
-    if _WINDOWS_DRIVE_PREFIX.match(raw_path) or _WINDOWS_UNC_PREFIX.match(raw_path):
-        in_win_root = is_windows and any(is_within(pathlib.Path(raw_path).resolve(strict=False), r) for r in roots)
-        return None if in_win_root else (
-            f"command references path {raw_path} outside sandbox {[str(r) for r in roots]}"
-        )
-
+    if _is_windows_abs_raw_path(raw_path):
+        return _check_windows_drive_or_unc(raw_path, roots, is_windows=is_windows)
     resolved = _resolve_candidate_path(raw_path, current_cwd, is_windows=is_windows)
-    if not any(is_within(resolved, root) for root in roots):
+    if not _is_within_any(resolved, roots):
         return f"command references path {raw_path} outside sandbox {[str(r) for r in roots]}"
     normalized_sep = raw_path.replace("\\", "/") if is_windows else raw_path
     return _check_glob_symlinks(normalized_sep, current_cwd, roots)
+
+
+def _extract_embedded_dotdot_paths(text: str) -> list[str]:
+    """Extract path-like chunks containing a ``..`` component without regex backtracking."""
+    matches: list[str] = []
+    for chunk in _EMBEDDED_CHUNK_PATTERN.findall(text):
+        if ("/" in chunk or "\\" in chunk) and ".." in _PATH_SEP_PATTERN.split(chunk):
+            matches.append(chunk)
+    return matches
 
 
 def _validate_embedded_paths(
@@ -615,7 +273,7 @@ def _validate_embedded_paths(
     candidates: list[str] = [
         *(m.group("path") for m in _QUOTED_WINDOWS_PATH_PATTERN.finditer(text)),
         *(m.group("path") for m in _UNQUOTED_WINDOWS_PATH_PATTERN.finditer(text)),
-        *(m.group(1) for m in _EMBEDDED_REL_DOTDOT_PATTERN.finditer(text)),
+        *_extract_embedded_dotdot_paths(text),
     ]
     if not is_windows:
         candidates.extend(m.group(1) for m in _EMBEDDED_UNIX_ABS_PATTERN.finditer(text))
@@ -638,6 +296,17 @@ def _extract_attached_flag_path(value: str) -> Optional[str]:
     return None
 
 
+def _is_path_like_command(value: str) -> bool:
+    """Return True when a command token references a filesystem path."""
+    return (
+        value.startswith(("/", "~"))
+        or "/" in value
+        or "\\" in value
+        or value == ".."
+        or bool(_WINDOWS_DRIVE_PREFIX.match(value))
+    )
+
+
 def _validate_word_value(
     value: str,
     current_cwd: pathlib.Path,
@@ -650,14 +319,7 @@ def _validate_word_value(
     if not value:
         return None
     if is_command_name:
-        needs_check = (
-            value.startswith(("/", "~"))
-            or "/" in value
-            or "\\" in value
-            or value == ".."
-            or bool(_WINDOWS_DRIVE_PREFIX.match(value))
-        )
-        if needs_check:
+        if _is_path_like_command(value):
             return _validate_path_value(value, current_cwd, roots, is_windows=is_windows, allow_dev_null=False)
         return None
 
@@ -669,14 +331,8 @@ def _validate_word_value(
     return _validate_embedded_paths(checked_value, current_cwd, roots, is_windows=is_windows)
 
 
-def _resolve_cd_target(
-    args: list[str],
-    current_cwd: pathlib.Path,
-    roots: list[pathlib.Path],
-    *,
-    is_windows: bool,
-) -> tuple[Optional[pathlib.Path], Optional[str]]:
-    """Resolve a ``cd`` / ``pushd`` target directory and verify it stays inside ``roots``."""
+def _extract_cd_operands(args: list[str]) -> list[str]:
+    """Strip leading ``cd`` flags and return positional directory operands."""
     operands: list[str] = []
     parsing_opts = True
     for arg in args:
@@ -687,10 +343,21 @@ def _resolve_cd_target(
             continue
         parsing_opts = False
         operands.append(arg)
+    return operands
 
+
+def _resolve_cd_target(
+    args: list[str],
+    current_cwd: pathlib.Path,
+    roots: list[pathlib.Path],
+    *,
+    is_windows: bool,
+) -> tuple[Optional[pathlib.Path], Optional[str]]:
+    """Resolve a ``cd`` / ``pushd`` target directory and verify it stays inside ``roots``."""
+    operands = _extract_cd_operands(args)
     if not operands:
         home = pathlib.Path.home().resolve(strict=False)
-        if not any(is_within(home, root) for root in roots):
+        if not _is_within_any(home, roots):
             return None, f"cd target {home} is outside sandbox {[str(r) for r in roots]}"
         return home, None
 
@@ -703,19 +370,39 @@ def _resolve_cd_target(
     return _resolve_candidate_path(target_raw, current_cwd, is_windows=is_windows), None
 
 
+def _normalize_cmd_name(raw_cmd: str) -> str:
+    """Return lowercase basename of a command token."""
+    return raw_cmd.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+
+
+def _skip_wrapper_options(cmd_name: str, flat_args: list[str]) -> None:
+    """Pop option/assignment prefixes accepted by wrappers such as ``env`` or ``builtin``."""
+    if cmd_name == "env":
+        while flat_args and (flat_args[0].startswith("-") or "=" in flat_args[0]):
+            flat_args.pop(0)
+        return
+    if cmd_name in _OPTION_WRAPPER_NAMES:
+        while flat_args and flat_args[0].startswith("-"):
+            opt = flat_args.pop(0)
+            if opt == "--":
+                break
+
+
+def _is_wrapper_cmd(cmd_name: str) -> bool:
+    """Return True when ``cmd_name`` is a shell wrapper or compound-command keyword."""
+    return cmd_name in _CMD_WRAPPER_NAMES or cmd_name == "env"
+
+
 def _unwrap_command_head(expanded_words: list[list[str]]) -> tuple[str, list[str]]:
-    """Strip shell keyword/wrapper prefixes (``{``, ``env``, ``command``, etc.)."""
+    """Strip shell keyword/wrapper prefixes (``{``, ``env``, ``builtin``, ``command``, etc.)."""
     raw_cmd = expanded_words[0][0] if expanded_words and expanded_words[0] else ""
-    cmd_name = raw_cmd.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+    cmd_name = _normalize_cmd_name(raw_cmd)
     flat_args = [item for group in expanded_words[1:] for item in group]
-    while flat_args and (cmd_name in _CMD_WRAPPER_NAMES or cmd_name == "env"):
-        if cmd_name == "env":
-            while flat_args and (flat_args[0].startswith("-") or "=" in flat_args[0]):
-                flat_args.pop(0)
-            if not flat_args:
-                return "", []
-        raw_cmd = flat_args.pop(0)
-        cmd_name = raw_cmd.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+    while flat_args and _is_wrapper_cmd(cmd_name):
+        _skip_wrapper_options(cmd_name, flat_args)
+        if not flat_args:
+            return "", []
+        cmd_name = _normalize_cmd_name(flat_args.pop(0))
     if flat_args and flat_args[-1] == "}":
         flat_args = flat_args[:-1]
     return cmd_name, flat_args
@@ -732,7 +419,7 @@ def _extract_nested_script(cmd_name: str, args: list[str]) -> Optional[str]:
             break
         if "c" in arg[1:]:
             if idx + 1 >= len(args):
-                raise _SandboxSyntaxError(f"{cmd_name} {arg} missing script operand")
+                raise SandboxSyntaxError(f"{cmd_name} {arg} missing script operand")
             return args[idx + 1]
     return None
 
@@ -742,7 +429,7 @@ def _apply_popd(ctx: _ShellEvalContext) -> Optional[str]:
     if not ctx.dir_stack:
         return "popd with empty directory stack is not allowed in sandbox"
     popped = ctx.dir_stack.pop()
-    if not any(is_within(popped, root) for root in ctx.roots):
+    if not _is_within_any(popped, ctx.roots):
         return f"popd target {popped} is outside sandbox {[str(r) for r in ctx.roots]}"
     ctx.possible_cwds = {popped}
     return None
@@ -769,35 +456,71 @@ def _apply_dir_change(
 
     if separator == "&&":
         ctx.possible_cwds = next_cwds
-    elif separator != "||":
-        combined = ctx.possible_cwds | next_cwds
-        if len(combined) > _MAX_CWD_STATES:
-            return "shell directory state complexity exceeds sandbox limit"
-        ctx.possible_cwds = combined
+        return None
+    combined = ctx.possible_cwds | next_cwds
+    if len(combined) > _MAX_CWD_STATES:
+        return "shell directory state complexity exceeds sandbox limit"
+    ctx.possible_cwds = combined
+    return None
+
+
+def _validate_single_assignment(
+    var_name: str,
+    assign_tok: ShellToken,
+    local_vars: dict[str, str],
+    ctx: _ShellEvalContext,
+) -> Optional[str]:
+    """Validate one ``NAME=VALUE`` assignment across all tracked CWDs."""
+    for cwd_item in ctx.possible_cwds:
+        for candidate in expand_token_values(assign_tok, local_vars, ctx.env, cwd_item):
+            rhs = candidate.split("=", 1)[1] if "=" in candidate else ""
+            if var_name == "IFS" and _has_custom_ifs(rhs):
+                raise SandboxSyntaxError("custom IFS value cannot be verified inside sandbox")
+            err = _validate_word_value(rhs, cwd_item, ctx.roots, is_windows=ctx.is_windows, is_command_name=False)
+            if err:
+                return err
+            local_vars[var_name] = rhs
     return None
 
 
 def _validate_assignments(
-    cmd: _SimpleCommand,
+    cmd: SimpleCommand,
     ctx: _ShellEvalContext,
 ) -> tuple[dict[str, str], Optional[str]]:
     """Validate leading ``NAME=VALUE`` assignments for one simple command."""
     local_vars = dict(ctx.shell_vars)
     for var_name, assign_tok in cmd.assignments:
-        for cwd_item in ctx.possible_cwds:
-            for candidate in _expand_token_values(assign_tok, local_vars, ctx.env, cwd_item):
-                rhs = candidate.split("=", 1)[1] if "=" in candidate else ""
-                err = _validate_word_value(rhs, cwd_item, ctx.roots, is_windows=ctx.is_windows, is_command_name=False)
-                if err:
-                    return local_vars, err
-                local_vars[var_name] = rhs
+        err = _validate_single_assignment(var_name, assign_tok, local_vars, ctx)
+        if err:
+            return local_vars, err
     if not cmd.words:
         ctx.shell_vars.update(local_vars)
     return local_vars, None
 
 
+def _validate_single_redirect(
+    op: str,
+    target_tok: ShellToken,
+    local_vars: Mapping[str, str],
+    ctx: _ShellEvalContext,
+) -> Optional[str]:
+    """Validate one redirection target across all tracked CWDs."""
+    for cwd_item in ctx.possible_cwds:
+        if op == "<<<":
+            expand_token_values(target_tok, local_vars, ctx.env, cwd_item)
+            continue
+        field_groups = expand_token_fields(target_tok, local_vars, ctx.env, cwd_item)
+        if len(field_groups) != 1:
+            raise SandboxSyntaxError("ambiguous or empty redirection target in sandbox")
+        for candidate in field_groups[0]:
+            err = _validate_path_value(candidate, cwd_item, ctx.roots, is_windows=ctx.is_windows)
+            if err:
+                return err
+    return None
+
+
 def _validate_redirects(
-    cmd: _SimpleCommand,
+    cmd: SimpleCommand,
     local_vars: Mapping[str, str],
     ctx: _ShellEvalContext,
 ) -> Optional[str]:
@@ -805,43 +528,133 @@ def _validate_redirects(
     for op, target_tok in cmd.redirects:
         if op in {"<<", "<<-"}:
             continue
-        for cwd_item in ctx.possible_cwds:
-            candidates = _expand_token_values(target_tok, local_vars, ctx.env, cwd_item)
-            if op == "<<<":
-                continue
-            for candidate in candidates:
-                err = _validate_path_value(candidate, cwd_item, ctx.roots, is_windows=ctx.is_windows)
-                if err:
-                    return err
+        err = _validate_single_redirect(op, target_tok, local_vars, ctx)
+        if err:
+            return err
     return None
 
 
+def _expand_and_validate_words_for_cwd(
+    words: list[ShellToken],
+    local_vars: Mapping[str, str],
+    cwd_item: pathlib.Path,
+    ctx: _ShellEvalContext,
+) -> tuple[list[list[str]], Optional[str]]:
+    """Expand, field-split, and validate all words of a simple command for one CWD."""
+    expanded_fields: list[list[str]] = []
+    for word_tok in words:
+        expanded_fields.extend(expand_token_fields(word_tok, local_vars, ctx.env, cwd_item))
+    for field_idx, candidates in enumerate(expanded_fields):
+        for candidate in candidates:
+            err = _validate_word_value(
+                candidate,
+                cwd_item,
+                ctx.roots,
+                is_windows=ctx.is_windows,
+                is_command_name=(field_idx == 0),
+            )
+            if err:
+                return expanded_fields, err
+    return expanded_fields, None
+
+
 def _expand_and_validate_words(
-    words: list[_ShellToken],
+    words: list[ShellToken],
     local_vars: Mapping[str, str],
     ctx: _ShellEvalContext,
 ) -> tuple[list[list[str]], Optional[str]]:
     """Expand and validate every word token of a simple command across ``ctx.possible_cwds``."""
     first_cwd = next(iter(ctx.possible_cwds))
-    expanded_words: list[list[str]] = []
-    for word_idx, word_tok in enumerate(words):
-        first_candidates: list[str] = []
-        for cwd_item in ctx.possible_cwds:
-            candidates = _expand_token_values(word_tok, local_vars, ctx.env, cwd_item)
-            for candidate in candidates:
-                err = _validate_word_value(
-                    candidate, cwd_item, ctx.roots,
-                    is_windows=ctx.is_windows, is_command_name=(word_idx == 0),
-                )
-                if err:
-                    return expanded_words, err
-            if cwd_item == first_cwd:
-                first_candidates = candidates
-        expanded_words.append(first_candidates)
-    return expanded_words, None
+    first_expanded: list[list[str]] = []
+    for cwd_item in ctx.possible_cwds:
+        cwd_fields, err = _expand_and_validate_words_for_cwd(words, local_vars, cwd_item, ctx)
+        if err:
+            return first_expanded, err
+        if cwd_item == first_cwd:
+            first_expanded = cwd_fields
+    return first_expanded, None
 
 
-def _validate_simple_command(cmd: _SimpleCommand, ctx: _ShellEvalContext) -> Optional[str]:
+def _validate_nested_script(nested_script: str, ctx: _ShellEvalContext) -> Optional[str]:
+    """Validate a nested ``sh -c`` / ``bash -lc`` / ``eval`` script across all tracked CWDs."""
+    for cwd_item in ctx.possible_cwds:
+        nested_err = _validate_command_string(
+            nested_script,
+            cwd_item,
+            ctx.roots,
+            is_windows=ctx.is_windows,
+            env=ctx.env,
+            depth=ctx.depth + 1,
+        )
+        if nested_err:
+            return nested_err
+    return None
+
+
+def _validate_here_string_shell(
+    target_tok: ShellToken,
+    local_vars: Mapping[str, str],
+    ctx: _ShellEvalContext,
+) -> Optional[str]:
+    """Recursively validate a here-string payload executed by a nested shell."""
+    for cwd_item in ctx.possible_cwds:
+        for candidate in expand_token_values(target_tok, local_vars, ctx.env, cwd_item):
+            err = _validate_command_string(
+                candidate,
+                cwd_item,
+                ctx.roots,
+                is_windows=ctx.is_windows,
+                env=ctx.env,
+                depth=ctx.depth + 1,
+            )
+            if err:
+                return err
+    return None
+
+
+def _validate_stdin_redirects(
+    cmd: SimpleCommand,
+    cmd_name: str,
+    local_vars: Mapping[str, str],
+    ctx: _ShellEvalContext,
+) -> Optional[str]:
+    """Block or recursively validate stdin-fed scripts passed to shells or interpreters."""
+    is_shell = cmd_name in _NESTED_SHELL_NAMES
+    is_interp = cmd_name in _STDIN_INTERPRETER_NAMES
+    if not is_shell and not is_interp:
+        return None
+    for op, target_tok in cmd.redirects:
+        if op not in _STDIN_REDIRECT_OPS:
+            continue
+        if is_shell and op == "<<<":
+            err = _validate_here_string_shell(target_tok, local_vars, ctx)
+            if err:
+                return err
+            continue
+        return f"stdin script redirection ({op}) for {cmd_name} is not allowed inside sandbox"
+    return None
+
+
+def _dispatch_validated_command(
+    cmd: SimpleCommand,
+    cmd_name: str,
+    flat_args: list[str],
+    local_vars: Mapping[str, str],
+    ctx: _ShellEvalContext,
+) -> Optional[str]:
+    """Validate stdin redirections, sourcing, directory changes, and nested shell scripts."""
+    stdin_err = _validate_stdin_redirects(cmd, cmd_name, local_vars, ctx)
+    if stdin_err:
+        return stdin_err
+    if cmd_name in _SOURCING_COMMAND_NAMES:
+        return "shell sourcing (source/.) is not allowed inside sandbox"
+    if cmd_name in _CD_COMMAND_NAMES or cmd_name in {"pushd", "popd"}:
+        return _apply_dir_change(cmd_name, flat_args, ctx, cmd.separator)
+    nested_script = _extract_nested_script(cmd_name, flat_args)
+    return _validate_nested_script(nested_script, ctx) if nested_script is not None else None
+
+
+def _validate_simple_command(cmd: SimpleCommand, ctx: _ShellEvalContext) -> Optional[str]:
     """Validate one simple command against all currently possible CWDs."""
     local_vars, err = _validate_assignments(cmd, ctx)
     if err is None:
@@ -850,26 +663,14 @@ def _validate_simple_command(cmd: _SimpleCommand, ctx: _ShellEvalContext) -> Opt
         return err
 
     expanded_words, word_err = _expand_and_validate_words(cmd.words, local_vars, ctx)
-    if word_err:
+    if word_err or not expanded_words:
         return word_err
 
     cmd_name, flat_args = _unwrap_command_head(expanded_words)
-    if cmd_name in _CD_COMMAND_NAMES or cmd_name in {"pushd", "popd"}:
-        return _apply_dir_change(cmd_name, flat_args, ctx, cmd.separator)
-
-    nested_script = _extract_nested_script(cmd_name, flat_args)
-    if nested_script is not None:
-        for cwd_item in ctx.possible_cwds:
-            nested_err = _validate_command_string(
-                nested_script, cwd_item, ctx.roots,
-                is_windows=ctx.is_windows, env=ctx.env, depth=ctx.depth + 1,
-            )
-            if nested_err:
-                return nested_err
-    return None
+    return _dispatch_validated_command(cmd, cmd_name, flat_args, local_vars, ctx)
 
 
-def _validate_command_list(commands: list[_SimpleCommand], ctx: _ShellEvalContext) -> Optional[str]:
+def _validate_command_list(commands: list[SimpleCommand], ctx: _ShellEvalContext) -> Optional[str]:
     """Evaluate a parsed list of simple commands while tracking subshell scopes."""
     scope_stack: list[tuple[set[pathlib.Path], list[pathlib.Path], dict[str, str]]] = []
     for cmd in commands:
@@ -897,6 +698,8 @@ def _validate_command_string(
     """Parse and validate a shell command string recursively up to ``_MAX_NESTED_DEPTH``."""
     if depth > _MAX_NESTED_DEPTH:
         return "nested shell depth exceeds sandbox limit"
+    if "IFS" in env and _has_custom_ifs(env["IFS"]):
+        return "unsafe or malformed shell syntax: custom IFS environment value cannot be verified inside sandbox"
     ctx = _ShellEvalContext(
         possible_cwds={cwd_resolved},
         dir_stack=[],
@@ -907,9 +710,9 @@ def _validate_command_string(
         depth=depth,
     )
     try:
-        commands = _split_commands(_tokenize_shell(command, is_windows=is_windows))
+        commands = split_commands(tokenize_shell(command, is_windows=is_windows))
         return _validate_command_list(commands, ctx)
-    except _SandboxSyntaxError as exc:
+    except SandboxSyntaxError as exc:
         return f"unsafe or malformed shell syntax: {exc}"
 
 

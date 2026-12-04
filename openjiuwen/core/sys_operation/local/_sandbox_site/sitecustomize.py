@@ -17,11 +17,10 @@ import platform
 import sys
 import tempfile
 import threading
-from typing import Any, Callable, Optional
+from typing import Any, Callable, NamedTuple, Optional
 
 _SANDBOX_VIOLATION_PREFIX = "[OPENJIUWEN_SANDBOX_VIOLATION]"
 _ENV_ROOTS_KEY = "OPENJIUWEN_SANDBOX_ROOTS"
-_ENV_ORIG_PYTHONPATH_KEY = "OPENJIUWEN_SANDBOX_ORIG_PYTHONPATH"
 _FORBIDDEN_VIRTUAL_ROOTS = ("/proc", "/sys")
 _UNSAFE_RO_ROOTS = frozenset({
     "/",
@@ -77,20 +76,14 @@ _RW_SINGLE_PATH_EVENTS = frozenset({
     "os.mknod",
     "os.setxattr",
     "os.removexattr",
-    "os.getxattr",
-    "os.listxattr",
     "shutil.rmtree",
     "shutil.chown",
 })
 
-_RW_TWO_PATH_EVENTS = frozenset({
-    "os.rename",
-    "os.link",
-    "shutil.copyfile",
-    "shutil.copymode",
-    "shutil.copystat",
-})
-
+_FD_DISALLOWED_SINGLE_PATH_EVENTS = frozenset({"os.chdir", "os.mkdir", "os.rmdir", "os.remove"})
+_RO_SINGLE_PATH_EVENTS = frozenset({"os.getxattr", "os.listxattr"})
+_RW_TWO_PATH_EVENTS = frozenset({"os.rename", "os.link"})
+_RO_TO_RW_TWO_PATH_EVENTS = frozenset({"shutil.copyfile", "shutil.copymode", "shutil.copystat"})
 _RO_DIR_EVENTS = frozenset({"os.listdir", "os.scandir"})
 
 # Linux Landlock ABI constants (identical on x86_64 and aarch64)
@@ -106,6 +99,7 @@ _FS_TRUNCATE = 1 << 14
 _FS_RO_DIR = (1 << 0) | (1 << 2) | (1 << 3)
 _FS_RO_FILE = (1 << 0) | (1 << 2)
 _FS_RW_FILE = (1 << 1) | (1 << 2)
+_LANDLOCK_SUPPORTED_ARCHS = frozenset({"x86_64", "amd64", "aarch64", "arm64"})
 _LANDLOCK_SYSTEM_RO_DIRS = ("/usr", "/lib", "/lib64", "/bin", "/sbin")
 _LANDLOCK_SYSTEM_RO_FILES = ("/etc/ld.so.cache", "/etc/localtime")
 _LANDLOCK_SYSTEM_RW_FILES = ("/dev/null", "/dev/zero", "/dev/urandom", "/dev/random")
@@ -113,6 +107,14 @@ _LANDLOCK_SYSTEM_RW_FILES = ("/dev/null", "/dev/zero", "/dev/urandom", "/dev/ran
 
 class _SandboxViolationError(PermissionError):
     """Raised when sandboxed Python code attempts an out-of-sandbox operation."""
+
+
+class _AuditPolicy(NamedTuple):
+    """Immutable sandbox boundary configuration shared by audit event handlers."""
+
+    rw_roots: tuple[str, ...]
+    ro_roots: tuple[str, ...]
+    devnull_real: str
 
 
 class _LandlockRulesetAttr(ctypes.Structure):
@@ -128,15 +130,19 @@ class _LandlockPathBeneathAttr(ctypes.Structure):
     _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
 
 
+def _is_path_under_root(path: str, root: str) -> bool:
+    """Return True when canonical ``path`` equals or is nested under canonical ``root``."""
+    norm_path = os.path.normcase(path)
+    norm_root = os.path.normcase(root)
+    if norm_path == norm_root:
+        return True
+    prefix = norm_root if norm_root.endswith(os.sep) else norm_root + os.sep
+    return norm_path.startswith(prefix)
+
+
 def _is_within(path: str, roots: tuple[str, ...]) -> bool:
     """Return True when canonical ``path`` is equal to or nested inside any root."""
-    for root in roots:
-        try:
-            if os.path.commonpath([path, root]) == root:
-                return True
-        except ValueError:
-            continue
-    return False
+    return any(_is_path_under_root(path, root) for root in roots)
 
 
 def _is_forbidden_virtual(raw_path: str) -> bool:
@@ -169,9 +175,7 @@ def _collect_python_ro_roots() -> tuple[str, ...]:
         if not entry:
             continue
         real = os.path.realpath(entry)
-        if real in _UNSAFE_RO_ROOTS or real in roots:
-            continue
-        if _is_within(real, prefixes):
+        if real not in _UNSAFE_RO_ROOTS and real not in roots and _is_within(real, prefixes):
             roots.append(real)
     return tuple(roots)
 
@@ -211,43 +215,58 @@ def _add_landlock_path_rule(libc: Any, ruleset_fd: int, path: str, access_mask: 
         os.close(path_fd)
 
 
-def _apply_linux_landlock(rw_roots: tuple[str, ...], ro_roots: tuple[str, ...]) -> None:
-    """Best-effort kernel filesystem isolation on Linux 5.13+ (audit hook remains primary)."""
-    if sys.platform != "linux" or platform.machine().lower() not in {"x86_64", "amd64", "aarch64", "arm64"}:
-        return
+def _populate_landlock_rules(
+    libc: Any,
+    ruleset_fd: int,
+    policy: _AuditPolicy,
+    handled: int,
+    abi: int,
+) -> None:
+    """Populate Landlock directory and device rules onto ``ruleset_fd``."""
+    for root in policy.rw_roots:
+        _add_landlock_path_rule(libc, ruleset_fd, root, handled)
+    for root in (*policy.ro_roots, *_LANDLOCK_SYSTEM_RO_DIRS):
+        _add_landlock_path_rule(libc, ruleset_fd, root, _FS_RO_DIR)
+    for file_path in _LANDLOCK_SYSTEM_RO_FILES:
+        _add_landlock_path_rule(libc, ruleset_fd, file_path, _FS_RO_FILE)
+    rw_file_mask = _FS_RW_FILE | (_FS_TRUNCATE if abi >= 3 else 0)
+    for dev_path in _LANDLOCK_SYSTEM_RW_FILES:
+        _add_landlock_path_rule(libc, ruleset_fd, dev_path, rw_file_mask)
+
+
+def _enforce_landlock_ruleset(libc: Any, policy: _AuditPolicy, abi: int) -> bool:
+    """Create, populate, and enforce a Linux Landlock ruleset for ``policy``."""
+    handled = _FS_ABI1_ALL | (_FS_REFER if abi >= 2 else 0) | (_FS_TRUNCATE if abi >= 3 else 0)
+    attr = _LandlockRulesetAttr(handled_access_fs=handled)
+    ruleset_fd = libc.syscall(_SYS_LANDLOCK_CREATE_RULESET, ctypes.byref(attr), ctypes.sizeof(attr), 0)
+    if ruleset_fd < 0:
+        return False
+    try:
+        _populate_landlock_rules(libc, ruleset_fd, policy, handled, abi)
+        if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+            return False
+        return libc.syscall(_SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0) == 0
+    finally:
+        os.close(ruleset_fd)
+
+
+def _apply_linux_landlock(policy: _AuditPolicy) -> bool:
+    """Apply best-effort Linux 5.13+ Landlock isolation (audit hook remains primary)."""
+    if sys.platform != "linux" or platform.machine().lower() not in _LANDLOCK_SUPPORTED_ARCHS:
+        return False
     try:
         libc = ctypes.CDLL(None, use_errno=True)
         abi = libc.syscall(_SYS_LANDLOCK_CREATE_RULESET, None, 0, _LANDLOCK_CREATE_RULESET_VERSION)
         if abi < 1:
-            return
-        handled = _FS_ABI1_ALL | (_FS_REFER if abi >= 2 else 0) | (_FS_TRUNCATE if abi >= 3 else 0)
-        attr = _LandlockRulesetAttr(handled_access_fs=handled)
-        ruleset_fd = libc.syscall(_SYS_LANDLOCK_CREATE_RULESET, ctypes.byref(attr), ctypes.sizeof(attr), 0)
-        if ruleset_fd < 0:
-            return
-        try:
-            for root in rw_roots:
-                _add_landlock_path_rule(libc, ruleset_fd, root, handled)
-            for root in (*ro_roots, *_LANDLOCK_SYSTEM_RO_DIRS):
-                _add_landlock_path_rule(libc, ruleset_fd, root, _FS_RO_DIR)
-            for file_path in _LANDLOCK_SYSTEM_RO_FILES:
-                _add_landlock_path_rule(libc, ruleset_fd, file_path, _FS_RO_FILE)
-            rw_file_mask = _FS_RW_FILE | (_FS_TRUNCATE if abi >= 3 else 0)
-            for dev_path in _LANDLOCK_SYSTEM_RW_FILES:
-                _add_landlock_path_rule(libc, ruleset_fd, dev_path, rw_file_mask)
-            if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0:
-                libc.syscall(_SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0)
-        finally:
-            os.close(ruleset_fd)
-    except Exception:
-        return
+            return False
+        return _enforce_landlock_ruleset(libc, policy, abi)
+    except (OSError, AttributeError, ctypes.ArgumentError, ValueError, TypeError):
+        return False
 
 
 def _check_audited_path(
     raw_obj: Any,
-    rw_roots: tuple[str, ...],
-    ro_roots: tuple[str, ...],
-    devnull_real: str,
+    policy: _AuditPolicy,
     *,
     allow_ro: bool,
     base_dir: Optional[str] = None,
@@ -257,110 +276,105 @@ def _check_audited_path(
     if decoded is None:
         return
     if _is_forbidden_virtual(decoded):
-        raise _SandboxViolationError(f"Access denied: path '{decoded}' is restricted outside sandbox {list(rw_roots)}")
+        raise _SandboxViolationError(
+            f"Access denied: path '{decoded}' is restricted outside sandbox {list(policy.rw_roots)}"
+        )
     resolved_input = os.path.join(base_dir, decoded) if (base_dir and not os.path.isabs(decoded)) else decoded
     real = os.path.realpath(resolved_input)
-    if real == devnull_real or _is_within(real, rw_roots) or (allow_ro and _is_within(real, ro_roots)):
+    if (
+        real == policy.devnull_real
+        or _is_within(real, policy.rw_roots)
+        or (allow_ro and _is_within(real, policy.ro_roots))
+    ):
         return
-    raise _SandboxViolationError(f"Access denied: path '{decoded}' is outside sandbox {list(rw_roots)}")
+    raise _SandboxViolationError(f"Access denied: path '{decoded}' is outside sandbox {list(policy.rw_roots)}")
 
 
-def _handle_open_audit(
-    args: tuple[Any, ...],
-    rw_roots: tuple[str, ...],
-    ro_roots: tuple[str, ...],
-    devnull_real: str,
-) -> None:
+def _handle_open_audit(args: tuple[Any, ...], policy: _AuditPolicy) -> None:
     """Validate ``open`` audit event allowing RO inside ``ro_roots`` and RW inside ``rw_roots``."""
-    path_obj = args[0] if len(args) > 0 else None
+    path_obj = args[0] if args else None
     mode = args[1] if len(args) > 1 else None
     flags = args[2] if len(args) > 2 else 0
     is_write = (isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+"))) or (
         isinstance(flags, int) and bool(flags & _WRITE_OPEN_FLAGS)
     )
-    _check_audited_path(path_obj, rw_roots, ro_roots, devnull_real, allow_ro=not is_write)
+    _check_audited_path(path_obj, policy, allow_ro=not is_write)
 
 
-def _handle_sqlite_and_archive_audit(
-    event: str,
-    args: tuple[Any, ...],
-    rw_roots: tuple[str, ...],
-    ro_roots: tuple[str, ...],
-    devnull_real: str,
-) -> None:
+def _handle_sqlite_and_archive_audit(event: str, args: tuple[Any, ...], policy: _AuditPolicy) -> None:
     """Validate sqlite3 database paths and shutil archive source/target paths."""
     if event == "sqlite3.connect":
         if args and isinstance(args[0], (str, bytes, os.PathLike)):
             db_path = _decode_path(args[0])
             if db_path and db_path != ":memory:":
-                _check_audited_path(db_path, rw_roots, ro_roots, devnull_real, allow_ro=False)
+                _check_audited_path(db_path, policy, allow_ro=False)
         return
     if event in {"shutil.make_archive", "shutil.unpack_archive"}:
         for item in args[:2]:
             if isinstance(item, (str, bytes, os.PathLike)):
-                _check_audited_path(item, rw_roots, ro_roots, devnull_real, allow_ro=False)
+                _check_audited_path(item, policy, allow_ro=False)
 
 
-def _handle_misc_fs_audit(
-    event: str,
-    args: tuple[Any, ...],
-    rw_roots: tuple[str, ...],
-    ro_roots: tuple[str, ...],
-    devnull_real: str,
-) -> None:
+def _handle_glob_audit(event: str, args: tuple[Any, ...], policy: _AuditPolicy) -> None:
+    """Validate ``glob.glob`` / ``glob.glob/2`` search root allowing read-only Python runtime roots."""
+    if len(args) > 3 and args[3] is not None:
+        raise _SandboxViolationError(f"Access denied: {event} by file descriptor is not allowed in sandbox")
+    root_dir = _decode_path(args[2]) if len(args) > 2 and args[2] is not None else None
+    _check_audited_path(args[0], policy, allow_ro=True, base_dir=root_dir)
+
+
+def _handle_misc_fs_audit(event: str, args: tuple[Any, ...], policy: _AuditPolicy) -> None:
     """Validate symlink, two-path, glob, sqlite3, and archive audit events."""
     if event == "os.symlink" and len(args) >= 2:
-        _check_audited_path(args[1], rw_roots, ro_roots, devnull_real, allow_ro=False)
+        _check_audited_path(args[1], policy, allow_ro=False)
         dst_parent = os.path.dirname(os.path.realpath(_decode_path(args[1]) or ""))
-        _check_audited_path(args[0], rw_roots, ro_roots, devnull_real, allow_ro=False, base_dir=dst_parent)
+        _check_audited_path(args[0], policy, allow_ro=False, base_dir=dst_parent)
+        return
+    if event in _RO_TO_RW_TWO_PATH_EVENTS and len(args) >= 2:
+        _check_audited_path(args[0], policy, allow_ro=True)
+        _check_audited_path(args[1], policy, allow_ro=False)
         return
     if event in _RW_TWO_PATH_EVENTS and len(args) >= 2:
-        _check_audited_path(args[0], rw_roots, ro_roots, devnull_real, allow_ro=False)
-        _check_audited_path(args[1], rw_roots, ro_roots, devnull_real, allow_ro=False)
+        _check_audited_path(args[0], policy, allow_ro=False)
+        _check_audited_path(args[1], policy, allow_ro=False)
         return
     if event in {"glob.glob", "glob.glob/2"} and args:
-        root_dir = _decode_path(args[2]) if len(args) > 2 and args[2] is not None else None
-        _check_audited_path(args[0], rw_roots, ro_roots, devnull_real, allow_ro=False, base_dir=root_dir)
+        _handle_glob_audit(event, args, policy)
         return
-    _handle_sqlite_and_archive_audit(event, args, rw_roots, ro_roots, devnull_real)
+    _handle_sqlite_and_archive_audit(event, args, policy)
 
 
-def _handle_audited_fs_event(
-    event: str,
-    args: tuple[Any, ...],
-    rw_roots: tuple[str, ...],
-    ro_roots: tuple[str, ...],
-    devnull_real: str,
-) -> None:
-    """Validate filesystem audit events against ``rw_roots`` and ``ro_roots``."""
+def _handle_audited_fs_event(event: str, args: tuple[Any, ...], policy: _AuditPolicy) -> None:
+    """Validate filesystem audit events against ``policy``."""
     if event == "open":
-        _handle_open_audit(args, rw_roots, ro_roots, devnull_real)
+        _handle_open_audit(args, policy)
         return
     if event in _RO_DIR_EVENTS:
         target = os.getcwd() if (not args or args[0] is None) else args[0]
         if isinstance(target, int):
             raise _SandboxViolationError(f"Access denied: {event} by file descriptor is not allowed in sandbox")
-        _check_audited_path(target, rw_roots, ro_roots, devnull_real, allow_ro=True)
+        _check_audited_path(target, policy, allow_ro=True)
+        return
+    if event in _RO_SINGLE_PATH_EVENTS:
+        if args and not isinstance(args[0], int):
+            _check_audited_path(args[0], policy, allow_ro=True)
         return
     if event in _RW_SINGLE_PATH_EVENTS:
         if not args or isinstance(args[0], int):
-            if event in {"os.chdir", "os.mkdir", "os.rmdir", "os.remove"}:
+            if event in _FD_DISALLOWED_SINGLE_PATH_EVENTS:
                 raise _SandboxViolationError(f"Access denied: {event} by file descriptor is not allowed in sandbox")
             return
-        _check_audited_path(args[0], rw_roots, ro_roots, devnull_real, allow_ro=False)
+        _check_audited_path(args[0], policy, allow_ro=False)
         return
-    _handle_misc_fs_audit(event, args, rw_roots, ro_roots, devnull_real)
+    _handle_misc_fs_audit(event, args, policy)
 
 
-def _make_audit_hook(
-    rw_roots: tuple[str, ...],
-    ro_roots: tuple[str, ...],
-) -> Callable[[str, tuple[Any, ...]], None]:
-    """Create a PEP 578 audit hook bound to immutable sandbox root tuples."""
+def _make_audit_hook(policy: _AuditPolicy) -> Callable[[str, tuple[Any, ...]], None]:
+    """Create a PEP 578 audit hook bound to an immutable ``_AuditPolicy``."""
     state = threading.local()
-    devnull_real = os.path.realpath(os.devnull)
 
     def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
+        """Enforce sandbox policy on process, import, and filesystem audit events."""
         if getattr(state, "active", False):
             return
         state.active = True
@@ -371,7 +385,7 @@ def _make_audit_hook(
                 raise _SandboxViolationError(
                     f"Access denied: importing '{args[0]}' is not permitted inside sandbox"
                 )
-            _handle_audited_fs_event(event, args, rw_roots, ro_roots, devnull_real)
+            _handle_audited_fs_event(event, args, policy)
         finally:
             state.active = False
 
@@ -383,6 +397,7 @@ def _install_excepthook() -> None:
     original_hook = sys.excepthook
 
     def _sandbox_excepthook(exc_type: type[BaseException], exc_value: BaseException, exc_tb: Any) -> None:
+        """Write tagged violation message to stderr for uncaught sandbox errors."""
         if isinstance(exc_value, _SandboxViolationError):
             sys.stderr.write(f"{_SANDBOX_VIOLATION_PREFIX} {exc_value}\n")
             sys.stderr.flush()
@@ -395,14 +410,9 @@ def _install_excepthook() -> None:
 def _activate_sandbox() -> None:
     """Activate local code sandbox isolation when invoked by CodeOperation."""
     raw_roots = os.environ.pop(_ENV_ROOTS_KEY, None)
-    orig_pythonpath = os.environ.pop(_ENV_ORIG_PYTHONPATH_KEY, None)
-    if orig_pythonpath is not None:
-        os.environ["PYTHONPATH"] = orig_pythonpath
-    elif raw_roots is not None:
-        os.environ.pop("PYTHONPATH", None)
-
     if not raw_roots:
         return
+    os.environ.pop("PYTHONPATH", None)
 
     parsed = json.loads(raw_roots)
     rw_roots = tuple(os.path.realpath(p) for p in parsed if p)
@@ -412,10 +422,10 @@ def _activate_sandbox() -> None:
     ro_roots = _collect_python_ro_roots()
     site_dir = os.path.realpath(os.path.dirname(__file__))
     _sanitize_sys_path(site_dir, rw_roots, ro_roots)
-    _apply_linux_landlock(rw_roots, ro_roots)
-    sys.addaudithook(_make_audit_hook(rw_roots, ro_roots))
+    policy = _AuditPolicy(rw_roots=rw_roots, ro_roots=ro_roots, devnull_real=os.path.realpath(os.devnull))
+    _apply_linux_landlock(policy)
+    sys.addaudithook(_make_audit_hook(policy))
     _install_excepthook()
-    sys.modules.pop("sitecustomize", None)
 
 
 _activate_sandbox()

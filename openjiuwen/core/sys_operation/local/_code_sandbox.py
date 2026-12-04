@@ -11,39 +11,42 @@ import os
 import pathlib
 import shutil
 import sys
-from typing import Optional
+from typing import Mapping, Optional
 
 SANDBOX_VIOLATION_PREFIX = "[OPENJIUWEN_SANDBOX_VIOLATION]"
 _SANDBOX_ENV_ROOTS_KEY = "OPENJIUWEN_SANDBOX_ROOTS"
-_SANDBOX_ENV_ORIG_PYTHONPATH_KEY = "OPENJIUWEN_SANDBOX_ORIG_PYTHONPATH"
 _SANDBOX_SITE_DIR = pathlib.Path(__file__).resolve().parent / "_sandbox_site"
+_NODE_PROBE_TIMEOUT_SECONDS = 5
 
 _DANGEROUS_CODE_ENV_VARS = frozenset({
     "PYTHONSTARTUP",
     "PYTHONINSPECT",
     "PYTHONBREAKPOINT",
     "PYTHONUSERBASE",
+    "PYTHONHOME",
+    "PYTHONPATH",
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
     "DYLD_INSERT_LIBRARIES",
     "DYLD_LIBRARY_PATH",
     "NODE_OPTIONS",
+    "NODE_PATH",
 })
 
 _NODE_PERMISSION_FLAG_CACHE: dict[str, Optional[str]] = {}
 
 
-def prepare_sandboxed_code_env(env: dict[str, str], roots: list[pathlib.Path]) -> dict[str, str]:
-    """Return a hardened copy of ``env`` wired to load the Python sandbox bootstrap."""
-    sanitized = {k: v for k, v in env.items() if k not in _DANGEROUS_CODE_ENV_VARS}
-    orig_pythonpath = sanitized.get("PYTHONPATH")
-    if orig_pythonpath is not None:
-        sanitized[_SANDBOX_ENV_ORIG_PYTHONPATH_KEY] = orig_pythonpath
-    else:
-        sanitized.pop(_SANDBOX_ENV_ORIG_PYTHONPATH_KEY, None)
+def sanitize_code_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Return a copy of ``env`` with dangerous loader and runtime hook variables removed."""
+    if os.name == "nt":
+        return {k: v for k, v in env.items() if k.upper() not in _DANGEROUS_CODE_ENV_VARS}
+    return {k: v for k, v in env.items() if k not in _DANGEROUS_CODE_ENV_VARS}
 
-    site_dir = str(_SANDBOX_SITE_DIR)
-    sanitized["PYTHONPATH"] = f"{site_dir}{os.pathsep}{orig_pythonpath}" if orig_pythonpath else site_dir
+
+def prepare_sandboxed_code_env(env: Mapping[str, str], roots: list[pathlib.Path]) -> dict[str, str]:
+    """Return a hardened copy of ``env`` wired to load the Python sandbox bootstrap."""
+    sanitized = sanitize_code_env(env)
+    sanitized["PYTHONPATH"] = str(_SANDBOX_SITE_DIR)
     sanitized[_SANDBOX_ENV_ROOTS_KEY] = json.dumps([str(r.resolve(strict=False)) for r in roots])
     return sanitized
 
@@ -63,11 +66,14 @@ async def _detect_node_permission_flag(node_exe: str) -> Optional[str]:
     for flag in ("--permission", "--experimental-permission"):
         try:
             proc = await asyncio.create_subprocess_exec(
-                node_exe, flag, "-e", "process.exit(0)",
+                node_exe,
+                flag,
+                "-e",
+                "process.exit(0)",
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            await asyncio.wait_for(proc.wait(), timeout=5)
+            await asyncio.wait_for(proc.wait(), timeout=_NODE_PROBE_TIMEOUT_SECONDS)
             if proc.returncode == 0:
                 detected = flag
                 break
