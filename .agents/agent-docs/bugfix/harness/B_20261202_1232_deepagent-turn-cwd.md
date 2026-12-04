@@ -17,6 +17,8 @@ files:
   - openjiuwen/harness/tools/worktree/session.py
   - tests/unit_tests/harness/test_deep_agent.py
   - tests/unit_tests/harness/test_deep_agent_nested_cwd.py
+  - tests/unit_tests/harness/test_deep_agent_host_cwd.py
+  - tests/unit_tests/harness/test_deep_agent_worktree_handoff.py
   - tests/unit_tests/core/events/test_fs_ops_events.py
   - tests/unit_tests/agent_teams/test_spawn_manager_worktree.py
 designs: []
@@ -54,6 +56,14 @@ startup rails. On a later turn the host can use `init_cwd` to supply a full bind
 (including absent optional roots), or use individual setters to override selected
 layers. Temporary event and worktree operations restore their caller on exit.
 
+When the host seeds a turn, the agent works on its own copy of the directory
+values. A getter that observes an empty context leaves the first turn's normal
+binding behavior intact. The host can supply its current worktree management
+session to the main agent. A call to another agent gets its own management
+session even if the parent temporarily replaced its directories with
+`scoped_cwd`. Across multiple nested agents, each recipient independently
+checks whether it can use the offered worktree path.
+
 ## Regression coverage
 
 Tests observe directory identities from a rail reached through the public agent
@@ -61,6 +71,11 @@ entry points. They exercise a second independently submitted turn, an inherited
 worktree, an intervening agent, an explicit host override and reconfiguration.
 On upstream develop `0214436a` and PyPI `0.1.21`, four of the six cases failed.
 The related Swarm scheduler change is tracked separately.
+
+Additional cases exercise a host-bound parent delegating to a child through
+normal return, error, stream yield and early close. A three-agent chain checks
+both a shared worktree and a leaf pinned to a different directory. On the
+previous PR head `8202268bd`, seven of these ten review cases failed.
 
 [Core issue #3351](https://github.com/openJiuwen-ai/agent-core/issues/3351) ·
 [Swarm issue #7381](https://github.com/openJiuwen-ai/jiuwenswarm/issues/7381)
