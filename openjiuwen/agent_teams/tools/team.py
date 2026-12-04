@@ -3040,22 +3040,39 @@ class TeamBackend:
         ``WHERE`` clause. Used by :meth:`spawn_member` to clear a departed
         row so the same member name can be re-created (issue #2504).
 
-        Before the row goes, any non-terminal tasks still assigned to the
-        member are reset back to the claimable pool (``PENDING`` with
-        assignee cleared). A departed member's tasks are left in place by
-        ``shutdown_member`` so the leader can reassign them to a *named*
-        replacement via the directed-pending path; but once the row is
-        deleted and the name is about to be re-spawned, those tasks would
-        otherwise silently attach to the new member — who never claimed
-        them and would be blocked from claiming new work by the
-        one-active-task-per-member invariant. Resetting them makes the
-        tasks claimable by anyone (including the re-spawned member) without
-        silent inheritance.
+        The departed row is deleted first — the DAO's status guard is the
+        single authority for "this name is safe to clear". Only when the
+        deletion succeeds are the member's non-terminal tasks reset. This
+        ordering matters for concurrent same-name respawns: if another
+        caller already deleted the row (or a new non-departed row was
+        created in the meantime), the guarded delete returns ``False`` and
+        no tasks are touched — avoiding resetting tasks a concurrent
+        re-spawn may have already re-claimed. A departed member's tasks are
+        left in place by ``shutdown_member`` so the leader can reassign
+        them to a *named* replacement via the directed-pending path; but
+        once the row is deleted and the name is about to be re-spawned,
+        those tasks would otherwise silently attach to the new member —
+        who never claimed them and would be blocked from claiming new work
+        by the one-active-task-per-member invariant. Resetting them (only
+        after the row is gone) makes the tasks claimable by anyone
+        (including the re-spawned member) without silent inheritance.
         """
-        # Reset non-terminal tasks (PLANNING / IN_PROGRESS / IN_REVIEW) so
-        # they do not silently attach to a re-spawned member of the same
-        # name. Terminal tasks (COMPLETED / CANCELLED) keep their assignee
-        # as a historical record — they are done and never block a claim.
+        # Delete the departed row first. The DAO's ``WHERE status IN
+        # (departed)`` guard is the authority for "this name is safe to
+        # clear"; resetting tasks before the delete would commit resets
+        # even when the delete returns False (row already cleared by a
+        # concurrent respawn, or a new non-departed row exists), which
+        # could touch a new member's tasks. Deleting first means tasks are
+        # only reset when we actually own the deletion.
+        deleted = await self.db.member.delete_member_row(member_name, self.team_name)
+        if not deleted:
+            return False
+
+        # We own the deletion — safe to reset this departed member's
+        # non-terminal tasks (PLANNING / IN_PROGRESS / IN_REVIEW) so they
+        # do not silently attach to a re-spawned member of the same name.
+        # Terminal tasks (COMPLETED / CANCELLED) keep their assignee as a
+        # historical record — they are done and never block a claim.
         active_statuses = {
             TaskStatus.PLANNING.value,
             TaskStatus.IN_PROGRESS.value,
@@ -3068,9 +3085,6 @@ class TeamBackend:
             if await self.task_manager.reset(task.task_id):
                 team_logger.info(f"Reset task {task.task_id} from departed member {member_name}")
 
-        deleted = await self.db.member.delete_member_row(member_name, self.team_name)
-        if not deleted:
-            return False
         self._cleanup_member_after_deletion(member_name)
         return True
 

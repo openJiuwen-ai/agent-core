@@ -2448,7 +2448,7 @@ async def test_delete_member_releases_workspace(db, message_bus, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.level0
 async def test_delete_member_resets_nonterminal_tasks(db, message_bus):
-    """A departed member's in-flight tasks are reset before the row goes.
+    """A departed member's in-flight tasks are reset after the row goes.
 
     Without this, re-spawning under the same name would silently attach the
     old member's in-flight tasks to the new member, who never claimed them and
@@ -2502,3 +2502,38 @@ async def test_respawn_after_delete_does_not_inherit_stale_task(db, message_bus)
     assert task.assignee is None
     # The re-spawned member is not blocked by the old task.
     assert await backend.task_manager.get_other_active_task_id("dev-1", "t1") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_delete_member_skips_task_reset_when_delete_fails(db, message_bus):
+    """Tasks are not reset when the departed-row delete does not apply.
+
+    Guards the concurrent same-name respawn race (PR #4156 review): if the
+    member row is not in a departed state (e.g. a concurrent respawn already
+    created a new live row under the same name), ``delete_member`` must
+    return ``False`` *without* touching that member's tasks — otherwise the
+    new member's in-flight work would be silently reset.
+    """
+    from openjiuwen.agent_teams.schema.task import TaskGraphSpec
+
+    await db.team.create_team(team_name="race_team", display_name="r", leader_member_name="leader1")
+    backend = TeamBackend(team_name="race_team", member_name="leader1", db=db, messager=message_bus, is_leader=True)
+    card = AgentCard(name="X", description="x", version="1.0.0")
+    await backend.spawn_member(member_name="dev-1", display_name="Dev 1", agent_card=card)
+    graph = await backend.task_manager.add_graph(
+        [TaskGraphSpec(title="T", content="c", task_id="t1", assignee="dev-1")]
+    )
+    assert graph.ok
+    await db.task.update_task_status("t1", "in_progress")
+
+    # Member is READY (live, not departed) — the DAO status guard rejects
+    # the delete. Tasks must stay exactly as they are.
+    await db.member.update_member_status("dev-1", "race_team", MemberStatus.READY.value)
+
+    assert await backend.delete_member("dev-1") is False
+
+    task = await backend.task_manager.get("t1")
+    assert task is not None
+    assert task.status == "in_progress"
+    assert task.assignee == "dev-1"
