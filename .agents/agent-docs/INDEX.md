@@ -299,6 +299,7 @@ generated: true
 | [B_20261203_1800_bilingual-persona](bugfix/harness/B_20261203_1800_bilingual-persona.md) | B | persona / instruction / AGENT 假双语导致英文会话仍注入中文人设 | cursor-agent | 无独立 D：无独立 D；契约修订见 S_13_resources-packages；关联 GitCode |
 | [B_20261203_2101_external-runtime-drops-input-with-run-context](bugfix/agent_teams/B_20261203_2101_external-runtime-drops-input-with-run-context.md) | B | 带 RunContext 的用户输入投给三方 harness 成员时被静默丢弃 | alan_cheng | 无独立 D：调用方按既有 MemberRuntime 协议传参，协议与 TeamHarness 契约不变，无需独立设计。 |
 | [B_20261203_2116_external-leader-start-refresh-splits-turn](bugfix/agent_teams/B_20261203_2116_external-leader-start-refresh-splits-turn.md) | B | 外部 Leader 启动时单独公告团队上下文，把一次请求拆成两轮 | alan_cheng | 无独立 D：收窄既有 REFRESH_TEAM_CONTEXT 公告的适用角色，F_70 的投递契约不变，无需独立设计。 |
+| [B_20261203_2125_external-leader-reply-never-committed](bugfix/agent_teams/B_20261203_2125_external-leader-reply-never-committed.md) | B | 外部 Leader 的回复没有收尾 answer，宿主不提交最后一段回复 | alan_cheng | 无独立 D：补齐外部 Leader 与原生 Leader 相同的回合收尾输出，协议不变，无需独立设计。 |
 | [S_01_public-api-and-spec-flow](specs/agent_teams/S_01_public-api-and-spec-flow.md) | S | S_01 公开 API 表面与 Spec 流 | alan_cheng | — |
 | [S_02_team-agent-architecture](specs/agent_teams/S_02_team-agent-architecture.md) | S | TeamAgent 架构规约 | alan_cheng | — |
 | [S_03_coordination-protocol](specs/agent_teams/S_03_coordination-protocol.md) | S | Coordination Protocol | alan_cheng | — |
@@ -824,6 +825,7 @@ generated: true
 | [D-20261110-1839-leader-external-harness](designs/active/D-20261110-1839-leader-external-harness/design.md) | D | Leader 三方 Harness 插拔设计方案 | alan_cheng | — |
 | [F_20261104_1638_drop-llm-span-cost-attrs](features/F_20261104_1638_drop-llm-span-cost-attrs.md) | F | LLM span 去掉 usage cost 属性（openjiuwen.gen_ai.usage.*_cost） | weixin_39960157 | 无独立 D：纯删减类变更（去掉一处已定属性的发射），无方案级取舍需要独立设计；键的引入背景与命名迁移见 |
 | [B_20261203_2052_claude-split-assistant-duplicate-output](bugfix/harness/B_20261203_2052_claude-split-assistant-duplicate-output.md) | B | Claude Code 把一条消息拆成多条 AssistantMessage 时整段文本重复输出 | alan_cheng | 无独立 D：映射层的标识修正，协议与 IO adapter 契约不变，无需独立设计。 |
+| [B_20261203_2125_external-leader-reply-never-committed](bugfix/agent_teams/B_20261203_2125_external-leader-reply-never-committed.md) | B | 外部 Leader 的回复没有收尾 answer，宿主不提交最后一段回复 | alan_cheng | 无独立 D：补齐外部 Leader 与原生 Leader 相同的回合收尾输出，协议不变，无需独立设计。 |
 
 <a id="module-symphony"></a>
 
