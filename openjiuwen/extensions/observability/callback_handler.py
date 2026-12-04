@@ -495,6 +495,7 @@ class OtelCallbackHandler:
                     llm_span=state.span,
                     messages=trajectory_messages,
                     request_purpose=state.request_purpose,
+                    model=str(kwargs.get("model_name") or ""),
                 )
                 state.context_window_committed = True
         except Exception as exc:
