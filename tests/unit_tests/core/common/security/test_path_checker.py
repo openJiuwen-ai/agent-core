@@ -154,9 +154,47 @@ class TestFailClosed:
             raise OSError("unreachable")
 
         monkeypatch.setattr("openjiuwen.core.common.security.path_checker.os.path.realpath", boom)
-        fresh = PathChecker.__new__(PathChecker)
-        fresh._sensitive_paths = set()
-        fresh._initialized = False
-        fresh._load_config()
+        # 纯函数级验证：_load_config 返回局部集合并整体赋值，不污染全局单例
+        checker = PathChecker()
+        loaded = checker._load_config()
         # realpath 失败时回退到原始配置值（normcase 后），保证集合非空
-        assert os.path.normcase(WIN_SENSITIVE_ROOT + "\\") in fresh._sensitive_paths
+        assert os.path.normcase(WIN_SENSITIVE_ROOT + "\\") in loaded
+
+    def test_expanduser_runtime_error_fails_closed(self, checker, monkeypatch):
+        # expanduser 在 HOME 未设的 POSIX 容器里对 ~ 开头路径抛 RuntimeError，
+        # 必须判敏感（fail-closed），而不是让异常穿透调用方
+        def boom(_path):
+            raise RuntimeError("HOME not set")
+
+        monkeypatch.setattr("openjiuwen.core.common.security.path_checker.os.path.expanduser", boom)
+        assert checker.is_sensitive_path(r"C:\Windows\System32\drivers\etc\hosts") is True
+
+    def test_config_expanduser_runtime_error_keeps_root(self, monkeypatch):
+        # 配置侧归一化抛 RuntimeError 时回退原值，构造不得崩溃
+        def boom(_path):
+            raise RuntimeError("HOME not set")
+
+        monkeypatch.setattr("openjiuwen.core.common.security.path_checker.os.path.expanduser", boom)
+        loaded = PathChecker()._load_config()
+        assert os.path.normcase(WIN_SENSITIVE_ROOT + "\\") in loaded
+
+    def test_local_admin_share_folds_to_drive(self, checker):
+        # \\localhost\C$\... 打开的就是本机 C:\...，必须折叠后参与匹配
+        if not os.path.isfile(_win_child("drivers\\etc\\hosts")):
+            pytest.skip("hosts/admin share not available")
+        assert checker.is_sensitive_path("\\\\localhost\\C$\\" + "Windows\\System32\\drivers\\etc\\hosts")
+        assert checker.is_sensitive_path("\\\\?\\UNC\\" + r"localhost\C$\Windows\System32\drivers\etc\hosts")
+
+    def test_remote_admin_share_not_folded(self, checker):
+        # 远端主机的 C$ 是远端的盘，不能折叠成本地盘符误判
+        assert not checker.is_sensitive_path("\\\\remote-host\\C$\\Windows\\System32\\x")
+
+    def test_initializing_singleton_fails_closed(self):
+        # 初始化未完成时（并发窗口）不得拿空集合放行，必须 fail-closed
+        checker = PathChecker()
+        original = checker._initialized
+        try:
+            checker._initialized = False
+            assert checker.is_sensitive_path(r"C:\anything\at\all") is True
+        finally:
+            checker._initialized = original

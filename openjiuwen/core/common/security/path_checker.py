@@ -1,6 +1,7 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 import os
+import platform
 import threading
 from pathlib import Path
 from typing import Optional, Set, Union
@@ -9,6 +10,23 @@ _WIN32_EXTENDED_PREFIX = "\\\\?\\"
 _WIN32_EXTENDED_UNC_PREFIX = "\\\\?\\UNC\\"
 _WIN32_DEVICE_PREFIX = "\\\\.\\"
 _WIN32_UNC_TAG = "unc\\"
+
+_LOCAL_HOST_NAMES: Optional[frozenset] = None
+
+
+def _local_host_names() -> frozenset:
+    """Names that identify this machine in UNC paths (cached)."""
+    global _LOCAL_HOST_NAMES
+    if _LOCAL_HOST_NAMES is None:
+        names = {"localhost", "127.0.0.1", "::1"}
+        try:
+            node = platform.node()
+            if node:
+                names.add(node.lower())
+        except Exception:
+            pass
+        _LOCAL_HOST_NAMES = frozenset(names)
+    return _LOCAL_HOST_NAMES
 
 
 def _strip_win32_path_prefix(path: str) -> str:
@@ -40,19 +58,43 @@ def _strip_win32_path_prefix(path: str) -> str:
     return path
 
 
+def _fold_local_admin_share(path: str) -> str:
+    """Collapse ``\\\\<local-host>\\<drive>$\\...`` admin-share paths to drive form.
+
+    ``\\\\localhost\\C$\\Windows\\...`` opens the same files as
+    ``C:\\Windows\\...``; ``ntpath.realpath`` keeps the UNC spelling, so
+    without this fold the admin-share form never prefix-matches a drive
+    root. Remote hosts are intentionally left untouched: their ``C$``
+    share is *their* drive, not this machine's.
+    """
+    if not path.startswith("\\\\"):
+        return path
+    parts = path.split("\\")
+    if len(parts) < 4 or parts[0] or parts[1]:
+        return path
+    if parts[2].lower() not in _local_host_names():
+        return path
+    share = parts[3]
+    if len(share) == 2 and share[1] == "$" and share[0].isascii() and share[0].isalpha():
+        return share[0].upper() + ":\\" + "\\".join(parts[4:])
+    return path
+
+
 def _normalize_path(path: str) -> str:
     """Canonicalize a path for sensitive-path comparison.
 
     Strips Win32 extended/device prefixes first (realpath would otherwise
-    keep them verbatim), resolves symlinks/junctions/``..`` via realpath,
-    strips again for ``//?/``-style spellings that survive the first pass,
-    and finally applies ``normcase`` so the comparison is
-    case-insensitive on Windows.
+    keep them verbatim), folds local admin-share UNC forms, resolves
+    symlinks/junctions/``..`` via realpath, then strips/folds again for
+    spellings that survive the first pass, and finally applies
+    ``normcase`` so the comparison is case-insensitive on Windows.
     """
     normalized = os.path.expanduser(path)
     normalized = _strip_win32_path_prefix(normalized)
+    normalized = _fold_local_admin_share(normalized)
     normalized = os.path.realpath(normalized)
     normalized = _strip_win32_path_prefix(normalized)
+    normalized = _fold_local_admin_share(normalized)
     return os.path.normcase(normalized)
 
 
@@ -66,18 +108,22 @@ class PathChecker:
             with cls._lock:
                 if cls._instance is None:
                     cls._instance = super().__new__(cls)
+                    cls._instance._sensitive_paths: Set[str] = set()
         return cls._instance
 
     def __init__(self):
         if self._initialized:
             return
+        with PathChecker._lock:
+            if self._initialized:
+                return
+            # Build the full set locally and assign once, so concurrent
+            # readers never observe a partially filled collection.
+            self._sensitive_paths = self._load_config()
+            self._initialized = True
 
-        self._sensitive_paths: Set[str] = set()
-        self._load_config()
-        self._initialized = True
-
-    def _load_config(self) -> None:
-        self._sensitive_paths.clear()
+    def _load_config(self) -> Set[str]:
+        sensitive_paths_set: Set[str] = set()
 
         try:
             from openjiuwen.core.common.security.user_config import UserConfig
@@ -103,17 +149,27 @@ class PathChecker:
                 continue
 
             try:
-                self._sensitive_paths.add(_normalize_path(path.strip()))
-            except (OSError, ValueError):
-                self._sensitive_paths.add(os.path.normcase(path.strip()))
+                sensitive_paths_set.add(_normalize_path(path.strip()))
+            except Exception:
+                # Keep the configured value on any normalization failure so
+                # the root stays in the set (fail-closed, never dropped).
+                sensitive_paths_set.add(os.path.normcase(path.strip()))
+
+        return sensitive_paths_set
 
     def is_sensitive_path(self, path: Union[str, Path, None]) -> bool:
         if not path or not isinstance(path, (str, Path)):
             return False
 
+        if not self._initialized:
+            # Another thread is still loading the config; fail closed
+            # instead of matching against an empty set.
+            return True
+
         try:
             normalized_path = _normalize_path(str(path))
-        except (OSError, ValueError):
+        except Exception:
+            # A path that cannot be canonicalized must not slip through.
             return True
 
         for sensitive_path in self._sensitive_paths:
@@ -127,12 +183,19 @@ class PathChecker:
 
         A bare ``startswith`` would let ``C:\\foo\\bar2`` match the root
         ``C:\\foo\\bar``; both sides are already normcase'd by
-        ``_normalize_path``.
+        ``_normalize_path``. Backslashes are unified to ``os.sep`` on both
+        sides first: on POSIX a configured ``C:\\Windows\\...`` root keeps
+        its backslashes after realpath, which would otherwise never match
+        the input it used to match.
         """
-        if root_path == os.sep:
-            return target_path.startswith(os.sep)
-        root = root_path.rstrip(os.sep)
-        return target_path == root or target_path.startswith(root + os.sep)
+        target = target_path.replace("\\", os.sep).replace("/", os.sep)
+        root = root_path.replace("\\", os.sep).replace("/", os.sep)
+        if root == os.sep:
+            return target.startswith(os.sep)
+        root = root.rstrip(os.sep)
+        if not root:
+            return False
+        return target == root or target.startswith(root + os.sep)
 
 
 def is_sensitive_path(path):
