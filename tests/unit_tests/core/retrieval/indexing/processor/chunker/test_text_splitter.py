@@ -7,10 +7,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from tokenizers import Tokenizer
-from tokenizers.models import WordLevel
-from tokenizers.pre_tokenizers import WhitespaceSplit
-from transformers import PreTrainedTokenizerFast
 
 from openjiuwen.core.retrieval import TextSplitter, CharSplitter, IndexSentenceSplitter, TextChunker
 from openjiuwen.core.retrieval import Document, TextChunk
@@ -18,11 +14,13 @@ from openjiuwen.core.retrieval import Document, TextChunk
 
 @pytest.fixture
 def local_hf_tokenizer():
+    tokenizers = pytest.importorskip("tokenizers")
+    transformers = pytest.importorskip("transformers")
     words = [f"word{i}" for i in range(24)]
     vocabulary = {"[UNK]": 0, **{word: index + 1 for index, word in enumerate(words)}}
-    backend = Tokenizer(WordLevel(vocabulary, unk_token="[UNK]"))
-    backend.pre_tokenizer = WhitespaceSplit()
-    return PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]", model_max_length=8)
+    backend = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocabulary, unk_token="[UNK]"))
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.WhitespaceSplit()
+    return transformers.PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]", model_max_length=8)
 
 
 class ConcreteTextSplitter(TextSplitter):
