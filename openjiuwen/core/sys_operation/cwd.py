@@ -121,6 +121,10 @@ class AgentCwdBinding:
         """Discard the configuration's claim on any previously entered worktree."""
         self._owner.active = False
 
+    def owns(self, state: _BoundCwdState) -> bool:
+        """Return whether this configuration created the bound state."""
+        return state.owner is self._owner
+
     def bind(
         self, *, reused: bool, inherited_root: str | None, active_worktree: Callable[[], str | None],
     ) -> None:
@@ -133,7 +137,7 @@ class AgentCwdBinding:
         elif not reused or current is None:
             state = replace(initial)
         elif isinstance(current, _BoundCwdState):
-            if current.owner is None or current.owner is initial.owner:
+            if current.owner is None or self.owns(current):
                 return
             state = self._from_other_agent(current, active_worktree)
         else:
@@ -156,7 +160,9 @@ class AgentCwdBinding:
         if current.owner is None or not current.owner.active or current.project_root != initial.project_root:
             return state
         worktree = active_worktree()
-        if not worktree or not initial.cwd or not current.cwd or not current.original_cwd:
+        if not worktree:
+            return state
+        if not initial.cwd or not current.cwd or not current.original_cwd:
             return state
         root = Path(worktree).resolve()
         # Keep the destination's private directories and its configured execution scope.
@@ -172,7 +178,7 @@ class AgentCwdBinding:
     def capture_initialized_state(self) -> None:
         """Retain initial rail settings, including the team workspace."""
         current = _cwd_state.get()
-        if isinstance(current, _BoundCwdState) and current.owner is self._initial.owner:
+        if isinstance(current, _BoundCwdState) and self.owns(current):
             self._initial = replace(current)
 
 
@@ -194,7 +200,7 @@ def nested_agent_cwd_scope(binding: AgentCwdBinding | None) -> AbstractContextMa
     """Restore a foreign agent after a nested call or between streamed chunks."""
     current = _cwd_state.get()
     if isinstance(current, _BoundCwdState) and current.owner is not None:
-        if binding is None or current.owner is not binding._initial.owner:
+        if binding is None or not binding.owns(current):
             return _NestedAgentCwdScope(current)
     return None
 
