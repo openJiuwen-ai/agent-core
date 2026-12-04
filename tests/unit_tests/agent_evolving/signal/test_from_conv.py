@@ -617,6 +617,46 @@ class TestTtseFromConvHelpers:
         missing = "success=False data=None error=\"skill 'xlsx' not found\""
         assert is_tool_execution_failure(missing, "skill_tool") is not None
 
+    def test_is_tool_execution_failure_reads_rendered_skill_tool_results(self) -> None:
+        """The conversation holds what ``Tool.render_for_llm`` produced, not a ``ToolOutput`` repr."""
+        from openjiuwen.agent_evolving.signal.from_conv import is_tool_execution_failure
+        from openjiuwen.core.foundation.tool.base import ToolOutput, render_tool_output
+
+        body = "---\nname: xlsx\n---\n## Troubleshooting\nIf recalculation failed, check the error log."
+        reference = "# Recovery\nRetry once after a timeout error.\n\n## Directory layout\n```\nxlsx/\n```"
+        for content in (body, reference):
+            loaded = render_tool_output(ToolOutput(success=True, data={"content": content}))
+            assert is_tool_execution_failure(loaded, "skill_tool") is None
+
+        for error in (
+            "Skill not found: xlsx",
+            "Invalid relative_file_path: absolute paths and '..' traversal components are not allowed",
+            "read_file failed: [Errno 13] Permission denied: '/skills/xlsx/SKILL.md'",
+        ):
+            rendered = render_tool_output(ToolOutput(success=False, error=error))
+            assert is_tool_execution_failure(rendered, "skill_tool") is not None, error
+
+    def test_is_tool_execution_failure_reads_skill_tool_span_json(self) -> None:
+        """A tool span's result reaches the messages as key-sorted JSON until the prompt window replaces it."""
+        from openjiuwen.agent_evolving.signal.from_conv import is_tool_execution_failure
+        from openjiuwen.agent_evolving.trajectory.messages import _tool_message
+        from openjiuwen.core.foundation.tool.base import ToolOutput
+
+        def span_text(output: ToolOutput) -> str:
+            recorded = output.model_dump(mode="json", exclude_none=True)
+            return _tool_message({"id": "tc_1", "name": "skill_tool", "output": recorded}, {})["content"]
+
+        body = "---\nname: xlsx\n---\nIf recalculation failed, check the error log."
+        loaded = span_text(ToolOutput(success=True, data={"skill_content": body, "content": body}))
+        assert loaded.startswith('{"data"')
+        assert is_tool_execution_failure(loaded, "skill_tool") is None
+        missing = span_text(ToolOutput(success=False, error="Skill not found: xlsx"))
+        assert is_tool_execution_failure(missing, "skill_tool") is not None
+        # Cut off by a length limit: the status is used when it survived, the keyword rules otherwise.
+        status_kept = '{"success": true, "data": {"content": "If the build failed'
+        assert is_tool_execution_failure(status_kept, "skill_tool") is None
+        assert is_tool_execution_failure('{"data":{"content":"If the build failed, see the', "skill_tool") is not None
+
     def test_is_tool_execution_failure_trusts_shell_exit_code(self) -> None:
         from openjiuwen.agent_evolving.signal.from_conv import is_tool_execution_failure
 

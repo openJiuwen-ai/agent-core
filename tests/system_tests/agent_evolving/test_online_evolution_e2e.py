@@ -25,6 +25,7 @@ from openjiuwen.agent_evolving.trajectory.model import Trajectory
 from openjiuwen.agent_evolving.trajectory.processor import TrajectorySpanProcessor
 from openjiuwen.agent_evolving.trajectory.schema import TRAJECTORY_ID, TRAJECTORY_SOURCE
 from openjiuwen.agent_evolving.trajectory.spans import attributes_from_map, write_llm_exchange
+from openjiuwen.core.foundation.tool.base import ToolOutput, render_tool_output
 from openjiuwen.extensions.observability import semconv
 from openjiuwen.harness.rails.evolution.review.runtime import EvolutionReviewRuntime
 from openjiuwen.harness.rails.evolution.skill_evolution_rail import (
@@ -83,16 +84,14 @@ _SPREADSHEET_SKILL = (
 )
 
 
-def _harness_tool_result(data: dict) -> str:
-    """Tool result as the harness renders it into the conversation."""
-    return f"success=True data={data!r} error=None"
+def _harness_tool_result(content: str) -> str:
+    """Tool result as the harness renders it into the conversation (``Tool.render_for_llm``)."""
+    return render_tool_output(ToolOutput(success=True, data={"content": content}))
 
 
 def _shell(command: str, stdout: str, stderr: str, exit_code: int) -> str:
     """Shell tool output (harness/tools/shell/bash/_output.py)."""
-    return _harness_tool_result(
-        {"content": f"Command: {command}\nStdout: {stdout}\n\nStderr: {stderr}\nExit Code: {exit_code}"}
-    )
+    return _harness_tool_result(f"Command: {command}\nStdout: {stdout}\n\nStderr: {stderr}\nExit Code: {exit_code}")
 
 
 def _task_with_shell_result(skills_root: Path, command: str, shell_output: str) -> list[dict]:
@@ -111,8 +110,9 @@ def _task_with_shell_result(skills_root: Path, command: str, shell_output: str) 
         {
             "role": "tool",
             "tool_call_id": "tc_load",
+            # skill_tool appends the skill's directory layout to the body it returns.
             "content": _harness_tool_result(
-                {"skill_directory": str(skills_root / "spreadsheet"), "skill_content": _SPREADSHEET_SKILL}
+                f"{_SPREADSHEET_SKILL.rstrip()}\n\n## Directory layout\n```\n{skills_root.name}/spreadsheet/\n```"
             ),
         },
         {

@@ -91,7 +91,17 @@ _EXIT_CODE_PATTERN = re.compile(r"Exit Code: (-?\d+)")
 # Uncaught-crash footers that still mean failure when a pipe or ``&`` hides the
 # crashed process's exit code (``python x.py | sort`` exits 0).
 _CRASH_PATTERN = re.compile(r"Traceback \(most recent call last\)|Node\.js v\d+\.\d+\.\d+")
-_FAILED_RESULT_PATTERN = re.compile(r"^\s*success=False\b")
+# A tool result reaches the detector in one of three shapes: the text the model
+# read (``Tool.render_for_llm``), the JSON a tool span records, or a
+# ``ToolOutput`` repr. Only the last two carry the status as a field.
+_REPR_STATUS_PATTERN = re.compile(r"^\s*success=(True|False)\b")
+# Quotes inside a JSON string are escaped, so an unescaped ``"success"`` is a key.
+_JSON_STATUS_PATTERN = re.compile(r'(?<!\\)"success"\s*:\s*(true|false)\b')
+# What ``skill_tool`` renders when it cannot load the requested file.
+_SKILL_LOAD_ERROR_PATTERN = re.compile(r"^\s*(?:Skill not found:|Invalid relative_file_path)")
+# Marks of a rendered skill file: SKILL.md front matter, or the layout appendix
+# ``skill_tool`` adds after the body.
+_SKILL_BODY_PATTERN = re.compile(r"\A\s*---\s*\n|^## (?:Directory layout|Nested skills)$", re.MULTILINE)
 _USER_FEEDBACK_PROMPT_CN = (
     "判断以下用户消息是否包含对当前 skill 的被动纠正或可沉淀的改进反馈。\n"
     "只有当用户消息明确指出 agent 的理解、步骤、顺序或工具使用需要调整时，"
@@ -182,6 +192,42 @@ _EXEC_CONTENT_KEYS = (
 )
 
 
+def _structured_tool_status(text: str) -> Optional[bool]:
+    """Read ``success`` from a serialized ``ToolOutput``; ``None`` for plain text."""
+    as_repr = _REPR_STATUS_PATTERN.match(text)
+    if as_repr:
+        return as_repr.group(1) == "True"
+    stripped = text.strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        payload = json.loads(stripped)
+    except ValueError:
+        # Cut off by a length limit: the top-level status is the last such key.
+        found = _JSON_STATUS_PATTERN.findall(stripped)
+        return found[-1] == "true" if found else None
+    status = payload.get("success") if isinstance(payload, dict) else None
+    return status if isinstance(status, bool) else None
+
+
+def _skill_load_succeeded(text: str) -> Optional[bool]:
+    """Tell whether a ``skill_tool`` result is a loaded skill file.
+
+    Returns:
+        ``True`` for a loaded file, ``False`` for a failed load, and ``None``
+        when the text shows neither, so the caller can fall back to the
+        keyword rules instead of dropping a possible failure.
+    """
+    status = _structured_tool_status(text)
+    if status is not None:
+        return status
+    if _SKILL_LOAD_ERROR_PATTERN.match(text):
+        return False
+    if _SKILL_BODY_PATTERN.search(text):
+        return True
+    return None
+
+
 def is_tool_execution_failure(content: str, tool_name: str = "") -> Optional[str]:
     """Return an excerpt if tool output matches execution-failure rules, else None.
 
@@ -192,8 +238,15 @@ def is_tool_execution_failure(content: str, tool_name: str = "") -> Optional[str
     if name in _DATA_FETCH_TOOLS:
         return None
     text = content or ""
-    if name in _SKILL_LOAD_TOOLS and not _FAILED_RESULT_PATTERN.search(text):
-        return None
+    if name in _SKILL_LOAD_TOOLS:
+        loaded = _skill_load_succeeded(text)
+        if loaded:
+            # The text is a skill's own documentation; failure words in it
+            # describe the skill, not this call.
+            return None
+        if loaded is False:
+            match = _FAILURE_KEYWORDS.search(text)
+            return _extract_around_match(text, match) if match else text.strip()[:200]
     exit_codes = _EXIT_CODE_PATTERN.findall(text)
     if exit_codes and int(exit_codes[-1]) == 0:
         # The shell tool reports the command's own status; a clean exit whose
