@@ -104,11 +104,16 @@ def test_protected_names_are_excluded_from_retention_budget():
 
 
 def test_tool_images_only_never_archives_images_the_user_sent():
+    # A user's own image whose text looks like the tool caption is still the user's.
+    user_caption = UserMessage(content=[
+        {"type": "text", "text": "Image loaded from tool: my_photo.png"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,QQ=="}},
+    ])
     messages = [
         _image_user(),
         _tool_image_user("browser_take_screenshot"),
         _tool_image_user("a.png", "b.png"),
-        _image_user(),
+        user_caption,
         _tool_image_user("browser_take_screenshot"),
     ]
     ctx = _fake_message_context(messages)

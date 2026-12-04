@@ -7,6 +7,10 @@ from __future__ import annotations
 from typing import Iterable
 
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.foundation.llm import (
+    OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA,
+    OPENJIUWEN_MESSAGE_SOURCE_KIND_TOOL_RESULT_IMAGES,
+)
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     AgentRail,
@@ -18,9 +22,6 @@ ARCHIVED_SCREEN_PLACEHOLDER = (
     "The UI may have changed since then; rely on the latest user message with an image for the current screen. "
     "If you need to reason about that past state, summarize what you already inferred from it in prior turns."
 )
-# ReActAgent gives the model tool-result images in a user message that starts
-# with one of these texts (see ReActAgent._build_multimodal_message_from_items).
-_TOOL_IMAGE_MESSAGE_PREFIXES = ("Image loaded from ", "Images loaded by tool results:")
 
 
 def _has_image_url(msg) -> bool:
@@ -30,9 +31,9 @@ def _has_image_url(msg) -> bool:
 
 
 def _is_tool_image_message(msg) -> bool:
-    first = msg.content[0] if isinstance(msg.content, list) and msg.content else None
-    text = first.get("text") if isinstance(first, dict) and first.get("type") == "text" else None
-    return isinstance(text, str) and text.startswith(_TOOL_IMAGE_MESSAGE_PREFIXES)
+    # ReActAgent marks the user message that carries tool-result images.
+    metadata = getattr(msg, "metadata", None) or {}
+    return metadata.get(OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA) == OPENJIUWEN_MESSAGE_SOURCE_KIND_TOOL_RESULT_IMAGES
 
 
 def _replace_archived_screenshot_images(msg) -> None:
