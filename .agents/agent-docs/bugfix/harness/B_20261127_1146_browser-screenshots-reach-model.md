@@ -3,7 +3,6 @@ id: B_20261127_1146_browser-screenshots-reach-model
 title: Browser screenshots never reached vision models
 type: B
 author: AlbertYulius
-author_email: albert.yulius.ramahalim@huawei.com
 modules:
   - openjiuwen/harness/tools/browser_move
   - openjiuwen/harness/rails
