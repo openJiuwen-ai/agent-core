@@ -2315,12 +2315,13 @@ async def test_spawn_member_replaces_shutdown_member(db, message_bus):
 
 @pytest.mark.asyncio
 @pytest.mark.level0
-async def test_spawn_member_replaces_shutdown_requested_member(db, message_bus):
-    """A SHUTDOWN_REQUESTED member is already departed and can be re-spawned (issue #2504).
+async def test_spawn_member_rejects_shutdown_requested_member(db, message_bus):
+    """A SHUTDOWN_REQUESTED member is not yet terminal and blocks re-spawn (PR #4156 review).
 
-    The two-phase shutdown may not have settled to SHUTDOWN yet (cross-process /
-    round-end lag), but the member is already on its way out — spawn_member must
-    not send the user away with "already exists" in that narrow window.
+    The two-phase shutdown may not have settled to SHUTDOWN yet; the
+    member's runtime may still be alive and its finalize_member could
+    flip a freshly re-created UNSTARTED row to READY, stranding the
+    respawn. spawn_member must reject the re-spawn until SHUTDOWN settles.
     """
     await db.team.create_team(team_name="sr_team", display_name="s", leader_member_name="leader1")
     backend = TeamBackend(team_name="sr_team", member_name="leader1", db=db, messager=message_bus, is_leader=True)
@@ -2334,10 +2335,8 @@ async def test_spawn_member_replaces_shutdown_requested_member(db, message_bus):
     )
 
     result = await backend.spawn_member(member_name="dev-1", display_name="Dev 1 reborn", agent_card=card)
-    assert result.ok, f"re-spawn should succeed after shutdown_requested, got: {result.reason}"
-    member = await db.member.get_member("dev-1", "sr_team")
-    assert member is not None
-    assert member.status == MemberStatus.UNSTARTED.value
+    assert not result.ok
+    assert "already exists" in result.reason
 
 
 @pytest.mark.asyncio

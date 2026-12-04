@@ -983,7 +983,13 @@ class TeamBackend:
             # UNSTARTED). The actual delete runs only after all validations
             # pass — see the ``create_member`` call below — so a bad isolation
             # argument or a missing team never costs the history row.
-            if MemberStatus(existing.status) not in MEMBER_DEPARTED_STATUSES:
+            #
+            # Only the terminal SHUTDOWN state is eligible for same-name
+            # re-creation; SHUTDOWN_REQUESTED is *not* — the member's runtime
+            # may still be alive and its finalize_member would read the new
+            # UNSTARTED row and flip it to READY, stranding the respawn
+            # (PR #4156 review).
+            if MemberStatus(existing.status) is not MemberStatus.SHUTDOWN:
                 return MemberOpResult.fail(f"Member {member_name} already exists in team {self.team_name}")
             stale_row_needs_clearing = True
         else:
