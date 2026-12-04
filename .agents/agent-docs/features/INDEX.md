@@ -269,6 +269,7 @@ generated: true
 |---|---|---|---|---|
 | [F_20261103_0928_model-group-routed-model](F_20261103_0928_model-group-routed-model.md) | F | 模型组路由模型的全程命名与可观测 | hh0205 | 无独立 D：issue |
 | [F_20261112_1120_goal-assessment-isolation](F_20261112_1120_goal-assessment-isolation.md) | F | Goal 评估调用的观测隔离实施 | alan_cheng | [D-20261112-1120-goal-assessment-isolation](../designs/active/D-20261112-1120-goal-assessment-isolation/design.md) |
+| [F_20261204_1729_openai-decisions-client](F_20261204_1729_openai-decisions-client.md) | F | OpenAI Decisions 原生调用与下游适配 | doujzc | 无独立 D：按已确认的跨仓拆分实施，接口边界见对应 spec。 |
 
 <a id="module-core-session"></a>
 
