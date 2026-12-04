@@ -3595,14 +3595,14 @@ class BrowserRuntimeRail(AgentRail):
             raise build_error(StatusCode.AGENT_TOOL_NOT_FOUND, error_msg=f"Tool {tool_name} is not registered")
         if tool is not None and "browser" in tool_name and isinstance(getattr(tool, "properties", None), dict):
             cap = 30.0 if any(token in tool_name for token in ("navigate", "batch_interact", "page_action")) else 15.0
-            properties = dict(tool.properties)
-            resilience = dict(properties.get("resilience") or {})
-            configured = resilience.get("timeout_s")
+            from openjiuwen.core.single_agent.ability_manager import AbilityManager
+
+            if isinstance(manager, AbilityManager):
+                tool = manager.get_tool_timeout_card(tool)
+            configured = AbilityManager.resolve_call_timeout(tool)
             if isinstance(configured, (int, float)) and configured > 0:
                 cap = min(cap, configured)
-            resilience["timeout_s"] = cap
-            properties["resilience"] = resilience
-            tool.properties = properties
+            tool.call_timeout = cap
         schema = getattr(tool, "input_params", None)
         if tool_name == "browser_batch_interact":
             args = cls._coerce_tool_args(tool_args)

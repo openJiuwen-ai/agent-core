@@ -23,6 +23,17 @@ author_email: yangzequ1@huawei.com
 
 ## 范围 / 边界
 
+### 单工具调用超时
+
+- `ToolCard.call_timeout` 是有限正数或 `None`，默认 `DEFAULT_TOOL_CALL_TIMEOUT=300` 秒。显式字段优先于兼容保留的 `properties["resilience"]["timeout_s"]`；`None` 仍受 `MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT=3600` 秒兜底约束。该兜底值不截短显式正数配置，例如 `task_timeout_s=7200` 表示 7200 秒。
+- `DeepAgentConfig.tool_call_timeouts` 支持 `tools[ToolCard.name]` 和 `mcp[server_name][原始工具名]`。注册表保留原卡片对象，保证 `ability_manager.get(name) is tool.card`，供 rail 卸载时核对归属；超时覆盖单独保存在各 agent 的执行策略卡片中，不修改共享资源的超时。缺省值和显式 null 在序列化后仍须可区分。
+- 跨模块读取卡片预算使用 `AbilityManager.resolve_call_timeout`；读取包含配置与输入参数的调用预算使用 `manager.get_tool_call_timeout`。浏览器等需要进一步收紧预算时，通过 `manager.get_tool_timeout_card` 操作执行策略卡片，不替换注册表中的卡片。
+- 主 agent 与通过 `create_subagent` 创建或复用的子 agent 继承相同配置。复用实例只更新配置和能力管理器的超时策略，不能因此重建 rails 或清除运行状态；子实例尚未 configure 时跳过其空配置，仍更新能力管理器的策略。
+- 普通工具的输入相关预算不能扩大显式 `call_timeout`。`task_tool` 按目标子 agent 类型选择任务预算；`subagent_wait` 按实际等待参数计时。
+- 渐进式 `tool_call` 外层取目标工具完整外层预算加 10 秒，仍走原授权、回调和工具执行链。MCP 目标的完整预算包含通信清理时间。
+- MCP 通信收到完整调用预算，外层增加 10%（最少 5 秒、最多 60 秒）；120 秒对应外层 132 秒。`None` 兜底不加余量。注册路径和 resource_mgr 回退路径一致。
+- 验证入口：`tests/unit_tests/core/single_agent/test_tool_timeout_configuration.py`、`tests/unit_tests/harness/test_tool_timeout_inheritance.py`。
+
 本规约定义 harness 的工具（tools）子系统契约：工具形态、注册/发现、分组工具、描述与
 i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件），但每类只钉**契约**，
 具体工具的 docstring / 实现细节不在此展开。
@@ -656,9 +667,10 @@ budget, dates, object and stopping point; optional phase fields are handoff, not
 
 ## TaskTool cua 委派与续跑（F_21，当前契约）
 
-- **委派上限可配**：task_tool 卡片的 `resilience.timeout_s` 取 `resolve_subagent_task_timeout_s()`：
+- **委派上限可配**：task_tool 卡片的 `call_timeout` 取 `resolve_subagent_task_timeout_s()`：
   环境变量 `OPENJIUWEN_SUBAGENT_TASK_TIMEOUT_S` 为正数时用它，否则用 `DEFAULT_SUBAGENT_TASK_TIMEOUT_S`
-  （720 秒）；非法值记 warning 后回退默认。
+  （720 秒）；非法值记 warning 后回退默认。配置 `subagent_timeouts[类型].task_timeout_s` 时，
+  本次委派采用该类型的预算，单位为秒；显式 None 采用 3600 秒兜底，正数不按此兜底值截短。
 - **显式续跑类型**：`browser_agent` 与 `cua_agent` 都非 sticky（`S_16`），只有它们接受
   `resume_task_id`；值必须以 `{parent_session_id}_sub_{subagent_type}_` 开头，否则拒绝。其他类型
   传入 `resume_task_id` 报 `TOOL_TASK_TOOL_INVOKED`。

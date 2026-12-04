@@ -591,6 +591,7 @@ class DeepAgent(BaseAgent):
         # the factory adds ``config.tools`` and before rails can register their
         # own tools; the AbilityManager then resolves each card exactly once at
         # registration time.
+        self.ability_manager.set_tool_call_timeouts(config.tool_call_timeouts)
         self.ability_manager.set_tool_exposure_policy(
             config.progressive_tool_enabled,
             direct_tool_names=_DEFAULT_DIRECT_TOOL_NAMES,
@@ -682,6 +683,7 @@ class DeepAgent(BaseAgent):
         previous_config = self._deep_config
         config = self._prepare_event_subagent_hot_reconfigure(config, previous_config)
         self._deep_config = config
+        self.ability_manager.set_tool_call_timeouts(config.tool_call_timeouts)
         self.ability_manager.set_tool_exposure_policy(
             config.progressive_tool_enabled,
             direct_tool_names=_DEFAULT_DIRECT_TOOL_NAMES,
@@ -2022,6 +2024,15 @@ class DeepAgent(BaseAgent):
             spec = self._bind_inherited_artifact_root(spec)
             parent_log_dir = self._deep_config.invocation_log_dir if self._deep_config is not None else None
             spec.inherit_invocation_log_dir(parent_log_dir)
+            # Updating timeout policy must not rebuild an already-running
+            # child's rails or discard its conversation state.
+            parent_config = self._deep_config
+            child_config = spec.deep_config
+            if parent_config is not None:
+                if child_config is not None:
+                    child_config.tool_call_timeouts = parent_config.tool_call_timeouts
+                    child_config.subagent_timeouts = parent_config.subagent_timeouts
+                spec.ability_manager.set_tool_call_timeouts(parent_config.tool_call_timeouts)
             return spec
 
         if not self._deep_config.workspace or isinstance(self._deep_config.workspace, str):
@@ -2051,6 +2062,8 @@ class DeepAgent(BaseAgent):
 
         create_kwargs = {
             "model": spec.model or self._deep_config.model,
+            "tool_call_timeouts": self._deep_config.tool_call_timeouts,
+            "subagent_timeouts": self._deep_config.subagent_timeouts,
             "card": spec.agent_card,
             "system_prompt": spec.system_prompt,
             "tools": spec.tools,
