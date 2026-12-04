@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import signal
 import subprocess
@@ -76,11 +77,29 @@ def _posix_members(group: int) -> set[int]:
     return members
 
 
-def wrap_posix_command(arguments: list[str]) -> list[str]:
+def loop_supports_process_group_kwarg() -> bool:
+    """Return whether the running loop accepts create_subprocess_*(process_group=...).
+
+    Python 3.11 added process_group to stdlib asyncio. uvloop's libuv backend
+    still rejects it with "unexpected kwargs: process_group".
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return True
+    return not type(loop).__module__.startswith("uvloop")
+
+
+def wrap_posix_command(arguments: list[str], *, process_group: int | None = None) -> list[str]:
     """Detach the command's controlling terminal without leaving its owned group."""
     # A fresh interpreter avoids running Python preexec_fn in a threaded host.
+    from openjiuwen.core.sys_operation._posix_command import JOIN_PROCESS_GROUP_FLAG
+
     launcher = str(Path(__file__).with_name("_posix_command.py").resolve())
-    return [sys.executable, "-I", "-S", launcher, *arguments]
+    prefix = [sys.executable, "-I", "-S", launcher]
+    if process_group is not None:
+        prefix.extend([JOIN_PROCESS_GROUP_FLAG, str(process_group)])
+    return [*prefix, *arguments]
 
 
 class PosixProcessOwner:

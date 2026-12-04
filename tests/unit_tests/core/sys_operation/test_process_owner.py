@@ -3,7 +3,10 @@
 
 """POSIX group ownership contracts, also runnable on Windows without processes."""
 
+import os
 import signal
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -134,6 +137,58 @@ def test_posix_exec_wrapper_preserves_argv_and_uses_a_standalone_helper():
     assert Path(wrapped[3]).is_absolute()
     assert Path(wrapped[3]).name == "_posix_command.py"
     assert wrapped[4:] == arguments
+
+
+def test_posix_exec_wrapper_passes_process_group_to_the_helper():
+    arguments = ["/bin/sh", "-c", "printf '%s' 'spaces; $HOME'"]
+    wrapped = module.wrap_posix_command(arguments, process_group=4567)
+    assert wrapped[:3] == [module.sys.executable, "-I", "-S"]
+    assert Path(wrapped[3]).name == "_posix_command.py"
+    assert wrapped[4:6] == ["--join-process-group", "4567"]
+    assert wrapped[6:] == arguments
+
+
+def test_loop_supports_process_group_kwarg_for_stdlib_asyncio(monkeypatch):
+    class StdLoop:
+        pass
+    StdLoop.__module__ = "asyncio.unix_events"
+    monkeypatch.setattr(module.asyncio, "get_running_loop", lambda: StdLoop())
+    assert module.loop_supports_process_group_kwarg() is True
+
+
+def test_loop_rejects_process_group_kwarg_under_uvloop(monkeypatch):
+    class UvLoop:
+        pass
+    UvLoop.__module__ = "uvloop"
+    monkeypatch.setattr(module.asyncio, "get_running_loop", lambda: UvLoop())
+    assert module.loop_supports_process_group_kwarg() is False
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+def test_posix_helper_joins_the_guardian_process_group():
+    guardian = subprocess.Popen(
+        ["/bin/sh", "-c", "IFS= read -r _"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        process_group=0,
+    )
+    try:
+        helper = Path(module.__file__).resolve().with_name("_posix_command.py")
+        completed = subprocess.run(
+            [
+                sys.executable, "-I", "-S", str(helper),
+                "--join-process-group", str(guardian.pid),
+                sys.executable, "-c", "import os; print(os.getpgid(0), flush=True)",
+            ],
+            capture_output=True, text=True, timeout=10,
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert int(completed.stdout.strip()) == guardian.pid
+    finally:
+        guardian.kill()
+        guardian.wait(timeout=3)
 
 
 @pytest.mark.parametrize("value", ["false", "0", "no", "off"])
