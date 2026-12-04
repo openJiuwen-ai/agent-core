@@ -70,8 +70,9 @@ _TOOL_ROUND_TRIP = [
     AssistantMessage(content="", tool_calls=[_WEATHER_CALL]),
     ToolMessage(content="Sunny, 21 C.", tool_call_id="call_1"),
 ]
-# A plain-dict history goes to Chat unchanged today, extra keys included, such
-# as the ``metadata`` that ``BaseMessage.model_dump()`` writes.
+# A plain-dict history goes to Chat as it is, extra keys included, such as the
+# ``metadata`` that ``BaseMessage.model_dump()`` writes; only saved Responses
+# reply items are left out of it.
 _PLAIN_DICT_ROUND_TRIP = [
     {"role": "user", "content": "What is the weather in Paris?"},
     {

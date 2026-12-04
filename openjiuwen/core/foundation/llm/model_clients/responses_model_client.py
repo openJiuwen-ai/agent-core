@@ -34,7 +34,7 @@ from openjiuwen.core.foundation.llm.utils.provider_utils import (
     should_omit_authorization,
 )
 from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
-from openjiuwen.core.foundation.llm.utils.responses_items import reply_origin
+from openjiuwen.core.foundation.llm.utils.responses_items import reply_origin, without_reply_items
 from openjiuwen.core.foundation.llm.utils.responses_plan import resolve_request_plan
 from openjiuwen.core.foundation.llm.utils.responses_transport import (
     OpenAIAccountResponsesTransport,
@@ -517,13 +517,13 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             event_type=LogEventType.LLM_CALL_END,
             model_name=body.get("model"),
             model_provider=self.model_client_config.client_provider,
-            messages=messages,
+            messages=without_reply_items(messages),
             tools=tools,
             temperature=body.get("temperature"),
             top_p=body.get("top_p"),
             max_tokens=body.get("max_output_tokens"),
             is_stream=False,
-            metadata={"response": str(response)},
+            metadata={"response": str(without_reply_items(response))},
         )
 
         if output_parser and response.content:
@@ -661,7 +661,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             event_type=LogEventType.LLM_CALL_ERROR,
             model_name=body.get("model"),
             model_provider=self.model_client_config.client_provider,
-            messages=messages,
+            messages=without_reply_items(messages),
             tools=tools,
             is_stream=is_stream,
             exception=format_provider_exception(error),

@@ -22,6 +22,9 @@ agent-core does not read, are kept whole. A message item keeps ``role``, ``statu
 and ``phase``: its text is the message's ``content``. A function-call item keeps
 ``call_id``, ``name`` and ``status``: its arguments and item id are on the message's
 ``ToolCall``. The value is plain JSON, so it survives every message store.
+
+Stores keep the items whole. A Chat request and the logs leave them out
+(:func:`without_reply_items`).
 """
 
 from __future__ import annotations
@@ -29,6 +32,8 @@ from __future__ import annotations
 import copy
 from typing import Any, Iterable, Mapping
 from urllib.parse import urlparse
+
+from openjiuwen.core.foundation.llm.schema.message import BaseMessage
 
 RESPONSES_ITEMS_KEY = "responses_items"
 RESPONSES_ITEMS_VERSION = 1
@@ -62,6 +67,34 @@ def reply_origin(*, provider: str, api_base: str, model: str) -> dict[str, str]:
     # Without any user info; the port stays, since two local servers may differ only by port.
     host = netloc.rsplit("@", 1)[-1].lower()
     return {"provider": provider, "host": host, "model": model}
+
+
+def without_reply_items(messages: Any) -> Any:
+    """``messages`` without saved reply items: one message (object or dict), a list of them, or anything else.
+
+    Only ``metadata["responses_items"]`` is left out; the rest of the metadata stays. A message
+    that holds the key is copied, so the caller's messages never change. Anything that holds no
+    key comes back as it is, a list too when none of its messages holds the key.
+    """
+    if isinstance(messages, list):
+        kept = [_without_items(message) for message in messages]
+        return messages if all(new is old for new, old in zip(kept, messages)) else kept
+    return _without_items(messages)
+
+
+def _without_items(message: Any) -> Any:
+    if isinstance(message, BaseMessage):
+        metadata = message.metadata
+    elif isinstance(message, dict):
+        metadata = message.get("metadata")
+    else:
+        return message
+    if not isinstance(metadata, Mapping) or RESPONSES_ITEMS_KEY not in metadata:
+        return message
+    rest = {key: value for key, value in metadata.items() if key != RESPONSES_ITEMS_KEY}
+    if isinstance(message, dict):
+        return {**message, "metadata": rest}
+    return message.model_copy(update={"metadata": rest})
 
 
 def _saved_item(item: dict[str, Any]) -> dict[str, Any]:
