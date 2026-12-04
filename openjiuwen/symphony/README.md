@@ -301,7 +301,9 @@ LLM judge 接受裸 JSON，或完整包裹整个响应的 Markdown 三反引号�
 尾逗号和不完整 JSON 不会被本地启发式修复。JSON 解析或 `score`/`reason` 字段校验失败时，evaluator 会将
 安全的具体校验原因与脱敏、限长的原始坏输出回传给同一个 LLM，并固定重做一次；重试成功后按正常评分返回，
 重试仍失败才返回 `error`。首次调用的网络、超时、限流或鉴权异常不会在 Evaluation 层再次重试，以免与模型
-传输层重试叠加。原始坏输出和完整异常文本不会写入最终评估结果。
+传输层重试叠加。重试提示中的坏输出会转义尖括号。使用 `evaluate(metric_id, payload)` 或可调用适配器时，
+重试参数通过 `payload["response_repair"]` 提供 `validation_error` 和 `previous_invalid_output`。
+原始坏输出和完整异常文本不会写入最终评估结果。
 
 ### 指纹产物生命周期
 

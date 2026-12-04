@@ -400,9 +400,18 @@ async def _invoke_llm(
     if callable(invoke):
         response = invoke([{"role": "user", "content": prompt}], temperature=0.0)
     else:
+        adapter_payload = payload
+        if validation_error is not None:
+            adapter_payload = {
+                **payload,
+                "response_repair": {
+                    "validation_error": validation_error,
+                    "previous_invalid_output": _sanitize_llm_response_preview(previous_invalid_output or ""),
+                },
+            }
         evaluate = getattr(llm, "evaluate", None)
         if callable(evaluate):
-            response = evaluate(metric_id, payload)
+            response = evaluate(metric_id, adapter_payload)
         else:
             chat = getattr(llm, "chat", None)
             generate = getattr(llm, "generate", None)
@@ -411,7 +420,7 @@ async def _invoke_llm(
             elif callable(generate):
                 response = generate(prompt)
             elif callable(llm):
-                response = llm(metric_id, payload)
+                response = llm(metric_id, adapter_payload)
             else:
                 raise TypeError("evaluation LLM has no supported invocation method")
     if inspect.isawaitable(response):
@@ -452,7 +461,7 @@ Evaluation data:
 
 
 def _sanitize_llm_response_preview(value: str) -> str:
-    sanitized = redact_sensitive_text(value)
+    sanitized = redact_sensitive_text(value).replace("<", r"\u003c").replace(">", r"\u003e")
     if len(sanitized) <= _LLM_RESPONSE_PREVIEW_LIMIT:
         return sanitized
     return f"{sanitized[: _LLM_RESPONSE_PREVIEW_LIMIT - 3]}..."

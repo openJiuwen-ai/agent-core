@@ -587,7 +587,13 @@ class CompletenessEvaluator(LLMTraceEvaluator):
                 call.tool_message_index is not None and _has_output_evidence(call.output)
                 for call in context.matching_calls
             )
-        if has_input and has_evidence:
+        if has_evidence:
+            if not has_input:
+                return self.not_applicable(
+                    context,
+                    "The trace contains no usable task input.",
+                    code="missing_input",
+                )
             return None
         evidence = _trace_evidence(context, "The trace contains no usable message or output.")
         return self.result(
