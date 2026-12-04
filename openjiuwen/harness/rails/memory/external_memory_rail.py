@@ -5,6 +5,7 @@
 import asyncio
 import json
 import time
+from collections import OrderedDict
 from typing import Dict, Optional
 
 from openjiuwen.core.common.logging import logger
@@ -25,15 +26,31 @@ EXTERNAL_MEMORY_PREFETCH_SECTION = "external_memory_prefetch"
 
 _SYNC_BREAKER_THRESHOLD = 5
 _SYNC_BREAKER_COOLDOWN = 120.0
+_PREFETCH_CACHE_TTL = 300.0
+_PREFETCH_FAILURE_TTL = 30.0
+_PREFETCH_CACHE_MAX = 32
+_MISS = object()
 
 
 class ExternalMemoryRail(DeepAgentRail):
     """ExternalMemoryRail — external memory adapter.
+
+    Prefetch runs as a background task started in ``before_invoke`` and its
+    result is cached per query text, so an interrupt resume reuses it.
+
+    ``prefetch_wait_seconds`` bounds how long ``before_model_call`` waits for
+    the search. The default ``None`` waits up to ``PREFETCH_TIMEOUT`` so the
+    first model call always carries memory when the provider answers in time.
+    Hosts that prefer latency pass a small number: when the result is not
+    ready the call goes out without memory and a later model call of the same
+    invoke picks it up (the result is a per-call prompt attachment, not a
+    system prompt section, so attaching it late does not change the cached
+    prompt prefix). A single-call invoke then answers without memory.
     """
-    
+
     priority = 75
     PREFETCH_TIMEOUT = 5.0
-    
+
     def __init__(
         self,
         provider: MemoryProvider,
@@ -42,6 +59,7 @@ class ExternalMemoryRail(DeepAgentRail):
         scope_id: str = "__default__",
         session_id: str = "__default__",
         thread_id: Optional[str] = None,
+        prefetch_wait_seconds: float | None = None,
     ):
         super().__init__()
         self._provider = provider
@@ -59,9 +77,10 @@ class ExternalMemoryRail(DeepAgentRail):
         self._owned_tool_cards: Dict[str, ToolCard] = {}
         self.system_prompt_builder = None
         self.attachment_manager = None
-        # Per-invoke prefetch cache
-        self._prefetch_cache: Optional[str] = None
-        self._prefetch_invoke_id: Optional[int] = None
+        # Prefetch results by query text: query -> (expires_at, raw_context)
+        self._prefetch_wait_seconds = prefetch_wait_seconds
+        self._prefetch_results: OrderedDict[str, tuple[float, str | None]] = OrderedDict()
+        self._prefetch_tasks: dict[str, asyncio.Task] = {}
         # Serialized sync_turn + circuit breaker
         self._sync_task: Optional[asyncio.Task] = None
         self._sync_consecutive_failures: int = 0
@@ -95,7 +114,13 @@ class ExternalMemoryRail(DeepAgentRail):
                 except Exception as exc:
                     logger.warning(f"[ExternalMemoryRail] remove tool '{tool_name}' failed: {exc}")
         self._owned_tool_cards.clear()
-        
+
+        for task in list(self._prefetch_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._prefetch_tasks.clear()
+        self._prefetch_results.clear()
+
         # Remove prompt sections
         if self.system_prompt_builder is not None:
             self.system_prompt_builder.remove_section(SectionName.EXTERNAL_MEMORY)
@@ -128,10 +153,6 @@ class ExternalMemoryRail(DeepAgentRail):
         self._initialized = False
     
     async def before_invoke(self, ctx: AgentCallbackContext) -> None:
-        # Clear prefetch cache
-        self._prefetch_cache = None
-        self._prefetch_invoke_id = id(ctx)
-        
         if not self._initialized:
             try:
                 await self._provider.initialize(
@@ -144,44 +165,45 @@ class ExternalMemoryRail(DeepAgentRail):
                 logger.info(f"[ExternalMemoryRail] Provider '{self._provider.name}' initialized")
             except Exception as e:
                 logger.error(f"[ExternalMemoryRail] Provider initialize failed: {e}")
-    
+                return
+        query = self._resolve_user_text_for_memory(ctx)
+        if query and self._cached_prefetch(query) is _MISS:
+            self._start_prefetch(query)
+
     async def before_model_call(self, ctx: AgentCallbackContext) -> None:
         if not self._initialized:
             await self._clear_prefetch_attachment(ctx)
             return
-        
+
         # Remove old cached prefetch section
         if self.system_prompt_builder is not None:
             self.system_prompt_builder.remove_section(EXTERNAL_MEMORY_PREFETCH_SECTION)
-        
-        # Check prefetch cache
-        invoke_id = id(ctx)
-        if self._prefetch_invoke_id == invoke_id and self._prefetch_cache is not None:
-            raw_context = self._prefetch_cache
-        else:
-            # Use a unified user text resolution method to resolve query for prefetch
-            query = self._resolve_user_text_for_memory(ctx)
-            if not query:
-                await self._clear_prefetch_attachment(ctx)
-                return
-            try:
-                raw_context = await asyncio.wait_for(
-                    self._provider.prefetch(
-                        query, user_id=self._user_id, scope_id=self._scope_id,
-                    ),
-                    timeout=self.PREFETCH_TIMEOUT,
+
+        # Use a unified user text resolution method to resolve query for prefetch
+        query = self._resolve_user_text_for_memory(ctx)
+        if not query:
+            await self._clear_prefetch_attachment(ctx)
+            return
+
+        raw_context = self._cached_prefetch(query)
+        if raw_context is _MISS:
+            task = self._start_prefetch(query)
+            wait = self._prefetch_wait_seconds
+            timeout = self.PREFETCH_TIMEOUT if wait is None else max(float(wait), 0.0)
+            done, _ = await asyncio.wait({task}, timeout=timeout)
+            if not done:
+                # Not ready yet: this call goes without memory; a later call of
+                # this invoke attaches it once the background search finishes.
+                logger.info(
+                    "[ExternalMemoryRail] prefetch not ready after %.2fs; model call sent without memory",
+                    timeout,
                 )
-                self._prefetch_cache = raw_context
-                self._prefetch_invoke_id = invoke_id
-            except asyncio.TimeoutError:
-                logger.warning("[ExternalMemoryRail] prefetch timeout")
                 await self._clear_prefetch_attachment(ctx)
                 return
-            except Exception as e:
-                logger.error(f"[ExternalMemoryRail] prefetch failed: {e}")
-                await self._clear_prefetch_attachment(ctx)
-                return
-        
+            raw_context = self._cached_prefetch(query)
+            if raw_context is _MISS:
+                raw_context = None
+
         if raw_context:
             fenced = self._build_memory_context_block(raw_context)
             if self.attachment_manager is None:
@@ -204,6 +226,52 @@ class ExternalMemoryRail(DeepAgentRail):
                 logger.warning("[ExternalMemoryRail] skip prefetch prompt attachment: %s", exc)
         else:
             await self._clear_prefetch_attachment(ctx)
+
+    def _cached_prefetch(self, query: str):
+        """Cached raw context for ``query`` (may be ``None``), or ``_MISS``."""
+        entry = self._prefetch_results.get(query)
+        if entry is None:
+            return _MISS
+        expires_at, raw_context = entry
+        if time.monotonic() >= expires_at:
+            self._prefetch_results.pop(query, None)
+            return _MISS
+        return raw_context
+
+    def _store_prefetch(self, query: str, raw_context: Optional[str], ttl: float) -> None:
+        self._prefetch_results[query] = (time.monotonic() + ttl, raw_context)
+        self._prefetch_results.move_to_end(query)
+        while len(self._prefetch_results) > _PREFETCH_CACHE_MAX:
+            self._prefetch_results.popitem(last=False)
+
+    def _start_prefetch(self, query: str) -> asyncio.Task:
+        """Return the in-flight search for ``query``, starting one if needed."""
+        task = self._prefetch_tasks.get(query)
+        if task is None or task.done():
+            task = asyncio.create_task(self._run_prefetch(query))
+            self._prefetch_tasks[query] = task
+        return task
+
+    async def _run_prefetch(self, query: str) -> None:
+        try:
+            raw_context = await asyncio.wait_for(
+                self._provider.prefetch(
+                    query, user_id=self._user_id, scope_id=self._scope_id,
+                ),
+                timeout=self.PREFETCH_TIMEOUT,
+            )
+            self._store_prefetch(query, raw_context, _PREFETCH_CACHE_TTL)
+        except asyncio.TimeoutError:
+            logger.warning("[ExternalMemoryRail] prefetch timeout")
+            self._store_prefetch(query, None, _PREFETCH_FAILURE_TTL)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error("[ExternalMemoryRail] prefetch failed: %s", e)
+            self._store_prefetch(query, None, _PREFETCH_FAILURE_TTL)
+        finally:
+            if self._prefetch_tasks.get(query) is asyncio.current_task():
+                self._prefetch_tasks.pop(query, None)
 
     async def _clear_prefetch_attachment(self, ctx: AgentCallbackContext) -> None:
         if self.attachment_manager is None:

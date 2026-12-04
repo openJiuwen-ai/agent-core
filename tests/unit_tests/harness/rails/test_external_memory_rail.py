@@ -547,3 +547,113 @@ async def test_external_memory_prefetch_goes_to_prompt_attachment_not_system_sec
     assert items[0].kind.value == "memory"
     assert items[0].source == "agent_core.external_memory_rail"
     assert "Memory context for: what did we decide?" in (items[0].content or "")
+
+
+class _SlowProvider(MockMemoryProvider):
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = None
+
+    async def prefetch(self, query: str, **kwargs) -> str:
+        self.prefetch_calls.append({"query": query, "kwargs": kwargs})
+        if self.release is not None:
+            await self.release.wait()
+        return f"Memory context for: {query}"
+
+
+def _wired_rail(provider, **kwargs):
+    rail = ExternalMemoryRail(provider, **kwargs)
+    agent = MockAgent()
+    rail._initialized = True
+    rail.system_prompt_builder = MockPromptBuilder()
+    rail.attachment_manager = agent.prompt_attachment_manager
+    return rail, agent
+
+
+def _ctx(agent, query="what did we decide?"):
+    ctx = MockCallbackContext(MockInputs(query=query))
+    ctx.agent = agent
+    ctx.session = MockSession()
+    return ctx
+
+
+async def _attached(agent):
+    return await agent.prompt_attachment_manager.collect_for_session("sess1")
+
+
+@pytest.mark.asyncio
+async def test_resumed_invoke_reuses_prefetch_for_same_query():
+    provider = MockMemoryProvider()
+    rail, agent = _wired_rail(provider)
+
+    for _ in range(3):  # first invoke + two resumes
+        ctx = _ctx(agent)
+        await rail.before_invoke(ctx)
+        await rail.before_model_call(ctx)
+        await rail.before_model_call(ctx)
+
+    assert len(provider.prefetch_calls) == 1
+    assert len(await _attached(agent)) == 1
+
+
+@pytest.mark.asyncio
+async def test_slow_prefetch_does_not_block_model_call_and_attaches_later():
+    import asyncio
+    import time
+
+    provider = _SlowProvider()
+    provider.release = asyncio.Event()
+    rail, agent = _wired_rail(provider, prefetch_wait_seconds=0.05)
+    ctx = _ctx(agent)
+
+    await rail.before_invoke(ctx)
+    started = time.monotonic()
+    await rail.before_model_call(ctx)
+    assert time.monotonic() - started < 1.0
+    assert await _attached(agent) == []
+
+    provider.release.set()
+    for task in list(rail._prefetch_tasks.values()):
+        await task
+    await rail.before_model_call(ctx)
+    items = await _attached(agent)
+    assert len(items) == 1
+    assert "Memory context for: what did we decide?" in (items[0].content or "")
+    assert len(provider.prefetch_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_prefetch_is_not_retried_every_call():
+    class _FailingProvider(MockMemoryProvider):
+        async def prefetch(self, query: str, **kwargs) -> str:
+            self.prefetch_calls.append({"query": query})
+            raise ConnectionError("offline")
+
+    provider = _FailingProvider()
+    rail, agent = _wired_rail(provider)
+    for _ in range(4):
+        ctx = _ctx(agent)
+        await rail.before_invoke(ctx)
+        await rail.before_model_call(ctx)
+
+    assert len(provider.prefetch_calls) == 1
+    assert await _attached(agent) == []
+
+
+@pytest.mark.asyncio
+async def test_default_waits_for_prefetch():
+    import asyncio
+
+    provider = _SlowProvider()
+    provider.release = asyncio.Event()
+    rail, agent = _wired_rail(provider)
+    ctx = _ctx(agent)
+
+    async def release_soon():
+        await asyncio.sleep(0.2)
+        provider.release.set()
+
+    releaser = asyncio.create_task(release_soon())
+    await rail.before_model_call(ctx)
+    await releaser
+    assert len(await _attached(agent)) == 1

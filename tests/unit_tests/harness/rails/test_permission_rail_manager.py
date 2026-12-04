@@ -232,3 +232,65 @@ async def test_disabled_with_always_on_publishes_active_policy() -> None:
 
     assert miss.permission is PermissionLevel.ALLOW
     assert hit.permission is PermissionLevel.ASK
+
+
+def _count_publishes(monkeypatch) -> list[str]:
+    manager = get_permission_manager()
+    calls: list[str] = []
+    original = manager.update_config
+
+    def counting(config, key=None):
+        calls.append(key)
+        return original(config, key)
+
+    monkeypatch.setattr(manager, "update_config", counting)
+    return calls
+
+
+def test_identical_runtime_patch_does_not_rebuild_engine(monkeypatch, tmp_path) -> None:
+    rail = PermissionInterruptRail(config=dict(_CONFIG), permission_key=_KEY)
+    rail.set_trusted_dirs([str(tmp_path)])
+    rail.set_workspace_root(tmp_path)
+    calls = _count_publishes(monkeypatch)
+
+    rail.set_trusted_dirs([str(tmp_path)])
+    rail.set_workspace_root(tmp_path)
+    rail.update_config(dict(rail._static_config))
+
+    assert calls == []
+    assert get_permission_manager().get_config(_KEY)["runtime"]["trusted_dirs"] == [
+        str(Path(tmp_path).resolve())
+    ]
+
+
+def test_changed_runtime_patch_still_publishes(monkeypatch, tmp_path) -> None:
+    rail = PermissionInterruptRail(config=dict(_CONFIG), permission_key=_KEY)
+    rail.set_trusted_dirs([str(tmp_path)])
+    calls = _count_publishes(monkeypatch)
+
+    other = tmp_path / "other"
+    other.mkdir()
+    rail.set_trusted_dirs([str(other)])
+
+    assert calls == [_KEY]
+
+
+def test_republishes_when_manager_config_replaced_elsewhere(monkeypatch) -> None:
+    rail = PermissionInterruptRail(config=dict(_CONFIG), permission_key=_KEY)
+    get_permission_manager().update_config({**_CONFIG, "tools": {"bash": "deny"}}, _KEY)
+    calls = _count_publishes(monkeypatch)
+
+    rail.update_config(dict(rail._static_config))
+
+    assert calls == [_KEY]
+    assert get_permission_manager().get_config(_KEY)["tools"]["bash"] == "allow"
+
+
+def test_republishes_after_release() -> None:
+    rail = PermissionInterruptRail(config=dict(_CONFIG), permission_key=_KEY)
+    rail.uninit(MagicMock())
+    assert not get_permission_manager().has_config(_KEY)
+
+    rail.update_config(dict(rail._static_config))
+
+    assert get_permission_manager().has_config(_KEY)

@@ -168,3 +168,80 @@ async def test_aborted_chain_reports_what_ran(framework, chain_logger):
 
     breakdown = _breakdowns(chain_logger)[0][1][-1]
     assert "_SlowRail=" in breakdown
+
+
+_NS = "agentA"
+_BEFORE_MODEL = f"{_NS}_AgentCallbackEvent.BEFORE_MODEL_CALL"
+_AFTER_INVOKE = f"{_NS}_AgentCallbackEvent.AFTER_INVOKE"
+
+
+@pytest.fixture(autouse=True)
+def _clear_rollups():
+    framework_module._rollups.clear()
+    yield
+    framework_module._rollups.clear()
+
+
+def _summaries(recorder):
+    return [rec for rec in recorder.info_records if rec[0].startswith("[RailChainSummary]")]
+
+
+class _QuickRail:
+
+    async def hook(self):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_summary_covers_chains_below_the_breakdown_bar(framework, chain_logger):
+    """Short chains never reach INFO on their own; the invoke summary must count them."""
+    framework.on(_BEFORE_MODEL)(_QuickRail().hook)
+    framework.on(_AFTER_INVOKE)(_QuickRail().hook)
+
+    for _ in range(3):
+        await framework.trigger(_BEFORE_MODEL)
+    assert _summaries(chain_logger) == []
+
+    await framework.trigger(_AFTER_INVOKE)
+
+    lines = _summaries(chain_logger)
+    assert len(lines) == 1
+    namespace, body = lines[0][1]
+    assert namespace == _NS
+    assert "BEFORE_MODEL_CALL(n=3 " in body
+    assert "AFTER_INVOKE(n=1 " in body
+    assert "_QuickRail=" in body
+    assert framework_module._rollups == {}
+
+
+@pytest.mark.asyncio
+async def test_nested_agent_does_not_flush_parent_rollup(framework, chain_logger):
+    child_before = "agentB_AgentCallbackEvent.BEFORE_MODEL_CALL"
+    child_after = "agentB_AgentCallbackEvent.AFTER_INVOKE"
+    for event in (_BEFORE_MODEL, _AFTER_INVOKE, child_before, child_after):
+        framework.on(event)(_QuickRail().hook)
+
+    await framework.trigger(_BEFORE_MODEL)
+    await framework.trigger(child_before)
+    await framework.trigger(child_after)
+
+    lines = _summaries(chain_logger)
+    assert [rec[1][0] for rec in lines] == ["agentB"]
+    assert len(framework_module._rollups) == 1
+
+    await framework.trigger(_AFTER_INVOKE)
+    assert [rec[1][0] for rec in _summaries(chain_logger)] == ["agentB", _NS]
+
+
+def test_rollup_table_is_bounded(monkeypatch):
+    monkeypatch.setattr(framework_module, "_MAX_TRACKED_ROLLUPS", 3)
+    for index in range(5):
+        framework_module._record_chain_for_invoke_summary(
+            f"agent{index}_AgentCallbackEvent.BEFORE_MODEL_CALL", [("Rail", 0.001)]
+        )
+    assert len(framework_module._rollups) == 3
+
+
+def test_split_event_name_handles_plain_events():
+    assert framework_module._split_event_name("before_model_call") == ("", "before_model_call")
+    assert framework_module._split_event_name(_BEFORE_MODEL) == (_NS, "BEFORE_MODEL_CALL")

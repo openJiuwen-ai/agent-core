@@ -30,6 +30,7 @@ description: 给修改 openjiuwen/harness（及被 spec 点名的 openjiuwen/cor
 | `openjiuwen/harness/schema/task.py` | `TaskPlan` / `TodoItem` / `TodoStatus` schema；`from_dict` 往返兼容被 S_06 依赖 | S_01 / S_05 / S_06 / S_09 |
 | `openjiuwen/harness/workspace/workspace.py` | workspace 布局中的 `todo` 目录 | S_01 |
 | `openjiuwen/harness/rails/task_planning_rail.py` | `TaskPlanningRail` 父类（guard 重置、todo_create 阻断等基线行为） | S_02 / S_09 |
+| `openjiuwen/harness/tools/filesystem.py`（`refresh_read_state_after_trusted_update`） | 宿主产物后处理（水印 / 署名头）原地改写文件后同步读取记录，jiuwenswarm `fire_artifact_hook` 在线程中调用；只刷新已有记录、保留读取覆盖范围、跳过沙箱记录 | S_02 |
 | `openjiuwen/harness/rails/agent_mode_rail.py` | `AgentModeRail` 父类：`DEFAULT_PLAN_MODE_ALLOWED_TOOLS` 基线、switch_mode 解析 | S_04 |
 | `openjiuwen/harness/tools/agent_mode_tools.py` | `_EXIT_PLAN_EMPTY_MSG` / `_EXIT_PLAN_WITH_CONTENT_PREFIX` 模板常量（S_04 N11 推导源）；`_register_task_tool` 基线行为 | S_04 |
 
@@ -75,7 +76,7 @@ description: 给修改 openjiuwen/harness（及被 spec 点名的 openjiuwen/cor
 | `openjiuwen/harness/rails/interrupt/interrupt_base.py` | `BaseInterruptRail` 三态决策封闭 | S_15 |
 | `openjiuwen/harness/rails/interrupt/confirm_rail.py` | `ConfirmInterruptRail` 基类（权限 rail 与子代理审批 rail 的父类） | S_13 / S_15 / S_16 |
 | `openjiuwen/harness/rails/interrupt/ask_user_rail.py` | `AskUserRail`（空 answers 必收口不 re-pend，S_15 N11） | S_15 |
-| `openjiuwen/harness/rails/security/tool_security_rail.py` | `PermissionInterruptRail`（拦截一切工具的判定序 / auto_confirm / batch allow 双 key / 授权三级记忆 / persist 回滚）；`update_config` keep_keys 保留 `always_on_components`（disabled 底线白名单） | S_16 / S_17 |
+| `openjiuwen/harness/rails/security/tool_security_rail.py` | `PermissionInterruptRail`（拦截一切工具的判定序 / auto_confirm / batch allow 双 key / 授权三级记忆 / persist 回滚）；`update_config` keep_keys 保留 `always_on_components`（disabled 底线白名单）；配置与上次发布相同且 manager 未被替换时跳过重发布 | S_16 / S_17 |
 | `openjiuwen/harness/security/host.py` | `ToolPermissionHost` 回调契约（宿主实现归 S_17） | S_16 / S_17 |
 | `openjiuwen/harness/security/models.py` | `PermissionConfirmResponse` / `PermissionLevel` / `PermissionResult` | S_16 / S_17 |
 | `openjiuwen/harness/security/patterns.py` | 授权规则 merge / 写盘（persist 三真与写盘回滚） | S_16 |

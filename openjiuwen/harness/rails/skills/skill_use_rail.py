@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import stat
 import time
@@ -436,6 +437,13 @@ class SkillUseRail(DeepAgentRail):
             )
         except ValueError:
             self._skill_refresh_ttl_s = 0.0
+        self._last_signature_check_ts: Optional[float] = None
+        try:
+            self._signature_check_interval_s = max(
+                0.0, float(os.environ.get("SKILL_SIGNATURE_CHECK_INTERVAL_SECONDS", "0") or 0)
+            )
+        except ValueError:
+            self._signature_check_interval_s = 0.0
 
     @staticmethod
     def clear_process_skill_index() -> None:
@@ -451,7 +459,11 @@ class SkillUseRail(DeepAgentRail):
         """Refresh managed skills immediately after skills_dir changes."""
         await self._prepare_skills()
         await self._fetch_evolution_texts()
-        self._skills_snapshot_signature = self._build_skills_snapshot_signature()
+        await self._record_skills_snapshot_signature()
+
+    async def _record_skills_snapshot_signature(self) -> None:
+        self._skills_snapshot_signature = await asyncio.to_thread(self._build_skills_snapshot_signature)
+        self._last_signature_check_ts = time.monotonic()
 
     def clear_skills(self) -> None:
         """Clear loaded skills and the public rail-managed cache."""
@@ -461,6 +473,7 @@ class SkillUseRail(DeepAgentRail):
         self.skills = []
         self._skills_snapshot_signature = None
         self._last_full_refresh_ts = None
+        self._last_signature_check_ts = None
 
     async def _prepare_skills(self) -> None:
         """Refresh skills incrementally from skills_dir and apply filters.
@@ -508,73 +521,43 @@ class SkillUseRail(DeepAgentRail):
 
         discovered_keys: Set[str] = set()
         ordered_keys: List[str] = []
-        scanned_dirs = 0
-        skipped_by_filter = 0
         loaded_or_cached = 0
         cache_hits = 0
         cache_misses = 0
 
-        for root in roots:
-            if not root.exists():
-                logger.debug(
-                    "[SkillUseRail] skills_dir does not exist, "
-                    "skipping: %s",
-                    root,
-                )
-                continue
-            if not root.is_dir():
-                logger.debug(
-                    "[SkillUseRail] skills_dir is not a directory, "
-                    "skipping: %s",
-                    root,
-                )
-                continue
 
-            for item in sorted(root.iterdir(), key=lambda p: p.name):
-                # Name filter first: a disallowed entry costs no filesystem call.
-                if not self._is_skill_name_allowed(item.name):
-                    skipped_by_filter += 1
-                    continue
-                if not item.is_dir():
-                    continue
+        entries, scanned_dirs, skipped_by_filter = await asyncio.to_thread(self._scan_skill_entries, roots)
 
-                scanned_dirs += 1
-                skill_md_path = item / "SKILL.md"
-                if not skill_md_path.exists():
-                    continue
+        for key, item, update_at in entries:
+            discovered_keys.add(key)
+            ordered_keys.append(key)
 
-                key = str(item.resolve())
-                update_at = skill_md_path.stat().st_mtime
+            cached_skill = self._skill_cache.get(key)
+            cached_update_at = self._skill_update_at.get(key)
 
-                discovered_keys.add(key)
-                ordered_keys.append(key)
-
-                cached_skill = self._skill_cache.get(key)
-                cached_update_at = self._skill_update_at.get(key)
-
-                if cached_skill is not None and cached_update_at == update_at:
-                    cache_hits += 1
-                else:
-                    skill: Optional[Skill] = None
-                    if self.enable_cache:
-                        proc = _PROCESS_SKILL_INDEX.get(key)
-                        if proc is not None and proc[0] == update_at:
-                            skill = proc[1]
-                            cache_hits += 1
+            if cached_skill is not None and cached_update_at == update_at:
+                cache_hits += 1
+            else:
+                skill: Optional[Skill] = None
+                if self.enable_cache:
+                    proc = _PROCESS_SKILL_INDEX.get(key)
+                    if proc is not None and proc[0] == update_at:
+                        skill = proc[1]
+                        cache_hits += 1
+                if skill is None:
+                    skill = await self._load_skill(item, update_at)
+                    cache_misses += 1
                     if skill is None:
-                        skill = await self._load_skill(item, update_at)
-                        cache_misses += 1
-                        if skill is None:
-                            discovered_keys.discard(key)
-                            if ordered_keys and ordered_keys[-1] == key:
-                                ordered_keys.pop()
-                            continue
-                        if self.enable_cache:
-                            _PROCESS_SKILL_INDEX[key] = (update_at, skill)
-                    self._skill_cache[key] = skill
-                    self._skill_update_at[key] = update_at
+                        discovered_keys.discard(key)
+                        if ordered_keys and ordered_keys[-1] == key:
+                            ordered_keys.pop()
+                        continue
+                    if self.enable_cache:
+                        _PROCESS_SKILL_INDEX[key] = (update_at, skill)
+                self._skill_cache[key] = skill
+                self._skill_update_at[key] = update_at
 
-                loaded_or_cached += 1
+            loaded_or_cached += 1
 
         stale_keys = [key for key in self._skill_cache.keys() if key not in discovered_keys]
         for key in stale_keys:
@@ -605,6 +588,42 @@ class SkillUseRail(DeepAgentRail):
             loaded_or_cached,
             cost_ms,
         )
+
+    def _scan_skill_entries(self, roots: List[Path]) -> Tuple[List[Tuple[str, Path, float]], int, int]:
+        entries: List[Tuple[str, Path, float]] = []
+        scanned_dirs = 0
+        skipped_by_filter = 0
+        for root in roots:
+            if not root.exists():
+                logger.debug(
+                    "[SkillUseRail] skills_dir does not exist, "
+                    "skipping: %s",
+                    root,
+                )
+                continue
+            if not root.is_dir():
+                logger.debug(
+                    "[SkillUseRail] skills_dir is not a directory, "
+                    "skipping: %s",
+                    root,
+                )
+                continue
+
+            for item in sorted(root.iterdir(), key=lambda p: p.name):
+                # Name filter first: a disallowed entry costs no filesystem call.
+                if not self._is_skill_name_allowed(item.name):
+                    skipped_by_filter += 1
+                    continue
+                if not item.is_dir():
+                    continue
+
+                scanned_dirs += 1
+                skill_md_path = item / "SKILL.md"
+                if not skill_md_path.exists():
+                    continue
+
+                entries.append((str(item.resolve()), item, skill_md_path.stat().st_mtime))
+        return entries, scanned_dirs, skipped_by_filter
 
     async def _load_skill(self, skill_dir: Path, update_at: float) -> Optional[Skill]:
         """Load one skill from a skill directory.
@@ -791,7 +810,7 @@ class SkillUseRail(DeepAgentRail):
         _ = ctx
         await self._prepare_skills()
         await self._fetch_evolution_texts()
-        self._skills_snapshot_signature = self._build_skills_snapshot_signature()
+        await self._record_skills_snapshot_signature()
 
     async def before_invoke(self, ctx: AgentCallbackContext) -> None:
         """Prepare skills before invoke.
@@ -881,7 +900,15 @@ class SkillUseRail(DeepAgentRail):
 
     async def _refresh_skill_prompt_if_changed(self, ctx: AgentCallbackContext) -> None:
         """Refresh skills when visible skill directories or SKILL.md mtimes changed."""
-        current_signature = self._build_skills_snapshot_signature()
+        interval = self._signature_check_interval_s
+        if (
+            interval > 0
+            and self._last_signature_check_ts is not None
+            and (time.monotonic() - self._last_signature_check_ts) < interval
+        ):
+            return
+        current_signature = await asyncio.to_thread(self._build_skills_snapshot_signature)
+        self._last_signature_check_ts = time.monotonic()
         if current_signature == self._skills_snapshot_signature:
             return
 
@@ -1251,7 +1278,9 @@ class SkillUseRail(DeepAgentRail):
             The parsed front matter mapping, or None when the file has none.
         """
         try:
-            prefix = _read_local_frontmatter_prefix(path)
+            # Off the event loop: a cold catalog reads every SKILL.md, which on a
+            # slow disk stalls every session served by this process.
+            prefix = await asyncio.to_thread(_read_local_frontmatter_prefix, path)
             yaml_data = _parse_frontmatter_yaml(prefix)
             if yaml_data is not None:
                 return yaml_data
