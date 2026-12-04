@@ -1,6 +1,7 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -14,6 +15,57 @@ from openjiuwen.core.single_agent.agents.react_agent import ReActAgent, ReActAge
 from openjiuwen.core.single_agent.kv_cache.kv_cache_react_model_call_hook import KVCacheCallCapabilities
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, InvokeInputs, ModelCallInputs
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+
+
+@pytest.mark.asyncio
+async def test_react_stream_emits_usage_from_affinity_tail() -> None:
+    from openjiuwen.core.foundation.llm.model_clients.openai_model_client import _parse_gateway_stream_line
+
+    agent = ReActAgent(AgentCard(name="affinity-usage-agent")).configure(
+        ReActAgentConfig(
+            model_name="qwen", model_provider="OpenAI",
+            context_engine_config=ContextEngineConfig(context_window_tokens=1_000),
+        )
+    )
+    session = Session(session_id="affinity-usage-session", card=agent.card)
+    session.write_stream = AsyncMock()
+    context = await agent.context_engine.create_context(session=session)
+    await context.add_messages([UserMessage(content="hello")])
+
+    async def stream(**_kwargs):
+        for payload in [
+            {"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]},
+            {"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 5,
+                                       "total_tokens": 105}},
+        ]:
+            yield _parse_gateway_stream_line("data: " + json.dumps(payload), model_name="qwen")
+
+    fake_llm = MagicMock()
+    fake_llm.stream = stream
+    agent._llm = fake_llm
+    agent._sync_prompt_attachments = AsyncMock()
+    agent._kv_cache_model_call_hook.resolve_runtime = MagicMock(
+        return_value=KVCacheCallCapabilities(enable_affinity=False, supports_affinity=False)
+    )
+    agent._kv_cache_model_call_hook.resolve_lineage = MagicMock(return_value=(session.get_session_id(), None))
+    agent._kv_cache_model_call_hook.handle_context_window_change = AsyncMock()
+    agent._kv_cache_model_call_hook.build_invoke_kwargs = MagicMock(return_value={})
+    ctx = AgentCallbackContext(
+        agent=agent, inputs=ModelCallInputs(model_context=context), session=session, context=context,
+    )
+    ctx.extra["_streaming"] = True
+
+    result = await agent._railed_model_call(ctx)
+
+    assert result.content == "done"
+    assert result.finish_reason == "stop"
+    events = [call.args[0] for call in session.write_stream.await_args_list]
+    usage_events = [event for event in events if event.type == "llm_usage"]
+    assert len(usage_events) == 1
+    assert usage_events[0].payload["usage_metadata"]["input_tokens"] == 100
+    assert usage_events[0].payload["usage_metadata"]["output_tokens"] == 5
+    assert usage_events[0].payload["usage_metadata"]["total_tokens"] == 105
+    assert [event.payload["content"] for event in events if event.type == "llm_output"] == ["done"]
 
 
 @pytest.mark.asyncio
