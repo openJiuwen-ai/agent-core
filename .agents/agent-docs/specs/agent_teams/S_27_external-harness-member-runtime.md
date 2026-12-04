@@ -148,7 +148,7 @@ runtime 何时构建、session 相关的绑定何时发生。
     `fork_source` 或以 Leader 为来源的 fork。Leader 不绑定可靠性上下文与认证 fallback 持久化；
     它没有上级可报，所以构建时打开 `surface_turn_failures`：FAILED turn 由
     `HarnessIOAdapter(emit_turn_failure=True)` 投影成 DeepAgent 的 `task_failed` 帧进入 Leader 的输出流；
-    FINISHED turn 由 `emit_turn_answer=True` 把 `final_output` 投影成 DeepAgent 回合收尾的 `answer` 块，
+    FINISHED turn 由 `emit_turn_answer=True` 把最后一次工具调用之后的回复段（整轮未流出任何回复文字时才用 `final_output`）投影成 DeepAgent 回合收尾的 `answer` 块，
     宿主据此提交 Leader 的回复（与原生 Leader 同一契约）。启动时的 `REFRESH_TEAM_CONTEXT` 不向 Leader 单独公告，
     待发团队上下文随唤醒它的那条输入一起投递。
     teammate 默认关闭，失败仍走 leader 邮箱。

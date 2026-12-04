@@ -168,6 +168,11 @@ class HarnessIOAdapter:
         # Answer text emitted since the turn started or its last tool call:
         # the reply segment a host shows as one bubble.
         self._answer_segment: list[str] = []
+        # Whether the turn streamed any answer text at all. Once it has, the
+        # provider's ``final_output`` may only be that text again (Claude
+        # falls back to the last text it saw), so it never stands in for an
+        # empty closing segment.
+        self._turn_streamed_answer = False
         self._pending: dict[str, _PendingInteraction] = {}
         self._tool_gateway: ToolGateway | None = None
         self._lifecycle_lock = asyncio.Lock()
@@ -479,6 +484,7 @@ class HarnessIOAdapter:
                 if isinstance(payload, TurnLifecycleEvent) and payload.kind is TurnEventKind.STARTED:
                     self._output_text.clear()
                     self._answer_segment.clear()
+                    self._turn_streamed_answer = False
                 if isinstance(payload, OutputEvent):
                     chunk = self._project_output(payload)
                 elif isinstance(payload, ItemLifecycleEvent):
@@ -509,10 +515,13 @@ class HarnessIOAdapter:
         call, not the provider's ``final_output`` alone: a consumer replaces the
         segment's accumulated deltas with the answer, and a turn that answered a
         steered message in a cycle of its own streamed more than its last
-        message. ``final_output`` stands in when nothing was streamed.
+        message. ``final_output`` stands in only when the turn streamed no
+        answer text at all: after a tool call that nothing followed it is no
+        new reply -- a provider reports the text it last saw there, which the
+        host already showed before the call -- so the turn closes without one.
         """
         text = "".join(self._answer_segment)
-        if not text:
+        if not text and not self._turn_streamed_answer:
             final_output = event.result.final_output if event.result is not None else None
             text = final_output if isinstance(final_output, str) else ""
         if not text:
@@ -578,6 +587,7 @@ class HarnessIOAdapter:
             return None
         if output.channel is OutputChannel.ANSWER:
             self._answer_segment.append(emitted)
+            self._turn_streamed_answer = True
         chunk_type = "llm_reasoning" if output.channel is OutputChannel.REASONING else "llm_output"
         return OutputSchema(
             type=chunk_type,

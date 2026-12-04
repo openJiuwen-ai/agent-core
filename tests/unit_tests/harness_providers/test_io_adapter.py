@@ -332,6 +332,36 @@ async def test_turn_answer_falls_back_to_the_final_output_when_nothing_streamed(
 
 
 @pytest.mark.asyncio
+async def test_turn_answer_does_not_repeat_text_streamed_before_a_trailing_tool_call() -> None:
+    """Text before a tool call, then nothing: the turn closes without restating that text.
+
+    Claude reports the last text it saw as ``final_output`` when the turn ended
+    on a tool call; the host already showed that text before the call.
+    """
+    harness = _FakeHarness()
+    adapter = HarnessIOAdapter(harness, emit_turn_answer=True)
+    await adapter.start(_context())
+    await harness.emit(TurnLifecycleEvent(kind=TurnEventKind.STARTED))
+    await harness.emit(_text("m1", "Let me check the repo."))
+    await harness.emit(
+        ItemLifecycleEvent(kind=ItemEventKind.STARTED, item_type="tool", data={"name": "shell", "arguments": {}}),
+        item_id="call-1",
+    )
+    await harness.emit(
+        ItemLifecycleEvent(kind=ItemEventKind.COMPLETED, item_type="tool", data={"tool_name": "shell", "result": "ok"}),
+        item_id="call-1",
+    )
+    await harness.emit(_finished("Let me check the repo."))
+    # The next turn starts afresh: with nothing streamed, final_output answers.
+    await harness.emit(TurnLifecycleEvent(kind=TurnEventKind.STARTED))
+    await harness.emit(_finished("Done."))
+    await adapter.stop()
+
+    answers = [chunk.payload for chunk in await _drain(adapter) if chunk.type == "answer"]
+    assert answers == [{"output": "Done.", "result_type": "answer"}]
+
+
+@pytest.mark.asyncio
 async def test_output_ids_reused_by_the_next_turn_still_reach_the_stream() -> None:
     """Output ids are per turn: a FINAL-only reply of the next turn must not read as a stale snapshot."""
     harness = _FakeHarness()
