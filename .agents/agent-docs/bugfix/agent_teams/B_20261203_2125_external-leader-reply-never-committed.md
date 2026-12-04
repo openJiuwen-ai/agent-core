@@ -43,6 +43,17 @@ design_note: 补齐外部 Leader 与原生 Leader 相同的回合收尾输出，
 - `ExternalHarnessMemberRuntime` 在 `surface_turn_failures` 为真时（只有外部 Leader 如此构建）同时打开 `emit_turn_answer`：
   Leader 的输出流是它唯一的出口，teammate 的回复经消息到达团队，不需要收尾块。
 
+## 检视追补：工具后无正文时重复工具前文本
+
+PR 检视（openJiuwen/agent-core!4177）指出：回合「工具前有文字 → 调工具 → 工具后无正文」结束时，Claude 的 SDK result
+没有正文，`ClaudeTurnAccumulator` 用 `last_text_output`（工具前那段）填 `final_output`；适配器在工具调用时清空了回复段，
+于是退回 `final_output`，把已经流出的工具前文字当作最终回复再发一次。
+
+修复放在 provider 无关的适配器：`HarnessIOAdapter` 记录本轮是否流出过回复文字（`_turn_streamed_answer`，回合开始时复位），
+流出过时 `final_output` 不再兜底，回复段为空即不出 `answer` 块——与原生 Leader 工具后无正文时以空答复收尾一致，
+工具前文字已在工具调用边界写入宿主历史。`final_output` 只在整轮没有流出任何回复文字时使用。
+回归：`test_io_adapter.py::test_turn_answer_does_not_repeat_text_streamed_before_a_trailing_tool_call`。
+
 ## 回归证据
 
 - 新增 `test_member_runtime.py::test_finished_turn_ends_the_stream_with_its_answer_when_nobody_else_is_told`
