@@ -113,6 +113,21 @@ def test_persona_flat_markdown_fills_single_cn_slot(tmp_path: Path) -> None:
     assert "en" not in identity
 
 
+def test_empty_language_dir_falls_back_to_flat_markdown(tmp_path: Path) -> None:
+    """Empty persona/en/ must not block flat *.md (lang dirs only win when non-empty)."""
+    manifest = _write_template(
+        tmp_path / "empty-en",
+        persona={"dir": "./persona"},
+        files={"persona/role.md": "平铺正文"},
+    )
+    (manifest.parent / "persona" / "en").mkdir(parents=True, exist_ok=True)
+
+    identity = load_agent_template_package(manifest).prompt_sections[0].content
+
+    assert identity == {"cn": "平铺正文"}
+    assert "en" not in identity
+
+
 def test_persona_language_declaration_selects_en_slot(tmp_path: Path) -> None:
     manifest = _write_template(
         tmp_path / "en-only",

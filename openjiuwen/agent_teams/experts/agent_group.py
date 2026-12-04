@@ -249,11 +249,16 @@ def load_agent_group_package_bundle(path: Path) -> LoadedAgentGroupPackage:
             f"{payload.get('name')!r} != {package_dir.name!r}"
         )
 
+    raw_instruction = payload.get("instruction", "")
     instruction_content = localized_mapping_content(
-        payload.get("instruction", ""),
+        raw_instruction,
         label="agent_group instruction",
     )
-    if payload.get("instruction") not in ("", None) and not instruction_content:
+    # Whitespace-only strings count as unset (same as "" / None).
+    instruction_present = raw_instruction not in ("", None) and not (
+        isinstance(raw_instruction, str) and not raw_instruction.strip()
+    )
+    if instruction_present and not instruction_content:
         raise ValueError(
             "agent_group manifest instruction must be a string or "
             "{zh|en: text} mapping"
@@ -507,7 +512,8 @@ def _load_member_template(
             )
     elif agent_md_files:
         raise ValueError(
-            f"AgentGroup member {agent_name!r} must not contain AGENT.md; "
+            f"AgentGroup member {agent_name!r} must not contain "
+            "AGENT.md or AGENT.{zh|en}.md; "
             "put its responsibilities in persona instead"
         )
 
@@ -556,7 +562,8 @@ def _is_agent_markdown(path: Path) -> bool:
     stem = path.stem
     if not stem.startswith("AGENT."):
         return False
-    if language_slot(stem[len("AGENT.") :]) is None:
+    token = stem.removeprefix("AGENT.")
+    if language_slot(token) is None:
         return False
     return path.is_file() or path.is_symlink()
 

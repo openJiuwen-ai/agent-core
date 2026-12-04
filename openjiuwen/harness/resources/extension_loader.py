@@ -505,9 +505,11 @@ def localized_markdown_content(
             files = _sorted_markdown_files(directory, recursive=True)
             if files:
                 content[slot] = _join_markdown_files(files)
-        if content and ("cn" not in content or "en" not in content):
-            _warn_single_language(label=label, slots=sorted(content), path=root)
-        return content
+        if content:
+            if "cn" not in content or "en" not in content:
+                _warn_single_language(label=label, slots=sorted(content), path=root)
+            return content
+        # Empty zh/cn/en dirs are not authoritative; fall through to suffix / flat.
 
     all_files = _sorted_markdown_files(root, recursive=True)
     return localized_markdown_files(

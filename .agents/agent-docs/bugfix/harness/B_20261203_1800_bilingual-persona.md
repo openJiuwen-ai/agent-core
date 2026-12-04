@@ -12,8 +12,12 @@ files:
 - openjiuwen/agent_teams/experts/agent_group.py
 - tests/unit_tests/harness/resources/test_persona_i18n.py
 - tests/unit_tests/agent_teams/experts/test_agent_group.py
+- tests/unit_tests/rsi/test_checkpoint_plugin_manifest.py
+- tests/unit_tests/rsi/test_plugin_manifest.py
+- tests/unit_tests/rsi/test_final_harness_publication.py
+- tests/unit_tests/rsi/test_diagnosis_harness_context.py
 designs: []
-design_note: 无独立 D；契约修订见 S_13_resources-packages；关联 GitCode #217 P0-A。
+design_note: 无独立 D；契约修订见 S_13_resources-packages；关联 GitCode #217 P0-A / agent-core !4151。
 ---
 
 # persona / instruction / AGENT 假双语导致英文会话仍注入中文人设
@@ -75,3 +79,10 @@ Hub 实勘：没有任何包使用分语种目录；主流是 `persona.dir="."` 
 - 存量 Hub `agent-group` 仍需补英文人设资产，才有真正的英文 identity 注入。
 - Hub `swarmskill` `roles/*.md` 双语不在本修复范围。
 - Issue #217 P0-B（build 模式 ask_user 提示词）另案处理。
+
+## !4151 检视 / CI 跟进（2026-12-04）
+
+- rsi 测试随 `_section_content` 单槽改为断言 `content["cn"]`（此前 `["en"]` 导致 UT KeyError）。
+- 空 `persona/{zh|en}/` 不再短路；无 markdown 时回退后缀 / 平铺。
+- 空白字符串 `instruction` 视同未配置；成员禁 AGENT 文案含 `AGENT.{zh|en}.md`；
+  `_is_agent_markdown` 用 `removeprefix` 避开 CodeCheck G.FMT.04。
