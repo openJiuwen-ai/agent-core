@@ -8,8 +8,16 @@ import copy
 import os
 import uuid
 import warnings
-from collections.abc import Mapping
-from contextlib import AbstractAsyncContextManager, ExitStack, aclosing, contextmanager, suppress
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    ExitStack,
+    aclosing,
+    contextmanager,
+    nullcontext,
+    suppress,
+)
 from dataclasses import replace
 from pathlib import Path
 from typing import (
@@ -89,7 +97,7 @@ from openjiuwen.core.single_agent.rail.base import (
     log_rail_init_breakdown,
 )
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
-from openjiuwen.core.sys_operation.cwd import AgentCwdBinding
+from openjiuwen.core.sys_operation.cwd import AgentCwdBinding, nested_agent_cwd_scope
 from openjiuwen.harness.goal.manager import GoalManager
 from openjiuwen.harness.goal.schema import GoalRecord, GoalStatus
 from openjiuwen.harness.image_modality_probe import (
@@ -488,6 +496,8 @@ class DeepAgent(BaseAgent):
             self._defer_event_tool_registration = False
 
         self._initialized = False
+        if self._cwd_binding is not None:
+            self._cwd_binding.invalidate()
         self._cwd_binding = None
         return self
 
@@ -1730,6 +1740,20 @@ class DeepAgent(BaseAgent):
         )
         schedule_image_support_probe(config.model)
 
+    @staticmethod
+    def _active_worktree_path() -> str | None:
+        from openjiuwen.harness.tools.worktree.session import get_worktree_path_for_binding
+
+        return get_worktree_path_for_binding()
+
+    def _nested_execution_scopes(self) -> tuple[AbstractContextManager[None], AbstractContextManager[None]]:
+        cwd_scope = nested_agent_cwd_scope(self._cwd_binding)
+        if cwd_scope is None:
+            return nullcontext(), nullcontext()
+        from openjiuwen.harness.tools.worktree.session import NestedWorktreeSession
+
+        return cwd_scope, NestedWorktreeSession()
+
     def _bind_execution_cwd(self) -> None:
         """Bind this task before any rail or tool observes its directories."""
         config = self._deep_config
@@ -1739,7 +1763,11 @@ class DeepAgent(BaseAgent):
             workspace_root = (config.workspace.root_path if config.workspace else None) or os.getcwd()
             cwd = config.cwd or workspace_root
             self._cwd_binding = AgentCwdBinding(cwd, config.project_root or cwd, workspace_root)
-        self._cwd_binding.bind(reused=self._initialized, inherited_root=self._inherited_artifact_root)
+        self._cwd_binding.bind(
+            reused=self._initialized,
+            inherited_root=self._inherited_artifact_root,
+            active_worktree=self._active_worktree_path,
+        )
 
     async def _ensure_initialized(self) -> None:
         """Perform lazy async initialization."""
@@ -3866,6 +3894,11 @@ class DeepAgent(BaseAgent):
         session: Optional[Session] = None,
     ) -> Dict[str, Any]:
         """Execute DeepAgent in single-round or task-loop mode."""
+        directories, worktree = self._nested_execution_scopes()
+        with directories, worktree:
+            return await self._invoke_with_context(inputs, session)
+
+    async def _invoke_with_context(self, inputs: Any, session: Optional[Session]) -> Dict[str, Any]:
         await self._ensure_initialized()
 
         if self._react_agent is None:
@@ -3946,16 +3979,26 @@ class DeepAgent(BaseAgent):
         stream_modes: Optional[List[StreamMode]] = None,
     ) -> AsyncIterator[Any]:
         """Stream in this task so rails finish only after delivered chunks."""
-        async with aclosing(self._stream_with_context(inputs, session, stream_modes)) as chunks:
-            async for chunk in chunks:
+        directories, worktree = self._nested_execution_scopes()
+        chunks = self._stream_with_context(inputs, session, stream_modes)
+        try:
+            while True:
+                try:
+                    with directories, worktree:
+                        chunk = await anext(chunks)
+                except StopAsyncIteration:
+                    return
                 yield chunk
+        finally:
+            with directories, worktree:
+                await chunks.aclose()
 
     async def _stream_with_context(
         self,
         inputs: Any,
         session: Optional[Session] = None,
         stream_modes: Optional[List[StreamMode]] = None,
-    ) -> AsyncIterator[Any]:
+    ) -> AsyncGenerator[Any, None]:
         """Stream execute DeepAgent in single-round or task-loop mode."""
         await self._ensure_initialized()
         await self._drain_pending_harness_configs()
@@ -4294,6 +4337,13 @@ class DeepAgent(BaseAgent):
         session: Session,
     ) -> RoundOutcome:
         """Execute one interaction work item and optionally propose follow-up work."""
+        directories, worktree = self._nested_execution_scopes()
+        with directories, worktree:
+            return await self._run_one_round_with_context(work, task_id, session)
+
+    async def _run_one_round_with_context(
+        self, work: RoundWorkItem, task_id: str, session: Session,
+    ) -> RoundOutcome:
         # Passive work bypasses invoke()/stream(), so materialize pending rails
         # before its first BEFORE_INVOKE callback, too.
         await self._ensure_initialized()

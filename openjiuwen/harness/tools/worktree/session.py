@@ -9,6 +9,7 @@ calls within the same agent share the same holder and see each other's
 changes.
 """
 
+from contextlib import AbstractContextManager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -29,6 +30,7 @@ class WorktreeSessionState:
 
     session: "WorktreeSession | None" = None
     default_worktree_name: str | None = None
+    inherited_worktree_path: str | None = None
 
 
 _state: ContextVar[WorktreeSessionState | None] = ContextVar(
@@ -43,6 +45,29 @@ def _get_state() -> WorktreeSessionState:
         s = WorktreeSessionState()
         _state.set(s)
     return s
+
+
+class NestedWorktreeSession(AbstractContextManager[None]):
+    """Give the callee its own management session while keeping the caller's execution path available."""
+
+    def __init__(self) -> None:
+        caller = _state.get()
+        session = caller.session if caller is not None else None
+        self._holder = WorktreeSessionState(inherited_worktree_path=session.worktree_path if session else None)
+
+    def __enter__(self) -> None:
+        self._token = _state.set(self._holder)
+
+    def __exit__(self, *exc_info: object) -> None:
+        _state.reset(self._token)
+
+
+def get_worktree_path_for_binding() -> str | None:
+    """The current managed worktree or the execution path offered by the calling agent."""
+    holder = _state.get()
+    if holder is None:
+        return None
+    return holder.session.worktree_path if holder.session is not None else holder.inherited_worktree_path
 
 
 def get_current_session() -> "WorktreeSession | None":

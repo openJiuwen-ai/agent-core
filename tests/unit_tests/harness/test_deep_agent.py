@@ -512,13 +512,15 @@ class _WorkspaceProbe(AgentRail):
         self.team_workspaces.append(cwd.get_team_workspace())
 
 
-def _agent_with_workspace(root: Path) -> tuple[DeepAgent, _WorkspaceProbe]:
+def _agent_with_workspace(
+    root: Path, *, working_dir: Path | None = None, project: Path | None = None,
+) -> tuple[DeepAgent, _WorkspaceProbe]:
     probe = _WorkspaceProbe()
     agent = DeepAgent(AgentCard(name=root.name)).configure(
         DeepAgentConfig(
             workspace=Workspace(root_path=root),
-            cwd=str(root / "work"),
-            project_root=str(root / "project"),
+            cwd=str(working_dir or root / "work"),
+            project_root=str(project or root / "project"),
             auto_create_workspace=False,
             enable_task_loop=False,
             rails=[probe],
@@ -575,6 +577,50 @@ async def test_reused_agent_observes_own_workspace_after_other_agent(tmp_path: P
     await first.invoke("resume first")
 
     assert probe.observed == [(str(root), str(root / "project"), str(root / "work"))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["invoke", "stream"])
+@pytest.mark.parametrize("case", ["shared", "shell_cd", "other_project", "pinned", "outside", "exited", "reconfigured"])
+async def test_nested_agent_worktree(tmp_path: Path, case: str, entry: str) -> None:
+    from openjiuwen.harness.tools.worktree.models import WorktreeSession
+    from openjiuwen.harness.tools.worktree.session import set_current_session
+
+    root = tmp_path.resolve()
+    project = root / "project"
+    worktree = (root if case == "outside" else project) / "worktree"
+    caller, _ = _agent_with_workspace(root / "caller", working_dir=project, project=project)
+    target_project = root / "other" if case == "other_project" else project
+    target_cwd = target_project / "pinned" if case == "pinned" else target_project
+    target, probe = _agent_with_workspace(root / "target", working_dir=target_cwd, project=target_project)
+    await asyncio.create_task(target.ensure_initialized(), context=Context())
+    await caller.ensure_initialized()
+    session = WorktreeSession(original_cwd=str(project), worktree_path=str(worktree), worktree_name="topic")
+    set_current_session(session if case not in {"shell_cd", "exited"} else None)
+    if case != "shell_cd":
+        cwd.set_original_cwd(str(worktree))
+    cwd.set_cwd(str(worktree / "src"))
+    if case == "exited":
+        cwd.set_cwd(str(project))
+        cwd.set_original_cwd(str(project))
+    if case == "reconfigured":
+        caller.configure(replace(caller.deep_config, rails=[]))
+    caller_cwd = cwd.get_cwd()
+    caller_start = cwd.get_original_cwd()
+
+    if entry == "invoke":
+        await target.invoke("run nested")
+    else:
+        async for _ in target.stream("stream nested"):
+            assert cwd.get_workspace() == str(root / "caller")
+            assert cwd.get_cwd() == caller_cwd
+
+    expected_cwd = caller_cwd if case == "shared" else str(target_cwd)
+    assert probe.observed == [(str(root / "target"), str(target_project), expected_cwd)]
+    assert probe.team_workspaces == [str(root / "target" / "team")]
+    assert cwd.get_workspace() == str(root / "caller")
+    assert cwd.get_cwd() == caller_cwd
+    assert cwd.get_original_cwd() == caller_start
 
 
 @pytest.mark.asyncio
@@ -2519,3 +2565,36 @@ def test_hot_reload_model_skips_processors_without_model_fields() -> None:
         # (the fix only updates configs that already have a model)
         assert cfg.model is None
         assert cfg.model_client is None
+
+
+@pytest.mark.asyncio
+async def test_first_turn_initializes_configured_workspace_despite_partial_host_seed(tmp_path: Path) -> None:
+    root = tmp_path.resolve() / "configured"
+    agent, probe = _agent_with_workspace(root)
+
+    async def first_turn() -> None:
+        cwd.set_workspace(str(root / "first-turn-only"))
+        await agent.invoke("first turn")
+
+    await asyncio.create_task(first_turn(), context=Context())
+    await asyncio.create_task(agent.invoke("independent follow-up"), context=Context())
+
+    configured = (str(root), str(root / "project"), str(root / "work"))
+    assert probe.observed == [configured, configured]
+
+
+@pytest.mark.asyncio
+async def test_follow_up_with_cwd_only_host_binding_leaves_optional_workspaces_unset(tmp_path: Path) -> None:
+    root = tmp_path.resolve() / "configured"
+    agent, probe = _agent_with_workspace(root)
+    await agent.ensure_initialized()
+    host_cwd = str(root / "host-runtime")
+
+    async def follow_up() -> None:
+        cwd.init_cwd(host_cwd)
+        await agent.invoke("host runtime")
+
+    await asyncio.create_task(follow_up(), context=Context())
+
+    assert probe.observed == [(None, host_cwd, host_cwd)]
+    assert probe.team_workspaces == [None]

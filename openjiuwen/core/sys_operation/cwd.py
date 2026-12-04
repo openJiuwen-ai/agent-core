@@ -39,8 +39,8 @@ Implementation note -- mutable container pattern:
 """
 
 import os
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -79,11 +79,18 @@ class CwdState:
         )
 
 
+@dataclass(eq=False)
+class _CwdOwner:
+    """Identity of a configuration, including whether it has been replaced."""
+
+    active: bool = True
+
+
 @dataclass
 class _BoundCwdState(CwdState):
     """A complete binding. A host override has no agent configuration owner."""
 
-    owner: object | None = field(default=None, repr=False, compare=False)
+    owner: _CwdOwner | None = field(default=None, repr=False, compare=False)
 
 
 _cwd_state: ContextVar[CwdState | None] = ContextVar("cwd_state", default=None)
@@ -107,9 +114,16 @@ class AgentCwdBinding:
 
     def __init__(self, cwd: str | Path, project_root: str | Path, workspace: str | Path) -> None:
         self._initial = _BoundCwdState.from_paths(cwd, project_root, workspace)
-        self._initial.owner = object()
+        self._owner = _CwdOwner()
+        self._initial.owner = self._owner
 
-    def bind(self, *, reused: bool, inherited_root: str | None) -> None:
+    def invalidate(self) -> None:
+        """Discard the configuration's claim on any previously entered worktree."""
+        self._owner.active = False
+
+    def bind(
+        self, *, reused: bool, inherited_root: str | None, active_worktree: Callable[[], str | None],
+    ) -> None:
         """Give independent tasks their own mutable state; children inherit it."""
         initial = self._initial
         current = _cwd_state.get()
@@ -121,7 +135,7 @@ class AgentCwdBinding:
         elif isinstance(current, _BoundCwdState):
             if current.owner is None or current.owner is initial.owner:
                 return
-            state = replace(initial)
+            state = self._from_other_agent(current, active_worktree)
         else:
             # Individual set_* calls can seed just one layer of an otherwise fresh context.
             state = replace(
@@ -134,11 +148,55 @@ class AgentCwdBinding:
             )
         _cwd_state.set(state)
 
+    def _from_other_agent(
+        self, current: _BoundCwdState, active_worktree: Callable[[], str | None],
+    ) -> _BoundCwdState:
+        initial = self._initial
+        state = replace(initial)
+        if current.owner is None or not current.owner.active or current.project_root != initial.project_root:
+            return state
+        worktree = active_worktree()
+        if not worktree or not initial.cwd or not current.cwd or not current.original_cwd:
+            return state
+        root = Path(worktree).resolve()
+        # Keep the destination's private directories and its configured execution scope.
+        if (
+            Path(current.original_cwd) == root
+            and root.is_relative_to(initial.cwd)
+            and Path(current.cwd).is_relative_to(root)
+        ):
+            state.cwd = current.cwd
+            state.original_cwd = str(root)
+        return state
+
     def capture_initialized_state(self) -> None:
         """Retain initial rail settings, including the team workspace."""
         current = _cwd_state.get()
         if isinstance(current, _BoundCwdState) and current.owner is self._initial.owner:
             self._initial = replace(current)
+
+
+class _NestedAgentCwdScope(AbstractContextManager[None]):
+    """Swap the callee's binding in only while its coroutine is executing."""
+
+    def __init__(self, caller: CwdState) -> None:
+        self._state: CwdState | None = caller
+
+    def __enter__(self) -> None:
+        self._token = _cwd_state.set(self._state)
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._state = _cwd_state.get()
+        _cwd_state.reset(self._token)
+
+
+def nested_agent_cwd_scope(binding: AgentCwdBinding | None) -> AbstractContextManager[None] | None:
+    """Restore a foreign agent after a nested call or between streamed chunks."""
+    current = _cwd_state.get()
+    if isinstance(current, _BoundCwdState) and current.owner is not None:
+        if binding is None or current.owner is not binding._initial.owner:
+            return _NestedAgentCwdScope(current)
+    return None
 
 
 # ---- Layer 3: CWD (high-frequency updates) ---------------------------------
