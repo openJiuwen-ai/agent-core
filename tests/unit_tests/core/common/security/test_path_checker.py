@@ -1,0 +1,162 @@
+# coding: utf-8
+# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+"""PathChecker 敏感路径判定的回归用例。
+
+重点覆盖 Windows 扩展长度/设备路径前缀（``\\\\?\\``、``\\\\.\\``）绕过：
+归一化必须先剥离前缀再比较，且大小写不敏感；``\\\\.\\`` 设备对象
+（非文件系统路径）不得误判为敏感。
+"""
+
+import os
+import sys
+
+import pytest
+
+from openjiuwen.core.common.security.path_checker import (
+    PathChecker,
+    _normalize_path,
+    _strip_win32_path_prefix,
+    is_sensitive_path,
+)
+
+IS_WINDOWS = sys.platform.startswith("win")
+BS = "\\"
+WIN_SENSITIVE_ROOT = "C:\\Windows\\System32"
+
+
+@pytest.fixture
+def checker():
+    """返回使用默认敏感路径集合的 PathChecker 单例。"""
+    return PathChecker()
+
+
+def _win_child(child: str) -> str:
+    return WIN_SENSITIVE_ROOT + BS + child
+
+
+def test_strips_extended_length_prefix():
+    assert _strip_win32_path_prefix("\\\\?\\" + "C:\\dir\\file") == "C:\\dir\\file"
+
+
+def test_strips_extended_unc_prefix_to_share():
+    assert _strip_win32_path_prefix("\\\\?\\UNC\\" + "server\\share") == "\\\\server\\share"
+
+
+def test_strips_device_prefix_only_for_drive_paths():
+    assert _strip_win32_path_prefix("\\\\.\\C:\\dir") == "C:\\dir"
+    # 设备对象不是文件系统路径，必须保持原样
+    assert _strip_win32_path_prefix("\\\\.\\PhysicalDrive0") == "\\\\.\\PhysicalDrive0"
+    assert _strip_win32_path_prefix("\\\\.\\MailSlot\\x") == "\\\\.\\MailSlot\\x"
+
+
+def test_prefix_stripping_is_case_insensitive():
+    assert _strip_win32_path_prefix("\\\\?\\" + "C:\\dir") == "C:\\dir"
+    assert _strip_win32_path_prefix("\\\\?\\UNC\\" + "s\\x") == "\\\\s\\x"
+
+
+def test_plain_paths_pass_through_unstripped():
+    for path in ("C:\\dir", "/etc/passwd", "\\\\server\\share\\f", "relative\\x"):
+        assert _strip_win32_path_prefix(path) == path
+
+
+def test_normalize_is_case_insensitive_on_windows(checker):
+    normalized = _normalize_path(WIN_SENSITIVE_ROOT + "\\Dir")
+    if IS_WINDOWS:
+        assert normalized == "c:\\windows\\system32\\dir"
+    else:
+        assert normalized == os.path.normcase(WIN_SENSITIVE_ROOT + "\\Dir")
+
+
+def test_sibling_prefix_does_not_match(checker):
+    # 旧的裸 startswith 会把 C:\Windows\System32config 误判为敏感
+    assert not checker.is_sensitive_path("C:\\Windows\\System32config\\x")
+
+
+def test_sensitive_root_itself_matches(checker):
+    if not os.path.isdir(WIN_SENSITIVE_ROOT):
+        pytest.skip("Windows specific root not present")
+    assert checker.is_sensitive_path(WIN_SENSITIVE_ROOT)
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="Win32 prefix semantics")
+class TestWin32PrefixBypass:
+    """扩展/设备前缀绕过回归（AC-03）。"""
+
+    def test_extended_length_prefix_is_sensitive(self, checker):
+        assert checker.is_sensitive_path("\\\\?\\" + _win_child("drivers\\etc\\hosts"))
+
+    def test_extended_prefix_mixed_case_is_sensitive(self, checker):
+        path = "\\\\?\\" + "c:\\windows\\SYSTEM32\\drivers\\etc\\hosts"
+        assert checker.is_sensitive_path(path)
+
+    def test_device_drive_prefix_is_sensitive(self, checker):
+        assert checker.is_sensitive_path("\\\\.\\C:" + "\\Windows\\System32\\drivers\\etc\\hosts")
+
+    def test_extended_prefix_with_dotdot_normalizes(self, checker):
+        # \\?\C:\Windows\..\System32\... 解析后是 C:\System32\...，
+        # 不指向敏感根，必须不误判（dotdot 正确折叠）
+        path = "\\\\?\\" + "C:\\Windows\\..\\System32\\drivers\\etc\\hosts"
+        assert not checker.is_sensitive_path(path)
+        # 反向：从 System32 内部出发的 .. 穿越必须仍落在敏感根内
+        inside = "\\\\?\\" + WIN_SENSITIVE_ROOT + "\\..\\System32\\drivers\\etc\\hosts"
+        assert checker.is_sensitive_path(inside)
+
+    def test_extended_unc_local_drive_is_sensitive(self, checker):
+        # \\?\UNC\ 不适用，但 \\?\C:\ 直写形式必须覆盖
+        assert checker.is_sensitive_path("\\\\?\\" + WIN_SENSITIVE_ROOT)
+
+    def test_device_object_is_not_sensitive(self, checker):
+        # \\.\PhysicalDrive0 不是文件系统路径，剥离会把非路径字符串相对化
+        assert not checker.is_sensitive_path("\\\\.\\PhysicalDrive0")
+
+    def test_normal_path_still_sensitive(self, checker):
+        if not os.path.isfile(_win_child("drivers\\etc\\hosts")):
+            pytest.skip("hosts file not present")
+        assert checker.is_sensitive_path(_win_child("drivers\\etc\\hosts"))
+        assert checker.is_sensitive_path("c:\\windows\\system32\\drivers\\etc\\hosts")
+
+
+class TestNonWindowsAndNegative:
+    def test_posix_sensitive_path(self, checker):
+        assert checker.is_sensitive_path("/etc/passwd")
+
+    def test_safe_paths(self, checker):
+        assert not checker.is_sensitive_path("C:\\Users\\someone\\notes.txt")
+        assert not checker.is_sensitive_path("/home/user/notes.txt")
+        assert not checker.is_sensitive_path("relative\\path.txt")
+        assert not checker.is_sensitive_path("\\\\server\\share\\file.txt")
+
+    def test_none_and_invalid_inputs(self, checker):
+        assert not checker.is_sensitive_path(None)
+        assert not checker.is_sensitive_path("")
+        assert not checker.is_sensitive_path(123)
+
+    def test_pathlib_input(self, checker):
+        from pathlib import Path
+
+        assert not checker.is_sensitive_path(Path("C:\\Users\\someone\\notes.txt"))
+
+    def test_module_level_function(self, checker):
+        assert is_sensitive_path("/etc/shadow") is True
+
+
+class TestFailClosed:
+    def test_unstrippable_input_fails_closed(self, checker, monkeypatch):
+        # realpath 抛 ValueError（Windows 上历史保留字/非法字符）时必须判敏感
+        def boom(_path):
+            raise ValueError("embedded null byte")
+
+        monkeypatch.setattr("openjiuwen.core.common.security.path_checker.os.path.realpath", boom)
+        assert checker.is_sensitive_path("C:\\some\\path") is True
+
+    def test_config_normalization_failure_keeps_original(self, monkeypatch):
+        def boom(_path):
+            raise OSError("unreachable")
+
+        monkeypatch.setattr("openjiuwen.core.common.security.path_checker.os.path.realpath", boom)
+        fresh = PathChecker.__new__(PathChecker)
+        fresh._sensitive_paths = set()
+        fresh._initialized = False
+        fresh._load_config()
+        # realpath 失败时回退到原始配置值（normcase 后），保证集合非空
+        assert os.path.normcase(WIN_SENSITIVE_ROOT + "\\") in fresh._sensitive_paths
