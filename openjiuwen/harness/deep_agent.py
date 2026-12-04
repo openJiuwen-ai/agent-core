@@ -89,6 +89,7 @@ from openjiuwen.core.single_agent.rail.base import (
     log_rail_init_breakdown,
 )
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+from openjiuwen.core.sys_operation.cwd import AgentCwdBinding
 from openjiuwen.harness.goal.manager import GoalManager
 from openjiuwen.harness.goal.schema import GoalRecord, GoalStatus
 from openjiuwen.harness.image_modality_probe import (
@@ -360,6 +361,7 @@ class DeepAgent(BaseAgent):
         self._loop_session: Optional[Session] = None
         self._task_completion_rail: Optional[TaskCompletionRail] = None
         self._initialized = False
+        self._cwd_binding: AgentCwdBinding | None = None
         self.system_prompt_builder: Optional[SystemPromptBuilder] = None
         self._invoke_active: bool = False
         self._stream_process_task: Optional[asyncio.Task] = None
@@ -486,6 +488,7 @@ class DeepAgent(BaseAgent):
             self._defer_event_tool_registration = False
 
         self._initialized = False
+        self._cwd_binding = None
         return self
 
     @staticmethod
@@ -1727,31 +1730,21 @@ class DeepAgent(BaseAgent):
         )
         schedule_image_support_probe(config.model)
 
-    def _apply_inherited_artifact_cwd(self) -> None:
-        """Set cwd from ``_inherited_artifact_root`` for a reused subagent.
-
-        No-op on the main agent (field is unset), so host-seeded runtime cwd
-        is not overwritten on every invoke.
-        """
-        if not self._inherited_artifact_root:
+    def _bind_execution_cwd(self) -> None:
+        """Bind this task before any rail or tool observes its directories."""
+        config = self._deep_config
+        if config is None or not (config.workspace or config.cwd):
             return
-        if not (self._deep_config and self._deep_config.workspace):
-            return
-        from openjiuwen.core.sys_operation.cwd import init_cwd
-
-        init_root = self._deep_config.workspace.root_path or os.getcwd()
-        init_cwd(
-            self._inherited_artifact_root,
-            project_root=self._inherited_artifact_root,
-            workspace=init_root,
-        )
+        if self._cwd_binding is None:
+            workspace_root = (config.workspace.root_path if config.workspace else None) or os.getcwd()
+            cwd = config.cwd or workspace_root
+            self._cwd_binding = AgentCwdBinding(cwd, config.project_root or cwd, workspace_root)
+        self._cwd_binding.bind(reused=self._initialized, inherited_root=self._inherited_artifact_root)
 
     async def _ensure_initialized(self) -> None:
         """Perform lazy async initialization."""
+        self._bind_execution_cwd()
         if self._initialized:
-            # Reused subagent instances skip full init; still refresh cwd so
-            # create_subagent does not have to mutate the parent's ContextVar.
-            self._apply_inherited_artifact_cwd()
             await self._register_online_training_rail_from_env_if_needed()
             return
 
@@ -1762,30 +1755,6 @@ class DeepAgent(BaseAgent):
             )
 
         self._queue_online_training_rail_from_env()
-
-        # Initialize ContextVar CWD in the current asyncio Task context.
-        # Each agent sets its own CWD unconditionally — ContextVar copies
-        # are per-Task, so this won't affect the parent agent.
-        if self._deep_config and (self._deep_config.workspace or self._deep_config.cwd):
-            from openjiuwen.core.sys_operation.cwd import init_cwd
-
-            workspace = self._deep_config.workspace
-            workspace_root = (workspace.root_path if workspace else None) or os.getcwd()
-            if self._inherited_artifact_root:
-                init_cwd(
-                    self._inherited_artifact_root,
-                    project_root=self._inherited_artifact_root,
-                    workspace=workspace_root,
-                )
-            else:
-                # cwd and workspace are separate layers: the workspace holds
-                # this agent's artifacts, cwd is where shell runs and relative
-                # paths resolve. They coincide unless the host says otherwise
-                # (team members run in the project dir / their worktree while
-                # keeping a private workspace).
-                cwd_root = self._deep_config.cwd or workspace_root
-                project_root = self._deep_config.project_root or cwd_root
-                init_cwd(cwd_root, project_root=project_root, workspace=workspace_root)
 
         await self._register_pending_mcps()
 
@@ -1878,6 +1847,8 @@ class DeepAgent(BaseAgent):
         log_rail_init_breakdown(rail_init_timings)
         self._pending_rails.clear()
         self._sync_prompt_builder_references()
+        if self._cwd_binding is not None:
+            self._cwd_binding.capture_initialized_state()
         self._initialized = True
 
     async def _register_online_training_rail_from_env_if_needed(self) -> None:
