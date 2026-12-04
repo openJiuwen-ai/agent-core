@@ -3,7 +3,6 @@ id: F_20261203_2023_external-leader-native-fork
 title: 外部 Leader 下从原生队友 fork
 type: F
 author: alan_cheng
-author_email: chengshuo5@huawei.com
 modules: [agent_teams]
 files:
   - openjiuwen/agent_teams/schema/blueprint.py

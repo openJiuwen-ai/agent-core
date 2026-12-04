@@ -3,7 +3,6 @@ id: B_20261203_2052_claude-split-assistant-duplicate-output
 title: Claude Code 把一条消息拆成多条 AssistantMessage 时整段文本重复输出
 type: B
 author: alan_cheng
-author_email: chengshuo5@huawei.com
 modules:
   - openjiuwen/harness_providers
 files:

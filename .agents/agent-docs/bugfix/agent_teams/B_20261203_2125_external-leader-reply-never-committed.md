@@ -3,7 +3,6 @@ id: B_20261203_2125_external-leader-reply-never-committed
 title: 外部 Leader 的回复没有收尾 answer，宿主不提交最后一段回复
 type: B
 author: alan_cheng
-author_email: chengshuo5@huawei.com
 modules:
   - openjiuwen/harness_providers
   - openjiuwen/agent_teams
