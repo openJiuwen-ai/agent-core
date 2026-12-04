@@ -1277,11 +1277,16 @@ class AgentConfigurator:
             enable_hitt=spec.enable_hitt,
             enable_bridge=spec.enable_bridge,
             dispatch_mode=spec.dispatch_mode,
-            enable_task_verification=spec.enable_task_verification,
+            # A member follows the team's settled value (``team_info``); the
+            # leader settles it itself in ``build_team``, from the spec ceiling.
+            enable_task_verification=(
+                spec.enable_task_verification if is_leader else ctx.task_verification(spec.enable_task_verification)
+            ),
             enable_message_delivery_modes=spec.enable_message_delivery_modes,
             enable_member_messaging=spec.enable_member_messaging,
             max_subtask_depth=spec.max_subtask_depth,
             enable_fork=spec.enable_fork,
+            leader_forkable=spec.leader.cli_agent is None,
             enable_member_goal=spec.member_goal is not None,
             evolution_enabled=spec.evolution_enabled,
             member_workspace_prefix=spec.member_workspace_prefix,

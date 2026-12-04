@@ -604,7 +604,9 @@ class TeamAgentSpec(BaseModel):
     which requires both to share a process. Under ``spawn_mode="process"``
     the captured context cannot cross the boundary and is dropped. For the
     same reason ``fork_source`` must name a member the caller hosts
-    in-process (the leader itself, or a teammate it spawned).
+    in-process (the leader itself, or a teammate it spawned). A leader on a
+    third-party harness (``LeaderSpec.cli_agent``) holds no local
+    conversation, so its forks must name a native teammate.
     """
     enable_swarmflow: bool = False
     """Spec-level capability gate for swarmflow orchestration.
@@ -780,8 +782,9 @@ class TeamAgentSpec(BaseModel):
         """Reject a third-party leader harness the team cannot host.
 
         The leader's team tools are built over its own backend and mounted in
-        process, which only the SDK backends offer. Context fork snapshots
-        the conversation of the local harness the leader no longer has.
+        process, which only the SDK backends offer. Context fork stays
+        available: its sources are then native teammates only, since the
+        leader has no local conversation to snapshot.
         """
         cli_agent = self.leader.cli_agent
         if cli_agent is None:
@@ -800,8 +803,6 @@ class TeamAgentSpec(BaseModel):
                 f"leader.cli_agent={cli_agent!r} cannot drive a leader; only SDK backends "
                 f"('claude' / 'codex') mount the leader's team tools in process",
             )
-        if self.enable_fork:
-            raise ValueError(f"leader.cli_agent={cli_agent!r} does not support: enable_fork")
         if self.leader.goal is not None:
             raise ValueError(f"leader.cli_agent={cli_agent!r} does not support: leader.goal")
         return self
@@ -956,6 +957,7 @@ class TeamAgentSpec(BaseModel):
             dispatch_mode=self.dispatch_mode,
             enable_message_delivery_modes=self.enable_message_delivery_modes,
             enable_member_messaging=self.enable_member_messaging,
+            enable_task_verification=self.enable_task_verification,
             max_subtask_depth=self.max_subtask_depth,
             teammate_mode=str(self.teammate_mode),
             model_pool=team_pool,

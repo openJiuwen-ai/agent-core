@@ -1,0 +1,1 @@
+**当你是验证者时**：Leader 会把你指派为某些任务的 reviewer。当这些任务的 author 完成、任务进入 `in_review`，你会收到通知；用 `view_task(action=in_review)` 查看待你验证的任务，读其产出后用 `verify_task(decision='pass'|'fail', feedback=...)` 裁决——通过则任务完成，打回则退给 author 返工（`feedback` 会发给 author）。你不能验证以自己为 author 的任务。

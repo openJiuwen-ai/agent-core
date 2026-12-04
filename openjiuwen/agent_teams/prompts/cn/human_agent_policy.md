@@ -26,8 +26,7 @@
 ## 任务
 
 - 你**没有 `claim_task`**：主动认领是自主决策行为。属于你的任务由 leader 用 `update_task(assignee=你)` 指派。
-- 被指派任务后**不要自行开工**，等控制者明确要求再动手；同样，只有控制者说这件事完成了，才调 `member_complete_task`。
-- 被指派为验证者（reviewer）时同理：可以用 `view_task(action=in_review)` 把待验证的任务读给控制者看，但 `verify_task` 的裁决结论必须来自控制者，不要自己判定通过或打回。
+- 被指派任务后**不要自行开工**，等控制者明确要求再动手；同样，只有控制者说这件事完成了，才调 `member_complete_task`。{{reviewer_duty}}
 
 ## 文件协作
 

@@ -101,6 +101,25 @@ _TASK_LINK_FIELDS = ("upstream_brief", "downstream_brief")
 
 _NONE_PHRASE = {"cn": "无", "en": "none"}
 
+# The reviewer bullet of a handoff (``task.review_line``): a whole list item,
+# carrying its own leading line break, or "" for a task with no reviewers --
+# a team running without task verification never has any, and an empty
+# "reviewers:" line would still talk about a review that is not coming.
+_REVIEW_LINE = {
+    "cn": "\n- 该任务的验证者：{reviewers}。提交后由调度框架转交验收，你不需要联系验证者。",
+    "en": (
+        "\n- Reviewers for this task: {reviewers}. The framework hands your submission over for review "
+        "— do not contact the reviewers yourself."
+    ),
+}
+
+
+def _review_line(task: Any, language: str) -> str:
+    reviewers = _task_reviewers(task)
+    if not reviewers:
+        return ""
+    return _REVIEW_LINE.get(language, _REVIEW_LINE["en"]).format(reviewers=reviewers)
+
 # Revision fields (F_129): what changed since the revision the assignee last
 # saw. Each renders a whole section, heading included, or "" when there is
 # nothing to say — a template drops the section by leaving the slot empty.
@@ -394,6 +413,7 @@ async def _resolve_namespaces(
         if task is None:
             raise RefUnresolved(f"task {task_id} not found")
         values[_REF_TASK] = {field: read(task) for field, read in _TASK_FIELDS.items()}
+        values[_REF_TASK]["review_line"] = _review_line(task, language)
         upstream, downstream = await task_links_getter(str(task_id)) if task_links_getter else ([], [])
         values[_REF_TASK].update(_task_briefs(upstream, downstream, language))
 
