@@ -72,6 +72,7 @@ class CheckpointerFactory:
 
     @classmethod
     async def create(cls, checkpointer_conf: CheckpointerConfig) -> Checkpointer:
+        import openjiuwen.core.session.checkpointer.jsonl as _jsonl  # noqa: F401
         import openjiuwen.core.session.checkpointer.persistence as _  # noqa: F401
         provider = cls._registry.get(checkpointer_conf.type)
         if provider is None:
