@@ -167,6 +167,77 @@ config = CheckpointerConfig(
 checkpointer = await CheckpointerFactory.create(config)
 ```
 
+### 4. JsonlCheckpointer（JSONL 事件日志检查点）
+
+基于 JSONL 事件溯源日志的检查点实现，按会话维度独立落盘为 `<root>/<session_id>.jsonl`：写入时以只追加方式记录带 CRC32 校验的语义增量事件，恢复时自动截断受损尾帧并按序重放重建执行状态。
+
+**特点**：
+
+- **Session 级独立物理文件隔离**：与默认 SQLite（同一域内所有会话共用单一 `checkpoint.db`，依赖 key 前缀逻辑区分）以及共享 Redis（多会话/多租户共享同一物理实例与 keyspace，依赖 key 前缀逻辑分区）不同，`JsonlCheckpointer` 为每个会话维护独立物理文件 `<root>/<session_id>.jsonl` 与独立锁文件 `<root>/<session_id>.lock`，天然消除云盘 / NFS / K8s PVC 场景下的跨会话字节锁争用与 `sqlite3.OperationalError: disk I/O error`；多租户场景可通过部署侧为各租户配置不同 `root` 目录实现物理级隔离
+- **双阈值自动分段与段首 `op="snapshot"` 基线**：当本段自 `op="snapshot"` 之后的净增量字节数达到 `max_segment_bytes`（默认 `1048576` = 1 MiB）或事件条数达到 `max_segment_events`（默认 `1000` 条）时，自动将旧段归档为 `<session_id>.YYYYMMDD_HHMMSS.jsonl`（同秒冲突顺延 `_1`/`_2`），并在新活跃段首行写入全实体基线快照事件（`op="snapshot"`），恢复只需读取最新有效分段即可还原完整状态
+- **JSON-first 与坏尾自动截断修复**：常规上下文与状态以明文 JSON 落盘，不可直接 JSON 化的叶子对象（如 `InteractiveInput`、`ToolInterruptionState`、`GraphState` 异常等）自动类型化安全回退编解码；崩溃重启时按 `\n` 行边界与 CRC32 校验自动 `os.truncate` 至上一合法帧末尾
+- **跨平台单写者保护与空闲句柄池**：通过 `<root>/<session_id>.lock` 实现跨平台非阻塞排他锁（POSIX `fcntl.flock` / Windows `msvcrt.locking`），同一 `session_id` 在已打开持锁期间再次打开会被直接拒绝；内置 LRU / 空闲超时句柄回收（仅释放文件描述符与锁，不删除磁盘数据）
+- **内置自动注册**：通过 `CheckpointerFactory.create()` 或 `Runner.start()` 自动加载注册 `type="jsonl"`，无需手工导入 Provider
+
+**配置示例**：
+
+```python
+from openjiuwen.core.session.checkpointer import (
+    CheckpointerFactory,
+    CheckpointerConfig,
+)
+
+# 基础配置（使用默认 1 MiB / 1000 条双阈值与 fsync=True）
+config = CheckpointerConfig(
+    type="jsonl",
+    conf={
+        "root": ".checkpoint",
+    },
+)
+checkpointer = await CheckpointerFactory.create(config)
+
+# 完整配置
+config = CheckpointerConfig(
+    type="jsonl",
+    conf={
+        "root": ".checkpoint",
+        "max_segment_bytes": 1048576,    # 1 MiB（按本段 snapshot 后净增量计）
+        "max_segment_events": 1000,      # 1000 条（与字节阈值取 OR 触发）
+        "fsync": True,                   # 同步刷盘
+        "max_open_handles": 128,         # 句柄池容量上限
+        "idle_timeout_seconds": 300.0,   # 空闲超时（<=0 或 None 禁用定时驱逐）
+    },
+)
+checkpointer = await CheckpointerFactory.create(config)
+```
+
+**可选产品侧 YAML 配置片段**（如在 JiuwenSwarm 中配置）：
+
+```yaml
+checkpointer:
+  type: jsonl
+  conf:
+    root: ".checkpoint/"          # 也可通过环境变量 CHECKPOINT_JSONL_ROOT 覆盖
+    max_segment_bytes: 1048576    # 1 MiB（按本段 snapshot 后净增量计）
+    max_segment_events: 1000      # 1000 条（与字节阈值取 OR 触发）
+    fsync: true
+    max_open_handles: 128
+    idle_timeout_seconds: 300.0
+```
+
+**配置参数说明**（`conf` 实行严格白名单校验，传入未知键会抛出 `ValueError`）：
+
+| 参数 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `root` | `str \| Path` | 必填 | JSONL 检查点存储根目录（不得指向已有普通文件） |
+| `max_segment_bytes` | `int` | `1048576`（1 MiB） | 单段滚动净增量字节阈值（正整数，按本段 `op="snapshot"` 后净增量计） |
+| `max_segment_events` | `int` | `1000` | 单段滚动事件条数阈值（正整数，与 `max_segment_bytes` 取 OR 触发） |
+| `fsync` | `bool` | `True` | 是否在每次落盘后执行 `flush + os.fsync` |
+| `max_open_handles` | `int` | `128` | 进程内同时保持打开的会话句柄池上限（正整数，超限按 LRU 淘汰空闲句柄） |
+| `idle_timeout_seconds` | `float \| None` | `300.0` | 会话句柄空闲回收超时（秒）；设为 `<= 0` 或 `None` 时禁用定时驱逐 |
+
+> **运行约束**：`JsonlCheckpointer` 提供单写者保护（防止同一会话被意外重复打开），**不支持多进程同时向同一 `session_id` 并发写入**。进程优雅退出时可调用 `await checkpointer.close()` 主动释放所有文件描述符与 `.lock` 锁。
+
 ## 检查点生命周期
 
 ### Agent 检查点生命周期
@@ -237,7 +308,7 @@ runner_config = RunnerConfig()
 
 # 配置检查点
 runner_config.checkpointer_config = CheckpointerConfig(
-    type="in_memory",  # 或 "persistence"、"redis"
+    type="in_memory",  # 或 "persistence"、"jsonl"、"redis"
     conf={}
 )
 
@@ -369,6 +440,31 @@ Runner.set_config(runner_config)
 await Runner.start()
 ```
 
+#### 使用 JSONL 事件日志检查点
+
+适用于云盘 / NFS / K8s PVC 部署或需要 session 级物理文件隔离的场景：
+
+```python
+from openjiuwen.core.runner import Runner
+from openjiuwen.core.runner.runner_config import RunnerConfig
+from openjiuwen.core.session.checkpointer import CheckpointerConfig
+
+runner_config = RunnerConfig()
+runner_config.checkpointer_config = CheckpointerConfig(
+    type="jsonl",
+    conf={
+        "root": ".checkpoint",
+        "max_segment_bytes": 1048576,  # 默认 1 MiB（按本段 snapshot 后净增量计）
+        "max_segment_events": 1000,    # 默认 1000 条
+        "fsync": True,
+        "max_open_handles": 128,
+        "idle_timeout_seconds": 300.0,
+    },
+)
+Runner.set_config(runner_config)
+await Runner.start()
+```
+
 #### Runner 初始化流程
 
 Runner 在启动时会执行以下步骤：
@@ -473,7 +569,7 @@ workflow = Workflow()
 
 #### 使用内置 Checkpointer（自动注册）
 
-`in_memory` 和 `persistence` 类型的 provider 会在导入 `openjiuwen.core.session.checkpointer` 时自动注册：
+`in_memory`、`persistence` 和 `jsonl` 类型的 provider 会在调用 `CheckpointerFactory.create()` 或导入对应模块时自动注册：
 
 ```python
 from openjiuwen.core.session.checkpointer import (
@@ -495,6 +591,14 @@ CheckpointerFactory.set_default_checkpointer(checkpointer)
 config = CheckpointerConfig(
     type="persistence",
     conf={"db_type": "sqlite", "db_path": "checkpoint.db"}
+)
+checkpointer = await CheckpointerFactory.create(config)
+CheckpointerFactory.set_default_checkpointer(checkpointer)
+
+# 使用 JSONL 事件日志检查点（自动注册）
+config = CheckpointerConfig(
+    type="jsonl",
+    conf={"root": ".checkpoint"}
 )
 checkpointer = await CheckpointerFactory.create(config)
 CheckpointerFactory.set_default_checkpointer(checkpointer)
@@ -524,7 +628,7 @@ CheckpointerFactory.set_default_checkpointer(checkpointer)
 
 **Provider 注册机制说明**：
 
-- **内置 Provider**（`in_memory`、`persistence`）：在导入 `openjiuwen.core.session.checkpointer` 时自动注册，无需额外操作
+- **内置 Provider**（`in_memory`、`persistence`、`jsonl`）：在调用 `CheckpointerFactory.create()` 时自动注册，无需额外手工导入
 - **扩展 Provider**（`redis`）：需要显式导入相应的模块才能注册
   - 导入方式：`from openjiuwen.extensions.checkpointer.redis import checkpointer`
   - 导入时装饰器 `@CheckpointerFactory.register("redis")` 会执行，完成注册
@@ -589,9 +693,10 @@ Agent 也支持中断恢复机制：
 
 ### 1. 选择合适的检查点类型
 
-- **开发/测试环境**：使用 `InMemoryCheckpointer`，简单快速
-- **单机生产环境**：使用 `PersistenceCheckpointer` 配合 SQLite 或 Shelve
-- **分布式生产环境**：使用 `RedisCheckpointer`，支持集群模式
+- **开发/测试环境**：使用 `InMemoryCheckpointer`，简单快速，进程退出即清理
+- **单机本地磁盘生产环境**：使用 `PersistenceCheckpointer` 配合 SQLite 或 Shelve（同一域内所有会话共用单一 `checkpoint.db`，通过 key 前缀逻辑区分）
+- **云盘 / NFS / K8s PVC 或需 session 级物理隔离环境**：优先使用 `JsonlCheckpointer`。每个会话独立落盘为 `<root>/<session_id>.jsonl`，无单库并发字节锁争用与 `disk I/O error` 风险，且支持双阈值自动分段（`op="snapshot"` 段首基线）与坏尾截断自愈；适合单写者会话场景（不支持多进程同时并发写入同一 `session_id`）
+- **多节点分布式共享生产环境**：使用 `RedisCheckpointer`，支持集群模式与 TTL 过期管理（共享 Redis 实例依赖 key 前缀做逻辑分区）
 
 ### 2. 配置 TTL（仅 Redis）
 
