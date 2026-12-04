@@ -1616,10 +1616,10 @@ class AnthropicModelClient(BaseModelClient):
                 )
             if self._is_tool_input_json_delta(dtype, idx, tool_use_acc):
                 partial = getattr(delta, "partial_json", "") or ""
-                first = not tool_use_acc[idx]["args_str"]
-                tool_use_acc[idx]["args_str"] += partial
                 if not partial:
                     return None
+                first = not tool_use_acc[idx]["args_str"]
+                tool_use_acc[idx]["args_str"] += partial
                 return AssistantMessageChunk(
                     content="",
                     reasoning_content=None,
@@ -1630,7 +1630,6 @@ class AnthropicModelClient(BaseModelClient):
                         index=idx,
                         arguments=partial,
                     )],
-                    metadata=_stream_blocks_metadata(tool_use_acc),
                     usage_metadata=None,
                     finish_reason="null",
                 )
@@ -1647,19 +1646,31 @@ class AnthropicModelClient(BaseModelClient):
                     metadata=_stream_blocks_metadata(tool_use_acc),
                     finish_reason="null",
                 )
-            # Argument deltas were already streamed from ``input_json_delta``;
-            # only parse the full arguments here so later blocks keep the
-            # metadata (thinking signature replay) and the accumulator is
-            # complete for callers that inspect it.
-            args_str = block.get("args_str") or "{}"
-            try:
-                block["input"] = json.loads(args_str)
-            except (TypeError, ValueError):
-                block["input"] = {"_raw_arguments": args_str}
+            streamed_args = block.get("args_str") or ""
+            if streamed_args:
+                try:
+                    block["input"] = json.loads(streamed_args)
+                except (TypeError, ValueError):
+                    block["input"] = {"_raw_arguments": streamed_args}
+                tool_calls = None
+            else:
+                # Zero-argument or start-populated tool calls emit no input_json_delta;
+                # emit the complete ToolCall on stop so accumulation keeps the call.
+                initial_input = block.get("input")
+                args_str = json.dumps(initial_input, ensure_ascii=False) if initial_input else "{}"
+                if not isinstance(initial_input, dict):
+                    block["input"] = {}
+                tool_calls = [ToolCall(
+                    id=block["id"],
+                    type="function",
+                    name=block["name"],
+                    arguments=args_str,
+                    index=idx,
+                )]
             return AssistantMessageChunk(
                 content="",
                 reasoning_content=None,
-                tool_calls=None,
+                tool_calls=tool_calls,
                 metadata=_stream_blocks_metadata(tool_use_acc),
                 usage_metadata=None,
                 finish_reason="null",
