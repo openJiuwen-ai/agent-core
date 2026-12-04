@@ -3,7 +3,6 @@ id: B_20261203_2116_external-leader-start-refresh-splits-turn
 title: 外部 Leader 启动时单独公告团队上下文，把一次请求拆成两轮
 type: B
 author: alan_cheng
-author_email: chengshuo5@huawei.com
 modules:
   - openjiuwen/agent_teams
 files:

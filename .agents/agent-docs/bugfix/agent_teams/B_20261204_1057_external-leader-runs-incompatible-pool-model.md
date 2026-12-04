@@ -3,7 +3,6 @@ id: B_20261204_1057_external-leader-runs-incompatible-pool-model
 title: 三方 harness Leader 拿到协议不兼容的池模型，CLI 报模型不存在
 type: B
 author: alan_cheng
-author_email: chengshuo5@huawei.com
 modules:
   - openjiuwen/agent_teams
 files:

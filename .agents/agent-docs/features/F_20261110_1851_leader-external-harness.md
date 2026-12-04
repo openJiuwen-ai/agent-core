@@ -3,7 +3,6 @@ id: F_20261110_1851_leader-external-harness
 title: Leader 三方 Harness 插拔实施与决策归档
 type: F
 author: alan_cheng
-author_email: chengshuo5@huawei.com
 modules: [agent_teams]
 files:
   - openjiuwen/agent_teams/spawn/external_leader.py

@@ -3,7 +3,6 @@ id: B_20261204_0954_verification-off-leader-still-told-about-reviewers
 title: 任务验证关闭后，Leader 与成员的准则和工具描述仍大段讲验证者
 type: B
 author: alan_cheng
-author_email: chengshuo5@huawei.com
 modules:
   - openjiuwen/agent_teams
 files:

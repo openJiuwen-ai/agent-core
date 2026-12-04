@@ -3,7 +3,6 @@ id: B_20261203_2101_external-runtime-drops-input-with-run-context
 title: 带 RunContext 的用户输入投给三方 harness 成员时被静默丢弃
 type: B
 author: alan_cheng
-author_email: chengshuo5@huawei.com
 modules:
   - openjiuwen/agent_teams
 files:
