@@ -46,6 +46,7 @@ from openjiuwen.agent_teams.schema.events import (
     ToolApprovalResultEvent,
 )
 from openjiuwen.agent_teams.schema.status import (
+    MEMBER_DEPARTED_STATUSES,
     MEMBER_SETTLED_STATUSES,
     ExecutionStatus,
     MemberMode,
@@ -638,7 +639,6 @@ class TeamBackend:
         from openjiuwen.agent_teams.context import reset_session_id, set_session_id
         from openjiuwen.agent_teams.group_chat.handler import group_metadata
         from openjiuwen.agent_teams.schema.conversation import GroupNotificationResult
-        from openjiuwen.agent_teams.schema.status import MEMBER_DEPARTED_STATUSES
 
         if self.conversation_mode != "group_chat":
             raise ValueError("Group notifications require a group chat runtime")
@@ -978,7 +978,24 @@ class TeamBackend:
         """
         existing = await self.db.member.get_member(member_name, self.team_name)
         if existing is not None:
-            return MemberOpResult.fail(f"Member {member_name} already exists in team {self.team_name}")
+            # A departed member (SHUTDOWN / SHUTDOWN_REQUESTED) is permanently
+            # retired but its DB row is kept for history. Clear it so the same
+            # name can be re-created cleanly (issue #2504). This is "delete +
+            # re-create", not "revive" (B_10 forbids flipping SHUTDOWN back to
+            # UNSTARTED). The actual delete runs only after all validations
+            # pass — see the ``create_member`` call below — so a bad isolation
+            # argument or a missing team never costs the history row.
+            #
+            # Only the terminal SHUTDOWN state is eligible for same-name
+            # re-creation; SHUTDOWN_REQUESTED is *not* — the member's runtime
+            # may still be alive and its finalize_member would read the new
+            # UNSTARTED row and flip it to READY, stranding the respawn
+            # (PR #4156 review).
+            if MemberStatus(existing.status) is not MemberStatus.SHUTDOWN:
+                return MemberOpResult.fail(f"Member {member_name} already exists in team {self.team_name}")
+            stale_row_needs_clearing = True
+        else:
+            stale_row_needs_clearing = False
         if isolation is not None and isolation != "worktree":
             return MemberOpResult.fail("Invalid isolation: expected 'worktree' or None")
         if isolation == "worktree":
@@ -1047,6 +1064,19 @@ class TeamBackend:
             if resolved_prompt is not None:
                 prompt_to_write = resolved_prompt
 
+        # All validations passed and the workspace is primed — now it is safe
+        # to clear the departed row. The delete + create is not one transaction,
+        # so a create_member failure leaves the history row already gone; report
+        # that explicitly rather than hiding it behind a generic "rejected"
+        # message. The return value is checked so a concurrent respawn that
+        # already deleted the row surfaces here instead of failing at
+        # create_member with a misleading "duplicate" error.
+        if stale_row_needs_clearing:
+            if not await self.delete_member(member_name):
+                return MemberOpResult.fail(
+                    f"Member {member_name} departed row vanished while re-spawning; retry"
+                )
+
         success = await self.db.member.create_member(
             member_name=member_name,
             team_name=self.team_name,
@@ -1061,6 +1091,11 @@ class TeamBackend:
             options=options,
         )
         if not success:
+            if stale_row_needs_clearing:
+                return MemberOpResult.fail(
+                    f"Database rejected create_member for {member_name} in team {self.team_name}; "
+                    f"the prior departed row was already cleared, retry the spawn"
+                )
             return MemberOpResult.fail(f"Database rejected create_member for {member_name} in team {self.team_name}")
 
         team_logger.info(f"Member {member_name} created successfully")
@@ -3002,7 +3037,72 @@ class TeamBackend:
         deleted = await self.db.member.delete_unstarted_member(member_name, self.team_name)
         if not deleted:
             return False
-        # An external-CLI member also left its CLI kind mapping behind.
+        self._cleanup_member_after_deletion(member_name)
+        return True
+
+    async def delete_member(self, member_name: str) -> bool:
+        """Delete a departed member row and clean up its workspace / tasks.
+
+        The member must already be in a departed state
+        (:data:`MEMBER_DEPARTED_STATUSES`); the DAO enforces this in its
+        ``WHERE`` clause. Used by :meth:`spawn_member` to clear a departed
+        row so the same member name can be re-created (issue #2504).
+
+        The departed row is deleted first — the DAO's status guard is the
+        single authority for "this name is safe to clear". Only when the
+        deletion succeeds are the member's non-terminal tasks reset. This
+        ordering matters for concurrent same-name respawns: if another
+        caller already deleted the row (or a new non-departed row was
+        created in the meantime), the guarded delete returns ``False`` and
+        no tasks are touched — avoiding resetting tasks a concurrent
+        re-spawn may have already re-claimed. A departed member's tasks are
+        left in place by ``shutdown_member`` so the leader can reassign
+        them to a *named* replacement via the directed-pending path; but
+        once the row is deleted and the name is about to be re-spawned,
+        those tasks would otherwise silently attach to the new member —
+        who never claimed them and would be blocked from claiming new work
+        by the one-active-task-per-member invariant. Resetting them (only
+        after the row is gone) makes the tasks claimable by anyone
+        (including the re-spawned member) without silent inheritance.
+        """
+        # Delete the departed row first. The DAO's ``WHERE status IN
+        # (departed)`` guard is the authority for "this name is safe to
+        # clear"; resetting tasks before the delete would commit resets
+        # even when the delete returns False (row already cleared by a
+        # concurrent respawn, or a new non-departed row exists), which
+        # could touch a new member's tasks. Deleting first means tasks are
+        # only reset when we actually own the deletion.
+        deleted = await self.db.member.delete_member_row(member_name, self.team_name)
+        if not deleted:
+            return False
+
+        # We own the deletion — safe to reset this departed member's
+        # non-terminal tasks (PLANNING / IN_PROGRESS / IN_REVIEW) so they
+        # do not silently attach to a re-spawned member of the same name.
+        # Terminal tasks (COMPLETED / CANCELLED) keep their assignee as a
+        # historical record — they are done and never block a claim.
+        active_statuses = {
+            TaskStatus.PLANNING.value,
+            TaskStatus.IN_PROGRESS.value,
+            TaskStatus.IN_REVIEW.value,
+        }
+        owned_tasks = await self.task_manager.get_tasks_by_assignee(member_name=member_name)
+        for task in owned_tasks:
+            if task.status not in active_statuses:
+                continue
+            if await self.task_manager.reset(task.task_id):
+                team_logger.info(f"Reset task {task.task_id} from departed member {member_name}")
+
+        self._cleanup_member_after_deletion(member_name)
+        return True
+
+    def _cleanup_member_after_deletion(self, member_name: str) -> None:
+        """Release workspace / cache side effects left by a deleted member.
+
+        Shared by :meth:`delete_unstarted_member` (UNSTARTED rollback) and
+        :meth:`delete_member` (any-status deletion). Filesystem cleanup is
+        best-effort; a leftover directory is logged, never raised.
+        """
         self._external_cli_specs.pop(member_name, None)
         self._pending_forks.pop(member_name, None)
         if self._spec_evolution_enabled and self.workspace_cache is not None:
@@ -3015,10 +3115,9 @@ class TeamBackend:
                     self.team_name, member_name, member_workspace_prefix=self._member_workspace_prefix
                 )
             except Exception as exc:
-                team_logger.warning("Workspace of rolled-back member {} was not removed: {}", member_name, exc)
+                team_logger.warning("Workspace of deleted member {} was not removed: {}", member_name, exc)
             self.workspace_cache.fill_member_field(member_name, "desc", None)
             self.workspace_cache.fill_member_field(member_name, "prompt", None)
-        return True
 
     async def register_human_agent_inbound(
         self,

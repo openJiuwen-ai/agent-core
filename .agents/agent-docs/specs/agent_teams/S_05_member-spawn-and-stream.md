@@ -18,7 +18,7 @@ author_email: chengshuo5@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/spawn/`、`openjiuwen/agent_teams/agent/spawn_manager.py`、`openjiuwen/agent_teams/agent/stream_controller.py`、`openjiuwen/agent_teams/agent/payload.py`、`openjiuwen/agent_teams/agent/agent_configurator.py`、`openjiuwen/agent_teams/worktree/`、`openjiuwen/agent_teams/context.py` |
-| 最近一次修订日期 | 2026-10-28 |
+| 最近一次修订日期 | 2026-12-04 |
 | 关联 feature | F_38_team-teammate-worktree-isolation-agenttool.md、F_28_native-harness-team-adoption.md、F_60_native-harness-pause-abort-resume.md、F_69_cwd-workspace-project-root-separation.md、F_74_leader-member-activity-and-team-idle.md、F_77_team-idle-requires-a-settled-task-board.md、F_79_team-scoped-skill-library-and-visibility.md、F_80_fork-identity-conversion.md、F_84_task-creation-starts-members.md、F_125_team-expert-catalog-and-spawn.md；bugfix B_10_task-assigned-to-retired-member-stalls.md |
 
 ## 范围 / 边界
@@ -71,6 +71,15 @@ author_email: chengshuo5@huawei.com
    role 变体）。该方法的 docstring 就是契约：*"Only persists the member data —
    does NOT start the member."* **spawn 工具不拉起 agent**——工具描述里"何时被拉起
    取决于团队的调度模式"说的就是这件事。
+
+   **同名重建**（B_20261203_2009）：`spawn_member` 入口对 `MEMBER_DEPARTED_STATUSES`
+   （`SHUTDOWN` / `SHUTDOWN_REQUESTED`）状态的 existing 行，在所有参数校验（isolation /
+   worktree / team_exists）通过后、`create_member` 之前调 `delete_member`（已退场状态守卫
+   删行 + 重置该成员名下非终态任务 + workspace/cache 清理）删行再新建，不报 "already
+   exists"。`SHUTDOWN` 是永久退场终态（行保留是历史记录），同名重建是合法操作（删行 +
+   全新 spawn，非"复活"，与 B_10 的禁复活正交）。其他状态（`READY` / `BUSY` / `UNSTARTED`
+   等）仍按原逻辑拒绝。删行与建行不在同一事务：`create_member` 失败时报"旧行已删、新行未建"
+   的显式错误。
 
    **拉起**（真正起进程 / 协程）只有一条链：
 

@@ -2291,3 +2291,248 @@ async def test_delete_unstarted_member_releases_workspace(db, message_bus, monke
     assert calls == [("release", "tmp-1"), ("delete", "tmp-1")]
     assert primed == [("tmp-1", "desc", None), ("tmp-1", "prompt", None)]
     assert not await backend.member_exists("tmp-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_spawn_member_replaces_shutdown_member(db, message_bus):
+    """A SHUTDOWN member's row is cleared so the same name can be re-created (issue #2504)."""
+    await db.team.create_team(team_name="respawn_team", display_name="r", leader_member_name="leader1")
+    backend = TeamBackend(team_name="respawn_team", member_name="leader1", db=db, messager=message_bus, is_leader=True)
+    card = AgentCard(name="X", description="x", version="1.0.0")
+    await backend.spawn_member(member_name="dev-1", display_name="Dev 1", agent_card=card)
+    # Simulate a fully-settled shutdown (the two-phase flow lands here after round-end).
+    await db.member.update_member_status("dev-1", "respawn_team", MemberStatus.SHUTDOWN.value)
+    assert (await db.member.get_member("dev-1", "respawn_team")).status == MemberStatus.SHUTDOWN.value
+
+    result = await backend.spawn_member(member_name="dev-1", display_name="Dev 1 reborn", agent_card=card)
+    assert result.ok, f"re-spawn should succeed after shutdown, got: {result.reason}"
+    member = await db.member.get_member("dev-1", "respawn_team")
+    assert member is not None
+    assert member.status == MemberStatus.UNSTARTED.value
+    assert member.display_name == "Dev 1 reborn"
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_spawn_member_rejects_shutdown_requested_member(db, message_bus):
+    """A SHUTDOWN_REQUESTED member is not yet terminal and blocks re-spawn (PR #4156 review).
+
+    The two-phase shutdown may not have settled to SHUTDOWN yet; the
+    member's runtime may still be alive and its finalize_member could
+    flip a freshly re-created UNSTARTED row to READY, stranding the
+    respawn. spawn_member must reject the re-spawn until SHUTDOWN settles.
+    """
+    await db.team.create_team(team_name="sr_team", display_name="s", leader_member_name="leader1")
+    backend = TeamBackend(team_name="sr_team", member_name="leader1", db=db, messager=message_bus, is_leader=True)
+    card = AgentCard(name="X", description="x", version="1.0.0")
+    await backend.spawn_member(member_name="dev-1", display_name="Dev 1", agent_card=card)
+    # SHUTDOWN_REQUESTED is written by shutdown_member before the member settles
+    # to SHUTDOWN; UNSTARTED->SHUTDOWN_REQUESTED is not a legal edge, so drive
+    # the row there with a bare CAS (as the two-phase flow would after READY).
+    assert await db.member.try_transition_member_status(
+        "dev-1", "sr_team", MemberStatus.UNSTARTED, MemberStatus.SHUTDOWN_REQUESTED
+    )
+
+    result = await backend.spawn_member(member_name="dev-1", display_name="Dev 1 reborn", agent_card=card)
+    assert not result.ok
+    assert "already exists" in result.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_spawn_member_rejects_live_member_name(db, message_bus):
+    """A non-departed member still blocks re-spawn under the same name."""
+    await db.team.create_team(team_name="live_team", display_name="l", leader_member_name="leader1")
+    backend = TeamBackend(team_name="live_team", member_name="leader1", db=db, messager=message_bus, is_leader=True)
+    card = AgentCard(name="X", description="x", version="1.0.0")
+    await backend.spawn_member(member_name="dev-1", display_name="Dev 1", agent_card=card)
+    await db.member.update_member_status("dev-1", "live_team", MemberStatus.READY.value)
+
+    result = await backend.spawn_member(member_name="dev-1", display_name="Dev 1 dup", agent_card=card)
+    assert not result.ok
+    assert "already exists" in result.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_spawn_member_keeps_history_row_when_isolation_invalid(db, message_bus):
+    """A bad isolation argument must not cost the departed history row.
+
+    The delete runs only after all validations pass, so an invalid isolation
+    leaves the SHUTDOWN row in place for the caller to retry.
+    """
+    await db.team.create_team(team_name="guard_team", display_name="g", leader_member_name="leader1")
+    backend = TeamBackend(team_name="guard_team", member_name="leader1", db=db, messager=message_bus, is_leader=True)
+    card = AgentCard(name="X", description="x", version="1.0.0")
+    await backend.spawn_member(member_name="dev-1", display_name="Dev 1", agent_card=card)
+    await db.member.update_member_status("dev-1", "guard_team", MemberStatus.SHUTDOWN.value)
+
+    result = await backend.spawn_member(
+        member_name="dev-1", display_name="Dev 1 dup", agent_card=card, isolation="jail"
+    )
+    assert not result.ok
+    assert "isolation" in result.reason.lower()
+    # The history row must still be there.
+    member = await db.member.get_member("dev-1", "guard_team")
+    assert member is not None
+    assert member.status == MemberStatus.SHUTDOWN.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_delete_member_removes_departed_row(db, message_bus):
+    """delete_member removes a departed row and rejects a live one (issue #2504)."""
+    await db.team.create_team(team_name="del_team", display_name="d", leader_member_name="leader1")
+    backend = TeamBackend(team_name="del_team", member_name="leader1", db=db, messager=message_bus, is_leader=True)
+    card = AgentCard(name="X", description="x", version="1.0.0")
+    await backend.spawn_member(member_name="dev-1", display_name="Dev 1", agent_card=card)
+    await db.member.update_member_status("dev-1", "del_team", MemberStatus.SHUTDOWN.value)
+
+    assert await backend.delete_member("dev-1") is True
+    assert not await backend.member_exists("dev-1")
+    assert await backend.delete_member("dev-1") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_delete_member_rejects_live_row(db, message_bus):
+    """delete_member refuses a non-departed member (DAO status guard)."""
+    await db.team.create_team(team_name="live_del_team", display_name="ld", leader_member_name="leader1")
+    backend = TeamBackend(team_name="live_del_team", member_name="leader1", db=db, messager=message_bus, is_leader=True)
+    card = AgentCard(name="X", description="x", version="1.0.0")
+    await backend.spawn_member(member_name="dev-1", display_name="Dev 1", agent_card=card)
+    await db.member.update_member_status("dev-1", "live_del_team", MemberStatus.READY.value)
+
+    assert await backend.delete_member("dev-1") is False
+    assert await backend.member_exists("dev-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_delete_member_releases_workspace(db, message_bus, monkeypatch):
+    """delete_member releases the workspace / cache just like delete_unstarted_member."""
+    from openjiuwen.agent_teams.team_workspace import binder as binder_module
+
+    await db.team.create_team(team_name="ws_del_team", display_name="wd", leader_member_name="leader1")
+    backend = TeamBackend(team_name="ws_del_team", member_name="leader1", db=db, messager=message_bus, is_leader=True)
+    card = AgentCard(name="X", description="x", version="1.0.0")
+    await backend.spawn_member(member_name="tmp-1", display_name="T", agent_card=card)
+    await db.member.update_member_status("tmp-1", "ws_del_team", MemberStatus.SHUTDOWN.value)
+
+    calls: list[tuple[str, str]] = []
+    primed: list[tuple[str, str, object]] = []
+
+    class _FakeBinder:
+        def release(self, team_name, member_name, **_kw):
+            calls.append(("release", member_name))
+            return True
+
+        def delete_if_zero(self, team_name, member_name, **_kw):
+            calls.append(("delete", member_name))
+            return True
+
+    monkeypatch.setattr(binder_module, "MemberWorkspaceBinder", _FakeBinder)
+    backend._spec_evolution_enabled = True
+    fake_cache = SimpleNamespace(fill_member_field=lambda m, f, c: primed.append((m, f, c)))
+    monkeypatch.setattr(TeamBackend, "workspace_cache", property(lambda self: fake_cache))
+
+    assert await backend.delete_member("tmp-1") is True
+
+    assert calls == [("release", "tmp-1"), ("delete", "tmp-1")]
+    assert primed == [("tmp-1", "desc", None), ("tmp-1", "prompt", None)]
+    assert not await backend.member_exists("tmp-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_delete_member_resets_nonterminal_tasks(db, message_bus):
+    """A departed member's in-flight tasks are reset after the row goes.
+
+    Without this, re-spawning under the same name would silently attach the
+    old member's in-flight tasks to the new member, who never claimed them and
+    would be blocked from claiming new work by the one-active-task invariant.
+    """
+    from openjiuwen.agent_teams.schema.task import TaskGraphSpec
+
+    await db.team.create_team(team_name="task_reset_team", display_name="tr", leader_member_name="leader1")
+    backend = TeamBackend(team_name="task_reset_team", member_name="leader1", db=db, messager=message_bus, is_leader=True)
+    card = AgentCard(name="X", description="x", version="1.0.0")
+    await backend.spawn_member(member_name="dev-1", display_name="Dev 1", agent_card=card)
+    # Assign an in-progress task to the member, then shut it down.
+    graph = await backend.task_manager.add_graph(
+        [TaskGraphSpec(title="T", content="c", task_id="t1", assignee="dev-1")]
+    )
+    assert graph.ok
+    await db.task.update_task_status("t1", "in_progress")
+    await db.member.update_member_status("dev-1", "task_reset_team", MemberStatus.SHUTDOWN.value)
+
+    assert await backend.delete_member("dev-1") is True
+
+    task = await backend.task_manager.get("t1")
+    assert task is not None
+    assert task.status == "pending"
+    assert task.assignee is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_respawn_after_delete_does_not_inherit_stale_task(db, message_bus):
+    """Re-spawned member does not silently inherit the old incarnation's task."""
+    from openjiuwen.agent_teams.schema.task import TaskGraphSpec
+
+    await db.team.create_team(team_name="inherit_team", display_name="i", leader_member_name="leader1")
+    backend = TeamBackend(team_name="inherit_team", member_name="leader1", db=db, messager=message_bus, is_leader=True)
+    card = AgentCard(name="X", description="x", version="1.0.0")
+    await backend.spawn_member(member_name="dev-1", display_name="Dev 1", agent_card=card)
+    graph = await backend.task_manager.add_graph(
+        [TaskGraphSpec(title="T", content="c", task_id="t1", assignee="dev-1")]
+    )
+    assert graph.ok
+    await db.task.update_task_status("t1", "in_progress")
+    await db.member.update_member_status("dev-1", "inherit_team", MemberStatus.SHUTDOWN.value)
+
+    result = await backend.spawn_member(member_name="dev-1", display_name="Dev 1 reborn", agent_card=card)
+    assert result.ok, result.reason
+
+    task = await backend.task_manager.get("t1")
+    assert task is not None
+    assert task.status == "pending"
+    assert task.assignee is None
+    # The re-spawned member is not blocked by the old task.
+    assert await backend.task_manager.get_other_active_task_id("dev-1", "t1") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_delete_member_skips_task_reset_when_delete_fails(db, message_bus):
+    """Tasks are not reset when the departed-row delete does not apply.
+
+    Guards the concurrent same-name respawn race (PR #4156 review): if the
+    member row is not in a departed state (e.g. a concurrent respawn already
+    created a new live row under the same name), ``delete_member`` must
+    return ``False`` *without* touching that member's tasks — otherwise the
+    new member's in-flight work would be silently reset.
+    """
+    from openjiuwen.agent_teams.schema.task import TaskGraphSpec
+
+    await db.team.create_team(team_name="race_team", display_name="r", leader_member_name="leader1")
+    backend = TeamBackend(team_name="race_team", member_name="leader1", db=db, messager=message_bus, is_leader=True)
+    card = AgentCard(name="X", description="x", version="1.0.0")
+    await backend.spawn_member(member_name="dev-1", display_name="Dev 1", agent_card=card)
+    graph = await backend.task_manager.add_graph(
+        [TaskGraphSpec(title="T", content="c", task_id="t1", assignee="dev-1")]
+    )
+    assert graph.ok
+    await db.task.update_task_status("t1", "in_progress")
+
+    # Member is READY (live, not departed) — the DAO status guard rejects
+    # the delete. Tasks must stay exactly as they are.
+    await db.member.update_member_status("dev-1", "race_team", MemberStatus.READY.value)
+
+    assert await backend.delete_member("dev-1") is False
+
+    task = await backend.task_manager.get("t1")
+    assert task is not None
+    assert task.status == "in_progress"
+    assert task.assignee == "dev-1"

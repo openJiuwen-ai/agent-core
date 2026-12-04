@@ -1689,3 +1689,39 @@ async def test_shutdown_member_passive_with_active_task_refused(built_team, db):
     assert forced.ok
     member = await db.member.get_member("pm-1", "hitt_team")
     assert member.status == MemberStatus.SHUTDOWN.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_respawn_human_agent_after_shutdown(built_team, db):
+    """Re-spawning a shut-down human member under the same name succeeds (issue #7590).
+
+    A SHUTDOWN human member's row is kept for history, blocking re-spawn
+    under the same name. spawn_member now clears the stale row first,
+    so the same name can be re-created cleanly (delete + re-create, not
+    revive — B_10 forbids flipping SHUTDOWN back to UNSTARTED).
+    """
+    backend = built_team
+    # Spawn an extra human member (the "小学生" seat).
+    result = await backend.spawn_human_agent(member_name="student-1", display_name="Student")
+    assert result.ok, result.reason
+    member = await db.member.get_member("student-1", "hitt_team")
+    assert member is not None
+    assert member.role == TeamRole.HUMAN_AGENT.value
+
+    # Simulate the post-shutdown terminal state (the two-phase flow lands here
+    # after round-end). The test focuses on re-spawn behavior, not the
+    # shutdown flow itself.
+    await db.member.update_member_status(
+        "student-1", "hitt_team", MemberStatus.SHUTDOWN.value,
+    )
+    assert (await db.member.get_member("student-1", "hitt_team")).status == MemberStatus.SHUTDOWN.value
+
+    # Re-spawn under the same name — should succeed, not "already exists".
+    result = await backend.spawn_human_agent(member_name="student-1", display_name="Student reborn")
+    assert result.ok, f"re-spawn should succeed after shutdown, got: {result.reason}"
+    member = await db.member.get_member("student-1", "hitt_team")
+    assert member is not None
+    assert member.status == MemberStatus.UNSTARTED.value
+    assert member.display_name == "Student reborn"
+    assert member.role == TeamRole.HUMAN_AGENT.value
