@@ -151,6 +151,11 @@ class McpServerConfig(BaseModel):
         ),
     )
 
+    @property
+    def server_tls_verify(self) -> bool:
+        """Whether HTTPS connections for this MCP transport verify the peer certificate."""
+        return self.params.get("server_tls_verify") is not False
+
 
 class McpToolResult(BaseModel):
     """Tool result carrying failure status or multimodal data from an MCP server.
