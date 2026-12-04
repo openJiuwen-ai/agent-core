@@ -88,9 +88,9 @@ def test_request_body_contains_input_image():
 
 
 def test_text_only_messages_are_unchanged():
-    """Text parts are still merged into one ``input_text``, as before."""
+    """Valid text still merges; an empty message keeps a factual non-empty note."""
     assert _user_content("Hello") == [{"type": "input_text", "text": "Hello"}]
-    assert _user_content("") == [{"type": "input_text", "text": ""}]
+    assert _user_content("") == [{"type": "input_text", "text": "This message contained no readable content."}]
     assert _user_content([
         {"type": "text", "text": "Hello, "},
         {"type": "text", "text": "world"},
