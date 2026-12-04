@@ -637,7 +637,6 @@ class TeamBackend:
         from openjiuwen.agent_teams.context import reset_session_id, set_session_id
         from openjiuwen.agent_teams.group_chat.handler import group_metadata
         from openjiuwen.agent_teams.schema.conversation import GroupNotificationResult
-        from openjiuwen.agent_teams.schema.status import MEMBER_DEPARTED_STATUSES
 
         if self.conversation_mode != "group_chat":
             raise ValueError("Group notifications require a group chat runtime")
