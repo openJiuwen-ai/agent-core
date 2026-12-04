@@ -272,20 +272,48 @@ class BoardDao:
         self._jsonl_path.parent.mkdir(parents=True, exist_ok=True)
         prefix = "\n" if self._needs_leading_newline() else ""
         line = prefix + json.dumps(msg.to_dict(), ensure_ascii=False, separators=(",", ":")) + "\n"
-        with self._jsonl_path.open("a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
+        data = line.encode("utf-8")
+        # Unbuffered fd: a failed append can be truncated away without a pending buffer
+        # being flushed back onto the file when the handle closes.
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+        fd = os.open(self._jsonl_path, flags, 0o644)
+        try:
+            start_size = os.fstat(fd).st_size
             try:
-                os.fsync(fh.fileno())
-            except OSError as exc:
-                team_logger.error(
-                    "BoardDao(%s) fsync failed for seq=%d: %s",
-                    self.team_id,
-                    msg.seq,
-                    exc,
-                )
-                if exc.errno not in _NON_FSYNCABLE_ERRNOS:
-                    raise
+                written = 0
+                while written < len(data):
+                    written += os.write(fd, data[written:])
+                try:
+                    os.fsync(fd)
+                except OSError as exc:
+                    team_logger.error(
+                        "BoardDao(%s) fsync failed for seq=%d: %s",
+                        self.team_id,
+                        msg.seq,
+                        exc,
+                    )
+                    if exc.errno not in _NON_FSYNCABLE_ERRNOS:
+                        raise
+            except OSError:
+                # The record never reaches memory, so its seq is reused by the next
+                # commit; drop the bytes already handed to the OS so the file never
+                # holds two records with the same seq.
+                self._rollback_append(fd, start_size, msg.seq)
+                raise
+        finally:
+            os.close(fd)
+
+    def _rollback_append(self, fd: int, start_size: int, seq: int) -> None:
+        """Truncate a failed append back to ``start_size``."""
+        try:
+            os.ftruncate(fd, start_size)
+        except OSError as exc:
+            team_logger.error(
+                "BoardDao(%s) failed to roll back append for seq=%d: %s",
+                self.team_id,
+                seq,
+                exc,
+            )
 
     def _commit_sync(
         self,
