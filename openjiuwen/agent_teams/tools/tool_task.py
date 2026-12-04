@@ -964,9 +964,11 @@ class ScheduledTaskCreateTool(TeamTool):
         # Second-layer enforcement of the verify-gate gate for MCP clients,
         # which call ``invoke`` without validating against ``input_params``.
         if not self._review_enabled:
-            passed = sorted(
-                {key for spec in tasks if isinstance(spec, dict) for key in self._REVIEW_PARAMS if spec.get(key) is not None}
-            )
+            passed_keys: set[str] = set()
+            for spec in tasks:
+                if isinstance(spec, dict):
+                    passed_keys.update(key for key in self._REVIEW_PARAMS if spec.get(key) is not None)
+            passed = sorted(passed_keys)
             if passed:
                 return ToolOutput(success=False, error=_verification_off_error(passed))
 
