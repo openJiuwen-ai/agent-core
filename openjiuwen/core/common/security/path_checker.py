@@ -29,6 +29,11 @@ def _local_host_names() -> frozenset:
     return _LOCAL_HOST_NAMES
 
 
+def _is_drive_spec(text: str) -> bool:
+    """Check whether ``text`` starts with a drive spec like ``C:``."""
+    return len(text) >= 2 and text[0].isascii() and text[0].isalpha() and text[1] == ":"
+
+
 def _strip_win32_path_prefix(path: str) -> str:
     """Strip Win32 extended-length / device prefixes from a path string.
 
@@ -46,14 +51,18 @@ def _strip_win32_path_prefix(path: str) -> str:
     casing of the prefix.
     """
     lowered = path.lower()
+    extended_len = len(_WIN32_EXTENDED_PREFIX)
+    device_len = len(_WIN32_DEVICE_PREFIX)
+    unc_len = len(_WIN32_UNC_TAG)
     if lowered.startswith(_WIN32_EXTENDED_PREFIX):
-        rest = path[len(_WIN32_EXTENDED_PREFIX) :]
-        if rest[:4].lower() == _WIN32_UNC_TAG:
-            return "\\\\" + rest[4:]
+        rest = path[extended_len:]
+        if rest[:unc_len].lower() == _WIN32_UNC_TAG:
+            # \\?\UNC\server\share -> \\server\share
+            return "\\\\" + rest[unc_len:]
         return rest
     if lowered.startswith(_WIN32_DEVICE_PREFIX):
-        rest = path[len(_WIN32_DEVICE_PREFIX) :]
-        if len(rest) >= 2 and rest[0].isascii() and rest[0].isalpha() and rest[1] == ":":
+        rest = path[device_len:]
+        if _is_drive_spec(rest):
             return rest
     return path
 
@@ -76,7 +85,9 @@ def _fold_local_admin_share(path: str) -> str:
         return path
     share = parts[3]
     if len(share) == 2 and share[1] == "$" and share[0].isascii() and share[0].isalpha():
-        return share[0].upper() + ":\\" + "\\".join(parts[4:])
+        # drive letter must carry a separator, or os.path.join yields a
+        # drive-relative path ("C:Windows") instead of an absolute one
+        return os.path.join(share[0].upper() + ":" + os.sep, *parts[4:])
     return path
 
 
