@@ -121,8 +121,8 @@ author_email: yangzequ1@huawei.com
     在 `before_model_call` 中把较早的带 `image_url` 的 user 消息图像替换为
     `ARCHIVED_SCREEN_PLACEHOLDER` 文本，保留最近 `screenshots_to_keep` 条；`name` 在
     `protected_user_message_names` 中的消息不参与计数也不被替换；`tool_images_only=True` 时只计数并归档
-    ReActAgent 为工具结果图片追加的 user 消息（首个文本块以 `Image loaded from ` 或
-    `Images loaded by tool results:` 开头），用户自己发送的图片不被归档。cua_agent 始终使用它；
+    ReActAgent 为工具结果图片追加的 user 消息（按元数据 source kind `tool_result_images` 识别，
+    不看说明文字），用户自己发送的图片不被归档。cua_agent 始终使用它；
     browser_agent 在调用方未传入同类 rail 时注入 `tool_images_only=True` 的默认实例（`S_18`）；`tools/mobile_gui/rails/multimodal_context_summarizer_rail.py` 保留原导入路径，
     是预置 mobile 受保护消息名的子类。
 14. **中断带 id、类型和发起者，答复只给发起它的 rail**：
