@@ -90,6 +90,43 @@ def loop_supports_process_group_kwarg() -> bool:
     return not type(loop).__module__.startswith("uvloop")
 
 
+async def await_posix_process_group(pid: int, pgid: int, *, timeout: float = 2.0) -> None:
+    """Establish or confirm process-group membership before treating spawn as owned.
+
+    Used only when the event loop rejects process_group= (uvloop). Parent and
+    child both attempt setpgid; either may win. Ownership must not begin until
+    getpgid(pid) == pgid. A process that exits during the handoff is gone, so
+    it cannot remain a live orphan outside the guardian group.
+    """
+    deadline = time.monotonic() + timeout
+    last_error: OSError | None = None
+    while True:
+        try:
+            if os.getpgid(pid) == pgid:
+                return
+        except ProcessLookupError:
+            # Child already exited; nothing live remains outside the group.
+            return
+        try:
+            os.setpgid(pid, pgid)
+        except ProcessLookupError:
+            return
+        except OSError as exc:
+            # PermissionError/EACCES: child already called setpgid or exec'd.
+            last_error = exc
+        else:
+            try:
+                if os.getpgid(pid) == pgid:
+                    return
+            except ProcessLookupError:
+                return
+        if time.monotonic() >= deadline:
+            raise OSError(
+                f"timed out waiting for pid {pid} to join process group {pgid}"
+            ) from last_error
+        await asyncio.sleep(0)
+
+
 def wrap_posix_command(arguments: list[str], *, process_group: int | None = None) -> list[str]:
     """Detach the command's controlling terminal without leaving its owned group."""
     # A fresh interpreter avoids running Python preexec_fn in a threaded host.
@@ -133,7 +170,8 @@ class PosixProcessOwner:
 
     @staticmethod
     def attach(pid: int) -> None:
-        # Membership was set atomically by Popen before exec, even for fast commands.
+        # Stdlib asyncio sets membership via process_group= before exec.
+        # uvloop cannot; shell_operation awaits await_posix_process_group first.
         return None
 
     @staticmethod
