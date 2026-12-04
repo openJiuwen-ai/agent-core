@@ -24,6 +24,9 @@ from openjiuwen.agent_teams.external.cli_agent.model_compat import (
     _external_cli_provider_name,  # noqa: F401  re-exported for test_external_cli_model_provider
 )
 from openjiuwen.agent_teams.external.cli_agent.model_compat import (
+    provider_filter_for_cli,
+)
+from openjiuwen.agent_teams.external.cli_agent.model_compat import (
     team_model_config_to_external as _team_model_config_to_external,
 )
 from openjiuwen.agent_teams.external.cli_agent.spawn import build_cli_runtime
@@ -95,6 +98,24 @@ def _negotiate_provider_fallback(
     return None
 
 
+def _pool_model_runs_on(member_model: Any, cli_agent: str | None) -> bool:
+    """Return whether a pool-allocated model speaks a protocol the CLI can run.
+
+    Only the built-in Claude / Codex kinds are filtered here; a third-party
+    provider's endpoint is negotiated against its card afterwards.
+    """
+    if not cli_agent:
+        return True
+    backend = backend_for(cli_agent)
+    if backend is not None and backend.kind == "provider":
+        return True
+    provider_filter = provider_filter_for_cli(cli_agent)
+    if provider_filter is None:
+        return True
+    client_config = getattr(member_model, "model_client_config", None)
+    return provider_filter(str(getattr(client_config, "client_provider", "") or ""))
+
+
 def _resolve_member_models(
     ctx: "TeamRuntimeContext",
     cli_cfg: "ExternalCliAgentSpec | None",
@@ -123,6 +144,15 @@ def _resolve_member_models(
             ctx.builtin_model.effort,
         )
         external_model_config = ctx.builtin_model
+    elif ctx.member_model is not None and not _pool_model_runs_on(ctx.member_model, ctx.cli_agent):
+        # A teammate's pool model is drawn with the CLI's provider filter, a
+        # leader's is drawn before its harness is known, so it can name an
+        # endpoint the CLI cannot speak (an OpenAI-protocol model for Claude).
+        team_logger.info(
+            "[external-cli] member {} pool model is incompatible with cli_agent {}; using static config",
+            ctx.member_name,
+            ctx.cli_agent,
+        )
     elif ctx.member_model is not None:
         pool_model_config = _team_model_config_to_external(ctx.member_model, cli_agent=ctx.cli_agent)
         if pool_model_config is not None:
