@@ -18,15 +18,40 @@ from openjiuwen.core.common.security.path_checker import (
     _strip_win32_path_prefix,
     is_sensitive_path,
 )
+from openjiuwen.core.common.security.user_config import UserConfig
 
 IS_WINDOWS = sys.platform.startswith("win")
 BS = "\\"
 WIN_SENSITIVE_ROOT = "C:\\Windows\\System32"
 
+# 固定敏感路径清单，消除对 UserConfig 环境配置的依赖
+FIXED_SENSITIVE_PATHS = [
+    "/etc/passwd",
+    "/etc/shadow",
+    "/etc/hosts",
+    "/etc/hostname",
+    "/etc/ssh/",
+    "/proc/",
+    "/sys/",
+    "/dev/",
+    WIN_SENSITIVE_ROOT + BS,
+    "C:\\Windows\\SysWOW64" + BS,
+]
+
+
+def _pin_sensitive_paths(monkeypatch):
+    """固定 UserConfig 返回的敏感路径清单（_load_config 内延迟导入同一类对象）。"""
+    monkeypatch.setattr(
+        UserConfig,
+        "get_sensitive_paths",
+        classmethod(lambda cls: list(FIXED_SENSITIVE_PATHS)),
+    )
+
 
 @pytest.fixture
-def checker():
-    """返回使用默认敏感路径集合的 PathChecker 单例。"""
+def checker(monkeypatch):
+    """返回敏感路径清单固定的 PathChecker 单例（不依赖环境配置）。"""
+    _pin_sensitive_paths(monkeypatch)
     return PathChecker()
 
 
@@ -59,12 +84,17 @@ def test_plain_paths_pass_through_unstripped():
         assert _strip_win32_path_prefix(path) == path
 
 
+@pytest.mark.skipif(not IS_WINDOWS, reason="normcase 大小写折叠是 Windows 语义")
 def test_normalize_is_case_insensitive_on_windows(checker):
     normalized = _normalize_path(WIN_SENSITIVE_ROOT + "\\Dir")
-    if IS_WINDOWS:
-        assert normalized == "c:\\windows\\system32\\dir"
-    else:
-        assert normalized == os.path.normcase(WIN_SENSITIVE_ROOT + "\\Dir")
+    assert normalized == "c:\\windows\\system32\\dir"
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="//?/ 正斜杠扩展前缀经 realpath 规范化是 Windows 行为")
+def test_forward_slash_extended_prefix_is_sensitive(checker):
+    # //?/C:/... 经 realpath 规范化为 \?\ 形式，由第二次剥前缀捕获；
+    # 该链路此前无测试锁定，ntpath 行为变化时会静默失效
+    assert checker.is_sensitive_path("//?/C:/Windows/System32/drivers/etc/hosts")
 
 
 def test_sibling_prefix_does_not_match(checker):
@@ -154,6 +184,7 @@ class TestFailClosed:
             raise OSError("unreachable")
 
         monkeypatch.setattr("openjiuwen.core.common.security.path_checker.os.path.realpath", boom)
+        _pin_sensitive_paths(monkeypatch)
         # 纯函数级验证：_load_config 返回局部集合并整体赋值，不污染全局单例
         checker = PathChecker()
         loaded = checker._load_config()
@@ -175,6 +206,7 @@ class TestFailClosed:
             raise RuntimeError("HOME not set")
 
         monkeypatch.setattr("openjiuwen.core.common.security.path_checker.os.path.expanduser", boom)
+        _pin_sensitive_paths(monkeypatch)
         loaded = PathChecker()._load_config()
         assert os.path.normcase(WIN_SENSITIVE_ROOT + "\\") in loaded
 
@@ -185,9 +217,26 @@ class TestFailClosed:
         assert checker.is_sensitive_path("\\\\localhost\\C$\\" + "Windows\\System32\\drivers\\etc\\hosts")
         assert checker.is_sensitive_path("\\\\?\\UNC\\" + r"localhost\C$\Windows\System32\drivers\etc\hosts")
 
+    def test_local_admin_share_folds_to_system_root(self, checker):
+        # \\<host>\admin\... 固定映射 %SystemRoot%，与 X$ 折叠保持一致
+        if not os.path.isdir(os.environ.get("SystemRoot", "C:\\Windows")):
+            pytest.skip("SystemRoot not available")
+        assert checker.is_sensitive_path("\\\\localhost\\admin\\" + "System32\\drivers\\etc\\hosts")
+        assert checker.is_sensitive_path("\\\\?\\UNC\\" + r"localhost\admin\System32\drivers\etc\hosts")
+
+    def test_local_admin_share_fold_respects_system_root_env(self, monkeypatch):
+        # 折叠目标取 SystemRoot 环境变量，非默认值时不误指 C:\Windows
+        monkeypatch.setenv("SystemRoot", "D:\\WinNT")
+        from openjiuwen.core.common.security.path_checker import _fold_local_admin_share
+
+        folded = _fold_local_admin_share("\\\\localhost\\admin\\" + "System32\\x")
+        assert folded == os.path.join("D:\\WinNT", "System32", "x")
+
     def test_remote_admin_share_not_folded(self, checker):
         # 远端主机的 C$ 是远端的盘，不能折叠成本地盘符误判
         assert not checker.is_sensitive_path("\\\\remote-host\\C$\\Windows\\System32\\x")
+        # 远端 admin 同样不折叠
+        assert not checker.is_sensitive_path("\\\\remote-host\\admin\\System32\\x")
 
     def test_initializing_singleton_fails_closed(self):
         # 初始化未完成时（并发窗口）不得拿空集合放行，必须 fail-closed

@@ -83,8 +83,9 @@ def _fold_local_admin_share(path: str) -> str:
     ``\\\\localhost\\C$\\Windows\\...`` opens the same files as
     ``C:\\Windows\\...``; ``ntpath.realpath`` keeps the UNC spelling, so
     without this fold the admin-share form never prefix-matches a drive
-    root. Remote hosts are intentionally left untouched: their ``C$``
-    share is *their* drive, not this machine's.
+    root. The ``admin`` share (``\\\\localhost\\admin\\...``) is likewise
+    folded to ``%SystemRoot%``. Remote hosts are intentionally left
+    untouched: their shares are *their* drives, not this machine's.
     """
     if not path.startswith("\\\\"):
         return path
@@ -94,6 +95,9 @@ def _fold_local_admin_share(path: str) -> str:
     if parts[2].lower() not in _local_host_names():
         return path
     share = parts[3]
+    if share.lower() == "admin":
+        # \\<host>\admin\... is fixed-mapped to %SystemRoot% on this machine
+        return os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), *parts[4:])
     if _is_admin_share_name(share):
         # drive letter must carry a separator, or os.path.join yields a
         # drive-relative path ("C:Windows") instead of an absolute one
