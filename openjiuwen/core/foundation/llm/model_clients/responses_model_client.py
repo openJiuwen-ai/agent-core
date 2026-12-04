@@ -28,6 +28,7 @@ from openjiuwen.core.foundation.llm.utils.provider_utils import (
     should_omit_authorization,
 )
 from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
+from openjiuwen.core.foundation.llm.utils.responses_plan import resolve_request_plan
 from openjiuwen.core.foundation.llm.utils.responses_transport import (
     OpenAIAccountResponsesTransport,
     SharedResponsesClients,
@@ -57,8 +58,8 @@ class ResponsesRequestDefaults:
         include_reasoning_encrypted_content: Ask for encrypted reasoning, which later turns can send back.
         reasoning: Reasoning to send when neither the call nor the model config sets it. Held as a
             read-only copy, since one defaults object serves every client of its class.
-        drop_top_p_for_openai_com: When ``api_base`` contains ``openai.com`` and both temperature
-            and top_p are set, send only temperature.
+        drop_top_p_for_openai_com: When ``api_base`` is one of OpenAI's own API hosts (see
+            ``is_openai_api_host``) and both temperature and top_p are set, send only temperature.
     """
 
     send_sampling_params: bool = True
@@ -231,10 +232,13 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             if send_sampling_params
             else None
         )
-        # For api.openai.com keep only one of temperature/top_p, and temperature wins.
-        api_base = (self.model_client_config.api_base or "").lower()
+        # For OpenAI's own API hosts keep only one of temperature/top_p, and temperature wins.
         sends_temperature_and_top_p = final_temperature is not None and final_top_p is not None
-        if defaults.drop_top_p_for_openai_com and "openai.com" in api_base and sends_temperature_and_top_p:
+        if (
+            defaults.drop_top_p_for_openai_com
+            and is_openai_api_host(self.model_client_config.api_base)
+            and sends_temperature_and_top_p
+        ):
             final_top_p = None
         configured_max_tokens = max_tokens if max_tokens is not None else self.model_config.max_tokens
         final_stop = stop if stop is not None else self.model_config.stop
@@ -299,6 +303,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             tool_choice=tool_choice,
             parallel_tool_calls=parallel_tool_calls,
             extra_body=resolved_extra_body or None,
+            plan=resolve_request_plan(self.model_client_config, model=final_model),
         )
 
     def _make_responses_transport(self, *, timeout: Optional[float]) -> OpenAIAccountResponsesTransport:
