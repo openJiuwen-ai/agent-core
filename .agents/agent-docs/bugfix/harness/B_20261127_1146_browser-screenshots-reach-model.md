@@ -10,10 +10,13 @@ modules:
   - openjiuwen/harness/subagents
   - openjiuwen/core/single_agent
   - openjiuwen/core/foundation/tool
+  - openjiuwen/core/foundation/llm
 files:
   - openjiuwen/harness/tools/browser_move/clients/result_content.py
   - openjiuwen/harness/tools/browser_move/clients/stdio_client.py
   - openjiuwen/harness/tools/browser_move/clients/streamable_http_client.py
+  - openjiuwen/harness/tools/browser_move/playwright_runtime/agents.py
+  - openjiuwen/harness/tools/browser_move/playwright_runtime/browser_working_context.py
   - openjiuwen/harness/tools/browser_move/playwright_runtime/config.py
   - openjiuwen/harness/tools/browser_move/playwright_runtime/runtime.py
   - openjiuwen/harness/tools/browser_move/playwright_runtime/runtime_tools.py
@@ -22,11 +25,15 @@ files:
   - openjiuwen/harness/subagents/browser_agent.py
   - openjiuwen/core/single_agent/agents/react_agent.py
   - openjiuwen/core/foundation/tool/base.py
+  - openjiuwen/core/foundation/llm/schema/message.py
+  - openjiuwen/core/foundation/llm/__init__.py
   - tests/unit_tests/harness/tools/browser_move/test_config.py
   - tests/unit_tests/harness/tools/browser_move/test_browser_runtime_tools.py
   - tests/unit_tests/harness/tools/browser_move/test_browser_runtime_rail.py
   - tests/unit_tests/harness/tools/browser_move/test_create_browser_agent.py
   - tests/unit_tests/harness/tools/browser_move/test_service.py
+  - tests/unit_tests/harness/tools/browser_move/test_browser_worker_allowlist.py
+  - tests/unit_tests/harness/test_deep_agent_terminal_stream.py
   - tests/unit_tests/harness/rails/test_multimodal_context_summarizer_rail.py
   - tests/unit_tests/agent/react_agent/test_multimodal_tool_results.py
   - tests/unit_tests/core/foundation/tool/test_tool_render_for_llm.py
@@ -95,11 +102,24 @@ More changes keep the fix from wasting context or misleading the model:
   that work fails. Without this, the 18,176-character base64 image was also sent as tool text.
 - `browser_batch_interact` no longer offers a screenshot step, because a batch step never shows its
   image to the model. A step with `op=screenshot` is still refused for every model, and a vision model
-  is told to call `browser_take_screenshot`.
+  is told to call `browser_take_screenshot` when the run offers it.
 - `create_browser_agent` adds the existing `MultimodalContextSummarizerRail` (keeps the 3 latest
   screenshots as images), unless the caller already passes one. It uses the new
   `tool_images_only` option, so it archives only tool-result images, never images the user sent
   with the task.
+- ReActAgent marks the user message that carries tool-result images as framework-made (origin
+  `harness_internal`, source kind `tool_result_images`). Without the mark, the browser rail took its
+  caption ("Image loaded from mcp: browser_take_screenshot") for a new user request on a later model
+  turn, reset the task and dropped its evidence; ReActAgent's own observation recovery also started a
+  new turn there. The browser task picker and the summarizer rail now check the mark, not the caption.
+- A screenshot the model was shown counts as task evidence (`screenshot_observation`: the page URL
+  and a hash of the image data). Before, an answer read only from a screenshot ended as `partial`
+  (`no_task_observation`). This is a deliberate choice: what the model saw in a screenshot is as much
+  an observation as page text. A screenshot that Playwright only saved to a file returns no image and
+  counts for nothing.
+- The system prompt and the batch-screenshot refusal name `browser_take_screenshot` only when this
+  run's tool list offers it. The worker's prompt tells it to leave out `filename` when it needs to see
+  the page.
 
 Considered and not chosen:
 
@@ -127,33 +147,41 @@ Behaviour changes worth knowing:
 - `Tool.render_for_llm` and the image collector change for every tool, not only the browser: a tool
   that returns a plain dict with a `multimodal` list now has its images sent to the model, and its
   text rendered without them. No shipped tool returns such a dict today.
+- Tool-result image messages carry origin and source-kind metadata, for every agent. Code that looks
+  for user turns sees them as framework messages.
+- An answer read from a screenshot the model saw can now end as `completed`.
 - Vision models now get real screenshots, which costs image tokens.
 
 ## Regression evidence and scope
 
-- New unit tests, one or more per cause. Without the source changes, 22 of the 27 new test cases
-  fail. The 5 that pass check behaviour that must not change: a caller's own summarizer rail is
-  used as is, and a lone audio block or resource link from another MCP server still gives the same
-  short text as before.
+- New unit tests, one or more per cause. Without the source changes, 25 of the 30 new test cases
+  fail. The 5 that pass are guards: a caller's own summarizer rail is used as is, and a lone audio
+  block or resource link from another MCP server still gives the same short text as before.
   - `test_config.py`: both clients, the config flag, the per-run image switch, audio and resource
     links;
   - `test_browser_runtime_tools.py`: config → client → `MCPTool` → rail → collector; the batch tool
     offers no screenshot step;
   - `test_browser_runtime_rail.py`: image support decided on the DeepAgent and used by the model and
     tool hooks; batch screenshots refused; no base64 in tool text; images restored when the rail fails;
+    the screenshot tool named only when the run offers it;
+  - `test_deep_agent_terminal_stream.py`: the real browser rail under TaskTool takes two screenshots and
+    answers; the later model turns keep the task and the screenshot evidence, and the parent receives
+    the answer with status `completed`;
+  - `test_browser_worker_allowlist.py`: the worker's prompt leaves out `filename` to see the page;
   - `test_service.py`: the worker gets images only with image support;
   - `test_create_browser_agent.py` and `test_multimodal_context_summarizer_rail.py`: summarizer rail;
-    the user's task photo is kept;
-  - `test_multimodal_tool_results.py`: images read from a plain dict;
+    the user's task photo is kept, whatever its text says;
+  - `test_multimodal_tool_results.py`: images read from a plain dict; the tool-image message does not
+    start a new turn;
   - `test_tool_render_for_llm.py`: a plain dict rendered without images.
 - Test run over the browser_move, react_agent, core tool and core LLM folders, plus the render,
-  summarizer, CUA, progressive tool and terminal stream tests: 3185 passed, 77 skipped. It covers
-  every new and changed test.
+  summarizer, CUA, progressive tool and terminal stream tests: 3189 passed, 77 skipped. It covers every new and
+  changed test.
 - Live run with this change (OpenRouter, `openai/gpt-5.6-luna` declared with
   `supports_vision=True`, Chat mode; a local page whose only content is a PNG of the code `K7Q-42M`): every agent request said the model can inspect images and offered
   `browser_take_screenshot`; the request after the screenshot had 1 image part; the screenshot tool
-  text (456 characters) had no base64; the model answered `K7Q-42M`. The browser result status was
-  `partial` (`no_task_observation`), a known limit listed below.
+  text (456 characters) had no base64; the model answered `K7Q-42M`. The parent received
+  status `completed` (`worker_completed_with_observations`), with the screenshot among the observations.
 - Not verified:
   - Responses mode: the browser agent cannot be switched to it yet. The image was lost before any
     request was built, so the result should be the same;
@@ -164,7 +192,7 @@ Behaviour changes worth knowing:
 
 ## Error-prevention patterns and synced docs
 
-Three separate patterns, each recorded in a spec:
+Four separate patterns, each recorded in a spec:
 
 1. **A rail that rewrites a tool result must keep images out of its text, but not hide them from the
    agent.** Take `multimodal` out of everything the rail writes as text (tool message, receipts,
@@ -176,6 +204,9 @@ Three separate patterns, each recorded in a spec:
 3. **The browser MCP clients must convert results exactly like the core clients**, apart from the two
    documented browser rules, because they replace the core clients for every MCP server in the
    process. Recorded in `S_18` invariant 6.
+4. **A message the framework adds must say so in its metadata, and code that looks for the user's
+   request must check that, not caption text.** ReActAgent's tool-image message carries origin
+   `harness_internal` and source kind `tool_result_images`. Recorded in `S_05` invariant 11.
 
 Also updated: `S_04` invariant 13 (the summarizer rail's `tool_images_only` option) and the browser
 agent API docs (en and zh).
@@ -185,12 +216,8 @@ agent API docs (en and zh).
 - Folding images into the tool result itself, recording which call made each image, and real audio
   and file input for MCP results are planned in the Responses API work (issue #2898).
 - If the model passes `filename` to `browser_take_screenshot`, Playwright MCP saves the file and
-  returns no image (seen in `@playwright/mcp@0.0.78`). The worker's prompt asks it to save
-  screenshots under `screenshots/`, so the worker rarely sees an image.
-- An answer read only from a screenshot ends with `status: "partial"` and
-  `terminal_reason: "no_task_observation"`. The completion check counts only stored observations
-  (read text with its source, cards, extracted values), and nothing records a screenshot as one; no
-  spec decides this for screenshots. This predates the change: before it, a model could never answer
-  from a screenshot.
+  returns no image (seen in `@playwright/mcp@0.0.78`), and that screenshot counts as no evidence. The
+  worker's prompt tells it to leave out `filename` when it needs to see the page; the browser agent's
+  own prompt never asks for one.
 - The browser runtime MCP server configs in `browser_tools.py` do not set `include_image_content`.
   They are a separate path and were left unchanged.

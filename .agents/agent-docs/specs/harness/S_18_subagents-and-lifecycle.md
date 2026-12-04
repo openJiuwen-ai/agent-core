@@ -88,7 +88,10 @@ Browser 的完整工具、Rails、运行时与宿主接入统一见
    `BrowserRuntimeRail` 在 `before_invoke` 对浏览器 DeepAgent 判定一次本轮的图像支持，模型与工具回调
    （只拿到内层 ReActAgent）复用该结果，使系统提示、Batch 截图检查与工具白名单一致；
    `browser_batch_interact` 的 schema 不提供 `screenshot` 操作，传入的 `op=screenshot` 对所有模型都拒绝
-   （Batch 步骤不把截图交给模型），视觉模型被引导改用 `browser_take_screenshot`。该结果同时写入 `BrowserService.image_input_supported`：
+   （Batch 步骤不把截图交给模型）。系统提示与 Batch 拒绝信息只在本轮工具白名单含 `browser_take_screenshot`
+   时点名该工具。浏览器任务取最新用户消息时跳过 source kind 为 `tool_result_images` 的工具图片消息。
+   worker 提示要求需要看图时不传 `filename`（带 filename 时 Playwright MCP 只保存文件、不返回图片）。
+   图像支持结果同时写入 `BrowserService.image_input_supported`：
    服务运行 worker（`browser_task` 启动、没有 rail 的 ReActAgent）时据此设置 `image_input_allowed`，
    不支持图像的模型只得到文本占位，不会收到截图。
    浏览器 MCP 客户端在进程内替换所有 stdio / streamable-HTTP 服务器的核心客户端，因此必须经
@@ -141,8 +144,9 @@ Browser 的完整工具、Rails、运行时与宿主接入统一见
     未执行的 DSML 工具意图不能认证完成，同 run 至多纠正一次。定向恢复保留原始约束和修复指令，
     不重置共享期限，也不因推断字段适配不完整而强迫普通信息任务重复读取。
     “地点不限”“评分若有”等局部否定/可选条件不生成硬性字段；星级与住客评分分开。
-    replan_required 是执行指导，收尾时不能单独制造网页 blocker。原生读取、Card 和 evaluate
-    的带来源观察采用同一完成判断，保留 typed evidence 与未结构化观察的区别，不虚构字段覆盖。
+    replan_required 是执行指导，收尾时不能单独制造网页 blocker。原生读取、Card、evaluate
+    的带来源观察，以及工具结果图片实际交给模型的截图（`screenshot_observation`；只存成文件的截图不算），
+    采用同一完成判断，保留 typed evidence 与未结构化观察的区别，不虚构字段覆盖。
     默认不输出 `unverified_fields` 检查表。确有未完成用户目标时，可在收尾一次使用
     现有 browser_progress 文本标注 partial/next_action，不要求逐轮进度或另一个验证模型。
     支付/登录/验证码等页面情况由来源观察和模型判断传递，不靠通用正则推断生成全局阻断。
