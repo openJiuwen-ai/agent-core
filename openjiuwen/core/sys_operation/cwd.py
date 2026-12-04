@@ -125,6 +125,10 @@ class AgentCwdBinding:
         """Return whether this configuration created the bound state."""
         return state.owner is self._owner
 
+    def adopt_host_state(self, state: _BoundCwdState) -> _BoundCwdState:
+        """Use the host's full override for this turn, including absent optional roots."""
+        return replace(state, owner=self._owner)
+
     def bind(
         self, *, reused: bool, inherited_root: str | None, active_worktree: Callable[[], str | None],
     ) -> None:
@@ -185,8 +189,9 @@ class AgentCwdBinding:
 class _NestedAgentCwdScope(AbstractContextManager[None]):
     """Swap the callee's binding in only while its coroutine is executing."""
 
-    def __init__(self, caller: CwdState) -> None:
+    def __init__(self, caller: CwdState, *, has_agent_caller: bool = False) -> None:
         self._state: CwdState | None = caller
+        self.has_agent_caller = has_agent_caller
 
     def __enter__(self) -> None:
         self._token = _cwd_state.set(self._state)
@@ -196,13 +201,21 @@ class _NestedAgentCwdScope(AbstractContextManager[None]):
         _cwd_state.reset(self._token)
 
 
-def nested_agent_cwd_scope(binding: AgentCwdBinding | None) -> AbstractContextManager[None] | None:
-    """Restore a foreign agent after a nested call or between streamed chunks."""
+def nested_agent_cwd_scope(binding: AgentCwdBinding | None) -> _NestedAgentCwdScope | None:
+    """Preserve the caller's directory binding across a call or a stream segment."""
     current = _cwd_state.get()
+    if current is None:
+        return None
     if isinstance(current, _BoundCwdState) and current.owner is not None:
-        if binding is None or not binding.owns(current):
-            return _NestedAgentCwdScope(current)
-    return None
+        if binding is not None and binding.owns(current):
+            return None
+        return _NestedAgentCwdScope(replace(current), has_agent_caller=True)
+    if isinstance(current, _BoundCwdState) and binding is not None:
+        return _NestedAgentCwdScope(binding.adopt_host_state(current))
+    # Accessors can create an empty holder before the first turn.
+    if current == CwdState():
+        return None
+    return _NestedAgentCwdScope(replace(current))
 
 
 # ---- Layer 3: CWD (high-frequency updates) ---------------------------------

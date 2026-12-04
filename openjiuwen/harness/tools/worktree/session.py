@@ -51,9 +51,7 @@ class NestedWorktreeSession(AbstractContextManager[None]):
     """Give the callee its own management session while keeping the caller's execution path available."""
 
     def __init__(self) -> None:
-        caller = _state.get()
-        session = caller.session if caller is not None else None
-        self._holder = WorktreeSessionState(inherited_worktree_path=session.worktree_path if session else None)
+        self._holder = WorktreeSessionState(inherited_worktree_path=get_worktree_path_for_binding())
 
     def __enter__(self) -> None:
         self._token = _state.set(self._holder)

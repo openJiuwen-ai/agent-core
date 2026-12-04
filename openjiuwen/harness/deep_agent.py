@@ -8,7 +8,7 @@ import copy
 import os
 import uuid
 import warnings
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Iterator, Mapping
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
@@ -18,6 +18,7 @@ from contextlib import (
     nullcontext,
     suppress,
 )
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 from typing import (
@@ -196,6 +197,10 @@ from openjiuwen.harness.schema.build_context import BuildContext
 from openjiuwen.harness.schema.extension_spec import AgentTemplateSpec, PluginSpec
 from openjiuwen.harness.workspace.workspace import Workspace
 
+# A host may replace the directory binding inside an agent callback. Keep the
+# executing agent's identity independent of those directory overrides.
+_EXECUTING_AGENT: ContextVar[object | None] = ContextVar("deep_agent_execution", default=None)
+
 # Events bridged to the inner ReActAgent.
 _BRIDGE_EVENTS = frozenset(
     {
@@ -370,6 +375,7 @@ class DeepAgent(BaseAgent):
         self._task_completion_rail: Optional[TaskCompletionRail] = None
         self._initialized = False
         self._cwd_binding: AgentCwdBinding | None = None
+        self._execution_identity = object()
         self.system_prompt_builder: Optional[SystemPromptBuilder] = None
         self._invoke_active: bool = False
         self._stream_process_task: Optional[asyncio.Task] = None
@@ -1746,28 +1752,48 @@ class DeepAgent(BaseAgent):
 
         return get_worktree_path_for_binding()
 
-    def _nested_execution_scopes(self) -> tuple[AbstractContextManager[None], AbstractContextManager[None]]:
-        cwd_scope = nested_agent_cwd_scope(self._cwd_binding)
-        if cwd_scope is None:
-            return nullcontext(), nullcontext()
-        from openjiuwen.harness.tools.worktree.session import NestedWorktreeSession
+    def _execution_scope(self) -> Callable[[], AbstractContextManager[None]]:
+        """Keep a turn's scopes across stream segments, restoring the caller at each yield."""
+        cwd_scope = nested_agent_cwd_scope(self._get_cwd_binding())
+        caller = _EXECUTING_AGENT.get()
+        foreign_caller = caller is not None and caller is not self._execution_identity
+        worktree: AbstractContextManager[None] = nullcontext()
+        if foreign_caller or (cwd_scope is not None and cwd_scope.has_agent_caller):
+            from openjiuwen.harness.tools.worktree.session import NestedWorktreeSession
 
-        return cwd_scope, NestedWorktreeSession()
+            worktree = NestedWorktreeSession()
+        directories = cwd_scope or nullcontext()
 
-    def _bind_execution_cwd(self) -> None:
-        """Bind this task before any rail or tool observes its directories."""
+        @contextmanager
+        def resume() -> Iterator[None]:
+            token = _EXECUTING_AGENT.set(self._execution_identity)
+            try:
+                with directories, worktree:
+                    yield
+            finally:
+                _EXECUTING_AGENT.reset(token)
+
+        return resume
+
+    def _get_cwd_binding(self) -> AgentCwdBinding | None:
         config = self._deep_config
         if config is None or not (config.workspace or config.cwd):
-            return
+            return None
         if self._cwd_binding is None:
             workspace_root = (config.workspace.root_path if config.workspace else None) or os.getcwd()
             cwd = config.cwd or workspace_root
             self._cwd_binding = AgentCwdBinding(cwd, config.project_root or cwd, workspace_root)
-        self._cwd_binding.bind(
-            reused=self._initialized,
-            inherited_root=self._inherited_artifact_root,
-            active_worktree=self._active_worktree_path,
-        )
+        return self._cwd_binding
+
+    def _bind_execution_cwd(self) -> None:
+        """Bind this task before any rail or tool observes its directories."""
+        binding = self._get_cwd_binding()
+        if binding is not None:
+            binding.bind(
+                reused=self._initialized,
+                inherited_root=self._inherited_artifact_root,
+                active_worktree=self._active_worktree_path,
+            )
 
     async def _ensure_initialized(self) -> None:
         """Perform lazy async initialization."""
@@ -3894,8 +3920,8 @@ class DeepAgent(BaseAgent):
         session: Optional[Session] = None,
     ) -> Dict[str, Any]:
         """Execute DeepAgent in single-round or task-loop mode."""
-        directories, worktree = self._nested_execution_scopes()
-        with directories, worktree:
+        resume = self._execution_scope()
+        with resume():
             return await self._invoke_with_context(inputs, session)
 
     async def _invoke_with_context(self, inputs: Any, session: Optional[Session]) -> Dict[str, Any]:
@@ -3979,18 +4005,18 @@ class DeepAgent(BaseAgent):
         stream_modes: Optional[List[StreamMode]] = None,
     ) -> AsyncIterator[Any]:
         """Stream in this task so rails finish only after delivered chunks."""
-        directories, worktree = self._nested_execution_scopes()
+        resume = self._execution_scope()
         chunks = self._stream_with_context(inputs, session, stream_modes)
         try:
             while True:
                 try:
-                    with directories, worktree:
+                    with resume():
                         chunk = await anext(chunks)
                 except StopAsyncIteration:
                     return
                 yield chunk
         finally:
-            with directories, worktree:
+            with resume():
                 await chunks.aclose()
 
     async def _stream_with_context(
@@ -4337,8 +4363,8 @@ class DeepAgent(BaseAgent):
         session: Session,
     ) -> RoundOutcome:
         """Execute one interaction work item and optionally propose follow-up work."""
-        directories, worktree = self._nested_execution_scopes()
-        with directories, worktree:
+        resume = self._execution_scope()
+        with resume():
             return await self._run_one_round_with_context(work, task_id, session)
 
     async def _run_one_round_with_context(
