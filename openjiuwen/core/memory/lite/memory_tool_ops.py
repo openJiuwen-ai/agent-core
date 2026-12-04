@@ -8,6 +8,7 @@ import os
 import re
 from typing import Any, Dict, Optional, TYPE_CHECKING
 
+from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import memory_logger as logger
 from openjiuwen.core.memory.lite.memory_tool_context import MemoryToolContext
 
@@ -139,6 +140,16 @@ async def write_memory_with_context(
         resolved_path = result
         sys_op = ctx.sys_operation if ctx else None
         if sys_op:
+            # fs().write_file() reports the number of bytes written, not the
+            # file size after the write, so it cannot tell whether the target
+            # already existed. Probe with a read before appending: memory
+            # files are small, and a failed read means the file is new.
+            try:
+                probe = await sys_op.fs().read_file(resolved_path)
+                file_existed = probe.code == StatusCode.SUCCESS.code
+            except Exception as probe_error:
+                logger.debug(f"Memory write existence probe failed: {probe_error}")
+                file_existed = False
             write_result = await sys_op.fs().write_file(
                 resolved_path,
                 content=content,
@@ -146,7 +157,7 @@ async def write_memory_with_context(
                 prepend_newline=append,
                 append=True,
             )
-            file_existed = write_result.data.size > 0
+            file_existed = write_result.code == StatusCode.SUCCESS.code and file_existed
             logger.info(f"{'Appended to' if append else 'Wrote'} file: {resolved_path}")
             return {
                 "success": True,
