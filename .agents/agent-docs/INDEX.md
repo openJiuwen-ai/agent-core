@@ -469,12 +469,14 @@ generated: true
 | [D-20261112-1120-goal-assessment-isolation](designs/active/D-20261112-1120-goal-assessment-isolation/design.md) | D | Goal 独立评估的轨迹与执行上下文隔离 | alan_cheng | — |
 | [F_20261103_0928_model-group-routed-model](features/F_20261103_0928_model-group-routed-model.md) | F | 模型组路由模型的全程命名与可观测 | hh0205 | 无独立 D：issue |
 | [F_20261112_1120_goal-assessment-isolation](features/F_20261112_1120_goal-assessment-isolation.md) | F | Goal 评估调用的观测隔离实施 | alan_cheng | [D-20261112-1120-goal-assessment-isolation](designs/active/D-20261112-1120-goal-assessment-isolation/design.md) |
+| [F_20261204_1729_openai-decisions-client](features/F_20261204_1729_openai-decisions-client.md) | F | OpenAI Decisions 原生调用与下游适配 | doujzc | 无独立 D：按已确认的跨仓拆分实施，接口边界见对应 spec。 |
 | [B_20261105_1628_llm-usage-model-name-response-first](bugfix/core_runtime/B_20261105_1628_llm-usage-model-name-response-first.md) | B | LLM usage.model_name 改为响应体 model 优先 | yidaaichixia | 无独立 D：语义纠错类修复；依据 GenAI 语义约定对 gen_ai.response.model 的定义（生成响应的模型名）与同文件 response_model 既有响应体优先取法，无独立方案取舍需要设计文档。 |
 | [B_20261110_2112_anthropic-disabled-thinking-fallback](bugfix/core_runtime/B_20261110_2112_anthropic-disabled-thinking-fallback.md) | B | Anthropic Messages 支持图谱关闭思考失败后的回退 | lin-xiaoyu | 无独立 D：补齐已有请求级关闭思考回退在 Anthropic 非流式调用中的接入。 |
 | [B_20261116_1636_glm53-flash-reasoning-levels](bugfix/core_runtime/B_20261116_1636_glm53-flash-reasoning-levels.md) | B | GLM-5.3-Flash 推理强度与禁用编码修复 | lizhiyuan | 无独立 D：用户已确认继续采用端点/模型族静态能力表；本次仅补齐既有 Zhipu 配置的一个模型族，无独立设计。 |
 | [B_20261116_1708_symphony-temperature-fallback](bugfix/core_runtime/B_20261116_1708_symphony-temperature-fallback.md) | B | Symphony 构图在模型拒绝温度参数后恢复 | lin-xiaoyu | 无独立 D：按已确认的发布线补丁方案扩展已有请求参数回退。 |
 | [B_20261203_1653_empty-text-provider-boundary](bugfix/core_runtime/B_20261203_1653_empty-text-provider-boundary.md) | B | 模型请求空文本过滤与工具空结果语义保护 | zmingh | 无独立 D：修复已有消息内容与工具结果契约，无独立设计。 |
 | [B_20261204_1124_affinity-stream-usage](bugfix/core_runtime/B_20261204_1124_affinity-stream-usage.md) | B | 亲和模式流式响应丢失 usage | MengHan18 | 无独立 D：修复现有 usage 传播契约；用户方案位于工作区 docs_design/D-bug/D3-261204一体机算力亲和usage/02方案/一体机亲和模式usage修复方案.md，未注册独立 D 标识。 |
+| [S_01_openai-decisions](specs/foundation_llm/S_01_openai-decisions.md) | S | OpenAI 原生 Decisions 客户端 | doujzc | — |
 
 <a id="module-core-foundation-llm-model_clients"></a>
 
