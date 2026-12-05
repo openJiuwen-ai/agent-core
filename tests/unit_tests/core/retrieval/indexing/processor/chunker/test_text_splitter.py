@@ -3,12 +3,24 @@
 Text splitter test cases
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from openjiuwen.core.retrieval import TextSplitter, CharSplitter, IndexSentenceSplitter
+from openjiuwen.core.retrieval import TextSplitter, CharSplitter, IndexSentenceSplitter, TextChunker
 from openjiuwen.core.retrieval import Document, TextChunk
+
+
+@pytest.fixture
+def local_hf_tokenizer():
+    tokenizers = pytest.importorskip("tokenizers")
+    transformers = pytest.importorskip("transformers")
+    words = [f"word{i}" for i in range(24)]
+    vocabulary = {"[UNK]": 0, **{word: index + 1 for index, word in enumerate(words)}}
+    backend = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocabulary, unk_token="[UNK]"))
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.WhitespaceSplit()
+    return transformers.PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]", model_max_length=8)
 
 
 class ConcreteTextSplitter(TextSplitter):
@@ -119,6 +131,46 @@ class TestCharSplitter:
 
 class TestIndexSentenceSplitter:
     """Index sentence splitter tests"""
+
+    @staticmethod
+    @pytest.mark.parametrize("chunk_size, overlap", [(4, 0), (8, 0), (16, 1), (None, 1)])
+    def test_hf_long_sentence_preserves_all_tokens(local_hf_tokenizer, chunk_size, overlap):
+        words = [f"word{i}" for i in range(24)]
+        splitter = IndexSentenceSplitter(
+            tokenizer=local_hf_tokenizer, chunk_size=chunk_size, chunk_overlap=overlap, language="en"
+        )
+        chunks = splitter.split(Document(id_="long", text=" ".join(words), metadata={"source": "local"}))
+        size = min(chunk_size, 8) if chunk_size is not None else 8
+        expected = [words[start:start + size] for start in range(0, len(words), size - overlap)]
+
+        assert [chunk.text.split() for chunk in chunks] == expected
+        assert all(chunk.doc_id == "long" and chunk.metadata["source"] == "local" for chunk in chunks)
+        assert all(len(local_hf_tokenizer.encode(chunk.text, add_special_tokens=False)) <= size for chunk in chunks)
+
+    @staticmethod
+    @pytest.mark.parametrize("chunk_size", [4, 8, 16])
+    def test_hf_document_chunking_preserves_all_tokens(local_hf_tokenizer, chunk_size):
+        words = [f"word{i}" for i in range(24)]
+        chunker = TextChunker(
+            chunk_unit="token", chunk_size=chunk_size, chunk_overlap=0,
+            embed_model=SimpleNamespace(tokenizer=local_hf_tokenizer),
+        )
+        chunks = chunker.chunk_documents([Document(id_="long", text=" ".join(words), metadata={"source": "local"})])
+        size = min(chunk_size, 8)
+
+        assert [chunk.text.split() for chunk in chunks] == [words[start:start + size] for start in range(0, 24, size)]
+        assert all(chunk.doc_id == "long" and chunk.metadata["source"] == "local" for chunk in chunks)
+        assert [chunk.metadata["chunk_index"] for chunk in chunks] == list(range(len(chunks)))
+        assert all(chunk.metadata["total_chunks"] == len(chunks) for chunk in chunks)
+
+    @staticmethod
+    @pytest.mark.parametrize("text", ["", "word0 word1 word2"])
+    def test_hf_short_input_unchanged(local_hf_tokenizer, text):
+        splitter = IndexSentenceSplitter(
+            tokenizer=local_hf_tokenizer, chunk_size=4, chunk_overlap=0, language="en"
+        )
+        chunks = splitter.split(Document(text=text))
+        assert [chunk.text for chunk in chunks] == ([text] if text else [])
 
     @staticmethod
     @pytest.mark.parametrize("overlap, expected_overlap, second_start", [(0, 0, 10), (None, 2, 8), (4, 4, 6)])
