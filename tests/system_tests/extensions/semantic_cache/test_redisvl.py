@@ -135,7 +135,9 @@ class TestRedisVLIntegration(unittest.IsolatedAsyncioTestCase):
         async def release_when_queued() -> None:
             await asyncio.wait_for(all_leaders.wait(), timeout=5.0)
             deadline = asyncio.get_running_loop().time() + 5.0
-            while cache.stats.lookups < 32 and asyncio.get_running_loop().time() < deadline:
+            for _ in range(1000):
+                if cache.stats.lookups >= 32 or asyncio.get_running_loop().time() >= deadline:
+                    break
                 await asyncio.sleep(0.005)
             await asyncio.sleep(0.05)
             release.set()
