@@ -464,10 +464,18 @@ class _JiuwenBoxClient:
         stdin: str | None = None,
     ) -> dict[str, Any]:
         timeout_seconds = _normalize_exec_timeout(timeout)
+        env: Dict[str, str] | None = None
+        if environment is not None:
+            # The exec JSON API cannot express "unset this variable": dropping
+            # a key means the server keeps its base-environment default for it.
+            # This is NOT equivalent to the aio/adx providers or the local
+            # fallback, which clear null entries (unset -- KEY / pop). Dropping
+            # here intentionally preserves the server default instead.
+            env = {key: value for key, value in environment.items() if value is not None}
         body: dict[str, Any] = {
             "command": command,
             "workdir": cwd,
-            "env": environment,
+            "env": env,
             "stdin": stdin,
             "timeout_seconds": timeout_seconds,
         }
