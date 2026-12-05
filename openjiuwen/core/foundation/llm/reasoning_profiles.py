@@ -184,7 +184,7 @@ REASONING_PROFILES: tuple[ReasoningProfile, ...] = (
         "enable_thinking",
         "dashscope_budget",
     ),
-    ReasoningProfile("dashscope", ("deepseek-v4-*",), DEEPSEEK_V4, "deepseek", "deepseek_anthropic"),
+    ReasoningProfile("dashscope", ("deepseek-v4*",), DEEPSEEK_V4, "deepseek", "deepseek_anthropic"),
     # Same Model Studio endpoint: output_config.effort supports high/max for
     # glm-5.2 (default max), so the Anthropic protocol keeps the GLM levels.
     ReasoningProfile(
@@ -204,7 +204,13 @@ REASONING_PROFILES: tuple[ReasoningProfile, ...] = (
     ReasoningProfile("dashscope", ("kimi-k3*",), KIMI_K3, "kimi_k3", "kimi_k3"),
 
     # DeepSeek official.
-    ReasoningProfile("deepseek", ("deepseek-v4-*",), DEEPSEEK_V4, "deepseek", "deepseek_anthropic"),
+    ReasoningProfile(
+        "deepseek",
+        ("deepseek-v4*", "deepseek-flash*", "deepseek-pro*"),
+        DEEPSEEK_V4,
+        "deepseek",
+        "deepseek_anthropic",
+    ),
 
     # Moonshot/Kimi official and Coding Plan.
     ReasoningProfile("moonshot", ("kimi-k3*",), KIMI_K3, "kimi_k3", "kimi_k3"),
@@ -274,11 +280,11 @@ REASONING_PROFILES: tuple[ReasoningProfile, ...] = (
         "thinking_toggle",
         "anthropic_toggle",
     ),
-    ReasoningProfile("volcengine", ("deepseek-v4-*",), DEEPSEEK_V4, "deepseek", "deepseek_anthropic"),
+    ReasoningProfile("volcengine", ("deepseek-v4*",), DEEPSEEK_V4, "deepseek", "deepseek_anthropic"),
     ReasoningProfile("volcengine", ("doubao-1.5-pro*",), UNSUPPORTED, "unsupported", "unsupported"),
 
     # Baidu Qianfan, including models proxied from other vendors.
-    ReasoningProfile("qianfan", ("deepseek-v4-*",), DEEPSEEK_V4, "deepseek", "deepseek_anthropic"),
+    ReasoningProfile("qianfan", ("deepseek-v4*",), DEEPSEEK_V4, "deepseek", "deepseek_anthropic"),
     ReasoningProfile("qianfan", ("glm-5.2*",), TOGGLE, "thinking_toggle", "anthropic_toggle"),
     ReasoningProfile(
         "qianfan",
@@ -344,7 +350,13 @@ MODEL_REASONING_FALLBACKS: tuple[ReasoningProfile, ...] = (
         "enable_thinking",
         "dashscope_budget",
     ),
-    ReasoningProfile("*", ("deepseek-v4-*",), DEEPSEEK_V4, "deepseek", "deepseek_anthropic"),
+    ReasoningProfile(
+        "*",
+        ("deepseek-v4*", "deepseek-flash*", "deepseek-pro*"),
+        DEEPSEEK_V4,
+        "deepseek",
+        "deepseek_anthropic",
+    ),
     ReasoningProfile("*", ("kimi-k3*",), KIMI_K3, "kimi_k3", "kimi_k3"),
     ReasoningProfile("*", ("kimi-k2.7-code*", "kimi-k2-thinking*"), ALWAYS_ON, "always_on", "always_on"),
     ReasoningProfile("*", ("kimi-k2.6*", "kimi-k2.5*"), TOGGLE, "thinking_toggle", "anthropic_toggle"),
