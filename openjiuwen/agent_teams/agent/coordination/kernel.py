@@ -280,6 +280,19 @@ class CoordinationKernel:
         )
         self._arm_takeover_nudge(member_name)
 
+    def is_member_exhausted(self) -> bool:
+        """Whether this member's current dispatch cycle is exhausted.
+
+        Member-side probe used by self-healing sweeps (stale-claim) so an
+        exhausted member is not woken again by its own backlog. The flag is
+        one-shot per dispatch and reset in ``start``; the leader never sets
+        it (returns False).
+        """
+        return bool(
+            self._host.role != TeamRole.LEADER
+            and self._exhaustion_reported
+        )
+
     async def on_member_exhausted(self, cause: str) -> None:
         """成员侧耗尽收口：摘牌→回池→通报。
 
@@ -359,22 +372,42 @@ class CoordinationKernel:
                 backend.team_name, member_name,
             )
             for task in tasks:
-                if task.status not in (
+                if task.status in (
                         TaskStatus.IN_PROGRESS.value,
                         TaskStatus.PLANNING.value,
                         TaskStatus.IN_REVIEW.value,
                 ):
-                    continue
-                try:
-                    await backend.db.task.reset_task(task.task_id)
-                    repooled.append(task.task_id)
-                except Exception:  # noqa: BLE001 - per-task fail-open
-                    team_logger.warning(
-                        "[CoordinationKernel] [%s] repool task %s failed",
-                        context,
-                        task.task_id,
-                        exc_info=True,
-                    )
+                    try:
+                        await backend.db.task.reset_task(task.task_id)
+                        repooled.append(task.task_id)
+                    except Exception:  # noqa: BLE001 - per-task fail-open
+                        team_logger.warning(
+                            "[CoordinationKernel] [%s] repool task %s failed",
+                            context,
+                            task.task_id,
+                            exc_info=True,
+                        )
+                elif (
+                        task.status == TaskStatus.PENDING.value
+                        and task.assignee
+                ):
+                    # 已指派未开工的任务不在三态回池口径内；不释放的话，
+                    # 耗尽成员的 stale-claim 扫描会把它当成自己的 backlog
+                    # 反复自唤醒。
+                    try:
+                        released = await backend.db.task.release_pending_assignment(
+                            task.task_id,
+                        )
+                        if released is not None:
+                            repooled.append(task.task_id)
+                    except Exception:  # noqa: BLE001 - per-task fail-open
+                        team_logger.warning(
+                            "[CoordinationKernel] [%s] release pending "
+                            "assignment %s failed",
+                            context,
+                            task.task_id,
+                            exc_info=True,
+                        )
         except Exception:  # noqa: BLE001 - fail-open
             team_logger.warning(
                 "[CoordinationKernel] [%s] list tasks failed: %s",

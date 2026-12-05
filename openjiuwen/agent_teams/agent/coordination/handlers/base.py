@@ -49,11 +49,11 @@ class BaseCoordinationHandler:
     EVENT_METHOD_MAP: ClassVar[dict[str, str]] = {}
 
     def __init__(
-        self,
-        host: "DispatcherHost",
-        blueprint: TeamAgentBlueprint,
-        infra: TeamInfra,
-        poll_ctrl: "PollController",
+            self,
+            host: "DispatcherHost",
+            blueprint: TeamAgentBlueprint,
+            infra: TeamInfra,
+            poll_ctrl: "PollController",
     ) -> None:
         # ``host`` satisfies both AgentRoundController and
         # TeamLifecycleController (it is the owning TeamAgent);
@@ -70,6 +70,29 @@ class BaseCoordinationHandler:
     def get_callbacks(self) -> dict[str, EventCallback]:
         """Return ``event_key -> bound method`` for framework registration."""
         return {event_key: getattr(self, method_name) for event_key, method_name in self.EVENT_METHOD_MAP.items()}
+
+    def _member_exhausted(self) -> bool:
+        """Whether this member's dispatch cycle is exhausted.
+
+        Self-healing sweeps use this to avoid waking an exhausted member
+        again (its backlog may still carry a PENDING-with-assignee task).
+        Fail-open: a host without the capability reports False, keeping the
+        sweep's previous behavior for older wiring / test doubles.
+        """
+        probe = getattr(self._round, "is_member_exhausted", None)
+        if probe is None:
+            return False
+        try:
+            return probe() is True
+        except Exception:  # noqa: BLE001 - probe must not break the sweep
+            from openjiuwen.core.common.logging import team_logger
+
+            team_logger.warning(
+                "[{}] member exhaustion probe failed in stale sweep",
+                self._blueprint.member_name or "?",
+                exc_info=True,
+            )
+            return False
 
     async def _retire_polls_if_storage_gone(self, exc: BaseException) -> bool:
         """团队存储已删除（session.delete 删表）时自我停轮，返回是否已处理。
