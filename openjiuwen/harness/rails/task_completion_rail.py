@@ -139,6 +139,7 @@ class TaskCompletionRail(DeepAgentRail):
         self._goal_report_sink: Optional["GoalReportSink"] = None
         self._goal_evaluator: Optional["GoalEvaluator"] = None
         self._goal_tools: List[Tool] = []
+        self._early_goal_tool_binding: tuple[int, str, Optional[str], Optional[str]] | None = None
         self._is_goal_round = False
         self._current_goal_id: Optional[str] = None
         self._current_revision: Optional[int] = None
@@ -296,7 +297,18 @@ class TaskCompletionRail(DeepAgentRail):
             inherited = getattr(agent, "goal_manager", None)
             if inherited is not None:
                 self.set_goal_manager(inherited)
+        self.bind_goal_tools(agent)
+
+    def bind_goal_tools(self, agent: Any, *, early: bool = False) -> None:
+        """Expose the goal tools without initializing or mounting the rail."""
         if self._goal_manager is None:
+            return
+        if self._goal_report_sink is None:
+            self.set_goal_manager(self._goal_manager)
+
+        ability_manager = getattr(agent, "ability_manager", None)
+        if ability_manager is None:
+            logger.warning("TaskCompletionRail: agent has no ability_manager; goal tools were not registered")
             return
 
         from openjiuwen.harness.tools.goal import (
@@ -308,53 +320,51 @@ class TaskCompletionRail(DeepAgentRail):
         language = self._resolve_goal_language(
             getattr(agent, "system_prompt_builder", None)
         )
-        self._goal_language = language
-        tools: List[Tool] = [
-            SubmitGoalReportTool(
-                self._goal_report_sink,
-                language=language,
-                agent_id=agent_id,
-            ),
-            GetCurrentGoalTool(
-                self._goal_manager,
-                language=language,
-                agent_id=agent_id,
-            ),
-        ]
-        if hasattr(agent, "ability_manager"):
-            for tool in tools:
-                agent.ability_manager.add_ability(tool.card, tool)
-            self._goal_tools = tools
-            logger.info(
-                "TaskCompletionRail: registered submit_goal_report "
-                "and get_current_goal tools"
-            )
-        else:
-            logger.warning(
-                "TaskCompletionRail.init: agent has no ability_manager; "
-                "goal tools were not registered"
-            )
+        self.goal_language = language
+        binding = (id(self._goal_manager), language, agent_id, getattr(ability_manager, "_owner_id", None))
+        if self._early_goal_tool_binding != binding:
+            if self._early_goal_tool_binding is not None:
+                self.remove_goal_tools(agent)
+            self._goal_tools = [
+                SubmitGoalReportTool(self._goal_report_sink, language=language, agent_id=agent_id),
+                GetCurrentGoalTool(self._goal_manager, language=language, agent_id=agent_id),
+            ]
+        self._early_goal_tool_binding = binding if early else None
+
+        lookup = getattr(ability_manager, "get", None)
+        registered = False
+        for tool in self._goal_tools:
+            if not callable(lookup) or lookup(tool.card.name) is not tool.card:
+                ability_manager.add_ability(tool.card, tool)
+                registered = True
+        if registered:
+            logger.info("TaskCompletionRail: registered submit_goal_report and get_current_goal tools")
+
+    def owns_goal_tools(self, agent: Any) -> bool:
+        """Whether any tool card currently belongs to this rail."""
+        ability_manager = getattr(agent, "ability_manager", None)
+        lookup = getattr(ability_manager, "get", None)
+        return callable(lookup) and any(lookup(tool.card.name) is tool.card for tool in self._goal_tools)
 
     def uninit(self, agent: Any) -> None:
         """Remove the goal tools."""
-        if not hasattr(agent, "ability_manager"):
-            self._goal_tools = []
-            self.attachment_manager = None
-            return
-        for tool in self._goal_tools:
-            name = getattr(tool.card, "name", None)
-            if not name:
-                continue
-            try:
-                agent.ability_manager.remove_ability(name)
-            except Exception:
-                logger.debug(
-                    "TaskCompletionRail: failed to remove goal tool %s",
-                    name,
-                    exc_info=True,
-                )
-        self._goal_tools = []
+        self.remove_goal_tools(agent)
         self.attachment_manager = None
+
+    def remove_goal_tools(self, agent: Any) -> None:
+        """Remove tools by card identity when the registrar supports lookup."""
+        ability_manager = getattr(agent, "ability_manager", None)
+        if ability_manager is not None:
+            lookup = getattr(ability_manager, "get", None)
+            for tool in self._goal_tools:
+                name = tool.card.name
+                try:
+                    if not callable(lookup) or lookup(name) is tool.card:
+                        ability_manager.remove_ability(name)
+                except Exception:
+                    logger.debug("TaskCompletionRail: failed to remove goal tool %s", name, exc_info=True)
+        self._goal_tools = []
+        self._early_goal_tool_binding = None
 
     # -- lifecycle hooks --
 
