@@ -81,6 +81,7 @@ class JiuwenMemoryRail(DeepAgentRail):
 
     priority = 75
     PREFETCH_TIMEOUT = 5.0
+    _unified_memory_prompt = False
 
     def __init__(
         self,
@@ -99,6 +100,7 @@ class JiuwenMemoryRail(DeepAgentRail):
         self._agent_id = agent_id
         self._session_id = session_id
         self._session_end_extract = session_end_extract
+        self._prompt_name = SectionName.MEMORY if self._unified_memory_prompt else SectionName.EXTERNAL_MEMORY
         self._initialized = False
         self._available = True
         # Abilities this rail actually registered, mapped from tool name to the
@@ -148,14 +150,19 @@ class JiuwenMemoryRail(DeepAgentRail):
             return
 
         self._register_provider_tools(agent)
-        # Inject provider's static system prompt block
-        if self.system_prompt_builder:
-            prompt_block = self._provider.system_prompt_block()
-            if prompt_block:
-                lang = getattr(self.system_prompt_builder, "language", "cn")
-                section = build_external_memory_section(prompt_block, language=lang)
-                if section:
-                    self.system_prompt_builder.add_section(section)
+        self._sync_memory_prompt()
+
+    def _sync_memory_prompt(self) -> None:
+        builder = self.system_prompt_builder
+        if builder is None:
+            return
+        language = getattr(builder, "language", "cn")
+        section = build_external_memory_section(self._provider.system_prompt_block(), language=language)
+        if section is not None:
+            if self._unified_memory_prompt:
+                section.name = self._prompt_name
+                section.priority = 50
+            builder.add_section(section)
 
     def uninit(self, agent) -> None:
         self._turn_buffer.clear()
@@ -175,7 +182,7 @@ class JiuwenMemoryRail(DeepAgentRail):
 
         # Remove prompt sections
         if self.system_prompt_builder is not None:
-            self.system_prompt_builder.remove_section(SectionName.EXTERNAL_MEMORY)
+            self.system_prompt_builder.remove_section(self._prompt_name)
             self.system_prompt_builder.remove_section(EXTERNAL_MEMORY_PREFETCH_SECTION)
             self.system_prompt_builder = None
         self.attachment_manager = None
@@ -257,6 +264,10 @@ class JiuwenMemoryRail(DeepAgentRail):
         if not self._initialized or not self._available:
             await self._clear_prefetch_attachment(ctx)
             return
+
+        builder = self.system_prompt_builder
+        if self._unified_memory_prompt and builder is not None and not builder.has_section(self._prompt_name):
+            self._sync_memory_prompt()
 
         # Remove old cached prefetch section
         if self.system_prompt_builder is not None:
