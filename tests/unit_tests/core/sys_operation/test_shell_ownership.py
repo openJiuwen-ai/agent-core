@@ -280,8 +280,37 @@ async def test_posix_shell_and_exec_plans_both_detach_terminal(spawn_runtime, mo
     with pytest.MonkeyPatch.context() as local:
         local.setattr(shell_module.os, "name", "posix")
         assert await shell._create_subprocess("unused", ".", {}) is process
-    wrapper.assert_called_once_with(["/bin/sh", "-c", arguments] if use_shell else arguments)
+    wrapper.assert_called_once_with(
+        ["/bin/sh", "-c", arguments] if use_shell else arguments,
+        process_group=4567,
+    )
     assert execute.call_args.args == tuple(wrapped)
     assert execute.call_args.kwargs["process_group"] == 4567
+    assert "start_new_session" not in execute.call_args.kwargs
+    assert "preexec_fn" not in execute.call_args.kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_shell", [False, True])
+async def test_uvloop_joins_the_guardian_group_without_process_group_kwarg(spawn_runtime, monkeypatch, use_shell):
+    shell, process, owner = spawn_runtime
+    arguments = "echo 'literal $HOME ; text'" if use_shell else ["/bin/bash", "-lc", "echo hi"]
+    monkeypatch.setattr(shell, "_resolve_execution_plan", Mock(return_value=(arguments, use_shell, "sh")))
+    wrapped = ["python", "helper.py", "--join-process-group", "4567", "command"]
+    wrapper = Mock(return_value=wrapped)
+    monkeypatch.setattr(shell_module, "wrap_posix_command", wrapper)
+    monkeypatch.setattr(shell_module, "loop_supports_process_group_kwarg", lambda: False)
+    execute = AsyncMock(return_value=process)
+    monkeypatch.setattr(shell_module.asyncio, "create_subprocess_exec", execute)
+    owner.spawn_options.return_value = {"process_group": 4567}
+    with pytest.MonkeyPatch.context() as local:
+        local.setattr(shell_module.os, "name", "posix")
+        assert await shell._create_subprocess("unused", ".", {}) is process
+    wrapper.assert_called_once_with(
+        ["/bin/sh", "-c", arguments] if use_shell else arguments,
+        process_group=4567,
+    )
+    assert execute.call_args.args == tuple(wrapped)
+    assert "process_group" not in execute.call_args.kwargs
     assert "start_new_session" not in execute.call_args.kwargs
     assert "preexec_fn" not in execute.call_args.kwargs
