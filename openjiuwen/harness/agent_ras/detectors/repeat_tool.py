@@ -86,6 +86,11 @@ class ToolCallRecord:
     # read-before-edit): excluded from the hard failing streak, counted
     # separately against recoverable_error_threshold.
     recoverable: bool = False
+    # Normalized identity of a failure (structured error code, else the
+    # normalized error text). The hard streak only counts consecutive failures
+    # sharing this signature, so a model that keeps changing its strategy is
+    # not mistaken for a loop.
+    error_signature: str = ""
     # LLM turn the call belongs to (incremented on each BEFORE_MODEL_CALL).
     # 0 = untagged (legacy stash / no model-call signal seen); untagged
     # records never collapse with each other.
@@ -99,6 +104,7 @@ class ToolCallRecord:
             "timestamp": self.timestamp,
             "has_error": self.has_error,
             "recoverable": self.recoverable,
+            "error_signature": self.error_signature,
             "batch_seq": self.batch_seq,
         }
 
@@ -126,6 +132,7 @@ class ToolCallRecord:
             timestamp=timestamp,
             has_error=bool(payload.get("has_error")),
             recoverable=bool(payload.get("recoverable")),
+            error_signature=str(payload.get("error_signature") or ""),
             batch_seq=max(0, batch_seq),
         )
 
@@ -154,6 +161,10 @@ class ToolResultErrorDetector:
     _RECOVERABLE_ERROR_CODES = frozenset({
         "read_before_edit",
         "file_modified_externally",
+        # PPT live tools: resending with a fresh requestId / revision recovers
+        # without changing strategy, so these must not consume the hard budget.
+        "pptx_request_id_conflict",
+        "stale_slide_revision",
     })
     # Substrings that mark a recoverable precondition failure inside free
     # error text (matched case-insensitively). Hosts may register more via
@@ -216,6 +227,10 @@ class ToolResultErrorDetector:
             if isinstance(code, str) and code.strip().lower() in ToolResultErrorDetector._RECOVERABLE_ERROR_CODES:
                 return True
         err = payload.get("error")
+        if isinstance(err, dict):
+            code = err.get("code") or err.get("error_code") or err.get("errorCode")
+            if isinstance(code, str) and code.strip().lower() in ToolResultErrorDetector._RECOVERABLE_ERROR_CODES:
+                return True
         if isinstance(err, str) and err:
             lower = err.lower()
             return any(
@@ -582,6 +597,9 @@ class RepeatToolCallDetector:
             or ToolResultErrorDetector.is_recoverable(signal.tool_msg_content)
             or ToolResultErrorDetector.is_recoverable(signal.error)
         )
+        error_signature = (
+            RepeatToolCallDetector._error_signature(signal) if has_error else ""
+        )
 
         async with self._lock(sid):
             history = self._history(sid)
@@ -593,6 +611,7 @@ class RepeatToolCallDetector:
                     timestamp=time.time(),
                     has_error=has_error,
                     recoverable=recoverable,
+                    error_signature=error_signature,
                     batch_seq=self._batch_seq.get(sid, 0),
                 )
             )
@@ -770,6 +789,124 @@ class RepeatToolCallDetector:
             json.dumps(normalized, sort_keys=True, default=str).encode()
         ).hexdigest()
 
+    _ERROR_CODE_PATTERN = re.compile(r'"code"\s*:\s*"([A-Za-z][A-Za-z0-9_.-]+)"')
+
+    @staticmethod
+    def _structured_error_code(value: Any) -> str:
+        """Best-effort structured error code from a tool result / signal field."""
+        if isinstance(value, dict):
+            for key in ("error_code", "errorCode"):
+                raw = value.get(key)
+                if isinstance(raw, str) and raw.strip():
+                    return raw.strip().upper()
+            error = value.get("error")
+            if isinstance(error, dict):
+                code = RepeatToolCallDetector._structured_error_code(error)
+                if code:
+                    return code
+            raw_code = value.get("code")
+            if isinstance(raw_code, str) and raw_code.strip():
+                return raw_code.strip().upper()
+            for key in ("result", "content"):
+                raw = value.get(key)
+                if isinstance(raw, str):
+                    code = RepeatToolCallDetector._structured_error_code(raw)
+                    if code:
+                        return code
+            return ""
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return ""
+            if text[0] in "{[":
+                try:
+                    parsed = json.loads(text)
+                except (TypeError, ValueError):
+                    parsed = None
+                if isinstance(parsed, (dict, list)):
+                    return RepeatToolCallDetector._structured_error_code(parsed)
+            match = RepeatToolCallDetector._ERROR_CODE_PATTERN.search(text)
+            return match.group(1).upper() if match else ""
+        return ""
+
+    @staticmethod
+    def _normalize_error_text(value: Any) -> str:
+        """First error line with volatile digits collapsed, for grouping."""
+        if isinstance(value, dict):
+            failures = value.get("failures")
+            if isinstance(failures, list):
+                for failure in failures:
+                    if not isinstance(failure, dict):
+                        continue
+                    text = RepeatToolCallDetector._normalize_error_text(
+                        failure.get("error") or failure.get("message")
+                    )
+                    if text:
+                        return text
+            for key in ("error", "message", "detail"):
+                raw = value.get(key)
+                if isinstance(raw, str) and raw.strip():
+                    return RepeatToolCallDetector._normalize_error_text(raw)
+            return ""
+        if not isinstance(value, str):
+            return ""
+        first = next((line.strip() for line in value.splitlines() if line.strip()), "")
+        first = re.sub(r"\d+", "#", first)
+        first = re.sub(r"\s+", " ", first)
+        return first[:160]
+
+    @classmethod
+    def _error_signature(cls, signal: Signal) -> str:
+        """Identity of a failure: structured code, else the normalized text."""
+        code = (
+            cls._structured_error_code(signal.tool_result)
+            or cls._structured_error_code(signal.tool_msg_content)
+            or cls._structured_error_code(signal.error)
+        )
+        if code:
+            return f"code:{code}"
+        text = (
+            cls._normalize_error_text(signal.tool_msg_content)
+            or cls._normalize_error_text(signal.tool_result)
+            or cls._normalize_error_text(signal.error)
+        )
+        return f"text:{text}" if text else ""
+
+    @classmethod
+    def _get_failing_tool_signature_streaks(
+        cls,
+        history: list[ToolCallRecord],
+        tool_name: str,
+    ) -> tuple[int, int, str]:
+        """Return (same-signature units, hard total units, latest signature).
+
+        The run is the tail of consecutive failing calls to ``tool_name``;
+        a success or a different tool ends it. Only failures sharing the latest
+        signature advance the primary streak. ``hard_total`` counts every
+        non-recoverable failure in the run and acts as the rotation backstop:
+        a model that alternates between several bad strategies keeps changing
+        the signature, so it needs the total cap rather than the signature cap.
+        """
+        run: list[ToolCallRecord] = []
+        for record in reversed(history):
+            if record.tool_name != tool_name:
+                break
+            if not record.has_error:
+                break
+            run.append(record)
+        run.reverse()
+        hard = [record for record in run if not record.recoverable]
+        if not hard:
+            return 0, 0, ""
+        latest = hard[-1].error_signature or ""
+        matched: list[ToolCallRecord] = []
+        for record in reversed(hard):
+            if (record.error_signature or "") != latest:
+                break
+            matched.append(record)
+        matched.reverse()
+        return cls._count_units(matched), cls._count_units(hard), latest
+
     def _detect(
         self,
         history: list[ToolCallRecord],
@@ -796,14 +933,18 @@ class RepeatToolCallDetector:
                 },
             )
 
-        hard_units, recoverable_units, fail_count = self._get_failing_tool_streaks(
+        _hard_units, recoverable_units, fail_count = self._get_failing_tool_streaks(
             history, tool_name,
+        )
+        signature_units, hard_total_units, _signature = (
+            self._get_failing_tool_signature_streaks(history, tool_name)
         )
         unknown_critical = self._unknown_tool_critical_threshold(cfg)
         unknown_warning = self._unknown_tool_warning_threshold(cfg)
         recoverable_critical = max(1, cfg.recoverable_error_threshold)
         recoverable_warning = max(1, cfg.recoverable_error_threshold // 2)
-        if hard_units >= unknown_critical:
+        hard_total_critical = max(unknown_critical, cfg.hard_failure_total_threshold)
+        if signature_units >= unknown_critical or hard_total_units >= hard_total_critical:
             detector_kind, msg_key = self._failing_tool_msg_keys(tool_name)
             return self._build(
                 AnomalyKind.REPEAT_TOOL_CALL,
@@ -830,7 +971,7 @@ class RepeatToolCallDetector:
                     "tool_arguments": tool_arguments,
                 },
             )
-        if hard_units >= unknown_warning:
+        if signature_units >= unknown_warning:
             detector_kind, msg_key = self._failing_tool_msg_keys(
                 tool_name, warning=True,
             )
