@@ -59,6 +59,21 @@ def test_round_boundary_tags_budget_stop():
     assert result["stop_reason"] == "max_rounds"
 
 
+def test_round_boundary_tags_member_exhausted_wrap_up():
+    class _Rail:
+        def consume_member_exhausted_endgame(self):
+            return True
+
+    fake = SimpleNamespace(
+        loop_coordinator=None,
+        _task_completion_rail=_Rail(),
+    )
+    result = NativeHarness._tag_budget_result_at_boundary(
+        fake, {"output": "summary", "result_type": "answer"},
+    )
+    assert result["stop_reason"] == "member_exhausted"
+
+
 def test_round_boundary_tags_total_budget():
     fake, _, _ = _fake_harness(
         should_continue=False, stop_reason="RoundBudgetExhaustedEvaluator",

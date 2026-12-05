@@ -221,6 +221,43 @@ def render_budget_wrap_up_event(payload: dict | None = None) -> str:
     )
 
 
+def render_member_exhausted_wrap_up_event(payload: dict | None = None) -> str:
+    """Render the all-members-exhausted wrap-up trigger.
+
+    Same ``<team-event>`` envelope as every other framework trigger. The
+    payload carries ``members`` (exhausted names), ``repooled`` (unassigned
+    PENDING ids) and ``counts`` (pending/blocked/completed).
+    """
+    from openjiuwen.agent_teams.i18n import get_language, t
+    from openjiuwen.harness.prompts.sections.task_completion import (
+        format_assigned_tasks,
+    )
+
+    data = payload or {}
+    raw_counts = data.get("counts")
+    counts = raw_counts if isinstance(raw_counts, dict) else {}
+    none_text = t("dispatcher.member_exhausted_wrap_up_none")
+    members = ", ".join(str(m) for m in (data.get("members") or [])) or none_text
+    tasks = ", ".join(str(x) for x in (data.get("repooled") or [])) or none_text
+    assigned_tasks = data.get("assigned_tasks")
+    assigned_text = format_assigned_tasks(
+        assigned_tasks if isinstance(assigned_tasks, list) else None,
+        language=get_language(),
+    )
+    return render_event(
+        kind="member-exhausted-wrap-up",
+        body=t(
+            "dispatcher.member_exhausted_wrap_up",
+            members=members,
+            pending=int(counts.get("pending", 0)),
+            blocked=int(counts.get("blocked", 0)),
+            completed=int(counts.get("completed", 0)),
+            tasks=tasks,
+            assigned=assigned_text,
+        ),
+    )
+
+
 def render_team_context(*, body: str) -> str:
     """Render standing team state as a ``<team-context>`` XML block.
 
@@ -297,6 +334,7 @@ __all__ = [
     "SNAPSHOT_EVENT_KINDS",
     "drop_superseded_snapshots",
     "render_budget_wrap_up_event",
+    "render_member_exhausted_wrap_up_event",
     "render_event",
     "render_inbound",
     "render_team_context",

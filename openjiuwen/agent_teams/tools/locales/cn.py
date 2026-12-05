@@ -291,6 +291,11 @@ STRINGS: dict[str, str] = {
         "请把它手上的遗留工作改派给名册上其他仍在团队中的成员"
         "（create_task 换 assignee / send_message 给其他成员）。"
     ),
+    "send_message.error_member_exhausted": (
+        "成员 {to} 本轮已因模型/预算耗尽退出，不会再处理消息。"
+        "不要重复催促；请改派其他成员。若已无可改派的成员，"
+        "请直接汇总已完成/未完成事项并结束本轮，不要反复重试。"
+    ),
     "send_message.error_content_too_long": (
         "'content' 过长（{actual} 字符，上限 {limit}）：这个体量的内容是产物，不是消息。"
         "先用 write_file 把正文写到团队共享工作空间 .team/ 下的文件，再重发本消息，"
