@@ -1761,6 +1761,26 @@ class NativeHarness(DeepAgent):
         chain at the round boundary, so a budget stop reason is available
         before the round result is written to the stream.
         """
+        # Member-exhausted wrap-up round: the rail is armed by the kernel
+        # when every non-leader member exhausted with unassigned PENDING
+        # tasks. Tag the round result so the consumer closes it without
+        # waiting for the 600s kill fallback.
+        rail = getattr(self, "_task_completion_rail", None)
+        consume = getattr(rail, "consume_member_exhausted_endgame", None)
+        if callable(consume):
+            try:
+                endgame = consume() is True
+            except Exception:  # noqa: BLE001 - tagging must not break a round
+                endgame = False
+            if endgame:
+                tagged = dict(result) if isinstance(result, dict) else result
+                if isinstance(tagged, dict):
+                    tagged["stop_reason"] = "member_exhausted"
+                logger.warning(
+                    "[NativeHarness] member-exhausted wrap-up round ended: "
+                    "stop_reason=member_exhausted",
+                )
+                return tagged
         coordinator = self.loop_coordinator
         if coordinator is None:
             return result
