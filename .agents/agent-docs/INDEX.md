@@ -574,6 +574,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261104_1720_tool-execution-environment](features/F_20261104_1720_tool-execution-environment.md) | F | 工具执行环境作用域 | alan_cheng | 无独立 D：无独立 D；在现有 harness 工具调用与 team 会话存储契约上的小范围扩展。 |
+| [F_20261201_2008_shell-sandbox-validator-hook](features/F_20261201_2008_shell-sandbox-validator-hook.md) | F | 本地 shell 沙箱宿主校验器扩展点 | CharlesWang2030 | 无独立 D：无独立 D；解决宿主必须继承 ShellOperation 才能补充沙箱校验、而子类会让 BashTool 本地路径分析失效的问题，属于现有沙箱契约上的加法式扩展。关联 GitCode issue |
 | [B_20261104_2054_recovered-context-seed-and-execution-environment](bugfix/agent_teams/B_20261104_2054_recovered-context-seed-and-execution-environment.md) | B | 冷恢复后成员策略 seed 与执行环境传递修复 | alan_cheng | 无独立 D：无独立 D；修复 F_20261104_1720_tool-execution-environment / F_20261104_1721_session-execution-settings 在冷恢复与远程调用路径上的遗漏。 |
 
 <a id="module-core-workflow"></a>

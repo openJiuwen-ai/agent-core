@@ -3,13 +3,16 @@
 
 import asyncio
 import codecs
+import inspect
 import locale
 import os
 import platform
 import re
 import shlex
 import shutil
-from typing import Optional, Dict, Any, AsyncIterator, Callable, List, Literal, Tuple
+import threading
+from types import MappingProxyType
+from typing import Optional, Dict, Any, AsyncIterator, Callable, List, Literal, Mapping, Tuple
 
 import pathlib
 from openjiuwen.core.common.exception.codes import StatusCode
@@ -259,6 +262,40 @@ def _normalize_windows_paths_for_bash(command: str) -> str:
 
     normalized = _QUOTED_WINDOWS_PATH_PATTERN.sub(replace_path, command)
     return _UNQUOTED_WINDOWS_PATH_PATTERN.sub(replace_path, normalized)
+
+
+# Host-supplied sandbox validator: (command, resolved cwd, resolved sandbox roots,
+# final subprocess environment). Returning an error string denies the command;
+# raising an exception also denies it.
+SandboxCommandValidator = Callable[
+    [str, pathlib.Path, tuple[pathlib.Path, ...], Mapping[str, str]], str | None
+]
+
+# Process-wide registry. Entries are (optional caller key, validator). Keeping it
+# at module scope means registering through a subclass cannot shadow validators
+# registered through the base class.
+_SANDBOX_VALIDATORS: tuple[tuple[object | None, SandboxCommandValidator], ...] = ()
+_SANDBOX_VALIDATORS_LOCK = threading.Lock()
+
+
+def _sandbox_validator_matches(left: SandboxCommandValidator, right: SandboxCommandValidator) -> bool:
+    if left is right:
+        return True
+    try:
+        return bool(left == right)
+    except Exception:
+        return False
+
+
+def _sandbox_validator_key_matches(left: object | None, right: object) -> bool:
+    if left is None:
+        return False
+    if left is right:
+        return True
+    try:
+        return bool(left == right)
+    except Exception:
+        return False
 
 
 @operation(name="shell", mode=OperationMode.LOCAL, description="local shell operation")
@@ -523,7 +560,14 @@ class ShellOperation(BaseShellOperation):
                 return _create_exec_cmd_err(error_msg="command not allowed by allowlist",
                                             data=ExecuteCmdData(command=command, cwd=str(actual_cwd)))
 
-            sandbox_err = self._check_shell_sandbox(command, actual_cwd)
+            exec_env, is_tui, tui_warning = self._prepare_exec_environment(command, environment)
+            if exec_env is None:
+                return _create_exec_cmd_err(
+                    error_msg="Access denied: shell environment resolution failed",
+                    data=ExecuteCmdData(command=command, cwd=str(actual_cwd)),
+                )
+
+            sandbox_err = self._check_shell_sandbox_with_environment(command, actual_cwd, exec_env)
             if sandbox_err:
                 return _create_exec_cmd_err(
                     error_msg=f"Access denied: {sandbox_err}",
@@ -533,19 +577,12 @@ class ShellOperation(BaseShellOperation):
             # The caller owns the execution budget; do not shorten it here.
             timeout = timeout or 300
 
-            exec_env = OperationUtils.prepare_environment(environment)
-            is_tui, tui_warning = self._detect_and_mitigate_tui(command, exec_env)
             if is_tui and tui_warning:
                 sys_operation_logger.warning(
                     tui_warning,
                     event_type=LogEventType.SYS_OP_ERROR,
                     metadata={"command": command[:200]},
                 )
-            if os.name == "nt":
-                system_encoding = self._detect_shell_encoding()
-                if system_encoding and system_encoding.lower() not in ("utf-8", "utf8"):
-                    lang_encoding = self._get_lang_encoding(system_encoding)
-                    exec_env["LANG"] = f"C.{lang_encoding}"
             proc = await self._create_subprocess(command, actual_cwd, exec_env, shell_type=shell_type_enum)
             track_sid = _track_shell_process(proc)
 
@@ -672,7 +709,15 @@ class ShellOperation(BaseShellOperation):
                     data=ExecuteCmdChunkData(chunk_index=chunk_index, exit_code=-1))
                 return
 
-            sandbox_err = self._check_shell_sandbox(command, actual_cwd)
+            exec_env, is_tui, tui_warning = self._prepare_exec_environment(command, environment)
+            if exec_env is None:
+                yield _create_exec_cmd_stream_err(
+                    error_msg="Access denied: shell environment resolution failed",
+                    data=ExecuteCmdChunkData(chunk_index=chunk_index, exit_code=-1),
+                )
+                return
+
+            sandbox_err = self._check_shell_sandbox_with_environment(command, actual_cwd, exec_env)
             if sandbox_err:
                 yield _create_exec_cmd_stream_err(
                     error_msg=f"Access denied: {sandbox_err}",
@@ -683,19 +728,12 @@ class ShellOperation(BaseShellOperation):
             # Match execute_cmd: preserve the caller's execution budget.
             timeout = timeout or 300
 
-            exec_env = OperationUtils.prepare_environment(environment)
-            is_tui, tui_warning = self._detect_and_mitigate_tui(command, exec_env)
             if is_tui and tui_warning:
                 sys_operation_logger.warning(
                     tui_warning,
                     event_type=LogEventType.SYS_OP_ERROR,
                     metadata={"command": command[:200]},
                 )
-            if os.name == "nt":
-                system_encoding = self._detect_shell_encoding()
-                if system_encoding and system_encoding.lower() not in ("utf-8", "utf8"):
-                    lang_encoding = self._get_lang_encoding(system_encoding)
-                    exec_env["LANG"] = f"C.{lang_encoding}"
             process = await self._create_subprocess(
                 command, actual_cwd, exec_env, shell_type=shell_type_enum, stream=True,
             )
@@ -858,14 +896,22 @@ class ShellOperation(BaseShellOperation):
                     error_msg="command not allowed by allowlist",
                     data=ExecuteCmdBackgroundData(command=command, cwd=str(actual_cwd)))
 
-            sandbox_err = self._check_shell_sandbox(command, actual_cwd)
+            exec_env, _is_tui, _tui_warning = self._prepare_exec_environment(
+                command, environment, mitigate_tui=False,
+            )
+            if exec_env is None:
+                return _create_exec_cmd_background_err(
+                    error_msg="Access denied: shell environment resolution failed",
+                    data=ExecuteCmdBackgroundData(command=command, cwd=str(actual_cwd)),
+                )
+
+            sandbox_err = self._check_shell_sandbox_with_environment(command, actual_cwd, exec_env)
             if sandbox_err:
                 return _create_exec_cmd_background_err(
                     error_msg=f"Access denied: {sandbox_err}",
                     data=ExecuteCmdBackgroundData(command=command, cwd=str(actual_cwd)),
                 )
 
-            exec_env = OperationUtils.prepare_environment(environment)
             process = await self._create_subprocess(
                 command, actual_cwd, exec_env, shell_type=shell_type_enum, background=True
             )
@@ -1063,7 +1109,94 @@ class ShellOperation(BaseShellOperation):
                 return True, f"TUI command detected: {description} (auto-mitigated)"
         return False, None
 
+    def _prepare_exec_environment(
+            self,
+            command: str,
+            environment: dict[str, str | None] | None = None,
+            *,
+            mitigate_tui: bool = True,
+    ) -> tuple[dict[str, str] | None, bool, str | None]:
+        """Build the exact environment used by the spawned shell.
+
+        Returning ``None`` for the environment means resolution failed; callers
+        must deny the command instead of spawning it.
+        """
+        try:
+            exec_env = OperationUtils.prepare_environment(environment)
+        except Exception:  # noqa: BLE001 - resolution failures must deny, never allow
+            sys_operation_logger.warning(
+                "shell environment resolution failed; command denied",
+                event_type=LogEventType.SYS_OP_ERROR,
+                exc_info=True,
+            )
+            return None, False, None
+        if not mitigate_tui:
+            return exec_env, False, None
+        is_tui, tui_warning = self._detect_and_mitigate_tui(command, exec_env)
+        if os.name == "nt":
+            system_encoding = self._detect_shell_encoding()
+            if system_encoding and system_encoding.lower() not in ("utf-8", "utf8"):
+                lang_encoding = self._get_lang_encoding(system_encoding)
+                exec_env["LANG"] = f"C.{lang_encoding}"
+        return exec_env, is_tui, tui_warning
+
     # ── sandbox helpers ───────────────────────────────────────
+
+    @classmethod
+    def register_sandbox_validator(
+            cls,
+            validator: SandboxCommandValidator,
+            *,
+            key: object | None = None,
+    ) -> None:
+        """Register an extra fail-closed validator for sandboxed local shells.
+
+        Validators run after the built-in working-directory and absolute-path
+        checks whenever ``restrict_to_sandbox`` is active. A non-empty return
+        value denies the command; an exception also denies it (fail closed).
+
+        Registration is process-wide. Repeat registrations are ignored when the
+        same callable (compared with ``==``, so bound methods match) or the same
+        explicit ``key`` is already registered. Pass ``key`` for validators that
+        cannot compare equal across calls, such as a freshly built lambda.
+        """
+        global _SANDBOX_VALIDATORS
+        if not callable(validator):
+            raise TypeError("sandbox validator must be callable")
+        with _SANDBOX_VALIDATORS_LOCK:
+            for entry_key, entry_validator in _SANDBOX_VALIDATORS:
+                if _sandbox_validator_matches(entry_validator, validator):
+                    return
+                if key is not None and _sandbox_validator_key_matches(entry_key, key):
+                    return
+            _SANDBOX_VALIDATORS = (*_SANDBOX_VALIDATORS, (key, validator))
+
+    @classmethod
+    def unregister_sandbox_validator(
+            cls,
+            validator: SandboxCommandValidator | None = None,
+            *,
+            key: object | None = None,
+    ) -> None:
+        """Remove a previously registered sandbox validator.
+
+        Pass either the callable used at registration or the explicit ``key``.
+        Bound methods compare equal across attribute access; a rebuilt lambda
+        must be removed by ``key``.
+        """
+        global _SANDBOX_VALIDATORS
+        if validator is None and key is None:
+            raise TypeError("unregister_sandbox_validator requires validator or key")
+        with _SANDBOX_VALIDATORS_LOCK:
+            kept = []
+            for entry_key, entry_validator in _SANDBOX_VALIDATORS:
+                if key is not None:
+                    if _sandbox_validator_key_matches(entry_key, key):
+                        continue
+                elif validator is not None and _sandbox_validator_matches(entry_validator, validator):
+                    continue
+                kept.append((entry_key, entry_validator))
+            _SANDBOX_VALIDATORS = tuple(kept)
 
     @staticmethod
     def _is_within(path: pathlib.Path, root: pathlib.Path) -> bool:
@@ -1073,6 +1206,11 @@ class ShellOperation(BaseShellOperation):
             return True
         except ValueError:
             return False
+
+    @staticmethod
+    def _resolve_sandbox_path(path: pathlib.Path) -> pathlib.Path:
+        """Normalize and resolve a path before comparing it with sandbox roots."""
+        return pathlib.Path(os.path.normpath(path)).resolve(strict=False)
 
     def _get_sandbox_roots(self) -> list[pathlib.Path] | None:
         """Return resolved sandbox roots when restrict_to_sandbox is active, else None."""
@@ -1125,7 +1263,7 @@ class ShellOperation(BaseShellOperation):
         if not roots:
             return None
 
-        cwd_resolved = pathlib.Path(os.path.normpath(actual_cwd)).resolve(strict=False)
+        cwd_resolved = self._resolve_sandbox_path(actual_cwd)
         if not any(self._is_within(cwd_resolved, root) for root in roots):
             return (
                 f"shell workdir {actual_cwd} is outside sandbox "
@@ -1133,13 +1271,76 @@ class ShellOperation(BaseShellOperation):
             )
 
         for abs_path in self._extract_abs_paths(command):
-            resolved = pathlib.Path(os.path.normpath(abs_path)).resolve(strict=False)
+            resolved = self._resolve_sandbox_path(abs_path)
             if not any(self._is_within(resolved, root) for root in roots):
                 return (
                     f"command references path {abs_path} outside sandbox "
                     f"{[str(r) for r in roots]}"
                 )
 
+        return None
+
+    def _check_shell_sandbox_with_environment(
+            self,
+            command: str,
+            actual_cwd: pathlib.Path,
+            exec_environment: Mapping[str, str] | None = None,
+    ) -> str | None:
+        """Run built-in sandbox checks plus host-registered validators.
+
+        ``exec_environment`` is the final environment prepared for the
+        subprocess, including TUI and Windows ``LANG`` adjustments. When it is
+        omitted, the host environment is resolved for direct callers; resolution
+        failures deny the command. Validators receive the resolved cwd and
+        resolved sandbox roots.
+        """
+        error = self._check_shell_sandbox(command, actual_cwd)
+        if error:
+            return error
+        validators = _SANDBOX_VALIDATORS
+        if not validators:
+            return None
+        roots = self._get_sandbox_roots()
+        if not roots:
+            return None
+        if exec_environment is None:
+            try:
+                exec_environment = OperationUtils.prepare_environment(None)
+            except Exception:  # noqa: BLE001 - analysis failures must deny, never allow
+                sys_operation_logger.warning(
+                    "shell sandbox environment resolution failed; command denied",
+                    event_type=LogEventType.SYS_OP_ERROR,
+                    exc_info=True,
+                )
+                return "shell sandbox validation failed"
+        readonly_environment = MappingProxyType(exec_environment)
+        validator_cwd = self._resolve_sandbox_path(actual_cwd)
+        for _key, validator in validators:
+            try:
+                result = validator(command, validator_cwd, tuple(roots), readonly_environment)
+            except Exception:  # noqa: BLE001 - validator failures must deny, never allow
+                sys_operation_logger.warning(
+                    "shell sandbox validator failed; command denied",
+                    event_type=LogEventType.SYS_OP_ERROR,
+                    exc_info=True,
+                )
+                return "shell sandbox validation failed"
+            if inspect.iscoroutine(result):
+                result.close()
+                sys_operation_logger.warning(
+                    "sandbox validator returned a coroutine; validators must be synchronous",
+                    event_type=LogEventType.SYS_OP_ERROR,
+                )
+                return "shell sandbox validator must be synchronous"
+            if result is not None and not isinstance(result, str):
+                sys_operation_logger.warning(
+                    "sandbox validator returned a non-string result; command denied",
+                    event_type=LogEventType.SYS_OP_ERROR,
+                    metadata={"result_type": type(result).__name__},
+                )
+                return "shell sandbox validator returned an invalid result"
+            if result:
+                return result
         return None
 
     def _wrap_command_with_buffering(self, command: str) -> str:
