@@ -106,12 +106,12 @@ def _decode_single_ansi_escape(text: str, idx: int) -> tuple[str, int]:
         return _SIMPLE_ANSI_ESCAPES[nxt], idx + 2
     hex_pattern = _HEX_ESCAPE_PATTERNS.get(nxt)
     if hex_pattern is not None:
-        hex_match = hex_pattern.match(text[idx + 2 :])
+        hex_match = hex_pattern.match(text[idx + 2:])
         if not hex_match:
             raise SandboxSyntaxError("malformed hex/unicode escape in ANSI-C string")
         return chr(int(hex_match.group(0), 16)), idx + 2 + len(hex_match.group(0))
     if nxt in "01234567":
-        oct_match = _OCTAL_ESCAPE_PATTERN.match(text[idx + 1 :])
+        oct_match = _OCTAL_ESCAPE_PATTERN.match(text[idx + 1:])
         if oct_match:
             return chr(int(oct_match.group(0), 8)), idx + 1 + len(oct_match.group(0))
     return nxt, idx + 2
@@ -321,7 +321,7 @@ def _has_unescaped_substitution(text: str) -> bool:
         if text[idx] == "\\" and idx + 1 < length:
             idx += 2
             continue
-        if text[idx] == "`" or (text[idx] == "$" and idx + 1 < length and text[idx + 1] == "("):
+        if text[idx] == "`" or text[idx:idx + 2] == "$(":
             return True
         idx += 1
     return False
@@ -356,11 +356,11 @@ def _consume_var_reference(
         close = text.find("}", idx + 2)
         if close == -1:
             raise SandboxSyntaxError("unterminated parameter expansion")
-        inner = text[idx + 2 : close]
+        inner = text[idx + 2:close]
         if not _SIMPLE_VAR_NAME_PATTERN.match(inner):
             raise SandboxSyntaxError(f"complex parameter expansion ${{{inner}}} is not allowed in sandbox")
         return _lookup_var(inner, shell_vars, env, current_cwd), close + 1, True
-    name_match = _LEADING_VAR_NAME_PATTERN.match(text[idx + 1 :])
+    name_match = _LEADING_VAR_NAME_PATTERN.match(text[idx + 1:])
     if name_match:
         var_name = name_match.group(0)
         return _lookup_var(var_name, shell_vars, env, current_cwd), idx + 1 + len(var_name), True
@@ -422,8 +422,8 @@ def _expand_braces(text: str) -> list[str]:
     match = _BRACE_GROUP_PATTERN.search(text)
     if not match:
         return [text]
-    prefix = text[: match.start()]
-    suffix = text[match.end() :]
+    prefix = text[:match.start()]
+    suffix = text[match.end():]
     results: list[str] = []
     for part in match.group(1).split(","):
         for expanded in _expand_braces(prefix + part + suffix):
@@ -550,7 +550,8 @@ def _apply_op_token(
 
 def _append_word_or_assignment(cur: SimpleCommand, tok: ShellToken) -> None:
     """Classify a leading unquoted ``NAME=VAL`` token as an assignment or plain word."""
-    if not cur.words and tok.segments and tok.segments[0].quote is None and "=" in tok.segments[0].text:
+    has_unquoted_head = bool(tok.segments) and tok.segments[0].quote is None
+    if not cur.words and has_unquoted_head and "=" in tok.segments[0].text:
         assign = _ASSIGNMENT_PATTERN.match(tok.text)
         if assign:
             cur.assignments.append((assign.group(1), tok))

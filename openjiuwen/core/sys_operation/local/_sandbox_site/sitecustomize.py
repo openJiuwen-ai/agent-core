@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import os
 import platform
 import sys
@@ -199,7 +200,7 @@ def _add_landlock_path_rule(libc: Any, ruleset_fd: int, path: str, access_mask: 
     o_path = getattr(os, "O_PATH", 0)
     o_cloexec = getattr(os, "O_CLOEXEC", 0)
     try:
-        path_fd = os.open(path, o_path | o_cloexec)
+        path_fd = os.open(path, o_path | o_cloexec, mode=0o400)
     except OSError:
         return
     try:
@@ -264,6 +265,13 @@ def _apply_linux_landlock(policy: _AuditPolicy) -> bool:
         return False
 
 
+def _is_path_allowed(real: str, policy: _AuditPolicy, allow_ro: bool) -> bool:
+    """Return True when ``real`` is inside allowed sandbox roots."""
+    if real == policy.devnull_real or _is_within(real, policy.rw_roots):
+        return True
+    return allow_ro and _is_within(real, policy.ro_roots)
+
+
 def _check_audited_path(
     raw_obj: Any,
     policy: _AuditPolicy,
@@ -281,11 +289,7 @@ def _check_audited_path(
         )
     resolved_input = os.path.join(base_dir, decoded) if (base_dir and not os.path.isabs(decoded)) else decoded
     real = os.path.realpath(resolved_input)
-    if (
-        real == policy.devnull_real
-        or _is_within(real, policy.rw_roots)
-        or (allow_ro and _is_within(real, policy.ro_roots))
-    ):
+    if _is_path_allowed(real, policy, allow_ro):
         return
     raise _SandboxViolationError(f"Access denied: path '{decoded}' is outside sandbox {list(policy.rw_roots)}")
 
@@ -392,15 +396,26 @@ def _make_audit_hook(policy: _AuditPolicy) -> Callable[[str, tuple[Any, ...]], N
     return _audit_hook
 
 
-def _install_excepthook() -> None:
+def _create_violation_logger() -> logging.Logger:
+    """Build a dedicated stderr logger for tagged sandbox violation diagnostics."""
+    violation_logger = logging.getLogger("_openjiuwen_sandbox_violation")
+    violation_logger.propagate = False
+    violation_logger.setLevel(logging.ERROR)
+    if not violation_logger.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        violation_logger.addHandler(handler)
+    return violation_logger
+
+
+def _install_excepthook(violation_logger: logging.Logger) -> None:
     """Install an excepthook that tags uncaught sandbox violations for CodeOperation."""
     original_hook = sys.excepthook
 
     def _sandbox_excepthook(exc_type: type[BaseException], exc_value: BaseException, exc_tb: Any) -> None:
-        """Write tagged violation message to stderr for uncaught sandbox errors."""
+        """Emit tagged violation message to stderr via logging for uncaught sandbox errors."""
         if isinstance(exc_value, _SandboxViolationError):
-            sys.stderr.write(f"{_SANDBOX_VIOLATION_PREFIX} {exc_value}\n")
-            sys.stderr.flush()
+            violation_logger.error("%s %s", _SANDBOX_VIOLATION_PREFIX, exc_value)
             return
         original_hook(exc_type, exc_value, exc_tb)
 
@@ -423,9 +438,10 @@ def _activate_sandbox() -> None:
     site_dir = os.path.realpath(os.path.dirname(__file__))
     _sanitize_sys_path(site_dir, rw_roots, ro_roots)
     policy = _AuditPolicy(rw_roots=rw_roots, ro_roots=ro_roots, devnull_real=os.path.realpath(os.devnull))
+    violation_logger = _create_violation_logger()
     _apply_linux_landlock(policy)
     sys.addaudithook(_make_audit_hook(policy))
-    _install_excepthook()
+    _install_excepthook(violation_logger)
 
 
 _activate_sandbox()

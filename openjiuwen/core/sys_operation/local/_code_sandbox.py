@@ -77,7 +77,7 @@ async def _detect_node_permission_flag(node_exe: str) -> Optional[str]:
             if proc.returncode == 0:
                 detected = flag
                 break
-        except (OSError, asyncio.TimeoutError):
+        except OSError:
             break
     _NODE_PERMISSION_FLAG_CACHE[node_exe] = detected
     return detected
