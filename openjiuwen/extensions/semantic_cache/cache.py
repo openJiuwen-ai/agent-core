@@ -99,6 +99,18 @@ class CacheBackend(Protocol):
         """Store with a bounded TTL; hits must not extend that TTL."""
 
 
+def _is_positive_finite(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value) and value > 0
+
+
+def _is_positive_int(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return False
+    return value > 0
+
+
 class SemanticResponseCache:
     """Explicit wrapper; deliberately not a drop-in replacement for Model.
 
@@ -120,31 +132,13 @@ class SemanticResponseCache:
     ):
         if not isinstance(enabled, bool):
             raise TypeError("enabled must be a bool")
-        if (
-            isinstance(timeout, bool)
-            or not isinstance(timeout, (int, float))
-            or not math.isfinite(timeout)
-            or timeout <= 0
-        ):
+        if not _is_positive_finite(timeout):
             raise ValueError("timeout must be positive and finite")
-        if max_concurrent_backend is not None and (
-            isinstance(max_concurrent_backend, bool)
-            or not isinstance(max_concurrent_backend, int)
-            or max_concurrent_backend <= 0
-        ):
+        if max_concurrent_backend is not None and not _is_positive_int(max_concurrent_backend):
             raise ValueError("max_concurrent_backend must be a positive integer or None")
-        if circuit_breaker_threshold is not None and (
-            isinstance(circuit_breaker_threshold, bool)
-            or not isinstance(circuit_breaker_threshold, int)
-            or circuit_breaker_threshold <= 0
-        ):
+        if circuit_breaker_threshold is not None and not _is_positive_int(circuit_breaker_threshold):
             raise ValueError("circuit_breaker_threshold must be a positive integer or None")
-        if (
-            isinstance(circuit_breaker_cooldown, bool)
-            or not isinstance(circuit_breaker_cooldown, (int, float))
-            or not math.isfinite(circuit_breaker_cooldown)
-            or circuit_breaker_cooldown <= 0
-        ):
+        if not _is_positive_finite(circuit_breaker_cooldown):
             raise ValueError("circuit_breaker_cooldown must be positive and finite")
         self._backend = backend
         self._enabled = enabled
@@ -265,7 +259,8 @@ class SemanticResponseCache:
             if not await self._acquire_lookup_permit():
                 return None
             acquired = self._lookup_semaphore is not None
-            if acquired and not is_probe and self._coalesce_misses and key in self._in_flight:
+            skip_queued = not is_probe and self._coalesce_misses and key in self._in_flight
+            if acquired and skip_queued:
                 return None
             async with asyncio.timeout(self._timeout):
                 candidate = await self._backend.lookup(prompt, scope_key)
