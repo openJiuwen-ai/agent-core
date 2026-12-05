@@ -107,6 +107,56 @@ And inline code: `print("test")` in the text.
         inline_block = next(block for block in result.code_blocks if block["language"] == "inline")
         self.assertEqual(inline_block["code"], 'print("test")')
 
+    @pytest.mark.parametrize('streaming', [False, True])
+    async def test_fenced_markdown_is_only_parsed_as_code(self, streaming):
+        code = (
+            '# Code comment\n'
+            'example = "[Literal](https://example.com/code)"\n'
+            'image = "![Literal image](https://example.com/inside.png)"\n'
+            '`literal inline code`\n'
+            '- Literal list item\n'
+            '| Literal table |'
+        )
+        fence = f'```python\n{code}\n```'
+        second_fence = '```text\n# Second code block\n```'
+        before = '# Visible heading\n- First item\n\n'
+        after = (
+            '\n- Second item\n\n'
+            '[Visible](https://example.com)\n'
+            '![Visible image](https://example.com/outside.png)\n'
+            '`visible inline code`\n'
+            '| Visible table |\n'
+        )
+        parts = [before, fence[:-3], fence[-3:], after, second_fence]
+        text = ''.join(parts)
+        if streaming:
+            results = [result async for result in self.parser.stream_parse(iter(parts))]
+            result = results[-1]
+        else:
+            result = await self.parser.parse(text)
+
+        assert result.raw_content == text
+        assert [header['title'] for header in result.headers] == ['Visible heading']
+        assert [link['text'] for link in result.links] == ['Visible']
+        assert [image['alt'] for image in result.images] == ['Visible image']
+        assert result.tables == ['| Visible table |']
+        assert result.lists == ['- First item', '- Second item']
+        assert [(block['language'], block['code']) for block in result.code_blocks] == [
+            ('python', code), ('inline', 'visible inline code'), ('text', '# Second code block'),
+        ]
+        spans = [(element.start_pos, element.end_pos) for element in result.elements]
+        assert spans == sorted(spans)
+        for element in result.elements:
+            assert text[element.start_pos:element.end_pos].rstrip() == element.raw
+
+    async def test_link_cannot_span_fenced_code(self):
+        link = '[Visible](https://example.com)'
+        text = f'Unmatched [ before the sample:\n```python\npass\n```\n{link}'
+        result = await self.parser.parse(text)
+
+        assert [item['raw'] for item in result.links] == [link]
+        assert result.elements[-1].start_pos == text.index(link)
+
     async def test_parse_tables(self):
         """测试解析表格"""
         markdown_text = """Here's a data table:

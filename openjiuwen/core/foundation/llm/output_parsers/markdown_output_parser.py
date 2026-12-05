@@ -206,9 +206,30 @@ class MarkdownOutputParser(BaseOutputParser):
 
     def _extract_all_elements(self, text: str, markdown_content: MarkdownContent):
         elements = []
+        prose_start = 0
+        for match in re.finditer(r'```(\w*)\n(.*?)\n```', text, re.DOTALL):
+            self._extract_prose_elements(text, prose_start, match.start(), elements)
+            elements.append(MarkdownElement(
+                type=MarkdownElementType.CODE_BLOCK,
+                content={"language": match.group(1) or "text", "code": match.group(2)},
+                start_pos=match.start(),
+                end_pos=match.end(),
+                raw=match.group(0)
+            ))
+            prose_start = match.end()
+        self._extract_prose_elements(text, prose_start, len(text), elements)
+
+        elements.sort(key=lambda x: x.start_pos)
+        markdown_content.elements = elements
+
+    def _extract_prose_elements(
+        self, text: str, start: int, end: int, elements: List[MarkdownElement]
+    ) -> None:
+        if start == end:
+            return
 
         # Extract headers
-        for match in re.finditer(r'^(#{1,6})\s+(.+)$', text, re.MULTILINE):
+        for match in re.compile(r'^(#{1,6})\s+(.+)$', re.MULTILINE).finditer(text, start, end):
             level = len(match.group(1))
             title = match.group(2).strip()
             elements.append(MarkdownElement(
@@ -219,19 +240,7 @@ class MarkdownOutputParser(BaseOutputParser):
                 raw=match.group(0)
             ))
 
-        # Extract code blocks
-        for match in re.finditer(r'```(\w*)\n(.*?)\n```', text, re.DOTALL):
-            language = match.group(1) or "text"
-            code = match.group(2)
-            elements.append(MarkdownElement(
-                type=MarkdownElementType.CODE_BLOCK,
-                content={"language": language, "code": code},
-                start_pos=match.start(),
-                end_pos=match.end(),
-                raw=match.group(0)
-            ))
-
-        for match in re.finditer(r'`([^`\n]+)`', text):
+        for match in re.compile(r'`([^`\n]+)`').finditer(text, start, end):
             elements.append(MarkdownElement(
                 type=MarkdownElementType.INLINE_CODE,
                 content={"code": match.group(1)},
@@ -240,7 +249,7 @@ class MarkdownOutputParser(BaseOutputParser):
                 raw=match.group(0)
             ))
 
-        for match in re.finditer(r'!\[([^\]]*)\]\(([^)]+)\)', text):
+        for match in re.compile(r'!\[([^\]]*)\]\(([^)]+)\)').finditer(text, start, end):
             alt_text = match.group(1)
             url = match.group(2)
             elements.append(MarkdownElement(
@@ -251,7 +260,7 @@ class MarkdownOutputParser(BaseOutputParser):
                 raw=match.group(0)
             ))
 
-        for match in re.finditer(r'(?<!\!)\[([^\]]+)\]\(([^)]+)\)', text):
+        for match in re.compile(r'(?<!\!)\[([^\]]+)\]\(([^)]+)\)').finditer(text, start, end):
             text_part = match.group(1)
             url = match.group(2)
             elements.append(MarkdownElement(
@@ -262,14 +271,15 @@ class MarkdownOutputParser(BaseOutputParser):
                 raw=match.group(0)
             ))
 
-        self._extract_multiline_elements(text, elements)
+        prose = text[start:end]
+        if end < len(text):
+            # Keep the line break before the next fence out of prose element spans.
+            prose = prose.removesuffix('\n')
+        self._extract_multiline_elements(prose, elements, start)
 
-        elements.sort(key=lambda x: x.start_pos)
-        markdown_content.elements = elements
-
-    def _extract_multiline_elements(self, text: str, elements: List[MarkdownElement]):
+    def _extract_multiline_elements(self, text: str, elements: List[MarkdownElement], offset: int):
         lines = text.split('\n')
-        current_pos = 0
+        current_pos = offset
 
         table_lines = []
         list_lines = []
@@ -323,7 +333,7 @@ class MarkdownOutputParser(BaseOutputParser):
                 type=MarkdownElementType.TABLE,
                 content={"table": table_content},
                 start_pos=table_start_pos,
-                end_pos=len(text),
+                end_pos=offset + len(text),
                 raw=table_content
             ))
 
@@ -334,7 +344,7 @@ class MarkdownOutputParser(BaseOutputParser):
                     type=MarkdownElementType.LIST,
                     content={"list": list_content},
                     start_pos=list_start_pos,
-                    end_pos=len(text),
+                    end_pos=offset + len(text),
                     raw=list_content
                 ))
 
