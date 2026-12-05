@@ -8,7 +8,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from openjiuwen.symphony import CapabilityDescriptor, EvolutionSubmitResult, SymphonyConfig, SymphonyRuntime
+from openjiuwen.symphony import (
+    CapabilityDescriptor, EvolutionSubmitResult, FingerprintService, SymphonyConfig, SymphonyRuntime,
+)
 from openjiuwen.symphony.discovery import CapabilityCandidate
 
 
@@ -451,6 +453,72 @@ class GraphModel:
             {"id": item["id"], "direction": next(iter(item["directions"])), "confidence": 0.95}
             for item in payload.get("candidates", [])
         ]}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first, second, force, extractions", [
+    ("retrieval", "orchestration", False, 1),
+    ("orchestration", "retrieval", True, 2),
+])
+async def test_concurrent_graph_and_tree_builds_wait_for_shared_skill_fingerprints(
+    tmp_path, monkeypatch, first, second, force, extractions,
+):
+    write_capability(tmp_path)
+    config = make_config(
+        tmp_path,
+        retrieval={"enabled": True},
+        orchestration={"enabled": True},
+        capability={
+            "sources": [{"type": "skill", "root": str(tmp_path / "capabilities")}],
+            "fingerprint": {"extraction": {"llm_enabled": True}},
+        },
+    )
+    extracting, release, acquiring = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    acquire_process_lock = FingerprintService._acquire_process_lock
+
+    async def observe_acquire(service):
+        if extracting.is_set():
+            acquiring.set()
+        await acquire_process_lock(service)
+
+    monkeypatch.setattr(FingerprintService, "_acquire_process_lock", observe_acquire)
+
+    class Model(GraphModel):
+        model_config = SimpleNamespace(model_name="fixture")
+        extractions = 0
+
+        async def invoke(self, messages, **kwargs):
+            if "Extract a capability fingerprint" in messages[0]["content"]:
+                self.extractions += 1
+                extracting.set()
+                await release.wait()
+                return SimpleNamespace(content='{"semantic_profile": {"summary": "Invoice helper"}}')
+            return await super().invoke(messages, **kwargs)
+
+    model = Model()
+    owner, waiter = SymphonyRuntime(model, config), SymphonyRuntime(model, config)
+    owner_task = asyncio.create_task(getattr(owner, first).build())
+    try:
+        await asyncio.wait_for(extracting.wait(), 5)
+        build = getattr(waiter, second).build
+        cancelled = asyncio.create_task(build(force=force))
+        await asyncio.wait_for(acquiring.wait(), 5)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        assert not owner_task.done()
+
+        acquiring.clear()
+        pending = asyncio.create_task(build(force=force))
+        await asyncio.wait_for(acquiring.wait(), 5)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(owner_task, pending), 5)
+        assert waiter.orchestration.status().exists and waiter.retrieval.status()["index_exists"]
+        assert model.extractions == extractions
+    finally:
+        release.set()
+        await asyncio.gather(owner_task, return_exceptions=True)
+        await asyncio.gather(owner.aclose(), waiter.aclose())
 
 
 @pytest.mark.asyncio
