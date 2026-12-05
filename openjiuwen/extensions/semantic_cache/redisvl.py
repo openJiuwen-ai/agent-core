@@ -43,7 +43,7 @@ class RedisVLBackend:
     ):
         if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl <= 0:
             raise ValueError("ttl must be a positive integer")
-        from redisvl.query.filter import Tag
+        from redisvl.query.filter import Tag  # pylint: disable=import-error
 
         self._cache = cache
         self._embed = embed

@@ -7,7 +7,10 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from openjiuwen.extensions.semantic_cache import (
-    CacheCandidate, CacheScope, GeneratedAnswer, SemanticResponseCache,
+    CacheCandidate,
+    CacheScope,
+    GeneratedAnswer,
+    SemanticResponseCache,
 )
 
 

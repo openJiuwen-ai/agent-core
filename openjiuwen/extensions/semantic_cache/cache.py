@@ -269,13 +269,7 @@ class SemanticResponseCache:
                 return None
             async with asyncio.timeout(self._timeout):
                 candidate = await self._backend.lookup(prompt, scope_key)
-            if candidate is not None and (
-                not isinstance(candidate, CacheCandidate)
-                or not isinstance(candidate.prompt, str)
-                or not isinstance(candidate.response, str)
-                or not candidate.response.strip()
-                or not isinstance(candidate.scope_key, str)
-            ):
+            if candidate is not None and not self._is_valid_candidate(candidate):
                 raise TypeError("backend lookup returned malformed CacheCandidate")
             self._record_backend_success(is_probe=is_probe)
             return candidate
@@ -307,6 +301,17 @@ class SemanticResponseCache:
         except Exception as exc:  # Preserve the successful model answer on cache failure.
             self._store_errors += 1
             self._record_backend_error("store", candidate.scope_key, exc)
+
+    @staticmethod
+    def _is_valid_candidate(candidate: object) -> bool:
+        if not isinstance(candidate, CacheCandidate):
+            return False
+        return (
+            isinstance(candidate.prompt, str)
+            and isinstance(candidate.response, str)
+            and bool(candidate.response.strip())
+            and isinstance(candidate.scope_key, str)
+        )
 
     async def _validate_candidate(
         self,
@@ -423,10 +428,13 @@ class SemanticResponseCache:
         scope_key = scope.key
         self._lookups += 1
         candidate = await self._lookup_candidate(prompt, scope_key, is_probe=is_probe)
-        if candidate is not None and candidate.scope_key == scope_key:
-            if await self._validate_candidate(prompt, candidate, can_reuse):
-                self._hits += 1
-                return CacheResult(candidate.response, cache_hit=True)
+        if (
+            candidate is not None
+            and candidate.scope_key == scope_key
+            and await self._validate_candidate(prompt, candidate, can_reuse)
+        ):
+            self._hits += 1
+            return CacheResult(candidate.response, cache_hit=True)
 
         if self._coalesce_misses:
             result = await self._invoke_coalesced(prompt, scope_key, generate, can_reuse)

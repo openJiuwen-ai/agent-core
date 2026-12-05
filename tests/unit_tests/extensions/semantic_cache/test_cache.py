@@ -6,9 +6,12 @@ from dataclasses import replace
 from unittest.mock import AsyncMock, patch
 
 from openjiuwen.extensions.semantic_cache import (
-    CacheCandidate, CacheScope, CacheStats, GeneratedAnswer, SemanticResponseCache,
+    CacheCandidate,
+    CacheScope,
+    CacheStats,
+    GeneratedAnswer,
+    SemanticResponseCache,
 )
-
 
 SCOPE = CacheScope("tenant", "reader", "faq", "provider/model/revision",
                    "template-v1", "knowledge-v1", "text-temperature0", "embed-v1")
