@@ -83,14 +83,14 @@ def test_lan_ip_unc_folds_to_drive(checker):
     except OSError:
         pytest.skip("no routable interface")
     folded = _fold_local_admin_share("\\\\" + egress + BS + "C$" + BS + "Windows")
-    assert folded == "C:" + BS + "Windows"
+    assert folded == os.path.join("C:" + os.sep, "Windows")
     assert checker.is_sensitive_path("\\\\" + egress + BS + "C$" + BS + r"Windows\System32\drivers\etc\hosts")
 
 
 @pytest.mark.skipif(not IS_WINDOWS, reason="IPv6 字面量 SMB 形式")
 def test_bracketed_ipv6_loopback_folds(checker):
     """\\[::1]\C$\... SMB 接受方括号 IPv6 字面量，必须折叠并判敏感。"""
-    assert _fold_local_admin_share("\\\\[::1]" + BS + "C$" + BS + "Windows") == "C:" + BS + "Windows"
+    assert _fold_local_admin_share("\\\\[::1]" + BS + "C$" + BS + "Windows") == os.path.join("C:" + os.sep, "Windows")
     assert checker.is_sensitive_path("\\\\[::1]" + BS + "C$" + BS + r"Windows\System32\drivers\etc\hosts")
 
 
@@ -98,8 +98,9 @@ def test_hostname_unc_folds_all_case_forms(checker):
     hostname = socket.gethostname()
     if not hostname:
         pytest.skip("no hostname")
+    expected = os.path.join("C:" + os.sep, "Windows")
     for form in (hostname, hostname.lower(), hostname.upper()):
-        assert _fold_local_admin_share("\\\\" + form + BS + "C$" + BS + "Windows") == "C:" + BS + "Windows"
+        assert _fold_local_admin_share("\\\\" + form + BS + "C$" + BS + "Windows") == expected
 
 
 def test_remote_ip_not_folded():
