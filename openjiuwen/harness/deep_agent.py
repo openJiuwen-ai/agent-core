@@ -4228,8 +4228,13 @@ class DeepAgent(BaseAgent):
             return
 
         try:
-            tasks = await scheduler.task_manager.get_task(
-                task_filter=TaskFilter(session_id=session_id)
+            # Filter statuses in TaskManager and use lightweight views to avoid
+            # deep-copying the full session task history on every disconnect.
+            views = await scheduler.task_manager.list_task_views(
+                task_filter=TaskFilter(
+                    session_id=session_id,
+                    statuses=[TaskStatus.SUBMITTED, TaskStatus.WORKING],
+                )
             )
         except Exception as e:
             logger.warning(
@@ -4239,19 +4244,15 @@ class DeepAgent(BaseAgent):
             )
             return
 
-        cancellable = {
-            TaskStatus.SUBMITTED,
-            TaskStatus.WORKING,
-        }
-        for task in tasks:
-            if task.task_type != DEEP_TASK_TYPE or task.status not in cancellable:
+        for view in views:
+            if view.task_type != DEEP_TASK_TYPE:
                 continue
             try:
-                await scheduler.cancel_task(task.task_id)
+                await scheduler.cancel_task(view.task_id)
             except Exception as e:
                 logger.warning(
                     "Failed to cancel deep task %s during stream cancel: %s",
-                    task.task_id,
+                    view.task_id,
                     e,
                     exc_info=True,
                 )

@@ -65,7 +65,10 @@ class SessionSpawnExecutor(TaskExecutor):
         Yields:
             ControllerOutputChunk with task result or error.
         """
-        tasks = await self._task_manager.get_task(TaskFilter(task_id=task_id))
+        tasks = await self._task_manager.get_task(
+            TaskFilter(task_id=task_id),
+            deep_copy=False,
+        )
         if not tasks:
             yield self._build_error_chunk(task_id, "Task not found")
             return
@@ -209,7 +212,10 @@ class SessionSpawnExecutor(TaskExecutor):
         logger.info(f"[SessionSpawnExecutor] Cancelling task_id={task_id}")
         if not kv_cache_subagent_lifecycle.affinity_enabled(self._deep_agent):
             return True
-        tasks = await self._task_manager.get_task(TaskFilter(task_id=task_id))
+        tasks = await self._task_manager.get_task(
+            TaskFilter(task_id=task_id),
+            deep_copy=False,
+        )
         if not tasks:
             logger.warning(
                 "[SessionSpawnExecutor] Skip KV evict for cancelled task: task_id=%s not found",
