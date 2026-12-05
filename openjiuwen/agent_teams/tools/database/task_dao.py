@@ -86,9 +86,9 @@ _RESETTABLE_STATUSES = (
 
 
 async def _refresh_status_in_session(
-    session: AsyncSession,
-    task_ids: Iterable[str],
-    now: int,
+        session: AsyncSession,
+        task_ids: Iterable[str],
+        now: int,
 ) -> List[TeamTaskBase]:
     """Recompute PENDING/BLOCKED status for tasks based on unresolved deps."""
     unique_ids = list({tid for tid in task_ids if tid})
@@ -136,10 +136,10 @@ async def _refresh_status_in_session(
 
 
 async def _terminate_task_in_session(
-    session: AsyncSession,
-    task_id: str,
-    new_status: TaskStatus,
-    now: int,
+        session: AsyncSession,
+        task_id: str,
+        new_status: TaskStatus,
+        now: int,
 ) -> Optional[tuple[TeamTaskBase, List[TeamTaskBase]]]:
     """Terminate a task and propagate dependency resolution downstream."""
     if new_status not in (TaskStatus.COMPLETED, TaskStatus.CANCELLED):
@@ -193,10 +193,10 @@ async def _terminate_task_in_session(
 
 
 async def _stage_new_tasks(
-    session: AsyncSession,
-    team_name: str,
-    new_tasks: List[NewTaskSpec],
-    now: int,
+        session: AsyncSession,
+        team_name: str,
+        new_tasks: List[NewTaskSpec],
+        now: int,
 ) -> None:
     """Insert new task rows, raising ``_MutationFailure`` on duplicate id."""
     if not new_tasks:
@@ -233,8 +233,8 @@ async def _stage_new_tasks(
 
 
 async def _load_endpoints_and_validate(
-    session: AsyncSession,
-    add_edges: List[tuple[str, str]],
+        session: AsyncSession,
+        add_edges: List[tuple[str, str]],
 ) -> Dict[str, TeamTaskBase]:
     """Resolve every edge endpoint and reject invalid sources.
 
@@ -271,9 +271,9 @@ async def _load_endpoints_and_validate(
 
 
 async def _check_cycle_and_compute_new_edges(
-    session: AsyncSession,
-    team_name: str,
-    add_edges: List[tuple[str, str]],
+        session: AsyncSession,
+        team_name: str,
+        add_edges: List[tuple[str, str]],
 ) -> set[tuple[str, str]]:
     """Compute edges to insert, dropping duplicates and rejecting cycles.
 
@@ -318,10 +318,10 @@ async def _check_cycle_and_compute_new_edges(
 
 
 async def _apply_new_edges(
-    session: AsyncSession,
-    team_name: str,
-    new_edge_set: set[tuple[str, str]],
-    endpoint_tasks: Dict[str, TeamTaskBase],
+        session: AsyncSession,
+        team_name: str,
+        new_edge_set: set[tuple[str, str]],
+        endpoint_tasks: Dict[str, TeamTaskBase],
 ) -> None:
     """Insert dependency rows for the freshly computed new edges."""
     if not new_edge_set:
@@ -356,12 +356,12 @@ class TaskDao:
 
     @with_db_retry(False)
     async def create_task(
-        self,
-        task_id: str,
-        team_name: str,
-        title: str,
-        content: str,
-        status: str,
+            self,
+            task_id: str,
+            team_name: str,
+            title: str,
+            content: str,
+            status: str,
     ) -> bool:
         """Create a new team task."""
         team_task_model = _get_task_model()
@@ -430,7 +430,7 @@ class TaskDao:
             return int(total), int(non_terminal)
 
     async def get_tasks_by_assignee(
-        self, team_name: str, assignee_id: str, status: Optional[str] = None
+            self, team_name: str, assignee_id: str, status: Optional[str] = None
     ) -> List[TeamTaskBase]:
         """Get tasks assigned to a specific member, optionally filtered by status."""
         team_task_model = _get_task_model()
@@ -445,7 +445,7 @@ class TaskDao:
             return result.scalars().all()
 
     async def get_other_active_task_id(
-        self, team_name: str, member_name: str, exclude_task_id: str
+            self, team_name: str, member_name: str, exclude_task_id: str
     ) -> Optional[str]:
         """Return the task_id of one *active* task held by ``member_name``
         other than ``exclude_task_id``, or None.
@@ -479,11 +479,11 @@ class TaskDao:
 
     @with_db_retry(False)
     async def start_task(
-        self,
-        task_id: str,
-        member_name: str,
-        *,
-        to_status: TaskStatus = TaskStatus.IN_PROGRESS,
+            self,
+            task_id: str,
+            member_name: str,
+            *,
+            to_status: TaskStatus = TaskStatus.IN_PROGRESS,
     ) -> bool:
         """Atomically move an assigned PENDING task into execution via a CAS.
 
@@ -530,11 +530,11 @@ class TaskDao:
 
     @with_db_retry(False)
     async def claim_task(
-        self,
-        task_id: str,
-        member_name: str,
-        *,
-        to_status: TaskStatus = TaskStatus.IN_PROGRESS,
+            self,
+            task_id: str,
+            member_name: str,
+            *,
+            to_status: TaskStatus = TaskStatus.IN_PROGRESS,
     ) -> bool:
         """Atomically claim a PENDING, unassigned task via a single CAS UPDATE.
 
@@ -657,9 +657,9 @@ class TaskDao:
                 return None
 
             if not is_valid_transition(
-                TaskStatus(task.status),
-                TaskStatus.PENDING,
-                TASK_TRANSITIONS,
+                    TaskStatus(task.status),
+                    TaskStatus.PENDING,
+                    TASK_TRANSITIONS,
             ):
                 team_logger.error(
                     "Invalid state transition for task %s: %s -> %s",
@@ -676,6 +676,44 @@ class TaskDao:
             await session.commit()
             team_logger.info("Task %s reset from %s to PENDING", task_id, origin_task_status)
 
+            return task
+
+    @with_db_retry(None)
+    async def release_pending_assignment(
+            self, task_id: str,
+    ) -> Optional[TeamTaskBase]:
+        """Clear the assignee of a PENDING task that was never started.
+
+        Exhaustion repool only covers PLANNING / IN_PROGRESS / IN_REVIEW;
+        an assigned-but-unstarted task (PENDING with an assignee) must also
+        leave the exhausted member's name, otherwise the member's
+        stale-claim sweep keeps treating it as its own backlog and wakes
+        the exhausted member again.
+
+        Status is unchanged (there is no transition to make); only the
+        assignee and ``updated_at`` move.
+        """
+        team_task_model = _get_task_model()
+        async with self._sessions.write() as session:
+            result = await session.execute(
+                select(team_task_model).where(
+                    team_task_model.task_id == task_id,
+                )
+            )
+            task = result.scalar_one_or_none()
+            if not task:
+                return None
+            if task.status != TaskStatus.PENDING.value or not task.assignee:
+                return None
+            previous_assignee = task.assignee
+            task.assignee = None
+            task.updated_at = get_current_time()
+            await session.commit()
+            team_logger.info(
+                "Task %s pending assignment released (was %s)",
+                task_id,
+                previous_assignee,
+            )
             return task
 
     @with_db_retry(False)
@@ -800,14 +838,14 @@ class TaskDao:
 
     @with_db_retry(None)
     async def insert_review_vote(
-        self,
-        *,
-        team_name: str,
-        task_id: str,
-        review_round: int,
-        reviewer: str,
-        decision: str,
-        feedback: str | None = None,
+            self,
+            *,
+            team_name: str,
+            task_id: str,
+            review_round: int,
+            reviewer: str,
+            decision: str,
+            feedback: str | None = None,
     ) -> None:
         """Append one review-vote fact row (F_62).
 
@@ -878,9 +916,9 @@ class TaskDao:
                 return None
 
             if not is_valid_transition(
-                TaskStatus(task.status),
-                TaskStatus.IN_PROGRESS,
-                TASK_TRANSITIONS,
+                    TaskStatus(task.status),
+                    TaskStatus.IN_PROGRESS,
+                    TASK_TRANSITIONS,
             ):
                 team_logger.error(
                     "Invalid state transition for task %s: %s -> %s",
@@ -910,9 +948,9 @@ class TaskDao:
                 return False
 
             if not is_valid_transition(
-                TaskStatus(task.status),
-                TaskStatus(status),
-                TASK_TRANSITIONS,
+                    TaskStatus(task.status),
+                    TaskStatus(status),
+                    TASK_TRANSITIONS,
             ):
                 team_logger.error(
                     "Invalid state transition for task %s: %s -> %s",
@@ -947,10 +985,10 @@ class TaskDao:
 
     @with_db_retry(False)
     async def update_task(
-        self,
-        task_id: str,
-        title: Optional[str] = None,
-        content: Optional[str] = None,
+            self,
+            task_id: str,
+            title: Optional[str] = None,
+            content: Optional[str] = None,
     ) -> bool:
         """Update task content (title, content, etc.)."""
         team_task_model = _get_task_model()
@@ -991,11 +1029,11 @@ class TaskDao:
 
     @with_db_retry(lambda: GraphMutationResult.fail("database locked; retries exhausted"))
     async def mutate_dependency_graph(
-        self,
-        team_name: str,
-        *,
-        new_tasks: Optional[List[NewTaskSpec]] = None,
-        add_edges: Optional[List[tuple[str, str]]] = None,
+            self,
+            team_name: str,
+            *,
+            new_tasks: Optional[List[NewTaskSpec]] = None,
+            add_edges: Optional[List[tuple[str, str]]] = None,
     ) -> GraphMutationResult:
         """Atomic dependency-graph mutation: insert nodes and/or edges.
 
@@ -1139,9 +1177,9 @@ class TaskDao:
 
     @with_db_retry(dict)
     async def cancel_all_tasks(
-        self,
-        team_name: str,
-        skip_assignees: Optional[set[str]] = None,
+            self,
+            team_name: str,
+            skip_assignees: Optional[set[str]] = None,
     ) -> Dict:
         """Cancel every active task for a team atomically."""
         team_task_model = _get_task_model()
