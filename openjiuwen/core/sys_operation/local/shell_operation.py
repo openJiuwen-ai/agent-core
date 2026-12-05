@@ -33,7 +33,12 @@ from openjiuwen.core.sys_operation.shell_process_registry import (
     terminate_shell_process,
     unregister_shell_process,
 )
-from openjiuwen.core.sys_operation._process_owner import create_process_owner, wrap_posix_command
+from openjiuwen.core.sys_operation._process_owner import (
+    await_posix_process_group,
+    create_process_owner,
+    loop_supports_process_group_kwarg,
+    wrap_posix_command,
+)
 
 
 _POWERSHELL_TOKENS = (
@@ -408,11 +413,21 @@ class ShellOperation(BaseShellOperation):
             subprocess_kw = owner.spawn_options() if owner is not None else {}
             if use_shell:
                 args = self._wrap_command_with_buffering(args) if (stream and not background) else args
+            pending_process_group = None
             if owner is not None and os.name != "nt":
                 # Joining a guardian in another session would fail with EPERM.
                 # Detach only the command's tty, then exec in the anchored group.
-                args = wrap_posix_command(["/bin/sh", "-c", args] if use_shell else args)
+                process_group = subprocess_kw.get("process_group")
+                args = wrap_posix_command(
+                    ["/bin/sh", "-c", args] if use_shell else args,
+                    process_group=process_group,
+                )
                 use_shell = False
+                # uvloop rejects process_group; the POSIX helper joins the group.
+                # Keep membership confirmation pending until after spawn returns.
+                if process_group is not None and not loop_supports_process_group_kwarg():
+                    subprocess_kw = {key: value for key, value in subprocess_kw.items() if key != "process_group"}
+                    pending_process_group = process_group
             if use_shell:
                 creation = asyncio.create_task(asyncio.create_subprocess_shell(
                     args, cwd=str(cwd), env=env, stdin=stdin, stdout=stdout, stderr=stderr, **subprocess_kw,
@@ -424,6 +439,10 @@ class ShellOperation(BaseShellOperation):
             # Cancellation must not lose a newly created process before it can
             # be assigned to its owner (especially a suspended Windows process).
             process = await asyncio.shield(creation)
+            if pending_process_group is not None:
+                # Close the uvloop-only race: do not treat the spawn as owned
+                # until group membership is established or confirmed.
+                await await_posix_process_group(process.pid, pending_process_group)
             if owner is not None:
                 owner.attach(process.pid)
             adopt_shell_process(ticket, process, owner)
