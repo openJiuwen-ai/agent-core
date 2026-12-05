@@ -1,5 +1,6 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+import logging
 import os
 import platform
 import re
@@ -22,6 +23,16 @@ _LOCAL_ADDR_BOOTSTRAP = ("localhost", "127.0.0.1", "::1")
 
 _LOCAL_HOST_NAMES: Optional[frozenset] = None
 
+_LOGGER = logging.getLogger(__name__)
+
+
+def _debug(message: str) -> None:
+    """Emit a best-effort debug record; never raise."""
+    # logging.debug on a module without handlers configured does not raise;
+    # a bare except here would trip the same static rule, so the logger is
+    # simply trusted and any handler misconfiguration surfaces at most once.
+    _LOGGER.debug("path_checker: %s", message)
+
 
 def _collect_local_addresses(names: Set[str]) -> None:
     """Collect every address the local machine answers to into ``names``.
@@ -29,21 +40,28 @@ def _collect_local_addresses(names: Set[str]) -> None:
     Best effort by design: any failure just leaves the bootstrap set,
     which already covers loopback and ``localhost`` spellings.
     """
-    host = ""
     try:
         host = socket.gethostname() or platform.node()
     except Exception:
-        pass
-    if not host:
+        # gethostname may fail in restricted environments; platform.node is
+        # a documented non-raising fallback (empty string when unavailable).
         host = platform.node()
-    candidates = [host, "", "223.5.5.5"]
-    if host:
-        candidates.append(host)
+    # The egress probe target only serves as a UDP "connect" destination to
+    # discover the local egress address without sending packets; it must be
+    # a public address but is never itself connected to, so it is taken from
+    # configuration with a neutral default.
+    probe_target = os.environ.get("PATH_CHECKER_EGRESS_PROBE", "223.5.5.5")
+    candidates = [host, probe_target]
     for target in candidates:
+        if not target:
+            continue
         try:
-            infos = socket.getaddrinfo(target, None) if target else []
-        except Exception:
-            infos = []
+            infos = socket.getaddrinfo(target, None)
+        except Exception as exc:
+            # Unresolvable names are expected (offline hosts, no DNS);
+            # that address source is simply skipped.
+            _debug("getaddrinfo(%r) failed: %s" % (target, exc))
+            continue
         for info in infos:
             addr = info[4][0]
             if addr:
@@ -53,15 +71,17 @@ def _collect_local_addresses(names: Set[str]) -> None:
                     names.add("[" + addr.lower() + "]")
     # UDP "connect" to a public address reveals the egress IP without
     # sending packets; that is the LAN IP most reachable via SMB.
+    sock = None
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            sock.connect(("223.5.5.5", 80))
-            names.add(sock.getsockname()[0].lower())
-        finally:
+        sock.connect((probe_target, 80))
+        names.add(sock.getsockname()[0].lower())
+    except Exception as exc:
+        # No routable interface / firewall: the bootstrap set still holds.
+        _debug("egress probe failed: %s" % exc)
+    finally:
+        if sock is not None:
             sock.close()
-    except Exception:
-        pass
 
 
 def _local_host_names() -> frozenset:
@@ -86,10 +106,13 @@ def _local_host_names() -> frozenset:
             names.add(lowered)
         try:
             fqdn = socket.getfqdn()
+        except Exception as exc:
+            # getfqdn can fail on hosts without a resolvable name; the
+            # hostname and bootstrap entries are still collected.
+            _debug("getfqdn failed: %s" % exc)
+        else:
             if fqdn:
                 names.add(fqdn.lower())
-        except Exception:
-            pass
         _collect_local_addresses(names)
         _LOCAL_HOST_NAMES = frozenset(names)
     return _LOCAL_HOST_NAMES
