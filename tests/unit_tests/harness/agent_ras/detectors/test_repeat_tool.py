@@ -1265,3 +1265,88 @@ class TestOutcomeHashProgress:
             {"error": "boom", "status": "error"},
         )
         assert "payload_hash" not in failure
+
+
+class TestErrorSignatureStreak:
+    """Hard streak is per error signature; rotation needs the total cap."""
+
+    @staticmethod
+    def _detector(**overrides) -> RepeatToolCallDetector:
+        return RepeatToolCallDetector(RepeatToolConfig(**overrides))
+
+    @pytest.mark.asyncio
+    async def test_distinct_error_signatures_do_not_reach_critical(self):
+        det = self._detector(
+            unknown_tool_threshold=10,
+            hard_failure_total_threshold=20,
+        )
+        critical = []
+        for index in range(10):
+            assert await det.observe(_before_model()) is None
+            anomaly = await det.observe(
+                _failing("apply_ops", {"i": index}, error=f"error-{chr(97 + index)}"),
+            )
+            if anomaly is not None and anomaly.severity == Severity.CRITICAL:
+                critical.append(anomaly)
+        assert critical == []
+
+    @pytest.mark.asyncio
+    async def test_same_error_signature_still_reaches_critical(self):
+        det = self._detector(unknown_tool_threshold=10)
+        critical = None
+        for index in range(10):
+            assert await det.observe(_before_model()) is None
+            anomaly = await det.observe(
+                _failing("apply_ops", {"i": index}, error="boom"),
+            )
+            if anomaly is not None and anomaly.severity == Severity.CRITICAL:
+                critical = anomaly
+        assert critical is not None
+        assert critical.evidence["count"] >= 10
+
+    @pytest.mark.asyncio
+    async def test_rotating_signatures_still_hit_total_cap(self):
+        det = self._detector(
+            unknown_tool_threshold=10,
+            hard_failure_total_threshold=20,
+        )
+        critical = None
+        for index in range(20):
+            assert await det.observe(_before_model()) is None
+            anomaly = await det.observe(
+                _failing(
+                    "apply_ops",
+                    {"i": index},
+                    error=f"error-{chr(97 + index % 2)}",
+                ),
+            )
+            if anomaly is not None and anomaly.severity == Severity.CRITICAL:
+                critical = anomaly
+        assert critical is not None
+
+    @pytest.mark.asyncio
+    async def test_pptx_request_id_conflict_is_recoverable(self):
+        det = self._detector(
+            unknown_tool_threshold=10,
+            recoverable_error_threshold=20,
+        )
+        for index in range(10):
+            assert await det.observe(_before_model()) is None
+            anomaly = await det.observe(
+                Signal(
+                    kind=SignalKind.AFTER_TOOL_CALL,
+                    member_name="main",
+                    tool_name="apply_ops",
+                    tool_args={"i": index},
+                    tool_result={
+                        "applied": False,
+                        "status": "rejected",
+                        "error": {
+                            "code": "PPTX_REQUEST_ID_CONFLICT",
+                            "message": "requestId already belongs to a different write",
+                        },
+                    },
+                ),
+            )
+            if anomaly is not None:
+                assert anomaly.severity != Severity.CRITICAL
