@@ -67,6 +67,22 @@ def test_strips_extended_unc_prefix_to_share():
     assert _strip_win32_path_prefix("\\\\?\\UNC\\" + "server\\share") == "\\\\server\\share"
 
 
+@pytest.mark.skipif(not IS_WINDOWS, reason="\\?\ 设备命名空间语义")
+def test_extended_prefix_non_drive_payload_fails_closed(checker):
+    # \\?\ 剥离后不是盘符/UNC 形式的载荷（Volume GUID、GLOBALROOT、PIPE）
+    # 会被 realpath 拼上 cwd 丢失，不得放行——fail-closed 判敏感
+    assert checker.is_sensitive_path(
+        "\\\\?\\" + r"Volume{01234567-89ab-cdef-0123-456789abcdef}\Windows\System32\drivers\etc\hosts"
+    )
+    assert checker.is_sensitive_path(
+        "\\\\?\\" + r"GLOBALROOT\Device\HarddiskVolume2\Windows\System32\drivers\etc\hosts"
+    )
+    assert checker.is_sensitive_path("\\\\?\\" + r"PIPE\anything")
+    # normalize 阶段同样 fail-closed：抛 ValueError 而非返回相对化路径
+    with pytest.raises(ValueError):
+        _normalize_path("\\\\?\\" + r"Volume{01234567-89ab-cdef-0123-456789abcdef}\Windows\System32")
+
+
 def test_strips_device_prefix_only_for_drive_paths():
     assert _strip_win32_path_prefix("\\\\.\\C:\\dir") == "C:\\dir"
     # 设备对象不是文件系统路径，必须保持原样
@@ -218,25 +234,35 @@ class TestFailClosed:
         assert checker.is_sensitive_path("\\\\?\\UNC\\" + r"localhost\C$\Windows\System32\drivers\etc\hosts")
 
     def test_local_admin_share_folds_to_system_root(self, checker):
-        # \\<host>\admin\... 固定映射 %SystemRoot%，与 X$ 折叠保持一致
+        # \\<host>\ADMIN$\...（Windows 实际管理共享名，带 $）固定映射 %SystemRoot%
         if not os.path.isdir(os.environ.get("SystemRoot", "C:\\Windows")):
             pytest.skip("SystemRoot not available")
-        assert checker.is_sensitive_path("\\\\localhost\\admin\\" + "System32\\drivers\\etc\\hosts")
-        assert checker.is_sensitive_path("\\\\?\\UNC\\" + r"localhost\admin\System32\drivers\etc\hosts")
+        assert checker.is_sensitive_path("\\\\localhost\\ADMIN$\\" + "System32\\drivers\\etc\\hosts")
+        assert checker.is_sensitive_path("\\\\?\\UNC\\" + r"localhost\ADMIN$\System32\drivers\etc\hosts")
+        # 大小写变体
+        assert checker.is_sensitive_path("\\\\localhost\\admin$\\" + "System32\\drivers\\etc\\hosts")
+
+    def test_plain_admin_share_is_not_folded(self, checker):
+        # 不带 $ 的普通 admin 共享不是管理共享，不得折叠到 %SystemRoot%
+        # （本机不存在该共享时 realpath 归一化仍为 UNC 形式，不命中任何盘符根）
+        assert not checker.is_sensitive_path("\\\\localhost\\admin\\" + "System32\\drivers\\etc\\hosts")
+        from openjiuwen.core.common.security.path_checker import _fold_local_admin_share
+
+        assert _fold_local_admin_share("\\\\localhost\\admin\\x") == "\\\\localhost\\admin\\x"
 
     def test_local_admin_share_fold_respects_system_root_env(self, monkeypatch):
         # 折叠目标取 SystemRoot 环境变量，非默认值时不误指 C:\Windows
         monkeypatch.setenv("SystemRoot", "D:\\WinNT")
         from openjiuwen.core.common.security.path_checker import _fold_local_admin_share
 
-        folded = _fold_local_admin_share("\\\\localhost\\admin\\" + "System32\\x")
+        folded = _fold_local_admin_share("\\\\localhost\\ADMIN$\\" + "System32\\x")
         assert folded == os.path.join("D:\\WinNT", "System32", "x")
 
     def test_remote_admin_share_not_folded(self, checker):
         # 远端主机的 C$ 是远端的盘，不能折叠成本地盘符误判
         assert not checker.is_sensitive_path("\\\\remote-host\\C$\\Windows\\System32\\x")
-        # 远端 admin 同样不折叠
-        assert not checker.is_sensitive_path("\\\\remote-host\\admin\\System32\\x")
+        # 远端 ADMIN$ 同样不折叠
+        assert not checker.is_sensitive_path("\\\\remote-host\\ADMIN$\\System32\\x")
 
     def test_initializing_singleton_fails_closed(self):
         # 初始化未完成时（并发窗口）不得拿空集合放行，必须 fail-closed

@@ -8,9 +8,7 @@ from pathlib import Path
 from typing import Optional, Set, Union
 
 _WIN32_EXTENDED_PREFIX = "\\\\?\\"
-_WIN32_EXTENDED_UNC_PREFIX = "\\\\?\\UNC\\"
 _WIN32_DEVICE_PREFIX = "\\\\.\\"
-_WIN32_UNC_TAG = "unc\\"
 # Matches the ``UNC\`` tag at the start of the payload that follows the
 # ``\\?\`` extended prefix; used to rewrite it back to a plain UNC root.
 _WIN32_UNC_TAG_RE = re.compile(r"^unc\\", re.IGNORECASE)
@@ -40,8 +38,9 @@ def _is_drive_spec(text: str) -> bool:
 
 
 def _is_admin_share_name(share: str) -> bool:
-    """Check whether ``share`` is a drive-letter admin share like ``C$``."""
-    return len(share) == 2 and share[0].isascii() and share[0].isalpha() and share[1] == "$"
+    """Check whether ``share`` is an admin share: ``X$`` or ``ADMIN$``."""
+    lowered = share.lower()
+    return lowered == "admin$" or (len(share) == 2 and share[0].isascii() and share[0].isalpha() and share[1] == "$")
 
 
 def _strip_win32_path_prefix(path: str) -> str:
@@ -49,10 +48,17 @@ def _strip_win32_path_prefix(path: str) -> str:
 
     ``ntpath.realpath`` does not canonicalize paths that carry the
     ``\\\\?\\`` extended-length prefix, so sensitive-path comparisons must
-    operate on the plain Win32 path:
+    operate on the plain Win32 path. Only two payload forms are accepted
+    after stripping (whitelist, fail-closed otherwise):
 
     - ``\\\\?\\UNC\\server\\share`` -> ``\\\\server\\share``
     - ``\\\\?\\C:\\dir`` -> ``C:\\dir``
+
+    Any other payload (``\\\\?\\Volume{...}``, ``\\\\?\\GLOBALROOT\\...``,
+    ``\\\\?\\PIPE\\...``) denotes a device/volume namespace that realpath
+    would silently treat as a relative path and lose; returning it intact
+    would let those spellings bypass the check, so ``None`` is returned to
+    signal "unrecognized payload" and callers fail closed.
 
     The ``\\\\.\\`` device prefix is stripped only when it is followed by a
     drive specification (``\\\\.\\C:\\dir``); device objects such as
@@ -69,7 +75,12 @@ def _strip_win32_path_prefix(path: str) -> str:
             # \\?\UNC\server\share -> \\server\share: rewrite the UNC tag
             # back to the two leading separators the prefix consumed
             return _WIN32_UNC_ROOT + _WIN32_UNC_TAG_RE.sub("", rest, count=1)
-        return rest
+        if _is_drive_spec(rest):
+            return rest
+        # Volume{...} / GLOBALROOT / PIPE / other device namespaces:
+        # not a drive or UNC form, realpath cannot canonicalize them.
+        # Return None so the comparison fails closed.
+        return None
     if lowered.startswith(_WIN32_DEVICE_PREFIX):
         rest = path[device_len:]
         if _is_drive_spec(rest):
@@ -78,14 +89,15 @@ def _strip_win32_path_prefix(path: str) -> str:
 
 
 def _fold_local_admin_share(path: str) -> str:
-    """Collapse ``\\\\<local-host>\\<drive>$\\...`` admin-share paths to drive form.
+    """Collapse ``\\\\<local-host>\\<share>\\...`` admin-share paths to drive form.
 
     ``\\\\localhost\\C$\\Windows\\...`` opens the same files as
     ``C:\\Windows\\...``; ``ntpath.realpath`` keeps the UNC spelling, so
     without this fold the admin-share form never prefix-matches a drive
-    root. The ``admin`` share (``\\\\localhost\\admin\\...``) is likewise
-    folded to ``%SystemRoot%``. Remote hosts are intentionally left
-    untouched: their shares are *their* drives, not this machine's.
+    root. The ``ADMIN$`` share is likewise folded to ``%SystemRoot%``.
+    Remote hosts are intentionally left untouched: their shares are
+    *their* drives, not this machine's. A plain ``admin`` share (no ``$``)
+    is an ordinary share name and must NOT be folded.
     """
     if not path.startswith("\\\\"):
         return path
@@ -95,8 +107,8 @@ def _fold_local_admin_share(path: str) -> str:
     if parts[2].lower() not in _local_host_names():
         return path
     share = parts[3]
-    if share.lower() == "admin":
-        # \\<host>\admin\... is fixed-mapped to %SystemRoot% on this machine
+    if share.lower() == "admin$":
+        # \\<host>\ADMIN$\... is fixed-mapped to %SystemRoot% on this machine
         return os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), *parts[4:])
     if _is_admin_share_name(share):
         # drive letter must carry a separator, or os.path.join yields a
@@ -113,12 +125,20 @@ def _normalize_path(path: str) -> str:
     symlinks/junctions/``..`` via realpath, then strips/folds again for
     spellings that survive the first pass, and finally applies
     ``normcase`` so the comparison is case-insensitive on Windows.
+
+    Raises ``ValueError`` when a ``\\\\?\\`` payload is not a drive/UNC
+    form (``Volume{...}``, ``GLOBALROOT``, ``PIPE`` ...): the caller's
+    fail-closed handling then reports it as sensitive.
     """
     normalized = os.path.expanduser(path)
     normalized = _strip_win32_path_prefix(normalized)
+    if normalized is None:
+        raise ValueError("unrecognized \\\\?\\ device namespace payload")
     normalized = _fold_local_admin_share(normalized)
     normalized = os.path.realpath(normalized)
     normalized = _strip_win32_path_prefix(normalized)
+    if normalized is None:
+        raise ValueError("unrecognized \\\\?\\ device namespace payload")
     normalized = _fold_local_admin_share(normalized)
     return os.path.normcase(normalized)
 
