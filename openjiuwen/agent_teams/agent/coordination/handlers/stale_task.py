@@ -239,7 +239,7 @@ class StaleTaskHandler(BaseCoordinationHandler):
         the stall to the leader itself. A per-task throttle prevents
         re-nudging inside one stale window.
         """
-        if self._budget_exhausted():
+        if self._budget_exhausted() or self._member_exhausted():
             return
         task_manager = self._infra.task_manager
         if task_manager is None:
@@ -766,6 +766,8 @@ class ScheduledStaleTaskHandler(StaleTaskHandler):
         that member's stale work. A per-task throttle prevents follow-up
         polls from re-nudging inside the same stale window.
         """
+        if self._member_exhausted():
+            return
         task_manager = self._infra.task_manager
         if task_manager is None:
             return
