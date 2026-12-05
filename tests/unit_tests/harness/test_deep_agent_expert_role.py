@@ -5,6 +5,8 @@
 # pylint: disable=protected-access
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -100,7 +102,9 @@ async def test_load_a_invoke_writes_snapshot_before_user_message(
 
     assert isinstance(snapshot, UserMessage)
     assert context.get_messages() == [snapshot, user_message]
-    assert "用户选择了A专家" in snapshot.content
+    assert "你当前的专家角色是A" in snapshot.content
+    assert "此前专家角色已取消" not in snapshot.content
+    assert "用户选择了" not in snapshot.content
 
 
 @pytest.mark.asyncio
@@ -146,9 +150,17 @@ async def test_switch_a_to_b_writes_self_contained_b_load_delta(
         context, _SESSION_ID
     )
     assert delta is not None
-    assert "用户选择了B专家" in delta.content
+    assert "你当前的专家角色是B" in delta.content
     assert "此前专家角色已取消" in delta.content
-    assert "用户选择了A专家" not in delta.content
+    assert "用户选择了" not in delta.content
+
+    await agent.invoke({"query": "still-with-b"}, session=_session())
+    assert await agent.prompt_attachment_manager.sync_to_context(context, _SESSION_ID) is None
+
+    await agent.invoke({"query": "new-session"}, session=_session("sess-b"))
+    new_attachment = await _expert_role(agent, "sess-b")
+    assert new_attachment is not None
+    assert "此前专家角色已取消" not in new_attachment.content
 
 
 @pytest.mark.asyncio
@@ -172,11 +184,70 @@ async def test_unload_a_then_invoke_writes_cancel_delta(
         context, _SESSION_ID
     )
     assert delta is not None
-    assert "用户取消了A专家选择" in delta.content
+    assert "A专家角色已卸载" in delta.content
     assert "回退到你的默认角色和能力" in delta.content
     attachment = await _expert_role(agent, _SESSION_ID)
     assert attachment is not None
     assert attachment.content == _expert_role_unload_content("A")
+
+
+@pytest.mark.asyncio
+async def test_load_after_announced_unload_has_no_previous_role(stub_extension_hot: None) -> None:
+    agent = _configured_agent()
+    record = await agent.load_agent_template_spec(_template("A"))
+    await agent.invoke({"query": "first"}, session=_session())
+
+    await agent.unload_extension(record)
+    await agent.invoke({"query": "after-unload"}, session=_session())
+    await agent.load_agent_template_spec(_template("B"))
+    await agent.invoke({"query": "new-role"}, session=_session())
+
+    attachment = await _expert_role(agent, _SESSION_ID)
+    assert attachment is not None
+    assert "你当前的专家角色是B" in attachment.content
+    assert "此前专家角色已取消" not in attachment.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("file_backed", [False, True])
+async def test_host_can_load_without_expert_role_announcement(
+    stub_extension_hot: None,
+    tmp_path: Path,
+    file_backed: bool,
+) -> None:
+    agent = _configured_agent()
+    if file_backed:
+        manifest = {"package_type": "agent_template", "name": "A", "description": "A expert"}
+        (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        record = await agent.load_agent_template(str(tmp_path), announce_role=False)
+    else:
+        record = await agent.load_agent_template_spec(_template("A"), announce_role=False)
+
+    assert agent._active_agent_template == (record.load_id, "A")
+    await agent.invoke({"query": "first"}, session=_session())
+    assert await _expert_role(agent, _SESSION_ID) is None
+
+    await agent.unload_extension(record)
+    await agent.invoke({"query": "after-unload"}, session=_session())
+    assert await _expert_role(agent, _SESSION_ID) is None
+
+
+@pytest.mark.asyncio
+async def test_silent_switch_clears_previous_role_attachment(stub_extension_hot: None) -> None:
+    agent = _configured_agent()
+    await agent.load_agent_template_spec(_template("A"))
+    await agent.invoke({"query": "first"}, session=_session())
+    context = _empty_context(_SESSION_ID)
+    assert await agent.prompt_attachment_manager.sync_to_context(context, _SESSION_ID) is not None
+
+    await agent.load_agent_template_spec(_template("B"), announce_role=False)
+    await agent.invoke({"query": "second"}, session=_session())
+
+    assert await _expert_role(agent, _SESSION_ID) is None
+    delta = await agent.prompt_attachment_manager.sync_to_context(context, _SESSION_ID)
+    assert delta is not None
+    assert _EXPERT_ROLE_SECTION in delta.content
+    assert "你当前的专家角色是B" not in delta.content
 
 
 @pytest.mark.asyncio
@@ -398,10 +469,10 @@ def test_expert_role_notices_follow_prompt_language() -> None:
     cn_unload = _expert_role_unload_content("A", "cn")
     en_unload = _expert_role_unload_content("A", "en")
 
-    assert "用户选择了A专家" in cn_load
-    assert "The user selected the A expert" in en_load
-    assert "用户取消了A专家选择" in cn_unload
-    assert "The user cancelled the A expert selection" in en_unload
+    assert "你当前的专家角色是A" in cn_load
+    assert "Your current expert role is A" in en_load
+    assert "A专家角色已卸载" in cn_unload
+    assert "The A expert role was unloaded" in en_unload
     assert cn_load != en_load
     assert cn_unload != en_unload
 
@@ -419,7 +490,8 @@ async def test_english_locale_invoke_writes_english_load_and_unload(
     load_attachment = await _expert_role(agent, _SESSION_ID)
     assert load_attachment is not None
     assert load_attachment.content == _expert_role_load_content("A", "en")
-    assert "The user selected the A expert" in load_attachment.content
+    assert "Your current expert role is A" in load_attachment.content
+    assert "Previous expert roles" not in load_attachment.content
     assert "用户选择了" not in load_attachment.content
 
     await agent.unload_extension(record)
@@ -428,5 +500,5 @@ async def test_english_locale_invoke_writes_english_load_and_unload(
     unload_attachment = await _expert_role(agent, _SESSION_ID)
     assert unload_attachment is not None
     assert unload_attachment.content == _expert_role_unload_content("A", "en")
-    assert "The user cancelled the A expert selection" in unload_attachment.content
+    assert "The A expert role was unloaded" in unload_attachment.content
     assert "用户取消了" not in unload_attachment.content
