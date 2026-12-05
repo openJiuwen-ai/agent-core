@@ -22,16 +22,17 @@ class LocalWorkConfig(BaseModel):
 
     sandbox_root: Optional[List[str]] = Field(
         default=None,
-        description="Security boundary for fs operations.  Paths outside every entry are "
-                    "rejected when restrict_to_sandbox is True.  When None (default), the "
-                    "effective list falls back to [workspace, project_root] read from the "
-                    "per-agent CwdState ContextVar.  Independent of CWD -- CWD can move "
+        description="Security boundary for local fs, shell, and code operations.  Paths outside "
+                    "every entry are rejected when restrict_to_sandbox is True.  When None "
+                    "(default), the effective list falls back to [workspace, project_root] read "
+                    "from the per-agent CwdState ContextVar.  Independent of CWD -- CWD can move "
                     "freely while the sandbox stays fixed.")
 
     restrict_to_sandbox: bool = Field(
         default=False,
-        description="When True, fs operations reject paths outside every sandbox_root entry. "
-                    "If sandbox_root is None, falls back to [workspace, project_root] defaults.")
+        description="When True, local fs, shell, and code operations reject access outside every "
+                    "sandbox_root entry.  If sandbox_root is None, falls back to "
+                    "[workspace, project_root] defaults.")
 
     dangerous_patterns: Optional[List[str]] = Field(
         default=None,
