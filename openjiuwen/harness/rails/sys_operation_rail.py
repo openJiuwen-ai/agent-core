@@ -30,6 +30,11 @@ class SysOperationRail(DeepAgentRail):
     about callbacks -- rails are initialized in priority order, so anything
     that needs the filesystem toolset present at init time only has to declare
     a lower priority than this rail.
+
+    ``read_only=True`` drops the write/edit/code tools but keeps the shell
+    (``bash``, and ``powershell`` on Windows), which can still create, modify
+    or delete files. Pass ``allow_shell=False`` as well when the agent must not
+    be able to change the workspace, e.g. a reviewer or auditor agent.
     """
 
     priority = 100
@@ -39,6 +44,7 @@ class SysOperationRail(DeepAgentRail):
         *,
         with_code_tool: bool = False,
         read_only: bool = False,
+        allow_shell: bool = True,
         enable_read_image_multimodal: Optional[bool] = None,
         bash_deny_patterns: list[str] | None = None,
     ) -> None:
@@ -46,6 +52,7 @@ class SysOperationRail(DeepAgentRail):
         self.tools: list[Any] | None = None
         self._with_code_tool = with_code_tool
         self._read_only = read_only
+        self._allow_shell = allow_shell
         self._enable_read_image_multimodal = enable_read_image_multimodal
         self._bash_deny_patterns = list(bash_deny_patterns or [])
 
@@ -67,15 +74,20 @@ class SysOperationRail(DeepAgentRail):
         glob_tool = GlobTool(self.sys_operation, lang, agent_id)
         list_dir_tool = ListDirTool(self.sys_operation, lang, agent_id)
         grep_tool = GrepTool(self.sys_operation, lang, agent_id)
-        bash_tool = BashTool(
-            self.sys_operation,
-            lang,
-            agent_id=agent_id,
-            deny_patterns=self._bash_deny_patterns,
-        )
-        powershell_tool = PowerShellTool(self.sys_operation, lang, agent_id=agent_id) if os.name == "nt" else None
+        shared = [glob_tool, list_dir_tool, grep_tool]
+        powershell_tool = None
+        if self._allow_shell:
+            shared.append(
+                BashTool(
+                    self.sys_operation,
+                    lang,
+                    agent_id=agent_id,
+                    deny_patterns=self._bash_deny_patterns,
+                )
+            )
+            if os.name == "nt":
+                powershell_tool = PowerShellTool(self.sys_operation, lang, agent_id=agent_id)
 
-        shared = [glob_tool, list_dir_tool, grep_tool, bash_tool]
         if self._read_only:
             self.tools = [read_tool, *shared]
         else:
