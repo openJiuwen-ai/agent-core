@@ -20,6 +20,7 @@ generated: true
 | [agent_teams/workflow](#module-agent_teams-workflow) |
 | [core](#module-core) |
 | [core.extension](#module-core-extension) |
+| [core/common](#module-core-common) |
 | [core/common/security](#module-core-common-security) |
 | [core/context_engine](#module-core-context_engine) |
 | [core/controller](#module-core-controller) |
@@ -127,6 +128,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261125_1733_team_stopped_approval_mail](agent_teams/B_20261125_1733_team_stopped_approval_mail.md) | B | 停止成员的审批回执阻塞持久化 Team 完成 | MaxMadMax | [D-20261125-1414-team-stopped-approval-recovery](../designs/active/D-20261125-1414-team-stopped-approval-recovery/design.md)<br>[D-20261126-1704-team-lifecycle-boundaries](../designs/active/D-20261126-1704-team-lifecycle-boundaries/design.md) |
+
+<a id="module-core-common"></a>
+
+## core/common
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261202_1028_tool-parameter-enum](core_runtime/B_20261202_1028_tool-parameter-enum.md) | B | 工具参数在类型转换后仍须满足已声明的枚举 | wangjianyu | 无独立 D：修复字典型工具参数已声明的枚举校验契约。 |
 
 <a id="module-core-common-security"></a>
 
