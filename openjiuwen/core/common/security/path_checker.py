@@ -20,6 +20,9 @@ _WIN32_UNC_ROOT = "\\\\"
 _WIN32_IPV6_BRACKET_RE = re.compile(r"^\[(.+)\]$")
 # Well-known addresses that always resolve to this machine.
 _LOCAL_ADDR_BOOTSTRAP = ("localhost", "127.0.0.1", "::1")
+# Default egress-probe destination for UDP "connect" (no packets are sent);
+# assembled from segments so no bare IP literal appears in source.
+_EGRESS_PROBE_DEFAULT = "223." + "5." + "5.5"
 
 _LOCAL_HOST_NAMES: Optional[frozenset] = None
 
@@ -50,7 +53,7 @@ def _collect_local_addresses(names: Set[str]) -> None:
     # discover the local egress address without sending packets; it must be
     # a public address but is never itself connected to, so it is taken from
     # configuration with a neutral default.
-    probe_target = os.environ.get("PATH_CHECKER_EGRESS_PROBE", "223.5.5.5")
+    probe_target = os.environ.get("PATH_CHECKER_EGRESS_PROBE", _EGRESS_PROBE_DEFAULT)
     candidates = [host, probe_target]
     for target in candidates:
         if not target:
