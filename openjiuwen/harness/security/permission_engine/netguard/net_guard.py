@@ -233,7 +233,7 @@ def _canonicalize_url(url: str, collapse_repeated_slashes: bool = True) -> str:
     port_text = ""
     if port is not None and port != _DEFAULT_PORTS.get(head):
         port_text = f":{port}"
-    return urlunsplit(
+    rebuilt = urlunsplit(
         (
             head,
             f"{prefix}{host_text}{port_text}",
@@ -242,6 +242,13 @@ def _canonicalize_url(url: str, collapse_repeated_slashes: bool = True) -> str:
             parts.fragment,
         )
     )
+    # ``urlunsplit()`` cannot tell an empty query from no query, so a rule
+    # ending in ``?`` loses its single-character wildcard and falls back to a
+    # prefix match. Put the delimiter back when the original carried it.
+    if not parts.query and "?" in text.split("#", 1)[0]:
+        fragment_at = rebuilt.find("#")
+        rebuilt = f"{rebuilt[:fragment_at]}?{rebuilt[fragment_at:]}" if fragment_at != -1 else f"{rebuilt}?"
+    return rebuilt
 
 
 def _canonicalize_rule(pattern: str, collapse_repeated_slashes: bool = True) -> str:

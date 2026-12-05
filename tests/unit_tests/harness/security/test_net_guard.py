@@ -381,6 +381,30 @@ def test_normalized_deny_also_protects_glob_rules() -> None:
     assert result.permission == PermissionLevel.DENY
 
 
+def test_empty_query_wildcard_is_not_lost_during_canonicalization() -> None:
+    """A trailing ``?`` in a rule is a one-character wildcard, not a query.
+
+    Rebuilding the URL drops an empty query delimiter, which would turn
+    ``https://good.example/admin?`` into a prefix rule and let an allow rule
+    match ``/adminXYZ/secret``.
+    """
+    checker = _checker(defaults="deny", urls={"https://good.example/admin?": "allow"})
+    assert checker.evaluate("mcp_fetch_webpage", {"url": "https://good.example/adminX"}) is None
+    assert checker.evaluate("mcp_fetch_webpage", {"url": "https://good.example/admin/"}) is None
+
+    for url in ("https://good.example/admin", "https://good.example/adminXYZ/secret"):
+        result = checker.evaluate("mcp_fetch_webpage", {"url": url})
+        assert result is not None, url
+        assert result.permission == PermissionLevel.DENY, url
+        assert result.matched_rule == "net_guard:defaults", url
+
+    deny = _checker(urls={"https://blocked.example/admin?": "deny"})
+    hit = deny.evaluate("mcp_fetch_webpage", {"url": "https://blocked.example/adminX"})
+    assert hit is not None
+    assert hit.permission == PermissionLevel.DENY
+    assert deny.evaluate("mcp_fetch_webpage", {"url": "https://blocked.example/adminXYZ"}) is None
+
+
 def test_repeated_slash_does_not_widen_an_allow_rule() -> None:
     """``//`` is folded for deny rules but not for allow rules.
 
