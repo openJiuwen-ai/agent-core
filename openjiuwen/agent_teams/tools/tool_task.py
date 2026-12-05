@@ -88,6 +88,7 @@ def _inline_member_schema(
     *,
     expert_enabled: bool = False,
     external_cli_properties: dict[str, Any] | None = None,
+    cli_agent_enum: list[str] | None = None,
 ) -> dict:
     """Schema of ``create_task``'s inline ``member`` object (scheduled only, F_118).
 
@@ -106,6 +107,8 @@ def _inline_member_schema(
     same gate as ``spawn_teammate``'s ``cli_agent``) adds ``cli_agent`` — the
     member runs on that CLI, as with ``spawn_teammate`` — and the
     ``external_cli`` object, for either kind of external CLI member.
+    ``cli_agent_enum`` carries the declared kinds into the parameter's enum
+    whenever ``external_cli_properties`` is present.
     """
     schema = {
         "type": "object",
@@ -142,7 +145,11 @@ def _inline_member_schema(
     if external_cli_properties is not None:
         schema["properties"].update(
             {
-                "cli_agent": {"type": "string", "description": t("create_task_scheduled", "task.member.cli_agent")},
+                "cli_agent": {
+                    "type": "string",
+                    "enum": cli_agent_enum or [],
+                    "description": t("create_task_scheduled", "task.member.cli_agent"),
+                },
                 "external_cli": {
                     "type": "object",
                     "description": t("create_task_scheduled", "task.member.external_cli"),
@@ -203,6 +210,7 @@ def _scheduled_task_node_schema(
     expert_enabled: bool = False,
     external_cli_properties: dict[str, Any] | None = None,
     review_enabled: bool = True,
+    cli_agent_enum: list[str] | None = None,
 ) -> dict:
     """Build the scheduled create_task node schema.
 
@@ -225,6 +233,7 @@ def _scheduled_task_node_schema(
                 member_model_description,
                 expert_enabled=expert_enabled,
                 external_cli_properties=external_cli_properties,
+                cli_agent_enum=cli_agent_enum,
             ),
             "description": t("create_task_scheduled", "task.member"),
         }
@@ -912,7 +921,8 @@ class ScheduledTaskCreateTool(TeamTool):
         # when the host injected an expert catalog.
         self._expert_resolver = expert_resolver if inline_member_enabled else None
         # Same gate as spawn_teammate's cli_agent: inline members may run on an
-        # external CLI only when the team declares CLI kinds.
+        # external CLI only when the team declares CLI kinds — the parameter's
+        # enum lists the declared kinds so the leader sees the legal values.
         self._external_cli_enabled = inline_member_enabled and bool(agent_team.external_cli_kinds())
         external_cli_properties = (
             external_cli_option_properties(
@@ -933,6 +943,7 @@ class ScheduledTaskCreateTool(TeamTool):
                         expert_enabled=self._expert_resolver is not None,
                         external_cli_properties=external_cli_properties,
                         review_enabled=review_enabled,
+                        cli_agent_enum=sorted(agent_team.external_cli_kinds()) if self._external_cli_enabled else None,
                     ),
                     "description": t("create_task", "tasks"),
                 },
