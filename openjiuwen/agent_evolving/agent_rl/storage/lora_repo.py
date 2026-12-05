@@ -15,6 +15,36 @@ logger = logging.getLogger(__name__)
 _VERSION_RE = re.compile(r"^v(\d+)$")
 
 
+def _clear_path(path: Path) -> None:
+    """Remove ``path`` whatever it points at (file, symlink, or directory)."""
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def _point_latest_at(user_dir: Path, tmp_link: Path, latest_link: Path, version: str) -> None:
+    """Repoint ``latest`` at ``version``.
+
+    Prefers a symlink swap, which is atomic. On a Windows host without
+    ``SeCreateSymbolicLinkPrivilege`` (the default for non-admin processes)
+    ``symlink_to`` raises ``OSError`` WinError 1314, so fall back to a plain
+    pointer file containing the version name; ``get_latest`` reads it back.
+    The fallback stays atomic via ``os.replace`` on the file.
+    """
+    try:
+        tmp_link.symlink_to(version)
+    except OSError:
+        if tmp_link.is_symlink() or tmp_link.exists():
+            _clear_path(tmp_link)
+        tmp_link.write_text(version, encoding="utf-8")
+        _clear_path(latest_link)
+        os.replace(tmp_link, latest_link)
+        return
+    _clear_path(latest_link)
+    os.replace(tmp_link, latest_link)
+
+
 @dataclass
 class LoRAPublishRequest:
     user_id: str
@@ -104,8 +134,7 @@ class LoRARepository:
             tmp_link.unlink()
         if latest_link.exists() and latest_link.is_dir() and not latest_link.is_symlink():
             raise RuntimeError(f"Cannot update latest symlink because {latest_link} is a directory")
-        tmp_link.symlink_to(version)
-        os.replace(tmp_link, latest_link)
+        _point_latest_at(user_dir, tmp_link, latest_link, version)
 
         lora_version = LoRAVersion(
             user_id=user_id,
@@ -172,6 +201,10 @@ class LoRARepository:
         latest_link = self.root / user_id / "latest"
         if not latest_link.exists():
             return None
+        if latest_link.is_file():
+            # Windows no-privilege fallback: "latest" holds the version name.
+            version = latest_link.read_text(encoding="utf-8").strip()
+            return self.get_version(user_id, version)
         version_dir = latest_link.resolve()
         meta_file = version_dir / "metadata.json"
         if not meta_file.exists():
@@ -236,8 +269,7 @@ class LoRARepository:
             tmp_link.unlink()
         if latest_link.exists() and latest_link.is_dir() and not latest_link.is_symlink():
             raise RuntimeError(f"Cannot update latest symlink because {latest_link} is a directory")
-        tmp_link.symlink_to(version)
-        os.replace(tmp_link, latest_link)
+        _point_latest_at(user_dir, tmp_link, latest_link, version)
         return lora_version
 
     def set_availability(
