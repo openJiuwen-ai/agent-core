@@ -323,6 +323,25 @@ class TeamAgent(BaseAgent):
         ledger = getter() if callable(getter) else self.round_budget_ledger
         return bool(ledger is not None and ledger.exhausted)
 
+    def is_member_exhausted(self) -> bool:
+        """Whether this member's current dispatch cycle is exhausted.
+
+        Delegates to the coordination kernel's one-shot flag (reset on
+        ``coordination.start``). Leader / unwired units report False so
+        self-healing sweeps keep their old behavior.
+        """
+        probe = getattr(self._coordination, "is_member_exhausted", None)
+        if not callable(probe):
+            return False
+        try:
+            return probe() is True
+        except Exception:  # noqa: BLE001 - probe must not break sweeps
+            team_logger.warning(
+                "member exhaustion probe failed",
+                exc_info=True,
+            )
+            return False
+
     def set_exhaustion_notify(self, notify: Callable[[str], None]) -> None:
         """Wire the leader-kernel exhaustion notify on a teammate."""
         self._exhaustion_notify = notify
@@ -587,11 +606,11 @@ class TeamAgent(BaseAgent):
 
     # pylint: disable=arguments-differ
     def configure(
-        self,
-        spec: TeamAgentSpec,
-        context: TeamRuntimeContext,
-        *,
-        member_runtime: Optional["MemberRuntime"] = None,
+            self,
+            spec: TeamAgentSpec,
+            context: TeamRuntimeContext,
+            *,
+            member_runtime: Optional["MemberRuntime"] = None,
     ) -> "TeamAgent":
         self._setup_infra(spec, context)
         self._setup_agent(spec, context, member_runtime=member_runtime)
@@ -615,11 +634,11 @@ class TeamAgent(BaseAgent):
         )
 
     def _setup_agent(
-        self,
-        spec: TeamAgentSpec,
-        ctx: TeamRuntimeContext,
-        *,
-        member_runtime: Optional["MemberRuntime"] = None,
+            self,
+            spec: TeamAgentSpec,
+            ctx: TeamRuntimeContext,
+            *,
+            member_runtime: Optional["MemberRuntime"] = None,
     ) -> None:
         # The leader-only async ``swarmflow`` tool is wired entirely inside the
         # NativeHarness async-tool framework (configurator builds the worker-model
@@ -696,10 +715,10 @@ class TeamAgent(BaseAgent):
             rail.bind_local_sink(handler.handle_local_anomaly)
 
     def _resolve_agent_spec(
-        self,
-        spec: TeamAgentSpec,
-        role: TeamRole,
-        member_name: Optional[str] = None,
+            self,
+            spec: TeamAgentSpec,
+            role: TeamRole,
+            member_name: Optional[str] = None,
     ):
         return self._configurator.resolve_agent_spec(spec, role, member_name)
 
@@ -713,10 +732,10 @@ class TeamAgent(BaseAgent):
         self._recovery_manager.persist_leader_config(team_session)
 
     def attach_model_allocator(
-        self,
-        allocator: "ModelAllocator",
-        *,
-        leader_allocation: Optional["Allocation"] = None,
+            self,
+            allocator: "ModelAllocator",
+            *,
+            leader_allocation: Optional["Allocation"] = None,
     ) -> None:
         self._configurator.attach_model_allocator(allocator, leader_allocation=leader_allocation)
 
@@ -724,9 +743,9 @@ class TeamAgent(BaseAgent):
         self._configurator.restore_allocator_state(state)
 
     def _create_workspace_manager(
-        self,
-        spec: TeamAgentSpec,
-        ctx: TeamRuntimeContext,
+            self,
+            spec: TeamAgentSpec,
+            ctx: TeamRuntimeContext,
     ) -> "TeamWorkspaceManager":
         return self._configurator.create_workspace_manager(spec, ctx)
 
@@ -781,11 +800,11 @@ class TeamAgent(BaseAgent):
         return await UserInbox(self._configurator.team_backend.message_manager).broadcast(content)
 
     async def human_agent_say(
-        self,
-        content: str,
-        to: Optional[str] = None,
-        *,
-        sender: Optional[str] = None,
+            self,
+            content: str,
+            to: Optional[str] = None,
+            *,
+            sender: Optional[str] = None,
     ) -> "DeliverResult":
         """Speak as a registered human-agent member; returns the delivery result."""
         from openjiuwen.agent_teams.interaction import HumanAgentInbox
@@ -854,16 +873,16 @@ class TeamAgent(BaseAgent):
         await self._pause_coordination()
 
     async def _stop_coordination(
-        self,
-        *,
-        on_quiesced: Callable[[], Awaitable[None]] | None = None,
+            self,
+            *,
+            on_quiesced: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         await self._coordination.stop(on_quiesced=on_quiesced)
 
     async def stop_coordination(
-        self,
-        *,
-        on_quiesced: Callable[[], Awaitable[None]] | None = None,
+            self,
+            *,
+            on_quiesced: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """Stop coordination and shut down all spawned teammates.
 
@@ -1068,10 +1087,10 @@ class TeamAgent(BaseAgent):
     # ------------------------------------------------------------------
 
     def build_spawn_payload(
-        self,
-        ctx: TeamRuntimeContext,
-        *,
-        initial_message: Optional[str] = None,
+            self,
+            ctx: TeamRuntimeContext,
+            *,
+            initial_message: Optional[str] = None,
     ) -> dict[str, Any]:
         return self._configurator.build_spawn_payload(ctx, initial_message=initial_message)
 
@@ -1226,12 +1245,12 @@ class TeamAgent(BaseAgent):
         await team_session.flush_checkpoint()
 
     async def spawn_teammate(
-        self,
-        ctx: TeamRuntimeContext,
-        *,
-        initial_message: Optional[str] = None,
-        session: Optional[Any] = None,
-        spawn_config: Optional[SpawnConfig] = None,
+            self,
+            ctx: TeamRuntimeContext,
+            *,
+            initial_message: Optional[str] = None,
+            session: Optional[Any] = None,
+            spawn_config: Optional[SpawnConfig] = None,
     ):
         return await self._spawn_manager.spawn_teammate(
             ctx,
@@ -1313,10 +1332,10 @@ class TeamAgent(BaseAgent):
 
     @classmethod
     def recover_from_session(
-        cls,
-        session,
-        team_name: str,
-        runtime_spec: TeamAgentSpec | None = None,
+            cls,
+            session,
+            team_name: str,
+            runtime_spec: TeamAgentSpec | None = None,
     ) -> "TeamAgent":
         """Reconstruct a leader TeamAgent from a session checkpoint.
 
@@ -1407,9 +1426,9 @@ class TeamAgent(BaseAgent):
 
     @classmethod
     def _refresh_model_choices_from_runtime(
-        cls,
-        spec: TeamAgentSpec,
-        runtime_spec: TeamAgentSpec | None,
+            cls,
+            spec: TeamAgentSpec,
+            runtime_spec: TeamAgentSpec | None,
     ) -> None:
         """Re-point model choices at the CURRENT config, not the checkpoint.
 
