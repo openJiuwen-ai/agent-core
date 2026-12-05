@@ -61,30 +61,10 @@ def agent_working_dir(agent: Any | None, context: SessionContext) -> Iterator[No
         yield
         return
 
-    from openjiuwen.core.sys_operation import cwd
+    from openjiuwen.core.sys_operation.cwd import scoped_cwd
 
-    previous = (
-        cwd.get_cwd(),
-        cwd.get_original_cwd(),
-        cwd.get_project_root(),
-        cwd.get_workspace(),
-        cwd.get_team_workspace(),
-    )
-    cwd.init_cwd(
-        cwd_path,
-        project_root=getattr(config, "project_root", None) or cwd_path,
-        workspace=workspace,
-    )
-    try:
+    with scoped_cwd(cwd_path, project_root=getattr(config, "project_root", None) or cwd_path, workspace=workspace):
         yield
-    finally:
-        cwd.init_cwd(
-            previous[0],
-            project_root=previous[2],
-            workspace=previous[3],
-            team_workspace=previous[4],
-        )
-        cwd.set_original_cwd(previous[1])
 
 
 def _current_cwd() -> str:

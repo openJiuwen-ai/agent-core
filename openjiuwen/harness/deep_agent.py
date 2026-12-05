@@ -8,8 +8,17 @@ import copy
 import os
 import uuid
 import warnings
-from collections.abc import Mapping
-from contextlib import AbstractAsyncContextManager, ExitStack, aclosing, contextmanager, suppress
+from collections.abc import AsyncGenerator, Iterator, Mapping
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    ExitStack,
+    aclosing,
+    contextmanager,
+    nullcontext,
+    suppress,
+)
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 from typing import (
@@ -89,6 +98,7 @@ from openjiuwen.core.single_agent.rail.base import (
     log_rail_init_breakdown,
 )
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+from openjiuwen.core.sys_operation.cwd import AgentCwdBinding, nested_agent_cwd_scope
 from openjiuwen.harness.goal.manager import GoalManager
 from openjiuwen.harness.goal.schema import GoalRecord, GoalStatus
 from openjiuwen.harness.image_modality_probe import (
@@ -186,6 +196,10 @@ from openjiuwen.harness.resources.extension_resolver import (
 from openjiuwen.harness.schema.build_context import BuildContext
 from openjiuwen.harness.schema.extension_spec import AgentTemplateSpec, PluginSpec
 from openjiuwen.harness.workspace.workspace import Workspace
+
+# A host may replace the directory binding inside an agent callback. Keep the
+# executing agent's identity independent of those directory overrides.
+_EXECUTING_AGENT: ContextVar[object | None] = ContextVar("deep_agent_execution", default=None)
 
 # Events bridged to the inner ReActAgent.
 _BRIDGE_EVENTS = frozenset(
@@ -360,6 +374,8 @@ class DeepAgent(BaseAgent):
         self._loop_session: Optional[Session] = None
         self._task_completion_rail: Optional[TaskCompletionRail] = None
         self._initialized = False
+        self._cwd_binding: AgentCwdBinding | None = None
+        self._execution_identity = object()
         self.system_prompt_builder: Optional[SystemPromptBuilder] = None
         self._invoke_active: bool = False
         self._stream_process_task: Optional[asyncio.Task] = None
@@ -486,6 +502,9 @@ class DeepAgent(BaseAgent):
             self._defer_event_tool_registration = False
 
         self._initialized = False
+        if self._cwd_binding is not None:
+            self._cwd_binding.invalidate()
+        self._cwd_binding = None
         return self
 
     @staticmethod
@@ -1727,31 +1746,59 @@ class DeepAgent(BaseAgent):
         )
         schedule_image_support_probe(config.model)
 
-    def _apply_inherited_artifact_cwd(self) -> None:
-        """Set cwd from ``_inherited_artifact_root`` for a reused subagent.
+    @staticmethod
+    def _active_worktree_path() -> str | None:
+        from openjiuwen.harness.tools.worktree.session import get_worktree_path_for_binding
 
-        No-op on the main agent (field is unset), so host-seeded runtime cwd
-        is not overwritten on every invoke.
-        """
-        if not self._inherited_artifact_root:
-            return
-        if not (self._deep_config and self._deep_config.workspace):
-            return
-        from openjiuwen.core.sys_operation.cwd import init_cwd
+        return get_worktree_path_for_binding()
 
-        init_root = self._deep_config.workspace.root_path or os.getcwd()
-        init_cwd(
-            self._inherited_artifact_root,
-            project_root=self._inherited_artifact_root,
-            workspace=init_root,
-        )
+    def _execution_scope(self) -> Callable[[], AbstractContextManager[None]]:
+        """Keep a turn's scopes across stream segments, restoring the caller at each yield."""
+        cwd_scope = nested_agent_cwd_scope(self._get_cwd_binding())
+        caller = _EXECUTING_AGENT.get()
+        foreign_caller = caller is not None and caller is not self._execution_identity
+        worktree: AbstractContextManager[None] = nullcontext()
+        if foreign_caller or (cwd_scope is not None and cwd_scope.has_agent_caller):
+            from openjiuwen.harness.tools.worktree.session import NestedWorktreeSession
+
+            worktree = NestedWorktreeSession()
+        directories = cwd_scope or nullcontext()
+
+        @contextmanager
+        def resume() -> Iterator[None]:
+            token = _EXECUTING_AGENT.set(self._execution_identity)
+            try:
+                with directories, worktree:
+                    yield
+            finally:
+                _EXECUTING_AGENT.reset(token)
+
+        return resume
+
+    def _get_cwd_binding(self) -> AgentCwdBinding | None:
+        config = self._deep_config
+        if config is None or not (config.workspace or config.cwd):
+            return None
+        if self._cwd_binding is None:
+            workspace_root = (config.workspace.root_path if config.workspace else None) or os.getcwd()
+            cwd = config.cwd or workspace_root
+            self._cwd_binding = AgentCwdBinding(cwd, config.project_root or cwd, workspace_root)
+        return self._cwd_binding
+
+    def _bind_execution_cwd(self) -> None:
+        """Bind this task before any rail or tool observes its directories."""
+        binding = self._get_cwd_binding()
+        if binding is not None:
+            binding.bind(
+                reused=self._initialized,
+                inherited_root=self._inherited_artifact_root,
+                active_worktree=self._active_worktree_path,
+            )
 
     async def _ensure_initialized(self) -> None:
         """Perform lazy async initialization."""
+        self._bind_execution_cwd()
         if self._initialized:
-            # Reused subagent instances skip full init; still refresh cwd so
-            # create_subagent does not have to mutate the parent's ContextVar.
-            self._apply_inherited_artifact_cwd()
             await self._register_online_training_rail_from_env_if_needed()
             return
 
@@ -1762,30 +1809,6 @@ class DeepAgent(BaseAgent):
             )
 
         self._queue_online_training_rail_from_env()
-
-        # Initialize ContextVar CWD in the current asyncio Task context.
-        # Each agent sets its own CWD unconditionally — ContextVar copies
-        # are per-Task, so this won't affect the parent agent.
-        if self._deep_config and (self._deep_config.workspace or self._deep_config.cwd):
-            from openjiuwen.core.sys_operation.cwd import init_cwd
-
-            workspace = self._deep_config.workspace
-            workspace_root = (workspace.root_path if workspace else None) or os.getcwd()
-            if self._inherited_artifact_root:
-                init_cwd(
-                    self._inherited_artifact_root,
-                    project_root=self._inherited_artifact_root,
-                    workspace=workspace_root,
-                )
-            else:
-                # cwd and workspace are separate layers: the workspace holds
-                # this agent's artifacts, cwd is where shell runs and relative
-                # paths resolve. They coincide unless the host says otherwise
-                # (team members run in the project dir / their worktree while
-                # keeping a private workspace).
-                cwd_root = self._deep_config.cwd or workspace_root
-                project_root = self._deep_config.project_root or cwd_root
-                init_cwd(cwd_root, project_root=project_root, workspace=workspace_root)
 
         await self._register_pending_mcps()
 
@@ -1878,6 +1901,8 @@ class DeepAgent(BaseAgent):
         log_rail_init_breakdown(rail_init_timings)
         self._pending_rails.clear()
         self._sync_prompt_builder_references()
+        if self._cwd_binding is not None:
+            self._cwd_binding.capture_initialized_state()
         self._initialized = True
 
     async def _register_online_training_rail_from_env_if_needed(self) -> None:
@@ -3895,6 +3920,11 @@ class DeepAgent(BaseAgent):
         session: Optional[Session] = None,
     ) -> Dict[str, Any]:
         """Execute DeepAgent in single-round or task-loop mode."""
+        resume = self._execution_scope()
+        with resume():
+            return await self._invoke_with_context(inputs, session)
+
+    async def _invoke_with_context(self, inputs: Any, session: Optional[Session]) -> Dict[str, Any]:
         await self._ensure_initialized()
 
         if self._react_agent is None:
@@ -3975,16 +4005,26 @@ class DeepAgent(BaseAgent):
         stream_modes: Optional[List[StreamMode]] = None,
     ) -> AsyncIterator[Any]:
         """Stream in this task so rails finish only after delivered chunks."""
-        async with aclosing(self._stream_with_context(inputs, session, stream_modes)) as chunks:
-            async for chunk in chunks:
+        resume = self._execution_scope()
+        chunks = self._stream_with_context(inputs, session, stream_modes)
+        try:
+            while True:
+                try:
+                    with resume():
+                        chunk = await anext(chunks)
+                except StopAsyncIteration:
+                    return
                 yield chunk
+        finally:
+            with resume():
+                await chunks.aclose()
 
     async def _stream_with_context(
         self,
         inputs: Any,
         session: Optional[Session] = None,
         stream_modes: Optional[List[StreamMode]] = None,
-    ) -> AsyncIterator[Any]:
+    ) -> AsyncGenerator[Any, None]:
         """Stream execute DeepAgent in single-round or task-loop mode."""
         await self._ensure_initialized()
         await self._drain_pending_harness_configs()
@@ -4324,6 +4364,13 @@ class DeepAgent(BaseAgent):
         session: Session,
     ) -> RoundOutcome:
         """Execute one interaction work item and optionally propose follow-up work."""
+        resume = self._execution_scope()
+        with resume():
+            return await self._run_one_round_with_context(work, task_id, session)
+
+    async def _run_one_round_with_context(
+        self, work: RoundWorkItem, task_id: str, session: Session,
+    ) -> RoundOutcome:
         # Passive work bypasses invoke()/stream(), so materialize pending rails
         # before its first BEFORE_INVOKE callback, too.
         await self._ensure_initialized()

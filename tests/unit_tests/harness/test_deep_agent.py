@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import Context, copy_context
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
@@ -48,6 +50,7 @@ from openjiuwen.core.single_agent.rail.base import (
     InvokeInputs,
 )
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+from openjiuwen.core.sys_operation import cwd
 from openjiuwen.agent_evolving.trajectory.processor import TrajectorySpanProcessor
 from openjiuwen.harness import Workspace, create_deep_agent
 from openjiuwen.harness.deep_agent import DeepAgent, _DEFAULT_DIRECT_TOOL_NAMES
@@ -492,6 +495,208 @@ async def test_invoke_runtime_error_when_not_configured() -> None:
 
     with pytest.raises(Exception, match="DeepAgent not configured"):
         await agent.invoke({"query": "hello"})
+
+
+class _WorkspaceProbe(AgentRail):
+    def __init__(self) -> None:
+        super().__init__()
+        self.observed: list[tuple[str | None, str, str]] = []
+        self.team_workspaces: list[str | None] = []
+
+    def init(self, agent: DeepAgent) -> None:
+        team = Path(agent.deep_config.workspace.root_path) / "team"
+        cwd.set_team_workspace(str(team))
+
+    async def before_invoke(self, ctx: AgentCallbackContext) -> None:
+        self.observed.append((cwd.get_workspace(), cwd.get_project_root(), cwd.get_cwd()))
+        self.team_workspaces.append(cwd.get_team_workspace())
+
+
+def _agent_with_workspace(
+    root: Path, *, working_dir: Path | None = None, project: Path | None = None,
+) -> tuple[DeepAgent, _WorkspaceProbe]:
+    probe = _WorkspaceProbe()
+    agent = DeepAgent(AgentCard(name=root.name)).configure(
+        DeepAgentConfig(
+            workspace=Workspace(root_path=root),
+            cwd=str(working_dir or root / "work"),
+            project_root=str(project or root / "project"),
+            auto_create_workspace=False,
+            enable_task_loop=False,
+            rails=[probe],
+        )
+    )
+    agent.set_react_agent(FakeReactAgent(), initialized=False)
+    return agent, probe
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_entry", ["invoke", "stream"])
+async def test_reused_agent_binds_workspace_in_independent_turn(tmp_path: Path, second_entry: str) -> None:
+    root = tmp_path.resolve() / "workspace"
+    agent, probe = _agent_with_workspace(root)
+    first = {"query": "first", "conversation_id": "workspace-turns"}
+    second = {"query": "second", "conversation_id": "workspace-turns"}
+
+    async def follow_up() -> None:
+        if second_entry == "stream":
+            chunks = [chunk async for chunk in agent.stream(second)]
+            assert chunks
+        else:
+            await agent.invoke(second)
+
+    await asyncio.create_task(agent.invoke(first), context=Context())
+    await asyncio.create_task(follow_up(), context=Context())
+
+    expected = (str(root), str(root / "project"), str(root / "work"))
+    assert probe.observed == [expected, expected]
+    assert probe.team_workspaces == [str(root / "team"), str(root / "team")]
+
+
+@pytest.mark.asyncio
+async def test_reused_agent_preserves_worktree_in_inherited_context(tmp_path: Path) -> None:
+    root = tmp_path.resolve() / "workspace"
+    agent, probe = _agent_with_workspace(root)
+    await agent.ensure_initialized()
+    worktree = str(root / "current-worktree")
+    cwd.set_cwd(worktree)
+
+    await asyncio.create_task(agent.invoke("continue"))
+
+    assert probe.observed == [(str(root), str(root / "project"), worktree)]
+
+
+@pytest.mark.asyncio
+async def test_reused_agent_observes_own_workspace_after_other_agent(tmp_path: Path) -> None:
+    root = tmp_path.resolve() / "first"
+    first, probe = _agent_with_workspace(root)
+    second, _ = _agent_with_workspace(tmp_path.resolve() / "second")
+    await first.ensure_initialized()
+    await second.ensure_initialized()
+
+    await first.invoke("resume first")
+
+    assert probe.observed == [(str(root), str(root / "project"), str(root / "work"))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["invoke", "stream"])
+@pytest.mark.parametrize("case", ["shared", "shell_cd", "other_project", "pinned", "outside", "exited", "reconfigured"])
+async def test_nested_agent_worktree(tmp_path: Path, case: str, entry: str) -> None:
+    from openjiuwen.harness.tools.worktree.models import WorktreeSession
+    from openjiuwen.harness.tools.worktree.session import set_current_session
+
+    root = tmp_path.resolve()
+    project = root / "project"
+    worktree = (root if case == "outside" else project) / "worktree"
+    caller, _ = _agent_with_workspace(root / "caller", working_dir=project, project=project)
+    target_project = root / "other" if case == "other_project" else project
+    target_cwd = target_project / "pinned" if case == "pinned" else target_project
+    target, probe = _agent_with_workspace(root / "target", working_dir=target_cwd, project=target_project)
+    await asyncio.create_task(target.ensure_initialized(), context=Context())
+    await caller.ensure_initialized()
+    session = WorktreeSession(original_cwd=str(project), worktree_path=str(worktree), worktree_name="topic")
+    set_current_session(session if case not in {"shell_cd", "exited"} else None)
+    if case != "shell_cd":
+        cwd.set_original_cwd(str(worktree))
+    cwd.set_cwd(str(worktree / "src"))
+    if case == "exited":
+        cwd.set_cwd(str(project))
+        cwd.set_original_cwd(str(project))
+    if case == "reconfigured":
+        caller.configure(replace(caller.deep_config, rails=[]))
+    caller_cwd = cwd.get_cwd()
+    caller_start = cwd.get_original_cwd()
+
+    if entry == "invoke":
+        await target.invoke("run nested")
+    else:
+        async for _ in target.stream("stream nested"):
+            assert cwd.get_workspace() == str(root / "caller")
+            assert cwd.get_cwd() == caller_cwd
+
+    expected_cwd = caller_cwd if case == "shared" else str(target_cwd)
+    assert probe.observed == [(str(root / "target"), str(target_project), expected_cwd)]
+    assert probe.team_workspaces == [str(root / "target" / "team")]
+    assert cwd.get_workspace() == str(root / "caller")
+    assert cwd.get_cwd() == caller_cwd
+    assert cwd.get_original_cwd() == caller_start
+
+
+@pytest.mark.asyncio
+async def test_reused_agent_respects_explicit_host_workspace(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    agent, probe = _agent_with_workspace(root / "configured")
+    await agent.ensure_initialized()
+    host_workspace = str(root / "host-workspace")
+    host_project = str(root / "host-project")
+    host_cwd = str(root / "host-worktree")
+    cwd.init_cwd(host_cwd, project_root=host_project, workspace=host_workspace)
+
+    await agent.invoke("use host workspace")
+
+    assert probe.observed == [(host_workspace, host_project, host_cwd)]
+
+
+@pytest.mark.asyncio
+async def test_follow_up_overlays_partial_host_directories_on_configured_defaults(tmp_path: Path) -> None:
+    root = tmp_path.resolve() / "configured"
+    agent, probe = _agent_with_workspace(root)
+    await agent.ensure_initialized()
+    host_workspace = str(root / "turn-workspace")
+
+    async def follow_up() -> None:
+        cwd.set_workspace(host_workspace)
+        await agent.invoke("use turn workspace")
+
+    await asyncio.create_task(follow_up(), context=Context())
+    await asyncio.create_task(agent.invoke("use configured workspace"), context=Context())
+
+    assert probe.observed == [
+        (host_workspace, str(root / "project"), str(root / "work")),
+        (str(root), str(root / "project"), str(root / "work")),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_independent_turn_worktree_changes_stay_in_that_turn(tmp_path: Path) -> None:
+    root = tmp_path.resolve() / "workspace"
+    agent, probe = _agent_with_workspace(root)
+    await agent.ensure_initialized()
+    worktree = str(root / "active-worktree")
+
+    async def work_in_turn() -> None:
+        await agent.invoke("start")
+        cwd.set_cwd(worktree)
+        await agent.invoke("continue")
+
+    await asyncio.create_task(work_in_turn(), context=Context())
+    await asyncio.create_task(agent.invoke("new turn"), context=Context())
+
+    assert [observed_cwd for _, _, observed_cwd in probe.observed] == [
+        str(root / "work"), worktree, str(root / "work"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_reused_agent_rebinds_old_context_after_reconfigure(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    agent, probe = _agent_with_workspace(root / "previous")
+    await agent.ensure_initialized()
+    previous_context = copy_context()
+    updated = str(root / "updated")
+    agent.configure(replace(
+        agent.deep_config,
+        workspace=Workspace(root_path=updated),
+        cwd=updated,
+        project_root=updated,
+        rails=[],
+    ))
+    await agent.ensure_initialized()
+
+    await asyncio.create_task(agent.invoke("new configuration"), context=previous_context)
+
+    assert probe.observed == [(updated, updated, updated)]
 
 
 @pytest.mark.asyncio
@@ -2360,3 +2565,36 @@ def test_hot_reload_model_skips_processors_without_model_fields() -> None:
         # (the fix only updates configs that already have a model)
         assert cfg.model is None
         assert cfg.model_client is None
+
+
+@pytest.mark.asyncio
+async def test_first_turn_initializes_configured_workspace_despite_partial_host_seed(tmp_path: Path) -> None:
+    root = tmp_path.resolve() / "configured"
+    agent, probe = _agent_with_workspace(root)
+
+    async def first_turn() -> None:
+        cwd.set_workspace(str(root / "first-turn-only"))
+        await agent.invoke("first turn")
+
+    await asyncio.create_task(first_turn(), context=Context())
+    await asyncio.create_task(agent.invoke("independent follow-up"), context=Context())
+
+    configured = (str(root), str(root / "project"), str(root / "work"))
+    assert probe.observed == [configured, configured]
+
+
+@pytest.mark.asyncio
+async def test_follow_up_with_cwd_only_host_binding_leaves_optional_workspaces_unset(tmp_path: Path) -> None:
+    root = tmp_path.resolve() / "configured"
+    agent, probe = _agent_with_workspace(root)
+    await agent.ensure_initialized()
+    host_cwd = str(root / "host-runtime")
+
+    async def follow_up() -> None:
+        cwd.init_cwd(host_cwd)
+        await agent.invoke("host runtime")
+
+    await asyncio.create_task(follow_up(), context=Context())
+
+    assert probe.observed == [(None, host_cwd, host_cwd)]
+    assert probe.team_workspaces == [None]
