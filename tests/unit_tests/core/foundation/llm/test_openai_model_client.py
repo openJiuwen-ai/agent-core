@@ -1232,3 +1232,222 @@ class TestOpenAIResponsesApiKeyMode:
         ):
             with pytest.raises(BaseError):
                 await client.invoke("hello")
+
+
+def _stream_options_unknown_parameter_error() -> _OpenAIStyleError:
+    body = {
+        "error": {
+            "message": "Unknown parameter: 'stream_options'",
+            "type": "invalid_request_error",
+            "param": "stream_options",
+            "code": "unknown_parameter",
+        }
+    }
+    return _OpenAIStyleError(
+        "Error code: 400 - {'error': {'message': \"Unknown parameter: 'stream_options'\", "
+        "'type': 'invalid_request_error', 'param': 'stream_options', 'code': 'unknown_parameter'}}",
+        status_code=400,
+        body=body,
+    )
+
+
+@pytest.mark.asyncio
+async def test_stream_retries_without_stream_options_and_caches_rejection():
+    client = _make_client()
+    sdk_client = _mock_sdk_client(
+        _stream_options_unknown_parameter_error(),
+        _stream_response("ok"),
+        _stream_response("cached"),
+    )
+
+    with patch.object(client, "_create_async_openai_client", return_value=sdk_client):
+        first = [chunk async for chunk in client.stream("hello")]
+        second = [chunk async for chunk in client.stream("hello")]
+
+    assert [chunk.content for chunk in first] == ["ok"]
+    assert [chunk.content for chunk in second] == ["cached"]
+    sent_calls = [call.kwargs for call in sdk_client.chat.completions.create.call_args_list]
+    assert len(sent_calls) == 3
+    # Usage accounting injects include_usage before the fallback layer runs.
+    assert sent_calls[0]["stream_options"] == {"include_usage": True}
+    # The in-flight retry and the cached follow-up call both omit the refused field.
+    assert "stream_options" not in sent_calls[1]
+    assert "stream_options" not in sent_calls[2]
+
+
+@pytest.mark.asyncio
+async def test_stream_does_not_retry_stream_options_type_error():
+    client = _make_client()
+    body = {
+        "error": {
+            "message": "Invalid type for parameter: stream_options",
+            "type": "invalid_request_error",
+            "param": "stream_options",
+            "code": "invalid_type",
+        }
+    }
+    sdk_client = _mock_sdk_client(
+        _OpenAIStyleError(
+            "Error code: 400 - {'error': {'message': 'Invalid type for parameter: stream_options'}}",
+            status_code=400,
+            body=body,
+        )
+    )
+
+    with patch.object(client, "_create_async_openai_client", return_value=sdk_client):
+        with pytest.raises(BaseError):
+            _ = [chunk async for chunk in client.stream("hello")]
+
+    # A value/type error on stream_options is raised, not silently retried.
+    assert sdk_client.chat.completions.create.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_stream_options_rejection_cache_is_scoped_to_model():
+    client = _make_client()
+    sdk_client = _mock_sdk_client(
+        _stream_options_unknown_parameter_error(),
+        _stream_response("ok"),
+        _stream_response("other"),
+    )
+
+    with patch.object(client, "_create_async_openai_client", return_value=sdk_client):
+        first = [chunk async for chunk in client.stream("hello")]
+        other = [chunk async for chunk in client.stream("hello", model="other-model")]
+
+    assert [chunk.content for chunk in first] == ["ok"]
+    assert [chunk.content for chunk in other] == ["other"]
+    sent_calls = [call.kwargs for call in sdk_client.chat.completions.create.call_args_list]
+    assert sent_calls[2]["model"] == "other-model"
+    # A cached rejection for one model never strips the field for another.
+    assert sent_calls[2]["stream_options"] == {"include_usage": True}
+
+
+@pytest.mark.asyncio
+async def test_real_openai_sdk_stream_closes_http_body_on_early_aclose_and_cancel_and_reuses_client():
+    import asyncio
+    import httpx
+    import openai
+    from openjiuwen.core.foundation.llm.model import Model
+    from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ModelRequestConfig, ProviderType
+
+    closed_streams: list[int] = []
+    request_count = 0
+
+    class _TrackedSSEStream(httpx.AsyncByteStream):
+        def __init__(self, idx: int, *, hang_after_first: bool = False) -> None:
+            self.idx = idx
+            self.hang_after_first = hang_after_first
+            self.closed = False
+
+        async def __aiter__(self):
+            yield (
+                b'data: {"id":"c1","object":"chat.completion.chunk",'
+                b'"choices":[{"index":0,"delta":{"content":"first"},"finish_reason":null}]}\n\n'
+            )
+            if self.hang_after_first:
+                await asyncio.sleep(30)
+            yield (
+                b'data: {"id":"c2","object":"chat.completion.chunk",'
+                b'"choices":[{"index":0,"delta":{"content":"second"},"finish_reason":"stop"}]}\n\n'
+            )
+            yield b"data: [DONE]\n\n"
+
+        async def aclose(self) -> None:
+            self.closed = True
+            closed_streams.append(self.idx)
+
+    streams: list[_TrackedSSEStream] = []
+
+    class _MockTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal request_count
+            request_count += 1
+            hang = request_count == 2
+            stream_body = _TrackedSSEStream(request_count, hang_after_first=hang)
+            streams.append(stream_body)
+            return httpx.Response(
+                status_code=200,
+                headers={"Content-Type": "text/event-stream"},
+                stream=stream_body,
+                request=request,
+            )
+
+    http_client = httpx.AsyncClient(transport=_MockTransport())
+    sdk_client = openai.AsyncOpenAI(api_key="sk-test", base_url="https://api.openai.com/v1", http_client=http_client)
+
+    client_config = ModelClientConfig(
+        client_provider=ProviderType.OpenAI,
+        api_key="sk-test",
+        api_base="https://api.openai.com/v1",
+        verify_ssl=False,
+        use_shared_llm_http_client=True,
+    )
+    model_config = ModelRequestConfig(model="gpt-test")
+    model = Model(model_client_config=client_config, model_config=model_config)
+    openai_client = model._client
+
+    with patch.object(openai_client, "_create_async_openai_client", return_value=sdk_client):
+        # 1. Early aclose() after reading 1 chunk closes the underlying HTTP response body promptly
+        stream1 = model.stream("hello 1")
+        first_chunk = await stream1.__anext__()
+        assert first_chunk.content == "first"
+        await stream1.aclose()
+        assert streams[0].closed is True
+        assert closed_streams == [1]
+
+        # 2. asyncio.CancelledError mid-stream closes the HTTP response body without swallowing cancellation
+        async def _consume_until_cancelled():
+            async for _chunk in model.stream("hello 2"):
+                pass
+
+        task = asyncio.create_task(_consume_until_cancelled())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert streams[1].closed is True
+        assert closed_streams == [1, 2]
+
+        # 3. Subsequent request on the same shared OpenAIModelClient / HTTP client still succeeds
+        chunks3 = [chunk.content async for chunk in model.stream("hello 3")]
+        assert "".join(chunks3) == "firstsecond"
+        assert streams[2].closed is True
+
+    await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_stream_options_nested_param_rejection_retries_without_stream_options():
+    from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
+
+    class _NestedStreamOptionsError(Exception):
+        def __init__(self) -> None:
+            super().__init__("Unsupported parameter: 'stream_options.include_usage' is not supported")
+            self.status_code = 400
+            self.body = {
+                "error": {
+                    "message": "Unsupported parameter: 'stream_options.include_usage' is not supported",
+                    "param": "stream_options.include_usage",
+                    "code": "unsupported_parameter",
+                }
+            }
+
+    fallback = RequestParameterFallback("OpenAI", "OpenAI-compatible", retry_without_stream_options=True)
+    calls: list[dict] = []
+
+    async def fake_create(**params):
+        calls.append(dict(params))
+        if "stream_options" in params:
+            raise _NestedStreamOptionsError()
+        return "ok-stream"
+
+    result = await fallback.call(
+        fake_create,
+        {"model": "azure-proxy-model", "stream": True, "stream_options": {"include_usage": True}},
+        is_stream=True,
+    )
+    assert result == "ok-stream"
+    assert len(calls) == 2
+    assert "stream_options" in calls[0]
+    assert "stream_options" not in calls[1]

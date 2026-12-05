@@ -319,3 +319,73 @@ async def test_native_openai_client_parser_and_trailing_usage_chunk(tmp_path):
             assert [chunk async for chunk in model.stream("test")]
     assert state["usage"]["call_count"] == 2
     assert state["usage"]["tokens"] == {"input": 18, "output": 8, "cache_hit": 6}
+
+
+@pytest.mark.asyncio
+async def test_stream_charge_completes_via_stream_completed_when_client_omits_llm_output(tmp_path, monkeypatch):
+    class _SilentStreamClient:
+        async def invoke(self, **kwargs):
+            raise AssertionError("unexpected invoke")
+
+        async def stream(self, **kwargs):
+            yield AssistantMessageChunk(content="first")
+            usage = UsageMetadata(input_tokens=80, output_tokens=12, cache_read_tokens=0)
+            yield AssistantMessageChunk(content="", usage_metadata=usage)
+
+    monkeypatch.setattr(
+        "openjiuwen.core.foundation.llm.model.create_model_client",
+        lambda **kwargs: _SilentStreamClient(),
+    )
+    model = Model(SimpleNamespace(), SimpleNamespace(model_name="configured-model"))
+    state = {"task_id": "stream-completed"}
+
+    async with ModelUsageObserver(None).observe() as observer:
+        await observer.bind(state, tmp_path)
+        chunks = [chunk async for chunk in model.stream("private prompt")]
+        assert not observer.pending
+
+    assert [chunk.content for chunk in chunks] == ["first", ""]
+    # The Model wrapper's LLM_STREAM_COMPLETED closes the call even though the
+    # client never emitted LLM_OUTPUT.
+    assert state["usage"]["call_count"] == 1
+    assert state["usage"]["tokens"] == {"input": 80, "output": 12, "cache_hit": 0}
+    record = json.loads((tmp_path / "model_calls.jsonl").read_text())
+    assert record["model_call"]["status"] == "succeeded"
+    assert record["model_call"]["model"] == "configured-model"
+    assert record["model_call"]["tokens"] == {"input": 80, "output": 12, "cache_hit": 0}
+
+
+@pytest.mark.asyncio
+async def test_stream_client_llm_output_and_stream_completed_count_once(tmp_path, monkeypatch):
+    class _DualEventClient:
+        async def invoke(self, **kwargs):
+            raise AssertionError("unexpected invoke")
+
+        async def stream(self, **kwargs):
+            yield AssistantMessageChunk(content="only")
+            usage = UsageMetadata(input_tokens=9, output_tokens=4, cache_read_tokens=3)
+            yield AssistantMessageChunk(content="", usage_metadata=usage)
+            await Runner.callback_framework.trigger(
+                LLMCallEvents.LLM_OUTPUT,
+                model_name="stream-model",
+                usage=usage,
+            )
+
+    monkeypatch.setattr(
+        "openjiuwen.core.foundation.llm.model.create_model_client",
+        lambda **kwargs: _DualEventClient(),
+    )
+    model = Model(SimpleNamespace(), SimpleNamespace(model_name="configured-model"))
+    state = {"task_id": "stream-dedup"}
+
+    async with ModelUsageObserver(None).observe() as observer:
+        await observer.bind(state, tmp_path)
+        _ = [chunk async for chunk in model.stream("private prompt")]
+
+    # LLM_STREAM_COMPLETED after the client's own LLM_OUTPUT is deduplicated
+    # on the call id: exactly one charge with the provider counters.
+    assert state["usage"]["call_count"] == 1
+    assert state["usage"]["tokens"] == {"input": 9, "output": 4, "cache_hit": 3}
+    lines = (tmp_path / "model_calls.jsonl").read_text().splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["model_call"]["model"] == "stream-model"

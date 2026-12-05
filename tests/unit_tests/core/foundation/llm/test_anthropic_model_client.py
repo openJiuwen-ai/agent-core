@@ -1247,3 +1247,257 @@ class TestDefaultMaxTokens:
 
         params = TestSamplingParams()._params(client, model="claude-3-5-sonnet-20241022", max_tokens=2048)
         assert params["max_tokens"] == 2048
+
+
+# ---------------------------------------------------------------------------
+# H. stream() emits LLM_OUTPUT with the reassembled response
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_stream_emits_llm_output_with_reassembled_response_and_tracer_record():
+    from openjiuwen.core.foundation.llm.schema.message import UsageMetadata
+    from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+    from openjiuwen.core.runner import Runner
+    from openjiuwen.core.runner.callback.events import LLMCallEvents
+
+    captured: list[dict] = []
+
+    async def capture_output(**kwargs):
+        captured.append(kwargs)
+
+    Runner.callback_framework.register_sync(LLMCallEvents.LLM_OUTPUT, capture_output)
+    try:
+        usage = UsageMetadata(input_tokens=10, output_tokens=5, total_tokens=15)
+        event_chunks = [
+            AssistantMessageChunk(content="Hello"),
+            AssistantMessageChunk(content=" world", reasoning_content="thinking hard"),
+            AssistantMessageChunk(
+                content="",
+                tool_calls=[ToolCall(id="call-1", type="function", name="lookup", arguments='{"q":')],
+            ),
+            AssistantMessageChunk(
+                content="",
+                tool_calls=[ToolCall(id="call-1", type="function", name="lookup", arguments='"x"}')],
+                finish_reason="stop",
+            ),
+            AssistantMessageChunk(content="", usage_metadata=usage),
+        ]
+
+        class _EventStream:
+            def __init__(self, events):
+                self._events = iter(events)
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                try:
+                    return next(self._events)
+                except StopIteration as exc:
+                    raise StopAsyncIteration from exc
+
+        class _StreamContext:
+            def __init__(self, events):
+                self._events = events
+
+            async def __aenter__(self):
+                return _EventStream(self._events)
+
+            async def __aexit__(self, exc_type, exc, traceback):
+                return False
+
+        fake_client = MagicMock()
+        fake_client.messages.stream.return_value = _StreamContext(event_chunks)
+        fake_client.close = AsyncMock()
+        client = _make_client()
+        client._create_async_anthropic_client = MagicMock(return_value=fake_client)
+        client._use_shared_client = MagicMock(return_value=False)
+        client._event_to_chunk = MagicMock(side_effect=list(event_chunks))
+
+        tracer = AsyncMock()
+        chunks = [
+            chunk
+            async for chunk in client.stream(
+                [{"role": "user", "content": "reassemble"}],
+                tracer_record_data=tracer,
+            )
+        ]
+
+        # Every parsed event chunk is yielded, plus the defensive trailing usage chunk.
+        assert [chunk.content for chunk in chunks] == ["Hello", " world", "", "", "", ""]
+
+        assert captured, "LLM_OUTPUT must be emitted after the stream finishes"
+        event_kwargs = captured[-1]
+        assert event_kwargs["response"] == "Hello world"
+        assert event_kwargs["reasoning_content"] == "thinking hard"
+        assert event_kwargs["usage"].input_tokens == 10
+        assert event_kwargs["usage"].output_tokens == 5
+        assert event_kwargs["tool_calls"][0].id == "call-1"
+        assert event_kwargs["tool_calls"][0].name == "lookup"
+        assert event_kwargs["tool_calls"][0].arguments == '{"q":"x"}'
+        assert event_kwargs["is_stream"] is True
+        assert event_kwargs["model_provider"] == "Anthropic"
+
+        # The tracer sees request params first and the reassembled message after.
+        assert tracer.await_count == 2
+        assert "llm_params" in tracer.await_args_list[0].kwargs
+        assert tracer.await_args_list[1].kwargs["llm_response"].content == "Hello world"
+
+        fake_client.close.assert_awaited_once()
+    finally:
+        Runner.callback_framework.unregister_sync(LLMCallEvents.LLM_OUTPUT, capture_output)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stream_merges_message_start_and_message_delta_usage():
+    from types import SimpleNamespace
+    from anthropic.types import MessageDeltaUsage, Usage
+    from openjiuwen.core.foundation.llm.model import Model
+    from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ModelRequestConfig, ProviderType
+    from openjiuwen.core.runner import Runner
+    from openjiuwen.core.runner.callback.events import LLMCallEvents
+
+    events = [
+        SimpleNamespace(
+            type="message_start",
+            message=SimpleNamespace(
+                id="msg_1",
+                model="claude-sonnet-4-5",
+                usage=Usage(
+                    input_tokens=110,
+                    cache_read_input_tokens=20,
+                    output_tokens=0,
+                ),
+            ),
+        ),
+        SimpleNamespace(
+            type="content_block_delta",
+            index=0,
+            delta=SimpleNamespace(type="text_delta", text="Summary text"),
+        ),
+        SimpleNamespace(
+            type="message_delta",
+            delta=SimpleNamespace(stop_reason="end_turn"),
+            usage=MessageDeltaUsage(output_tokens=9),
+        ),
+        SimpleNamespace(type="message_stop"),
+    ]
+
+    class _FakeStreamCtx:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def __aiter__(self):
+            for ev in events:
+                yield ev
+
+    fake_sdk = SimpleNamespace(
+        messages=SimpleNamespace(stream=lambda **kwargs: _FakeStreamCtx()),
+        close=AsyncMock(),
+    )
+
+    model = Model(
+        model_client_config=ModelClientConfig(
+            client_provider=ProviderType.Anthropic,
+            api_key="sk-ant-test",
+            api_base="https://api.anthropic.com",
+            verify_ssl=False,
+        ),
+        model_config=ModelRequestConfig(model="claude-sonnet-4-5"),
+    )
+    model._client._create_async_anthropic_client = lambda **kwargs: fake_sdk
+
+    captured_outputs: list[dict] = []
+
+    def capture_output(**kwargs):
+        captured_outputs.append(kwargs)
+
+    Runner.callback_framework.register_sync(LLMCallEvents.LLM_OUTPUT, capture_output)
+    try:
+        accumulated = None
+        async for chunk in model.stream("summarize"):
+            accumulated = chunk if accumulated is None else accumulated + chunk
+    finally:
+        Runner.callback_framework.unregister_sync(LLMCallEvents.LLM_OUTPUT, capture_output)
+
+    assert accumulated is not None
+    assert accumulated.content == "Summary text"
+    assert accumulated.usage_metadata.input_tokens == 130
+    assert accumulated.usage_metadata.cache_tokens == 20
+    assert accumulated.usage_metadata.cache_read_tokens == 20
+    assert accumulated.usage_metadata.output_tokens == 9
+    assert accumulated.usage_metadata.total_tokens == 139
+
+    assert captured_outputs
+    emitted_usage = captured_outputs[-1]["usage"]
+    assert emitted_usage.input_tokens == 130
+    assert emitted_usage.cache_tokens == 20
+    assert emitted_usage.cache_read_tokens == 20
+    assert emitted_usage.output_tokens == 9
+    assert emitted_usage.total_tokens == 139
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stream_honors_explicit_zero_in_message_delta():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    events = [
+        SimpleNamespace(
+            type="message_start",
+            message=SimpleNamespace(
+                id="msg_2",
+                model="claude-sonnet-4-5",
+                usage=SimpleNamespace(
+                    input_tokens=110,
+                    cache_read_input_tokens=20,
+                    output_tokens=0,
+                ),
+            ),
+        ),
+        SimpleNamespace(
+            type="content_block_delta",
+            index=0,
+            delta=SimpleNamespace(type="text_delta", text="ok"),
+        ),
+        SimpleNamespace(
+            type="message_delta",
+            delta=SimpleNamespace(stop_reason="end_turn"),
+            usage=SimpleNamespace(
+                input_tokens=0,
+                cache_read_input_tokens=0,
+                output_tokens=9,
+            ),
+        ),
+        SimpleNamespace(type="message_stop"),
+    ]
+
+    class _FakeStreamCtx:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def __aiter__(self):
+            for ev in events:
+                yield ev
+
+    client = _make_client()
+    fake_sdk = SimpleNamespace(
+        messages=SimpleNamespace(stream=lambda **kwargs: _FakeStreamCtx()),
+        close=AsyncMock(),
+    )
+    with patch.object(client, "_create_async_anthropic_client", return_value=fake_sdk):
+        chunks = [chunk async for chunk in client.stream([{"role": "user", "content": "hi"}])]
+
+    final_usage = chunks[-1].usage_metadata
+    assert final_usage.input_tokens == 0
+    assert final_usage.cache_tokens == 0
+    assert final_usage.cache_read_tokens == 0
+    assert final_usage.output_tokens == 9
+    assert final_usage.total_tokens == 9
