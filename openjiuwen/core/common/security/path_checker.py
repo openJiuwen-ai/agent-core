@@ -3,6 +3,7 @@
 import os
 import platform
 import re
+import socket
 import threading
 from pathlib import Path
 from typing import Optional, Set, Union
@@ -14,20 +15,82 @@ _WIN32_DEVICE_PREFIX = "\\\\.\\"
 _WIN32_UNC_TAG_RE = re.compile(r"^unc\\", re.IGNORECASE)
 # The plain UNC root a rewritten path must start with (``\\server\share``).
 _WIN32_UNC_ROOT = "\\\\"
+# ``\\[::1]\...``: SMB accepts bracketed IPv6 literals in the host slot.
+_WIN32_IPV6_BRACKET_RE = re.compile(r"^\[(.+)\]$")
+# Well-known addresses that always resolve to this machine.
+_LOCAL_ADDR_BOOTSTRAP = ("localhost", "127.0.0.1", "::1")
 
 _LOCAL_HOST_NAMES: Optional[frozenset] = None
 
 
+def _collect_local_addresses(names: Set[str]) -> None:
+    """Collect every address the local machine answers to into ``names``.
+
+    Best effort by design: any failure just leaves the bootstrap set,
+    which already covers loopback and ``localhost`` spellings.
+    """
+    host = ""
+    try:
+        host = socket.gethostname() or platform.node()
+    except Exception:
+        pass
+    if not host:
+        host = platform.node()
+    candidates = [host, "", "223.5.5.5"]
+    if host:
+        candidates.append(host)
+    for target in candidates:
+        try:
+            infos = socket.getaddrinfo(target, None) if target else []
+        except Exception:
+            infos = []
+        for info in infos:
+            addr = info[4][0]
+            if addr:
+                names.add(addr.lower())
+                # SMB spells IPv6 literals with brackets in the UNC host slot
+                if ":" in addr:
+                    names.add("[" + addr.lower() + "]")
+    # UDP "connect" to a public address reveals the egress IP without
+    # sending packets; that is the LAN IP most reachable via SMB.
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("223.5.5.5", 80))
+            names.add(sock.getsockname()[0].lower())
+        finally:
+            sock.close()
+    except Exception:
+        pass
+
+
 def _local_host_names() -> frozenset:
-    """Names that identify this machine in UNC paths (cached)."""
+    """Names and addresses that identify this machine in UNC paths (cached).
+
+    Covers loopback/``localhost`` spellings, the hostname (``platform.node``
+    / ``gethostname``), its FQDN, and every address ``getaddrinfo`` reports
+    for the host (LAN IPs, IPv6 literals). ``\\\\192.168.x.x\\\\C$\\\\...`` opens
+    this machine's own drive, so it must fold exactly like ``localhost``.
+    """
     global _LOCAL_HOST_NAMES
     if _LOCAL_HOST_NAMES is None:
-        # platform.node() returns "" when the hostname is unavailable,
-        # which the falsy check below already covers; it does not raise.
+        names = set(_LOCAL_ADDR_BOOTSTRAP)
+        for name in list(_LOCAL_ADDR_BOOTSTRAP):
+            if ":" in name:
+                names.add("[" + name + "]")
+        # platform.node() returns "" when the hostname is unavailable;
+        # the falsy check below covers that, it does not raise.
         node = platform.node()
-        names = {"localhost", "127.0.0.1", "::1"}
         if node:
-            names.add(node.lower())
+            lowered = node.lower()
+            names.add(lowered)
+        try:
+            fqdn = socket.getfqdn()
+            if fqdn:
+                names.add(fqdn.lower())
+        except Exception:
+            pass
+        _collect_local_addresses(names)
         _LOCAL_HOST_NAMES = frozenset(names)
     return _LOCAL_HOST_NAMES
 
@@ -104,7 +167,13 @@ def _fold_local_admin_share(path: str) -> str:
     parts = path.split("\\")
     if len(parts) < 4 or parts[0] or parts[1]:
         return path
-    if parts[2].lower() not in _local_host_names():
+    host = parts[2].lower()
+    # SMB accepts bracketed IPv6 literals in the UNC host slot; compare
+    # both spellings against the local set.
+    bracket = _WIN32_IPV6_BRACKET_RE.match(host)
+    if bracket:
+        host = bracket.group(1)
+    if host not in _local_host_names():
         return path
     share = parts[3]
     if share.lower() == "admin$":
