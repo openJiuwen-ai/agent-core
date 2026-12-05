@@ -14,17 +14,22 @@ from types import SimpleNamespace
 
 import pytest
 
-from openjiuwen.agent_teams.agent.coordination.handlers import StaleTaskHandler
+from openjiuwen.agent_teams.agent.coordination.handlers import (
+    ScheduledStaleTaskHandler,
+    StaleTaskHandler,
+)
 from openjiuwen.agent_teams.schema.team import TeamRole
 
 
-def _handler(probe):
+def _handler(probe, member_exhausted=None, handler_cls=StaleTaskHandler):
     host = SimpleNamespace(
         idle_seconds=lambda: 9999.0,
         is_agent_running=lambda: False,
     )
     if probe is not None:
         host.is_round_budget_exhausted = probe
+    if member_exhausted is not None:
+        host.is_member_exhausted = member_exhausted
     task_manager = SimpleNamespace()
     blueprint = SimpleNamespace(
         member_name="leader",
@@ -37,7 +42,7 @@ def _handler(probe):
         ),
     )
     infra = SimpleNamespace(task_manager=task_manager, team_backend=None)
-    return StaleTaskHandler(host, blueprint, infra, SimpleNamespace())
+    return handler_cls(host, blueprint, infra, SimpleNamespace())
 
 
 def _boom(*_args, **_kwargs):
@@ -63,6 +68,31 @@ def test_probe_failure_is_fail_open():
     assert handler._budget_exhausted() is False
 
 
+def test_member_exhaustion_probe_without_capability_is_fail_open():
+    handler = _handler(None)
+    assert handler._member_exhausted() is False
+
+
+def test_member_exhaustion_probe_failure_is_fail_open():
+    def _raise():
+        raise RuntimeError("kernel exploded")
+
+    handler = _handler(None, member_exhausted=_raise)
+    assert handler._member_exhausted() is False
+
+
+@pytest.mark.asyncio
+async def test_stale_claim_skipped_when_member_exhausted(monkeypatch):
+    """成员耗尽后不再因自身 backlog 自唤醒。"""
+    handler = _handler(lambda: False, member_exhausted=lambda: True)
+
+    async def _should_not_run(_task_manager):
+        raise AssertionError("stale-claim must not wake an exhausted member")
+
+    monkeypatch.setattr(handler, "_own_stalled_tasks", _should_not_run)
+    await handler._check_stale_claimed_tasks()
+
+
 @pytest.mark.asyncio
 async def test_stale_claim_skipped_when_budget_exhausted(monkeypatch):
     handler = _handler(lambda: True)
@@ -71,6 +101,18 @@ async def test_stale_claim_skipped_when_budget_exhausted(monkeypatch):
         raise AssertionError("stale-claim must not sweep after exhaustion")
 
     monkeypatch.setattr(handler, "_own_stalled_tasks", _should_not_run)
+    await handler._check_stale_claimed_tasks()
+
+
+@pytest.mark.asyncio
+async def test_scheduled_stale_claim_skipped_when_budget_exhausted(monkeypatch):
+    """scheduled override 也必须继承基类的预算耗尽守卫。"""
+    handler = _handler(
+        lambda: True,
+        member_exhausted=lambda: False,
+        handler_cls=ScheduledStaleTaskHandler,
+    )
+    handler._infra.task_manager = SimpleNamespace(list_tasks=_boom)
     await handler._check_stale_claimed_tasks()
 
 

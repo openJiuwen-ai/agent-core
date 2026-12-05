@@ -188,6 +188,14 @@ class TeamTaskManager:
             )
             return False
 
+    def is_member_round_exhausted(self, member_name: str) -> bool:
+        """Public read-only view of the round-scoped exhausted roster.
+
+        Used by messaging/card surfaces that must stop targeting a member the
+        dispatch gate already refuses (follow-up).
+        """
+        return self._is_member_round_exhausted(member_name)
+
     def configure_plan_storage(
             self,
             *,
