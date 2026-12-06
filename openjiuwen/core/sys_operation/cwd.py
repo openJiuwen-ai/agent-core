@@ -78,6 +78,12 @@ def _state() -> CwdState:
 
 # ---- Layer 3: CWD (high-frequency updates) ---------------------------------
 
+def has_cwd() -> bool:
+    """Return whether this context has a working directory without the process fallback."""
+    state = _cwd_state.get()
+    return state is not None and bool(state.cwd or state.original_cwd)
+
+
 def get_cwd() -> str:
     """Single read entry point for current working directory.
 
@@ -194,8 +200,8 @@ def init_cwd(
 ) -> None:
     """Initialize all CWD layers with a NEW CwdState instance.
 
-    Called once per agent startup, inside the asyncio Task context
-    (typically in DeepAgent._ensure_initialized).  Creates a fresh
+    Called inside the asyncio Task context, typically at agent startup
+    or when a reused agent enters a task without CWD state. Creates a fresh
     CwdState object -- this provides inter-agent isolation because
     ``_cwd_state.set()`` only affects the current context, while
     the parent agent keeps its old reference.

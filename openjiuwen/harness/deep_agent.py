@@ -1740,21 +1740,30 @@ class DeepAgent(BaseAgent):
             return
         if not (self._deep_config and self._deep_config.workspace):
             return
+        self._initialize_configured_cwd()
+
+    def _initialize_configured_cwd(self) -> None:
+        """Bind the agent's directories to the current task context."""
+        config = self._deep_config
+        if config is None or not (config.workspace or config.cwd):
+            return
         from openjiuwen.core.sys_operation.cwd import init_cwd
 
-        init_root = self._deep_config.workspace.root_path or os.getcwd()
-        init_cwd(
-            self._inherited_artifact_root,
-            project_root=self._inherited_artifact_root,
-            workspace=init_root,
-        )
+        workspace_root = (config.workspace.root_path if config.workspace else None) or os.getcwd()
+        artifact_root = self._inherited_artifact_root
+        cwd_root = artifact_root or config.cwd or workspace_root
+        project_root = artifact_root or config.project_root or cwd_root
+        init_cwd(cwd_root, project_root=project_root, workspace=workspace_root)
 
     async def _ensure_initialized(self) -> None:
         """Perform lazy async initialization."""
         if self._initialized:
-            # Reused subagent instances skip full init; still refresh cwd so
-            # create_subagent does not have to mutate the parent's ContextVar.
-            self._apply_inherited_artifact_cwd()
+            from openjiuwen.core.sys_operation.cwd import has_cwd
+
+            if self._inherited_artifact_root:
+                self._apply_inherited_artifact_cwd()
+            elif not has_cwd():
+                self._initialize_configured_cwd()
             await self._register_online_training_rail_from_env_if_needed()
             return
 
@@ -1766,29 +1775,7 @@ class DeepAgent(BaseAgent):
 
         self._queue_online_training_rail_from_env()
 
-        # Initialize ContextVar CWD in the current asyncio Task context.
-        # Each agent sets its own CWD unconditionally — ContextVar copies
-        # are per-Task, so this won't affect the parent agent.
-        if self._deep_config and (self._deep_config.workspace or self._deep_config.cwd):
-            from openjiuwen.core.sys_operation.cwd import init_cwd
-
-            workspace = self._deep_config.workspace
-            workspace_root = (workspace.root_path if workspace else None) or os.getcwd()
-            if self._inherited_artifact_root:
-                init_cwd(
-                    self._inherited_artifact_root,
-                    project_root=self._inherited_artifact_root,
-                    workspace=workspace_root,
-                )
-            else:
-                # cwd and workspace are separate layers: the workspace holds
-                # this agent's artifacts, cwd is where shell runs and relative
-                # paths resolve. They coincide unless the host says otherwise
-                # (team members run in the project dir / their worktree while
-                # keeping a private workspace).
-                cwd_root = self._deep_config.cwd or workspace_root
-                project_root = self._deep_config.project_root or cwd_root
-                init_cwd(cwd_root, project_root=project_root, workspace=workspace_root)
+        self._initialize_configured_cwd()
 
         await self._register_pending_mcps()
 
