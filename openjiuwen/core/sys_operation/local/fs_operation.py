@@ -7,7 +7,7 @@ import hashlib
 import os
 import pathlib
 import tempfile
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import Optional, Tuple, Dict, Any, Literal, List, AsyncIterator, Iterator
 
@@ -18,6 +18,7 @@ import aiofiles
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import LogEventType, sys_operation_logger
+from openjiuwen.core.sys_operation.execution_io import read_write_target, run_file_io, write_file_bytes
 from openjiuwen.core.sys_operation.fs import BaseFsOperation, DEFAULT_READ_STREAM_CHUNK_SIZE, DEFAULT_READ_CHUNK_SIZE, \
     DEFAULT_UPLOAD_CHUNK_SIZE, DEFAULT_UPLOAD_STREAM_CHUNK_SIZE, DEFAULT_DOWNLOAD_CHUNK_SIZE, \
     DEFAULT_DOWNLOAD_STREAM_CHUNK_SIZE, TAIL_CHUNK_SIZE
@@ -135,6 +136,10 @@ class _ErrorLogParams:
     method_name: Optional[str] = None
     method_params: Optional[Dict[str, Any]] = None
     start_time: Optional[float] = None
+
+
+class _ConditionalCreateConflict(Exception):
+    """The target appeared before the conditional create was published."""
 
 
 @operation(name="fs", mode=OperationMode.LOCAL, description="local fs operation")
@@ -476,7 +481,7 @@ class FsOperation(BaseFsOperation):
             )
 
         try:
-            file_path = self._resolve_path(path, create_parent=True)
+            file_path = await run_file_io(self._resolve_path, path, create_parent=True)
             if file_path.is_dir():
                 return self._create_error_result("write_file", f"Target path is a directory:"
                                                                f" {file_path}", WriteFileResult,
@@ -489,12 +494,13 @@ class FsOperation(BaseFsOperation):
 
             timeout = self._get_lock_timeout(options)
 
-            async with self._file_lock(file_path, "write", timeout):
+            async with AsyncExitStack() as locks:
+                await locks.enter_async_context(self._file_lock(file_path, "write", timeout))
                 if create_if_absent and file_path.exists():
                     return version_conflict()
                 if expected_hash is not None:
                     try:
-                        current_bytes = file_path.read_bytes()
+                        current_bytes = await read_write_target(file_path)
                     except FileNotFoundError:
                         return version_conflict()
                     current_hash = hashlib.sha256(current_bytes).hexdigest()
@@ -510,30 +516,18 @@ class FsOperation(BaseFsOperation):
                 else:
                     data_bytes = content if isinstance(content, (bytes, bytearray)) else bytes(content)
 
-                if conditional_write_requested:
-                    # Preserve target write-permission checks before atomic publication.
-                    if expected_hash is not None and not os.access(file_path, os.W_OK):
-                        raise PermissionError(f"Permission denied: {file_path}")
-                    # Publish complete bytes under the same lock as the version check.
-                    with tempfile.NamedTemporaryFile(dir=file_path.parent, delete=False) as temporary:
-                        temporary_path = pathlib.Path(temporary.name)
-                    try:
-                        async with aiofiles.open(temporary_path, mode="wb") as f:
-                            await f.write(data_bytes)
-                        self._apply_permissions(temporary_path, permissions)
-                        if create_if_absent:
-                            try:
-                                os.link(temporary_path, file_path)
-                            except FileExistsError:
-                                return version_conflict()
-                        else:
-                            os.replace(temporary_path, file_path)
-                    finally:
-                        temporary_path.unlink(missing_ok=True)
-                else:
-                    async with aiofiles.open(file_path, mode="ab" if append else "wb") as f:
-                        await f.write(data_bytes)
-                    self._apply_permissions(file_path, permissions)
+                if expected_hash is not None and not os.access(file_path, os.W_OK):
+                    raise PermissionError(f"Permission denied: {file_path}")
+                try:
+                    await write_file_bytes(
+                        "ab" if append else "wb", data_bytes, lock_stack=locks,
+                        target_context=self._write_target(
+                            file_path, permissions,
+                            conditional=conditional_write_requested, create_if_absent=create_if_absent,
+                        ),
+                    )
+                except _ConditionalCreateConflict:
+                    return version_conflict()
 
             success_result = WriteFileResult(
                 code=StatusCode.SUCCESS.code,
@@ -551,6 +545,30 @@ class FsOperation(BaseFsOperation):
         except Exception as e:
             return self._create_error_result("write_file", str(e), WriteFileResult,
                                              _ErrorLogParams(method_name, method_params, start_time))
+
+    @contextmanager
+    def _write_target(
+            self, file_path: pathlib.Path, permissions: str | int, *, conditional: bool, create_if_absent: bool,
+    ) -> Iterator[pathlib.Path]:
+        if not conditional:
+            yield file_path
+            self._apply_permissions(file_path, permissions)
+            return
+
+        with tempfile.NamedTemporaryFile(dir=file_path.parent, delete=False) as temporary:
+            temporary_path = pathlib.Path(temporary.name)
+        try:
+            yield temporary_path
+            self._apply_permissions(temporary_path, permissions)
+            if create_if_absent:
+                try:
+                    os.link(temporary_path, file_path)
+                except FileExistsError as exc:
+                    raise _ConditionalCreateConflict from exc
+            else:
+                os.replace(temporary_path, file_path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
 
     async def upload_file(
             self,
