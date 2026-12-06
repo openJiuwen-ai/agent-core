@@ -10,6 +10,7 @@ from openjiuwen.core.foundation.llm import AssistantMessage
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.single_agent.interrupt.response import (
     InterruptRequest,
+    ToolCallInterruptRequest,
     interrupt_kind_of,
     new_interrupt_id,
 )
@@ -135,7 +136,12 @@ def pending_interrupts(state: Optional[ToolInterruptionState]) -> List[PendingIn
     if not isinstance(state, ToolInterruptionState):
         return []
     return [
-        PendingInterrupt(request.interrupt_id, call_id, interrupt_kind_of(request))
+        PendingInterrupt(
+            request.interrupt_id,
+            request.tool_call_id if entry.child_session_id is not None
+            and isinstance(request, ToolCallInterruptRequest) else call_id,
+            interrupt_kind_of(request),
+        )
         for entry in state.interrupted_tools.values()
         for call_id, request in entry.interrupt_requests.items()
     ]

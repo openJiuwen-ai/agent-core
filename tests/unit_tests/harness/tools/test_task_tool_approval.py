@@ -3,6 +3,7 @@
 """Test host confirmation for a synchronous TaskTool delegation."""
 
 import json
+import uuid
 
 import pytest
 import pytest_asyncio
@@ -15,6 +16,14 @@ from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.harness import create_deep_agent
 from openjiuwen.harness.rails.interrupt.confirm_rail import ConfirmInterruptRail
 from openjiuwen.harness.schema.config import SubAgentConfig
+from openjiuwen.harness_protocol import (
+    HarnessContext,
+    HarnessInput,
+    HostCapability,
+    ToolApprovalDecision,
+    ToolApprovalResponse,
+)
+from openjiuwen.harness_providers.native import DeepAgentHarness
 from tests.unit_tests.fixtures.deep_agent_interrupts import CountingTool, fake_model, scripted, tool_results_seen
 from tests.unit_tests.fixtures.mock_llm import MockLLMModel, create_text_response, create_tool_call_response
 
@@ -139,3 +148,63 @@ async def test_task_tool_distinguishes_children_with_the_same_inner_call_id(tmp_
 
     assert [chunk.payload["output"] for chunk in final if chunk.type == "answer"] == ["parent finished"]
     assert [echo.invoke_count for echo in echoes] == [1, 1]
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "nested"])
+async def test_native_host_receives_each_delegated_approval(tmp_path, runner, nested):
+    echoes = [CountingTool("echo_first"), CountingTool("echo_second")]
+    requests = []
+
+    class Host:
+        async def handle(self, request):
+            requests.append(request)
+            return ToolApprovalResponse(request_id=request.request_id, decision=ToolApprovalDecision.ALLOW)
+
+    def make_parent(name, subagents):
+        return create_deep_agent(
+            fake_model(),
+            card=AgentCard(name=name),
+            workspace=str(tmp_path),
+            subagents=subagents,
+            parallel_tool_calls=False,
+            enable_task_loop=False,
+        )
+
+    workers = [echo_worker(f"worker_{index}", echo) for index, echo in enumerate(echoes)]
+
+    def factory(_context):
+        children = [make_parent("coordinator", workers)] if nested else workers
+        return make_parent("native_parent", children)
+
+    first = delegation("worker_0", "outer_first")
+    first.tool_calls += delegation("worker_1", "outer_second").tool_calls
+    llm = MockLLMModel()
+    llm.set_responses([
+        *([delegation("coordinator", "root_delegation")] if nested else []),
+        first,
+        create_tool_call_response("echo_first", "{}", tool_call_id="shared_call_id"),
+        create_tool_call_response("echo_second", "{}", tool_call_id="shared_call_id"),
+        create_text_response("first worker finished"),
+        create_text_response("second worker finished"),
+        *([create_text_response("coordinator finished")] if nested else []),
+        create_text_response("parent finished"),
+    ])
+    harness = DeepAgentHarness(factory)
+    context = HarnessContext(
+        agent_name="native", agent_id="native_agent", host_session_id=f"native-{uuid.uuid4().hex}",
+        system_prompt="", host_capabilities=frozenset({HostCapability.TOOL_APPROVAL}), interactions=Host(),
+    )
+    with scripted(llm):
+        await harness.start(context)
+        try:
+            receipt = await harness.send(HarnessInput(content="Delegate both echo tasks."))
+            events = [event async for event in harness.turn_events(receipt.turn_id)]
+        finally:
+            await harness.stop()
+
+    assert [request.call_id for request in requests] == ["shared_call_id", "shared_call_id"]
+    assert len({request.request_id for request in requests}) == 2
+    assert [echo.invoke_count for echo in echoes] == [1, 1]
+    assert events[-1].event.result.final_output == "parent finished"

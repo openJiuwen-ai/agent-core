@@ -202,6 +202,7 @@ class ToolInterruptHandler:
             actual_tool_result = tool_result
 
         sub_state = actual_tool_result.get("state", [])
+        delegated = isinstance(actual_tool_result, DelegatedToolInterrupt)
         interrupt_requests: Dict[str, InterruptRequest] = {}
 
         for output in sub_state:
@@ -215,7 +216,8 @@ class ToolInterruptHandler:
             payload_obj = payload.value
 
             if isinstance(payload_obj, ToolCallInterruptRequest):
-                interrupt_requests[inner_id] = payload_obj
+                request_key = payload_obj.interrupt_id if delegated else inner_id
+                interrupt_requests[request_key] = payload_obj
                 payloads.append((inner_id, output))
 
         if outer_id not in interrupted_tools:
@@ -225,7 +227,7 @@ class ToolInterruptHandler:
                 is_sub_agent=True,
                 child_session_id=(
                     actual_tool_result["child_session_id"]
-                    if isinstance(actual_tool_result, DelegatedToolInterrupt)
+                    if delegated
                     else None
                 ),
             )
@@ -497,11 +499,15 @@ class ToolInterruptHandler:
                 for inner_id, request in entry.interrupt_requests.items():
                     if entry.paused_call is not None:
                         request = ToolCallInterruptRequest.from_tool_call(request, entry.paused_call)
-                    merged_payloads.append((inner_id, request))
+                    call_id = request.tool_call_id if entry.child_session_id is not None else inner_id
+                    merged_payloads.append((call_id, request))
             elif outer_id in replayed:
                 entry = merged[outer_id] = replayed[outer_id]
                 merged_payloads.extend(
-                    (inner_id, payload_by_interrupt_id[request.interrupt_id])
+                    (
+                        request.tool_call_id if entry.child_session_id is not None else inner_id,
+                        payload_by_interrupt_id[request.interrupt_id],
+                    )
                     for inner_id, request in entry.interrupt_requests.items()
                 )
         return merged, merged_payloads
