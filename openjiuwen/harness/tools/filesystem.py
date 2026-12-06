@@ -1715,7 +1715,7 @@ class WriteFileTool(Tool):
                 _FILE_READ_REGISTRY.pop(path, None)
 
         _session = get_current_session()
-        if _session is not None:
+        if _session is not None and self.operation.mode == OperationMode.LOCAL:
             _history_path = self._build_history_path(_session)
             await _append_op_history(_history_path, path, "write", old_content, content)
 
@@ -2299,7 +2299,7 @@ class EditFileTool(Tool):
             _FILE_READ_REGISTRY.pop(file_path, None)
 
         _session = get_current_session()
-        if _session is not None:
+        if _session is not None and self.operation.mode == OperationMode.LOCAL:
             _history_path = self._build_history_path(_session)
             await _append_op_history(_history_path, file_path, "edit", content, new_content)
 

@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-12-03 |
+| 最近一次修订日期 | 2026-12-06 |
 | 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
 
 ## 范围 / 边界
@@ -120,6 +120,9 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
      在保存成功时返回可回读路径，文件跨工具调用保留，供后续 `read_file` / 搜索调用使用。
      保存遇到路径、权限或 I/O 错误时返回有长度限制的首尾预览及保存失败说明，工具的命令
      成功状态与退出码由执行结果决定。受限模式找不到授权保存位置时通过该降级路径返回。
+   - 文件操作历史仅在 `OperationMode.LOCAL` 模式记录。使用 `OperationMode.SANDBOX` 时，
+     `WriteFileTool`、`EditFileTool`、`BashTool` 和 `PowerShellTool` 跳过宿主
+     `.agent_history` 文件历史。此约束也适用于 Shell 的流式入口。
    - cron：`create_cron_tools()` + `CronToolContext` / `CronToolBackend`(Protocol)。
    - memory：`MemorySearchTool` / `MemoryGetTool` / `ReadMemoryTool` / `WriteMemoryTool` /
      `EditMemoryTool` + `CompressionRecallTool` + `CodingMemory{Read,Write,Edit}Tool`。
