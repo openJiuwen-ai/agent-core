@@ -2309,6 +2309,23 @@ class ReActAgent(BaseAgent):
                         )
                     )
                     chunk_index += 1
+                if chunk.tool_calls:
+                    tool_call_deltas = [
+                        tc.model_dump() for tc in chunk.tool_calls if tc.name or tc.arguments
+                    ]
+                    if tool_call_deltas:
+                        ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = True
+                        await session.write_stream(
+                            OutputSchema(
+                                type="llm_output",
+                                index=chunk_index,
+                                payload={
+                                    "tool_calls": tool_call_deltas,
+                                    "result_type": "answer",
+                                },
+                            )
+                        )
+                        chunk_index += 1
         except Exception as exc:
             if image_input_present and self._is_image_input_unsupported_error(exc):
                 ai_message = self._build_image_input_unsupported_message()
