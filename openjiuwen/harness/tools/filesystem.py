@@ -8,6 +8,7 @@ import io
 import json
 import os
 import pathlib
+import posixpath
 import re
 import shlex
 import sys
@@ -2681,6 +2682,8 @@ class GrepTool(Tool):
             "--max-columns",
             str(self.MAX_COLUMNS),
         ]
+        if self.operation.mode == OperationMode.SANDBOX:
+            parts.append("--with-filename")
 
         if multiline:
             parts.extend(["-U", "--multiline-dotall"])
@@ -2821,8 +2824,8 @@ class GrepTool(Tool):
         # Use POSIX ERE (-E) so patterns with (, |, etc. match rg semantics
         # better than basic regex. Always pass the pattern via -e and end
         # options with -- so values like "--config" are never treated as flags.
-        recursive = "-r" if self.operation.mode == OperationMode.SANDBOX else "-R"
-        parts: List[str] = ["grep", recursive, "-E", "--binary-files=without-match"]
+        traversal = ["-r", "-H"] if self.operation.mode == OperationMode.SANDBOX else ["-R"]
+        parts: List[str] = ["grep", *traversal, "-E", "--binary-files=without-match"]
 
         for directory in self.VCS_DIRECTORIES_TO_EXCLUDE:
             parts.append(f"--exclude-dir={self._shell_quote(directory)}")
@@ -2894,6 +2897,17 @@ class GrepTool(Tool):
             return relative_path + ":" + line[len(prefix):]
         return line
 
+    @staticmethod
+    def _relativize_sandbox_line(line: str, search_path: str) -> str:
+        """Use the filename prefix produced by the POSIX sandbox search."""
+        path = search_path.rstrip("/")
+        directory_prefix = path + "/"
+        if line.startswith(directory_prefix):
+            return line[len(directory_prefix):]
+        if path and (line == path or line.startswith((path + ":", path + "-"))):
+            return posixpath.basename(path) + line[len(path):]
+        return line
+
     def _build_structured_output(
             self,
             *,
@@ -2907,7 +2921,10 @@ class GrepTool(Tool):
     ) -> Dict[str, Any]:
         raw_lines = [line for line in stdout.splitlines() if line.strip()]
         limited_lines, applied_limit = self._apply_head_limit(raw_lines, head_limit, offset)
-        final_lines = [self._relativize_line(line, base_path, output_mode) for line in limited_lines]
+        if self.operation.mode == OperationMode.SANDBOX:
+            final_lines = [self._relativize_sandbox_line(line, base_path) for line in limited_lines]
+        else:
+            final_lines = [self._relativize_line(line, base_path, output_mode) for line in limited_lines]
         content = "\n".join(final_lines)
 
         data: Dict[str, Any] = {
@@ -3051,6 +3068,7 @@ class GrepTool(Tool):
         exit_code = res.data.exit_code if res.data else -1
         success = (exit_code in [0, 1])
 
+        base_path = path if sandbox or os.path.isdir(path) else os.path.dirname(path) or "."
         return ToolOutput(
             success=success,
             data=self._build_structured_output(
@@ -3060,7 +3078,7 @@ class GrepTool(Tool):
                 output_mode=output_mode,
                 head_limit=head_limit,
                 offset=offset,
-                base_path=path if os.path.isdir(path) else os.path.dirname(path) or ".",
+                base_path=base_path,
             ),
             error=stderr if not success else None
         )

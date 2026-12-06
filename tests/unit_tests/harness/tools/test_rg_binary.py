@@ -190,5 +190,29 @@ async def test_sandbox_grep_resolves_search_program_on_the_sandbox(
     assert [shlex.split(call.args[0])[0] for call in shell.execute_cmd.await_args_list] == programs
     assert output.success is success
     if success:
-        assert output.data["content"].endswith("report.txt:4:service ready")
+        assert output.data["content"] == "report.txt:4:service ready"
     resolver.assert_not_called()
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_ripgrep", [True, False])
+async def test_sandbox_single_file_count_uses_the_returned_filename(with_ripgrep) -> None:
+    path = "/sandbox/reports/report.txt"
+
+    async def execute(command, **kwargs):
+        argv = shlex.split(command)
+        if argv[0] == "rg" and not with_ripgrep:
+            return ExecuteCmdResult(code=0, message="ok", data=ExecuteCmdData(command=command, exit_code=127))
+        filename_flag = "--with-filename" if argv[0] == "rg" else "-H"
+        stdout = f"{path}:2" if filename_flag in argv else "2"
+        return ExecuteCmdResult(code=0, message="ok", data=ExecuteCmdData(command=command, exit_code=0, stdout=stdout))
+
+    shell = SimpleNamespace(execute_cmd=execute)
+    tool = GrepTool(SimpleNamespace(mode=OperationMode.SANDBOX, shell=lambda: shell))
+
+    output = await tool.invoke({"path": path, "pattern": "service ready", "output_mode": "count"})
+
+    assert output.success
+    assert output.data["content"] == "report.txt:2"
+    assert output.data["numMatches"] == 2
