@@ -549,8 +549,11 @@ def _tool_call_proves_skill_read(
     args_text: str,
     skill_name: str,
 ) -> bool:
+    # args_text comes from _stable_text(), which JSON-encodes structured args:
+    # on Windows every backslash in a path becomes two, so allow run of
+    # separators, not just one, when matching "<skill>/SKILL.md".
     path_pattern = re.compile(
-        rf"(?:^|[/\\]){re.escape(skill_name)}[/\\]SKILL\.md(?:$|[\s'\"])",
+        rf"(?:^|[/\\]+){re.escape(skill_name)}[/\\]+SKILL\.md(?:$|[\s'\"])",
         re.IGNORECASE,
     )
     has_skill_path = path_pattern.search(args_text) is not None
