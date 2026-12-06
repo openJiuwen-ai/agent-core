@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -87,6 +88,17 @@ class PrefixCompactProcessorConfig(BaseModel):
     # ContextProcessorRail derives this from the owning ReActAgent config.
     # Direct processor users remain affinity-off unless they opt in explicitly.
     enable_kv_cache_affinity: bool = Field(default=False)
+    enable_streaming_compaction: bool = Field(
+        default=False,
+        description=(
+            "Opt-in: stream compaction model calls so TTFT/idle watchdogs bound stalls "
+            "instead of waiting for a full non-streaming response. Hosts relying on "
+            "default PromptInjectionGuardrail subscriptions (which only listen to "
+            "LLMCallEvents.LLM_INVOKE_INPUT) must also subscribe to "
+            "LLMCallEvents.LLM_STREAM_INPUT to retain input guardrail coverage when "
+            "streaming compaction is enabled."
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -165,7 +177,10 @@ class PrefixCompactProcessor(ContextProcessor):
         model = getattr(config, "model", None)
         if model_client is not None and model is not None:
             self._model = Model(model_client, model)
-            self._compression_executor = CompressionExecutor(self._model)
+            self._compression_executor = CompressionExecutor(
+                self._model,
+                enable_streaming=bool(getattr(config, "enable_streaming_compaction", False)),
+            )
 
     def rebind_model(
         self,
@@ -181,7 +196,10 @@ class PrefixCompactProcessor(ContextProcessor):
             model_client_config=model_client_config,
         )
         if self._model is not None and (changed or self._compression_executor is None):
-            self._compression_executor = CompressionExecutor(self._model)
+            self._compression_executor = CompressionExecutor(
+                self._model,
+                enable_streaming=bool(getattr(self.config, "enable_streaming_compaction", False)),
+            )
         return changed
 
     async def trigger_get_context_window(
@@ -373,51 +391,73 @@ class PrefixCompactProcessor(ContextProcessor):
 
         overflow_retry_index = 0
         transient_retry_count = 0
-        while True:
-            request = CompressionRequest.from_context_window(
-                prompt=prompt,
-                context_window=context_window,
-                exclude_recent_messages=len(span.protected_tail),
-            )
-            try:
-                response = await self._invoke_compression(
-                    context=context,
-                    request=request,
+        with self._compression_operation_scope() as op_scope:
+            while True:
+                request = CompressionRequest.from_context_window(
+                    prompt=prompt,
+                    context_window=context_window,
+                    exclude_recent_messages=len(span.protected_tail),
                 )
-                return response, span, request
-            except CompressionError as exc:
-                if exc.is_context_overflow:
-                    if overflow_retry_index >= len(_CONTEXT_OVERFLOW_RETRY_BUDGET_RATIOS):
-                        logger.warning(
-                            "[%s] compression failed after context-overflow retries: %s",
-                            self.processor_type(),
-                            exc,
-                            exc_info=True,
-                        )
-                        self._write_context_debug(
-                            context,
-                            "compression_retry",
-                            attempt=overflow_retry_index + 1,
-                            error_type="context_overflow",
-                            error_message=str(exc),
-                            retried=False,
-                            reason="retry_budget_exhausted",
-                        )
-                        return None
-                    budget_ratio = _CONTEXT_OVERFLOW_RETRY_BUDGET_RATIOS[overflow_retry_index]
-                    next_span = self._build_context_overflow_retry_span(
+                try:
+                    response = await self._invoke_compression(
                         context=context,
-                        context_window=context_window,
-                        span=span,
-                        prompt=prompt,
-                        budget_ratio=budget_ratio,
+                        request=request,
                     )
-                    overflow_retry_index += 1
-                    if next_span is None or not next_span.has_target:
+                    if op_scope is not None:
+                        op_scope.mark_succeeded()
+                    return response, span, request
+                except CompressionError as exc:
+                    if exc.is_context_overflow:
+                        if overflow_retry_index >= len(_CONTEXT_OVERFLOW_RETRY_BUDGET_RATIOS):
+                            logger.warning(
+                                "[%s] compression failed after context-overflow retries: %s",
+                                self.processor_type(),
+                                exc,
+                                exc_info=True,
+                            )
+                            self._write_context_debug(
+                                context,
+                                "compression_retry",
+                                attempt=overflow_retry_index + 1,
+                                error_type="context_overflow",
+                                error_message=str(exc),
+                                retried=False,
+                                reason="retry_budget_exhausted",
+                            )
+                            return None
+                        budget_ratio = _CONTEXT_OVERFLOW_RETRY_BUDGET_RATIOS[overflow_retry_index]
+                        next_span = self._build_context_overflow_retry_span(
+                            context=context,
+                            context_window=context_window,
+                            span=span,
+                            prompt=prompt,
+                            budget_ratio=budget_ratio,
+                        )
+                        overflow_retry_index += 1
+                        if next_span is None or not next_span.has_target:
+                            logger.warning(
+                                "[%s] compression context-overflow retry stopped: no smaller compressible span",
+                                self.processor_type(),
+                                exc_info=True,
+                            )
+                            self._write_context_debug(
+                                context,
+                                "compression_retry",
+                                attempt=overflow_retry_index,
+                                error_type="context_overflow",
+                                error_message=str(exc),
+                                retried=False,
+                                reason="no_smaller_span",
+                            )
+                            return None
                         logger.warning(
-                            "[%s] compression context-overflow retry stopped: no smaller compressible span",
+                            "[%s] compression context_overflow retry attempt=%s budget_ratio=%.2f "
+                            "exclude_recent_messages %s -> %s",
                             self.processor_type(),
-                            exc_info=True,
+                            overflow_retry_index,
+                            budget_ratio,
+                            len(span.protected_tail),
+                            len(next_span.protected_tail),
                         )
                         self._write_context_debug(
                             context,
@@ -425,70 +465,57 @@ class PrefixCompactProcessor(ContextProcessor):
                             attempt=overflow_retry_index,
                             error_type="context_overflow",
                             error_message=str(exc),
-                            retried=False,
-                            reason="no_smaller_span",
+                            retried=True,
+                            reason="budget_ratio_shrink",
+                            budget_ratio=budget_ratio,
                         )
-                        return None
-                    logger.warning(
-                        "[%s] compression context_overflow retry attempt=%s budget_ratio=%.2f "
-                        "exclude_recent_messages %s -> %s",
-                        self.processor_type(),
-                        overflow_retry_index,
-                        budget_ratio,
-                        len(span.protected_tail),
-                        len(next_span.protected_tail),
-                    )
-                    self._write_context_debug(
-                        context,
-                        "compression_retry",
-                        attempt=overflow_retry_index,
-                        error_type="context_overflow",
-                        error_message=str(exc),
-                        retried=True,
-                        reason="budget_ratio_shrink",
-                        budget_ratio=budget_ratio,
-                    )
-                    span = next_span
-                    continue
+                        span = next_span
+                        continue
 
-                if (
-                    exc.kind in _TRANSIENT_COMPRESSION_ERROR_KINDS
-                    and transient_retry_count < _TRANSIENT_COMPRESSION_MAX_RETRIES
-                ):
-                    transient_retry_count += 1
-                    delay = _TRANSIENT_COMPRESSION_RETRY_BASE_DELAY_SECONDS * (2 ** (transient_retry_count - 1))
+                    if (
+                        exc.kind in _TRANSIENT_COMPRESSION_ERROR_KINDS
+                        and transient_retry_count < _TRANSIENT_COMPRESSION_MAX_RETRIES
+                    ):
+                        transient_retry_count += 1
+                        delay = _TRANSIENT_COMPRESSION_RETRY_BASE_DELAY_SECONDS * (2 ** (transient_retry_count - 1))
+                        logger.warning(
+                            "[%s] compression transient retry attempt=%s kind=%s delay=%.2fs",
+                            self.processor_type(),
+                            transient_retry_count,
+                            exc.kind.value,
+                            delay,
+                        )
+                        self._write_context_debug(
+                            context,
+                            "compression_retry",
+                            attempt=transient_retry_count,
+                            error_type=f"transient:{exc.kind.value}",
+                            error_message=str(exc),
+                            retried=True,
+                            reason="transient_backoff",
+                            delay_seconds=delay,
+                        )
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                        continue
+
                     logger.warning(
-                        "[%s] compression transient retry attempt=%s kind=%s delay=%.2fs",
+                        "[%s] compression failed kind=%s: %s",
                         self.processor_type(),
-                        transient_retry_count,
                         exc.kind.value,
-                        delay,
+                        exc,
+                        exc_info=True,
                     )
-                    self._write_context_debug(
-                        context,
-                        "compression_retry",
-                        attempt=transient_retry_count,
-                        error_type=f"transient:{exc.kind.value}",
-                        error_message=str(exc),
-                        retried=True,
-                        reason="transient_backoff",
-                        delay_seconds=delay,
-                    )
-                    if delay > 0:
-                        await asyncio.sleep(delay)
-                    continue
+                    return None
+                except Exception as exc:
+                    logger.warning("[%s] compression failed: %s", self.processor_type(), exc, exc_info=True)
+                    return None
 
-                logger.warning(
-                    "[%s] compression failed kind=%s: %s",
-                    self.processor_type(),
-                    exc.kind.value,
-                    exc,
-                    exc_info=True,
-                )
-                return None
-            except Exception as exc:
-                logger.warning("[%s] compression failed: %s", self.processor_type(), exc, exc_info=True)
-                return None
+    def _compression_operation_scope(self) -> Any:
+        model = getattr(self._compression_executor, "_model", None)
+        if hasattr(model, "compression_operation"):
+            return model.compression_operation()
+        return contextlib.nullcontext()
 
     async def _invoke_compression(
         self,

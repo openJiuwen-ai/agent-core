@@ -20,6 +20,7 @@ import copy
 import importlib
 import json
 import re
+from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -1198,9 +1199,13 @@ class AnthropicModelClient(BaseModelClient):
             # Served model seen on message_start; message_delta's usage does
             # not carry the model field, so the aggregate keeps this value.
             served_model_acc: list[str] = []
+            # Raw usage fields accumulated across message_start -> message_delta
+            # so omitted/None fields on message_delta preserve message_start counts.
+            raw_usage_acc: dict[str, Any] = {}
             last_usage: Optional[UsageMetadata] = None
             final_stop_reason: Optional[str] = None
             accumulated_for_parser = ""
+            final_message: Optional[AssistantMessageChunk] = None
 
             async with async_client.messages.stream(**params) as response_stream:
                 # Entering the stream context returns once the response headers arrive.
@@ -1211,7 +1216,7 @@ class AnthropicModelClient(BaseModelClient):
                     retry_count=self._sdk_retry_count(getattr(response_stream, "response", None)),
                 )
                 async for event in response_stream:
-                    chunk = self._event_to_chunk(event, tool_use_acc, served_model_acc)
+                    chunk = self._event_to_chunk(event, tool_use_acc, served_model_acc, raw_usage_acc)
                     if chunk is None:
                         continue
                     if chunk.usage_metadata is not None:
@@ -1245,17 +1250,34 @@ class AnthropicModelClient(BaseModelClient):
                         model_name=params.get("model"),
                         model_provider=self.model_client_config.client_provider,
                     )
+                    final_message = final_message + chunk if final_message else chunk
                     yield chunk
 
             # Emit a trailing chunk with usage if it landed late (defensive).
             if last_usage is not None:
-                yield AssistantMessageChunk(
+                trailing_chunk = AssistantMessageChunk(
                     content="",
                     reasoning_content=None,
                     tool_calls=None,
                     usage_metadata=last_usage,
                     finish_reason=final_stop_reason or "null",
                 )
+                final_message = final_message + trailing_chunk if final_message else trailing_chunk
+                yield trailing_chunk
+
+            if tracer_record_data:
+                await tracer_record_data(llm_response=final_message)
+
+            await trigger(
+                LLMCallEvents.LLM_OUTPUT,
+                model_name=params.get("model"),
+                model_provider=self.model_client_config.client_provider,
+                is_stream=True,
+                response=final_message.content if final_message else None,
+                reasoning_content=final_message.reasoning_content if final_message else None,
+                usage=final_message.usage_metadata if final_message else None,
+                tool_calls=final_message.tool_calls if final_message else None,
+            )
 
         except Exception as e:
             error_detail = format_provider_exception(e, include_exc_type=False)
@@ -1454,11 +1476,32 @@ class AnthropicModelClient(BaseModelClient):
     # stream event -> chunk
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _merge_raw_usage(acc: dict[str, Any], usage: Any) -> SimpleNamespace:
+        if isinstance(usage, Mapping):
+            raw = dict(usage)
+        elif hasattr(usage, "model_dump"):
+            raw = usage.model_dump()
+        else:
+            raw = dict(getattr(usage, "__dict__", {}) or {})
+        for key, value in raw.items():
+            if value is not None:
+                acc[key] = value
+        # Preserve original cost attribute objects when usage is not a mapping so
+        # BaseModelClient._extract_cost_info() can still read getattr(cost_info, ...).
+        if not isinstance(usage, Mapping):
+            for cost_attr in ("cost", "usage_cost", "cost_details"):
+                attr_val = getattr(usage, cost_attr, None)
+                if attr_val is not None:
+                    acc[cost_attr] = attr_val
+        return SimpleNamespace(**acc)
+
     def _event_to_chunk(
             self,
             event: Any,
             tool_use_acc: dict[int, dict],
             served_model_acc: list[str] | None = None,
+            raw_usage_acc: dict[str, Any] | None = None,
     ) -> Optional[AssistantMessageChunk]:
         """Map an Anthropic SSE event to ``AssistantMessageChunk``.
 
@@ -1475,7 +1518,12 @@ class AnthropicModelClient(BaseModelClient):
             served_model = self._served_model_name(msg)
             if served_model and served_model_acc is not None:
                 served_model_acc.append(served_model)
-            usage_metadata = self._usage_from_anthropic(usage, served_model)
+            effective_usage = (
+                self._merge_raw_usage(raw_usage_acc, usage)
+                if raw_usage_acc is not None and usage is not None
+                else usage
+            )
+            usage_metadata = self._usage_from_anthropic(effective_usage, served_model)
             return AssistantMessageChunk(
                 content="",
                 reasoning_content=None,
@@ -1625,9 +1673,14 @@ class AnthropicModelClient(BaseModelClient):
             # reuse the served model captured on message_start so the
             # aggregate keeps the response-reported name.
             served_model = served_model_acc[0] if served_model_acc else ""
+            effective_usage = (
+                self._merge_raw_usage(raw_usage_acc, usage)
+                if raw_usage_acc is not None and usage is not None
+                else usage
+            )
             usage_metadata = (
-                self._usage_from_anthropic(usage, served_model)
-                if usage is not None
+                self._usage_from_anthropic(effective_usage, served_model)
+                if effective_usage is not None
                 else None
             )
             return AssistantMessageChunk(
