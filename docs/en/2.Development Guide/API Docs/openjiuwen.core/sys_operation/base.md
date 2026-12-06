@@ -16,7 +16,7 @@ class BaseOperation(name: str,
 - **name** (str): Unique identifier name for the operation, used to distinguish different operation instances. Must be unique and semantic.
 - **mode** ([OperationMode](./sys_operation.md#class-operationmode)): Operation execution mode, a specified operation mode enumeration type that determines the execution environment rules and execution method.
 - **description** (str): Description information for the operation, used to explain the operation's functionality, applicable scenarios, execution logic, etc., improving readability and maintainability.
-- **run_config** (Union[[LocalWorkConfig](./sys_operation.md#class-localworkconfig), SandboxGatewayConfig], optional): Operation runtime configuration items, supporting local runtime configuration or sandbox gateway runtime configuration. Pass the corresponding configuration instance based on the operation's actual runtime environment, including core configurations such as environment parameters, resource limits, gateway connection information, etc. Note: Sandbox mode is currently not supported in this version.
+- **run_config** carries the runtime configuration. Built-in local operations receive `LocalWorkConfig`. Built-in sandbox operations receive `SandboxRunConfig`, which carries the gateway configuration and isolation key template. [SandboxRunConfig](./sandbox/run_config.md#class-sandboxrunconfig)
 
 ### list_tools
 

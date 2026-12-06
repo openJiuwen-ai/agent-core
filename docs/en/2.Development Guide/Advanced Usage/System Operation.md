@@ -51,10 +51,11 @@ if __name__ == "__main__":
 **Configuration Details**:
 
 - [SysOperationCard](../API%20Docs/openjiuwen.core/sys_operation/sys_operation.md#class-sysoperationcard): System operation configuration card. `id` uniquely identifies the instance; subsequent retrieval and removal depend on this ID.
-- [OperationMode](../API%20Docs/openjiuwen.core/sys_operation/sys_operation.md#class-operationmode): Execution mode. Currently supports `LOCAL`.
+- [OperationMode](../API%20Docs/openjiuwen.core/sys_operation/sys_operation.md#class-operationmode) selects `LOCAL` or `SANDBOX`.
 - [LocalWorkConfig](../API%20Docs/openjiuwen.core/sys_operation/sys_operation.md#class-localworkconfig): Configuration for Local mode.
   - `work_dir`: Path to the working directory. Relative paths for file operations are resolved based on this directory.
   - `shell_allowlist`: Allowlist of Shell command prefixes, limiting reachable commands. Set to `None` for no restriction.
+- For `SANDBOX`, set `SysOperationCard.gateway_config` and configure its `launcher_config` for the selected provider. Use the same `fs()`, `shell()`, and `code()` interfaces after registration. [SandboxGatewayConfig](../API%20Docs/openjiuwen.core/sys_operation/sandbox/sandbox_config.md#class-sandboxgatewayconfig)
 
 
 ### 1.2 Removal
