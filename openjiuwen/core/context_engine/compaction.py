@@ -370,6 +370,8 @@ class CompactionCoordinator:
                 ):
                     raise CompactionError("COMPACT_STALE")
                 context.set_messages(final)
+                # Persist the recovery marker with the replacement messages.
+                context.summary_compaction_id = operation_id
                 if draft is not None:
                     context.restore_compaction_state(
                         draft.context,

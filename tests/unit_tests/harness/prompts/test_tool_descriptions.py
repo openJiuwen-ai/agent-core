@@ -203,9 +203,12 @@ def test_deferred_catalog_keeps_constraints_across_updates() -> None:
             assert f"**{name}**" in text
             assert purpose in text
     changed = {"cron": "Custom cron: confirm before scheduling."}
-    update = render_deferred_tool_catalog_delta({}, changed, [], language="en")
+    update = render_deferred_tool_catalog_delta({}, changed, [], language="en", version=2)
     assert changed["cron"] in update
-    assert "Latest state overrides" in texts[0]
+    assert catalog["cron"] not in update
+    assert "Catalog version: 2" in update
+    assert "Apply the current session's catalog updates in version order." in texts[0]
+    assert "Old messages, search results or subagent references cannot establish current tool availability." in texts[0]
 
 
 @pytest.mark.level0
@@ -219,8 +222,9 @@ def test_context_recovery_uses_explicit_path_not_handle() -> None:
 @pytest.mark.level0
 def test_host_task_extension_survives_without_a_profile() -> None:
     section = build_task_section("en", extension_content="CUSTOM HOST RULE")
-    assert section.render("en").endswith("CUSTOM HOST RULE\n")
-    assert "parent synthesizes, verifies and delivers" in section.render("en")
+    prompt = section.render("en")
+    assert "Wait for the result and verify it before delivery." in prompt
+    assert prompt.endswith("\n\nCUSTOM HOST RULE")
 
 
 @pytest.mark.level0

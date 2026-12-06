@@ -24,6 +24,7 @@ from openjiuwen.harness.workspace.workspace import (
 )
 
 if TYPE_CHECKING:
+    from openjiuwen.core.single_agent.prompts.builder import PromptSection
     from openjiuwen.harness.deep_agent import DeepAgent
     from openjiuwen.harness.moa import MoAConfig
 
@@ -203,6 +204,8 @@ class DeepAgentConfig:
             keeps using ``card.id`` and is unaffected.
         system_prompt: System prompt injected into the
             ReAct agent's prompt template.
+        system_prompt_sections: Flat base sections registered directly when
+            provided, taking precedence over the system_prompt string.
         context_engine_config: Reserved for P1 context
             engineering configuration. If set, applied
             as the inner ReAct agent's ``ContextEngineConfig``
@@ -337,6 +340,7 @@ class DeepAgentConfig:
     # construction retains its original argument order.
     subagent_registration_mode: Literal["legacy", "event"] = "legacy"
     event_subagent_configs: Optional[List["SubAgentConfig"]] = None
+    system_prompt_sections: tuple[PromptSection, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.tool_registration_mode not in ("legacy", "event"):
