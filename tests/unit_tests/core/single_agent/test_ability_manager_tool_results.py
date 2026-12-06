@@ -153,6 +153,24 @@ async def test_prepared_arguments_are_shared_by_admission_rails_and_tool(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_invalid_arguments_still_reach_the_tool_exception_rail(monkeypatch):
+    callbacks = Callbacks()
+    started = asyncio.Event()
+    manager = _manager(monkeypatch, Step("echo", started=started))
+    call = ToolCall(id="echo-call", type="function", name="echo", arguments="invalid JSON")
+
+    (_, message), = await manager.execute(_ctx(callbacks), call, None)
+
+    assert message.content.startswith("Invalid tool arguments JSON:")
+    assert [event for event, _ in callbacks.events] == [
+        AgentCallbackEvent.BEFORE_TOOL_CALL,
+        AgentCallbackEvent.ON_TOOL_EXCEPTION,
+        AgentCallbackEvent.AFTER_TOOL_CALL,
+    ]
+    assert not started.is_set()
+
+
+@pytest.mark.asyncio
 async def test_only_processed_content_is_reported(monkeypatch):
     callbacks = Callbacks(rewrite="checked by a host rail")
     manager = _manager(monkeypatch, Step("upload"))

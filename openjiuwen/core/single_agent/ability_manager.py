@@ -1735,8 +1735,9 @@ class AbilityManager:
         """Prepare arguments and run the extension check before host tool rails."""
         try:
             _, repaired_arguments = self._parse_tool_arguments_with_repair(tool_call.arguments)
-        except ValueError as exc:
-            raise self._build_execution_error(tool_call, str(exc)) from exc
+        except ValueError:
+            # Let the execution path handle invalid input under the tool rails.
+            repaired_arguments = None
         if repaired_arguments is not None:
             tool_call.arguments = repaired_arguments
             ctx.inputs.tool_args = repaired_arguments
