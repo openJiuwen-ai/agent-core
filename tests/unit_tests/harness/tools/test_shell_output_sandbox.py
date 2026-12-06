@@ -353,7 +353,7 @@ def test_directory_cannot_become_junction_during_write(tool_type, sandbox, monke
 
     monkeypatch.setattr(os, "open", change_directory_before_write)
     content, _ = module.render_tool_content(module.CommandOutput(
-        command="echo output", stdout="x" * 30000, stderr="", exit_code=0,
+        stdout="x" * 30000, stderr="", exit_code=0,
         warning=None, max_output_chars=20000, operation=operation,
     ), False)
 
@@ -377,7 +377,7 @@ def test_outputs_parent_swap_cannot_write_outside_sandbox(tool_type, sandbox, mo
 
     monkeypatch.setattr(module, "get_output_root", swap_parent_after_resolution)
     module.render_tool_content(module.CommandOutput(
-        command="echo output", stdout="x" * 30000, stderr="", exit_code=0,
+        stdout="x" * 30000, stderr="", exit_code=0,
         warning=None, max_output_chars=20000, operation=operation,
     ), False)
 
@@ -400,7 +400,7 @@ def test_output_directory_swap_cannot_write_outside_sandbox(tool_type, sandbox, 
 
     monkeypatch.setattr(module, "_output_dir", swap_directory_after_preparation)
     module.render_tool_content(module.CommandOutput(
-        command="echo output", stdout="x" * 30000, stderr="", exit_code=0,
+        stdout="x" * 30000, stderr="", exit_code=0,
         warning=None, max_output_chars=20000, operation=operation,
     ), False)
 
@@ -425,7 +425,7 @@ def test_dangling_output_symlink_cannot_write_outside_sandbox(tool_type, sandbox
         raise
 
     module.render_tool_content(module.CommandOutput(
-        command="echo output", stdout=stdout, stderr="", exit_code=0,
+        stdout=stdout, stderr="", exit_code=0,
         warning=None, max_output_chars=20000, operation=operation,
     ), False)
 
@@ -442,7 +442,7 @@ def test_no_allowed_output_root_returns_preview_without_temp_fallback(tool_type,
     module = importlib.import_module(tool_type.__module__.removesuffix("._tool") + "._output")
 
     content, is_error = module.render_tool_content(module.CommandOutput(
-        command="echo output", stdout="x" * 30000, stderr="", exit_code=0,
+        stdout="x" * 30000, stderr="", exit_code=0,
         warning=None, max_output_chars=20000, operation=operation,
     ), False)
 
@@ -478,7 +478,7 @@ def test_parent_change_during_publication_cannot_write_outside(tool_type, sandbo
 
     monkeypatch.setattr(publisher, replace_name, swap_parent_then_publish)
     content, _ = module.render_tool_content(module.CommandOutput(
-        command="echo output", stdout="x" * 30000, stderr="", exit_code=0,
+        stdout="x" * 30000, stderr="", exit_code=0,
         warning=None, max_output_chars=20000, operation=operation,
     ), False)
 
@@ -514,7 +514,7 @@ def test_partial_output_write_failure_removes_staging_file(tool_type, sandbox, m
 
     monkeypatch.setattr(os, "fdopen", PartialWriteFailure)
     content, _ = module.render_tool_content(module.CommandOutput(
-        command="echo output", stdout="x" * 30000, stderr="", exit_code=0,
+        stdout="x" * 30000, stderr="", exit_code=0,
         warning=None, max_output_chars=20000, operation=operation,
     ), False)
 
@@ -534,7 +534,7 @@ def test_persistence_failure_detail_is_bounded(tool_type, sandbox, monkeypatch):
 
     monkeypatch.setattr(module, "persist_large_output", fail_persistence)
     content, _ = module.render_tool_content(module.CommandOutput(
-        command="echo output", stdout="x" * 30000, stderr="", exit_code=0,
+        stdout="x" * 30000, stderr="", exit_code=0,
         warning=None, max_output_chars=20000, operation=operation,
     ), False)
 
