@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.schema
+# openjiuwen.rsi.harness_rsi.auto_harness.schema
 
 Auto Harness Agent 数据模型模块，定义了编排器运行过程中使用的所有数据结构，包括优化任务、经验记录、阶段产物、配置、运行时状态等。所有核心数据类均使用 `@dataclass` 装饰器，枚举类继承自 `str, Enum`。
 
@@ -7,7 +7,7 @@ Auto Harness Agent 数据模型模块，定义了编排器运行过程中使用�
 
 ---
 
-## openjiuwen.auto_harness.schema.normalize_pipeline_preference
+## openjiuwen.rsi.harness_rsi.auto_harness.schema.normalize_pipeline_preference
 
 ```
 normalize_pipeline_preference(value: Any) -> str
@@ -22,10 +22,10 @@ normalize_pipeline_preference(value: Any) -> str
 
 ---
 
-## class openjiuwen.auto_harness.schema.TaskStatus
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.TaskStatus
 
 ```
-class openjiuwen.auto_harness.schema.TaskStatus(str, Enum)
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.TaskStatus(str, Enum)
 ```
 
 优化任务状态。
@@ -43,10 +43,10 @@ class openjiuwen.auto_harness.schema.TaskStatus(str, Enum)
 
 ---
 
-## class openjiuwen.auto_harness.schema.ExperienceType
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.ExperienceType
 
 ```
-class openjiuwen.auto_harness.schema.ExperienceType(str, Enum)
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.ExperienceType(str, Enum)
 ```
 
 经验记录类型。
@@ -61,10 +61,10 @@ class openjiuwen.auto_harness.schema.ExperienceType(str, Enum)
 
 ---
 
-## class openjiuwen.auto_harness.schema.StageSlot
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.StageSlot
 
 ```
-class openjiuwen.auto_harness.schema.StageSlot(str, Enum)
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.StageSlot(str, Enum)
 ```
 
 跨 pipeline 共享的规范阶段名称。
@@ -84,11 +84,11 @@ class openjiuwen.auto_harness.schema.StageSlot(str, Enum)
 
 ---
 
-## class openjiuwen.auto_harness.schema.Gap
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.Gap
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.Gap
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.Gap
 ```
 
 竞品差距。
@@ -118,11 +118,11 @@ impact x feasibility。
 
 ---
 
-## class openjiuwen.auto_harness.schema.OptimizationTask
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.OptimizationTask
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.OptimizationTask
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.OptimizationTask
 ```
 
 单个优化任务。
@@ -139,11 +139,11 @@ class openjiuwen.auto_harness.schema.OptimizationTask
 
 ---
 
-## class openjiuwen.auto_harness.schema.Experience
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.Experience
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.Experience
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.Experience
 ```
 
 经验库记录。
@@ -166,11 +166,11 @@ class openjiuwen.auto_harness.schema.Experience
 
 ---
 
-## class openjiuwen.auto_harness.schema.ResearchContext
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.ResearchContext
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.ResearchContext
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.ResearchContext
 ```
 
 Research 阶段收集的上下文。
@@ -183,11 +183,11 @@ Research 阶段收集的上下文。
 
 ---
 
-## class openjiuwen.auto_harness.schema.CycleResult
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.CycleResult
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.CycleResult
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.CycleResult
 ```
 
 单个 task 的执行结果。
@@ -203,11 +203,11 @@ class openjiuwen.auto_harness.schema.CycleResult
 
 ---
 
-## class openjiuwen.auto_harness.schema.AssessmentArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.AssessmentArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.AssessmentArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.AssessmentArtifact
 ```
 
 Assess 阶段的结构化产物。
@@ -218,11 +218,11 @@ Assess 阶段的结构化产物。
 
 ---
 
-## class openjiuwen.auto_harness.schema.TaskPlanArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.TaskPlanArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.TaskPlanArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.TaskPlanArtifact
 ```
 
 Plan 阶段的结构化产物。
@@ -234,11 +234,11 @@ Plan 阶段的结构化产物。
 
 ---
 
-## class openjiuwen.auto_harness.schema.PipelineSelectionArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.PipelineSelectionArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.PipelineSelectionArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.PipelineSelectionArtifact
 ```
 
 select_pipeline 阶段的结构化产物。
@@ -255,11 +255,11 @@ select_pipeline 阶段的结构化产物。
 
 ---
 
-## class openjiuwen.auto_harness.schema.GapAnalysisArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.GapAnalysisArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.GapAnalysisArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.GapAnalysisArtifact
 ```
 
 扩展 evolve pipeline 的差距分析输出。
@@ -272,11 +272,11 @@ class openjiuwen.auto_harness.schema.GapAnalysisArtifact
 
 ---
 
-## class openjiuwen.auto_harness.schema.ExtensionDesign
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.ExtensionDesign
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.ExtensionDesign
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.ExtensionDesign
 ```
 
 单个扩展设计候选方案。
@@ -295,11 +295,11 @@ class openjiuwen.auto_harness.schema.ExtensionDesign
 
 ---
 
-## class openjiuwen.auto_harness.schema.ExtensionDesignArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.ExtensionDesignArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.ExtensionDesignArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.ExtensionDesignArtifact
 ```
 
 运行时扩展生成的设计输出。
@@ -311,11 +311,11 @@ class openjiuwen.auto_harness.schema.ExtensionDesignArtifact
 
 ---
 
-## class openjiuwen.auto_harness.schema.ExtensionBuildArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.ExtensionBuildArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.ExtensionBuildArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.ExtensionBuildArtifact
 ```
 
 task worktree 内经过验证的扩展构建输出。
@@ -328,11 +328,11 @@ task worktree 内经过验证的扩展构建输出。
 
 ---
 
-## class openjiuwen.auto_harness.schema.RuntimeExtensionArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.RuntimeExtensionArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.RuntimeExtensionArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.RuntimeExtensionArtifact
 ```
 
 会话本地提升的运行时扩展。
@@ -345,11 +345,11 @@ class openjiuwen.auto_harness.schema.RuntimeExtensionArtifact
 
 ---
 
-## class openjiuwen.auto_harness.schema.SessionResultsArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.SessionResultsArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.SessionResultsArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.SessionResultsArtifact
 ```
 
 Session 聚合结果。
@@ -360,11 +360,11 @@ Session 聚合结果。
 
 ---
 
-## class openjiuwen.auto_harness.schema.CodeChangeArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.CodeChangeArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.CodeChangeArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.CodeChangeArtifact
 ```
 
 Implement 阶段输出。
@@ -376,11 +376,11 @@ Implement 阶段输出。
 
 ---
 
-## class openjiuwen.auto_harness.schema.VerifyReportArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.VerifyReportArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.VerifyReportArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.VerifyReportArtifact
 ```
 
 Verify 阶段输出。
@@ -394,11 +394,11 @@ Verify 阶段输出。
 
 ---
 
-## class openjiuwen.auto_harness.schema.CommitArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.CommitArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.CommitArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.CommitArtifact
 ```
 
 Commit 阶段输出。
@@ -414,11 +414,11 @@ Commit 阶段输出。
 
 ---
 
-## class openjiuwen.auto_harness.schema.PullRequestArtifact
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.PullRequestArtifact
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.PullRequestArtifact
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.PullRequestArtifact
 ```
 
 Publish 阶段输出。
@@ -430,11 +430,11 @@ Publish 阶段输出。
 
 ---
 
-## class openjiuwen.auto_harness.schema.PullRequestDraft
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.PullRequestDraft
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.PullRequestDraft
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.PullRequestDraft
 ```
 
 由 communicate agent 生成的结构化 PR 草稿。
@@ -447,11 +447,11 @@ class openjiuwen.auto_harness.schema.PullRequestDraft
 
 ---
 
-## class openjiuwen.auto_harness.schema.CommitFacts
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.CommitFacts
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.CommitFacts
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.CommitFacts
 ```
 
 提交阶段的事实快照。
@@ -473,11 +473,11 @@ class openjiuwen.auto_harness.schema.CommitFacts
 
 ---
 
-## class openjiuwen.auto_harness.schema.ProjectProfile
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.ProjectProfile
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.ProjectProfile
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.ProjectProfile
 ```
 
 项目画像，承载 repo-specific 默认值。
@@ -495,11 +495,11 @@ class openjiuwen.auto_harness.schema.ProjectProfile
 
 ---
 
-## class openjiuwen.auto_harness.schema.AutoHarnessPaths
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.AutoHarnessPaths
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.AutoHarnessPaths
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.AutoHarnessPaths
 ```
 
 运行所需的路径派生结果。
@@ -515,11 +515,11 @@ class openjiuwen.auto_harness.schema.AutoHarnessPaths
 
 ---
 
-## class openjiuwen.auto_harness.schema.AutoHarnessRuntimeState
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.AutoHarnessRuntimeState
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.AutoHarnessRuntimeState
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.AutoHarnessRuntimeState
 ```
 
 运行时状态。
@@ -534,11 +534,11 @@ class openjiuwen.auto_harness.schema.AutoHarnessRuntimeState
 
 ---
 
-## class openjiuwen.auto_harness.schema.StageResult
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.StageResult
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.StageResult
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.StageResult
 ```
 
 统一 stage 执行结果。
@@ -553,11 +553,11 @@ class openjiuwen.auto_harness.schema.StageResult
 
 ---
 
-## class openjiuwen.auto_harness.schema.StageSpec
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.StageSpec
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.StageSpec
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.StageSpec
 ```
 
 Stage 的声明式元数据。
@@ -574,11 +574,11 @@ Stage 的声明式元数据。
 
 ---
 
-## class openjiuwen.auto_harness.schema.PipelineSpec
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.PipelineSpec
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.PipelineSpec
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.PipelineSpec
 ```
 
 Pipeline 的声明式模板。
@@ -592,11 +592,11 @@ Pipeline 的声明式模板。
 
 ---
 
-## class openjiuwen.auto_harness.schema.AutoHarnessConfig
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.AutoHarnessConfig
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.AutoHarnessConfig
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.AutoHarnessConfig
 ```
 
 Auto Harness Agent 配置。
@@ -607,7 +607,7 @@ Auto Harness Agent 配置。
 
 **样例**：
 ```python
->>> from openjiuwen.auto_harness.schema import AutoHarnessConfig
+>>> from openjiuwen.rsi.harness_rsi.auto_harness.schema import AutoHarnessConfig
 >>> config = AutoHarnessConfig(
 ...     data_dir="/tmp/auto_harness",
 ...     local_repo="/path/to/agent-core",
@@ -794,7 +794,7 @@ Community skill repo cache directory.
 
 ---
 
-## openjiuwen.auto_harness.schema.load_auto_harness_config
+## openjiuwen.rsi.harness_rsi.auto_harness.schema.load_auto_harness_config
 
 ```
 load_auto_harness_config(config_path: str, workspace_hint: str = '') -> AutoHarnessConfig
@@ -810,7 +810,7 @@ load_auto_harness_config(config_path: str, workspace_hint: str = '') -> AutoHarn
 
 ---
 
-## openjiuwen.auto_harness.schema.is_placeholder_local_repo
+## openjiuwen.rsi.harness_rsi.auto_harness.schema.is_placeholder_local_repo
 
 ```
 is_placeholder_local_repo(path: str) -> bool
@@ -825,11 +825,11 @@ is_placeholder_local_repo(path: str) -> bool
 
 ---
 
-## class openjiuwen.auto_harness.schema.ActivateDecision
+## class openjiuwen.rsi.harness_rsi.auto_harness.schema.ActivateDecision
 
 ```
 @dataclass
-class openjiuwen.auto_harness.schema.ActivateDecision
+class openjiuwen.rsi.harness_rsi.auto_harness.schema.ActivateDecision
 ```
 
 activate stage 的用户决策结果。
