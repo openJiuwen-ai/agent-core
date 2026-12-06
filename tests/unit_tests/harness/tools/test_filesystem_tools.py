@@ -1448,6 +1448,142 @@ async def test_read_pdf_truncation_on_token_budget(sys_op, temp_dir, monkeypatch
     assert f"{ReadFileTool.MAX_TOKENS}-token budget reached" in content
 
 
+def _fake_pdfplumber_doc(page_texts):
+    class _FakePage:
+        def __init__(self, text):
+            self._text = text
+
+        def extract_text(self):
+            return self._text
+
+    class _FakePdf:
+        def __init__(self, pages):
+            self.pages = pages
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            return False
+
+    return _FakePdf([_FakePage(text) for text in page_texts])
+
+
+@pytest.mark.asyncio
+async def test_read_pdf_empty_pages_report_scan_note(sys_op, temp_dir, monkeypatch):
+    read_tool = ReadFileTool(sys_op)
+    file_path = os.path.join(temp_dir, "scanned.pdf")
+    with open(file_path, "wb") as fh:
+        fh.write(b"%PDF-1.4 fake content for mocked pdfplumber\n")
+
+    fake_pdf = _fake_pdfplumber_doc(["", "hello from page 2", "   \n", "visible text"])
+    monkeypatch.setattr(filesystem_module.pdfplumber, "open", lambda *_a, **_kw: fake_pdf)
+
+    result = await read_tool.invoke({"file_path": file_path})
+
+    assert result.success is True
+    content = result.data["content"]
+    assert "## Page 1\n[no text on page 1 (scanned image?)]" in content
+    assert "hello from page 2" in content
+    assert "## Page 3\n[no text on page 3 (scanned image?)]" in content
+    assert "visible text" in content
+    assert (
+        "[Pages without text: 1, 3. They are probably scanned images; "
+        "use an image or OCR tool on them if their content is needed.]"
+    ) in content
+
+
+@pytest.mark.asyncio
+async def test_read_pdf_text_pages_stay_unchanged(sys_op, temp_dir, monkeypatch):
+    read_tool = ReadFileTool(sys_op)
+    file_path = os.path.join(temp_dir, "text.pdf")
+    with open(file_path, "wb") as fh:
+        fh.write(b"%PDF-1.4 fake content for mocked pdfplumber\n")
+
+    fake_pdf = _fake_pdfplumber_doc(["alpha", "beta"])
+    monkeypatch.setattr(filesystem_module.pdfplumber, "open", lambda *_a, **_kw: fake_pdf)
+
+    result = await read_tool.invoke({"file_path": file_path})
+
+    assert result.success is True
+    content = result.data["content"]
+    assert "## Page 1\nalpha" in content
+    assert "## Page 2\nbeta" in content
+    assert "no text on page" not in content
+    assert "Pages without text" not in content
+
+
+@pytest.mark.asyncio
+async def test_read_pdf_parse_failure_names_file(sys_op, temp_dir, monkeypatch):
+    read_tool = ReadFileTool(sys_op)
+    file_path = os.path.join(temp_dir, "broken.pdf")
+    with open(file_path, "wb") as fh:
+        fh.write(b"%PDF-1.4 truncated")
+
+    def _raise_open(*_a, **_kw):
+        raise Exception("Unexpected EOF")
+
+    monkeypatch.setattr(filesystem_module.pdfplumber, "open", _raise_open)
+
+    result = await read_tool.invoke({"file_path": file_path})
+
+    assert result.success is False
+    assert result.error == (
+        "Could not read broken.pdf: Unexpected EOF. "
+        "The file may be damaged or incomplete."
+    )
+
+
+@pytest.mark.asyncio
+async def test_read_pdf_page_extract_failure_names_file(sys_op, temp_dir, monkeypatch):
+    read_tool = ReadFileTool(sys_op)
+    file_path = os.path.join(temp_dir, "damaged.pdf")
+    with open(file_path, "wb") as fh:
+        fh.write(b"%PDF-1.4 fake content for mocked pdfplumber\n")
+
+    class _BoomPage:
+        def extract_text(self):
+            raise ValueError("broken stream")
+
+    class _FakePdf:
+        def __init__(self):
+            self.pages = [_BoomPage()]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            return False
+
+    monkeypatch.setattr(filesystem_module.pdfplumber, "open", lambda *_a, **_kw: _FakePdf())
+
+    result = await read_tool.invoke({"file_path": file_path})
+
+    assert result.success is False
+    assert result.error == (
+        "Could not read damaged.pdf: broken stream. "
+        "The file may be damaged or incomplete."
+    )
+
+
+@pytest.mark.asyncio
+async def test_read_pdf_too_many_pages_error_is_not_wrapped_as_damage(sys_op, temp_dir, monkeypatch):
+    read_tool = ReadFileTool(sys_op)
+    file_path = os.path.join(temp_dir, "huge.pdf")
+    with open(file_path, "wb") as fh:
+        fh.write(b"%PDF-1.4 fake content for mocked pdfplumber\n")
+
+    page_count = ReadFileTool.PDF_AT_MENTION_INLINE_THRESHOLD + 1
+    fake_pdf = _fake_pdfplumber_doc(["ok"] * page_count)
+    monkeypatch.setattr(filesystem_module.pdfplumber, "open", lambda *_a, **_kw: fake_pdf)
+
+    result = await read_tool.invoke({"file_path": file_path})
+
+    assert result.success is False
+    assert "too many to read at once" in result.error
+    assert "damaged or incomplete" not in result.error
+
+
 # ── history path construction ─────────────────────────────────
 
 
