@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.resources
+# openjiuwen.rsi.harness_rsi.auto_harness.resources
 
 Auto Harness resource configuration template reference. Contains two YAML configuration file templates: `config.yaml` (main configuration) and `ci_gate.yaml` (CI gate configuration). These files define the behavioral parameters of the auto-harness runtime; they are not Python APIs but deployment and operations-level configuration references.
 

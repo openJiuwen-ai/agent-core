@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.prompts
+# openjiuwen.rsi.harness_rsi.auto_harness.prompts
 
 Auto Harness prompt assembly module, responsible for building the various sections of the Agent system prompt. Contains generation logic for sections including identity definition, platform adaptation, CI gate rules, and experience store active context.
 
@@ -7,7 +7,7 @@ Submodules:
 
 ---
 
-## openjiuwen.auto_harness.prompts.sections.build_auto_harness_sections
+## openjiuwen.rsi.harness_rsi.auto_harness.prompts.sections.build_auto_harness_sections
 
 ```python
 def build_auto_harness_sections(

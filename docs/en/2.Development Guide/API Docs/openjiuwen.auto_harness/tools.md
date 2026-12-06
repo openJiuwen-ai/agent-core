@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.tools
+# openjiuwen.rsi.harness_rsi.auto_harness.tools
 
 Auto Harness Agent toolset module, providing read-only tools such as experience search. Tools register metadata via `ToolMetadataProvider`, supporting bilingual descriptions, for agents to invoke on demand at runtime.
 
@@ -7,7 +7,7 @@ Submodules:
 
 ---
 
-## class openjiuwen.auto_harness.tools.experience_search_tool.ExperienceSearchMetadataProvider
+## class openjiuwen.rsi.harness_rsi.auto_harness.tools.experience_search_tool.ExperienceSearchMetadataProvider
 
 ```python
 class ExperienceSearchMetadataProvider(ToolMetadataProvider):
@@ -58,7 +58,7 @@ Return the tool input parameter JSON Schema. Contains two parameters: `query` (r
 
 ---
 
-## class openjiuwen.auto_harness.tools.experience_search_tool.ExperienceSearchTool
+## class openjiuwen.rsi.harness_rsi.auto_harness.tools.experience_search_tool.ExperienceSearchTool
 
 ```python
 class ExperienceSearchTool(Tool):
