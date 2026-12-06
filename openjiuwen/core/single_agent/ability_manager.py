@@ -1732,7 +1732,14 @@ class AbilityManager:
             tag=None,
             tracker: Optional[_ToolResultTracker] = None,
     ) -> Tuple[Any, ToolMessage]:
-        """Run the extension check once before any host tool rails."""
+        """Prepare arguments and run the extension check before host tool rails."""
+        try:
+            _, repaired_arguments = self._parse_tool_arguments_with_repair(tool_call.arguments)
+        except ValueError as exc:
+            raise self._build_execution_error(tool_call, str(exc)) from exc
+        if repaired_arguments is not None:
+            tool_call.arguments = repaired_arguments
+            ctx.inputs.tool_args = repaired_arguments
         denied = await self._check_tool_call(ctx, tool_call)
         if denied is not None:
             return denied, ToolMessage(content=denied, tool_call_id=tool_call.id)
