@@ -22,6 +22,15 @@ from openjiuwen.harness.rails.interrupt.interrupt_base import ApproveResult, Rej
 from openjiuwen.harness.rails.security.tool_security_rail import PermissionInterruptRail
 from openjiuwen.harness.security.permission_engine.host import ToolPermissionHost
 from openjiuwen.harness.security.permission_engine.models import PermissionLevel, PermissionResult
+from tests.unit_tests.fixtures.deep_agent_interrupts import (
+    CountingTool,
+    ask_permissions,
+    make_deep_agent,
+    run,
+    scripted,
+    tool_results_seen,
+)
+from tests.unit_tests.fixtures.mock_llm import MockLLMModel, create_text_response, create_tool_call_response
 
 
 def _rail(scene_out=None, engine_result: PermissionResult | None = None, seen: list | None = None):
@@ -233,3 +242,26 @@ async def test_permission_check_returns_deny_when_engine_is_unavailable() -> Non
     assert result.permission == PermissionLevel.DENY
     assert public_output.decision == "deny"
     assert public_output.reason == "Permission could not be verified."
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+async def test_permission_engine_failure_denies_a_tool_in_the_agent_loop(tmp_path, monkeypatch) -> None:
+    tool = CountingTool("permission_test_echo")
+    agent = make_deep_agent(tmp_path, tools=[tool], permissions=ask_permissions(tool.card.name))
+    [rail] = agent.find_rails_by_type((PermissionInterruptRail,))
+    check = AsyncMock(side_effect=RuntimeError("policy service unavailable"))
+    monkeypatch.setattr(rail._engine, "check_permission", check)
+    model = MockLLMModel()
+    model.set_responses([
+        create_tool_call_response(tool.card.name, "{}", tool_call_id="echo-call"),
+        create_text_response("The tool call was denied."),
+    ])
+
+    with scripted(model):
+        result = await run(agent, "Run the echo tool.", "permission-engine-unavailable")
+
+    assert result["output"] == "The tool call was denied."
+    assert tool_results_seen(model) == [("echo-call", "[PERMISSION_DENIED] Permission could not be verified.")]
+    check.assert_awaited_once()
+    assert tool.invoke_count == 0
