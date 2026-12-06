@@ -48,6 +48,7 @@ from openjiuwen.core.foundation.tool.mcp.base import (
     mcp_model_tool_prefix,
 )
 from openjiuwen.core.session.agent import Session
+from openjiuwen.core.session.interaction.base import AgentInterrupt
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     AgentCallbackEvent,
@@ -71,6 +72,7 @@ from openjiuwen.core.session.agent import create_agent_session
 from openjiuwen.core.single_agent.interrupt.state import (
     INTERRUPT_AUTO_CONFIRM_KEY,
     RESUME_INTERRUPT_ANSWERS_KEY,
+    DelegatedToolInterrupt,
     InterruptAnswer,
 )
 from openjiuwen.core.single_agent.kv_cache import kv_cache_child_session
@@ -1865,6 +1867,9 @@ class AbilityManager:
             if tracker is not None:
                 tracker.raised(tool_call, exc)
             raise
+        if isinstance(result, DelegatedToolInterrupt):
+            ctx.exception = AgentInterrupt("Delegated task is waiting for user input")
+            return result, None
         if tracker is not None:
             # Recorded before AFTER_TOOL_CALL rails run: the call returned, its result is not processed yet.
             tracker.returned(tool_call)
@@ -2277,6 +2282,8 @@ class AbilityManager:
                 ) from e
 
         # Build ToolMessage for successful execution.
+        if isinstance(result, DelegatedToolInterrupt):
+            return result, None
         tool_message = ToolMessage(
             content=self._render_tool_result(tool, tool_call, result),
             tool_call_id=tool_call.id,

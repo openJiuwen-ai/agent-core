@@ -33,7 +33,9 @@ from openjiuwen.core.single_agent.interrupt.state import (
     RESUME_INTERRUPT_ANSWERS_KEY,
     RESUME_START_ITERATION_KEY,
     RESUME_USER_INPUT_KEY,
+    SUBAGENT_RESUME_INPUTS_KEY,
     TOOL_CALLS_STILL_PAUSED_KEY,
+    DelegatedToolInterrupt,
     InterruptAnswer,
     ToolInterruptEntry,
     ToolInterruptionState,
@@ -200,6 +202,7 @@ class ToolInterruptHandler:
             actual_tool_result = tool_result
 
         sub_state = actual_tool_result.get("state", [])
+        delegated = isinstance(actual_tool_result, DelegatedToolInterrupt)
         interrupt_requests: Dict[str, InterruptRequest] = {}
 
         for output in sub_state:
@@ -213,7 +216,8 @@ class ToolInterruptHandler:
             payload_obj = payload.value
 
             if isinstance(payload_obj, ToolCallInterruptRequest):
-                interrupt_requests[inner_id] = payload_obj
+                request_key = payload_obj.interrupt_id if delegated else inner_id
+                interrupt_requests[request_key] = payload_obj
                 payloads.append((inner_id, output))
 
         if outer_id not in interrupted_tools:
@@ -221,6 +225,11 @@ class ToolInterruptHandler:
                 tool_call=tool_call,
                 interrupt_requests=interrupt_requests,
                 is_sub_agent=True,
+                child_session_id=(
+                    actual_tool_result["child_session_id"]
+                    if delegated
+                    else None
+                ),
             )
 
     def _collect_interrupts(
@@ -345,7 +354,15 @@ class ToolInterruptHandler:
 
         fresh_answers = self._attribute_answers(state, user_input)
         if isinstance(user_input, InteractiveInput):
-            self._save_auto_confirm(fresh_answers, session)
+            delegated_ids = {
+                request.interrupt_id
+                for entry in state.interrupted_tools.values() if entry.child_session_id is not None
+                for request in entry.interrupt_requests.values()
+            }
+            self._save_auto_confirm(
+                {key: answer for key, answer in fresh_answers.items() if key not in delegated_ids},
+                session,
+            )
         call_answers = self._call_answers(state, fresh_answers)
         unanswered = self._unanswered_interrupts(state, fresh_answers)
 
@@ -358,7 +375,19 @@ class ToolInterruptHandler:
             if isinstance(stored, dict):
                 auto_confirm = stored
         held = {}
+        child_inputs = {}
+        explicit_answers = user_input.interrupt_answers if isinstance(user_input, InteractiveInput) else {}
         for outer_id, entry in state.interrupted_tools.items():
+            if entry.child_session_id is not None:
+                child_input = InteractiveInput()
+                for request in entry.interrupt_requests.values():
+                    if request.interrupt_id in explicit_answers:
+                        child_input.answer(request.interrupt_id, explicit_answers[request.interrupt_id])
+                if child_input.interrupt_answers:
+                    child_inputs[outer_id] = (entry.child_session_id, child_input)
+                else:
+                    held[outer_id] = entry
+                continue
             if self._is_waiting_for_client(entry, fresh_answers):
                 held[outer_id] = entry
                 continue
@@ -368,6 +397,7 @@ class ToolInterruptHandler:
         resume_user_input_keys = self._resume_user_input_keys_for_state(state)
         ctx.extra.update({key: user_input for key in resume_user_input_keys})
         ctx.extra[RESUME_INTERRUPT_ANSWERS_KEY] = call_answers
+        ctx.extra[SUBAGENT_RESUME_INPUTS_KEY] = child_inputs
         ctx.extra[DEFERRED_TOOL_IMAGES_KEY] = list(state.deferred_tool_images)
         if held:
             ctx.extra[TOOL_CALLS_STILL_PAUSED_KEY] = True
@@ -377,7 +407,7 @@ class ToolInterruptHandler:
             if outer_id in held:
                 continue
             tc = copy.deepcopy(entry.tool_call)
-            if entry.is_sub_agent:
+            if entry.is_sub_agent and entry.child_session_id is None:
                 tc = self._build_sub_agent_resume_tool_call(tc, user_input)
             tools_to_execute.append(tc)
 
@@ -391,6 +421,7 @@ class ToolInterruptHandler:
             for resume_user_input_key in resume_user_input_keys:
                 ctx.extra.pop(resume_user_input_key, None)
             ctx.extra.pop(RESUME_INTERRUPT_ANSWERS_KEY, None)
+            ctx.extra.pop(SUBAGENT_RESUME_INPUTS_KEY, None)
             ctx.extra.pop(TOOL_CALLS_STILL_PAUSED_KEY, None)
             deferred_images = ctx.extra.pop(DEFERRED_TOOL_IMAGES_KEY, None) or []
 
@@ -449,24 +480,36 @@ class ToolInterruptHandler:
             replayed: Dict[str, ToolInterruptEntry],
             payloads: list,
     ) -> tuple[Dict[str, ToolInterruptEntry], list]:
-        """Put the calls kept waiting for the client back, in the turn's original order.
+        """Put the calls kept waiting for input back, in the turn's original order.
 
-        A held call is paused for the client exactly as before: same request
-        and interrupt id, and the payload is rebuilt from the call it paused.
+        A held call keeps its request and interrupt id. Build the payload from
+        the paused tool call if the request came from this agent.
         """
         if not held:
             return replayed, payloads
-        payload_by_id = dict(payloads)
+        payload_by_interrupt_id = {
+            (payload.payload.value if isinstance(payload, OutputSchema) else payload).interrupt_id: payload
+            for _, payload in payloads
+        }
         merged: Dict[str, ToolInterruptEntry] = {}
         merged_payloads: list = []
         for outer_id in state.interrupted_tools:
             if outer_id in held:
                 entry = merged[outer_id] = held[outer_id]
-                [(inner_id, request)] = entry.interrupt_requests.items()
-                merged_payloads.append((inner_id, ToolCallInterruptRequest.from_tool_call(request, entry.paused_call)))
+                for inner_id, request in entry.interrupt_requests.items():
+                    if entry.paused_call is not None:
+                        request = ToolCallInterruptRequest.from_tool_call(request, entry.paused_call)
+                    call_id = request.tool_call_id if entry.child_session_id is not None else inner_id
+                    merged_payloads.append((call_id, request))
             elif outer_id in replayed:
                 entry = merged[outer_id] = replayed[outer_id]
-                merged_payloads.extend((inner_id, payload_by_id[inner_id]) for inner_id in entry.interrupt_requests)
+                merged_payloads.extend(
+                    (
+                        request.tool_call_id if entry.child_session_id is not None else inner_id,
+                        payload_by_interrupt_id[request.interrupt_id],
+                    )
+                    for inner_id, request in entry.interrupt_requests.items()
+                )
         return merged, merged_payloads
 
     @staticmethod

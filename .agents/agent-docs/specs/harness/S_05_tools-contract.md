@@ -858,6 +858,15 @@ See F_27 for replay boundaries and validation results.
   结束，文本附在结果里交给模型。
 - 示例：`examples/client_tool/client_tool_demo.py`。
 
+## TaskTool 子代理交互
+
+- 通过常规 Agent 工具调用发起同步委派时，子代理发出的工具交互请求进入父会话的
+  等待状态，保留子调用的 `interrupt_id`。父模型在此时尚未收到委派结果。
+- 宿主用 `InteractiveInput.answer(interrupt_id, value)` 回答。父会话只把属于该
+  委派的答案转发给原子会话，子代理按自身的交互规则处理答案。其他委派仍保持等待。
+  委派结束后，父模型收到该委派的正常工具结果。
+- 浏览器和桌面专用委派使用各自的续跑协议。
+
 ## 执行环境作用域（F_20261104_1720_tool-execution-environment）
 
 1. 成员身份由所属 harness 的 BuildContext 解析，不从共享 session ID 或模型参数推断。
