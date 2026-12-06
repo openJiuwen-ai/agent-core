@@ -17,7 +17,7 @@ from openjiuwen.core.events.types import OPS_BUILD_EVENT_TYPE, Event, HandlerLev
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent import create_agent_session
-from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
+from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ToolCallInputs
 from openjiuwen.harness.rails.interrupt.interrupt_base import ApproveResult, RejectResult
 from openjiuwen.harness.rails.security.tool_security_rail import PermissionInterruptRail
 from openjiuwen.harness.security.permission_engine.host import ToolPermissionHost
@@ -219,3 +219,17 @@ async def test_direct_rail_check_does_not_reenter_extension_handlers() -> None:
 
     assert decision == ApproveResult()
     assert rail._engine.check_permission.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_permission_check_returns_deny_when_engine_is_unavailable() -> None:
+    rail = _rail()
+    rail._engine.check_permission.side_effect = RuntimeError("policy service unavailable")
+    ctx, tool_call = _ctx()
+    ctx.inputs = ToolCallInputs(tool_call=tool_call, tool_name=tool_call.name)
+
+    result, public_output = await rail.execute_tool_check(ctx)
+
+    assert result.permission == PermissionLevel.DENY
+    assert public_output.decision == "deny"
+    assert public_output.reason == "Permission could not be verified."

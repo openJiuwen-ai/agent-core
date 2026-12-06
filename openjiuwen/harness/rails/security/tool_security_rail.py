@@ -702,11 +702,11 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                     "[PermissionEngine] permission.rail.snapshot_failed",
                     exc_info=True,
                 )
-        if isinstance(fresh, dict):
-            self.update_config(fresh)
-        else:
-            self._engine.update_config(self._static_config)
         try:
+            if isinstance(fresh, dict):
+                self.update_config(fresh)
+            else:
+                self._engine.update_config(self._static_config)
             return await self._engine.check_permission(
                 tool_name=normalized_name,
                 tool_args=tool_args,
@@ -717,7 +717,10 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                 tool_name,
                 normalized_name,
             )
-            raise
+            return PermissionResult(
+                permission=PermissionLevel.DENY,
+                reason="Permission could not be verified.",
+            )
 
     async def execute_tool_check(
         self,
