@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.orchestrator
+# openjiuwen.rsi.harness_rsi.auto_harness.orchestrator
 
 Auto Harness orchestrator module, responsible for session control and top-level pipeline dispatching. `AutoHarnessOrchestrator` is the entry controller for the entire auto harness runtime, managing pipeline selection, stage execution, budget control, experience store persistence, Git operations, CI gating, and other subsystems.
 
@@ -7,10 +7,10 @@ Submodules:
 
 ---
 
-## class openjiuwen.auto_harness.orchestrator.AutoHarnessOrchestrator
+## class openjiuwen.rsi.harness_rsi.auto_harness.orchestrator.AutoHarnessOrchestrator
 
 ```
-class openjiuwen.auto_harness.orchestrator.AutoHarnessOrchestrator
+class openjiuwen.rsi.harness_rsi.auto_harness.orchestrator.AutoHarnessOrchestrator
 ```
 
 Session controller and top-level pipeline dispatcher. Initializes all runtime subsystems (experience store, budget controller, fix loop controller, worktree manager, Git operations, CI gating, etc.), drives pipeline selection and execution, and exposes a unified streaming session interface.
@@ -22,8 +22,8 @@ Session controller and top-level pipeline dispatcher. Initializes all runtime su
 
 **Example**:
 ```python
->>> from openjiuwen.auto_harness.schema import AutoHarnessConfig
->>> from openjiuwen.auto_harness.orchestrator import AutoHarnessOrchestrator
+>>> from openjiuwen.rsi.harness_rsi.auto_harness.schema import AutoHarnessConfig
+>>> from openjiuwen.rsi.harness_rsi.auto_harness.orchestrator import AutoHarnessOrchestrator
 >>> config = AutoHarnessConfig(data_dir="/tmp/auto_harness")
 >>> orchestrator = AutoHarnessOrchestrator(config)
 ```
@@ -131,7 +131,7 @@ Returns the runtime extension directory for the current session, creating it if 
 
 ---
 
-## openjiuwen.auto_harness.orchestrator.create_auto_harness_orchestrator
+## openjiuwen.rsi.harness_rsi.auto_harness.orchestrator.create_auto_harness_orchestrator
 
 ```
 create_auto_harness_orchestrator(
@@ -153,8 +153,8 @@ Factory function for creating an orchestrator instance.
 
 **Example**:
 ```python
->>> from openjiuwen.auto_harness.schema import AutoHarnessConfig
->>> from openjiuwen.auto_harness.orchestrator import create_auto_harness_orchestrator
+>>> from openjiuwen.rsi.harness_rsi.auto_harness.schema import AutoHarnessConfig
+>>> from openjiuwen.rsi.harness_rsi.auto_harness.orchestrator import create_auto_harness_orchestrator
 >>> config = AutoHarnessConfig(data_dir="/tmp/auto_harness")
 >>> orchestrator = create_auto_harness_orchestrator(config)
 ```

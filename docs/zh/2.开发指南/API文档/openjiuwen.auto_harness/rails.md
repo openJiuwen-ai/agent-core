@@ -1,6 +1,6 @@
-# openjiuwen.auto_harness.rails
+# openjiuwen.rsi.harness_rsi.auto_harness.rails
 
-`openjiuwen.auto_harness.rails` 是 Auto Harness 的**安全护栏集合**，负责在 agent 生命周期回调中注入会话预算、取消、上下文、编辑安全、经验库、失败回滚与不可变文件保护等策略。所有 Rail 均继承自 `DeepAgentRail`（`AutoHarnessContextRail` 例外，继承 `ContextProcessorRail`），通过 `before_tool_call` / `after_tool_call` / `before_model_call` / `after_model_call` / `before_task_iteration` / `after_task_iteration` / `init` / `uninit` 等回调钩子执行策略。
+`openjiuwen.rsi.harness_rsi.auto_harness.rails` 是 Auto Harness 的**安全护栏集合**，负责在 agent 生命周期回调中注入会话预算、取消、上下文、编辑安全、经验库、失败回滚与不可变文件保护等策略。所有 Rail 均继承自 `DeepAgentRail`（`AutoHarnessContextRail` 例外，继承 `ContextProcessorRail`），通过 `before_tool_call` / `after_tool_call` / `before_model_call` / `after_model_call` / `before_task_iteration` / `after_task_iteration` / `init` / `uninit` 等回调钩子执行策略。
 
 子模块：
 
@@ -14,10 +14,10 @@
 
 ---
 
-## class openjiuwen.auto_harness.rails.budget_rail.BudgetRail
+## class openjiuwen.rsi.harness_rsi.auto_harness.rails.budget_rail.BudgetRail
 
 ```
-class openjiuwen.auto_harness.rails.budget_rail.BudgetRail(DeepAgentRail)
+class openjiuwen.rsi.harness_rsi.auto_harness.rails.budget_rail.BudgetRail(DeepAgentRail)
 
 def __init__(self, budget: SessionBudgetController) -> None
 ```
@@ -63,20 +63,20 @@ def __init__(self, budget: SessionBudgetController) -> None
 **样例**：
 
 ```python
->>> from openjiuwen.auto_harness.infra.session_budget import SessionBudgetController
->>> from openjiuwen.auto_harness.rails.budget_rail import BudgetRail
+>>> from openjiuwen.rsi.harness_rsi.auto_harness.infra.session_budget import SessionBudgetController
+>>> from openjiuwen.rsi.harness_rsi.auto_harness.rails.budget_rail import BudgetRail
 >>> budget = SessionBudgetController(wall_clock_secs=3600.0, cost_limit_usd=10.0)
 >>> rail = BudgetRail(budget=budget)
 >>> rail  # 注册到 agent 的 stream_rails 后即在每个回调节点生效
-<openjiuwen.auto_harness.rails.budget_rail.BudgetRail object at 0x...>
+<openjiuwen.rsi.harness_rsi.auto_harness.rails.budget_rail.BudgetRail object at 0x...>
 ```
 
 ---
 
-## class openjiuwen.auto_harness.rails.cancellation_rail.CancellationRail
+## class openjiuwen.rsi.harness_rsi.auto_harness.rails.cancellation_rail.CancellationRail
 
 ```
-class openjiuwen.auto_harness.rails.cancellation_rail.CancellationRail(DeepAgentRail)
+class openjiuwen.rsi.harness_rsi.auto_harness.rails.cancellation_rail.CancellationRail(DeepAgentRail)
 
 def __init__(self) -> None
 ```
@@ -109,10 +109,10 @@ def __init__(self) -> None
 
 ---
 
-## class openjiuwen.auto_harness.rails.context_rail.AutoHarnessContextRail
+## class openjiuwen.rsi.harness_rsi.auto_harness.rails.context_rail.AutoHarnessContextRail
 
 ```
-class openjiuwen.auto_harness.rails.context_rail.AutoHarnessContextRail(ContextProcessorRail)
+class openjiuwen.rsi.harness_rsi.auto_harness.rails.context_rail.AutoHarnessContextRail(ContextProcessorRail)
 ```
 
 继承 `ContextProcessorRail`，保留 harness `ContextEngineeringRail` 的上下文处理器骨架，但禁用会读取工作区本地上下文文件、与 auto-harness identity 冲突的 prompt section 注入。
@@ -135,10 +135,10 @@ class openjiuwen.auto_harness.rails.context_rail.AutoHarnessContextRail(ContextP
 
 ---
 
-## class openjiuwen.auto_harness.rails.edit_safety_rail.EditSafetyRail
+## class openjiuwen.rsi.harness_rsi.auto_harness.rails.edit_safety_rail.EditSafetyRail
 
 ```
-class openjiuwen.auto_harness.rails.edit_safety_rail.EditSafetyRail(DeepAgentRail)
+class openjiuwen.rsi.harness_rsi.auto_harness.rails.edit_safety_rail.EditSafetyRail(DeepAgentRail)
 
 def __init__(self, max_files: int = 3) -> None
 ```
@@ -179,7 +179,7 @@ def __init__(self, max_files: int = 3) -> None
 
 ---
 
-## func openjiuwen.auto_harness.rails.experience_rail.build_experience_section
+## func openjiuwen.rsi.harness_rsi.auto_harness.rails.experience_rail.build_experience_section
 
 ```
 def build_experience_section(language: str = "cn", experience_dir: str = ".auto_harness/experience") -> PromptSection
@@ -198,10 +198,10 @@ def build_experience_section(language: str = "cn", experience_dir: str = ".auto_
 
 ---
 
-## class openjiuwen.auto_harness.rails.experience_rail.AutoHarnessExperienceRail
+## class openjiuwen.rsi.harness_rsi.auto_harness.rails.experience_rail.AutoHarnessExperienceRail
 
 ```
-class openjiuwen.auto_harness.rails.experience_rail.AutoHarnessExperienceRail(DeepAgentRail)
+class openjiuwen.rsi.harness_rsi.auto_harness.rails.experience_rail.AutoHarnessExperienceRail(DeepAgentRail)
 
 def __init__(self, experience_dir: str, *, language: str = "cn") -> None
 ```
@@ -239,10 +239,10 @@ def __init__(self, experience_dir: str, *, language: str = "cn") -> None
 
 ---
 
-## class openjiuwen.auto_harness.rails.revert_on_failure_rail.RevertOnFailureRail
+## class openjiuwen.rsi.harness_rsi.auto_harness.rails.revert_on_failure_rail.RevertOnFailureRail
 
 ```
-class openjiuwen.auto_harness.rails.revert_on_failure_rail.RevertOnFailureRail(DeepAgentRail)
+class openjiuwen.rsi.harness_rsi.auto_harness.rails.revert_on_failure_rail.RevertOnFailureRail(DeepAgentRail)
 
 def __init__(self) -> None
 ```
@@ -287,10 +287,10 @@ def __init__(self) -> None
 
 ---
 
-## class openjiuwen.auto_harness.rails.security_rail.SecurityRail
+## class openjiuwen.rsi.harness_rsi.auto_harness.rails.security_rail.SecurityRail
 
 ```
-class openjiuwen.auto_harness.rails.security_rail.SecurityRail(DeepAgentRail)
+class openjiuwen.rsi.harness_rsi.auto_harness.rails.security_rail.SecurityRail(DeepAgentRail)
 
 def __init__(self, immutable_files: List[str] | None = None, high_impact_prefixes: List[str] | None = None) -> None
 ```

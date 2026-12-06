@@ -1,4 +1,4 @@
-# openjiuwen.auto_harness.stages
+# openjiuwen.rsi.harness_rsi.auto_harness.stages
 
 Built-in auto-harness stage module. Each stage corresponds to an execution step in the pipeline, implementing streaming output through the unified `BaseStage` interface. Stages are divided into session-level (cross-task) and task-level (single-task) scopes, handled by `SessionStage` and `TaskStage` respectively.
 
@@ -19,10 +19,10 @@ Submodules:
 
 ## Base
 
-### class openjiuwen.auto_harness.stages.base.BaseStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.base.BaseStage
 
 ```
-class openjiuwen.auto_harness.stages.base.BaseStage
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.base.BaseStage
 
 def __init__(self) -> None
 ```
@@ -61,10 +61,10 @@ Execute the stage in streaming mode. Subclasses must override this method.
 
 ---
 
-### class openjiuwen.auto_harness.stages.base.SessionStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.base.SessionStage
 
 ```
-class openjiuwen.auto_harness.stages.base.SessionStage(BaseStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.base.SessionStage(BaseStage)
 ```
 
 Base class for session-level stages. `scope` is fixed to `"session"`.
@@ -82,10 +82,10 @@ Execute session-level stage in streaming mode. Subclasses must override this met
 
 ---
 
-### class openjiuwen.auto_harness.stages.base.TaskStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.base.TaskStage
 
 ```
-class openjiuwen.auto_harness.stages.base.TaskStage(BaseStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.base.TaskStage(BaseStage)
 ```
 
 Base class for task-level stages. `scope` is fixed to `"task"`.
@@ -103,10 +103,10 @@ Execute task-level stage in streaming mode. Subclasses must override this method
 
 ---
 
-### function openjiuwen.auto_harness.stages.base.scope_output_event_stage
+### function openjiuwen.rsi.harness_rsi.auto_harness.stages.base.scope_output_event_stage
 
 ```
-openjiuwen.auto_harness.stages.base.scope_output_event_stage(event: Any, stage: str) -> Any
+openjiuwen.rsi.harness_rsi.auto_harness.stages.base.scope_output_event_stage(event: Any, stage: str) -> Any
 ```
 
 Scope nested agent progress events to the outer stage. If the event is an `OutputSchema` of type `"message"` or `"stage_result"`, sets the `stage` field in the payload.
@@ -121,10 +121,10 @@ Scope nested agent progress events to the outer stage. If the event is an `Outpu
 
 ## Assess
 
-### class openjiuwen.auto_harness.stages.assess.AssessStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.assess.AssessStage
 
 ```
-class openjiuwen.auto_harness.stages.assess.AssessStage(SessionStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.assess.AssessStage(SessionStage)
 ```
 
 Abstract base class for all assess family stages.
@@ -146,10 +146,10 @@ Abstract method, subclasses must override.
 
 ---
 
-### class openjiuwen.auto_harness.stages.assess.MetaAssessStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.assess.MetaAssessStage
 
 ```
-class openjiuwen.auto_harness.stages.assess.MetaAssessStage(AssessStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.assess.MetaAssessStage(AssessStage)
 ```
 
 Assess current session's repository state. Calls `run_assess_stream` to stream-generate the assessment report, producing `AssessmentArtifact` on completion.
@@ -169,10 +169,10 @@ Stream-execute assessment. Gets `input_tasks` from context, calls assess agent t
 
 ---
 
-### class openjiuwen.auto_harness.stages.assess.ExtendAssessStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.assess.ExtendAssessStage
 
 ```
-class openjiuwen.auto_harness.stages.assess.ExtendAssessStage(AssessStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.assess.ExtendAssessStage(AssessStage)
 ```
 
 Analyze runtime extension capability gaps with assess agent. Produces `GapAnalysisArtifact`.
@@ -196,10 +196,10 @@ Stream-execute gap analysis. Prefers agent analysis, falls back to heuristic on 
 
 ---
 
-### function openjiuwen.auto_harness.stages.assess.run_assess_stream
+### function openjiuwen.rsi.harness_rsi.auto_harness.stages.assess.run_assess_stream
 
 ```
-openjiuwen.auto_harness.stages.assess.run_assess_stream(
+openjiuwen.rsi.harness_rsi.auto_harness.stages.assess.run_assess_stream(
     config: AutoHarnessConfig,
     experience_store: "ExperienceStore",
     *,
@@ -220,10 +220,10 @@ Streaming assessment, yields OutputSchema event chunks.
 
 ---
 
-### function openjiuwen.auto_harness.stages.assess.run_gap_analysis
+### function openjiuwen.rsi.harness_rsi.auto_harness.stages.assess.run_gap_analysis
 
 ```
-openjiuwen.auto_harness.stages.assess.run_gap_analysis(
+openjiuwen.rsi.harness_rsi.auto_harness.stages.assess.run_gap_analysis(
     config: AutoHarnessConfig,
     harness_state: str,
 ) -> List[Gap]
@@ -241,10 +241,10 @@ Analyze gaps with competitors using DeepAgent.
 
 ## Plan
 
-### class openjiuwen.auto_harness.stages.plan.PlanStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.plan.PlanStage
 
 ```
-class openjiuwen.auto_harness.stages.plan.PlanStage(SessionStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.plan.PlanStage(SessionStage)
 ```
 
 Abstract base class for all plan family stages.
@@ -266,10 +266,10 @@ Abstract method, subclasses must override.
 
 ---
 
-### class openjiuwen.auto_harness.stages.plan.MetaPlanStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.plan.MetaPlanStage
 
 ```
-class openjiuwen.auto_harness.stages.plan.MetaPlanStage(PlanStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.plan.MetaPlanStage(PlanStage)
 ```
 
 Generate task plan for current session. Calls `run_plan_stream` to stream-generate plan text, parses into task list, produces `TaskPlanArtifact`. The planning stage retains only the single highest-priority task.
@@ -290,10 +290,10 @@ Stream-execute planning. Gets `assessment` and `input_tasks` from context, calls
 
 ---
 
-### class openjiuwen.auto_harness.stages.plan.ExtendPlanStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.plan.ExtendPlanStage
 
 ```
-class openjiuwen.auto_harness.stages.plan.ExtendPlanStage(PlanStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.plan.ExtendPlanStage(PlanStage)
 ```
 
 Convert capability gaps into concrete extension designs. Consumes `gap_analysis` artifact, produces `ExtensionDesignArtifact`.
@@ -318,10 +318,10 @@ Stream-execute extension design. Prefers design_ext agent, falls back to heurist
 
 ---
 
-### function openjiuwen.auto_harness.stages.plan.run_plan_stream
+### function openjiuwen.rsi.harness_rsi.auto_harness.stages.plan.run_plan_stream
 
 ```
-openjiuwen.auto_harness.stages.plan.run_plan_stream(
+openjiuwen.rsi.harness_rsi.auto_harness.stages.plan.run_plan_stream(
     config: AutoHarnessConfig,
     assessment: str,
     experience_store: "ExperienceStore",
@@ -346,10 +346,10 @@ Generate task list with DeepAgent (streaming).
 
 ## Implement
 
-### class openjiuwen.auto_harness.stages.implement.ImplementStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.implement.ImplementStage
 
 ```
-class openjiuwen.auto_harness.stages.implement.ImplementStage(TaskStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.implement.ImplementStage(TaskStage)
 ```
 
 Abstract base class for all implement slot stages.
@@ -371,10 +371,10 @@ Abstract method, subclasses must override.
 
 ---
 
-### class openjiuwen.auto_harness.stages.implement.MetaImplementStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.implement.MetaImplementStage
 
 ```
-class openjiuwen.auto_harness.stages.implement.MetaImplementStage(ImplementStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.implement.MetaImplementStage(ImplementStage)
 ```
 
 Execute code changes for current task. Calls `run_implement_stream` to stream-drive the task agent for code changes, extracts actual modified file list via git status/diff, produces `CodeChangeArtifact`.
@@ -392,10 +392,10 @@ Stream-execute code changes. Builds implementation prompt, drives agent for code
 
 ---
 
-### class openjiuwen.auto_harness.stages.implement.ExtendImplementStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.implement.ExtendImplementStage
 
 ```
-class openjiuwen.auto_harness.stages.implement.ExtendImplementStage(ImplementStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.implement.ExtendImplementStage(ImplementStage)
 ```
 
 Materialize an extension design into task worktree. Consumes `extension_target` (`ExtensionDesign`), produces `ExtensionBuildArtifact`.
@@ -419,10 +419,10 @@ Stream-implement extension. Parses extension root and manifest path from design 
 
 ---
 
-### function openjiuwen.auto_harness.stages.implement.run_implement_stream
+### function openjiuwen.rsi.harness_rsi.auto_harness.stages.implement.run_implement_stream
 
 ```
-openjiuwen.auto_harness.stages.implement.run_implement_stream(
+openjiuwen.rsi.harness_rsi.auto_harness.stages.implement.run_implement_stream(
     agent: "DeepAgent | None",
     task: OptimizationTask,
     related: list[Experience],
@@ -444,10 +444,10 @@ Execute task implementation via task agent (streaming).
 
 ---
 
-### function openjiuwen.auto_harness.stages.implement.promote_runtime
+### function openjiuwen.rsi.harness_rsi.auto_harness.stages.implement.promote_runtime
 
 ```
-openjiuwen.auto_harness.stages.implement.promote_runtime(
+openjiuwen.rsi.harness_rsi.auto_harness.stages.implement.promote_runtime(
     ctx: "TaskContext",
 ) -> "RuntimeExtensionArtifact"
 ```
@@ -463,10 +463,10 @@ Promote verified extension build to session runtime directory. Copies the extens
 
 ## Verify
 
-### class openjiuwen.auto_harness.stages.verify.VerifyStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.verify.VerifyStage
 
 ```
-class openjiuwen.auto_harness.stages.verify.VerifyStage(TaskStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.verify.VerifyStage(TaskStage)
 ```
 
 Abstract base class for all verify stages.
@@ -488,10 +488,10 @@ Abstract method, subclasses must override.
 
 ---
 
-### class openjiuwen.auto_harness.stages.verify.MetaVerifyStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.verify.MetaVerifyStage
 
 ```
-class openjiuwen.auto_harness.stages.verify.MetaVerifyStage(VerifyStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.verify.MetaVerifyStage(VerifyStage)
 ```
 
 Run CI and fix loops for current task. Consumes `code_change` artifact, produces `VerifyReportArtifact`.
@@ -512,10 +512,10 @@ Stream-execute CI checks. First runs all CI gates, if not passed starts fix loop
 
 ---
 
-### class openjiuwen.auto_harness.stages.verify.ExtendVerifyStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.verify.ExtendVerifyStage
 
 ```
-class openjiuwen.auto_harness.stages.verify.ExtendVerifyStage(VerifyStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.verify.ExtendVerifyStage(VerifyStage)
 ```
 
 Validate manifest, imports, lint, and constructors. Consumes `extension_build` artifact, produces `extension_build` and `verify_report`.
@@ -547,10 +547,10 @@ Finally yields `StageResult` containing `extension_build`, `verify_report`, `run
 
 ## Commit
 
-### class openjiuwen.auto_harness.stages.commit.CommitRoundResult
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.commit.CommitRoundResult
 
 ```
-class openjiuwen.auto_harness.stages.commit.CommitRoundResult
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.commit.CommitRoundResult
 ```
 
 Structured result of a single commit attempt.
@@ -563,10 +563,10 @@ Structured result of a single commit attempt.
 
 ---
 
-### class openjiuwen.auto_harness.stages.commit.CommitStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.commit.CommitStage
 
 ```
-class openjiuwen.auto_harness.stages.commit.CommitStage(TaskStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.commit.CommitStage(TaskStage)
 ```
 
 Create git commit for current task. Consumes `verify_report` artifact, produces `commit_result`. Uses deterministic commit strategy: collects commit facts, validates issue target alignment, auto `git add` + `git commit`.
@@ -594,10 +594,10 @@ Stream-execute commit flow. Collects commit facts (branch name, edited files, al
 
 ## Publish
 
-### class openjiuwen.auto_harness.stages.publish_pr.PublishPRStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.publish_pr.PublishPRStage
 
 ```
-class openjiuwen.auto_harness.stages.publish_pr.PublishPRStage(TaskStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.publish_pr.PublishPRStage(TaskStage)
 ```
 
 Push branch, open PR, and complete task result. Consumes `verify_report` and `commit_result`, produces `pull_request` and `task_result`.
@@ -632,10 +632,10 @@ Stream-execute publish flow:
 
 ## Learnings
 
-### class openjiuwen.auto_harness.stages.learnings.LearningsStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.learnings.LearningsStage
 
 ```
-class openjiuwen.auto_harness.stages.learnings.LearningsStage(SessionStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.learnings.LearningsStage(SessionStage)
 ```
 
 Record experience reflection after session ends. Consumes `session_results` artifact, produces updated `session_results`.
@@ -661,10 +661,10 @@ Stream-execute experience summarization. Calls `run_learnings` to drive the lear
 
 ---
 
-### function openjiuwen.auto_harness.stages.learnings.run_learnings
+### function openjiuwen.rsi.harness_rsi.auto_harness.stages.learnings.run_learnings
 
 ```
-openjiuwen.auto_harness.stages.learnings.run_learnings(
+openjiuwen.rsi.harness_rsi.auto_harness.stages.learnings.run_learnings(
     config: AutoHarnessConfig,
     results: List[CycleResult],
     experience_store: "ExperienceStore",
@@ -687,10 +687,10 @@ Post-session reflection and experience recording (streaming).
 
 ## Activate
 
-### class openjiuwen.auto_harness.stages.activate.LoadedComponents
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.activate.LoadedComponents
 
 ```
-class openjiuwen.auto_harness.stages.activate.LoadedComponents
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.activate.LoadedComponents
 ```
 
 Hot-loaded extension components.
@@ -702,10 +702,10 @@ Hot-loaded extension components.
 
 ---
 
-### class openjiuwen.auto_harness.stages.activate.ExtendActivateStage
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.activate.ExtendActivateStage
 
 ```
-class openjiuwen.auto_harness.stages.activate.ExtendActivateStage(TaskStage)
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.activate.ExtendActivateStage(TaskStage)
 ```
 
 Activate stage: preview extension info, await user confirmation, execute hot-loading. Consumes `runtime_extension` and `verify_report`, produces `activate_decision`.
@@ -736,10 +736,10 @@ Stream-execute activation flow:
 
 ---
 
-### function openjiuwen.auto_harness.stages.activate.unload_extension
+### function openjiuwen.rsi.harness_rsi.auto_harness.stages.activate.unload_extension
 
 ```
-openjiuwen.auto_harness.stages.activate.unload_extension(
+openjiuwen.rsi.harness_rsi.auto_harness.stages.activate.unload_extension(
     runtime_ext: RuntimeExtensionArtifact,
     session_id: str,
 ) -> None
@@ -755,10 +755,10 @@ Unload hot-loaded extension: clean `sys.modules` of related modules and delete r
 
 ## Merge
 
-### class openjiuwen.auto_harness.stages.merge.MergeSuccessResult
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.merge.MergeSuccessResult
 
 ```
-class openjiuwen.auto_harness.stages.merge.MergeSuccessResult
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.merge.MergeSuccessResult
 ```
 
 Structured result yielded on successful merge, distinguished from status events.
@@ -768,10 +768,10 @@ Structured result yielded on successful merge, distinguished from status events.
 
 ---
 
-### class openjiuwen.auto_harness.stages.merge.MergeActivationBlock
+### class openjiuwen.rsi.harness_rsi.auto_harness.stages.merge.MergeActivationBlock
 
 ```
-class openjiuwen.auto_harness.stages.merge.MergeActivationBlock
+class openjiuwen.rsi.harness_rsi.auto_harness.stages.merge.MergeActivationBlock
 ```
 
 Merge multiple verified runtime extensions and run static checks. Creates merge agent for fixes on first static check failure, up to 3 retry rounds. Yields `MergeSuccessResult` and `"success"` status event on success; raises `MergedExtensionError` when retries are exhausted.
@@ -800,10 +800,10 @@ Stream-execute merge flow:
 
 ## Select Pipeline
 
-### function openjiuwen.auto_harness.stages.select_pipeline.run_select_pipeline_stream
+### function openjiuwen.rsi.harness_rsi.auto_harness.stages.select_pipeline.run_select_pipeline_stream
 
 ```
-openjiuwen.auto_harness.stages.select_pipeline.run_select_pipeline_stream(
+openjiuwen.rsi.harness_rsi.auto_harness.stages.select_pipeline.run_select_pipeline_stream(
     config: AutoHarnessConfig,
     task: OptimizationTask,
     *,
@@ -824,10 +824,10 @@ Run selector agent in streaming mode.
 
 ---
 
-### function openjiuwen.auto_harness.stages.select_pipeline.run_select_pipeline
+### function openjiuwen.rsi.harness_rsi.auto_harness.stages.select_pipeline.run_select_pipeline
 
 ```
-openjiuwen.auto_harness.stages.select_pipeline.run_select_pipeline(
+openjiuwen.rsi.harness_rsi.auto_harness.stages.select_pipeline.run_select_pipeline(
     config: AutoHarnessConfig,
     task: OptimizationTask,
     *,
