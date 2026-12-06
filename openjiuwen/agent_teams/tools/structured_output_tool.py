@@ -18,6 +18,8 @@ single-use and lives on the instance.
 """
 from __future__ import annotations
 
+import json
+import math
 from typing import Any, AsyncIterator
 
 import jsonschema
@@ -45,6 +47,40 @@ _DEFAULT_SCHEMA: dict[str, Any] = {
     "properties": {"result": {"type": "string", "description": "The final result."}},
     "required": ["result"],
 }
+
+
+def _parse_finite_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"Non-finite JSON number: {value}")
+    return number
+
+
+def _is_array_field(definition: object) -> bool:
+    if not isinstance(definition, dict):
+        return False
+    if definition.get("type") == "array":
+        return True
+    branches = definition.get("anyOf")
+    if not isinstance(branches, list):
+        return False
+    branch_types = [branch.get("type") if isinstance(branch, dict) else None for branch in branches]
+    return branch_types in (["array", "null"], ["null", "array"])
+
+
+def _decode_array_fields(inputs: dict[str, Any], properties: dict[str, Any]) -> dict[str, list[Any]]:
+    arrays: dict[str, list[Any]] = {}
+    for name, definition in properties.items():
+        value = inputs.get(name)
+        if not isinstance(value, str) or not _is_array_field(definition):
+            continue
+        try:
+            decoded = json.loads(value, parse_float=_parse_finite_json_float, parse_constant=_parse_finite_json_float)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(decoded, list):
+            arrays[name] = decoded
+    return arrays
 
 
 class StructuredOutputTool(Tool):
@@ -95,12 +131,25 @@ class StructuredOutputTool(Tool):
     async def invoke(self, inputs: dict[str, Any], **kwargs: Any) -> ToolOutput:
         """Validate the submission against the schema, then capture it.
 
+        If validation fails, try decoding JSON strings in top-level properties
+        explicitly typed as arrays or as ``anyOf`` with just array and null
+        branches, then validate the result against the original schema.
         A schema violation raises ``jsonschema.ValidationError`` instead of
         acknowledging: the failed call leaves ``captured``/``called`` unset and
         the error tool_message flows back to the model, which can correct and
         resubmit within the same turn.
         """
-        jsonschema.validate(inputs, self.card.input_params)
+        schema = self.card.input_params
+        try:
+            jsonschema.validate(inputs, schema)
+        except jsonschema.ValidationError:
+            if not isinstance(inputs, dict):
+                raise
+            arrays = _decode_array_fields(inputs, schema.get("properties", {}))
+            if not arrays:
+                raise
+            inputs = {**inputs, **arrays}
+            jsonschema.validate(inputs, schema)
         self.captured = inputs
         self.called = True
         return ToolOutput(success=True, data={"accepted": True})
