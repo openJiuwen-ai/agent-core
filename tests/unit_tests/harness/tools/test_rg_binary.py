@@ -5,12 +5,18 @@
 from __future__ import annotations
 
 import os
+import shlex
 from pathlib import Path
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.sys_operation import OperationMode
+from openjiuwen.core.sys_operation.result import ExecuteCmdData, ExecuteCmdResult
 from openjiuwen.harness.tools import GrepTool
+from openjiuwen.harness.tools import filesystem
 from openjiuwen.harness.tools import rg_binary as rg_mod
 
 
@@ -142,3 +148,47 @@ def test_build_rg_command_uses_normalized_rust_type() -> None:
     )
     assert "--type rust" in cmd or "--type 'rust'" in cmd or '--type "rust"' in cmd
     assert "--type rs" not in cmd
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rg_exit", "options", "programs", "success"),
+    [
+        (0, {}, ["rg"], True),
+        (127, {}, ["rg", "grep"], True),
+        (127, {"type": "python"}, ["rg"], False),
+        (2, {}, ["rg"], False),
+    ],
+)
+async def test_sandbox_grep_resolves_search_program_on_the_sandbox(
+    monkeypatch, rg_exit, options, programs, success,
+) -> None:
+    resolver = MagicMock(return_value="/host-tools/bin/rg")
+    monkeypatch.setattr(filesystem, "resolve_rg_binary", resolver)
+
+    async def execute(command, *, timeout, shell_type):
+        assert timeout == 30
+        assert shell_type == "auto"
+        program = shlex.split(command)[0]
+        exit_code = 0 if program == "grep" else rg_exit
+        return ExecuteCmdResult(
+            code=StatusCode.SUCCESS.code,
+            message="ok",
+            data=ExecuteCmdData(
+                command=command,
+                exit_code=exit_code,
+                stdout="/sandbox/reports/report.txt:4:service ready" if exit_code == 0 else "",
+            ),
+        )
+
+    shell = SimpleNamespace(execute_cmd=AsyncMock(side_effect=execute))
+    tool = GrepTool(SimpleNamespace(mode=OperationMode.SANDBOX, shell=lambda: shell))
+
+    output = await tool.invoke({"path": "/sandbox/reports", "pattern": "service ready", **options})
+
+    assert [shlex.split(call.args[0])[0] for call in shell.execute_cmd.await_args_list] == programs
+    assert output.success is success
+    if success:
+        assert output.data["content"].endswith("report.txt:4:service ready")
+    resolver.assert_not_called()
