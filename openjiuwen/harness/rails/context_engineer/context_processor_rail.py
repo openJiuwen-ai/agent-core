@@ -38,7 +38,7 @@ from openjiuwen.core.foundation.llm import (
 from openjiuwen.core.foundation.tool.base import ToolCard
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
 from openjiuwen.harness.prompts.sections.compression_recall import build_compression_recall_section
-from openjiuwen.harness.prompts.sections.reload import build_reload_section
+from openjiuwen.harness.prompts.sections.reload import CONTEXT_RELOAD_SECTION, build_reload_section
 from openjiuwen.harness.rails.base import DeepAgentRail
 from openjiuwen.harness.schema.state import (
     _SESSION_RUNTIME_ATTR,
@@ -74,12 +74,15 @@ class ContextProcessorRail(DeepAgentRail):
         ] = None,
         preset: bool = True,
         session_memory: SessionMemoryConfig | Dict[str, Any] | None = None,
+        *,
+        continuation: str = "",
     ):
         """Initialize ContextProcessorRail.
 
         Args:
             processors: One or more (processor_key, config) pairs.
             preset: Whether to enable preset default processor config. Defaults to True.
+            continuation: Optional guidance for resuming from a summarized context.
             session_memory: Deprecated, kept only for backward compatibility of
                 the constructor signature. Accepted and ignored; configure
                 session memory via the ``SessionMemoryCompressor`` processor
@@ -93,6 +96,7 @@ class ContextProcessorRail(DeepAgentRail):
         """
         super().__init__()
         self._preset = preset
+        self._continuation = continuation
         self._user_processors: List[Tuple[str, Union[BaseModel, Dict]]] = []
         if processors is not None:
             if isinstance(processors, tuple):
@@ -464,7 +468,7 @@ class ContextProcessorRail(DeepAgentRail):
             config.context_processors = []
 
         if self._system_prompt_builder is not None:
-            self._system_prompt_builder.remove_section("offload")
+            self._system_prompt_builder.remove_section(CONTEXT_RELOAD_SECTION)
             self._system_prompt_builder.remove_section("compression_recall")
         for tool_name, tool_card in list(self._owned_tool_cards.items()):
             if agent.ability_manager.get(tool_name) is not tool_card:
@@ -649,12 +653,15 @@ class ContextProcessorRail(DeepAgentRail):
         if self._system_prompt_builder is None:
             return
 
-        if not self._reload_enabled or not self._all_processors:
-            self._system_prompt_builder.remove_section("offload")
+        include_reload = self._reload_enabled and bool(self._all_processors)
+        if not include_reload and not self._continuation:
+            self._system_prompt_builder.remove_section(CONTEXT_RELOAD_SECTION)
             return
 
         lang = self._system_prompt_builder.language or "cn"
-        self._system_prompt_builder.add_section(build_reload_section(lang))
+        self._system_prompt_builder.add_section(build_reload_section(
+            lang, continuation=self._continuation, include_reload=include_reload,
+        ))
 
     def _register_compression_recall_tool(self, agent) -> None:
         ability_manager = getattr(agent, "ability_manager", None)

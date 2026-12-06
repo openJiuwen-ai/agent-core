@@ -76,10 +76,10 @@ BASH_PARAMS: Dict[str, Dict[str, str]] = {
         ),
     },
     "workdir": {
-        "cn": "执行目录（相对或绝对路径），默认为工作区根目录；不能越出工作区沙箱",
+        "cn": "执行目录（相对或绝对路径）。省略时使用当前执行目录，不能越出工作区沙箱。",
         "en": (
-            "Working directory (relative or absolute path), defaults to "
-            "workspace root; cannot escape workspace sandbox"
+            "Working directory (relative or absolute path). If omitted, uses the current "
+            "working directory. Cannot escape the workspace sandbox."
         ),
     },
     "max_output_chars": {
