@@ -199,7 +199,7 @@ def test_shared_context_max_resolver_uses_config_model_mapping_and_default():
     defaulted._context_window_tokens = None
     defaulted._model_name = None
     defaulted._model_context_window_tokens = None
-    assert resolve_context_max(defaulted) == 200000
+    assert resolve_context_max(defaulted) == 512000
 
 
 def test_ratio_token_threshold_rounds_down_and_stays_positive():

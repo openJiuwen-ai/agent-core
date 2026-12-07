@@ -18,7 +18,7 @@ from openjiuwen.core.foundation.llm import AssistantMessage, BaseMessage, ToolMe
 
 CONTEXT_MESSAGE_ID_KEY = "context_message_id"
 CONTEXT_USAGE_STALE_KEY = "context_usage_stale"
-DEFAULT_CONTEXT_MAX_TOKENS = 200000
+DEFAULT_CONTEXT_MAX_TOKENS = 512000
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 OPENROUTER_MODEL_CACHE_TTL_SECONDS = 3600
 _OPENROUTER_MODEL_CONTEXT_WINDOW_TOKENS: Dict[str, int] = {}
@@ -414,7 +414,7 @@ class ContextUtils:
         2. Look up ``model_name`` in ``model_context_window_tokens`` dict.
         3. Look up ``model_name`` in the built-in ``MODEL_DEFAULT_CONTEXT_WINDOW_TOKENS`` dict.
         4. Look up ``model_name`` in cached OpenRouter metadata.
-        5. Return ``DEFAULT_CONTEXT_MAX_TOKENS`` (200000).
+        5. Return ``DEFAULT_CONTEXT_MAX_TOKENS`` (512000).
         """
         if isinstance(fallback_context_window_tokens, int) and fallback_context_window_tokens > 0:
             return fallback_context_window_tokens
