@@ -10,6 +10,7 @@ for persistent storage, supporting any KV store implementation (shelve, database
 
 import base64
 from abc import ABC, abstractmethod
+from collections import defaultdict
 from pathlib import Path
 from typing import (
     Any,
@@ -33,14 +34,20 @@ from openjiuwen.core.foundation.store import (
 )
 from openjiuwen.core.foundation.store.kv import ShelveStore
 from openjiuwen.core.graph.pregel import TASK_STATUS_INTERRUPT
+from openjiuwen.core.graph.pregel.base import (
+    BarrierMessage,
+    Message,
+    TriggerMessage,
+)
 from openjiuwen.core.graph.store import (
     create_serializer,
     GraphState,
+    JsonSerializer,
+    PickleSerializer,
     Serializer,
     Store,
 )
 from openjiuwen.core.graph.store.base import PendingNode
-from openjiuwen.core.graph.store.serde import JsonSerializer
 from openjiuwen.core.session.checkpointer import (
     build_key,
     build_key_with_namespace,
@@ -70,6 +77,15 @@ def _resolve_serializer(serializer: str | Serializer = "pickle") -> Serializer:
     raise ValueError(f"Unsupported serializer configuration: {type(serializer).__name__}")
 
 
+def _serializer_for_dump_type(configured: Serializer, dump_type_str: str) -> Serializer:
+    """Dispatch deserialization by persisted dump_type for smooth pickle/json migration."""
+    if dump_type_str == "json":
+        return configured if isinstance(configured, JsonSerializer) else JsonSerializer()
+    if dump_type_str == "pickle":
+        return configured if isinstance(configured, PickleSerializer) else PickleSerializer()
+    return configured
+
+
 def _encode_blob_for_store(dump_type_str: str, blob: Any) -> str | bytes:
     """Encode a serialized blob for KV storage; keep JSON payloads as plain UTF-8 text."""
     if dump_type_str == "json" and isinstance(blob, (bytes, bytearray)):
@@ -82,10 +98,113 @@ def _decode_blob_bytes(dump_type_str: str, blob: Any) -> bytes:
     if isinstance(blob, (bytes, bytearray)):
         return bytes(blob)
     if isinstance(blob, str):
-        if dump_type_str == "json":
-            return blob.encode("utf-8")
-        return base64.b64decode(blob)
+        if dump_type_str == "pickle":
+            return base64.b64decode(blob)
+        return blob.encode("utf-8")
     return blob
+
+
+_MESSAGE_TYPE_MAP: dict[str, type[Message]] = {
+    "Message": Message,
+    "TriggerMessage": TriggerMessage,
+    "BarrierMessage": BarrierMessage,
+}
+
+
+def _encode_pregel_message(msg: Any) -> Any:
+    """Encode a Pregel Message instance into a JSON-compatible dictionary."""
+    if isinstance(msg, Message):
+        return {
+            "__msg_type__": type(msg).__name__,
+            "sender": msg.sender,
+            "target": msg.target,
+            "payload": msg.payload,
+        }
+    return msg
+
+
+def _decode_pregel_message(item: Any) -> Any:
+    """Restore a Pregel Message subclass from its encoded dictionary."""
+    if isinstance(item, dict) and "__msg_type__" in item:
+        cls = _MESSAGE_TYPE_MAP.get(item["__msg_type__"], Message)
+        return cls(
+            sender=item["sender"],
+            target=item["target"],
+            payload=item.get("payload"),
+        )
+    return item
+
+
+def _encode_pending_node(node: PendingNode) -> dict[str, Any]:
+    """Encode a PendingNode dataclass (including exception metadata) for JSON storage."""
+    if node.exception is None:
+        encoded_exceptions = None
+    else:
+        encoded_exceptions = [
+            {"type": type(exc).__name__, "message": str(exc)}
+            if isinstance(exc, BaseException)
+            else exc
+            for exc in node.exception
+        ]
+    return {
+        "node_name": node.node_name,
+        "status": node.status,
+        "exception": encoded_exceptions,
+    }
+
+
+def _decode_pending_node(raw: dict[str, Any]) -> PendingNode:
+    """Restore a PendingNode dataclass (including exception metadata) from a dictionary."""
+    raw_exc = raw.get("exception")
+    if raw_exc is None:
+        decoded_exceptions = None
+    else:
+        decoded_exceptions = [
+            RuntimeError(f"{item['type']}: {item['message']}")
+            if isinstance(item, dict) and "type" in item and "message" in item
+            else item
+            for item in raw_exc
+        ]
+    return PendingNode(
+        node_name=raw["node_name"],
+        status=raw["status"],
+        exception=decoded_exceptions,
+    )
+
+
+def _encode_graph_state_dict(graph_state: GraphState) -> dict[str, Any]:
+    """Convert GraphState into a structured JSON-compatible dictionary."""
+    return {
+        "ns": graph_state.ns,
+        "step": graph_state.step,
+        "channel_values": graph_state.channel_values,
+        "pending_buffer": [_encode_pregel_message(m) for m in (graph_state.pending_buffer or [])],
+        "pending_node": {
+            k: _encode_pending_node(v)
+            for k, v in (graph_state.pending_node or {}).items()
+        },
+        "node_version": dict(graph_state.node_version or {}),
+    }
+
+
+def _decode_graph_state_dict(loaded: dict[str, Any]) -> GraphState:
+    """Reconstruct GraphState (with defaultdict(int) node_version and Message objects)."""
+    pending_node = {
+        k: _decode_pending_node(v) if isinstance(v, dict) else v
+        for k, v in (loaded.get("pending_node") or {}).items()
+    }
+    pending_buffer = [
+        _decode_pregel_message(m) for m in (loaded.get("pending_buffer") or [])
+    ]
+    node_version: dict[str, int] = defaultdict(int, loaded.get("node_version") or {})
+    return GraphState(
+        ns=loaded["ns"],
+        step=loaded["step"],
+        channel_values=loaded.get("channel_values") or {},
+        pending_buffer=pending_buffer,
+        pending_node=pending_node,
+        node_version=node_version,
+    )
 
 
 class BaseStorage(Storage, ABC):
@@ -125,7 +244,8 @@ class BaseStorage(Storage, ABC):
         dump_type_str = self._decode_dump_type(dump_type)
         try:
             blob_bytes = _decode_blob_bytes(dump_type_str, blob)
-            return self._serde.loads_typed((dump_type_str, blob_bytes))
+            serde = _serializer_for_dump_type(self._serde, dump_type_str)
+            return serde.loads_typed((dump_type_str, blob_bytes))
         except Exception as e:
             session_logger.error(
                 "Failed to deserialize state",
@@ -611,20 +731,9 @@ class GraphStore(Store):
 
     def _serialize_graph_state(self, graph_state: GraphState) -> Optional[Tuple[str, bytes]]:
         """Serialize graph state and return (dump_type, blob) tuple."""
-        if isinstance(self._serde, JsonSerializer):
-            payload = {
-                "ns": graph_state.ns,
-                "step": graph_state.step,
-                "channel_values": graph_state.channel_values,
-                "pending_buffer": graph_state.pending_buffer,
-                "pending_node": {
-                    k: {"node_name": v.node_name, "status": v.status}
-                    for k, v in (graph_state.pending_node or {}).items()
-                },
-                "node_version": graph_state.node_version,
-            }
-            return self._serde.dumps_typed(payload)
-        return self._serde.dumps_typed(graph_state)
+        if isinstance(self._serde, PickleSerializer):
+            return self._serde.dumps_typed(graph_state)
+        return self._serde.dumps_typed(_encode_graph_state_dict(graph_state))
 
     def _decode_dump_type(self, dump_type: Any) -> str:
         """Decode dump_type from bytes to string if needed."""
@@ -639,22 +748,14 @@ class GraphStore(Store):
         dump_type_str = self._decode_dump_type(dump_type)
         try:
             blob_bytes = _decode_blob_bytes(dump_type_str, blob)
-            loaded = self._serde.loads_typed((dump_type_str, blob_bytes))
+            serde = _serializer_for_dump_type(self._serde, dump_type_str)
+            loaded = serde.loads_typed((dump_type_str, blob_bytes))
             if loaded is None:
                 return None
-            if isinstance(self._serde, JsonSerializer) and isinstance(loaded, dict):
-                pending_node = {
-                    k: PendingNode(node_name=v["node_name"], status=v["status"])
-                    for k, v in (loaded.get("pending_node") or {}).items()
-                }
-                return GraphState(
-                    ns=loaded["ns"],
-                    step=loaded["step"],
-                    channel_values=loaded.get("channel_values") or {},
-                    pending_buffer=loaded.get("pending_buffer") or [],
-                    pending_node=pending_node,
-                    node_version=loaded.get("node_version") or {},
-                )
+            if isinstance(loaded, GraphState):
+                return loaded
+            if isinstance(loaded, dict):
+                return _decode_graph_state_dict(loaded)
             return loaded
         except Exception as e:
             session_logger.error(

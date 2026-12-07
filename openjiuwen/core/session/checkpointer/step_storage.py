@@ -13,12 +13,18 @@ that baseline, never against whatever happens to be on disk, so a writer
 process can keep appending without re-reading its own records, and a failed
 write leaves the baseline untouched for the next round to cover.
 """
+import base64
+import json
 from dataclasses import asdict, dataclass
 from typing import Any, Literal, Union
 
 from openjiuwen.core.common.logging import LogEventType, session_logger
-from openjiuwen.core.graph.store import Serializer, create_serializer
-from openjiuwen.core.graph.store.serde import JsonSerializer
+from openjiuwen.core.graph.store import (
+    JsonSerializer,
+    PickleSerializer,
+    Serializer,
+    create_serializer,
+)
 from openjiuwen.core.session.checkpointer.base import build_key_with_namespace, safe_agent_id
 from openjiuwen.core.session.checkpointer.step_delta import (
     RangeDelta,
@@ -39,6 +45,10 @@ SESSION_NAMESPACE_AGENT_STEP = "agent-step"
 SEQ_WIDTH = 20
 
 StepStatus = Literal["active", "resume_pending", "interrupted", "idle"]
+
+
+class _StepSerializerMismatchError(ValueError):
+    """Raised when a step record belongs to an incompatible custom serializer."""
 
 
 @dataclass(frozen=True)
@@ -178,6 +188,17 @@ class AgentStepStorage:
         for index, key in enumerate(exact):
             try:
                 records.append((self._seq_of(key, prefix), self._deserialize(raw[key])))
+            except _StepSerializerMismatchError as exc:
+                session_logger.error(
+                    "Agent step record serializer mismatch on %s; keeping records intact",
+                    key,
+                    event_type=LogEventType.CHECKPOINT_ERROR,
+                    session_id=sid,
+                    agent_id=aid,
+                    error_message=str(exc),
+                    metadata={"storage_type": "persistence"},
+                )
+                raise
             except Exception as exc:
                 doomed = exact[index:]
                 await self._kv_store.batch_delete(doomed)
@@ -417,17 +438,73 @@ class AgentStepStorage:
         )
 
     def _serialize(self, record: StepRecord) -> str | bytes:
-        if isinstance(self._serde, JsonSerializer):
-            _, blob = self._serde.dumps_typed(self._encode_record_json(record))
-            return blob.decode("utf-8")
-        _, blob = self._serde.dumps_typed(record)
-        return blob
+        if isinstance(self._serde, PickleSerializer):
+            _, blob = self._serde.dumps_typed(record)
+            return blob
+        dump_type, blob = self._serde.dumps_typed(self._encode_record_json(record))
+        dump_type_str = dump_type.decode("utf-8") if isinstance(dump_type, bytes) else str(dump_type)
+        if dump_type_str == "json":
+            return blob.decode("utf-8") if isinstance(blob, (bytes, bytearray)) else str(blob)
+        if isinstance(blob, str):
+            envelope = {
+                "__step_dump_type__": dump_type_str,
+                "__step_encoding__": "str",
+                "__step_payload__": blob,
+            }
+        else:
+            envelope = {
+                "__step_dump_type__": dump_type_str,
+                "__step_encoding__": "b64",
+                "__step_payload__": base64.b64encode(bytes(blob)).decode("ascii"),
+            }
+        return json.dumps(envelope, ensure_ascii=False)
 
     def _deserialize(self, blob: Any) -> StepRecord:
-        if isinstance(self._serde, JsonSerializer):
-            raw = blob.encode("utf-8") if isinstance(blob, str) else blob
-            data = self._serde.loads_typed(("json", raw))
+        if isinstance(blob, str):
+            raw_text = blob
+            raw_bytes = blob.encode("utf-8")
+            is_json_candidate = True
+        elif isinstance(blob, (bytes, bytearray)):
+            raw_bytes = bytes(blob)
+            is_json_candidate = raw_bytes.lstrip().startswith(b"{")
+            raw_text = raw_bytes.decode("utf-8") if is_json_candidate else ""
+        else:
+            raise ValueError(f"Unsupported step record blob type: {type(blob).__name__}")
+
+        if is_json_candidate:
+            parsed = json.loads(raw_text)
+            if not isinstance(parsed, dict):
+                raise ValueError("Invalid JSON step record payload")
+            if "__step_dump_type__" in parsed and "__step_payload__" in parsed:
+                dump_type_str = str(parsed["__step_dump_type__"])
+                enc = parsed.get("__step_encoding__", "b64")
+                payload_val = parsed["__step_payload__"]
+                payload_bytes = (
+                    payload_val.encode("utf-8")
+                    if enc == "str"
+                    else base64.b64decode(payload_val)
+                )
+                if dump_type_str == "json":
+                    loaded = JsonSerializer().loads_typed(("json", payload_bytes))
+                elif dump_type_str == "pickle":
+                    loaded = PickleSerializer().loads_typed(("pickle", payload_bytes))
+                else:
+                    loaded = self._serde.loads_typed((dump_type_str, payload_bytes))
+                if loaded is None:
+                    raise _StepSerializerMismatchError(
+                        f"Configured serializer cannot decode step record dump_type={dump_type_str!r}"
+                    )
+                if isinstance(loaded, StepRecord):
+                    return loaded
+                if isinstance(loaded, dict):
+                    return self._decode_record_json(loaded)
+                raise ValueError("Invalid custom step record payload")
+            data = JsonSerializer().loads_typed(("json", raw_bytes))
             if not isinstance(data, dict):
                 raise ValueError("Invalid JSON step record payload")
             return self._decode_record_json(data)
-        return self._serde.loads_typed(("pickle", blob))
+
+        record = PickleSerializer().loads_typed(("pickle", raw_bytes))
+        if not isinstance(record, StepRecord):
+            raise ValueError("Invalid pickle step record payload")
+        return record

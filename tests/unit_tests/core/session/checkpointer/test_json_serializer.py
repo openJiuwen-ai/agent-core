@@ -1,6 +1,7 @@
 # -*- coding: UTF-8 -*-
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+from collections import defaultdict
 import json
 import sqlite3
 from unittest.mock import Mock
@@ -9,6 +10,7 @@ import pytest
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, UserMessage
+from openjiuwen.core.graph.pregel.base import BarrierMessage, Message, TriggerMessage
 from openjiuwen.core.graph.store import (
     GraphState,
     JsonSerializer,
@@ -97,7 +99,7 @@ async def test_agent_and_team_storage_json_roundtrip():
 
 
 @pytest.mark.asyncio
-async def test_workflow_and_graph_store_json_roundtrip():
+async def test_workflow_and_graph_store_json_roundtrip_with_real_messages_and_defaultdict():
     kv_store = MockKVStore()
     wf_storage = WorkflowStorage(kv_store, serializer="json")
     parent = AgentSession(session_id="s-json-wf", config=Config())
@@ -114,15 +116,25 @@ async def test_workflow_and_graph_store_json_roundtrip():
     assert recovered_wf.state().get("step") == "review"
     assert recovered_wf.state().get("items") == [10, 20]
 
-    # GraphStore with GraphState + PendingNode
+    # GraphStore with real Pregel Message subclasses, PendingNode.exception, and defaultdict(int)
     graph_store = GraphStore(kv_store, serializer="json")
     gstate = GraphState(
         ns="wf-json",
         step=4,
         channel_values={"answer": "已完成", "score": 99},
-        pending_buffer=[{"node": "n2", "payload": "ok"}],
-        pending_node={"n2": PendingNode(node_name="n2", status="interrupted")},
-        node_version={"n1": 1, "n2": 2},
+        pending_buffer=[
+            TriggerMessage(sender="n1", target="n2", payload={"k": "v"}),
+            BarrierMessage(sender="n2", target="n3", payload=42),
+            Message(sender="n3", target="n4", payload="plain"),
+        ],
+        pending_node={
+            "n2": PendingNode(
+                node_name="n2",
+                status="interrupted",
+                exception=[ValueError("awaiting confirmation")],
+            )
+        },
+        node_version=defaultdict(int, {"n1": 1, "n2": 2}),
     )
     await graph_store.save("s-json-wf", "wf-json", gstate)
 
@@ -131,11 +143,34 @@ async def test_workflow_and_graph_store_json_roundtrip():
     assert loaded.ns == "wf-json"
     assert loaded.step == 4
     assert loaded.channel_values == {"answer": "已完成", "score": 99}
-    assert loaded.pending_buffer == [{"node": "n2", "payload": "ok"}]
+
+    # Verify real Message subclasses survive JSON round-trip with .sender/.target/.payload
+    assert len(loaded.pending_buffer) == 3
+    assert isinstance(loaded.pending_buffer[0], TriggerMessage)
+    assert loaded.pending_buffer[0].sender == "n1"
+    assert loaded.pending_buffer[0].target == "n2"
+    assert loaded.pending_buffer[0].payload == {"k": "v"}
+    assert isinstance(loaded.pending_buffer[1], BarrierMessage)
+    assert loaded.pending_buffer[1].target == "n3"
+    assert loaded.pending_buffer[1].payload == 42
+    assert type(loaded.pending_buffer[2]) is Message
+    assert loaded.pending_buffer[2].target == "n4"
+
+    # Verify PendingNode preserves exception metadata
     assert isinstance(loaded.pending_node["n2"], PendingNode)
     assert loaded.pending_node["n2"].node_name == "n2"
     assert loaded.pending_node["n2"].status == "interrupted"
-    assert loaded.node_version == {"n1": 1, "n2": 2}
+    assert loaded.pending_node["n2"].exception is not None
+    assert len(loaded.pending_node["n2"].exception) == 1
+    assert isinstance(loaded.pending_node["n2"].exception[0], Exception)
+    assert "awaiting confirmation" in str(loaded.pending_node["n2"].exception[0])
+
+    # Verify node_version restores defaultdict(int) so PregelLoop increment on unseen nodes works
+    assert isinstance(loaded.node_version, defaultdict)
+    assert loaded.node_version["n1"] == 1
+    assert loaded.node_version["n2"] == 2
+    loaded.node_version["unseen_node_n3"] += 1
+    assert loaded.node_version["unseen_node_n3"] == 1
 
     await graph_store.delete("s-json-wf", "wf-json")
     assert await graph_store.get("s-json-wf", "wf-json") is None
@@ -220,6 +255,60 @@ async def test_agent_step_storage_json_replay_across_restart():
 
 
 @pytest.mark.asyncio
+async def test_smooth_migration_between_pickle_and_json_without_data_loss():
+    kv_store = MockKVStore()
+
+    # 1. Write legacy pickle checkpoints across Agent, Graph, and Step storage
+    cp_pickle = PersistenceCheckpointer(kv_store, serializer="pickle")
+    s1 = AgentSession(session_id="sess-mig", config=Config())
+    s1.agent_id = Mock(return_value="agent-mig")
+    s1.state().update({"legacy_key": "from_pickle", "count": 7})
+    await cp_pickle.post_agent_execute(s1)
+    await cp_pickle.save_agent_step(s1, iteration=1, query="old-query")
+
+    gs = GraphState(
+        ns="wf-mig",
+        step=2,
+        channel_values={"x": 1},
+        pending_buffer=[TriggerMessage(sender="a", target="b", payload="go")],
+        pending_node={"b": PendingNode(node_name="b", status="running")},
+        node_version=defaultdict(int, {"a": 1}),
+    )
+    await cp_pickle.graph_store().save("sess-mig", "wf-mig", gs)
+    keys_before = set(kv_store._store.keys())
+
+    # 2. Switch runtime to serializer="json" and recover legacy pickle data cleanly
+    cp_json = PersistenceCheckpointer(kv_store, serializer="json")
+    s1_recovered = AgentSession(session_id="sess-mig", config=Config())
+    s1_recovered.agent_id = Mock(return_value="agent-mig")
+    await cp_json.pre_agent_execute(s1_recovered, inputs=None)
+    assert s1_recovered.state().get("legacy_key") == "from_pickle"
+    assert s1_recovered.state().get("count") == 7
+    # Legacy step records must NOT be deleted on migration
+    assert keys_before.issubset(set(kv_store._store.keys()))
+    resume = cp_json.peek_agent_step_resume(s1_recovered)
+    assert resume is not None and resume.query == "old-query"
+
+    gs_recovered = await cp_json.graph_store().get("sess-mig", "wf-mig")
+    assert gs_recovered is not None
+    assert isinstance(gs_recovered.pending_buffer[0], TriggerMessage)
+    assert gs_recovered.pending_buffer[0].target == "b"
+
+    # 3. Write new JSON state, then roll back to serializer="pickle" and confirm readability
+    s1_recovered.state().update({"migrated_key": "now_json"})
+    await cp_json.save_agent_step(s1_recovered, iteration=2, query="json-query")
+    await cp_json._agent_storage.save(s1_recovered)
+
+    cp_rollback = PersistenceCheckpointer(kv_store, serializer="pickle")
+    s1_rollback = AgentSession(session_id="sess-mig", config=Config())
+    s1_rollback.agent_id = Mock(return_value="agent-mig")
+    await cp_rollback.pre_agent_execute(s1_rollback, inputs=None)
+    assert s1_rollback.state().get("migrated_key") == "now_json"
+    rollback_resume = cp_rollback.peek_agent_step_resume(s1_rollback)
+    assert rollback_resume is not None and rollback_resume.query == "json-query"
+
+
+@pytest.mark.asyncio
 async def test_sqlite_provider_json_is_plain_readable_and_default_stays_pickle(tmp_path):
     provider = PersistenceCheckpointerProvider()
 
@@ -298,17 +387,49 @@ class _TaggingJsonSerializer(Serializer):
 
 
 @pytest.mark.asyncio
-async def test_custom_serializer_instance_injection():
+async def test_custom_serializer_instance_injection_across_agent_graph_and_step_stores():
     kv_store = MockKVStore()
     cp = PersistenceCheckpointer(kv_store, serializer=_TaggingJsonSerializer())
+
+    # 1. Agent state + step checkpoint with custom serializer
     session = AgentSession(session_id="sess-custom", config=Config())
     session.agent_id = Mock(return_value="agent-custom")
     session.state().update({"tag": "custom-ok"})
-
     await cp.post_agent_execute(session)
     assert "custom-json" in kv_store._store.values()
 
+    await cp.save_agent_step(session, iteration=1, query="custom-q")
+
+    cp_reader = PersistenceCheckpointer(kv_store, serializer=_TaggingJsonSerializer())
     restored = AgentSession(session_id="sess-custom", config=Config())
     restored.agent_id = Mock(return_value="agent-custom")
-    await cp.pre_agent_execute(restored, inputs=None)
+    await cp_reader.pre_agent_execute(restored, inputs=None)
     assert restored.state().get("tag") == "custom-ok"
+    resume = cp_reader.peek_agent_step_resume(restored)
+    assert resume is not None and resume.query == "custom-q"
+
+    # 2. GraphStore with custom serializer + real TriggerMessage
+    gstate = GraphState(
+        ns="wf-custom",
+        step=1,
+        channel_values={"ok": True},
+        pending_buffer=[TriggerMessage(sender="s", target="t", payload=123)],
+        pending_node={"t": PendingNode(node_name="t", status="waiting")},
+        node_version=defaultdict(int, {"s": 1}),
+    )
+    await cp.graph_store().save("sess-custom", "wf-custom", gstate)
+    loaded_g = await cp_reader.graph_store().get("sess-custom", "wf-custom")
+    assert loaded_g is not None
+    assert isinstance(loaded_g.pending_buffer[0], TriggerMessage)
+    assert loaded_g.pending_buffer[0].target == "t"
+    loaded_g.node_version["new_node"] += 1
+    assert loaded_g.node_version["new_node"] == 1
+
+    # 3. Incompatible serializer must raise instead of deleting custom step records
+    step_keys_before = {k for k in kv_store._store if ":agent-step:" in k}
+    incompatible_step_reader = AgentStepStorage(kv_store, serializer="json")
+    s_bad = AgentSession(session_id="sess-custom", config=Config())
+    s_bad.agent_id = Mock(return_value="agent-custom")
+    with pytest.raises(ValueError, match="dump_type='custom-json'"):
+        await incompatible_step_reader.recover(s_bad)
+    assert step_keys_before.issubset(set(kv_store._store.keys()))
