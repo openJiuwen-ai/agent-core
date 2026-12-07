@@ -250,10 +250,7 @@ _DEFAULT_DIRECT_TOOL_NAMES = frozenset(
         "subagent_close",
         "subagent_resume",
         "ask_user",
-        "todo_create",
-        "todo_list",
-        "todo_get",
-        "todo_modify",
+        "todo_write",
         "skill_tool",
         "memory_search",
         "memory_get",
@@ -700,7 +697,10 @@ class DeepAgent(BaseAgent):
                 deferred_event_tool_card_ids=deferred_event_tool_card_ids,
             )
 
-        if config.system_prompt is not None and self._react_agent is not None:
+        if (
+            self._react_agent is not None
+            and (config.system_prompt is not None or config.system_prompt_sections is not None)
+        ):
             self._hot_reload_system_prompt(config)
 
         self._queue_pending_rails(config)
@@ -976,13 +976,8 @@ class DeepAgent(BaseAgent):
             self._ensure_builtin_tool_resource(card, config)
         self.ability_manager.reorder_tools(list(new_by_name))
 
-    def _hot_reload_system_prompt(self, config: DeepAgentConfig) -> None:
-        """Rebuild the SystemPromptBuilder and update both agents during hot-reconfigure.
-
-        The same builder object must be referenced by both DeepAgent.system_prompt_builder
-        and react_agent.system_prompt_builder so that rails mutating the builder before
-        model calls see a consistent view.
-        """
+    def _build_system_prompt(self, config: DeepAgentConfig) -> SystemPromptBuilder:
+        """Register the configured base prompt in a fresh builder."""
         language = resolve_language(config.language)
         mode = resolve_mode(config.prompt_mode)
         self.prompt_attachment_manager.language = language
@@ -990,7 +985,16 @@ class DeepAgent(BaseAgent):
         prompt_builder = SystemPromptBuilder(language=language, mode=mode)
         if priority_registry is not None:
             prompt_builder.set_priority_registry(priority_registry)
-        if config.system_prompt:
+        if config.system_prompt_sections is not None:
+            for section in config.system_prompt_sections:
+                prompt_builder.add_section(PromptSection(
+                    name=section.name,
+                    content=section.content,
+                    priority=section.priority,
+                    category=section.category,
+                    carrier=section.carrier,
+                ))
+        elif config.system_prompt:
             prompt_builder.add_section(PromptSection(
                 name=SectionName.IDENTITY,
                 content={"cn": config.system_prompt, "en": config.system_prompt},
@@ -998,6 +1002,12 @@ class DeepAgent(BaseAgent):
             ))
         else:
             prompt_builder.add_section(build_identity_section(language))
+        return prompt_builder
+
+    def _hot_reload_system_prompt(self, config: DeepAgentConfig) -> None:
+        """Rebuild the prompt shared by DeepAgent, ReActAgent and their rails."""
+        prompt_builder = self._build_system_prompt(config)
+        language = prompt_builder.language
         new_react_config = self._react_agent.config.model_copy()
         new_react_config.prompt_template = [
             {"role": "system", "content": _render_identity_prompt(prompt_builder, language)}
@@ -1614,21 +1624,11 @@ class DeepAgent(BaseAgent):
 
         react_config.parallel_tool_calls = cfg.parallel_tool_calls
 
-        language = resolve_language(cfg.language)
-        mode = resolve_mode(cfg.prompt_mode)
-        self.prompt_attachment_manager.language = language
-        prompt_builder = SystemPromptBuilder(language=language, mode=mode)
-        if cfg.system_prompt:
-            # Wrap the provided prompt as the identity section so all
-            # rails can consistently operate on prompt_builder.
-            prompt_builder.add_section(PromptSection(
-                name=SectionName.IDENTITY,
-                content={"cn": cfg.system_prompt, "en": cfg.system_prompt},
-                priority=10,
-            ))
-        else:
-            prompt_builder.add_section(build_identity_section(language))
-        prompt = prompt_builder.build()
+        prompt_builder = self._build_system_prompt(cfg)
+        prompt = (
+            _render_identity_prompt(prompt_builder, prompt_builder.language)
+            if cfg.system_prompt_sections is not None else prompt_builder.build()
+        )
         react_config.prompt_template = [{"role": "system", "content": prompt}]
 
         if cfg.model is not None:
@@ -4323,8 +4323,13 @@ class DeepAgent(BaseAgent):
             return
 
         try:
-            tasks = await scheduler.task_manager.get_task(
-                task_filter=TaskFilter(session_id=session_id)
+            # Filter statuses in TaskManager and use lightweight views to avoid
+            # deep-copying the full session task history on every disconnect.
+            views = await scheduler.task_manager.list_task_views(
+                task_filter=TaskFilter(
+                    session_id=session_id,
+                    statuses=[TaskStatus.SUBMITTED, TaskStatus.WORKING],
+                )
             )
         except Exception as e:
             logger.warning(
@@ -4334,19 +4339,15 @@ class DeepAgent(BaseAgent):
             )
             return
 
-        cancellable = {
-            TaskStatus.SUBMITTED,
-            TaskStatus.WORKING,
-        }
-        for task in tasks:
-            if task.task_type != DEEP_TASK_TYPE or task.status not in cancellable:
+        for view in views:
+            if view.task_type != DEEP_TASK_TYPE:
                 continue
             try:
-                await scheduler.cancel_task(task.task_id)
+                await scheduler.cancel_task(view.task_id)
             except Exception as e:
                 logger.warning(
                     "Failed to cancel deep task %s during stream cancel: %s",
-                    task.task_id,
+                    view.task_id,
                     e,
                     exc_info=True,
                 )

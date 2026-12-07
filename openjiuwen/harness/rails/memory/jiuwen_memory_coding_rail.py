@@ -15,6 +15,7 @@ from openjiuwen.core.foundation.tool.function.function import LocalFunction
 from openjiuwen.core.memory.external.provider import MemoryProvider
 from openjiuwen.core.single_agent.prompts.builder import PromptSection
 from openjiuwen.harness.prompts.prompt_attachment_manager import PromptAttachmentKind
+from openjiuwen.harness.prompts.sections import SectionName
 from openjiuwen.harness.rails.base import DeepAgentRail
 from openjiuwen.harness.rails.memory.jiuwen_memory_rail import JiuwenMemoryRail
 from openjiuwen.harness.rails.memory.memory_turn import MemoryTurnBuffer
@@ -44,6 +45,7 @@ class JiuwenMemoryCodingRail(DeepAgentRail):
     PREFETCH_TIMEOUT = 6.0
     SYNC_TIMEOUT = 130.0
     _structured_turns = False
+    _unified_memory_prompt = False
 
     def __init__(
         self, provider: MemoryProvider, *, user_id: str = "__default__",
@@ -58,7 +60,7 @@ class JiuwenMemoryCodingRail(DeepAgentRail):
         self._initialized = False
         self._closed = False
         self._source = f"{_SOURCE}.{id(self):x}"
-        self._static_section = f"{_STATIC_SECTION}.{id(self):x}"
+        self._static_section = SectionName.MEMORY if self._unified_memory_prompt else f"{_STATIC_SECTION}.{id(self):x}"
         self._context_section = f"{_CONTEXT_SECTION}.{id(self):x}"
         self._init_lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
@@ -85,17 +87,22 @@ class JiuwenMemoryCodingRail(DeepAgentRail):
             return
         try:
             self._register_tools(owner)
-            builder = getattr(agent, "system_prompt_builder", None)
-            if builder is not None:
-                language = getattr(builder, "language", "cn")
-                builder.add_section(PromptSection(
-                    name=self._static_section,
-                    content={language: self._provider.system_prompt_block()},
-                    priority=55, category="memory",
-                ))
+            self._sync_memory_prompt(agent)
         except Exception as exc:
             logger.warning("[JiuwenMemoryCodingRail] registration failed: %s", type(exc).__name__)
             self.uninit(agent)
+
+    def _sync_memory_prompt(self, agent: Any) -> None:
+        builder = getattr(agent, "system_prompt_builder", None)
+        if builder is None:
+            return
+        language = getattr(builder, "language", "cn")
+        builder.add_section(PromptSection(
+            name=self._static_section,
+            content={language: self._provider.system_prompt_block()},
+            priority=50 if self._unified_memory_prompt else 55,
+            category="memory",
+        ))
 
     def _register_tools(self, owner: _Owner) -> None:
         for schema in self._provider.get_tool_schemas():
@@ -156,6 +163,10 @@ class JiuwenMemoryCodingRail(DeepAgentRail):
         owner = self._owner(ctx)
         if owner is None or not self._initialized:
             return
+        if self._unified_memory_prompt:
+            builder = getattr(owner.agent, "system_prompt_builder", None)
+            if builder is not None and not builder.has_section(self._static_section):
+                self._sync_memory_prompt(owner.agent)
         if owner.context is None:
             query = JiuwenMemoryRail.resolve_user_text_for_memory(ctx)
             try:

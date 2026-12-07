@@ -22,6 +22,7 @@
 3. 用 `create_task` / `send_message` 派活。
 
 {{spawn_expert_fork}}
+{{spawn_expert_fork_member_source}}
 
 - 专家团的 `leader` 不能作为队友拉起。
 - 本团队由某个专家团组建时，`group` 写该团即可基于团内成员再拉同类型实例：新成员与团里预定义的同名成员完全同源，不重新读取磁盘上的包。

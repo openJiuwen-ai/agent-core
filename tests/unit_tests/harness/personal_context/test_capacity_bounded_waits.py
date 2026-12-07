@@ -233,6 +233,49 @@ def test_commit_child_uses_manifest_lock_instead_of_manifest_parent(tmp_path, mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_kind", ["task", "callback"])
+async def test_cancelled_update_wait_releases_priority_lock(tmp_path, cancel_kind):
+    (tmp_path / "state").mkdir()
+    cancelled = False
+
+    async def publish():
+        async with usage.context_update_lock(tmp_path, cancelled=lambda: cancelled):
+            pytest.fail("the occupied update lock must not be acquired")
+
+    with FileLock(tmp_path / "state/context_update.lock", timeout=0):
+        task = asyncio.create_task(publish())
+        await _until(lambda: commit_worker._publication_waiting(tmp_path / "state"))
+        if cancel_kind == "task":
+            task.cancel()
+        else:
+            cancelled = True
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        with FileLock(tmp_path / "state/context_priority.lock", timeout=0):
+            pass
+    async with usage.context_update_lock(tmp_path):
+        pass
+
+
+def test_commit_child_uses_manifest_lock_instead_of_manifest_parent(tmp_path, monkeypatch):
+    root, plan_path, plan = _plan(tmp_path)
+    unrelated = tmp_path / "elsewhere/deep"
+    unrelated.mkdir(parents=True)
+    moved_plan = unrelated / plan_path.name
+    plan_path.replace(moved_plan)
+
+    def unexpected_launch(*_args, **_kwargs):
+        pytest.fail("publication intent must prevent launching an optional writer")
+
+    monkeypatch.setattr(capacity.subprocess, "Popen", unexpected_launch)
+    with FileLock(tmp_path / "state/context_priority.lock", timeout=0):
+        result = capacity._commit_candidate(moved_plan, deadline=time.monotonic() + 2, cancelled=lambda: False)
+    assert result["status"] != "succeeded"
+    assert (root / "old.md").exists()
+    assert "[Old]" in (root / "description.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("event", ["finish", "retain"])
 async def test_busy_pipeline_update_lock_reports_domain_error_and_queue_recovers(tmp_path, event):
     queue = asyncio.Queue()

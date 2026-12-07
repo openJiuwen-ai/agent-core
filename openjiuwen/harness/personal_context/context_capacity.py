@@ -499,6 +499,22 @@ def _remove_retired_links(markdown: str, relative: str, removed: set[str]) -> st
     return rewrite_markdown_prose(markdown, partial(_MARKDOWN_LINK.sub, remove_link))
 
 
+def _remove_retired_links(markdown: str, relative: str, removed: set[str]) -> str:
+    def remove_link(match):
+        split = _split_markdown_destination(match.group(1))
+        if split is None:
+            return match.group(0)
+        parsed = urlsplit(split[0])
+        if parsed.scheme or parsed.netloc:
+            return match.group(0)
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(relative), unquote(parsed.path)))
+        if target not in removed:
+            return match.group(0)
+        return match.group(0)[1:].partition("](")[0]
+
+    return rewrite_markdown_prose(markdown, partial(_MARKDOWN_LINK.sub, remove_link))
+
+
 def _prepare_capacity_candidate(
     root: Path, candidate: Path, removed: set[str], sizes: dict[str, int],
 ) -> tuple[dict[str, int], set[str]]:

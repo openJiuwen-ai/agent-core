@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -300,6 +301,123 @@ def test_runtime_probe_cards_uses_code_executor_and_parses_json() -> None:
     assert "id" not in result["cards"][0]
     assert "selector_hint" not in result["cards"][0]
     assert result["audit"]["raw_size_bytes"] > 0
+
+
+def test_build_card_probe_js_counts_cards_outside_viewport() -> None:
+    js = build_card_probe_js(max_cards=10, viewport_only=True)
+
+    assert "const outsideViewport = {above: 0, below: 0};" in js
+    assert "if (rect.bottom < 0) outsideViewport.above += 1;" in js
+    assert "else if (rect.top > window.innerHeight) outsideViewport.below += 1;" in js
+    assert "outside_viewport: viewportOnly && outsideViewportKnown ? outsideViewport : null," in js
+    assert "outsideViewportCount > 0 || !outsideViewportKnown," in js
+
+
+@pytest.fixture
+def results_page():
+    """Run the generated card script on a results page in a real DOM (1200x701 window)."""
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as driver:
+        try:
+            browser = driver.chromium.launch(headless=True, executable_path=os.getenv("BROWSER_TEST_CHROMIUM_PATH"))
+        except playwright.Error as exc:
+            pytest.skip(f"Optional local Chromium is unavailable: {exc}")
+        page = browser.new_page(viewport={"width": 1200, "height": 701})
+
+        def probe(body: str, *, banner: int = 100, scroll: int = 0, js: str | None = None) -> dict:
+            page.set_content(
+                "<style>body{margin:0}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:40px 16px}"
+                ".grid>div{height:417px}</style>"
+                f"<header style='height:{banner}px'><h1>Search results</h1></header><main>{body}</main>"
+            )
+            page.evaluate("y => window.scrollTo(0, y)", scroll)
+            return page.evaluate(
+                "async code => await eval('(' + code + ')')({evaluate: (fn, arg) => fn(arg)})",
+                js or build_card_probe_js(max_cards=12, viewport_only=True),
+            )
+
+        try:
+            yield probe
+        finally:
+            browser.close()
+
+
+def _result_cards(count: int, class_name: str = "product-item") -> str:
+    return "".join(
+        f'<div class="{class_name.format(i=i)}"><a href="/product-{i}.html">Cotton Tee {i}</a>'
+        f'<span class="price">${10 + i}.00</span><button type="button">Add to Cart</button></div>'
+        for i in range(1, count + 1)
+    )
+
+
+_PROMO_BOXES = '<div style="height:417px">Free shipping on orders over $50. Sign up for 10% off.</div>' * 3
+_ABOVE_4_BELOW_11 = {"above": 4, "below": 11}
+
+
+def _unique_class_cards(count: int) -> str:
+    return _result_cards(count, "p-{i}")
+
+
+@pytest.mark.parametrize(
+    "body, banner, scroll, expected, truncated",
+    [
+        # Issue 2470: one row of 4 in the window, 11 cards below.
+        (f'<div class="grid">{_result_cards(15)}</div>', 520, 0, {"above": 0, "below": 11}, True),
+        # No card in the window must not read as a page without results.
+        (f'<div class="grid">{_result_cards(15)}</div>', 1500, 0, {"above": 0, "below": 15}, True),
+        (f'<div class="grid" style="row-gap:800px">{_result_cards(15)}</div>', 100, 560, _ABOVE_4_BELOW_11, True),
+        ("<p>No results found for your search.</p>", 100, 0, {"above": 0, "below": 0}, False),
+        # Boxes of card size that are not cards, in a list whose cards share no class.
+        (f'<div class="grid">{_unique_class_cards(15)}{_PROMO_BOXES}</div>', 520, 0, {"above": 0, "below": 11}, True),
+        (f'<div class="grid">{_unique_class_cards(4)}{_PROMO_BOXES}</div>', 300, 0, {"above": 0, "below": 0}, False),
+    ],
+    ids=["issue-page", "tall-banner", "between-rows", "no-results", "promo-boxes", "only-promo-boxes-below"],
+)
+def test_actual_card_script_counts_cards_outside_viewport(results_page, body, banner, scroll, expected, truncated):
+    result = results_page(body, banner=banner, scroll=scroll)
+
+    assert result["ok"] is True
+    assert result["outside_viewport"] == expected
+    assert result["truncated"] is truncated
+
+
+def test_actual_card_script_reports_unknown_coverage_when_the_count_fails(results_page):
+    js = build_card_probe_js(max_cards=12, viewport_only=True)
+    marker = "windowFilter = false;"
+    assert js.count(marker) == 1
+    broken = js.replace(marker, marker + " throw new Error('scan failed');")
+
+    result = results_page(f'<div class="grid">{_result_cards(15)}</div>', banner=1500, js=broken)
+
+    assert result["ok"] is True
+    assert result["returned"] == 0
+    assert result["outside_viewport"] is None
+    assert result["truncated"] is True
+
+
+@pytest.mark.parametrize(
+    "viewport_only, expected",
+    [(True, {"above": 0, "below": 11}), (False, None)],
+)
+def test_runtime_probe_cards_reports_cards_outside_viewport(viewport_only, expected) -> None:
+    runtime = _make_runtime()
+    runtime.ensure_runtime_ready = AsyncMock()
+    runtime._code_executor = AsyncMock(
+        return_value={
+            "ok": True,
+            "url": "https://shop.example/search?q=tee",
+            "cards": [{"id": "card_1", "title": "Cotton Tee 1", "price": "$11.00"}],
+            "observed_count": 1,
+            "truncated": True,
+            "outside_viewport": {"above": 0, "below": 11},
+        }
+    )
+
+    result = _run(runtime.probe_cards(viewport_only=viewport_only))
+
+    assert result["read_scope"]["viewport_only"] is viewport_only
+    assert result["outside_viewport"] == expected
+    assert result["truncated"] is True
 
 
 def test_runtime_probe_cards_handles_missing_code_executor() -> None:

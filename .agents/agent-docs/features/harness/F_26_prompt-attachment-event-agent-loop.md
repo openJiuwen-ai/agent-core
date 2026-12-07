@@ -86,3 +86,101 @@ attachment 内容计算；返回 `None` 只省略该片段。
 
 跨进程冷恢复不能自动携带 live EventBus；宿主需要在恢复时重新构造并注入。未注入时按
 设计回退为无扩展路径。
+
+
+## 2026-11-30 提示词与 Todo 消费链归并记录
+
+以下内容由 MengHan18 续写，归并原 `F_20261124_1130_prompt-source-consolidation` 的实施与验证记录，保留原决策与历史测试事实；原记录不再单独建档。该整理复用本文件的 Harness 提示词与运行时附件消费入口，减少独立文档及索引差异。
+
+## Harness 提示词精简与待办接口统一
+
+### 背景
+
+减少系统规则、工具说明和动态 Agent 目录中的重复内容，并统一待办管理接口，降低模型理解和调用多套工具的负担。
+
+### 实施与取舍
+
+- 在原 section 和 ToolMetadataProvider 中直接维护简明英文，由共享消费者统一使用；保留用途、权限边界、上下文恢复及协作职责。
+- 动态 Agent 目录按实际配置生成，保留类型用途、自定义说明和浏览器能力限制；不重复展开内置子工具清单。
+- 合并四个 Todo 工具为 todo_write，配合框架提供的 todo_snapshot 读取当前状态；既有任务循环、模型选择、验证和活动展示同步迁移。
+- 不维护第二套 brief 文案、文本指纹替换或冻结工具名单，避免源规则更新后出现两套描述不一致。
+
+共享英文说明也会影响 Work 等消费者和 BM25 索引文本。保留 edit_file 空 old_string 的适用限制，以及共享 bash 的安全替代、hooks 和签名约束，避免短文案改变工具含义。
+
+### 接口与兼容
+
+Todo 是接口变更：旧工具类及工厂导出被移除，下游宿主需要配套迁移。完整写入、revision 冲突、持久化及快照契约见 [S_05 工具契约](../../specs/harness/S_05_tools-contract.md)。提示词装配和语言边界见 [S_06 提示词与本地化](../../specs/harness/S_06_prompts-and-l10n.md)。
+
+其余说明精简不改变工具执行接口或权限机制。正式集成先合入 core，再更新宿主的官方依赖版本。
+
+### 验证与边界
+
+2026-11-28 合并上游后的候选，在 Python 3.11 下执行 todo_write、todo、TaskPlanningRail 和 prompt contracts 定向测试，72 项通过。本次文档整理未修改业务代码或测试，也未重跑这些用例。
+
+定向测试不代表全仓、Linux 或 benchmark 已通过；共享说明的语义召回和真实任务质量仍需评估。历史抓包数字及多轮测试过程不作为当前接口契约维护。
+
+#### 2026-11-30 流水线回归修复
+
+流水线报告一处源码行超过 120 字符，以及四个单测失败。本次恢复现有文案契约，保留其余精简内容：
+
+- 工作空间读取适配器通过固定的中英文 `file_path` 句子，将基础卡片的绝对路径说明替换为当前权限下的路径说明。精简改写导致替换未命中，模型可见说明与实际约束矛盾。恢复基础描述中的替换锚点，不改路径校验、权限逻辑和基础卡片复制行为。
+- 英文 Safety 恢复明确禁止虚构工具结果、文件内容、执行状态和已完成操作的表述。
+- 网页抓取说明恢复 HTTP 状态与内容状态不同，以及验证码、认证限制和空壳页面不能作为证据的完整关键句。
+- 超长字符串拆成相邻字面量，保留拼接后的空格、分段读取与定向复核规则。
+
+Windows Python 3.11 下，修复前复现相同四项失败；修复后完整运行 `test_workspace_read_tools.py`、`test_security_rail.py`、`tools/web/test_web_retrieval_quality.py` 和 `prompts/test_prompt_contracts.py`，共 **92 项通过**，未修改或放宽既有断言。主开发环境缺少 `opentelemetry.exporter`，因此使用包含该依赖的已有验证环境，`PYTHONPATH` 指向目标分支的独立 worktree。按仓库要求未运行格式化或静态检查工具；Linux 全量结果待 PR 流水线验证。
+
+后续调整基础读取说明时，需要同时验证工作空间适配器，避免只改文字却使路径说明转换失效。本次不重构该适配器。
+
+#### 2026-11-30 全新会话首次 Todo 写入覆盖
+
+在既有 `tests/unit_tests/harness/tools/test_todo_write.py` 增加 `test_todo_write_first_write_creates_missing_session_directory`，分别覆盖 workspace 已存在和不存在两种情况。工具构造后、首次 invoke 前显式确认 session 目录及 todo.json 不存在，并确认只读 load_snapshot 不创建目录；调用后检查实际落盘内容、revision 和重新读取的完整快照。
+
+当前依赖要求 `filelock>=3.25.0,<4`，其锁实现会在创建锁文件前创建父目录。保留 TodoWriteTool 的既有锁和原子替换流程，不为该静态走读意见新增生产代码。
+
+在 Windows Python 3.11 下，以最低支持的 FileLock 3.25.0 和验证环境的 3.29.0 分别执行完整 `test_todo_write.py`，两组均为15项通过（含上述两种首次写入场景）。本轮未执行 Linux 测试或静态检查；该提交保留此前全部生产代码，仅增加显式回归覆盖及本段验证记录。
+
+### 2026-11-30 恢复 SysOperation Todo 存储边界
+
+- `tools/todo.py` 通过传入的 `SysOperation.fs()` 读写实际后端；显式省略 operation 的直接构造保持本地默认。沙箱路径按 POSIX 词法拼接，不在宿主执行 resolve，不把未知/不支持的后端切换成本地存储。
+- 首次发布使用 `create_if_absent`，更新使用 `expected_content_sha256`。版本检查和发布由存储后端原子执行；冲突返回最新快照，任务循环按 ID 在最新列表上合并状态并有限重试，保留并发新增条目。
+- `TaskPlanningRail` 传递当前运行的 SysOperation；已注册 Todo 工具只有使用同一 FS 后端时才复用，避免沙箱会话误用本地实例。
+- 本地 `core/sys_operation/local/fs_operation.py` 的条件写在现有跨进程写锁内先写临时文件，再原子发布；首次创建通过排他硬链接发布，更新通过 replace 发布。普通非条件写语义不变，失败不留下半个 Todo 文件或破坏旧版本。
+- 远端必须真实支持并声明 `supports_conditional_write`，不支持时在工具构造阶段明确拒绝。不用普通写覆盖模拟 CAS，也不用宿主机文件锁代替沙箱并发保证。
+
+沙箱回归使用真实 SysOperation 与 Sandbox FS 适配器，加上隔离的内存网关测试替身，不等同于真实容器验收；本地回归使用真实文件系统和故障注入。覆盖首次写入、更新、并发冲突、重读、权限拒绝、状态合并、任务循环同步与快照发布。
+
+Windows Python 3.11 / FileLock 3.29.0 下，Todo、TaskPlanningRail、TodoItem、工具渲染及提示词契约5个文件共101项通过；本地FS普通/条件写3项通过。补充目标写权限检查后，Todo与条件写的32项定向测试再次通过。沙箱用例使用真实 SysOperation/SandboxFsOperation 与网关替身，覆盖注册、首次写入、更新、重读、冲突、任务循环状态同步及附件快照；未执行真实沙箱服务、Linux全量或benchmark。
+
+
+### 2026-11-30 CI strict 异步 fixture 修复
+
+CI UT 报告中 `test_todo_write.py` 有21项初始化错误，首个根因是异步 autouse 清理 fixture 使用了 `pytest.fixture`，在 strict 模式下未被 pytest-asyncio 接管；后续 runner/finalizer 断言为该初始化错误的连带表现。此前本地强制 auto 模式使该问题未暴露。
+
+在原测试文件显式导入 pytest_asyncio，并使用 `pytest_asyncio.fixture(autouse=True)` 注册异步清理。保留全部测试断言、业务实现与存储保证，不改变仓库或 CI 的异步模式配置。
+
+本地 Windows Python 3.11：修复前 strict 模式单例复现与 CI 相同的初始化错误；修复后保留仓库 conftest，以 strict 模式执行整个 Todo 测试文件，29项通过。该结论限定为 UT fixture 修复；当前静态检查任务日志仅给出 no pass 和结果页链接，未包含具体规则/行号，不能据此声称静态检查或全量流水线已通过。
+
+
+### 2026-11-30 CI 多行生成器与取消清理测试时序修复
+
+- `harness/tools/todo.py` 的缺失文件判断由多行 `any(...)` 生成器改为普通循环，处理 G.EXP.04；保留四种缺失文件标记、首次写入行为和其它读失败的异常语义。
+- 最新 CI 报告剩余一个失败：Symphony 的 `test_interruption_waits_for_model_cleanup_before_return[deadline]` 在等待模型启动时超时，尚未执行清理断言。该测试在修复前与 upstream/develop 对应文件内容一致，不是本次提示词或 Todo 改造新增的测试。
+- 原用例给整个构建 50 毫秒预算，同时要求模型一定启动。通过测试插件在 prepare 阶段增加 150 毫秒启动延迟，可复现相同的等待模型启动超时，证明原用例存在时序竞争；该复现不代表已测得 CI 的实际启动延迟。
+- 在既有 `test_injected_model_build.py` 中，仅对该用例的构建时钟使用隔离替身，确认模型已进入后再让总预算到期。仍执行真实的构建超时检查、模型取消及清理流程；保留清理完成、单次调用和不发布索引的断言，增加取消/超时原因断言与失败后的任务收尾。不修改共享 time 模块、asyncio 时钟或 Symphony 业务代码，也不通过跳过测试或放宽业务超时规避问题。
+- Windows Python 3.11、pytest strict 模式下，相同 150 毫秒延迟注入后两个参数用例均通过。原用例在同一注入条件下失败；插件及日志保存在仓库外 runtime 目录，不进入 PR。随后保留仓库 conftest、使用 strict 模式执行整个 Todo 与该 Symphony 测试文件，70项通过（Todo 29项、Symphony 41项）。
+
+公开接口、配置、默认值、产物协议均无变化，无需改 Symphony README 或配置导出。此次检视的需人工确认项：无；Linux 全量 UT 与静态扫描仍以新提交的 CI 结果为准。
+
+
+### 2026-11-30 团队自主认领提示词补齐 Todo 接口迁移
+
+`agent_teams/prompts/cn/dispatch_autonomous_teammate.md` 和对应英文模板仍指导成员调用已移除的 todo_create/todo_modify。这是 Todo 接口合并后的消费者遗漏，不是本轮静态表达式或 Symphony 测试修复引入。现将两种语言统一为 todo_write：整表提交 todos、保留其它条目及原 ID、首次建表省略 revision、更新使用最新 todo_snapshot 或写入结果中的 revision；冲突时基于返回列表合并变更并使用返回版本重试。个人待办与团队看板仍分别完成，团队任务继续通过 claim_task(status=completed) 关闭，不更改团队派发、完成交接或运行时存储逻辑。
+
+在已有工具描述测试中增加双语回归，走真实 build_team_dispatch_section → 模板加载 → section.render 入口，检查不再出现四个旧工具名，并检查整表、版本、冲突和看板完成规则。修改前两个语言用例均失败，证明回归能捕获该遗漏。规则沿用 S_05_tools-contract.md 的已有 Todo 契约，不新增 API 或改变配置，无需重定义团队派发契约。
+
+为保持 PR 不超过50个变更文件，将本 PR 新增的 test_todo_write.py 中全部测试、辅助类和 fixture 合并到已有 test_todo.py；将新增的 test_prompt_contracts.py 中全部测试合并到已有 test_tool_descriptions.py。原测试函数体与参数化通过 AST 对照确认一致；原 level0 标记改为逐函数标注，Todo 清理 fixture 通过逐测试 usefixtures 限定作用范围，避免影响目标文件原有的 TodoItem 测试。只归并文件，不减少用例或断言。上文历史测试文件路径仍保留当时验证记录；当前验证入口以这里的新路径为准。
+
+Windows Python 3.11、pytest strict 模式且保留仓库 conftest：完整执行 test_todo.py、test_tool_descriptions.py、test_completion_handoff_wording.py 与 test_task_planning_rail.py，共127项通过。测试包含原有 Todo 沙箱读写/状态同步及提示词契约回归。未运行真实容器或 Linux 全量，远端流水线结果需另行确认。
+
+此项不等于全部历史 API 文档及系统测试已经迁移；其余遗留不在本轮第三条提示词修复的完成范围内。

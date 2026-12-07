@@ -19,7 +19,7 @@ author_email: yangzequ1@huawei.com
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/rails/` |
 | 最近一次修订日期 | 2026-12-03 |
-| 关联 feature | `F_01_ask-user-otel-events.md`、`F_02_genai-semconv-tool-spans.md`、`F_21_cua-desktop-subagent.md`、`F_22_cli-jiuwen-memory-rail-mount-and-switch.md` |
+| 关联 feature | `F_01_ask-user-otel-events.md`、`F_02_genai-semconv-tool-spans.md`、`F_21_cua-desktop-subagent.md`、`F_22_cli-jiuwen-memory-rail-mount-and-switch.md`、`F_20261124_1707_checkpoint-step-resume-develop.md` |
 
 ## 范围 / 边界
 
@@ -182,16 +182,30 @@ author_email: yangzequ1@huawei.com
     标准属性。采集时已失效的序列使用既有缺失占位。查找与容量契约见
     [S_14](../agent_teams/S_14_monitor-and-observability.md) 不变量 19。
 
-17. **团队 Skill 演进按角色挂载**。团队 Leader 使用 `TeamSkillEvolutionRail`，保留团队自检，
+17. **TaskPlanningRail 的 step 快照与滚回只在续跑边界生效**。`after_react_iteration` 在每轮
+    完整迭代后读取 `{workspace}/{session_id}/todo.json`，把整张列表的原文写入 session 状态
+    `__step_todo_snapshot__`（`{"exists", "content"}`，缺失时内容为空串），随 step 增量落盘；
+    `before_invoke` 仅在 `peek_agent_step_resume()` 非空时把文件滚回该快照。快照仅在 agent 配置`context_engine_config.enable_iteration_checkpoint` 开启时发生（默认开启）；显式关闭时 rail 不做文件读写。快照记录时文件不存在
+    则不写文件（fs 无删除接口），由重跑那一轮的 `todo_create` 整表覆盖。读取失败、后端无法判定
+    存在性时只记日志，不写状态、不阻断主链路。契约与 step 落盘的其余部分见
+    [S_02](../../core_runtime/S_02_session-step-checkpoints.md)。
+
+18. **团队 Skill 演进按角色挂载**。团队 Leader 使用 `TeamSkillEvolutionRail`，保留团队自检，
     在显式演进中按 Skill 的原类型准备、调用专用评审并提交。团队成员使用
     `TeamMemberSkillEvolutionRail`，提供经验查询和被动演进。收到误派的显式请求时，
     成员提示要求通过 `send_message` 在当轮向 Leader 回报目标和意图。
-18. **团队成员演进轨迹在分发时隔离**。有活动 Team 根 span 时，
+19. **团队成员演进轨迹在分发时隔离**。有活动 Team 根 span 时，
     `TeamMemberSkillEvolutionRail` 按 trace ID 和成员名订阅，同一匹配条件限制 span 和转换错误。
     处理器优先读取 `agentteam.member.name`，缺失时读取 `gen_ai.agent.name`。
     独立 Agent 订阅和 Team 全轨迹订阅仍按各自的原有路由工作。
 
 ## 接口契约
+
+### 渐进式工具拒绝结果
+
+`ProgressiveToolRail` 拒绝未知工具或未经发现包装链调用的 deferred 工具时，必须跳过执行，
+将 `tool_result` 设为 `{"error": <reason>, "success": false}`。`tool_msg` 保留同一拒绝原因及
+原调用 ID，供模型纠正下一步调用。收到正常工具消息不代表工具执行成功；宿主应将此结果投影为失败。
 
 ```python
 # rails/__init__.py 公开导出（__all__ 节选）

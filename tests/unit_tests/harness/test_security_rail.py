@@ -86,12 +86,12 @@ def _make_agent(builder=None):
     return MagicMock(system_prompt_builder=builder)
 
 
-def test_safety_prompt_includes_non_fabrication_rule() -> None:
+def test_safety_prompt_honors_scoped_authorization_and_denial() -> None:
     cn = build_safety_section("cn").render("cn")
     en = build_safety_section("en").render("en")
 
-    assert "不虚构工具结果、文件内容、执行状态或已经完成的操作" in cn
-    assert "Do not fabricate tool results, file contents, execution status" in en
+    assert "权限拒绝后调整方案" in cn
+    assert "Confirm actions outside the granted scope" in en
 
 
 def test_init_sets_system_prompt_builder_reference() -> None:
@@ -132,8 +132,8 @@ async def test_before_model_call_injects_safety_section() -> None:
 
     section = builder.get_section(SectionName.SAFETY)
     assert section is not None
-    assert "# Safety" in section.render("en")
-    assert "# Safety" in builder.build()
+    assert "# Privacy and Authorization" in section.render("en")
+    assert "# Privacy and Authorization" in builder.build()
 
 
 @pytest.mark.asyncio
@@ -196,4 +196,4 @@ async def test_before_model_call_uses_updated_builder_language() -> None:
 
     section = builder.get_section(SectionName.SAFETY)
     assert section is not None
-    assert "# Safety" in section.render("en")
+    assert "# Privacy and Authorization" in section.render("en")

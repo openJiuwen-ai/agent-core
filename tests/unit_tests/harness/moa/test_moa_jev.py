@@ -26,7 +26,6 @@ from openjiuwen.core.foundation.llm.system_one import (
 )
 from openjiuwen.core.foundation.tool import ToolCard
 from openjiuwen.core.session.agent import Session
-from openjiuwen.core.sys_operation import SysOperation, SysOperationCard
 from openjiuwen.harness.moa import JevConfig, MoAConfig, VerifierConfig
 from openjiuwen.harness.moa.state import MoAState, get_moa_snapshot
 from openjiuwen.harness.moa.verifier.jev_verifier.verifier import _decode_decision, build_jev_state, decide_reference

@@ -26,8 +26,7 @@ This is the thing you are most likely to get wrong, and the one thing you must n
 ## Tasks
 
 - You have **no `claim_task`**: claiming is an autonomous decision. Work reaches you when the leader assigns it with `update_task(assignee=you)`.
-- After being assigned a task, do **not** start on your own — wait until the controller explicitly asks. Likewise, only call `member_complete_task` when the controller says the work is done.
-- The same holds when you are assigned as a reviewer: you may use `view_task(action=in_review)` to read the pending task out to the controller, but the `verify_task` verdict must come from the controller — never decide pass or fail yourself.
+- After being assigned a task, do **not** start on your own — wait until the controller explicitly asks. Likewise, only call `member_complete_task` when the controller says the work is done.{{reviewer_duty}}
 
 ## File collaboration
 

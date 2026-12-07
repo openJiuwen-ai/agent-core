@@ -141,9 +141,11 @@ class TeamBackend:
         current_model_provider: str | None = None,
         dispatch_mode: str = "autonomous",
         enable_task_verification: bool = False,
+        enable_message_delivery_modes: bool = False,
         enable_member_messaging: bool = False,
         max_subtask_depth: int = 0,
         enable_fork: bool = False,
+        leader_forkable: bool = True,
         enable_member_goal: bool = False,
         evolution_enabled: bool = True,
         member_workspace_prefix: bool = True,
@@ -228,6 +230,10 @@ class TeamBackend:
                 Unlike ``enable_hitt``, there is no ``build_team`` override:
                 fork is an execution-time optimization, not a team-shape
                 decision the leader gets to make per instance.
+            leader_forkable: Whether the leader holds a local conversation
+                a fork can inherit. False for a leader on a third-party
+                harness (``LeaderSpec.cli_agent``): forks then have to name
+                a native teammate as their ``fork_source``.
             external_cli_agents: Static launch configs for external CLI
                 agents (``TeamAgentSpec.external_cli_agents``). The
                 non-empty set of declared ``cli_agent`` names is the
@@ -337,6 +343,7 @@ class TeamBackend:
         self._enable_task_verification: bool = enable_task_verification
         # Peer messaging under scheduled dispatch (F_126): static spec gate,
         # read by the tool factory and the prompt builders.
+        self.enable_message_delivery_modes = enable_message_delivery_modes
         self._enable_member_messaging: bool = enable_member_messaging
         # Member subtasks under scheduled dispatch (F_128): static spec gate
         # and depth ceiling in one value.
@@ -450,6 +457,7 @@ class TeamBackend:
         # and whether the spawn tools expose fork properties at all,
         # so everything below stays dormant when fork is off.
         self._enable_fork: bool = enable_fork
+        self._leader_forkable: bool = leader_forkable
         # Capability gate for the per-member goal switch on ``spawn_teammate``.
         self._enable_member_goal: bool = enable_member_goal
         self._pending_forks: dict[str, dict] = {}  # member_name → {fork, since, source}
@@ -550,6 +558,30 @@ class TeamBackend:
         """
         return self._enable_member_goal
 
+    def leader_forkable(self) -> bool:
+        """Whether the leader's own conversation can be a fork source.
+
+        False for a leader on a third-party harness: it has no local
+        conversation to snapshot, so a fork must name a native teammate.
+        """
+        return self._leader_forkable
+
+    def fork_source_error(self, fork_source: str | None) -> str | None:
+        """Return why *fork_source* cannot be forked from, or None when it can.
+
+        Only a leader without a local conversation narrows the sources:
+        an omitted source defaults to the leader, so it is rejected too.
+        """
+        if self._leader_forkable:
+            return None
+        source = str(fork_source or "").strip()
+        if source and source != self.leader_member_name:
+            return None
+        return (
+            "fork_source must name a native in-process teammate: the leader runs on a "
+            "third-party harness and has no local conversation to inherit"
+        )
+
     def set_expert_fork_capture(self, capture: Callable[[str], "ForkContext"]) -> None:
         """Wire the in-process leader's member context capture callback."""
         self._expert_fork_capture = capture
@@ -563,6 +595,9 @@ class TeamBackend:
         capture = self._expert_fork_capture
         if not self.fork_enabled() or capture is None:
             raise ValueError("Expert fork requires enable_fork=True and in-process member spawning")
+        err = self.fork_source_error(source)
+        if err:
+            raise ValueError(err)
         return capture(source)
 
     def member_messaging_enabled(self) -> bool:
@@ -1653,6 +1688,11 @@ class TeamBackend:
 
         # Publish shutdown event (for cross-process notification to member)
         await self._publish_member_shutdown(member_name, force, target_status)
+        # Ownership of active tasks is intentionally left alone: a subsequent
+        # leader reassign from a departed owner takes the directed-pending
+        # path (pending + new assignee) so the replacement is not raced by the
+        # claimable pool. Bare reset into the pool remains an explicit
+        # leader/cancel_member choice when there is no designated replacement.
         team_logger.info(f"Shutdown request sent to member {member_name}")
         return MemberOpResult.success()
 

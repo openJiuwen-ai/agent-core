@@ -79,6 +79,12 @@ from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.runner.callback import trigger
 from openjiuwen.core.runner.callback.events import LLMCallEvents
 from openjiuwen.core.foundation.llm.utils.provider_error import format_provider_exception
+from openjiuwen.core.foundation.llm.utils.request_sanitizer import (
+    EMPTY_MESSAGE_TEXT,
+    EMPTY_MODEL_RESULT_TEXT,
+    EMPTY_TOOL_RESULT_TEXT,
+    sanitize_message_content,
+)
 
 if TYPE_CHECKING:
     import anthropic
@@ -165,7 +171,10 @@ def _sanitize_replay_block(block: Any) -> Optional[dict]:
             return None
         return {"type": "redacted_thinking", "data": opaque_data}
     if block_type == "text":
-        result = {"type": "text", "text": str(data.get("text") or "")}
+        text = data.get("text")
+        if text is None or (isinstance(text, str) and not text.strip()):
+            return None
+        result = {"type": "text", "text": str(text)}
         if data.get("citations") is not None:
             result["citations"] = copy.deepcopy(data["citations"])
         return result
@@ -474,8 +483,7 @@ def _convert_message_schemas(
             result_content = msg.get("content", "")
             result_blocks = _content_to_blocks(result_content)
             if not result_blocks:
-                # Anthropic requires non-empty content for tool_result; pad.
-                result_blocks = [{"type": "text", "text": ""}]
+                result_blocks = [{"type": "text", "text": EMPTY_TOOL_RESULT_TEXT}]
             pending_tool_results.append({
                 "type": "tool_result",
                 "tool_use_id": tool_call_id,
@@ -507,14 +515,14 @@ def _convert_message_schemas(
                     "input": args_obj,
                 })
             if not blocks:
-                blocks = [{"type": "text", "text": ""}]
+                blocks = [{"type": "text", "text": EMPTY_MODEL_RESULT_TEXT}]
             out.append({"role": "assistant", "content": blocks})
             continue
 
         # user role (or anything else we don't recognize -> treat as user)
         blocks = _content_to_blocks(msg.get("content", ""))
         if not blocks:
-            blocks = [{"type": "text", "text": ""}]
+            blocks = [{"type": "text", "text": EMPTY_MESSAGE_TEXT}]
         out.append({"role": "user", "content": blocks})
 
     _flush_tool_results()
@@ -1008,7 +1016,7 @@ class AnthropicModelClient(BaseModelClient):
         # caching. The explicit messages breakpoint above anchors on the last
         # stable message instead (see _apply_messages_cache_breakpoint).
 
-        return params
+        return sanitize_message_content(params, anthropic=True)
 
     def supports_reference_streaming(self) -> bool:
         """Support reference-native streaming independently of model-name aliases."""

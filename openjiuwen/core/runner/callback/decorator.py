@@ -24,7 +24,7 @@ transformation for both regular functions and generators.
 
 import inspect
 from contextlib import aclosing
-from functools import lru_cache, wraps
+from functools import lru_cache, partial, wraps
 from typing import (
     Any,
     AsyncIterator,
@@ -80,16 +80,40 @@ class WrapHandler(Protocol):
         ...
 
 
+def _signature_cache_key(func: Callable[..., Any]) -> tuple[Callable[..., Any], bool]:
+    """Return ``(instance-free key, drop_first_param)`` for a callable.
+
+    The key must not retain the instance: a bound method maps to its ``__func__``
+    and a callable instance to ``type(func).__call__``, so the cache never pins
+    the owner (see the regression test for this). Callables that publish their
+    own signature -- ``functools.partial`` (reduced parameters) and objects with
+    ``__signature__`` -- keep themselves as the key and are never sliced, because
+    ``type(func).__call__`` would report the generic ``(*args, **kwargs)``.
+    """
+    bound_self = getattr(func, "__self__", None)
+    underlying = getattr(func, "__func__", None)
+    if underlying is not None and bound_self is not None:
+        return underlying, True
+    if not inspect.isfunction(func) and not inspect.isbuiltin(func) and not inspect.isclass(func):
+        if isinstance(func, partial) or getattr(func, "__signature__", None) is not None:
+            return func, False
+        call = getattr(type(func), "__call__", None)
+        if call is not None:
+            return call, True
+    return func, False
+
+
 @lru_cache(maxsize=4096)
-def _sig_param_info(
+def _sig_param_info_cached(
     func: Callable[..., Any],
 ) -> tuple[tuple[str, ...], bool, bool]:
     """Parse and cache a callable's signature facts.
 
     Called from per-invocation wrappers (_bind_args_no_duplicate,
     _remove_session_if_not_needed) that previously ran inspect.signature on
-    every call. The wrapped functions are created once at registration time
-    and reused, so caching by object identity hits ~100% of the time.
+    every call. The key is the instance-free callable (see
+    :func:`_signature_cache_key`), so repeated calls through different bound
+    instances of the same method share one entry.
 
     Returns:
         (param_names, has_var_keyword, has_session): param_names stops at the
@@ -117,6 +141,17 @@ def _sig_param_info(
         elif collect_names:
             param_names.append(name)
     return tuple(param_names), has_var_keyword, has_session
+
+
+def _sig_param_info(
+    func: Callable[..., Any],
+) -> tuple[tuple[str, ...], bool, bool]:
+    """Return ``(param_names, has_var_keyword, has_session)`` for *func*."""
+    key, drop_first = _signature_cache_key(func)
+    param_names, has_var_keyword, has_session = _sig_param_info_cached(key)
+    if drop_first and param_names:
+        param_names = param_names[1:]
+    return param_names, has_var_keyword, has_session
 
 
 def _bind_args_no_duplicate(

@@ -276,6 +276,107 @@ async def test_turn_lifecycle_projection_is_disabled_by_default() -> None:
     assert await _drain(adapter) == []
 
 
+def _text(output_id: str, content: str, operation: OutputOperation = OutputOperation.DELTA) -> OutputEvent:
+    return OutputEvent(output_id=output_id, kind=OutputKind.TEXT, content=content, operation=operation)
+
+
+def _finished(final_output: str | None) -> TurnLifecycleEvent:
+    return TurnLifecycleEvent(
+        kind=TurnEventKind.FINISHED,
+        result=TurnResult(status=TurnStatus.COMPLETED, final_output=final_output),
+    )
+
+
+@pytest.mark.asyncio
+async def test_turn_answer_is_the_reply_segment_after_the_last_tool_call() -> None:
+    """A turn whose reply spans messages (a steer answered in its own cycle) answers with all of it."""
+    harness = _FakeHarness()
+    adapter = HarnessIOAdapter(harness, emit_turn_answer=True)
+    await adapter.start(_context())
+    await harness.emit(TurnLifecycleEvent(kind=TurnEventKind.STARTED))
+    await harness.emit(_text("m1", "Reading."))
+    await harness.emit(
+        ItemLifecycleEvent(kind=ItemEventKind.STARTED, item_type="tool", data={"name": "shell", "arguments": {}}),
+        item_id="call-1",
+    )
+    await harness.emit(
+        ItemLifecycleEvent(kind=ItemEventKind.COMPLETED, item_type="tool", data={"tool_name": "shell", "result": "ok"}),
+        item_id="call-1",
+    )
+    await harness.emit(_text("m2", "First reply. "))
+    await harness.emit(_text("m2", "First reply. ", OutputOperation.FINAL))
+    await harness.emit(_text("m3", "Second reply."))
+    await harness.emit(_finished("Second reply."))
+    await adapter.stop()
+
+    chunks = await _drain(adapter)
+    assert chunks[-1].type == "answer"
+    assert chunks[-1].payload == {"output": "First reply. Second reply.", "result_type": "answer"}
+
+
+@pytest.mark.asyncio
+async def test_turn_answer_falls_back_to_the_final_output_when_nothing_streamed() -> None:
+    harness = _FakeHarness()
+    adapter = HarnessIOAdapter(harness, emit_turn_answer=True)
+    await adapter.start(_context())
+    await harness.emit(TurnLifecycleEvent(kind=TurnEventKind.STARTED))
+    await harness.emit(_finished("Done."))
+    await harness.emit(TurnLifecycleEvent(kind=TurnEventKind.STARTED))
+    await harness.emit(_finished(None))
+    await adapter.stop()
+
+    chunks = await _drain(adapter)
+    assert [(chunk.type, chunk.payload) for chunk in chunks] == [
+        ("answer", {"output": "Done.", "result_type": "answer"})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_turn_answer_does_not_repeat_text_streamed_before_a_trailing_tool_call() -> None:
+    """Text before a tool call, then nothing: the turn closes without restating that text.
+
+    Claude reports the last text it saw as ``final_output`` when the turn ended
+    on a tool call; the host already showed that text before the call.
+    """
+    harness = _FakeHarness()
+    adapter = HarnessIOAdapter(harness, emit_turn_answer=True)
+    await adapter.start(_context())
+    await harness.emit(TurnLifecycleEvent(kind=TurnEventKind.STARTED))
+    await harness.emit(_text("m1", "Let me check the repo."))
+    await harness.emit(
+        ItemLifecycleEvent(kind=ItemEventKind.STARTED, item_type="tool", data={"name": "shell", "arguments": {}}),
+        item_id="call-1",
+    )
+    await harness.emit(
+        ItemLifecycleEvent(kind=ItemEventKind.COMPLETED, item_type="tool", data={"tool_name": "shell", "result": "ok"}),
+        item_id="call-1",
+    )
+    await harness.emit(_finished("Let me check the repo."))
+    # The next turn starts afresh: with nothing streamed, final_output answers.
+    await harness.emit(TurnLifecycleEvent(kind=TurnEventKind.STARTED))
+    await harness.emit(_finished("Done."))
+    await adapter.stop()
+
+    answers = [chunk.payload for chunk in await _drain(adapter) if chunk.type == "answer"]
+    assert answers == [{"output": "Done.", "result_type": "answer"}]
+
+
+@pytest.mark.asyncio
+async def test_output_ids_reused_by_the_next_turn_still_reach_the_stream() -> None:
+    """Output ids are per turn: a FINAL-only reply of the next turn must not read as a stale snapshot."""
+    harness = _FakeHarness()
+    adapter = HarnessIOAdapter(harness)
+    await adapter.start(_context())
+    await harness.emit(TurnLifecycleEvent(kind=TurnEventKind.STARTED))
+    await harness.emit(_text("claude-output:1:0:answer", "hello"))
+    await harness.emit(TurnLifecycleEvent(kind=TurnEventKind.STARTED))
+    await harness.emit(_text("claude-output:1:0:answer", "world", OutputOperation.FINAL))
+    await adapter.stop()
+
+    chunks = await _drain(adapter)
+    assert [chunk.payload["content"] for chunk in chunks] == ["hello", "world"]
+
+
 @pytest.mark.asyncio
 async def test_turn_lifecycle_projection_preserves_output_order_and_ignores_pause_resume() -> None:
     harness = _FakeHarness()

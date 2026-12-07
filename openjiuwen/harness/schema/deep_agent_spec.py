@@ -36,6 +36,7 @@ from openjiuwen.core.sys_operation.config import (
 from openjiuwen.core.sys_operation.sys_operation import SysOperation, SysOperationCard
 from openjiuwen.harness.schema.build_context import (
     PARENT_SYS_OPERATION_EXTRAS_KEY,
+    SYSTEM_PROMPT_SECTIONS_EXTRAS_KEY,
     BuildContext,
     extension_bus as get_extension_bus,
 )
@@ -587,6 +588,9 @@ class DeepAgentSpec(BaseModel):
                 member_card_id=member_card_id,
             )
 
+        # These sections apply only to this agent, so keep them out of provider contexts.
+        system_prompt_sections = build_ctx.extras.pop(SYSTEM_PROMPT_SECTIONS_EXTRAS_KEY, None)
+
         # Always publish the parent model (maybe None when Spec has no model)
         # so core.subagent.* / progressive_tool factories can read extras.
         build_ctx.extras["_parent_model"] = llm_model
@@ -654,6 +658,7 @@ class DeepAgentSpec(BaseModel):
             event_subagent_configs=event_subagent_configs,
             extension_bus=get_extension_bus(build_ctx),
             system_prompt=self.system_prompt,
+            system_prompt_sections=system_prompt_sections,
             tools=resolved_tools,
             mcps=self.mcps,
             subagents=subagents,

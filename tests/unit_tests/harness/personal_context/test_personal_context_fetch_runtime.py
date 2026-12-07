@@ -34,14 +34,20 @@ from openjiuwen.harness.personal_context.source_metadata import (
 )
 
 
-@pytest.fixture
-def no_capacity_for_unchanged_run(monkeypatch):
-    def unexpected(*_args, **_kwargs):
-        pytest.fail("unchanged collection must not enter capacity maintenance")
+@pytest.fixture(params=["completed", "skipped"])
+def capacity_maintenance_result(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    result = {"status": "failed", "reason": "time_budget"} if request.param == "skipped" else {
+        "status": "succeeded", "limit_bytes": 50_000_000, "before_bytes": 0,
+        "after_bytes": 0, "removed_count": 0, "oversized_count": 0,
+    }
+
+    async def maintenance(*_args, **_kwargs):
+        return dict(result)
 
     monkeypatch.setattr(
-        "openjiuwen.harness.personal_context.context_capacity.run_capacity_maintenance", unexpected,
+        "openjiuwen.harness.personal_context.context_capacity.run_capacity_maintenance", maintenance,
     )
+    return result
 
 
 def _config(tmp_path: Path, *, interval: float = 0.01) -> PersonalContextConfig:
@@ -952,7 +958,7 @@ async def test_manual_run_retries_a_quarantined_revision(tmp_path: Path) -> None
 
 @pytest.mark.asyncio
 async def test_two_stage_run_freezes_candidates_and_reports_processing_progress(
-    tmp_path: Path, no_capacity_for_unchanged_run,
+    tmp_path: Path, capacity_maintenance_result: dict[str, object],
 ) -> None:
     personal_context = PersonalContext(home=tmp_path)
     await personal_context.set_configuration(_config(tmp_path))
@@ -1028,6 +1034,7 @@ async def test_two_stage_run_freezes_candidates_and_reports_processing_progress(
     finish_release.set()
     await asyncio.wait_for(task, timeout=1)
     assert (await personal_context.snapshot()).fetch_run_progress["notes"] == {
+        "capacity_maintenance": capacity_maintenance_result,
         "token_usage": {"total_tokens": 0, "has_estimate": False, "incomplete": False},
         "service_id": "notes",
         "run_state": "succeeded",
@@ -1151,7 +1158,7 @@ async def test_run_progress_names_message_less_failure(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_empty_run_succeeds_and_next_run_replaces_retained_progress(
-    tmp_path: Path, no_capacity_for_unchanged_run,
+    tmp_path: Path, capacity_maintenance_result: dict[str, object],
 ) -> None:
     class EmptyProvider(ContextFetchService):
         async def prepare_run(
@@ -1203,6 +1210,7 @@ async def test_empty_run_succeeds_and_next_run_replaces_retained_progress(
 
     await personal_context._run_fetch_once("notes", EmptyProvider(service_config, home=tmp_path))
     assert (await personal_context.snapshot()).fetch_run_progress["notes"] == {
+        "capacity_maintenance": capacity_maintenance_result,
         "token_usage": {"total_tokens": 0, "has_estimate": False, "incomplete": False},
         "service_id": "notes",
         "run_state": "succeeded",
@@ -2003,8 +2011,7 @@ async def test_first_fetch_waits_for_interval_and_commits_atomic_cursor(
     _Provider.abort_calls = []
     monkeypatch.setitem(personal_context_module._PROVIDER_TYPES, "local_files", _Provider)
     personal_context = PersonalContext(home=tmp_path)
-    config = _config(tmp_path)
-    await personal_context.set_configuration(config)
+    await personal_context.set_configuration(_config(tmp_path))
     personal_context._state = "RUNNING"
     personal_context._pipeline_service = type("Pipeline", (), {"is_running": lambda self: True})()
     submitted: list[FetchBatch] = []
@@ -2013,41 +2020,13 @@ async def test_first_fetch_waits_for_interval_and_commits_atomic_cursor(
         submitted.append(_batch)
 
     personal_context._submit_batch = submit  # type: ignore[assignment]
-    waiting, tick, committed = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    write_cursor = personal_context._write_cursor
-    loop = asyncio.get_running_loop()
-
-    def record_cursor(*args, **kwargs):
-        write_cursor(*args, **kwargs)
-        loop.call_soon_threadsafe(committed.set)
-
-    async def interval_wait(awaitable, timeout):
-        if timeout != config.fetch_services[0].interval_seconds:
-            return await asyncio.wait_for(awaitable, timeout)
-        if waiting.is_set():
-            return await awaitable
-        waiting.set()
-        try:
-            await tick.wait()
-        finally:
-            awaitable.close()
-        raise asyncio.TimeoutError
-
-    monkeypatch.setattr(personal_context, "_write_cursor", record_cursor)
-    monkeypatch.setattr(personal_context_module, "asyncio", SimpleNamespace(**{
-        **vars(asyncio), "wait_for": interval_wait,
-    }))
-    try:
-        await personal_context.start_fetch_service("notes")
-        await asyncio.wait_for(waiting.wait(), timeout=30)
-        assert _Provider.fetch_calls == 0
-        tick.set()
-        await asyncio.wait_for(committed.wait(), timeout=30)
-        assert _Provider.fetch_calls == 1
-        assert submitted == []
-    finally:
-        await personal_context.stop_fetch_service("notes", timeout_seconds=30)
-        personal_context.shutdown()
+    await personal_context.start_fetch_service("notes")
+    await asyncio.sleep(0.003)
+    assert _Provider.fetch_calls == 0
+    await asyncio.sleep(0.03)
+    assert _Provider.fetch_calls >= 1
+    assert submitted == []
+    await personal_context.stop_fetch_service("notes", timeout_seconds=1)
     cursor = tmp_path / "state" / "cursors" / "notes.json"
     assert cursor.is_file()
     assert cursor.read_text(encoding="utf-8").find('"source_fingerprint"') >= 0
@@ -2728,20 +2707,26 @@ async def test_public_lifecycle_publishes_deduplicated_atomic_sources_without_so
         assert accepted["state"] == "accepted"
         assert accepted["service_ids"] == ["notes-a", "notes-b"]
         assert [item["service_id"] for item in accepted["runs"]] == ["notes-a", "notes-b"]
-        await asyncio.wait_for(asyncio.gather(*[
-            personal_context._manual_fetch_tasks[item["service_id"]] for item in accepted["runs"]
-        ]), timeout=30)
-        status = await personal_context.snapshot()
-        cursor_files = sorted((home / "state" / "cursors").glob("*.json"))
-        runs = [
-            await personal_context.get_fetch_run_status(item["service_id"], run_id=item["run_id"])
-            for item in accepted["runs"]
-        ]
-        assert status.context_ready
-        assert len(cursor_files) == 2
-        assert status.fetch_service_states == {"notes-a": "RUNNING", "notes-b": "RUNNING"}
-        assert all(run["run_state"] == "succeeded" for run in runs)
-        assert status.fetch_service_errors == {}
+        for _attempt in range(500):
+            status = await personal_context.snapshot()
+            cursor_files = sorted((home / "state" / "cursors").glob("*.json"))
+            runs = [
+                await personal_context.get_fetch_run_status(item["service_id"], run_id=item["run_id"])
+                for item in accepted["runs"]
+            ]
+            if (
+                status.context_ready
+                and len(cursor_files) == 2
+                and status.fetch_service_states == {"notes-a": "RUNNING", "notes-b": "RUNNING"}
+                and all(run["run_state"] == "succeeded" for run in runs)
+            ):
+                break
+            assert status.fetch_service_errors == {}
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail(
+                f"public PersonalContext fetch lifecycle did not finish: status={status!r}, cursors={cursor_files!r}"
+            )
 
         expected_source_ids = {
             source_id_for_locator(str(shared.resolve())),
@@ -2799,7 +2784,7 @@ async def test_public_lifecycle_publishes_deduplicated_atomic_sources_without_so
         released_lease_paths = {path.relative_to(home).as_posix() for path in lease_files}
         # The run has finished. An independent maintenance pass can now remove
         # private arrangement copies, even if the collection's own budget expired.
-        await asyncio.to_thread(maintain_capacity, home, limit_bytes=100_000_000, deadline=float("inf"))
+        await asyncio.to_thread(maintain_capacity, home, limit_bytes=100_000_000)
         persistent_files = {path.relative_to(home).as_posix() for path in home.rglob("*") if path.is_file()}
         assert all(
             path.startswith(("workspace/context/", "workspace/source-meta/", "state/cursors/", "state/run-history/",

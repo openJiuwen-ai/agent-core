@@ -906,6 +906,8 @@ class SpawnExpertTool(_SpawnToolBase):
     """
 
     _FORK_SLOT = frozenset({"spawn_expert_fork"})
+    #: Fork prose for a leader without a local conversation to inherit.
+    _MEMBER_SOURCE_FORK_SLOT = frozenset({"spawn_expert_fork_member_source"})
 
     def __init__(
         self,
@@ -921,7 +923,11 @@ class SpawnExpertTool(_SpawnToolBase):
         resolver: "ExpertTemplateResolver | None" = None,
     ):
         fork_enabled = team.expert_fork_enabled()
-        super().__init__(team, t, "spawn_expert", omit_slots=None if fork_enabled else self._FORK_SLOT)
+        omit_slots = frozenset().union(
+            () if fork_enabled else self._FORK_SLOT,
+            () if fork_enabled and not team.leader_forkable() else self._MEMBER_SOURCE_FORK_SLOT,
+        )
+        super().__init__(team, t, "spawn_expert", omit_slots=omit_slots or None)
         self._resolver = resolver or ExpertTemplateResolver(
             catalog=catalog,
             language=language,
@@ -964,7 +970,13 @@ class SpawnExpertTool(_SpawnToolBase):
         if fork_enabled:
             self.card.input_params["properties"].update({
                 "fork": {"type": "boolean", "description": t("spawn_expert", "fork")},
-                "fork_source": {"type": "string", "description": t("spawn_expert", "fork_source")},
+                "fork_source": {
+                    "type": "string",
+                    "description": t(
+                        "spawn_expert",
+                        "fork_source" if team.leader_forkable() else "fork_source_member_only",
+                    ),
+                },
             })
 
     async def invoke(self, inputs: dict[str, Any], **kwargs) -> ToolOutput:
@@ -989,6 +1001,10 @@ class SpawnExpertTool(_SpawnToolBase):
             return self._fail("'fork' must be a boolean")
         if fork_source is not None and (fork is not True or _optional_text(fork_source) is None):
             return self._fail("'fork_source' must be a non-empty member name and requires fork=true")
+        if fork:
+            err = self.team.fork_source_error(_optional_text(fork_source) or self.team.leader_member_name)
+            if err:
+                return self._fail(err)
         group = _optional_text(inputs.get("group"))
         external_args = inputs.get("external_cli")
         if external_args is not None and not isinstance(external_args, dict):

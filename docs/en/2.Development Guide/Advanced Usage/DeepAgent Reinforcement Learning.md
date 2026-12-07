@@ -187,6 +187,19 @@ config = RLConfig(
 | actor_optimizer_lr | Actor model learning rate |
 | actor_clip_ratio_low / actor_clip_ratio_high | PPO clip lower/upper bounds |
 
+### Batch Alignment and Skipped Steps
+
+Before each update, `run_ppo_step` floors the received sample count to a
+multiple of `ppo_mini_batch_size * rollout.n`. The default alignment unit is
+`16 * 8 = 128` samples; tail samples below one full unit are dropped.
+
+Consequently, if a round assembles fewer training samples than the alignment
+unit (128 by default), all of that round's samples are dropped and the update
+is skipped. The skip emits a warning and records the
+`training/alignment_below_update_unit` and `training/skipped_empty_batch`
+metrics. Increase the number of prompts per round (`train_batch_size`) or
+lower `rollout_n` to reach the alignment unit.
+
 **AgentRuntimeConfig (Runtime Configuration)**
 
 | Parameter | Description |

@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/__init__.py`、`openjiuwen/harness/factory.py`、`openjiuwen/harness/schema/config.py`、`openjiuwen/harness/extension_binder.py` |
-| 最近一次修订日期 | 2026-11-26 |
+| 最近一次修订日期 | 2026-12-01 |
 | 关联 feature | [F_27 tool.register 启动登记](../features/F_27_tool-registration-event-bridge.md) |
 
 ## 范围 / 边界
