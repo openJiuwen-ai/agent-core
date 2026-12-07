@@ -14,7 +14,10 @@ from openjiuwen.core.foundation.llm.schema.message import SystemMessage
 from openjiuwen.core.foundation.tool import ToolCard, ToolExposure, ToolInfo
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ModelCallInputs
 from openjiuwen.harness.prompts.builder import PromptSection, SystemPromptBuilder
-from openjiuwen.harness.prompts.prompt_attachment_manager import PromptAttachmentManager
+from openjiuwen.harness.prompts.prompt_attachment_manager import (
+    PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY,
+    PromptAttachmentManager,
+)
 from openjiuwen.harness.rails.progressive_tool_rail import ProgressiveToolRail
 from openjiuwen.harness.schema.config import DeepAgentConfig
 
@@ -109,10 +112,46 @@ async def test_before_model_call_updates_builder_and_keeps_preview_messages_inta
     prompt = builder.build()
     assert "Base system prompt." in prompt
     assert "## 工具导航" not in prompt
-    assert "# 渐进式工具使用规则" in prompt
-    assert "固定的 `tool_call`" in prompt
+    assert "# 工具选路与发现" in prompt
+    assert "用 tool_call 执行延迟工具" in prompt
     assert preview_messages[0].content == "preview prompt"
     assert [tool.name for tool in ctx.inputs.tools] == ["tool_search", "tool_call"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_registry", [False, True])
+async def test_compact_root_progressive_tool_directory_uses_first_attachment(invalid_registry):
+    rail = ProgressiveToolRail(DeepAgentConfig(progressive_tool_enabled=True, language="en"))
+    builder = SystemPromptBuilder(language="en")
+    manager = PromptAttachmentManager(language="en")
+    agent = SimpleNamespace(
+        system_prompt_builder=builder,
+        ability_manager=_ToolRegistry([_deferred_card("calendar_query", "Read events")]),
+        prompt_attachment_manager=manager,
+        load_state=lambda session: SimpleNamespace(plan_mode=SimpleNamespace(mode="normal")),
+    )
+    rail.enable_catalog_attachment()
+    session = _AttachmentSession()
+    ctx = AgentCallbackContext(
+        agent=agent, session=session,
+        inputs=ModelCallInputs(tools=[ToolInfo(name="tool_search", description="Search tools")]),
+    )
+    if invalid_registry:
+        ctx.extra[PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY] = []
+    await rail.before_model_call(ctx)
+
+    (item,) = await manager.collect_for_session(session.session_id)
+    assert item.section == "progressive_deferred_tools"
+    assert item.metadata["catalog_mode"] == "snapshot"
+    assert "calendar_query" in item.content
+    assert builder.has_section("tool_selection_and_discovery")
+    assert "calendar_query" not in builder.build()
+
+    agent.ability_manager.cards.append(_deferred_card("calendar_update", "Update events"))
+    await ctx.extra[PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY][item.section]()
+    (rebuilt,) = await manager.collect_for_session(session.session_id)
+    assert rebuilt.metadata["catalog_mode"] == "snapshot"
+    assert "calendar_query" in rebuilt.content and "calendar_update" in rebuilt.content
 
 
 @pytest.mark.asyncio

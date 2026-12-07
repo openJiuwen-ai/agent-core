@@ -18,55 +18,13 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 # Task system prompt (bilingual) - for system message injection
 # ---------------------------------------------------------------------------
-TASK_SYSTEM_PROMPT_EN = """\
-# Subagent Usage Rules
-
-Subagents run in isolated contexts and return only the final result to the main agent, making them suitable for isolating large amounts of intermediate information.
-
-## When to Use
-
-- Deeply read two or more independent documents or files.
-- Search, fetch, or analyze three or more independent sources.
-- The subtask is reasoning-intensive, requires many tool calls, or its intermediate results would noticeably consume the main context.
-- Multiple subtasks are independent and suitable for parallel execution.
-
-## When Not to Use
-
-- A simple operation that can be completed with a single tool call.
-- The subtask must depend on the full conversation history.
-- The task requires streaming intermediate results to the user in real time.
-
-## Usage Principles
-
-- Delegate independent subtasks in parallel; do not wait for them sequentially.
-- Clearly state the objective, scope, constraints, and expected output in `task_description`.
-- The main agent is responsible for synthesis, verification, and final delivery.
-"""
-
-TASK_SYSTEM_PROMPT_CN = """\
-# 子智能体使用规则
-
-子智能体在独立上下文中运行，只把最终结果返回主智能体，适合隔离大量中间信息。
-
-## 应当使用
-
-- 深入阅读两篇及以上相互独立的文档或文件。
-- 搜索、抓取或分析三个及以上独立来源。
-- 子任务推理密集、工具调用很多或中间结果会明显占用主上下文。
-- 多个子任务彼此独立、适合并行执行。
-
-## 不应使用
-
-- 单步工具调用即可完成的简单操作。
-- 子任务必须依赖完整对话历史。
-- 任务需要实时向用户流式返回中间结果。
-
-## 使用原则
-
-- 多个互不依赖的子任务应并行委派，不要串行等待。
-- 在 `task_description` 中写清目标、范围、限制和预期输出。
-- 主智能体负责汇总、核对和最终交付。
-"""
+TASK_SYSTEM_PROMPT_EN = (
+    "Route synchronous tasks to the available specialist. Include the objective, scope, constraints "
+    "and expected output. Wait for the result and verify it before delivery."
+)
+TASK_SYSTEM_PROMPT_CN = (
+    "同步工具按已挂载能力选路，填写目标、范围、限制和预期结果。等待结果并核验后交付。"
+)
 
 TASK_SYSTEM_PROMPT: Dict[str, str] = {
     "cn": TASK_SYSTEM_PROMPT_CN,
@@ -94,31 +52,26 @@ def build_task_system_prompt(language: str = "cn") -> str:
 def build_task_section(
     language: str = "cn",
     extension_content: str | None = None,
+    *,
+    synchronous: bool = True,
+    persistent: bool = False,
 ) -> Optional["PromptSection"]:
-    """Build a PromptSection for task tool system prompt.
-
-    This creates a system prompt section that tells the AI how to use task_tool.
-    It does NOT include available_agents list - that's in the tool description.
-
-    Args:
-        language: 'cn' or 'en'.
-        extension_content: Optional product-specific guidance appended to the
-            built-in task tool prompt. The extension remains part of the same
-            ``task_tool`` section.
-
-    Returns:
-        A PromptSection instance for task tool.
-    """
+    """Assemble active delegation guidance under one heading."""
     from openjiuwen.harness.prompts.builder import PromptSection
-    from openjiuwen.harness.prompts.sections import SectionName
+    from openjiuwen.harness.prompts.sections.subagent_tools import build_subagent_tools_system_prompt
 
-    content = build_task_system_prompt(language)
+    heading = "# 子智能体使用规则" if language == "cn" else "# Subagent Usage Rules"
+    parts = [heading]
+    if persistent:
+        parts.append(build_subagent_tools_system_prompt(language))
+    if synchronous:
+        parts.append(build_task_system_prompt(language).strip())
     if extension_content and extension_content.strip():
-        content = f"{content.rstrip()}\n\n{extension_content.strip()}\n"
+        parts.append(extension_content.strip())
 
     return PromptSection(
-        name=SectionName.TASK_TOOL,
-        content={language: content},
+        name="subagent_delegation",
+        content={language: "\n\n".join(parts)},
         priority=80,
         category="system_prompt",
     )
