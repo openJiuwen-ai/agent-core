@@ -4,7 +4,6 @@
 
 import hashlib
 import os
-import re
 import stat
 import tempfile
 from pathlib import Path
@@ -72,8 +71,8 @@ def team_workspace_access_path(workspace_path: str) -> str:
             team_logger.debug("Team workspace short path unavailable: workspace directory does not exist")
             return str(original)
         link = _alias_for(root, target)
-        if len(str(link)) >= len(str(original)) or not re.fullmatch(r"[A-Za-z0-9_.:/\\-]+", str(link)):
-            team_logger.debug("Team workspace short path unavailable: alias is not shorter or shell-safe")
+        if len(str(link)) >= len(str(original)):
+            team_logger.debug("Team workspace short path unavailable: alias is not shorter")
             return str(original)
         if os.name == "nt":
             root.mkdir(exist_ok=True)

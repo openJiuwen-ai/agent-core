@@ -21,8 +21,10 @@ from openjiuwen.agent_teams.team_workspace.models import (
     WorkspaceMode,
 )
 from openjiuwen.core.common.logging import team_logger
-from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
+from openjiuwen.core.foundation.llm.schema.message import ToolMessage
+from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, mark_tool_skipped, tool_call_skipped
 from openjiuwen.harness.rails.base import DeepAgentRail
+from openjiuwen.harness.tools.base_tool import ToolOutput
 
 if TYPE_CHECKING:
     from openjiuwen.agent_teams.team_workspace.manager import TeamWorkspaceManager
@@ -38,7 +40,6 @@ class TeamWorkspaceRail(DeepAgentRail):
     Agent uses standard read_file/write_file — this rail adds behavior.
     """
 
-    TEAM_PREFIX = ".team/"
     WRITE_TOOLS = frozenset({"write_file", "edit_file"})
     DIRECTORY_READ_TOOLS = frozenset({"glob", "grep", "list_files"})
 
@@ -64,6 +65,8 @@ class TeamWorkspaceRail(DeepAgentRail):
 
     async def before_tool_call(self, ctx: AgentCallbackContext) -> None:
         """Resolve shared file arguments, pull updates and check write locks."""
+        if tool_call_skipped(ctx):
+            return
         tool_name = ctx.inputs.tool_name
         if tool_name in self.DIRECTORY_READ_TOOLS:
             path_key = "path"
@@ -74,7 +77,7 @@ class TeamWorkspaceRail(DeepAgentRail):
 
         tool_args = self._tool_arguments(ctx.inputs.tool_args)
         raw_path = tool_args.get(path_key)
-        target = self._resolve_workspace_target(raw_path)
+        target = self._ws.resolve_target(raw_path)
         if target is None:
             return
         absolute_path, relative_path = target
@@ -93,8 +96,12 @@ class TeamWorkspaceRail(DeepAgentRail):
             if lock and lock.holder_id != self._member_name and not lock.is_expired():
                 tool_msg_text = f"File '{relative_path}' is locked by {lock.holder_name} ({lock.holder_id})"
                 team_logger.warning(tool_msg_text)
-                # Store rejection info in extra for downstream handling
-                ctx.extra["workspace_lock_rejected"] = tool_msg_text
+                mark_tool_skipped(ctx, self.__class__.__name__)
+                ctx.inputs.tool_result = ToolOutput(success=False, error=tool_msg_text)
+                ctx.inputs.tool_msg = ToolMessage(
+                    content=tool_msg_text,
+                    tool_call_id=getattr(ctx.inputs.tool_call, "id", ""),
+                )
 
     async def after_tool_call(self, ctx: AgentCallbackContext) -> None:
         """After write/edit in the shared workspace: commit and publish an event.
@@ -109,7 +116,7 @@ class TeamWorkspaceRail(DeepAgentRail):
         if getattr(ctx.inputs.tool_result, "success", None) is False:
             return
         tool_args = self._tool_arguments(ctx.inputs.tool_args)
-        target = self._resolve_workspace_target(tool_args.get("file_path"))
+        target = self._ws.resolve_target(tool_args.get("file_path"))
         if target is None:
             return
         _, relative_path = target
@@ -149,30 +156,3 @@ class TeamWorkspaceRail(DeepAgentRail):
             except ValueError:
                 return {}
         return arguments if isinstance(arguments, dict) else {}
-
-    def _resolve_workspace_target(self, path: object) -> tuple[str, str] | None:
-        """Return the absolute tool path and the workspace-relative metadata key."""
-        if not isinstance(path, str) or not path:
-            return None
-
-        normalized = path.replace("\\", "/").removeprefix("./")
-        candidate = Path(path)
-        try:
-            root = Path(self._ws.workspace_path).resolve()
-            if normalized == ".team" or normalized.startswith(self.TEAM_PREFIX):
-                from openjiuwen.core.sys_operation.cwd import get_cwd
-
-                cwd = Path(get_cwd())
-                mount = cwd / ".team"
-                if (mount.exists() or mount.is_symlink()) and mount.resolve() != root:
-                    candidate = cwd / candidate
-                else:
-                    _, _, relative = normalized.partition(self.TEAM_PREFIX)
-                    legacy_prefix = f"{self._ws.team_name}/"
-                    candidate = root / relative.removeprefix(legacy_prefix)
-            elif not candidate.is_absolute():
-                return None
-            candidate = candidate.resolve()
-            return str(candidate), candidate.relative_to(root).as_posix()
-        except (OSError, RuntimeError, ValueError):
-            return None

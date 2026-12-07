@@ -11,7 +11,7 @@ queries that have no filesystem equivalent.
 
 from __future__ import annotations
 
-from typing import Any, Dict, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Dict
 
 from openjiuwen.agent_teams.tools.locales import Translator
 from openjiuwen.agent_teams.tools.team_tools import TeamTool
@@ -60,7 +60,7 @@ class WorkspaceMetaTool(TeamTool):
 
         Args:
             inputs: Tool inputs with required "action" and optional "path".
-            **kwargs: May contain "member_name" and "member_name" from caller context.
+            **kwargs: May contain "member_name" and "display_name" from caller context.
 
         Returns:
             ToolOutput with action-specific result data.
@@ -70,9 +70,15 @@ class WorkspaceMetaTool(TeamTool):
         member_name = kwargs.get("member_name", "unknown")
         display_name = kwargs.get("display_name", member_name)
 
-        if action == "lock":
+        if action in ("lock", "unlock", "history"):
             if not path:
-                return ToolOutput(success=False, error="'path' is required for lock action")
+                return ToolOutput(success=False, error=f"'path' is required for {action} action")
+            target = self._ws.resolve_target(path, allow_relative=True)
+            if target is None:
+                return ToolOutput(success=False, error="'path' must resolve inside the team workspace")
+            _, path = target
+
+        if action == "lock":
             acquired = await self._ws.acquire_lock(path, member_name, display_name)
             if not acquired:
                 lock = self._ws.get_lock(path)
@@ -83,8 +89,6 @@ class WorkspaceMetaTool(TeamTool):
             return ToolOutput(success=True, data={"locked": path})
 
         if action == "unlock":
-            if not path:
-                return ToolOutput(success=False, error="'path' is required for unlock action")
             released = await self._ws.release_lock(path, member_name)
             return ToolOutput(success=True, data={"released": released})
 
@@ -96,8 +100,6 @@ class WorkspaceMetaTool(TeamTool):
             )
 
         if action == "history":
-            if not path:
-                return ToolOutput(success=False, error="'path' is required for history action")
             history = await self._ws.get_history(path)
             return ToolOutput(success=True, data={"history": history})
 
