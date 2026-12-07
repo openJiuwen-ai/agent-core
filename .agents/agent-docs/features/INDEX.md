@@ -24,8 +24,10 @@ generated: true
 | [core.session.tracer](#module-core-session-tracer) |
 | [core/foundation/llm](#module-core-foundation-llm) |
 | [core/foundation/tool/mcp](#module-core-foundation-tool-mcp) |
+| [core/foundation/tool](#module-core-foundation-tool) |
 | [core/session](#module-core-session) |
 | [core/session/checkpointer](#module-core-session-checkpointer) |
+| [core/single_agent](#module-core-single_agent) |
 | [core/single_agent/agents](#module-core-single_agent-agents) |
 | [core/sys_operation](#module-core-sys_operation) |
 | [extensions.tracer_otel](#module-extensions-tracer_otel) |
@@ -282,6 +284,13 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261204_1654_mcp-server-tls](F_20261204_1654_mcp-server-tls.md) | F | MCP 传输按服务校验证书 | hemxzp | 无独立 D：按公仓 issue 7795 确认的范围直接实施。 |
+<a id="module-core-foundation-tool"></a>
+
+## core/foundation/tool
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261204_1150_tool-call-timeout](F_20261204_1150_tool-call-timeout.md) | F | 显式工具超时与父子 agent 配置继承 | lizhiyuan | 无独立 D：依据用户桌面 design.md 第二部分与本会话确认的增量要求实施；未新建仓内设计文档。 |
 
 <a id="module-core-session"></a>
 
@@ -298,6 +307,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261124_1707_checkpoint-step-resume-develop](F_20261124_1707_checkpoint-step-resume-develop.md) | F | 单 Agent 按 Step 断点续跑移植到 develop | n993577028 | 无独立 D：core 侧正式落地的方案先在 dev-stable 实现并评审（agent-core |
+
+<a id="module-core-single_agent"></a>
+
+## core/single_agent
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261204_1150_tool-call-timeout](F_20261204_1150_tool-call-timeout.md) | F | 显式工具超时与父子 agent 配置继承 | lizhiyuan | 无独立 D：依据用户桌面 design.md 第二部分与本会话确认的增量要求实施；未新建仓内设计文档。 |
 
 <a id="module-core-single_agent-agents"></a>
 
@@ -385,6 +402,7 @@ generated: true
 | [F_20261110_1922_team-goal-mode](F_20261110_1922_team-goal-mode.md) | F | Team Leader 与成员 Goal 模式实施与决策归档 | alan_cheng | [D-20261110-1903-team-goal-mode](../designs/active/D-20261110-1903-team-goal-mode/design.md) |
 | [F_20261112_1120_goal-assessment-isolation](F_20261112_1120_goal-assessment-isolation.md) | F | Goal 评估调用的观测隔离实施 | alan_cheng | [D-20261112-1120-goal-assessment-isolation](../designs/active/D-20261112-1120-goal-assessment-isolation/design.md) |
 | [F_20261126_1111_minimal-read-file](F_20261126_1111_minimal-read-file.md) | F | Minimal 复用 read_file 的分页与图片修复 | MengHan18 | 无独立 D：依据跨仓 docs_design/F-极简模式开发/02_方案/01_JiuwenSwarm极简模式方案.md v2，未另分配仓内 D 编号。 |
+| [F_20261204_1150_tool-call-timeout](F_20261204_1150_tool-call-timeout.md) | F | 显式工具超时与父子 agent 配置继承 | lizhiyuan | 无独立 D：依据用户桌面 design.md 第二部分与本会话确认的增量要求实施；未新建仓内设计文档。 |
 | [F_20_react-iteration-limit](harness/F_20_react-iteration-limit.md) | F | F_20 ReAct 迭代耗尽后的结构化结果 | openJiuwen-bot | 待核实 |
 | [F_21_browser-decision-observation-handoff](harness/F_21_browser-decision-observation-handoff.md) | F | Browser decision observation and local handoff | 待确认 | 待核实 |
 | [F_21_cua-desktop-subagent](harness/F_21_cua-desktop-subagent.md) | F | cua_agent desktop subagent | kwangyyinc | 待核实 |

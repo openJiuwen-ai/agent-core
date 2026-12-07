@@ -13,7 +13,8 @@ from typing import (
     Optional,
 )
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from openjiuwen.core.foundation.tool.timeout import ToolCallTimeouts, SubagentTimeouts
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm import (
@@ -449,6 +450,8 @@ class DeepAgentSpec(BaseModel):
     Hosts that mix event-supported core providers with legacy platform
     providers can list the supported provider types explicitly.
     """
+    tool_call_timeouts: ToolCallTimeouts = Field(default_factory=ToolCallTimeouts)
+    subagent_timeouts: dict[str, SubagentTimeouts] = Field(default_factory=dict)
     subagent_registration_mode: Literal["legacy", "event"] = "legacy"
     event_subagent_types: Optional[list[str]] = None
     """Sub-agent card names whose configs use ``agent.register`` in event mode.
@@ -653,6 +656,8 @@ class DeepAgentSpec(BaseModel):
             card=self.card,
             tool_owner_id=build_ctx.tool_owner_id,
             tool_registration_mode=self.tool_registration_mode,
+            tool_call_timeouts=self.tool_call_timeouts,
+            subagent_timeouts=self.subagent_timeouts,
             subagent_registration_mode=self.subagent_registration_mode,
             event_tool_instances=event_tool_instances,
             event_subagent_configs=event_subagent_configs,

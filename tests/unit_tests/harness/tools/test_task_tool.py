@@ -1006,7 +1006,7 @@ class TestTaskToolSync(unittest.TestCase):
         self.assertEqual(len(tools), 1)
         self.assertIsInstance(tools[0], TaskTool)
         self.assertEqual(
-            tools[0].card.properties["resilience"]["timeout_s"],
+            tools[0].card.call_timeout,
             DEFAULT_SUBAGENT_TASK_TIMEOUT_S,
         )
         self.assertEqual(
