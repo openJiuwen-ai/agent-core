@@ -77,6 +77,12 @@ class RunnerConfig(BaseModel):
     checkpointer_config: Optional[CheckpointerConfig] = None
     enable_session_controller: bool = False
     enable_a2a: bool = False
+    # A2A 服务端入站认证 token（CWE-306 加固）：非空时所有 A2A 路由强制
+    # Bearer / X-API-Key 校验；None 保持匿名兼容。
+    a2a_auth_token: Optional[str] = None
+    # A2A 服务端监听地址：仅显式配置的可信地址会被绑定；None 时回环地址兜底，
+    # 不再继承对外公布的 interface_url host。
+    a2a_bind_host: Optional[str] = None
 
     def agent_topic_template(self) -> str:
         """Get single_agent topic template with environment prefix"""

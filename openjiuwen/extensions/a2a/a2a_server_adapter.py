@@ -40,6 +40,8 @@ class A2AServerAdapter:
         interface_url: str | None = None,
         rpc_url: str = "/a2a/jsonrpc/",
         rest_url: str = "/a2a/rest",
+        bind_host: str | None = None,
+        auth_token: str | None = None,
     ) -> None:
         if agent_card is None:
             raise ValueError("agent_card is required for A2AServerAdapter")
@@ -63,12 +65,15 @@ class A2AServerAdapter:
             protocol_binding=self._protocol_binding,
             rpc_url=rpc_url,
             rest_url=rest_url,
+            auth_token=auth_token,
         )
         self.app: FastAPI | None = None
         self.rest_app: FastAPI | None = None
         self.active = False
         self._serve_thread: Thread | None = None
-        self._serve_host, self._serve_port = self._parse_interface_url(resolved_interface_url)
+        self._serve_host, self._serve_port = self._resolve_bind_address(
+            resolved_interface_url, bind_host
+        )
 
     def start(self) -> None:
         """Launch the A2A server adapter and, when configured, its runtime thread."""
@@ -100,16 +105,32 @@ class A2AServerAdapter:
         asyncio.run(self.server.start(host=self._serve_host, port=self._serve_port))
 
     @staticmethod
-    def _parse_interface_url(interface_url: str | None) -> tuple[str | None, int | None]:
-        if not interface_url:
-            return None, None
+    def _resolve_bind_address(
+        interface_url: str | None, bind_host: str | None
+    ) -> tuple[str | None, int | None]:
+        """Resolve the listen address; never inherit a non-loopback host from the
+        published ``interface_url`` (CWE-306 hardening).
 
-        parsed = urlparse(interface_url)
-        if not parsed.hostname:
-            return None, None
+        Only an explicitly configured ``bind_host`` or a loopback host derived
+        from ``interface_url`` may be bound; anything else falls back to the
+        loopback address so the server is never exposed implicitly.
+        """
+        port: int | None = None
+        derived_host: str | None = None
+        if interface_url:
+            parsed = urlparse(interface_url)
+            if parsed.hostname:
+                derived_host = parsed.hostname
+                port = parsed.port or 8000
+        if bind_host:
+            return bind_host, port
+        if derived_host and A2AServerAdapter._is_loopback_host(derived_host):
+            return derived_host, port
+        return "127.0.0.1", port
 
-        port = parsed.port or 8000
-        return parsed.hostname, port
+    @staticmethod
+    def _is_loopback_host(host: str) -> bool:
+        return host in ("localhost", "::1") or host.startswith("127.")
 
     @staticmethod
     def _infer_protocol_binding(interface_url: str | None) -> str:

@@ -37,6 +37,13 @@ class AgentAdapter:
 
         self.a2a_server = None
         if enable_a2a:
+            runner_config = get_runner_config()
+            # 仅在显式配置时透传，避免影响未认证/默认回环部署与其他 adapter 实现。
+            a2a_extra_kwargs: dict[str, str] = {}
+            if runner_config.a2a_auth_token:
+                a2a_extra_kwargs["auth_token"] = runner_config.a2a_auth_token
+            if runner_config.a2a_bind_host:
+                a2a_extra_kwargs["bind_host"] = runner_config.a2a_bind_host
             self.a2a_server = create_server_adapter(
                 "A2A",
                 adapter_id=agent_id,
@@ -44,6 +51,7 @@ class AgentAdapter:
                 agent_card=agent_card,
                 invoke_handler=self._handle_invoke,
                 stream_handler=self._handle_stream,
+                **a2a_extra_kwargs,
             )
             if self.a2a_server is None:
                 raise RuntimeError("failed to create server adapter for A2A")

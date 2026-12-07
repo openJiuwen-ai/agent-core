@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from urllib.parse import urlparse, urlunparse
@@ -13,7 +14,8 @@ from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes, c
 from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
 from a2a.types import AgentCapabilities, AgentCard as A2AAgentCard
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 import uvicorn
 
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
@@ -66,8 +68,12 @@ class A2AServer:
         protocol_binding: str = "JSONRPC",
         rpc_url: str = "/a2a/jsonrpc/",
         rest_url: str = "/a2a/rest",
+        auth_token: str | None = None,
     ) -> None:
         self.adapter_id = adapter_id
+        # 入站认证（CWE-306 加固）：配置 token 后，agent card / JSON-RPC / REST
+        # 全部路由强制 Bearer / X-API-Key 校验；未配置保持向后兼容（匿名可用）。
+        self._auth_token = (auth_token or "").strip() or None
         if protocol_binding.upper() == TransportProtocol.GRPC.value:
             raise ValueError("gRPC transport is not supported.")
         resolved_interface_url = (
@@ -117,9 +123,38 @@ class A2AServer:
             return
         self._uvicorn_server.should_exit = True
 
+    def _install_auth_middleware(self, app: FastAPI) -> None:
+        """Enforce Bearer / X-API-Key auth on every route registered on ``app``.
+
+        Starlette middleware wraps the whole request stack, so this also covers
+        the mounted REST sub-app and the agent card route; unauthenticated
+        requests are rejected with 401 before reaching any handler.
+        """
+        expected_token = self._auth_token or ""
+
+        @app.middleware("http")
+        async def enforce_bearer_auth(request: Request, call_next):
+            presented = self._presented_credential(request)
+            if not presented or not secrets.compare_digest(presented, expected_token):
+                return JSONResponse(
+                    status_code=401,
+                    content={"error": "Unauthorized: missing or invalid credentials"},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            return await call_next(request)
+
+    @staticmethod
+    def _presented_credential(request: Request) -> str:
+        header = request.headers.get("authorization", "")
+        if header.lower().startswith("bearer "):
+            return header[7:].strip()
+        return request.headers.get("x-api-key", "").strip()
+
     def build_app(self) -> FastAPI:
         if self.app is None:
             app = FastAPI()
+            if self._auth_token:
+                self._install_auth_middleware(app)
             app.router.routes.extend(
                 create_agent_card_routes(
                     agent_card=self._a2a_agent_card,
