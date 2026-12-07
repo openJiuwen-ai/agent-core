@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-12-03 |
+| 最近一次修订日期 | 2026-12-07 |
 | 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
 
 ## 范围 / 边界
@@ -883,7 +883,7 @@ See F_27 for replay boundaries and validation results.
 3. 首次建表可省略 revision；更新必须匹配最新版本。冲突时返回 conflict=true 和最新快照，调用方合并后用返回版本重试，不覆盖并发更新。
 4. TaskPlanningRail 通过运行时附件 todo_snapshot 提供当前列表和 revision，替代模型侧的独立读取工具。
 5. TaskPlanningRail 将运行时 SysOperation 传入 TodoWriteTool；全部持久化通过同一 FS 后端，沙箱路径不在宿主 resolve。直接构造时省略 operation 才采用本地默认。
-6. 存储后端必须真实支持并声明 supports_conditional_write。首次写入使用 create_if_absent，更新使用 expected_content_sha256；读取、版本检查和发布均作用于同一存储。未知/不支持后端明确拒绝，不回退到宿主或普通覆盖写。
+6. 后端支持并声明 supports_conditional_write 时，首次写入使用 create_if_absent，更新使用 expected_content_sha256。对于没有该能力的沙箱，宿主可以显式提供按待办文件共享的异步互斥锁。同一把锁在读取、版本校验、写回、状态同步和断点恢复期间保护该文件，沙箱仍使用原有文件系统。宿主需确保所有写入进程共用此锁。缺少后端能力及宿主锁时拒绝注册。宿主锁的普通写入路径不保证沙箱进程在写入中断时保留上一版本。
 7. 本地条件写在既有写锁内暂存完整内容后原子发布，失败保留原版本。状态同步和取消按最新列表合并并有限重试，保留并发新增条目；超过重试限额明确报错。
 
 ## read_file 分页与图片边界
