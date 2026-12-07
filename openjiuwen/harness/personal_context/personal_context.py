@@ -81,7 +81,7 @@ _T = TypeVar("_T")
 _QUEUE_CAPACITY = 8
 _PIPELINE_CANCEL_GRACE_SECONDS = 5.0
 _STOP_FINALIZE_TIMEOUT_SECONDS = 60.0
-_CAPACITY_MIN_SECONDS = 1.0
+_CAPACITY_MAX_SECONDS = 3.0
 _CONTROL_LOCK_TIMEOUT_SECONDS = 0.5
 _CURSOR_SCHEMA_VERSION = 1
 _MAX_CURSOR_BYTES = 512 * 1024
@@ -2419,10 +2419,8 @@ class PersonalContext:
             ensure_run_active()
             self._write_cursor(service_id, committed_cursor)
             commit_completed = True
-            # Only changed knowledge needs optional maintenance after its checkpoint.
-            if (not pipeline_work_enqueued.is_set()
-                    or self._fetch_run_results.get(service_id, {}).get("no_new_content") is True):
-                return committed_cursor
+            # Maintenance follows the durable source checkpoint, including no-change
+            # and retained partial rounds. A maintenance failure never rolls it back.
 
             def maintenance_cancelled() -> bool:
                 return (
@@ -2435,7 +2433,7 @@ class PersonalContext:
             try:
                 from openjiuwen.harness.personal_context.context_capacity import run_capacity_maintenance
 
-                budget = max(_CAPACITY_MIN_SECONDS, (asyncio.get_running_loop().time() - normal_started) * 0.2)
+                budget = min(_CAPACITY_MAX_SECONDS, (asyncio.get_running_loop().time() - normal_started) * 0.2)
                 maintenance = await run_capacity_maintenance(
                     self._home, limit_bytes=self._config.max_context_size_mb * 1_000_000,
                     timeout=budget, cancelled=maintenance_cancelled,

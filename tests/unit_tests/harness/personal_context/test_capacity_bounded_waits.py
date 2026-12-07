@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -244,7 +245,7 @@ async def test_cancelled_update_wait_releases_priority_lock(tmp_path, cancel_kin
 
     with FileLock(tmp_path / "state/context_update.lock", timeout=0):
         task = asyncio.create_task(publish())
-        await _until(lambda: commit_worker._publication_waiting(tmp_path / "state"))
+        await until(lambda: commit_worker._publication_waiting(tmp_path / "state"))
         if cancel_kind == "task":
             task.cancel()
         else:

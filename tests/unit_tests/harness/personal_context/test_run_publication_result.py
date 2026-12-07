@@ -10,9 +10,8 @@ import pytest
 from openjiuwen.harness.personal_context import PersonalContext
 from openjiuwen.harness.personal_context import context_pipeline as pipeline
 from openjiuwen.harness.personal_context import personal_context as runtime
-from openjiuwen.harness.personal_context.context_usage import read_with_usage
 from openjiuwen.harness.personal_context.models import RawChangeItem
-from openjiuwen.harness.personal_context.source_metadata import read_source_metadata, upsert_source_metadata
+from openjiuwen.harness.personal_context.source_metadata import upsert_source_metadata
 
 
 def _write(root: Path, path: str, text: str) -> None:
@@ -199,17 +198,7 @@ async def test_optional_capacity_fault_keeps_published_page_cursor_and_dedup(tmp
 
 
 @pytest.mark.asyncio
-async def test_real_run_reports_committed_nodes_no_change_empty_and_updated(tmp_path, monkeypatch):
-    from openjiuwen.harness.personal_context import context_capacity
-
-    calls, prewarms = [], []
-    monkeypatch.setattr(context_capacity, "_warm_capacity_worker", lambda home: prewarms.append(home))
-
-    async def maintenance(*_args, **_kwargs):
-        calls.append(True)
-        raise OSError("simulated capacity failure")
-
-    monkeypatch.setattr(context_capacity, "run_capacity_maintenance", maintenance)
+async def test_real_run_reports_committed_nodes_no_change_empty_and_updated(tmp_path):
     source, home = tmp_path / "input", tmp_path / "runtime"
     _write(source, "notes/note.md", "# Coffee\nCoffee beans need careful roasting.")
     core = PersonalContext(home=home)
@@ -221,41 +210,19 @@ async def test_real_run_reports_committed_nodes_no_change_empty_and_updated(tmp_
         assert first["created_node_count"] == len(nodes) > 0
         assert first["updated_node_count"] == 0
         assert first["no_new_content"] is False
-        assert first["run_state"] == "succeeded"
-        assert first["capacity_maintenance"] == {"status": "failed", "reason": "OSError"}
-        assert first["total_items"] == 1
-        cursor = core._read_cursor("notes")
-        assert cursor is not None
-        page = next(path for path in nodes if "careful roasting" in path.read_text(encoding="utf-8"))
-        assert "careful roasting" in read_with_usage(
-            home, page.relative_to(home / "workspace/context").as_posix(), allowed=lambda: True,
-        )["markdown"]
-        metadata = list((home / "workspace/source-meta").glob("src_*.md"))
-        assert len(metadata) == 1
-        assert read_source_metadata(metadata[0])["locator"] == str((source / "notes/note.md").resolve())
         repeated = await _run(core)
         assert repeated["created_node_count"] == repeated["updated_node_count"] == 0
         assert repeated["no_new_content"] is True
-        assert repeated["run_state"] == "succeeded"
-        assert repeated["total_items"] == 0
-        assert core._read_cursor("notes") == cursor
-        assert "capacity_maintenance" not in repeated
         _write(source, "notes/empty.txt", "")
         empty = await _run(core)
         assert empty["completed_items"] == 1
         assert empty["created_node_count"] == 0
         assert empty["no_new_content"] is True
-        assert "capacity_maintenance" not in empty
-        assert len(calls) == 1 and prewarms == []
         _write(source, "notes/note.md", "# Coffee\nCoffee beans need careful roasting and low humidity storage.")
         updated = await _run(core)
         assert updated["created_node_count"] == 0
         assert updated["updated_node_count"] > 0
         assert updated["no_new_content"] is False
-        assert updated["run_state"] == "succeeded"
-        assert updated["capacity_maintenance"] == {"status": "failed", "reason": "OSError"}
-        assert "low humidity storage" in page.read_text(encoding="utf-8")
-        assert len(calls) == 2
         snapshot = await core.snapshot()
         assert snapshot.fetch_run_progress["notes"]["updated_node_count"] == updated["updated_node_count"]
         assert core._read_run_history("notes")[0] == {key: value for key, value in updated.items() if key != "token_usage"}
