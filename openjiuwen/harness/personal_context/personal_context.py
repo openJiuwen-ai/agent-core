@@ -30,6 +30,7 @@ from uuid import uuid4
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.foundation.llm import Model
 from openjiuwen.core.foundation.store.base_embedding import EmbeddingConfig
 from openjiuwen.harness.personal_context._run_token_usage import RunUsage, run_usage_scope, summarize_run_usage
 from openjiuwen.harness.personal_context._run_token_usage_store import (
@@ -439,8 +440,10 @@ class PersonalContext:
 
         return getattr(StatusCode, name, StatusCode.CONTEXT_PROACTIVE_CONFIG_INVALID)
 
-    def __init__(self, *, home: str | Path) -> None:
+    def __init__(self, *, home: str | Path, model_factory: Callable[..., Model] | None = None) -> None:
+        """Use the host's model constructor with the validated model_client_config and model_config."""
         self._home = Path(home).expanduser().resolve()
+        self._model_factory = model_factory
         self._state = "CREATED"
         self._state_lock = asyncio.Lock()
         self._activation_task: asyncio.Task[None] | None = None
@@ -1029,6 +1032,7 @@ class PersonalContext:
                 home=self._home,
                 config=config,
                 input_queue=self._pipeline_queue,
+                model_factory=self._model_factory,
                 embedding_config=self._embedding_config,
                 progress_callback=report_pipeline_phase,
                 profile_callback=report_pipeline_profile,
@@ -2349,12 +2353,6 @@ class PersonalContext:
         retry_quarantined: bool = False,
     ) -> None:
         normal_started = asyncio.get_running_loop().time()
-        try:
-            from openjiuwen.harness.personal_context.context_capacity import _warm_capacity_worker
-
-            _warm_capacity_worker(self._home)
-        except Exception as exc:
-            logger.warning("PersonalContext optional capacity prewarm failed (%s)", type(exc).__name__)
         config = self._service_config(service_id)
         old_cursor = self._read_cursor(service_id)
         run_started_at = datetime.now(UTC)
@@ -2435,8 +2433,6 @@ class PersonalContext:
             try:
                 from openjiuwen.harness.personal_context.context_capacity import run_capacity_maintenance
 
-                # Optional maintenance gets at most 20% of this run's useful work,
-                # leaving headroom below the 30% whole-collection latency budget.
                 budget = min(_CAPACITY_MAX_SECONDS, (asyncio.get_running_loop().time() - normal_started) * 0.2)
                 maintenance = await run_capacity_maintenance(
                     self._home, limit_bytes=self._config.max_context_size_mb * 1_000_000,

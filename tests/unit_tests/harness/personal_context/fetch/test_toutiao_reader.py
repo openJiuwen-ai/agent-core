@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -445,7 +446,11 @@ async def test_toutiao_reads_public_profile_pages_body_sorts_and_builds_receipts
             ],
             "https://www.toutiao.com/article/a/": [
                 Response(
-                    '<script id="RENDER_DATA">{"data":{"content":"<p>A body</p>"}}</script>', content_type="text/html"
+                    '<script id="RENDER_DATA">'
+                    '{"data":{"content":"<p>A body &#34;decimal&#34;, &#x22;hex&#x22;, '
+                    '&quot;named&quot; and %2F %26.</p>"}}'
+                    "</script>",
+                    content_type="text/html",
                 )
             ],
             "https://www.toutiao.com/article/b/": [
@@ -461,6 +466,11 @@ async def test_toutiao_reads_public_profile_pages_body_sorts_and_builds_receipts
     assert [item.logical_id for item in items] == ["toutiao_reader:article:b", "toutiao_reader:article:a"]
     assert items[0].content is not None and "B body" in items[0].content
     assert items[0].revision_id == hashlib.sha256("B body".encode()).hexdigest()
+    assert items[1].content == 'A body "decimal", "hex", "named" and %2F %26.'
+    assert all(item.metadata["content_fallback"] is False for item in items)
+    assert batches[0].attempted_count == 2
+    assert batches[0].success_offsets == (0, 1)
+    assert batches[0].failures == ()
     selection = batches[-1].next_cursor["_selection"]
     assert isinstance(selection, dict)
     assert [receipt["stable_id"] for receipt in selection["completed"]] == ["b", "a"]
@@ -484,7 +494,10 @@ async def test_toutiao_prefers_article_detail_over_inline_feed_preview(
             "https://www.toutiao.com/article/detail-first/": [
                 Response(
                     '<script id="RENDER_DATA">'
-                    + quote('{"data":{"content":"<p>complete article body with technical details</p>"}}')
+                    + quote(
+                        '{"data":{"content":"<p>complete article body with technical details '
+                        '&#34;decimal&#34;, &#x22;hex&#x22;, &quot;named&quot; and %2F %26.</p>"}}'
+                    )
                     + "</script>",
                     content_type="text/html",
                 )
@@ -494,8 +507,16 @@ async def test_toutiao_prefers_article_detail_over_inline_feed_preview(
 
     item = (await _batches(ToutiaoReaderFetchService(_config(), home=tmp_path)))[0].items[0]
 
-    assert item.content == "complete article body with technical details"
+    assert item.content == 'complete article body with technical details "decimal", "hex", "named" and %2F %26.'
     assert item.metadata["content_fallback"] is False
+
+
+def test_toutiao_embedded_json_keeps_legacy_entity_wrappers() -> None:
+    expected = {"data": {"content": "<p>Legacy body</p>"}}
+    payload = json.dumps(expected)
+    escaped = html.escape(payload)
+    for encoded in (escaped, quote(escaped), html.escape(escaped)):
+        assert toutiao_reader._payload(f'<script id="RENDER_DATA">{encoded}</script>'.encode()) == expected
 
 
 @pytest.mark.asyncio

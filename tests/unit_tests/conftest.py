@@ -44,6 +44,7 @@ async def deep_factory(tmp_path):
         mode="aggregator_on_demand",
         task_loop=False,
         skill_dir=None,
+        persist_reference_proposals=True,
     ):
         sys_operation = (
             SysOperation(SysOperationCard(id=f"moa-skill-operation-{uuid4().hex}"))
@@ -52,6 +53,7 @@ async def deep_factory(tmp_path):
         )
         reference = reference or mock_model(AssistantMessage(content=_REFERENCE_PROPOSAL))
         moa = MoAConfig(
+            persist_reference_proposals=persist_reference_proposals,
             reference_models=(reference,),
             mode=mode,
             scorer=(lambda *_: 0.5) if mode == "verifier_routed" else None,

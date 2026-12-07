@@ -756,7 +756,10 @@ class TeamTaskManager:
                 the stored value.
 
         Returns:
-            ``TaskOpResult`` describing the outcome.
+            ``TaskOpResult`` describing the outcome. On success with unblocked
+            dependents, ``data["unblocked"]`` carries lightweight projections
+            (task_id / title / assignee) of the tasks this completion
+            unblocked, for the tool layer to render to the completing member.
         """
         # Get member to check mode (drives the plan-index write below).
         member = await self.db.member.get_member(self.member_name, self.team_name)
@@ -829,7 +832,19 @@ class TeamTaskManager:
             )
         await self._handle_unblocked_tasks(unblocked_tasks)
         await self._maybe_publish_task_list_drained()
-        return TaskOpResult.success()
+        # The unblocked dependents ride the result so the completing member
+        # learns them from the tool text itself: the TASK_UNBLOCKED events it
+        # just published are dropped by its own kernel self-filter, so the
+        # tool result is the only channel that reaches it.
+        data = None
+        if unblocked_tasks:
+            data = {
+                "unblocked": [
+                    {"task_id": t.task_id, "title": t.title, "assignee": t.assignee}
+                    for t in unblocked_tasks
+                ]
+            }
+        return TaskOpResult.success(data=data)
 
     async def _submit_for_review(
         self,
@@ -1352,14 +1367,24 @@ class TeamTaskManager:
                 "task_id": task_id,
                 "message": f"Task {task_id} is assigned to {task.assignee}, not {member_name}",
             }
-        # PENDING (first submission, reserved into PLANNING below), PLANNING
-        # (re-submit after a reject, stays PLANNING), and IN_PROGRESS (scheduled
-        # owner submits a plan against an already-started task without
-        # re-claiming) are the states a member plan can be recorded from.
+        # PENDING (first submission, reserved into PLANNING below) and PLANNING
+        # (re-submit after a reject, stays PLANNING) are the only states a
+        # member plan can be recorded from. IN_PROGRESS is rejected: the plan
+        # gate is closed once execution starts, so a new plan could never be
+        # approved and recording it would only mislead the member.
+        if task.status == TaskStatus.IN_PROGRESS.value:
+            return {
+                "success": False,
+                "task_id": task_id,
+                "status": task.status,
+                "message": (
+                    f"Task {task_id} is already in progress; its plan was approved before "
+                    "execution and cannot be submitted again"
+                ),
+            }
         if task.status not in (
             TaskStatus.PENDING.value,
             TaskStatus.PLANNING.value,
-            TaskStatus.IN_PROGRESS.value,
         ):
             return {
                 "success": False,
@@ -1387,13 +1412,56 @@ class TeamTaskManager:
             }
 
         if task.status == TaskStatus.PENDING.value:
-            # A PENDING task with no owner is reserved into the plan gate
-            # (PENDING -> PLANNING) by the first submission. Scheduled tasks
-            # never reach here as PENDING with a free assignee.
-            claimed = await self.db.task.claim_task(task_id, member_name, to_status=TaskStatus.PLANNING)
-            if not claimed:
-                return {"success": False, "task_id": task_id, "message": "Failed to reserve task for planning"}
-            active_status = TaskStatus.PLANNING.value
+            # Scheduled dispatch owns every start, including the unassigned
+            # case: a member must not self-claim a task the leader has not
+            # assigned. The scheduler's scan only starts PENDING(assignee).
+            if self._dispatch_mode == "scheduled":
+                if task.assignee == member_name:
+                    # The scheduler's scan takes PENDING(assignee) to
+                    # PLANNING/IN_PROGRESS and sends the matching start
+                    # handoff; starting it here would race that scan and leave
+                    # the task without a handoff.
+                    return {
+                        "success": True,
+                        "task_id": task_id,
+                        "status": TaskStatus.PENDING.value,
+                        "pending_dispatch": True,
+                        "message": (
+                            f"Task {task_id} is waiting for the scheduler to start it; "
+                            "no plan was recorded. Submit the plan again after the start notice."
+                        ),
+                    }
+                return {
+                    "success": False,
+                    "task_id": task_id,
+                    "status": TaskStatus.PENDING.value,
+                    "message": (
+                        f"Task {task_id} has no assignee; the scheduler starts only assigned "
+                        "tasks. Wait for the leader to assign an owner before submitting a plan."
+                    ),
+                }
+            # Autonomous dispatch has no scheduler: the owner starts its own
+            # pre-assigned task into the plan gate, while an unassigned task is
+            # claimed by the first submitter. claim_task only accepts rows
+            # whose assignee is still NULL.
+            if task.assignee == member_name:
+                moved = await self.db.task.start_task(
+                    task_id,
+                    member_name,
+                    to_status=TaskStatus.PLANNING,
+                )
+                if not moved:
+                    return {"success": False, "task_id": task_id, "message": "Failed to reserve task for planning"}
+                active_status = TaskStatus.PLANNING.value
+            else:
+                claimed = await self.db.task.claim_task(
+                    task_id,
+                    member_name,
+                    to_status=TaskStatus.PLANNING,
+                )
+                if not claimed:
+                    return {"success": False, "task_id": task_id, "message": "Failed to reserve task for planning"}
+                active_status = TaskStatus.PLANNING.value
         elif task.assignee != member_name:
             return {
                 "success": False,
@@ -1401,9 +1469,9 @@ class TeamTaskManager:
                 "message": f"Task {task_id} is assigned to {task.assignee}, not {member_name}",
             }
         else:
-            # Already owned by this member: PLANNING (re-plan after reject) or
-            # IN_PROGRESS (scheduled). Planning records against it without a
-            # status change.
+            # Already owned by this member in PLANNING (re-plan after a
+            # reject). The plan gate records against it without a status
+            # change.
             active_status = task.status
 
         member_plan_path = self._task_plan_path(task_id, plan_id)
