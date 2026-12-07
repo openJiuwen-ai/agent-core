@@ -56,6 +56,7 @@ if __name__ == "__main__":
   - `work_dir`: Path to the working directory. Relative paths for file operations are resolved based on this directory.
   - `shell_allowlist`: Allowlist of Shell command prefixes, limiting reachable commands. Set to `None` for no restriction.
 - For `SANDBOX`, set `SysOperationCard.gateway_config` and configure its `launcher_config` for the selected provider. Use the same `fs()`, `shell()`, and `code()` interfaces after registration. [SandboxGatewayConfig](../API%20Docs/openjiuwen.core/sys_operation/sandbox/sandbox_config.md#class-sandboxgatewayconfig)
+  If you supply your own launcher or providers, register the launcher with `SandboxRegistry.register_launcher()` and the providers for each operation you use with `SandboxRegistry.register_provider()` before registering the card. [SandboxRegistry](../API%20Docs/openjiuwen.core/sys_operation/sandbox/sandbox_registry.md#class-sandboxregistry)
 
 
 ### 1.2 Removal
