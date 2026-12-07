@@ -538,6 +538,11 @@ class TraceWorkflowHandler(TraceBaseHandler):
             else:
                 span.error = {"error_code": StatusCode.WORKFLOW_EXECUTION_ERROR.code,
                               "message": StatusCode.WORKFLOW_EXECUTION_ERROR.errmsg.format(reason=str(exception))}
+            # A late error event can arrive after an earlier terminal frame
+            # already released the payload; rebuild the list instead of
+            # appending to None.
+            if not isinstance(span.on_invoke_data, list):
+                span.on_invoke_data = []
             if on_invoke_data:
                 if isinstance(on_invoke_data, dict) and "inner_error" in on_invoke_data:
                     span.inner_error = on_invoke_data["inner_error"]
@@ -572,6 +577,11 @@ class TraceWorkflowHandler(TraceBaseHandler):
             self._span_manager.update_span(span, {"inner_error": None})
         if exception and span.component_type == "LLM":
             self._span_manager.update_span(span, {})
+        if exception is not None and not isinstance(exception, GraphInterrupt):
+            # A component error is terminal: on_call_done never follows, so the
+            # frame above is the last reader of this span's payload. An
+            # interrupt can resume on the same span, so it keeps its payload.
+            self._release_span_payload(span)
 
     async def on_post_stream(self, invoke_id: str, chunk, **kwargs):
         span = self._get_tracer_workflow_span(invoke_id)

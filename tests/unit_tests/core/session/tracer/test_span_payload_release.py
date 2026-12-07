@@ -9,6 +9,8 @@ must drop their payload explicitly. These tests pin that behaviour.
 
 import pytest
 
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.session.stream.emitter import StreamEmitter
 from openjiuwen.core.session.stream.manager import StreamWriterManager
 from openjiuwen.core.session.tracer.handler import TraceAgentHandler, TraceWorkflowHandler
@@ -129,7 +131,54 @@ class TestAgentSpanRelease:
 
 class TestWorkflowSpanRelease:
 
+    async def test_component_error_drops_payload_without_call_done(self):
+        # trace_error() reports a component failure through on_invoke(exception=...)
+        # and on_call_done never follows, so this event is the terminal one.
+        # Vertex wraps component failures in BaseError before tracing them.
+        error = BaseError(StatusCode.WORKFLOW_EXECUTION_ERROR, reason="boom", workflow="wf")
+        handler, manager, writer = _workflow_handler()
+        await handler.on_call_start("node", metadata={"component_type": "LLM"}, inputs={"query": BIG})
+        for _ in range(4):
+            await handler.on_post_stream("node", chunk={"delta": BIG})
+        await handler.on_invoke("node", exception=error)
+
+        held = manager.get_span("node")
+        # on_call_start without need_send emits nothing; the error frame is
+        # the only one and must still carry the payload.
+        assert len(writer.chunks) == 1
+        last = writer.chunks[-1]
+        payload = last.payload if hasattr(last, "payload") else last["payload"]
+        assert payload["inputs"] == {"query": BIG}
+        assert payload["error"]["error_code"] == StatusCode.WORKFLOW_EXECUTION_ERROR.code
+        assert held is not None
+        assert held.inputs is None
+        assert held.outputs is None
+        assert held.stream_outputs is None
+        assert held.on_invoke_data is None
+
+    async def test_late_error_after_release_does_not_crash(self):
+        handler, manager, _ = _workflow_handler()
+        await handler.on_call_start("node", metadata={"component_type": "LLM"}, inputs={"query": BIG})
+        await handler.on_invoke("node", on_invoke_data={"step": 1})
+        await handler.on_call_done("node")
+        assert manager.get_span("node").on_invoke_data is None
+
+        await handler.on_invoke("node", on_invoke_data={"inner_error": {"reason": "late"}})
+        assert manager.get_span("node").on_invoke_data == [{"inner_error": {"reason": "late"}}]
+
+    async def test_interrupt_keeps_payload_for_resume(self):
+        from openjiuwen.core.graph.pregel import GraphInterrupt
+
+        handler, manager, _ = _workflow_handler()
+        await handler.on_call_start("node", metadata={"component_type": "LLM"}, inputs={"query": BIG})
+        await handler.on_invoke("node", exception=GraphInterrupt("pause"))
+
+        held = manager.get_span("node")
+        assert held.inputs == {"query": BIG}
+        assert held.status == "interrupted"
+
     async def test_call_done_drops_payload_and_emits(self):
+
         handler, manager, writer = _workflow_handler()
         await handler.on_call_start("node", metadata={"component_type": "LLM"}, inputs={"query": BIG})
         for _ in range(8):
