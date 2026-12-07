@@ -462,11 +462,12 @@ mutate the session directly; checkpoint lifecycle writes stay behind the
     （`MemberWorkspaceBinder.release` + `delete_if_zero`）、清掉它预热的 cache 字段——
     与 `spawn_member` 互为精确逆操作。`delete_unstarted_member` 与已退场成员删行的 `delete_member`
     共用 `_cleanup_member_after_deletion`（workspace/cache 清理）。`delete_member` 在 DAO 层
-    （`delete_member_row`）用 `status IN (SHUTDOWN, SHUTDOWN_REQUESTED)` 守卫，且在删行前
-    重置该成员名下非终态任务（`PLANNING` / `IN_PROGRESS` / `IN_REVIEW` → `PENDING` + 清 assignee），
+    （`delete_member_row`）用 `status = SHUTDOWN` 守卫（`SHUTDOWN_REQUESTED` 不在守卫内——
+    该状态成员的 runtime 可能仍活、其 `finalize_member` 会把同名新行翻成 `READY` 使重建搁浅），
+    且在删行后重置该成员名下非终态任务（`PLANNING` / `IN_PROGRESS` / `IN_REVIEW` → `PENDING` + 清 assignee），
     避免删行 + 同名重建后新成员静默继承旧化身的在途任务。`spawn_member` 入口对
-    `MEMBER_DEPARTED_STATUSES`（`SHUTDOWN` / `SHUTDOWN_REQUESTED`）状态的 existing 行在所有
-    参数校验通过后、`create_member` 之前调 `delete_member` 删行再新建（B_20261203_2009），不报
+    `SHUTDOWN` 状态的 existing 行在所有参数校验通过后、`prepare_member_workspace` 之前调
+    `delete_member` 删行（清旧工作区/cache）再 prepare 新工作区、再新建（B_20261203_2009），不报
     "already exists"——`SHUTDOWN` 是永久退场终态（行保留是历史记录），同名重建是合法操作
     （删行 + 全新 spawn，非"复活"，与 B_10 的禁复活正交）。两条注册路径共用 `tool_member.register_teammate`
     （card id / mode / options 只在一处推导）。注册与拉起分离不变——内联成员由调度器交接

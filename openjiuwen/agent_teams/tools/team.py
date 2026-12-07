@@ -1023,6 +1023,24 @@ class TeamBackend:
             goal=goal,
         )
 
+        # All validations passed — clear the departed row *before* preparing
+        # the new workspace. delete_member's _cleanup_member_after_deletion
+        # releases the old workspace and clears the cache (desc/prompt), so it
+        # must run before prepare_member_workspace + write_member_identity build
+        # the new workspace and prime the cache — otherwise the cleanup would
+        # tear down what the prepare step just built (PR #4156 review).
+        # The delete + create is not one transaction, so a create_member failure
+        # leaves the history row already gone; report that explicitly rather
+        # than hiding it behind a generic "rejected" message. The return value
+        # is checked so a concurrent respawn that already deleted the row
+        # surfaces here instead of failing at create_member with a misleading
+        # "duplicate" error.
+        if stale_row_needs_clearing:
+            if not await self.delete_member(member_name):
+                return MemberOpResult.fail(
+                    f"Member {member_name} departed row vanished while re-spawning; retry"
+                )
+
         # Resolve the latest identity from the evolvable md before writing the
         # db row. ``prepare_member_workspace`` builds the in-team root first
         # (link for dynamic/predefined, in-team real dir for external_cli/leader)
@@ -1061,19 +1079,6 @@ class TeamBackend:
                 desc_to_write = resolved_desc
             if resolved_prompt is not None:
                 prompt_to_write = resolved_prompt
-
-        # All validations passed and the workspace is primed — now it is safe
-        # to clear the departed row. The delete + create is not one transaction,
-        # so a create_member failure leaves the history row already gone; report
-        # that explicitly rather than hiding it behind a generic "rejected"
-        # message. The return value is checked so a concurrent respawn that
-        # already deleted the row surfaces here instead of failing at
-        # create_member with a misleading "duplicate" error.
-        if stale_row_needs_clearing:
-            if not await self.delete_member(member_name):
-                return MemberOpResult.fail(
-                    f"Member {member_name} departed row vanished while re-spawning; retry"
-                )
 
         success = await self.db.member.create_member(
             member_name=member_name,
@@ -3039,12 +3044,15 @@ class TeamBackend:
         return True
 
     async def delete_member(self, member_name: str) -> bool:
-        """Delete a departed member row and clean up its workspace / tasks.
+        """Delete a terminal-SHUTDOWN member row and clean up its workspace / tasks.
 
-        The member must already be in a departed state
-        (:data:`MEMBER_DEPARTED_STATUSES`); the DAO enforces this in its
-        ``WHERE`` clause. Used by :meth:`spawn_member` to clear a departed
-        row so the same member name can be re-created (issue #2504).
+        The member must already be in the terminal ``SHUTDOWN`` state; the DAO
+        enforces this in its ``WHERE`` clause (``SHUTDOWN`` only —
+        ``SHUTDOWN_REQUESTED`` is excluded because the member's runtime may
+        still be alive and its ``finalize_member`` could flip a freshly
+        re-created row to ``READY``, stranding the respawn). Used by
+        :meth:`spawn_member` to clear a departed row so the same member name
+        can be re-created (issue #2504).
 
         The departed row is deleted first — the DAO's status guard is the
         single authority for "this name is safe to clear". Only when the

@@ -419,11 +419,12 @@ class MemberDao:
     async def delete_unstarted_member(self, member_name: str, team_name: str) -> bool:
         """Delete a member row that nothing has touched yet (status UNSTARTED).
 
-        The only member-delete path in the DAO, and deliberately guarded: it
-        exists to roll back an inline member whose task batch failed to land
+        The ``UNSTARTED``-guarded delete path in the DAO, deliberately narrow:
+        it exists to roll back an inline member whose task batch failed to land
         (``create_task`` wrote the row before ``add_graph``, F_118). A row that
         has left UNSTARTED has a runtime, a mailbox or a task bound to it and
-        is never deleted here.
+        is never deleted here — terminal-``SHUTDOWN`` rows are cleared by
+        :meth:`delete_member_row` instead.
         """
         async with self._sessions.write() as session:
             result = await session.execute(
