@@ -9,7 +9,8 @@ import os
 import uuid
 import warnings
 from collections.abc import Mapping
-from contextlib import AbstractAsyncContextManager, ExitStack, aclosing, contextmanager, suppress
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, ExitStack, aclosing, contextmanager, suppress
+from contextvars import copy_context
 from dataclasses import replace
 from pathlib import Path
 from typing import (
@@ -89,6 +90,8 @@ from openjiuwen.core.single_agent.rail.base import (
     log_rail_init_breakdown,
 )
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+from openjiuwen.core.sys_operation.cwd import get_project_root
+from openjiuwen.core.sys_operation.execution_runtime import ExecutionBusyError, runtime as execution_runtime
 from openjiuwen.harness.goal.manager import GoalManager
 from openjiuwen.harness.goal.schema import GoalRecord, GoalStatus
 from openjiuwen.harness.image_modality_probe import (
@@ -365,6 +368,7 @@ class DeepAgent(BaseAgent):
         self._stream_process_task: Optional[asyncio.Task] = None
         self._auto_invoke_scheduled: bool = False
         self._bound_session_id: Optional[str] = None
+        self._interaction_project_root: Optional[str] = None
         self._load_records: dict[str, LoadRecord] = {}
         self._active_agent_template: tuple[str, str] | None = None
         self._session_toolkit: SessionToolkit | None = None
@@ -385,6 +389,7 @@ class DeepAgent(BaseAgent):
         self._interaction_supervisor_task: Optional[asyncio.Task[None]] = None
         self._interaction_forwarder_task: Optional[asyncio.Task[None]] = None
         self._interaction_round_task: Optional[asyncio.Task[None]] = None
+        self._interaction_capture_active = False
         self._interaction_emit_tasks: set[asyncio.Task[Any]] = set()
         self._interaction_round_forwarded: Optional[asyncio.Event] = None
         self._interaction_start_lock = asyncio.Lock()
@@ -4315,8 +4320,11 @@ class DeepAgent(BaseAgent):
         coordinator, controller = await self._setup_task_loop(session)
         session_id = session.get_session_id()
         if self._bound_session_id != session_id:
+            # Read the scheduler's startup root without installing a CWD state.
+            project_root = copy_context().run(get_project_root)
             await controller.bind_session(session)
             self._bound_session_id = session_id
+            self._interaction_project_root = project_root
         self._loop_session = session
         return coordinator, controller
 
@@ -4391,6 +4399,14 @@ class DeepAgent(BaseAgent):
                         else 600.0
                     )
                     result = await controller.wait_round_completion(timeout=timeout)
+                error = result.get("error")
+                result_type = result.get("result_type")
+                if error == "aborted" or result_type == "aborted":
+                    execution_runtime.record_error(asyncio.CancelledError())
+                elif error or result_type == "error":
+                    execution_runtime.record_error(
+                        RuntimeError(str(error or result.get("output") or "Execution failed"))
+                    )
                 result = await self._trigger_turn_complete(ctx, session, result)
                 await self._write_round_result_to_stream(result, session)
                 invoke_inputs.result = result
@@ -4655,6 +4671,18 @@ class DeepAgent(BaseAgent):
             self._event_manager.discard_all_work()
             await self._interaction_output.shutdown()
             await self._cancel_active_round(reason="stop")
+            join_cancellation = None
+            round_task = self._interaction_round_task if self._interaction_capture_active else None
+            if round_task is not None and round_task is not asyncio.current_task() and not round_task.done():
+                forwarded = self._interaction_round_forwarded
+                if self._active_interaction_round is None and forwarded is not None:
+                    forwarded.set()
+                # Keep a timed-out captured round owned until it finishes.
+                try:
+                    await asyncio.wait({round_task}, timeout=1.5)
+                except asyncio.CancelledError as exc:
+                    # Finish interaction teardown before reporting cancellation of the join.
+                    join_cancellation = exc
 
             for task in (self._interaction_supervisor_task, self._interaction_forwarder_task):
                 if task is not None and not task.done():
@@ -4687,7 +4715,10 @@ class DeepAgent(BaseAgent):
             self._event_manager.discard_all_work()
             self._try_transition_interaction_phase(InteractionPhase.TERMINATED)
             self._active_interaction_round = None
-            self._interaction_round_task = None
+            if not self._interaction_capture_active:
+                self._interaction_round_task = None
+            if join_cancellation is not None:
+                raise join_cancellation
         finally:
             if interaction_session is not None:
                 get_agent_runtime().unbind(interaction_session.get_session_id(), self)
@@ -5095,9 +5126,7 @@ class DeepAgent(BaseAgent):
 
                 self._interaction_round_task = asyncio.create_task(self._execute_round(work))
                 await asyncio.wait({self._interaction_round_task})
-                if self._interaction_round_forwarded is not None:
-                    with suppress(asyncio.TimeoutError):
-                        await asyncio.wait_for(self._interaction_round_forwarded.wait(), timeout=2.0)
+                await self._wait_for_round_output()
                 self._interaction_round_task = None
                 self._interaction_round_forwarded = None
         except asyncio.CancelledError:
@@ -5105,6 +5134,11 @@ class DeepAgent(BaseAgent):
         except Exception:
             logger.exception("[DeepAgent] supervisor failed")
             self._try_transition_interaction_phase(InteractionPhase.IDLE)
+
+    async def _wait_for_round_output(self) -> None:
+        if self._interaction_round_forwarded is not None:
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._interaction_round_forwarded.wait(), timeout=2.0)
 
     async def _promote_loop_follow_ups(self) -> None:
         controller = self.loop_controller
@@ -5186,6 +5220,45 @@ class DeepAgent(BaseAgent):
             return False
 
     async def _execute_round(self, work: RoundWorkItem) -> None:
+        capture = self._deep_config is not None and (
+            work.kind == "user" and work.request_id and work.inputs.get("capture_execution") is True
+        )
+        if not capture or not execution_runtime.has_middlewares():
+            if capture:
+                logger.warning("capture_execution was requested, but no execution middleware is registered")
+            await self._execute_interaction_work(work)
+            return
+
+        try:
+            async with AsyncExitStack() as scope:
+                continuation = await self._execute_interaction_work(work, scope, start_capture=True)
+                while continuation is not None:
+                    await self._wait_for_round_output()
+                    continuation = self._event_manager.take_continuation(continuation)
+                    if continuation is None:
+                        break
+                    continuation = await self._execute_interaction_work(continuation, scope)
+        except asyncio.CancelledError:
+            logger.info("[DeepAgent] round cancelled")
+        except Exception:
+            self._report_interaction_round_failure()
+        finally:
+            self._interaction_capture_active = False
+            if self._interaction_phase is InteractionPhase.TERMINATED:
+                self._interaction_round_task = None
+
+    def _report_interaction_round_failure(self) -> None:
+        logger.exception("[DeepAgent] round execution failed")
+        self._emit_interaction_event(
+            InteractionEvent.execution_error(
+                code="round_execution_error",
+                message="round execution failed",
+            )
+        )
+
+    async def _execute_interaction_work(
+        self, work: RoundWorkItem, scope: AsyncExitStack | None = None, *, start_capture: bool = False,
+    ) -> RoundWorkItem | None:
         if not self._is_interaction_running():
             return
         if not self._try_transition_interaction_phase(InteractionPhase.RUNNING):
@@ -5198,6 +5271,7 @@ class DeepAgent(BaseAgent):
         self._event_manager.mark_started(work)
         continuation_enqueued = False
         round_succeeded = False
+        continuation = None
         try:
             if session is None or not self._interaction_output.has_consumer():
                 return
@@ -5211,17 +5285,40 @@ class DeepAgent(BaseAgent):
                 if started is None:
                     return
 
-            outcome: RoundOutcome = await self.run_one_round(
-                work, task_id, session
-            )
+            if scope is not None:
+                if start_capture:
+                    try:
+                        await scope.enter_async_context(execution_runtime.request(
+                            self._interaction_project_root or get_project_root(),
+                            session.get_session_id(), work.request_id, task_id=task_id, wait_timeout=1.5,
+                        ))
+                        self._interaction_capture_active = True
+                    except ExecutionBusyError as exc:
+                        # Complete this request with an error. The caller decides whether to retry.
+                        if self._is_interaction_running() and self._interaction_output.has_consumer():
+                            await session.write_stream(OutputSchema(
+                                type="answer", index=0,
+                                payload={"result_type": "error", "code": "execution_busy", "output": str(exc)},
+                            ))
+                        return
+                    if not self._is_interaction_running() or not self._interaction_output.has_consumer():
+                        return
+                else:
+                    execution_runtime.bind_task(task_id)
+            outcome = await self.run_one_round(work, task_id, session)
             if not self._is_interaction_running():
                 return
             if outcome.next_work is not None:
-                self._event_manager.push_user(outcome.next_work)
                 continuation_enqueued = True
+                if scope is not None and outcome.next_work.request_id == work.request_id:
+                    # Keep the native request binding until its own work ends.
+                    continuation = outcome.next_work
+                self._event_manager.push_user(outcome.next_work, first=continuation is not None)
                 self._notify_work()
             round_succeeded = outcome.error_code is None
             if outcome.error_code is not None:
+                if scope is not None:
+                    execution_runtime.record_error(RuntimeError(outcome.error_message or outcome.error_code))
                 self._emit_interaction_event(
                     InteractionEvent.execution_error(
                         code=outcome.error_code,
@@ -5229,15 +5326,13 @@ class DeepAgent(BaseAgent):
                     )
                 )
         except asyncio.CancelledError:
+            if scope is not None:
+                raise
             logger.info("[DeepAgent] round cancelled")
         except Exception:
-            logger.exception("[DeepAgent] round execution failed")
-            self._emit_interaction_event(
-                InteractionEvent.execution_error(
-                    code="round_execution_error",
-                    message="round execution failed",
-                )
-            )
+            if scope is not None:
+                raise
+            self._report_interaction_round_failure()
         finally:
             owner = self._moa_scope_owner
             if owner is not None:
@@ -5251,6 +5346,7 @@ class DeepAgent(BaseAgent):
                     forwarded.set()
             self._active_interaction_round = None
             self._try_transition_interaction_phase(InteractionPhase.IDLE)
+        return continuation
 
     def _load_goal_record_locked(self) -> Optional[GoalRecord]:
         if self.goal_manager is None:
