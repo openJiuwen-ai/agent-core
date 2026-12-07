@@ -42,6 +42,7 @@ class BundleMember:
     path: str
     root: Path
     requires: tuple[tuple[str, str], ...] = ()
+    enable: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,8 +73,14 @@ def read_bundle_json(root: Path) -> dict[str, Any] | None:
     return document if isinstance(document, Mapping) else None
 
 
-def read_bundle_spec(root: Path) -> BundleSpec:
+def read_bundle_spec(
+    root: Path, *, validate_dependencies: bool = True, conflict_detection: bool = False,
+) -> BundleSpec:
     """Validate a bundle directory and return its members and dependency order.
+
+    Conflict-aware hosts defer disabled members' own dependencies until enable.
+    Requirements on a disabled member stay visible to conflict detection.
+    They can skip dependency validation while collecting preflight inputs.
 
     Raises:
         ExtensionFailure: The root is not a bundle, a member is invalid, the
@@ -150,10 +157,11 @@ def read_bundle_spec(root: Path) -> BundleSpec:
                 domain=member_domain,
                 path=member_path,
                 root=member_root,
-                requires=tuple(
+                requires=() if conflict_detection and not member_manifest.enable else tuple(
                     (dependency.package_id, dependency.version)
                     for dependency in member_manifest.requires_packages
                 ),
+                enable=member_manifest.enable,
             )
         )
     for member in members:
@@ -167,7 +175,8 @@ def read_bundle_spec(root: Path) -> BundleSpec:
                 reason=f"bundle member version is invalid: {member.path}: {exc}",
             ) from exc
     spec = BundleSpec(bundle_id=manifest.package_id, version=manifest.version, members=tuple(members))
-    _validate_member_dependencies(spec)
+    if validate_dependencies:
+        _validate_member_dependencies(spec, conflict_detection=conflict_detection)
     return spec
 
 
@@ -206,14 +215,14 @@ def bundle_version_dir(install_dir: Path, bundle_id: str, version: str) -> Path:
     return Path(install_dir).expanduser().resolve() / bundle_id / version
 
 
-def _validate_member_dependencies(spec: BundleSpec) -> None:
+def _validate_member_dependencies(spec: BundleSpec, *, conflict_detection: bool) -> None:
     """Check member-to-member requirements against the declared member versions."""
 
     by_id = {member.package_id: member for member in spec.members}
     for member in spec.members:
         for package_id, required in member.requires:
             dependency = by_id.get(package_id)
-            if dependency is None:
+            if dependency is None or (conflict_detection and not dependency.enable):
                 continue
             try:
                 matched = specifier_matches(dependency.version, required)

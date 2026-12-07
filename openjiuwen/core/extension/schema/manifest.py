@@ -3,7 +3,7 @@
 
 """Parsed package manifest (manifest.json). Field names follow the package file, not Python style."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,3 +40,5 @@ class Manifest:
     enable: bool = True
     #: A bundle root carries member packages and is never loaded as a package.
     is_bundle: bool = False
+    # Preserve the alternate label for localized diagnostics without changing package identity.
+    display_name_en: str | None = field(default=None, compare=False, repr=False)

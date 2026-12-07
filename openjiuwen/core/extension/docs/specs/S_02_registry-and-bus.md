@@ -7,7 +7,7 @@
 | 类型 | spec |
 | 编号 / slug | `S_02 / registry-and-bus` |
 | 关联模块 | `openjiuwen/core/extension/`；九类事件登记模块在 `openjiuwen/core/events/builtins/` |
-| 最近一次修订日期 | 2026-11-24 |
+| 最近一次修订日期 | 2026-12-12 |
 | 关联 feature | [F_03](../features/F_03_registry.md)、[F_04](../features/F_04_bus-wiring.md)、[F_06](../features/F_06_package-enable.md) |
 | 设计依据 | [开发计划](../designs/extension-development-plan.md)、[架构](../designs/extension-architecture.md) |
 
@@ -36,9 +36,11 @@
 | `install(source)` | `package.install` | 每个包一个 `ActivationReport` |
 | `uninstall(package_id)` | `package.uninstall` | 一个 `ActivationReport` |
 | `reload(package_id)` | `package.reload` | 一个 `ActivationReport` |
-| `set_enabled(package_id, enabled)` | 内部复用安装或卸载编排 | 一个 `ActivationReport` |
+| `set_enabled(package_id, enabled, *, root=None)` | 内部复用安装或卸载编排 | 一个 `ActivationReport` |
 
-`set_enabled` 不新增管理事件。`enabled=True` 先将受管副本写为启用，再按安装的 plan/apply 路径发布；失败时恢复为禁用。`enabled=False` 采用卸载的依赖、在途调用、注销和资源清理约束，但不删除受管安装副本，最后写入禁用状态。成功结果的 `operation` 为 `enable` 或 `disable`。该方法只接受通用包标识和布尔状态，不包含宿主产品概念。
+`set_enabled` 不新增管理事件。`enabled=True` 先将受管副本写为启用，再按安装的 plan/apply 路径发布；失败时恢复为禁用。`enabled=False` 采用卸载的依赖、在途调用、注销和资源清理约束，但不删除受管安装副本，最后写入禁用状态。成功结果的 `operation` 为 `enable` 或 `disable`。
+
+宿主若限定了已接纳的安装副本，可传入 `root=独立包根目录`，避免运行期间新复制的同名高版本被选中。宿主负责判断副本是否已接纳。Core 校验目录、清单、包身份和宿主域。目标为组合包成员、目标与已注册成员共用同一 ID 和版本、或其他副本正在运行时，拒绝操作并保留原状态。不传 `root` 时按 ID 选版。启用冲突检测后，若无运行实例且最高版本已关闭、旧版仍开启，按 ID 关闭会返回 `EXTENSION_PACKAGE_BUSY`，要求指定副本。所有副本都已关闭时重复关闭仍成功。
 
 `init(event_bus, *, host_event_types=None, host_handlers=None, store=None, states=None,`
 `state_dependencies=None, cleanup_callbacks=())`
@@ -64,6 +66,7 @@ async def open_install_dir(
     self, install_dir: Path, *, report_path: Path, host_version: str | None = None,
     domain: str | None = None, allowed_domains: Collection[str] | None = None,
     poll_interval: float = 0.5, dependency_timeout: float = 300.0, lock_timeout: float = 5.0,
+    conflict_detection: bool = False,
 ) -> None: ...
 
 async def load_installed(
@@ -73,7 +76,9 @@ async def begin_shutdown(self) -> None: ...
 async def close(self) -> None: ...
 ```
 
-报告路径必传，时间单位均为秒。open 完成运行锁与进程登记，不安装包；load 默认从根目录完整发现，也可接收宿主在启动时截取的安装副本快照，快照项可为 Path 或字符串，但必须指向当前受管目录下的 `<package.id>/<version>`，越界或经符号链接重定向的路径按包级失败拒绝且不写回；随后选版、稳定排序，再筛出当前域逐包激活。传入快照后 Core 不重新扫描目录。
+报告路径必传，时间单位均为秒。open 完成运行锁与进程登记，不安装包。load 默认从根目录完整发现，也可接收宿主在启动时截取的安装副本快照。快照项可为 Path 或字符串，必须指向当前受管目录下的 `<package.id>/<version>` 或已经注册的组合包成员根。越界或经符号链接重定向的路径按包级失败拒绝且不写回。随后选版、稳定排序，再筛出当前域逐包激活。传入快照后 Core 不重新扫描目录。
+
+默认沿用原来的依赖等待策略。设置 `conflict_detection=True` 后，只有进入启动计划的操作才会轮询等待依赖。比如 Gateway 已启动，AgentServer 的依赖包在共享计划中但尚未开始加载，Gateway 默认每 0.5 秒查询一次，最多等待 300 秒。依赖不在计划中且未生效、已明确失败或版本不符时，直接返回失败。运行中的安装、重新开启和重载只检查当前状态，依赖仍在等待或加载时立即返回未满足。关闭和卸载仍检查其他包对目标的依赖。启用条件与组合包注册规则见 [S_01](S_01_package-loading.md)。
 `domain=None` 保留全量加载；不能和按域实例混用同一报告。每个执行范围只允许一个存活执行者。
 宿主停机先 begin_shutdown 拒绝新操作并结束在途管理任务，撤销本地 Handler 和资源后 close 释放运行锁。
 报告读写、依赖占用及重启规则见 [F_05](../features/F_05_domain-install-report.md)。

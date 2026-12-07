@@ -37,13 +37,14 @@ def _write(root, package_id, domain, version="1.0.0", requires=()):
     return root
 
 
-async def _registry(root, domain, *, timeout=1.0):
+async def _registry(root, domain, *, timeout=1.0, conflict_detection=False):
     bus = ExtensionEventBus()
     bus.register_event_type(BUSINESS_EVENT, match_event_input, echo_core_handler)
     registry = Registry()
     await registry.init(bus)
     await registry.open_install_dir(root, report_path=root.parent / "report.yaml", domain=domain,
-                                    poll_interval=0.01, dependency_timeout=timeout, lock_timeout=5.0)
+                                    poll_interval=0.01, dependency_timeout=timeout, lock_timeout=5.0,
+                                    conflict_detection=conflict_detection)
     return registry, bus
 
 
@@ -82,13 +83,14 @@ async def test_sdk_arbitrary_domain_and_no_domain_mode(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_cross_domain_wait_and_reverse_dependency_protection(tmp_path):
+@pytest.mark.parametrize("conflict_detection", [False, True])
+async def test_cross_domain_wait_and_reverse_dependency_protection(tmp_path, conflict_detection):
     root = tmp_path / "installed"
     _write(root / "a" / "1.0.0", "a", "worker-a", requires=(PackageDependency("b", ">=1.0.0"),))
     _write(root / "b" / "1.0.0", "b", "worker-b")
     # Exercise successful dependency handoff without a one-second CI scheduling deadline.
-    a, a_bus = await _registry(root, "worker-a", timeout=5)
-    b, b_bus = await _registry(root, "worker-b")
+    a, a_bus = await _registry(root, "worker-a", timeout=5, conflict_detection=conflict_detection)
+    b, b_bus = await _registry(root, "worker-b", conflict_detection=conflict_detection)
     try:
         task = asyncio.create_task(a.load_installed())
         for _ in range(100):
@@ -102,13 +104,228 @@ async def test_cross_domain_wait_and_reverse_dependency_protection(tmp_path):
         assert reports[0].status == "SUCCESS", reports[0].error
         assert [item.package_id for item in a.runtime.active_packages()] == ["a"]
         assert [item.package_id for item in b.runtime.active_packages()] == ["b"]
+        with pytest.raises(ExtensionFailure) as blocked:
+            await a.context.install_report.check_disable("b", "1.0.0")
+        assert blocked.value.status.name == "EXTENSION_PACKAGE_IN_USE"
+        await a.context.install_report.check_disable("b", "2.0.0")
         assert (await b.uninstall("b")).error.code == "EXTENSION_PACKAGE_IN_USE"
         assert (await a.uninstall("a")).status == "SUCCESS"
+        await a.context.install_report.check_disable("b", "1.0.0")
         assert (await b.uninstall("b")).status == "SUCCESS"
         assert await a.context.install_report.read_packages() == {}
     finally:
         await _close(a, a_bus)
         await _close(b, b_bus)
+
+
+@pytest.mark.asyncio
+async def test_startup_waits_for_foreign_bundle_member_before_its_owner_opens(tmp_path):
+    root = tmp_path / "installed"
+    bundle = root / "suite" / "1.0.0"
+    left = _write(bundle / "plugins/a", "a", "a", requires=(PackageDependency("b", ""),))
+    right = _write(bundle / "plugins/b", "b", "b")
+    (bundle / "manifest.json").write_text(json.dumps({
+        "package_type": "extension", "schemaVersion": 1, "is_bundle": True,
+        "package": {"id": "suite", "version": "1.0.0"},
+        "members": [{"path": "plugins/a"}, {"path": "plugins/b"}],
+    }), encoding="utf-8")
+
+    def register(manager):
+        manager.register_managed_root("a", "1.0.0", left, match_domain=False)
+        manager.register_managed_root("b", "1.0.0", right, match_domain=False)
+
+    a, a_bus = await _registry(root, "a", timeout=10, conflict_detection=True)
+    with pytest.raises(ExtensionFailure, match="belongs to"):
+        a.package_manager.register_managed_root("b", "1.0.0", right)
+    register(a.package_manager)
+    task = asyncio.create_task(a.load_installed())
+    try:
+        for _ in range(100):
+            rows = await a.context.install_report.read_packages()
+            if "a" in rows and rows["a"].status == "waiting":
+                break
+            await asyncio.sleep(0.01)
+        assert set(rows) == {"a", "b"}
+        assert not task.done()
+        b, b_bus = await _registry(root, "b", conflict_detection=True)
+        try:
+            register(b.package_manager)
+            assert (await b.load_installed())[0].status == "SUCCESS"
+            assert (await task)[0].status == "SUCCESS"
+            assert [row.package_id for row in a.runtime.active_packages()] == ["a"]
+            assert [row.package_id for row in b.runtime.active_packages()] == ["b"]
+        finally:
+            await _close(b, b_bus)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await _close(a, a_bus)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict_detection", [False, True])
+async def test_runtime_enable_with_a_pending_foreign_dependency(tmp_path, conflict_detection):
+    root = tmp_path / "installed"
+    path = _write(root / "a" / "1.0.0", "a", "a", requires=(PackageDependency("b", ""),))
+    manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+    manifest["enable"] = False
+    (path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    _write(root / "b" / "1.0.0", "b", "b")
+    timeout = 300 if conflict_detection else 0.1
+    registry, bus = await _registry(root, "a", timeout=timeout, conflict_detection=conflict_detection)
+    try:
+        assert await registry.load_installed() == ()
+        result = await asyncio.wait_for(registry.set_enabled("a", True), timeout=3)
+        expected = "EXTENSION_DEPENDENCY_NOT_MET" if conflict_detection else "EXTENSION_DEPENDENCY_TIMEOUT"
+        assert result.error.code == expected
+        assert not load_manifest(path).enable
+        assert registry.runtime.get_active("a") is None
+        assert (await registry.context.install_report.read_packages())["b"].status == "pending"
+    finally:
+        await _close(registry, bus)
+
+
+@pytest.mark.asyncio
+async def test_enable_uses_only_the_accepted_standalone_root(tmp_path):
+    root = tmp_path / "installed"
+    accepted = _write(root / "demo" / "1.0.0", "demo", "a")
+    doc = json.loads((accepted / "manifest.json").read_text(encoding="utf-8"))
+    doc["enable"] = False
+    (accepted / "manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+    registry, bus = await _registry(root, "a", conflict_detection=True)
+    try:
+        assert await registry.load_installed() == ()
+        late = _write(root / "demo" / "2.0.0", "demo", "a", version="2.0.0")
+        assert (await registry.set_enabled("demo", True, root=accepted)).status == "SUCCESS"
+        assert registry.runtime.get_active("demo").root == accepted
+        with pytest.raises(ExtensionFailure, match="another copy is active"):
+            await registry.set_enabled("demo", False, root=late)
+        assert (await registry.set_enabled("demo", False, root=accepted)).status == "SUCCESS"
+        assert not load_manifest(accepted).enable
+        assert load_manifest(late).enable
+        outside = _write(tmp_path / "outside", "demo", "a")
+        wrong_id = _write(root / "other" / "1.0.0", "other", "a")
+        wrong_version = _write(root / "demo" / "3.0.0", "demo", "a")
+        foreign = _write(root / "foreign" / "1.0.0", "foreign", "b")
+        for target in (outside, wrong_id, wrong_version):
+            with pytest.raises(ExtensionFailure):
+                await registry.set_enabled("demo", True, root=target)
+        with pytest.raises(ExtensionFailure, match="belongs to"):
+            await registry.set_enabled("foreign", True, root=foreign)
+        member = _write(root / "suite" / "1.0.0" / "plugins/demo", "demo", "a")
+        registry.package_manager.register_managed_root("demo", "1.0.0", member)
+        for target in (member, accepted):
+            with pytest.raises(ExtensionFailure, match="standalone"):
+                await registry.set_enabled("demo", True, root=target)
+        assert registry.runtime.get_active("demo") is None
+        assert not load_manifest(accepted).enable
+        assert load_manifest(member).enable
+    finally:
+        await _close(registry, bus)
+
+
+@pytest.mark.asyncio
+async def test_disable_needs_a_root_when_only_an_older_version_is_enabled(tmp_path):
+    root = tmp_path / "installed"
+    older = _write(root / "demo" / "1.0.0", "demo", "a")
+    newest = _write(root / "demo" / "2.0.0", "demo", "a", version="2.0.0")
+    path = newest / "manifest.json"
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["enable"] = False
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    registry, bus = await _registry(root, "a", conflict_detection=True)
+    try:
+        assert await registry.load_installed() == ()
+        with pytest.raises(ExtensionFailure, match="specify its standalone root"):
+            await registry.set_enabled("demo", False)
+        assert load_manifest(older).enable
+        assert not load_manifest(newest).enable
+        assert (await registry.set_enabled("demo", False, root=newest)).status == "SUCCESS"
+        assert load_manifest(older).enable
+        assert (await registry.set_enabled("demo", False, root=older)).status == "SUCCESS"
+        assert not load_manifest(older).enable
+        assert (await registry.set_enabled("demo", False)).status == "SUCCESS"
+    finally:
+        await _close(registry, bus)
+
+
+@pytest.mark.asyncio
+async def test_uninstall_cannot_retain_the_target_itself(tmp_path):
+    root = tmp_path / "installed"
+    registry, bus = await _registry(root, "a", conflict_detection=True)
+    try:
+        base = _write(tmp_path / "base", "base", "a")
+        child = _write(tmp_path / "child", "child", "a", requires=(PackageDependency("base", ""),))
+        assert all(report.status == "SUCCESS" for report in await registry.install([base, child]))
+        active = registry.runtime.get_active("base")
+        service = registry.context.install_report
+        manifest = load_manifest(active.root)
+        for target in (None, active.root, base):
+            with pytest.raises(ExtensionFailure, match="retained package"):
+                await service.begin_operation(
+                    manifest, "uninstall", retained_active=active, removal_root=target,
+                )
+        state = (await service.read_packages())["base"]
+        assert state.pending is None and state.dependency_version == "1.0.0"
+        assert (await registry.uninstall("base")).error.code == "EXTENSION_PACKAGE_IN_USE"
+        assert active.root.is_dir()
+        assert (await registry.uninstall("child")).status == "SUCCESS"
+    finally:
+        await _close(registry, bus)
+
+
+@pytest.mark.asyncio
+async def test_same_version_retention_needs_a_distinct_standalone_root(tmp_path):
+    root = tmp_path / "installed"
+    member = _write(root / "suite" / "2.0.0" / "plugins" / "demo", "demo", "a")
+    registry, bus = await _registry(root, "a", conflict_detection=True)
+    try:
+        registry.package_manager.register_managed_root("demo", "1.0.0", member)
+        assert (await registry.load_installed((member,)))[0].status == "SUCCESS"
+        active = registry.runtime.get_active("demo")
+        assert active.root == member
+        copy = _write(root / "demo" / "1.0.0", "demo", "a")
+        manifest = load_manifest(copy)
+        service = registry.context.install_report
+        token = await service.begin_operation(manifest, "uninstall", retained_active=active, removal_root=copy)
+        await service.validate_operation(token, manifest, "uninstall")
+        report = ActivationReport("", "demo", "uninstall", "SUCCESS", None, None)
+        with pytest.raises(ExtensionFailure, match="retained package copy changed"):
+            await service.finish_operation(token, report=report, active=replace(active, root=copy))
+        await service.finish_operation(token, report=report, active=active)
+        assert (await service.read_packages())["demo"].dependency_version == "1.0.0"
+    finally:
+        await _close(registry, bus)
+
+
+@pytest.mark.asyncio
+async def test_removing_only_an_inactive_copy_keeps_active_version_and_dependents(tmp_path):
+    root = tmp_path / "installed"
+    registry, bus = await _registry(root, "a", conflict_detection=True)
+    try:
+        base = _write(tmp_path / "base", "base", "a")
+        child = _write(tmp_path / "child", "child", "a", requires=(PackageDependency("base", "<2.0.0"),))
+        assert all(report.status == "SUCCESS" for report in await registry.install([base, child]))
+        active = registry.runtime.get_active("base")
+        other = _write(root / "base" / "2.0.0", "base", "a", version="2.0.0")
+        manifest = load_manifest(other)
+        service = registry.context.install_report
+        with pytest.raises(ExtensionFailure, match="retained package"):
+            await service.begin_operation(manifest, "uninstall", retained_active=replace(active, version="9.0.0"))
+        token = await service.begin_operation(manifest, "uninstall", retained_active=active)
+        await service.validate_operation(token, manifest, "uninstall")
+        with service.operation_scope(token):
+            registry.package_manager.remove_installed("base", "2.0.0")
+        await service.finish_operation(
+            token, report=ActivationReport("", "base", "uninstall", "SUCCESS", None, None), active=active,
+        )
+        assert not other.exists()
+        assert (await service.read_packages())["base"].dependency_version == "1.0.0"
+        assert (await registry.uninstall("base")).error.code == "EXTENSION_PACKAGE_IN_USE"
+        assert (await registry.uninstall("child")).status == "SUCCESS"
+        assert (await registry.uninstall("base")).status == "SUCCESS"
+    finally:
+        await _close(registry, bus)
 
 
 @pytest.mark.asyncio
