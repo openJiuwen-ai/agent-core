@@ -21,7 +21,8 @@ _LAZY_MILVUS = [
     "MilvusIndexer",
 ]
 _LAZY_CHROMA = ["ChromaIndexer", "ChromaVectorStore", "ChromaVectorField"]
-_LAZY_OPENAI = ["OpenAIEmbedding", "VLLMEmbedding", "DashscopeEmbedding", "parse_base64_embedding"]
+_LAZY_OPENAI = ["OpenAIEmbedding", "VLLMEmbedding", "parse_base64_embedding"]
+_LAZY_DASHSCOPE = ["DashscopeEmbedding"]
 _LAZY_HTTPX = ["StandardReranker", "ChatReranker", "DashscopeReranker"]
 _LAZY_PARSER = [
     "AutoFileParser",
@@ -51,6 +52,7 @@ _LAZY_ATTRIBUTES = (
     _LAZY_MILVUS
     + _LAZY_CHROMA
     + _LAZY_OPENAI
+    + _LAZY_DASHSCOPE
     + _LAZY_HTTPX
     + _LAZY_PARSER
     + _LAZY_KNOWLEDGE_BASE
@@ -70,7 +72,6 @@ def _load_httpx():
 
 
 def _load_openai():
-    from openjiuwen.core.retrieval.embedding.dashscope_embedding import DashscopeEmbedding
     from openjiuwen.core.retrieval.embedding.openai_embedding import OpenAIEmbedding
     from openjiuwen.core.retrieval.embedding.utils import parse_base64_embedding
     from openjiuwen.core.retrieval.embedding.vllm_embedding import VLLMEmbedding
@@ -78,6 +79,11 @@ def _load_openai():
     _LAZY_IMPORT_CACHE["OpenAIEmbedding"] = OpenAIEmbedding
     _LAZY_IMPORT_CACHE["VLLMEmbedding"] = VLLMEmbedding
     _LAZY_IMPORT_CACHE["parse_base64_embedding"] = parse_base64_embedding
+
+
+def _load_dashscope():
+    from openjiuwen.core.retrieval.embedding.dashscope_embedding import DashscopeEmbedding
+
     _LAZY_IMPORT_CACHE["DashscopeEmbedding"] = DashscopeEmbedding
 
 
@@ -146,6 +152,8 @@ def lazy_load(name: str) -> Optional[object]:
     """
     if name in _LAZY_OPENAI:
         _load_openai()
+    elif name in _LAZY_DASHSCOPE:
+        _load_dashscope()
     elif name in _LAZY_MILVUS:
         _load_milvus()
     elif name in _LAZY_CHROMA:
