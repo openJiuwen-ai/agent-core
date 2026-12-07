@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import pytest
 
+from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     InvokeInputs,
@@ -657,3 +658,136 @@ async def test_default_waits_for_prefetch():
     await rail.before_model_call(ctx)
     await releaser
     assert len(await _attached(agent)) == 1
+
+
+_WRAPPED = '你收到一条消息：\n{"timestamp": "2026-12-02 15:57:07", "content": "what did we decide?"}'
+
+
+def _invoke_ctx(agent, query, raw_query=""):
+    run_context = RunContext(extra={"raw_query": raw_query}) if raw_query else None
+    ctx = MockCallbackContext(InvokeInputs(query=query, run_context=run_context))
+    ctx.agent = agent
+    ctx.session = MockSession()
+    return ctx
+
+
+def _model_ctx(agent, last_user_text, raw_query=""):
+    ctx = MockCallbackContext(ModelCallInputs(messages=[{"role": "user", "content": last_user_text}]))
+    ctx.extra = {"run_context": RunContext(extra={"raw_query": raw_query})} if raw_query else {}
+    ctx.agent = agent
+    ctx.session = MockSession()
+    return ctx
+
+
+@pytest.mark.asyncio
+async def test_permission_resume_without_raw_query_reuses_first_prefetch(monkeypatch):
+    """点确认卡恢复：输入是 InteractiveInput，没有 raw_query，历史里只有包装后的用户消息。"""
+    from openjiuwen.harness.rails.memory import external_memory_rail as module
+
+    warnings = []
+    monkeypatch.setattr(module.logger, "warning", lambda *args, **kwargs: warnings.append(args))
+    provider = MockMemoryProvider()
+    rail, agent = _wired_rail(provider)
+    raw = "what did we decide?"
+
+    await rail.before_invoke(_invoke_ctx(agent, _WRAPPED, raw))
+    await rail.before_model_call(_model_ctx(agent, _WRAPPED, raw))
+    for _ in range(2):
+        await rail.before_invoke(_invoke_ctx(agent, InteractiveInput()))
+        await rail.before_model_call(_model_ctx(agent, _WRAPPED))
+
+    assert [call["query"] for call in provider.prefetch_calls] == [raw]
+    assert len(await _attached(agent)) == 1
+    assert warnings == []
+
+
+@pytest.mark.asyncio
+async def test_new_user_message_after_resume_is_searched():
+    provider = MockMemoryProvider()
+    rail, agent = _wired_rail(provider)
+    raw = "what did we decide?"
+
+    await rail.before_invoke(_invoke_ctx(agent, _WRAPPED, raw))
+    await rail.before_model_call(_model_ctx(agent, _WRAPPED, raw))
+    await rail.before_invoke(_invoke_ctx(agent, InteractiveInput()))
+    await rail.before_model_call(_model_ctx(agent, "another question"))
+
+    assert [call["query"] for call in provider.prefetch_calls] == [raw, "another question"]
+
+
+async def _finish(rail, ctx, result):
+    ctx.inputs.result = result
+    await rail.after_invoke(ctx)
+    if rail._sync_task is not None:
+        await rail._sync_task
+
+
+_INTERRUPTED = {"result_type": "interrupt", "interrupt_ids": ["call_1"]}
+
+
+@pytest.mark.asyncio
+async def test_turn_finished_after_resume_is_synced_once():
+    provider = MockMemoryProvider()
+    rail, agent = _wired_rail(provider)
+
+    ctx = _invoke_ctx(agent, _WRAPPED, "what did we decide?")
+    await rail.before_invoke(ctx)
+    await _finish(rail, ctx, dict(_INTERRUPTED))
+    for result in (dict(_INTERRUPTED), {"output": "done"}, {"output": "late click"}):
+        ctx = _invoke_ctx(agent, InteractiveInput())
+        await rail.before_invoke(ctx)
+        await _finish(rail, ctx, result)
+
+    assert [(c["user_msg"], c["assistant_msg"]) for c in provider.sync_turn_calls] == [("what did we decide?", "done")]
+
+
+@pytest.mark.asyncio
+async def test_resume_after_completed_turn_is_not_synced_again():
+    provider = MockMemoryProvider()
+    rail, agent = _wired_rail(provider)
+
+    ctx = _invoke_ctx(agent, _WRAPPED, "what did we decide?")
+    await rail.before_invoke(ctx)
+    await _finish(rail, ctx, {"output": "done"})
+    ctx = _invoke_ctx(agent, InteractiveInput())
+    await rail.before_invoke(ctx)
+    await _finish(rail, ctx, {"output": "late click"})
+
+    assert len(provider.sync_turn_calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run_kind", [RunKind.CRON, RunKind.HEARTBEAT])
+async def test_resumed_background_run_is_not_synced(run_kind):
+    provider = MockMemoryProvider()
+    rail, agent = _wired_rail(provider)
+
+    ctx = _invoke_ctx(agent, "scheduled job", "scheduled job")
+    ctx.inputs.run_kind = run_kind
+    await rail.before_invoke(ctx)
+    await _finish(rail, ctx, dict(_INTERRUPTED))
+    ctx = _invoke_ctx(agent, InteractiveInput())
+    await rail.before_invoke(ctx)
+    await _finish(rail, ctx, {"output": "done"})
+
+    assert provider.sync_turn_calls == []
+
+
+@pytest.mark.asyncio
+async def test_resume_does_not_use_another_sessions_query():
+    class _OtherSession:
+        def get_session_id(self) -> str:
+            return "sess2"
+
+    provider = MockMemoryProvider()
+    rail, agent = _wired_rail(provider)
+
+    ctx = _invoke_ctx(agent, _WRAPPED, "what did we decide?")
+    await rail.before_invoke(ctx)
+    await _finish(rail, ctx, dict(_INTERRUPTED))
+    ctx = _invoke_ctx(agent, InteractiveInput())
+    ctx.session = _OtherSession()
+    await rail.before_invoke(ctx)
+    await _finish(rail, ctx, {"output": "done"})
+
+    assert provider.sync_turn_calls == []

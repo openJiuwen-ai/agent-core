@@ -11,6 +11,7 @@ from typing import Dict, Optional
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.tool.base import ToolCard
 from openjiuwen.core.foundation.tool.function.function import LocalFunction
+from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, RunKind
 from openjiuwen.harness.rails.base import DeepAgentRail
 from openjiuwen.core.memory.external.provider import MemoryProvider
@@ -81,6 +82,12 @@ class ExternalMemoryRail(DeepAgentRail):
         self._prefetch_wait_seconds = prefetch_wait_seconds
         self._prefetch_results: OrderedDict[str, tuple[float, str | None]] = OrderedDict()
         self._prefetch_tasks: dict[str, asyncio.Task] = {}
+        # Last user message in history -> query searched for it. An interrupt
+        # resume carries no raw_query, only the host-wrapped message.
+        self._query_by_message: OrderedDict[str, str] = OrderedDict()
+        # Session id -> user text of the turn not yet synced, so a turn that
+        # finishes in an interrupt resume is still stored.
+        self._pending_turn_query: OrderedDict[str, str] = OrderedDict()
         # Serialized sync_turn + circuit breaker
         self._sync_task: Optional[asyncio.Task] = None
         self._sync_consecutive_failures: int = 0
@@ -120,6 +127,8 @@ class ExternalMemoryRail(DeepAgentRail):
                 task.cancel()
         self._prefetch_tasks.clear()
         self._prefetch_results.clear()
+        self._query_by_message.clear()
+        self._pending_turn_query.clear()
 
         # Remove prompt sections
         if self.system_prompt_builder is not None:
@@ -166,7 +175,11 @@ class ExternalMemoryRail(DeepAgentRail):
             except Exception as e:
                 logger.error(f"[ExternalMemoryRail] Provider initialize failed: {e}")
                 return
+        if isinstance(getattr(ctx.inputs, "query", None), InteractiveInput):
+            # Interrupt resume: no user text here, before_model_call resolves it.
+            return
         query = self._resolve_user_text_for_memory(ctx)
+        self._remember_turn_query(ctx, query)
         if query and self._cached_prefetch(query) is _MISS:
             self._start_prefetch(query)
 
@@ -179,8 +192,7 @@ class ExternalMemoryRail(DeepAgentRail):
         if self.system_prompt_builder is not None:
             self.system_prompt_builder.remove_section(EXTERNAL_MEMORY_PREFETCH_SECTION)
 
-        # Use a unified user text resolution method to resolve query for prefetch
-        query = self._resolve_user_text_for_memory(ctx)
+        query = self._resolve_prefetch_query(ctx)
         if not query:
             await self._clear_prefetch_attachment(ctx)
             return
@@ -226,6 +238,34 @@ class ExternalMemoryRail(DeepAgentRail):
                 logger.warning("[ExternalMemoryRail] skip prefetch prompt attachment: %s", exc)
         else:
             await self._clear_prefetch_attachment(ctx)
+
+    def _session_key(self, ctx: AgentCallbackContext) -> str:
+        session = getattr(ctx, "session", None)
+        return str(session.get_session_id()) if session is not None else self._session_id
+
+    def _remember_turn_query(self, ctx: AgentCallbackContext, query: str) -> None:
+        """Start a new turn. Background runs are never synced, and their resume loses run_kind."""
+        key = self._session_key(ctx)
+        self._pending_turn_query.pop(key, None)
+        if not query or self._is_background_run(ctx):
+            return
+        self._pending_turn_query[key] = query
+        while len(self._pending_turn_query) > _PREFETCH_CACHE_MAX:
+            self._pending_turn_query.popitem(last=False)
+
+    def _resolve_prefetch_query(self, ctx: AgentCallbackContext) -> str:
+        """Query for this model call; a resume maps back to the query of the interrupted run."""
+        query = self._resolve_user_text_for_memory(ctx)
+        message = self._last_user_text(getattr(ctx.inputs, "messages", None))
+        if not query or not message:
+            return query
+        if query == message:
+            return self._query_by_message.get(message, query)
+        self._query_by_message[message] = query
+        self._query_by_message.move_to_end(message)
+        while len(self._query_by_message) > _PREFETCH_CACHE_MAX:
+            self._query_by_message.popitem(last=False)
+        return query
 
     def _cached_prefetch(self, query: str):
         """Cached raw context for ``query`` (may be ``None``), or ``_MISS``."""
@@ -292,11 +332,14 @@ class ExternalMemoryRail(DeepAgentRail):
                 return
             self._sync_consecutive_failures = 0
         
-        # Use a unified user text resolution method to ensure consistency between prefetch and sync_turn
-        query = self._resolve_user_text_for_memory(ctx)
         output = self._extract_assistant_output(ctx)
-        
-        if not query or not output:
+        if not output:
+            # Interrupted: keep the pending query for the resume that finishes the turn.
+            return
+        pending = self._pending_turn_query.pop(self._session_key(ctx), "")
+        is_resume = isinstance(getattr(ctx.inputs, "query", None), InteractiveInput)
+        query = pending if is_resume and pending else self._resolve_user_text_for_memory(ctx)
+        if not query:
             return
         
         # Serialize: wait for previous sync_turn to complete
@@ -391,6 +434,28 @@ class ExternalMemoryRail(DeepAgentRail):
         return False
     
     @staticmethod
+    def _last_user_text(messages) -> str:
+        """Text of the last non-empty user message, or an empty string."""
+        for msg in reversed(messages or []):
+            # Handle dict and object with role attribute
+            is_dict = isinstance(msg, dict)
+            role = msg.get("role") if is_dict else getattr(msg, "role", None)
+            if role != "user":
+                continue
+            content = msg.get("content") if is_dict else getattr(msg, "content", None)
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+            if isinstance(content, list):
+                texts = [
+                    p.get("text", "")
+                    for p in content
+                    if isinstance(p, dict) and p.get("type") == "text" and p.get("text", "").strip()
+                ]
+                if texts:
+                    return " ".join(texts).strip()
+        return ""
+
+    @staticmethod
     def _resolve_user_text_for_memory(ctx: AgentCallbackContext) -> str:
         """Resolve user text for memory storage.
 
@@ -426,33 +491,10 @@ class ExternalMemoryRail(DeepAgentRail):
                 return q.strip()
         
         # Fallback to messages field
-        if hasattr(ctx.inputs, "messages"):
-            messages = ctx.inputs.messages
-            if messages:
-                for msg in reversed(messages):
-                    # Handle dict and object with role attribute
-                    if isinstance(msg, dict):
-                        role = msg.get("role")
-                    else:
-                        role = getattr(msg, "role", None)
-                    
-                    if role == "user":
-                        if isinstance(msg, dict):
-                            content = msg.get("content")
-                        else:
-                            content = getattr(msg, "content", None)
-                        
-                        if isinstance(content, str) and content.strip():
-                            return content.strip()
-                        if isinstance(content, list):
-                            texts = [
-                                p.get("text", "") 
-                                for p in content 
-                                if isinstance(p, dict) and p.get("type") == "text" and p.get("text", "").strip()
-                            ]
-                            if texts:
-                                return " ".join(texts).strip()
-        
+        text = ExternalMemoryRail._last_user_text(getattr(ctx.inputs, "messages", None))
+        if text:
+            return text
+
         # Both query and messages are empty, log warning and return empty string
         session_id = getattr(ctx.inputs, "session_id", "unknown") if hasattr(ctx.inputs, "session_id") else "unknown"
         trace_id = id(ctx) % 10000
