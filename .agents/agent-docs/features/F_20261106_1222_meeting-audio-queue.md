@@ -122,6 +122,14 @@ missing. On Windows with Python 3.12.14 and UTF-8 mode enabled, 67 focused tests
 passed across external meeting controls, the meeting queue, the message manager,
 reserved publication IDs, and concurrent publication retries.
 
+On 2026-12-07, the PR #2574 follow-up rejected invalid recipient containers
+before route normalization. This prevents a bare name from becoming multiple
+one-character multicast destinations. Persisted JSON arrays still restore to
+ordered tuples. Three rejection cases failed on the original PR head; all 72
+focused tests passed with the fix on Windows and Python 3.12.14 in UTF-8 mode.
+The run covered recipient validation, queue recovery, external meeting
+controls, and message publication and retries.
+
 ## Current contract and remaining work
 
 The publication field contract is maintained in

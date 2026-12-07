@@ -5,7 +5,9 @@ session. The host binds trusted member identities, chooses when to publish text,
 and owns audio playback.
 
 `MeetingCoordinator`, `MeetingScope`, `MeetingRoute`, and `SpeechRequest` are
-exported from `openjiuwen.agent_teams`.
+exported from `openjiuwen.agent_teams`. Pass recipient names as a tuple or list,
+including for a single recipient such as `("reviewer",)`. A bare string or
+bytes value raises `TypeError` when constructing the route.
 
 ## Choose what waits for a speaking turn
 

@@ -42,6 +42,17 @@ async def runtime():
         reset_session_id(token)
 
 
+@pytest.mark.parametrize("recipients", ["alice", b"alice", {"alice": None}])
+def test_meeting_route_rejects_invalid_recipient_containers(recipients):
+    with pytest.raises(TypeError, match="Recipients must be a tuple or list"):
+        MeetingRoute("multicast", recipients)
+
+
+@pytest.mark.parametrize("recipients", [("alice", "bob"), ["alice", "bob"]])
+def test_meeting_route_normalizes_recipients_to_tuple(recipients):
+    assert MeetingRoute("multicast", recipients).recipients == ("alice", "bob")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", [
     MeetingRoute("direct", ("alice",)),

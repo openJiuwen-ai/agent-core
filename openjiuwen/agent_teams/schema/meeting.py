@@ -20,6 +20,8 @@ class MeetingRoute:
     protocol: str = "plain"
 
     def __post_init__(self) -> None:
+        if not isinstance(self.recipients, (tuple, list)):
+            raise TypeError("Recipients must be a tuple or list of member names")
         object.__setattr__(self, "recipients", tuple(self.recipients))
 
 
