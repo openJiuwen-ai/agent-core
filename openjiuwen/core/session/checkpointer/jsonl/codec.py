@@ -90,7 +90,7 @@ def build_envelope(seq: int, ts: float, ns: str, entity_id: str, op: str, payloa
     }
     try:
         crc = compute_crc(fields)
-    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+    except (TypeError, ValueError) as exc:
         raise ValueError(f"payload is not strictly JSON-encodable: {exc}") from exc
     return JsonlEnvelope(crc=crc, **fields)
 
@@ -101,7 +101,7 @@ def encode_line(envelope: JsonlEnvelope) -> bytes:
     try:
         text = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         return text.encode("utf-8") + b"\n"
-    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+    except (TypeError, ValueError) as exc:
         raise ValueError(f"envelope is not strictly JSON-encodable: {exc}") from exc
 
 
@@ -115,7 +115,7 @@ def decode_line(raw_line: bytes) -> JsonlEnvelope | None:
         return None
     try:
         data = json.loads(raw_line[:-1].decode("utf-8"), parse_constant=_reject_constant)
-    except (UnicodeDecodeError, ValueError, RecursionError):
+    except (ValueError, RecursionError):
         return None
     if not isinstance(data, dict) or set(data) != _ALL_FIELDS:
         return None
@@ -135,7 +135,7 @@ def decode_line(raw_line: bytes) -> JsonlEnvelope | None:
     fields = {name: data[name] for name in _FIELDS_WITHOUT_CRC}
     try:
         expected = compute_crc(fields)
-    except (TypeError, ValueError, UnicodeEncodeError):
+    except (TypeError, ValueError):
         return None
     if data["crc"] != expected:
         return None

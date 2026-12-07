@@ -3,6 +3,7 @@
 
 """Lifecycle, registration, rotation/snapshot equivalence, LRU pool, locking and E2E tests for JsonlCheckpointer."""
 
+import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -512,6 +513,136 @@ class TestLruPoolAndLocking:
         kit.set_msgs(s1, ["a", "recovered"])
         await cp1.post_agent_execute(s1)
         assert "s1" in cp1._pool
+
+    async def test_concurrent_evict_preserves_recreated_handle_and_closes_stale_once(
+        self, make_cp, kit, monkeypatch
+    ):
+        cp = make_cp(max_open_handles=10, idle_timeout_seconds=None)
+        for sid in ("s1", "s2"):
+            sess = kit.agent_session(sid=sid)
+            kit.set_msgs(sess, [f"init-{sid}"])
+            await cp.post_agent_execute(sess)
+
+        # Keep s3 pinned so the pool stays over capacity after s2 is recreated.
+        s3 = kit.agent_session(sid="s3")
+        await cp.pre_agent_execute(s3, None)
+        cp.begin_agent_steps(s3)
+        kit.set_msgs(s3, ["s3-active"])
+        await cp.save_agent_step(s3, 0, query="q")
+
+        h_s2_old = cp._pool["s2"]
+        cp._options = JsonlCheckpointerOptions(
+            root=cp.options.root,
+            max_open_handles=1,
+            idle_timeout_seconds=None,
+            fsync=False,
+        )
+
+        s1_closing_entered = asyncio.Event()
+        allow_s1_close = asyncio.Event()
+        closed_handles = []
+        orig_close_evicted = cp._close_evicted
+
+        async def wrapped_close_evicted(handle):
+            if handle.session_id == "s1":
+                s1_closing_entered.set()
+                await allow_s1_close.wait()
+            await orig_close_evicted(handle)
+            closed_handles.append(handle)
+
+        monkeypatch.setattr(cp, "_close_evicted", wrapped_close_evicted)
+
+        # E1 snapshots [s1, s2(h_s2_old), s3] and suspends while closing s1.
+        evict1 = asyncio.create_task(cp._evict())
+        await s1_closing_entered.wait()
+
+        # E2 runs concurrently, evicts and closes h_s2_old, and skips pinned s3.
+        await cp._evict()
+        assert "s2" not in cp._pool
+        assert h_s2_old.retired is True
+        assert closed_handles.count(h_s2_old) == 1
+
+        # Reopen s2 inside E1's close window so a fresh handle replaces key "s2" in the pool.
+        s2_reopened = kit.agent_session(sid="s2")
+        await cp.pre_agent_execute(s2_reopened, None)
+        cp.begin_agent_steps(s2_reopened)
+        kit.set_msgs(s2_reopened, ["init-s2", "reopened-step-0"])
+        await cp.save_agent_step(s2_reopened, 0, query="q2")
+        h_s2_new = cp._pool["s2"]
+        assert h_s2_new is not h_s2_old
+        assert len(cp._pool) == 2  # [s3(pinned), s2(h_s2_new, pinned)] -> still over capacity
+
+        # Resume E1: its stale snapshot entry for s2 must be skipped without touching h_s2_new.
+        allow_s1_close.set()
+        await evict1
+
+        assert cp._pool.get("s2") is h_s2_new
+        assert h_s2_new.retired is False
+        assert closed_handles.count(h_s2_old) == 1
+        assert h_s2_new not in closed_handles
+
+        # Subsequent writes on s2 must succeed without SessionLockConflictError.
+        kit.set_msgs(s2_reopened, ["init-s2", "reopened-step-0", "after-evict"])
+        await cp.save_agent_step(s2_reopened, 1, query="q2", final=True)
+        await cp.end_agent_steps(s2_reopened, interrupted=False)
+        await cp.end_agent_steps(s3, interrupted=False)
+        await cp.close()
+
+        verify = make_cp()
+        reader = kit.agent_session(sid="s2")
+        await verify.pre_agent_execute(reader, None)
+        assert kit.contents(reader) == ["init-s2", "reopened-step-0", "after-evict"]
+
+    async def test_concurrent_evict_skips_already_removed_key_and_continues_evicting(
+        self, make_cp, kit, monkeypatch
+    ):
+        cp = make_cp(max_open_handles=10, idle_timeout_seconds=None)
+        for sid in ("s1", "s2", "s3", "s4"):
+            sess = kit.agent_session(sid=sid)
+            kit.set_msgs(sess, [f"msg-{sid}"])
+            await cp.post_agent_execute(sess)
+
+        cp._options = JsonlCheckpointerOptions(
+            root=cp.options.root,
+            max_open_handles=1,
+            idle_timeout_seconds=None,
+            fsync=False,
+        )
+
+        s1_closing_entered = asyncio.Event()
+        allow_s1_close = asyncio.Event()
+        orig_close_evicted = cp._close_evicted
+
+        async def wrapped_close_evicted(handle):
+            if handle.session_id == "s1":
+                s1_closing_entered.set()
+                await allow_s1_close.wait()
+            await orig_close_evicted(handle)
+
+        monkeypatch.setattr(cp, "_close_evicted", wrapped_close_evicted)
+
+        # E1 snapshots [s1, s2, s3, s4] and suspends while closing s1.
+        evict1 = asyncio.create_task(cp._evict())
+        await s1_closing_entered.wait()
+
+        # Hold s3 and s4 busy so E2 evicts only s2 (without recreating it).
+        h_s3 = cp._pool["s3"]
+        h_s4 = cp._pool["s4"]
+        h_s3.users += 1
+        h_s4.users += 1
+        try:
+            await cp._evict()
+            assert "s2" not in cp._pool
+            assert list(cp._pool.keys()) == ["s3", "s4"]
+        finally:
+            h_s3.users -= 1
+            h_s4.users -= 1
+
+        # Resume E1: it must skip already-removed s2 without KeyError and continue evicting s3.
+        allow_s1_close.set()
+        await evict1
+
+        assert list(cp._pool.keys()) == ["s4"]
 
 
 class TestE2eAndPerfCompatibility:

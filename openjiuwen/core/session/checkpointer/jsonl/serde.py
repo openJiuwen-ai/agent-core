@@ -80,7 +80,7 @@ def to_json_safe(obj: Any) -> Any:
     if cls is list:
         return [to_json_safe(item) for item in obj]
     if cls is dict:
-        if not all(type(key) is str for key in obj):
+        if not all(isinstance(key, str) and key.__class__ is str for key in obj):
             return _pickle_leaf(obj)
         encoded = {key: to_json_safe(value) for key, value in obj.items()}
         if SERDE_MARKER in obj:

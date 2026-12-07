@@ -342,7 +342,7 @@ class SingleSessionJsonlEngine:
                 return self._end_offset == 0
             if self._paths.active.stat().st_size == self._end_offset:
                 return True
-            fd = os.open(self._paths.active, os.O_RDWR | _O_BINARY)
+            fd = os.open(self._paths.active, os.O_RDWR | _O_BINARY, 0o600)
             try:
                 os.ftruncate(fd, self._end_offset)
                 if self._fsync:
@@ -463,7 +463,7 @@ class SingleSessionJsonlEngine:
                 "truncating" if truncate else "archive is read-only, ignoring tail",
             )
             if truncate:
-                fd = os.open(path, os.O_RDWR | _O_BINARY)
+                fd = os.open(path, os.O_RDWR | _O_BINARY, 0o600)
                 try:
                     os.ftruncate(fd, valid_end)
                     if self._fsync:

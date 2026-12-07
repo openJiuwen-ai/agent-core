@@ -28,7 +28,7 @@ implies is the state that comes back.
 import asyncio
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -135,7 +135,9 @@ class JsonlCheckpointerOptions:
             raise ValueError(f"jsonl checkpointer root {root_path} exists and is not a directory")
         fsync = conf.get("fsync", DEFAULT_FSYNC)
         if not isinstance(fsync, bool):
-            raise ValueError(f"jsonl checkpointer conf['fsync'] must be a bool, got {fsync!r}")  # noqa: TRY004 - documented ValueError contract
+            raise ValueError(  # noqa: TRY004 - documented ValueError contract
+                f"jsonl checkpointer conf['fsync'] must be a bool, got {fsync!r}"
+            )
         idle = conf.get("idle_timeout_seconds", DEFAULT_IDLE_TIMEOUT_SECONDS)
         if idle is not None:
             if isinstance(idle, bool) or not isinstance(idle, (int, float)):
@@ -366,27 +368,34 @@ def _process_interactive_inputs(session: BaseSession, inputs: InteractiveInput) 
 class _WorkflowStoreView:
     """``exists(session)`` adapter for ``Checkpointer.validate_interactive_resume``."""
 
-    def __init__(self, checkpointer: "JsonlCheckpointer") -> None:
-        self._checkpointer = checkpointer
+    def __init__(self, exists_fn: Callable[[BaseSession], Awaitable[bool]]) -> None:
+        self._exists_fn = exists_fn
 
     async def exists(self, session: BaseSession) -> bool:
-        return await self._checkpointer._workflow_exists(session)
+        return await self._exists_fn(session)
 
 
 class JsonlGraphStore(Store):
     """``workflow-graph`` domain: one entity per graph namespace inside the session file."""
 
-    def __init__(self, checkpointer: "JsonlCheckpointer") -> None:
-        self._checkpointer = checkpointer
+    def __init__(
+        self,
+        get_fn: Callable[[str, str], Awaitable[GraphState | None]],
+        save_fn: Callable[[str, str, GraphState], Awaitable[None]],
+        delete_fn: Callable[[str, str | None], Awaitable[None]],
+    ) -> None:
+        self._get_fn = get_fn
+        self._save_fn = save_fn
+        self._delete_fn = delete_fn
 
     async def get(self, session_id: str, ns: str) -> GraphState | None:
-        return await self._checkpointer._graph_get(session_id, ns)
+        return await self._get_fn(session_id, ns)
 
     async def save(self, session_id: str, ns: str, state: GraphState) -> None:
-        await self._checkpointer._graph_save(session_id, ns, state)
+        await self._save_fn(session_id, ns, state)
 
     async def delete(self, session_id: str, ns: str | None = None) -> None:
-        await self._checkpointer._graph_delete(session_id, ns)
+        await self._delete_fn(session_id, ns)
 
 
 # --------------------------------------------------------------------------- checkpointer
@@ -401,8 +410,8 @@ class JsonlCheckpointer(Checkpointer):
         self._pool: OrderedDict[str, _SessionHandle] = OrderedDict()
         self._closing: dict[str, asyncio.Future] = {}
         self._pending_active: set[tuple[str, str]] = set()
-        self._graph_store = JsonlGraphStore(self)
-        self._workflow_store_view = _WorkflowStoreView(self)
+        self._graph_store = JsonlGraphStore(self._graph_get, self._graph_save, self._graph_delete)
+        self._workflow_store_view = _WorkflowStoreView(self._workflow_exists)
 
     @property
     def options(self) -> JsonlCheckpointerOptions:
@@ -515,6 +524,8 @@ class JsonlCheckpointer(Checkpointer):
             timeout = self._options.idle_timeout_seconds
             now = self._monotonic()
             for session_id, handle in list(self._pool.items()):
+                if handle.retired or self._pool.get(session_id) is not handle:
+                    continue
                 over_capacity = len(self._pool) > self._options.max_open_handles
                 idle = timeout is not None and now - handle.last_used > timeout
                 if not (over_capacity or idle):
