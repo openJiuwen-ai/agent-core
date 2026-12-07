@@ -9,7 +9,7 @@ import asyncio
 import json
 
 from openjiuwen.core.foundation.llm import ToolCall
-from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
+from openjiuwen.core.foundation.tool import LocalFunction, ToolBackgroundConfig, ToolCard
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent.ability_manager import AbilityManager
 
@@ -50,15 +50,22 @@ def test_stateful_add_ability_refreshes_on_same_id() -> None:
         am = AbilityManager(owner_id="agent-2")
         first = _make_tool("calc", marker="first")
         second = _make_tool("calc", marker="second")
+        first.card.background = ToolBackgroundConfig(allow_background=True, auto_background_after_ms=50)
         try:
             am.add_ability(first.card, first)
+            assert am.tool_registry.get_policy("calc") == first.card.background
+            assert first.card.tool_info() == second.card.tool_info()
+
             # A second instance under the same name+owner rebinds (refresh), no raise.
             am.add_ability(second.card, second)
 
             assert Runner.resource_mgr.get_tool("calc_agent-2") is second
+            assert am.tool_registry.get_policy("calc") is None
+            am.add_ability(first.card, first)
         finally:
             am.remove_ability("calc")
             await Runner.stop()
+        assert am.tool_registry.get_policy("calc") is None
 
     asyncio.run(_run())
 

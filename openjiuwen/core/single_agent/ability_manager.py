@@ -25,7 +25,7 @@ from openjiuwen.core.common.utils.schema_utils import SchemaUtils
 from openjiuwen.core.foundation.llm import ToolMessage, ToolCall
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.foundation.tool import Tool
-from openjiuwen.core.foundation.tool import ToolCard, ToolExposure
+from openjiuwen.core.foundation.tool import ToolCard, ToolExposure, ToolRegistry
 from openjiuwen.core.foundation.tool.base import render_tool_output
 from openjiuwen.core.foundation.tool.schema import ToolOutput
 from openjiuwen.core.foundation.llm.utils.request_sanitizer import EMPTY_TOOL_RESULT_TEXT
@@ -303,6 +303,7 @@ class AbilityManager:
     def __init__(self, owner_id: Optional[str] = None):
         self.execution_environment_resolver: Callable[[], Awaitable[ExecutionEnvironment]] | None = None
         self._tools: Dict[str, ToolCard] = {}
+        self._tool_registry = ToolRegistry()
         self._workflows: Dict[str, WorkflowCard] = {}
         self._agents: Dict[str, AgentCard] = {}
         self._hidden_agent_names: set[str] = set()
@@ -323,6 +324,11 @@ class AbilityManager:
         self._owner_id: Optional[str] = owner_id
         self._tool_call_timeouts = ToolCallTimeouts()
         self._tool_timeout_cards: Dict[str, ToolCard] = {}
+
+    @property
+    def tool_registry(self) -> ToolRegistry:
+        """Return this manager's background policy registry."""
+        return self._tool_registry
 
     def set_tool_call_timeouts(self, config: ToolCallTimeouts | dict | None) -> None:
         """Update timeout cards without replacing registered cards or their owners."""
@@ -1025,6 +1031,7 @@ class AbilityManager:
                     )
                 self._tool_timeout_cards[_ability.name] = self._apply_tool_call_timeout(_ability)
                 self._apply_tool_exposure_policy(_ability)
+                self._tool_registry.sync_from_card(_ability)
                 existing = self._tools.get(_ability.name)
                 if existing is not None and existing.id == _ability.id:
                     # Same registry id: this is a re-registration of one logical
@@ -1269,6 +1276,12 @@ class AbilityManager:
             what=f"tag={owner_tag}",
         )
 
+    def _remove_tool_card(self, name: str) -> ToolCard | None:
+        card = self._tools.pop(name, None)
+        self._tool_timeout_cards.pop(name, None)
+        self._tool_registry.unregister(name)
+        return card
+
     def remove(self, name: Union[str, List[str]]) -> Union[None, Ability, List[Ability]]:
         """Remove an ability by name
 
@@ -1281,8 +1294,7 @@ class AbilityManager:
         if isinstance(name, str):
             removed = None
             if name in self._tools:
-                removed = self._tools.pop(name, None)
-                self._tool_timeout_cards.pop(name, None)
+                removed = self._remove_tool_card(name)
             if name in self._workflows:
                 removed = self._workflows.pop(name, None)
             if name in self._agents:
@@ -1299,8 +1311,7 @@ class AbilityManager:
                         if tool_card.id and tool_card.id.startswith(f"{server_id}.")
                     ]
                     for tool_name in tools_to_remove:
-                        self._tools.pop(tool_name, None)
-                        self._tool_timeout_cards.pop(tool_name, None)
+                        self._remove_tool_card(tool_name)
                     self._mcp_tool_allowlists.pop(server_id, None)
                 removed = mcp_server
             if removed is not None:
@@ -1311,8 +1322,7 @@ class AbilityManager:
             for item in name:
                 removed = None
                 if item in self._tools:
-                    removed = self._tools.pop(item, None)
-                    self._tool_timeout_cards.pop(item, None)
+                    removed = self._remove_tool_card(item)
                 if item in self._workflows:
                     removed = self._workflows.pop(item, None)
                 if item in self._agents:
@@ -1329,8 +1339,7 @@ class AbilityManager:
                             if tool_card.id and tool_card.id.startswith(f"{server_id}.")
                         ]
                         for tool_name in tools_to_remove:
-                            self._tools.pop(tool_name, None)
-                            self._tool_timeout_cards.pop(tool_name, None)
+                            self._remove_tool_card(tool_name)
                         self._mcp_tool_allowlists.pop(server_id, None)
                     removed = mcp_server
                 result.append(removed)

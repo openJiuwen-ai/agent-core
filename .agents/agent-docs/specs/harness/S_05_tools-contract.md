@@ -23,6 +23,12 @@ author_email: yangzequ1@huawei.com
 
 ## 范围 / 边界
 
+### 工具后台策略声明
+
+- `ToolCard.background` 是框架内部配置，不改变 `ToolInfo` 或模型的调用参数。旧卡片可省略此字段，默认值为 `allow_background=False`、`auto_background_after_ms=None`、`excerpt_max_chars=4000`。
+- `AbilityManager.tool_registry` 按工具名称记录注册时的策略，只保存已成功注册且启用后台能力的卡片策略。卸载工具或用关闭后台能力的卡片替换时，`get_policy(name)` 返回 `None`；拒绝同名注册不影响旧策略。
+- 仅登记策略不会启动后台任务。在接入 `ToolRuntime` 前，注册与未注册后台策略的工具均沿用现有权限、参数校验、超时和结果处理路径。
+
 ### 单工具调用超时
 
 - `ToolCard.call_timeout` 是有限正数或 `None`，默认 `DEFAULT_TOOL_CALL_TIMEOUT=300` 秒。显式字段优先于兼容保留的 `properties["resilience"]["timeout_s"]`；`None` 仍受 `MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT=3600` 秒兜底约束。该兜底值不截短显式正数配置，例如 `task_timeout_s=7200` 表示 7200 秒。
