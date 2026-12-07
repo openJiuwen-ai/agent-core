@@ -222,11 +222,13 @@ class ReliabilityRail(DeepAgentRail):
         )
 
     async def after_model_call(self, ctx: AgentCallbackContext) -> None:
-        """Capture output text / thinking lengths from the response."""
-        # The hook also runs in finally on failed attempts. Only success resets
-        # the model-error streak and its last reported severity.
-        if ctx.exception is not None:
-            return
+        """Capture output text / thinking lengths from the response.
+
+        This hook also runs after a failed model call (the rail contract fires
+        it on every attempt, including ones that will be retried), so the
+        signal carries whether the call actually succeeded. Consumers that
+        treat the signal as a success must check ``success``.
+        """
         text_len, thinking_len = _measure_response(getattr(ctx.inputs, "response", None))
         await self._emit(
             Signal(
@@ -234,6 +236,7 @@ class ReliabilityRail(DeepAgentRail):
                 member_name=self._member,
                 text_len=text_len,
                 thinking_len=thinking_len,
+                success=ctx.exception is None,
             ),
             ctx,
         )
