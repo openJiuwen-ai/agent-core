@@ -329,7 +329,7 @@ result = await model.invoke(messages=[
 IntelliRouter 采用 **config hash 缓存机制**：使用相同 `ModelClientConfig` 的多个 Agent 会自动共享同一个 `ReliableRouter` 实例。
 
 ```python
-from openjiuwen.core.single_agent.agents import ReActAgent, ReActAgentConfig
+from openjiuwen.core.single_agent import ReActAgent, ReActAgentConfig
 from openjiuwen.core.single_agent import AgentCard
 
 # Agent A 和 Agent B 使用相同的 model_client_config
