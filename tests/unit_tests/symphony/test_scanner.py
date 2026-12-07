@@ -291,7 +291,13 @@ def test_regular_file_open_includes_binary_flag_when_available(tmp_path: Path, m
 
 def test_fallback_directory_rejected_before_enumeration(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(scanner_module, "supports_anchored_open", lambda: False)
-    monkeypatch.setattr(scanner_module, "is_checked_path_beneath", lambda *args, **kwargs: False)
+
+    def reject_directory(root, path, *, directory=False):
+        assert root == path == tmp_path
+        assert directory is True
+        return False
+
+    monkeypatch.setattr(scanner_module, "is_checked_path_beneath", reject_directory)
 
     def unexpected_scandir(*args):
         pytest.fail("directory must be validated before enumeration")
@@ -301,6 +307,61 @@ def test_fallback_directory_rejected_before_enumeration(tmp_path: Path, monkeypa
         scanner_module._read_directory_entries(
             tmp_path, root=tmp_path, max_directories=2, max_entries=2, budget=scanner_module._ScanBudget(),
         )
+
+
+@pytest.mark.parametrize("operation", ["directory_scan", "manifest_parse"])
+def test_anchored_ancestor_open_failure_stops_io(tmp_path: Path, monkeypatch, operation: str) -> None:
+    root = tmp_path.resolve()
+    manifest = _write_skill(root / "skill", "name: Test skill\ndescription: Test description")
+    original_open = os.open
+    original_close = os.close
+    root_fd = 501
+    directory_flags = 0x200000
+    opened = []
+    closed = []
+
+    def open_for_test(path, flags, mode=0o777, *, dir_fd=None):
+        if flags == directory_flags:
+            opened.append((path, dir_fd))
+            if path == root and dir_fd is None:
+                return root_fd
+            if path == "skill" and dir_fd == root_fd:
+                raise PermissionError("anchored directory open denied")
+            pytest.fail("unexpected anchored open")
+        if Path(path) == manifest or path == manifest.name:
+            pytest.fail("manifest must not be opened after anchored traversal fails")
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    def close_for_test(fd):
+        if fd == root_fd:
+            closed.append(fd)
+        else:
+            original_close(fd)
+
+    def unexpected_scandir(*args):
+        pytest.fail("directory must not be enumerated after anchored traversal fails")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(safe_filesystem_module, "supports_anchored_open", lambda: True)
+        patch.setattr(safe_filesystem_module, "_directory_flags", lambda: directory_flags)
+        patch.setattr(os, "open", open_for_test)
+        patch.setattr(os, "close", close_for_test)
+        if operation == "directory_scan":
+            patch.setattr(scanner_module, "supports_anchored_open", lambda: True)
+            patch.setattr(os, "scandir", unexpected_scandir)
+            with pytest.raises(PermissionError, match="anchored directory open denied"):
+                scanner_module._read_directory_entries(
+                    manifest.parent, root=root, max_directories=2, max_entries=2,
+                    budget=scanner_module._ScanBudget(),
+                )
+        else:
+            parsed = SkillManifestParser().parse(manifest, root=root)
+            assert not parsed.ok
+            assert parsed.descriptor is None
+            assert any(item.code == "manifest_read_failed" for item in parsed.diagnostics)
+
+    assert opened == [(root, None), ("skill", root_fd)]
+    assert closed == [root_fd]
 
 
 def test_fallback_closes_descriptor_when_path_recheck_fails(tmp_path: Path, monkeypatch) -> None:
