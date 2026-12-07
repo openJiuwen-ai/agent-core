@@ -13,6 +13,7 @@ from copy import deepcopy
 
 from typing import TYPE_CHECKING, Any, Iterable, Optional, cast
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+from openjiuwen.core.runner.callback import AbortError
 from openjiuwen.core.single_agent.interrupt.response import InterruptKind, InterruptRequest
 from openjiuwen.core.single_agent.interrupt.state import INTERRUPT_AUTO_CONFIRM_KEY
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
@@ -221,31 +222,39 @@ class PermissionInterruptRail(ConfirmInterruptRail):
     async def before_tool_call(self, ctx: AgentCallbackContext) -> None:
         tool_name = ctx.inputs.tool_name
         tool_call = ctx.inputs.tool_call
-        normalized_name = self._normalize_tool_name(tool_name)
-        logger.info(
-            "[PermissionEngine] permission.rail.before_tool_call tool=%s normalized=%s "
-            "optional_tool_tags=%s",
-            tool_name,
-            normalized_name,
-            sorted(self._tool_names),
-        )
+        try:
+            normalized_name = self._normalize_tool_name(tool_name)
+            logger.info(
+                "[PermissionEngine] permission.rail.before_tool_call tool=%s normalized=%s "
+                "optional_tool_tags=%s",
+                tool_name,
+                normalized_name,
+                sorted(self._tool_names),
+            )
 
-        tool_call_id = self._resolve_tool_call_id(tool_call)
-        user_input = self._get_user_input(ctx, tool_call_id)
-        auto_confirm_config = None
-        if ctx.session:
-            auto_confirm_config = ctx.session.get_state(INTERRUPT_AUTO_CONFIRM_KEY)
-            if not isinstance(auto_confirm_config, dict):
-                auto_confirm_config = {}
+            tool_call_id = self._resolve_tool_call_id(tool_call)
+            user_input = self._get_user_input(ctx, tool_call_id)
+            auto_confirm_config = None
+            if ctx.session:
+                auto_confirm_config = ctx.session.get_state(INTERRUPT_AUTO_CONFIRM_KEY)
+                if not isinstance(auto_confirm_config, dict):
+                    auto_confirm_config = {}
 
-        decision = await self.resolve_interrupt(
-            ctx=ctx,
-            tool_call=tool_call,
-            user_input=user_input,
-            auto_confirm_config=auto_confirm_config,
-        )
-        ctx.extra["_interrupt_decision"] = decision
-        self._apply_decision(ctx, tool_call, tool_name, decision)
+            decision = await self.resolve_interrupt(
+                ctx=ctx,
+                tool_call=tool_call,
+                user_input=user_input,
+                auto_confirm_config=auto_confirm_config,
+            )
+            ctx.extra["_interrupt_decision"] = decision
+            self._apply_decision(ctx, tool_call, tool_name, decision)
+        except AbortError:
+            raise
+        except Exception:
+            logger.exception("[PermissionEngine] permission.rail.decision_failed tool=%s", tool_name)
+            denial = self.reject(tool_result="[PERMISSION_DENIED] Permission could not be verified.")
+            ctx.extra["_interrupt_decision"] = denial
+            self._apply_decision(ctx, tool_call, tool_name, denial)
 
     def set_trusted_dirs(self, trusted_dirs: Optional[Iterable[Any]]) -> None:
         """Per-request hot update of trusted directories.
@@ -716,6 +725,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                 "[PermissionEngine] permission.rail.check_failed tool=%s normalized=%s",
                 tool_name,
                 normalized_name,
+                exc_info=True,
             )
             return PermissionResult(
                 permission=PermissionLevel.DENY,
