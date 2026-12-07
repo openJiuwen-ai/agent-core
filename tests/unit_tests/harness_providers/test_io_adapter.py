@@ -625,6 +625,19 @@ def test_approval_answers_read_typed_words_and_edits() -> None:
     assert edited.decision is ToolApprovalDecision.ALLOW and edited.updated_arguments == {"x": "SAFE"}
     for value in ({}, 1, None):
         assert respond(value).decision is ToolApprovalDecision.DENY
+    # A host may send the human's decision as a form string, not a bool.
+    assert respond({"approved": "false"}).decision is ToolApprovalDecision.DENY
+    assert respond({"approved": "no"}).decision is ToolApprovalDecision.DENY
+    assert respond({"approved": "true"}).decision is ToolApprovalDecision.ALLOW
+    assert respond({"approved": "yes"}).decision is ToolApprovalDecision.ALLOW
+    assert respond({"approved": True}).decision is ToolApprovalDecision.ALLOW
+    assert respond({"approved": False}).decision is ToolApprovalDecision.DENY
+    # Non-bool, non-string values fail closed (bool(1) would have approved).
+    assert respond({"approved": 1}).decision is ToolApprovalDecision.DENY
+    remembered = respond({"approved": True, "auto_confirm": "true"})
+    assert remembered.decision is ToolApprovalDecision.ALLOW_FOR_SESSION
+    not_remembered = respond({"approved": True, "auto_confirm": "false"})
+    assert not_remembered.decision is ToolApprovalDecision.ALLOW
 
 
 @pytest.mark.asyncio
