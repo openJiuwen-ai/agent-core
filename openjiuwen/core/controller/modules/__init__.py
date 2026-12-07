@@ -14,7 +14,12 @@ This package contains the core building blocks used by the controller:
 """
 from openjiuwen.core.controller.modules.event_handler import EventHandlerInput, EventHandler
 from openjiuwen.core.controller.modules.event_queue import EventQueue
-from openjiuwen.core.controller.modules.task_manager import TaskManagerState, TaskManager, TaskFilter
+from openjiuwen.core.controller.modules.task_manager import (
+    TaskManagerState,
+    TaskManager,
+    TaskFilter,
+    TaskView,
+)
 from openjiuwen.core.controller.modules.task_scheduler import (
     TaskExecutor,
     TaskExecutorDependencies,
@@ -33,6 +38,7 @@ __all__ = [
     "TaskManagerState",
     "TaskManager",
     "TaskFilter",
+    "TaskView",
     # Task execution and scheduling
     "TaskExecutor",
     "TaskExecutorDependencies",

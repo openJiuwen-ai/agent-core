@@ -116,6 +116,7 @@ class AgentCwdBinding:
         self._initial = _BoundCwdState.from_paths(cwd, project_root, workspace)
         self._owner = _CwdOwner()
         self._initial.owner = self._owner
+        self._initialization_complete = False
 
     def invalidate(self) -> None:
         """Discard the configuration's claim on any previously entered worktree."""
@@ -133,12 +134,14 @@ class AgentCwdBinding:
         self, *, reused: bool, inherited_root: str | None, active_worktree: Callable[[], str | None],
     ) -> None:
         """Give independent tasks their own mutable state; children inherit it."""
+        if reused:
+            self._initialization_complete = True
         initial = self._initial
         current = _cwd_state.get()
         if inherited_root:
             artifact_root = _resolve(inherited_root)
             state = replace(initial, cwd=artifact_root, original_cwd=artifact_root, project_root=artifact_root)
-        elif not reused or current is None:
+        elif not self._initialization_complete or current is None:
             state = replace(initial)
         elif isinstance(current, _BoundCwdState):
             if current.owner is None or self.owns(current):
@@ -180,10 +183,13 @@ class AgentCwdBinding:
         return state
 
     def capture_initialized_state(self) -> None:
-        """Retain initial rail settings, including the team workspace."""
+        """Retain the directories from the first startup, including the team workspace."""
+        if self._initialization_complete:
+            return
         current = _cwd_state.get()
         if isinstance(current, _BoundCwdState) and self.owns(current):
             self._initial = replace(current)
+        self._initialization_complete = True
 
 
 class _NestedAgentCwdScope(AbstractContextManager[None]):

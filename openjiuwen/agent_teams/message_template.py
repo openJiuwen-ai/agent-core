@@ -192,6 +192,28 @@ def _task_line(task: Any, *, with_summary: bool) -> str:
     return " ".join(parts)
 
 
+def unblocked_lines(unblocked: list[dict[str, Any]]) -> list[str]:
+    """One bullet per task unblocked by a completion: ``- task_id · title · assignee``.
+
+    A task without an assignee is marked claimable — that marker is the fact
+    the completing member needs before it decides to survey the board again
+    (the ``TASK_UNBLOCKED`` event never reaches the completer itself,
+    filtered by the kernel's self-event drop).
+
+    Args:
+        unblocked: Lightweight unblocked-task projections (task_id / title /
+            assignee) carried on ``TaskOpResult.data``.
+
+    Returns:
+        The bullet lines, empty when the completion unblocked nothing.
+    """
+    lines: list[str] = []
+    for task in unblocked:
+        assignee = task.get("assignee") or "unassigned (claimable)"
+        lines.append(f"- {task.get('task_id', '')} · {task.get('title', '')} · {assignee}")
+    return lines
+
+
 def upstream_lines(upstream: list[Any]) -> list[str]:
     """One bullet per upstream task: ``- task_id · title · assignee · <completion summary>``.
 

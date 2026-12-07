@@ -34,6 +34,15 @@ from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.controller.schema import Task, TaskStatus
 from openjiuwen.core.controller.config import ControllerConfig
 
+# DeepAgent round tasks; conversation history lives in ContextEngine, so terminal
+# payloads can be dropped without affecting multi-turn model context.
+_DEEP_AGENT_TASK_TYPE = "deep_agent_task"
+_TERMINAL_TASK_STATUSES = frozenset({
+    TaskStatus.COMPLETED,
+    TaskStatus.FAILED,
+    TaskStatus.CANCELED,
+})
+
 
 class TaskManagerState(BaseModel):
     """Task Manager State
@@ -47,6 +56,16 @@ class TaskManagerState(BaseModel):
     root_tasks: Set[str]
 
 
+class TaskView(BaseModel):
+    """Lightweight read-only projection for scheduler / cancel paths."""
+
+    task_id: str
+    session_id: str
+    task_type: str
+    status: TaskStatus
+    priority: int = 1
+
+
 class TaskFilter(BaseModel):
     """Task Filter
 
@@ -58,6 +77,7 @@ class TaskFilter(BaseModel):
     user_id: User ID
     priority: Priority
     status: Task execution status
+    statuses: Multiple allowed statuses (OR). Ignored when status is set.
     with_children: Whether to include child tasks
     is_root: Whether to only query root tasks
     """
@@ -67,6 +87,7 @@ class TaskFilter(BaseModel):
     user_id: Optional[str] = None
     priority: Optional[Union[int, Literal["highest"]]] = None
     status: Optional[TaskStatus] = None
+    statuses: Optional[List[TaskStatus]] = None
     with_children: bool = False
     is_root: bool = False
 
@@ -75,7 +96,7 @@ class TaskFilter(BaseModel):
         """Validate that at least one filter parameter is not None
         
         Ensures that at least one of the filter parameters (task_id, session_id,
-        user_id, priority, status, or is_root) is set to a non-None value.
+        user_id, priority, status, statuses, or is_root) is set to a non-None value.
         
         Returns:
             TaskFilter: The validated TaskFilter instance
@@ -88,7 +109,8 @@ class TaskFilter(BaseModel):
             self.session_id,
             self.user_id,
             self.priority,
-            self.status
+            self.status,
+            self.statuses,
         ]
 
         all_params_empty = (
@@ -99,7 +121,12 @@ class TaskFilter(BaseModel):
             raise build_error(
                 StatusCode.AGENT_CONTROLLER_TASK_PARAM_ERROR,
                 error_msg="At least one filter parameter (task_id, session_id, "
-                          "user_id, priority, status, or is_root) must be provided"
+                          "user_id, priority, status, statuses, or is_root) must be provided"
+            )
+        if self.statuses is not None and len(self.statuses) == 0:
+            raise build_error(
+                StatusCode.AGENT_CONTROLLER_TASK_PARAM_ERROR,
+                error_msg="statuses must be a non-empty list when provided"
             )
         return self
 
@@ -188,6 +215,83 @@ class TaskManager:
     def config(self, config: ControllerConfig):
         """Update configuration"""
         self._config = config
+
+    def _config_int(self, name: str, default: int) -> int:
+        """Read an int knobs from ControllerConfig or legacy dict configs."""
+        cfg = self._config
+        if cfg is None:
+            return default
+        if isinstance(cfg, dict):
+            return int(cfg.get(name, default))
+        return int(getattr(cfg, name, default))
+
+    @staticmethod
+    def _status_matches(task: Task, task_filter: TaskFilter) -> bool:
+        if task_filter.status is not None:
+            return task.status == task_filter.status
+        if task_filter.statuses:
+            return task.status in task_filter.statuses
+        return True
+
+    @staticmethod
+    def _has_secondary_filter(task_filter: TaskFilter) -> bool:
+        """True when status/statuses/user_id filters require scanning all tasks."""
+        if task_filter.status is not None:
+            return True
+        if task_filter.statuses is not None:
+            return True
+        return task_filter.user_id is not None
+
+    def _shrink_terminal_payload_locked(self, task: Task) -> None:
+        """Drop heavy fields on terminal deep-agent tasks (ContextEngine keeps chat)."""
+        if task.task_type != _DEEP_AGENT_TASK_TYPE:
+            return
+        # Use empty list (not None) so callers that iterate/extend inputs stay safe.
+        task.inputs = []
+        task.outputs = []
+        max_chars = self._config_int("task_description_max_chars", 512)
+        if not task.description:
+            return
+        if max_chars <= 0:
+            task.description = ""
+        elif len(task.description) > max_chars:
+            task.description = task.description[:max_chars]
+
+    def _remove_task_ids_locked(self, task_ids_to_remove: Set[str]) -> None:
+        """Remove tasks and keep priority/parent/root indexes consistent."""
+        for tid in task_ids_to_remove:
+            if tid not in self.tasks:
+                continue
+
+            task = self.tasks[tid]
+
+            if task.priority in self._priority_index:
+                try:
+                    self._priority_index[task.priority].remove(tid)
+                except ValueError:
+                    pass
+
+            if task.parent_task_id:
+                if task.parent_task_id in self._parent_to_children:
+                    self._parent_to_children[task.parent_task_id].discard(tid)
+                if tid in self._child_to_parent:
+                    del self._child_to_parent[tid]
+            else:
+                if tid in self._root_tasks:
+                    self._root_tasks.remove(tid)
+
+            if tid in self._parent_to_children:
+                children = self._parent_to_children[tid].copy()
+                for child_id in children:
+                    if child_id not in task_ids_to_remove and child_id in self.tasks:
+                        child_task = self.tasks[child_id]
+                        child_task.parent_task_id = None
+                        self._root_tasks.add(child_id)
+                        if child_id in self._child_to_parent:
+                            del self._child_to_parent[child_id]
+                del self._parent_to_children[tid]
+
+            del self.tasks[tid]
 
     async def get_state(self) -> TaskManagerState:
         """Get task manager state
@@ -345,6 +449,8 @@ class TaskManager:
     async def get_task(
             self,
             task_filter: Optional[TaskFilter] = None,
+            *,
+            deep_copy: bool = True,
     ) -> List["Task"]:
         """Query tasks
 
@@ -352,6 +458,8 @@ class TaskManager:
 
         Args:
             task_filter: TaskFilter object containing filter criteria. If None, returns all tasks.
+            deep_copy: When True (default), return deep copies safe for external mutation.
+                Framework-internal read-only callers may pass False to avoid deepcopy churn.
 
         Returns:
             List[Task]: List of matching tasks
@@ -359,81 +467,142 @@ class TaskManager:
         async with self._lock:
             # Handle None case - return all tasks
             if task_filter is None:
-                return list(self.tasks.values())
+                result_tasks = list(self.tasks.values())
+            else:
+                result_tasks = []
+                candidate_ids = set()
 
-            result_tasks = []
-            candidate_ids = set()
+                # Query by task_id
+                if task_filter.task_id is not None:
+                    task_ids = [task_filter.task_id] if isinstance(task_filter.task_id, str) else task_filter.task_id
+                    candidate_ids.update(task_ids)
 
-            # Query by task_id
-            if task_filter.task_id is not None:
-                task_ids = [task_filter.task_id] if isinstance(task_filter.task_id, str) else task_filter.task_id
-                candidate_ids.update(task_ids)
+                # Query by session_id
+                if task_filter.session_id is not None:
+                    for t in self.tasks.values():
+                        if t.session_id == task_filter.session_id:
+                            candidate_ids.add(t.task_id)
 
-            # Query by session_id
-            if task_filter.session_id is not None:
-                for t in self.tasks.values():
-                    if t.session_id == task_filter.session_id:
-                        candidate_ids.add(t.task_id)
+                # Query by priority
+                if task_filter.priority is not None:
+                    # "highest" is not supported in get_task (only in pop_task)
+                    if task_filter.priority == "highest":
+                        raise build_error(
+                            StatusCode.AGENT_CONTROLLER_TASK_PARAM_ERROR,
+                            error_msg="Priority 'highest' is not supported in get_task, use pop_task instead"
+                        )
 
-            # Query by priority
-            if task_filter.priority is not None:
-                # "highest" is not supported in get_task (only in pop_task)
-                if task_filter.priority == "highest":
-                    raise build_error(
-                        StatusCode.AGENT_CONTROLLER_TASK_PARAM_ERROR,
-                        error_msg="Priority 'highest' is not supported in get_task, use pop_task instead"
-                    )
+                    if isinstance(task_filter.priority, int) and task_filter.priority in self._priority_index:
+                        candidate_ids.update(self._priority_index[task_filter.priority])
 
-                if isinstance(task_filter.priority, int) and task_filter.priority in self._priority_index:
-                    candidate_ids.update(self._priority_index[task_filter.priority])
+                # Query by is_root
+                if task_filter.is_root:
+                    candidate_ids.update(self._root_tasks)
 
-            # Query by is_root
-            if task_filter.is_root:
-                candidate_ids.update(self._root_tasks)
+                # If no primary query conditions are specified (task_id, session_id, priority, is_root),
+                # but status/statuses or user_id filters are provided, we need to check all tasks
+                has_primary_filter = (task_filter.task_id is not None or
+                                     task_filter.session_id is not None or
+                                     task_filter.priority is not None or
+                                     task_filter.is_root)
 
-            # If no primary query conditions are specified (task_id, session_id, priority, is_root),
-            # but status or user_id filters are provided, we need to check all tasks
-            has_primary_filter = (task_filter.task_id is not None or 
-                                 task_filter.session_id is not None or 
-                                 task_filter.priority is not None or 
-                                 task_filter.is_root)
-            
-            # If we only have status or user_id filters (no primary filters), check all tasks
-            if not has_primary_filter and (task_filter.status is not None or task_filter.user_id is not None):
-                candidate_ids = set(self.tasks.keys())
+                # If we only have status or user_id filters (no primary filters), check all tasks
+                if not has_primary_filter and self._has_secondary_filter(task_filter):
+                    candidate_ids = set(self.tasks.keys())
 
-            # Filter tasks
-            for tid in candidate_ids:
-                if tid not in self.tasks:
-                    continue
-                task = self.tasks[tid]
-
-                # Apply other filter conditions
-                if task_filter.status is not None and task.status != task_filter.status:
-                    continue
-                if task_filter.user_id is not None:
-                    # user_id is not in Task model, may be stored in metadata
-                    if task.metadata and task.metadata.get("user_id") != task_filter.user_id:
+                # Filter tasks
+                for tid in candidate_ids:
+                    if tid not in self.tasks:
                         continue
-                    elif task.metadata is None or "user_id" not in task.metadata:
+                    task = self.tasks[tid]
+
+                    # Apply other filter conditions
+                    if not self._status_matches(task, task_filter):
                         continue
+                    if task_filter.user_id is not None:
+                        # user_id is not in Task model, may be stored in metadata
+                        if task.metadata and task.metadata.get("user_id") != task_filter.user_id:
+                            continue
+                        elif task.metadata is None or "user_id" not in task.metadata:
+                            continue
 
-                result_tasks.append(task)
+                    result_tasks.append(task)
 
-            # Handle with_children and is_recursive
-            if task_filter.with_children:
-                children_ids = set()
-                for task in result_tasks:
-                    if task.task_id in self._parent_to_children:
-                        self._collect_all_children(task.task_id, children_ids)
+                # Handle with_children and is_recursive
+                if task_filter.with_children:
+                    children_ids = set()
+                    for task in result_tasks:
+                        if task.task_id in self._parent_to_children:
+                            self._collect_all_children(task.task_id, children_ids)
 
-                # Add child tasks
-                for cid in children_ids:
-                    if cid in self.tasks:
-                        result_tasks.append(self.tasks[cid])
+                    # Add child tasks
+                    for cid in children_ids:
+                        if cid in self.tasks:
+                            result_tasks.append(self.tasks[cid])
 
+            if not deep_copy:
+                return result_tasks
             # Return deep copies to prevent external modifications to internal state
             return [task.model_copy(deep=True) for task in result_tasks]
+
+    async def list_task_views(
+            self,
+            task_filter: Optional[TaskFilter] = None,
+    ) -> List[TaskView]:
+        """Return lightweight projections for read-only scheduler/cancel paths."""
+        tasks = await self.get_task(task_filter, deep_copy=False)
+        return [
+            TaskView(
+                task_id=task.task_id,
+                session_id=task.session_id,
+                task_type=task.task_type,
+                status=task.status,
+                priority=task.priority,
+            )
+            for task in tasks
+        ]
+
+    async def prune_finished(
+            self,
+            *,
+            keep_last: Optional[int] = None,
+            session_id: Optional[str] = None,
+    ) -> int:
+        """Drop oldest terminal tasks beyond keep_last.
+
+        Call this *after* terminal completion/failure/cancel events have been
+        published for the affected session, so callers can still ``get_task``
+        the just-finished task for event payloads.
+
+        Args:
+            keep_last: Override for config.task_history_limit. 0 drops all terminal tasks.
+            session_id: When set, only prune terminal tasks for that session.
+                Prefer passing session_id to avoid cross-session side effects.
+
+        Returns:
+            Number of removed tasks.
+        """
+        limit = self._config_int("task_history_limit", 100) if keep_last is None else keep_last
+        if limit < 0:
+            limit = 0
+
+        async with self._lock:
+            finished: List[str] = []
+            for tid, task in self.tasks.items():
+                if task.status not in _TERMINAL_TASK_STATUSES:
+                    continue
+                if session_id is not None and task.session_id != session_id:
+                    continue
+                finished.append(tid)
+            if limit == 0:
+                victims = finished
+            else:
+                victims = finished[:-limit] if len(finished) > limit else []
+            if not victims:
+                return 0
+            victim_set = set(victims)
+            self._remove_task_ids_locked(victim_set)
+            return len(victim_set)
 
     def _collect_all_children(self, parent_id: str, children_set: Set[str]):
         """Recursively collect all child task IDs
@@ -501,14 +670,14 @@ class TaskManager:
                 candidate_ids.update(self._root_tasks)
 
             # If no primary query conditions are specified (task_id, session_id, priority, is_root),
-            # but status or user_id filters are provided, we need to check all tasks
+            # but status/statuses or user_id filters are provided, we need to check all tasks
             has_primary_filter = (task_filter.task_id is not None or 
                                  task_filter.session_id is not None or 
                                  task_filter.priority is not None or 
                                  task_filter.is_root)
             
             # If we only have status or user_id filters (no primary filters), check all tasks
-            if not has_primary_filter and (task_filter.status is not None or task_filter.user_id is not None):
+            if not has_primary_filter and self._has_secondary_filter(task_filter):
                 candidate_ids = set(self.tasks.keys())
 
             # Filter tasks
@@ -518,7 +687,7 @@ class TaskManager:
                 task = self.tasks[tid]
 
                 # Apply other filter conditions
-                if task_filter.status is not None and task.status != task_filter.status:
+                if not self._status_matches(task, task_filter):
                     continue
                 if task_filter.user_id is not None:
                     # user_id is not in Task model, may be stored in metadata
@@ -550,53 +719,7 @@ class TaskManager:
             tasks_to_return = [task.model_copy(deep=True) for task in tasks]
 
             # Remove tasks from manager
-            for tid in task_ids_to_remove_set:
-                if tid not in self.tasks:
-                    continue
-
-                task = self.tasks[tid]
-
-                # Remove from priority index
-                if task.priority in self._priority_index:
-                    try:
-                        self._priority_index[task.priority].remove(tid)
-                    except ValueError:
-                        pass
-
-                # Remove from hierarchical relationship index
-                if task.parent_task_id:
-                    # Remove from parent task's child task set
-                    if task.parent_task_id in self._parent_to_children:
-                        self._parent_to_children[task.parent_task_id].discard(tid)
-                    # Remove from child-to-parent relationship index
-                    if tid in self._child_to_parent:
-                        del self._child_to_parent[tid]
-                else:
-                    # Remove from root task set
-                    if tid in self._root_tasks:
-                        self._root_tasks.remove(tid)
-
-                # Handle child tasks: promote child tasks to root tasks (if their parent task is deleted)
-                # Only promote children that are NOT being removed
-                if tid in self._parent_to_children:
-                    children = self._parent_to_children[tid].copy()
-                    for child_id in children:
-                        # Only promote if child is not being removed
-                        if child_id not in task_ids_to_remove_set:
-                            # Set child task's parent_task_id to None
-                            if child_id in self.tasks:
-                                child_task = self.tasks[child_id]
-                                child_task.parent_task_id = None
-                                # Add to root task set
-                                self._root_tasks.add(child_id)
-                                # Remove from child-to-parent relationship index
-                                if child_id in self._child_to_parent:
-                                    del self._child_to_parent[child_id]
-                    # Delete parent-to-children mapping
-                    del self._parent_to_children[tid]
-
-                # Remove from task dictionary
-                del self.tasks[tid]
+            self._remove_task_ids_locked(task_ids_to_remove_set)
 
             return tasks_to_return
 
@@ -701,6 +824,7 @@ class TaskManager:
                 user_id=task_filter.user_id,
                 priority=priority_value,
                 status=task_filter.status,
+                statuses=task_filter.statuses,
                 with_children=task_filter.with_children,
                 is_root=task_filter.is_root
             )
@@ -736,14 +860,14 @@ class TaskManager:
                     candidate_ids.update(self._root_tasks)
 
                 # If no primary query conditions are specified (task_id, session_id, priority, is_root),
-                # but status or user_id filters are provided, we need to check all tasks
+                # but status/statuses or user_id filters are provided, we need to check all tasks
                 has_primary_filter = (filter_for_get.task_id is not None or 
                                      filter_for_get.session_id is not None or 
                                      filter_for_get.priority is not None or 
                                      filter_for_get.is_root)
                 
                 # If we only have status or user_id filters (no primary filters), check all tasks
-                if not has_primary_filter and (filter_for_get.status is not None or filter_for_get.user_id is not None):
+                if not has_primary_filter and self._has_secondary_filter(filter_for_get):
                     candidate_ids = set(self.tasks.keys())
 
                 # Filter tasks
@@ -753,7 +877,7 @@ class TaskManager:
                     task = self.tasks[tid]
 
                     # Apply other filter conditions
-                    if filter_for_get.status is not None and task.status != filter_for_get.status:
+                    if not self._status_matches(task, filter_for_get):
                         continue
                     if filter_for_get.user_id is not None:
                         # user_id is not in Task model, may be stored in metadata
@@ -782,56 +906,7 @@ class TaskManager:
             # Note: get_task with with_children=True already returns all children recursively,
             # so we just need to collect all task IDs from the result
             task_ids_to_remove = {task.task_id for task in tasks_to_remove}
-
-            # Remove tasks
-            for tid in task_ids_to_remove:
-                if tid not in self.tasks:
-                    continue
-
-                task = self.tasks[tid]
-
-                # Remove from priority index
-                if task.priority in self._priority_index:
-                    try:
-                        self._priority_index[task.priority].remove(tid)
-                    except ValueError:
-                        pass
-                    # If the list for this priority is empty, it can be kept (defaultdict will handle it automatically)
-
-                # Remove from hierarchical relationship index
-                if task.parent_task_id:
-                    # Remove from parent task's child task set
-                    if task.parent_task_id in self._parent_to_children:
-                        self._parent_to_children[task.parent_task_id].discard(tid)
-                    # Remove from child-to-parent relationship index
-                    if tid in self._child_to_parent:
-                        del self._child_to_parent[tid]
-                else:
-                    # Remove from root task set
-                    if tid in self._root_tasks:
-                        self._root_tasks.remove(tid)
-
-                # Handle child tasks: promote child tasks to root tasks (if their parent task is deleted)
-                # Only promote children that are NOT being removed
-                if tid in self._parent_to_children:
-                    children = self._parent_to_children[tid].copy()
-                    for child_id in children:
-                        # Only promote if child is not being removed
-                        if child_id not in task_ids_to_remove:
-                            # Set child task's parent_task_id to None
-                            if child_id in self.tasks:
-                                child_task = self.tasks[child_id]
-                                child_task.parent_task_id = None
-                                # Add to root task set
-                                self._root_tasks.add(child_id)
-                                # Remove from child-to-parent relationship index
-                                if child_id in self._child_to_parent:
-                                    del self._child_to_parent[child_id]
-                    # Delete parent-to-children mapping
-                    del self._parent_to_children[tid]
-
-                # Remove from task dictionary
-                del self.tasks[tid]
+            self._remove_task_ids_locked(task_ids_to_remove)
 
     async def get_child_task(
             self,
@@ -916,6 +991,11 @@ class TaskManager:
                     # Set error_message when status is FAILED
                     if new_status == TaskStatus.FAILED:
                         self.tasks[tid].error_message = error_message or "Task execution failed"
+                    # Shrink only; pruning is deferred until after event publish
+                    # (see TaskScheduler) so completion/failure events can still
+                    # load the just-finished task.
+                    if new_status in _TERMINAL_TASK_STATUSES:
+                        self._shrink_terminal_payload_locked(self.tasks[tid])
 
         # Notify outside lock
         if new_status == TaskStatus.SUBMITTED:

@@ -73,7 +73,10 @@ class TaskLoopEventExecutor(TaskExecutor):
         session: Session,
     ) -> AsyncIterator[ControllerOutputChunk]:
         """Restore the trusted MoA work binding across the scheduler boundary."""
-        tasks = await self._task_manager.get_task(task_filter=self._make_filter(task_id))
+        tasks = await self._task_manager.get_task(
+            task_filter=self._make_filter(task_id),
+            deep_copy=False,
+        )
         metadata = (tasks[0].metadata or {}) if tasks else {}
         identity = metadata.get("_moa_work_binding")
         owner = getattr(self._deep_agent, "_moa_scope_owner", None)

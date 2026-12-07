@@ -700,7 +700,14 @@ def _payload(body: bytes, *, allow_html: bool = True) -> object:
         text = body.decode("utf-8", errors="replace")
         match = re.search(r"<script[^>]+id=[\"']RENDER_DATA[\"'][^>]*>(.*?)</script>", text, re.DOTALL | re.IGNORECASE)
         if match:
-            raw = html.unescape(match.group(1).strip())
+            raw = match.group(1).strip()
+            # Decode JSON before HTML entities in its article content.
+            for candidate in (raw, unquote(raw)):
+                try:
+                    return json.loads(candidate)
+                except json.JSONDecodeError:
+                    continue
+            raw = html.unescape(raw)
             for candidate in (unquote(raw), raw):
                 try:
                     return json.loads(html.unescape(candidate))

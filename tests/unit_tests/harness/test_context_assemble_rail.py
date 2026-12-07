@@ -696,7 +696,8 @@ async def test_before_model_call_with_only_readme(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_before_model_call_adds_tools_section(tmp_path: Path):
+@pytest.mark.parametrize("compact", [False, True])
+async def test_before_model_call_adds_tools_section(tmp_path: Path, compact: bool):
     """before_model_call should add tools section when ability_manager has tools."""
     sys_operation = _make_sys_operation(tmp_path)
     workspace = Workspace(root_path=str(tmp_path))
@@ -706,13 +707,17 @@ async def test_before_model_call_adds_tools_section(tmp_path: Path):
     agent.ability_manager.add(ToolCard(id="test-tool-1", name="test_tool", description="A test tool"))
 
     ctx = _make_model_call_context(agent)
-    rail = ContextAssembleRail()
+    agent.load_state = lambda session: SimpleNamespace(plan_mode=SimpleNamespace(mode="normal"))
+    rail = ContextAssembleRail(include_tools=not compact)
     await agent.register_rail(rail)
     await rail.before_invoke(ctx)
     await rail.before_model_call(ctx)
 
     builder = agent.system_prompt_builder
     tools_section = builder.get_section("tools")
+    if compact:
+        assert tools_section is None
+        return
     assert tools_section is not None
     assert "# 工具使用规则" in tools_section.render("cn")
 

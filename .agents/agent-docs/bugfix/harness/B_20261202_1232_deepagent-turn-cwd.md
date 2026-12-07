@@ -3,7 +3,7 @@ id: B_20261202_1232_deepagent-turn-cwd
 title: Restore the configured workspace on independent DeepAgent turns
 type: B
 author: wangjianyu
-author_email: wangjianyuweg@gmail.com
+
 modules:
   - openjiuwen/harness
   - openjiuwen/core/sys_operation
@@ -19,6 +19,7 @@ files:
   - tests/unit_tests/harness/test_deep_agent_nested_cwd.py
   - tests/unit_tests/harness/test_deep_agent_host_cwd.py
   - tests/unit_tests/harness/test_deep_agent_worktree_handoff.py
+  - tests/unit_tests/harness/goal/test_goal_start_lifecycle.py
   - tests/unit_tests/core/events/test_fs_ops_events.py
   - tests/unit_tests/agent_teams/test_spawn_manager_worktree.py
 designs: []
@@ -55,6 +56,9 @@ At first initialization the agent binds its configured directories before runnin
 startup rails. On a later turn the host can use `init_cwd` to supply a full binding
 (including absent optional roots), or use individual setters to override selected
 layers. Temporary event and worktree operations restore their caller on exit.
+Replacing a task completion rail keeps the active directory binding. Each
+configuration captures its initial directory values once, so a later independent
+turn can still use the configured defaults after the rail is replaced.
 
 When the host seeds a turn, the agent works on its own copy of the directory
 values. A getter that observes an empty context leaves the first turn's normal
@@ -76,6 +80,11 @@ Additional cases exercise a host-bound parent delegating to a child through
 normal return, error, stream yield and early close. A three-agent chain checks
 both a shared worktree and a leaf pinned to a different directory. On the
 previous PR head `8202268bd`, seven of these ten review cases failed.
+
+A goal lifecycle regression also verifies that a replacement rail and its caller
+retain the active worktree directory, and that a fresh task takes the original
+configured directory. The case failed after merging `develop@d01e1624` and passed
+after keeping directory initialization state with the configuration's binding.
 
 [Core issue #3351](https://github.com/openJiuwen-ai/agent-core/issues/3351) ·
 [Swarm issue #7381](https://github.com/openJiuwen-ai/jiuwenswarm/issues/7381)

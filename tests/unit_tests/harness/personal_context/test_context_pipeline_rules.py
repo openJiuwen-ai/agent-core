@@ -4,9 +4,9 @@ import asyncio
 import os
 import stat
 import threading
-import time
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -27,17 +27,16 @@ async def test_rules_directory_selection_does_not_block_event_loop_and_cancels_p
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    started = threading.Event()
+    started = asyncio.Event()
+    release = threading.Event()
     stopped = threading.Event()
+    loop = asyncio.get_running_loop()
 
     def slow_selection(*_args: object, **kwargs: object) -> Path:
         cancel_requested = kwargs.get("cancel_requested")
-        started.set()
-        if not callable(cancel_requested):
-            time.sleep(0.2)
-            return tmp_path
-        while not cancel_requested():
-            time.sleep(0.005)
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(30), "test did not release directory selection"
+        assert callable(cancel_requested) and cancel_requested()
         stopped.set()
         return tmp_path
 
@@ -53,16 +52,19 @@ async def test_rules_directory_selection_does_not_block_event_loop_and_cancels_p
         )
     )
 
-    loop = asyncio.get_running_loop()
-    heartbeat_started = loop.time()
-    await asyncio.sleep(0.01)
-    assert loop.time() - heartbeat_started < 0.1
-    assert started.is_set()
-
-    selection.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(selection, timeout=0.2)
-    assert stopped.is_set()
+    try:
+        await asyncio.wait_for(started.wait(), timeout=30)
+        assert not selection.done()
+        selection.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(selection, timeout=30)
+        assert stopped.is_set()
+    finally:
+        release.set()
+        selection.cancel()
+        await asyncio.gather(selection, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -79,13 +81,18 @@ async def test_related_document_refresh_keeps_event_loop_responsive(
             encoding="utf-8",
         )
 
-    original_scores = context_pipeline._sparse_semantic_scores
+    entered, release = asyncio.Event(), asyncio.Event()
 
-    def slow_scores(*args: object, **kwargs: object) -> list[float]:
-        time.sleep(0.035)
-        return original_scores(*args, **kwargs)  # type: ignore[arg-type]
+    async def between_pages(_seconds):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        else:
+            await asyncio.sleep(0)
 
-    monkeypatch.setattr(context_pipeline, "_sparse_semantic_scores", slow_scores)
+    monkeypatch.setattr(context_pipeline, "asyncio", SimpleNamespace(**{
+        **vars(asyncio), "sleep": between_pages,
+    }))
     refresh = asyncio.create_task(
         context_pipeline._refresh_related_documents_hybrid(
             context_root,
@@ -93,13 +100,14 @@ async def test_related_document_refresh_keeps_event_loop_responsive(
         )
     )
 
-    loop = asyncio.get_running_loop()
-    heartbeat_started = loop.time()
-    await asyncio.sleep(0.01)
-    heartbeat_elapsed = loop.time() - heartbeat_started
-    await refresh
-
-    assert heartbeat_elapsed < 0.09
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=30)
+        assert not refresh.done()
+        release.set()
+        await asyncio.wait_for(refresh, timeout=30)
+    finally:
+        release.set()
+        await asyncio.gather(refresh, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -643,11 +651,11 @@ async def _cancel_consumer_twice_while_io_is_blocked(
     completion.add_done_callback(record_completion)
     try:
         consumer.cancel()
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(asyncio.shield(consumer), timeout=0.05)
+        await asyncio.sleep(0)
+        assert not consumer.done()
         consumer.cancel()
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(asyncio.shield(consumer), timeout=0.05)
+        await asyncio.sleep(0)
+        assert not consumer.done()
         assert not cleanup_started.is_set()
     finally:
         release_worker.set()

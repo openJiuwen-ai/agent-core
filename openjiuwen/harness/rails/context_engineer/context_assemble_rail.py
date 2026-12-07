@@ -51,8 +51,9 @@ class ContextAssembleRail(DeepAgentRail):
 
     priority = 85
 
-    def __init__(self):
+    def __init__(self, *, include_tools: bool = True):
         super().__init__()
+        self._include_tools = include_tools
         self.system_prompt_builder = None
         self.attachment_manager = None
         self._ability_manager = None
@@ -124,7 +125,7 @@ class ContextAssembleRail(DeepAgentRail):
             return
 
         lang = self.system_prompt_builder.language
-        tools_section = build_tools_section(self._ability_manager, lang)
+        tools_section = build_tools_section(self._ability_manager, lang) if self._include_tools else None
         context_sections = await build_context_file_sections(
             self.sys_operation,
             workspace,

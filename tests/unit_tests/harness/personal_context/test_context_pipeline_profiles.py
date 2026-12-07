@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import time
+import threading
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, cast
@@ -285,9 +285,12 @@ async def test_agent_context_normalization_keeps_event_loop_responsive(
     sandbox = tmp_path / "sandbox"
     sandbox.mkdir()
     original_normalize = context_pipeline._normalize_context_candidate
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
 
     def slow_normalize(*args: object, **kwargs: object) -> tuple[dict[str, tuple[int, str]], dict[str, str]]:
-        time.sleep(0.2)
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(30), "test did not release normalization"
         return original_normalize(*args, **kwargs)  # type: ignore[arg-type]
 
     async def fail_after_preparation(**_kwargs: object) -> str:
@@ -304,14 +307,15 @@ async def test_agent_context_normalization_keeps_event_loop_responsive(
         )
     )
 
-    loop = asyncio.get_running_loop()
-    heartbeat_started = loop.time()
-    await asyncio.sleep(0.01)
-    heartbeat_elapsed = loop.time() - heartbeat_started
-    with pytest.raises(BaseError):
-        await attempt
-
-    assert heartbeat_elapsed < 0.1
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=30)
+        assert not attempt.done()
+        release.set()
+        with pytest.raises(BaseError):
+            await asyncio.wait_for(attempt, timeout=30)
+    finally:
+        release.set()
+        await asyncio.gather(attempt, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -336,17 +340,21 @@ async def test_publication_filesystem_stages_keep_event_loop_responsive(
         return set()
 
     monkeypatch.setattr(context_pipeline, "_finalize_semantic_context_hybrid", skip_semantic_finalize)
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
     if slow_stage == "validation":
 
         def slow_validation(*_args: object, **_kwargs: object) -> None:
-            time.sleep(0.2)
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(30), "test did not release validation"
 
         monkeypatch.setattr(context_pipeline, "_validate_candidate", slow_validation)
     else:
         original_publish = context_pipeline._copy_and_publish_tree
 
         def slow_publish(*args: object, **kwargs: object) -> set[str]:
-            time.sleep(0.2)
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(30), "test did not release publication"
             return original_publish(*args, **kwargs)  # type: ignore[arg-type]
 
         monkeypatch.setattr(context_pipeline, "_copy_and_publish_tree", slow_publish)
@@ -368,13 +376,15 @@ async def test_publication_filesystem_stages_keep_event_loop_responsive(
         )
     )
 
-    loop = asyncio.get_running_loop()
-    heartbeat_started = loop.time()
-    await asyncio.sleep(0.01)
-    heartbeat_elapsed = loop.time() - heartbeat_started
-    await publication
-
-    assert heartbeat_elapsed < 0.1
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=30)
+        assert not publication.done()
+        release.set()
+        await asyncio.wait_for(publication, timeout=30)
+        assert "Published content." in (tmp_path / "workspace/context/topics/page.md").read_text(encoding="utf-8")
+    finally:
+        release.set()
+        await asyncio.gather(publication, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -4915,12 +4925,15 @@ async def test_agent_success_validates_pages_and_does_not_serialize_raw_snapshot
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     queue: asyncio.Queue[object] = asyncio.Queue(maxsize=4)
-    service = ContextPipelineService(home=tmp_path, config=_config("agent"), input_queue=queue)
+    service = ContextPipelineService(
+        home=tmp_path, config=_config("agent"), input_queue=queue, model_factory=_FakeDirectModel,
+    )
     calls: list[tuple[str, str]] = []
     route_projections: list[tuple[bool, bool]] = []
 
     async def successful_agent(*, messages: list[object], **kwargs: object) -> str:
         content = str(getattr(messages[0], "content", ""))
+        assert kwargs.pop("model_factory") is _FakeDirectModel
         assert set(kwargs) == {
             "model_client",
             "model_request",
