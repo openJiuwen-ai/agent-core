@@ -312,7 +312,7 @@ class MeetingDao:
         self, scope: MeetingScope, request_id: str, lease_token: str, *,
         source_message_ids: tuple[str, ...] = (), playback_ready: bool = True,
     ) -> TeamSpeechRequestBase | None:
-        """Link sent text, then finish only the matching current claim."""
+        """Link sent text and finish the matching current claim."""
         try:
             async with self._locked(scope) as (session, meeting):
                 model = _get_speech_request_model(scope.session_id)
@@ -321,16 +321,16 @@ class MeetingDao:
                     return None
                 if request.granted_at is None:
                     raise ValueError("Publication requires a previously claimed request")
+                if not lease_token or meeting.closed or meeting.lease_token != lease_token:
+                    return None
+                if meeting.owner_request_id != request_id or request.lease_token != lease_token:
+                    return None
                 if source_message_ids:
                     first_id = source_message_ids[0]
                     if request.source_message_id is not None and request.source_message_id != first_id:
                         raise ValueError("Request already has a different source message")
                     request.source_message_id = first_id
                     request.content = None
-                if not lease_token or meeting.closed or meeting.lease_token != lease_token:
-                    return None
-                if meeting.owner_request_id != request_id or request.lease_token != lease_token:
-                    return None
                 if request.source_message_id is None and request.content != "":
                     raise ValueError("Cannot finish publication before text is recorded")
                 if (request.status == SpeechRequestStatus.PUBLISHING

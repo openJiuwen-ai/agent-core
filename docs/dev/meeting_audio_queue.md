@@ -73,6 +73,9 @@ if request is not None:
 remain stable when the coordinator is reconstructed or the same request is
 retried. Their presence does not mean messages exist or have been delivered.
 `source_message_ids` identifies messages recorded by `finish_publication()`.
+If the lease has been revoked or the meeting has closed, `finish_publication()`
+returns `None` and preserves the queued text and source references. Any message
+the host already sent remains in Team history under its reserved ID.
 
 For multicast, each recipient has a distinct ID in `request.route.recipients` order. Pass them through
 `multicast_message(message_ids=list(request.publication_message_ids), ...)`.

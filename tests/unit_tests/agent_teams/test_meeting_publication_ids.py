@@ -114,6 +114,31 @@ async def test_reserved_ids_complete_public_send_flow(runtime, route):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("close_meeting", [False, True], ids=["interrupted", "closed"])
+async def test_finish_publication_preserves_queued_text_after_lease_revoked(runtime, close_meeting):
+    meeting = runtime.meeting
+    await meeting.for_member("speaker").enqueue_message(
+        "Queued body", speech_text="Spoken summary", route=MeetingRoute("broadcast"),
+    )
+    claim = await meeting.grant_next()
+    message_id = await runtime.manager.broadcast_message(claim.content, message_id=claim.publication_message_ids[0])
+    assert message_id == claim.publication_message_ids[0]
+
+    if close_meeting:
+        assert await meeting.close()
+    else:
+        assert await meeting.interrupt_speech(expected_token=claim.lease_token) is not None
+
+    assert await meeting.finish_publication(
+        claim.request_id, claim.lease_token, source_message_ids=(message_id,),
+    ) is None
+    restored = await meeting.get_request(claim.request_id)
+    assert restored.source_message_ids == ()
+    assert restored.content == claim.content
+    assert (await runtime.db.message.get_message(message_id)).content == claim.content
+
+
+@pytest.mark.asyncio
 async def test_direct_publication_retry_preserves_metadata(runtime):
     manager = runtime.manager
     manager.messager.publish.reset_mock()

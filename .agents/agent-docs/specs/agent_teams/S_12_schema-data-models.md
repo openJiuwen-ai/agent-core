@@ -1021,6 +1021,9 @@ from published source references:
   `MeetingCoordinator.finish_publication()`.
 - `source_message_ids` stays empty until publication is recorded. A reserved ID
   alone cannot finish publication or acknowledge playback of unpublished text.
+- `finish_publication()` records source IDs only for the current lease and
+  request owner. A revoked lease or closed meeting leaves the request's source
+  references and queued text intact.
 - Speech-only requests expose no publication IDs. The member-facing speaker view
   redacts reserved IDs together with source references and text.
 - The field is appended with an empty-tuple default to preserve existing
