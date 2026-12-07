@@ -12,7 +12,7 @@ author_email: chengshuo5@huawei.com
 
 # S_19 Reliability framework
 
-最近一次修订日期：2026-06-03
+最近一次修订日期：2026-12-15
 
 本 spec 定义 `openjiuwen/agent_teams/reliability/` 的契约。实现来龙去脉与拒绝的方案见
 [[F_29_reliability-framework]] 与 [[F_30_reliability-self-monitor-and-result-aware-repeat]]。
@@ -23,7 +23,7 @@ author_email: chengshuo5@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | openjiuwen/agent_teams/reliability/ |
-| 最近一次修订日期 | 2026-11-03 |
+| 最近一次修订日期 | 2026-12-15 |
 | 关联 feature | F_29_reliability-framework.md / F_30_reliability-self-monitor-and-result-aware-repeat.md / F_20261103_0928_model-group-routed-model.md |
 
 ## 范围 / 边界
@@ -89,13 +89,14 @@ opt-in：`TeamAgentSpec.reliability.enabled` 默认 `False`。
 ## 数据结构
 
 - `Signal` / `SignalKind`：统一信号流（见 F_29）。`AFTER_TOOL_CALL` 携带 `tool_result`，喂
-  result-aware repeat 检测。
+  result-aware repeat 检测；tool-call 类信号还携带 `tool_call_id`（取自 `ctx.inputs.tool_call.id`），
+  供 repeat 检测按调用 ID 精确配对。
 - `Anomaly` / `Severity`（含 `rank`）/ `AnomalyKind`。
 - 内置检测器（成员内 5 + 团队级 1）：
   | Detector | 信号源 hook | kind | 默认阈值 |
   |---|---|---|---|
   | `ToolErrorRateDetector` | tool_exception / after_tool_call | TOOL_ERROR_RATE | 窗口60s≥5 或 连续≥3 |
-  | `RepeatToolCallDetector` | before/after_tool_call + tool_exception | REPEAT_TOOL_CALL / TOOL_CALL_LOOP | 重复10 / 交替10 / 连续20 / 全局30；outcome 用 `stable_result_hash`（相同结果计循环、不同结果不计）|
+  | `RepeatToolCallDetector` | before/after_tool_call + tool_exception | REPEAT_TOOL_CALL / TOOL_CALL_LOOP | 重复10 / 交替10 / 连续20 / 全局30；outcome 用 `stable_result_hash`（相同结果计循环、不同结果不计）；按 `tool_call_id` 配对完成与在途调用（无 id 回退按工具名 FIFO），待完成调用有 `max_pending` 上限 |
   | `ModelStreamErrorDetector` | model_exception / after_model_call | MODEL_ERROR | 窗口120s≥3 或 连续≥2 |
   | `OutputLengthDetector` | after_model_call | OUTPUT_TOO_LONG / THINKING_TOO_LONG | 文本>32k / 思考>16k 字符 |
   | `FrequentCompactionDetector` | before_model_call | FREQUENT_COMPACTION | 窗口300s≥3 次推断压缩 |

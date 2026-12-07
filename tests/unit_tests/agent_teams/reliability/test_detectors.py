@@ -3,8 +3,6 @@
 
 """Tests for member-internal reliability detectors."""
 
-import pytest
-
 from openjiuwen.agent_teams.reliability.anomaly import AnomalyKind, Severity
 from openjiuwen.agent_teams.reliability.detectors.compaction import FrequentCompactionDetector
 from openjiuwen.agent_teams.reliability.detectors.model_error import ModelStreamErrorDetector
@@ -232,10 +230,6 @@ def test_repeat_result_aware_detects_identical_results():
     assert Severity.HIGH in severities or Severity.CRITICAL in severities
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="RepeatToolCallDetector keeps only one pending call key, so interleaved completions are mispaired",
-)
 def test_repeat_detector_preserves_interleaved_parallel_calls():
     det = RepeatToolCallDetector(repeat_warn=2, pingpong_warn=100, loop_block=100, global_stop=200)
     det.observe(Signal(kind=SignalKind.BEFORE_TOOL_CALL, member_name="m", tool_name="read", tool_args={"p": "a"}))
@@ -246,3 +240,94 @@ def test_repeat_detector_preserves_interleaved_parallel_calls():
     anomaly = _call_cycle(det, "read", {"p": "a"}, tool_result="read-result")
     assert anomaly is not None
     assert anomaly.kind == AnomalyKind.REPEAT_TOOL_CALL
+
+
+def test_repeat_detector_pairs_same_tool_calls_in_fifo_order():
+    det = RepeatToolCallDetector(repeat_warn=2, pingpong_warn=100, loop_block=100, global_stop=200)
+    det.observe(Signal(kind=SignalKind.BEFORE_TOOL_CALL, member_name="m", tool_name="read", tool_args={"p": "a"}))
+    det.observe(Signal(kind=SignalKind.BEFORE_TOOL_CALL, member_name="m", tool_name="read", tool_args={"p": "b"}))
+    det.observe(Signal(kind=SignalKind.AFTER_TOOL_CALL, member_name="m", tool_name="read", tool_result="a-result"))
+    det.observe(Signal(kind=SignalKind.AFTER_TOOL_CALL, member_name="m", tool_name="read", tool_result="b-result"))
+
+    # Both completions must be recorded against their own call, so repeating
+    # the first call is a repeat rather than an unrelated new call.
+    anomaly = _call_cycle(det, "read", {"p": "a"}, tool_result="a-result")
+    assert anomaly is not None
+    assert anomaly.kind == AnomalyKind.REPEAT_TOOL_CALL
+
+
+def test_repeat_detector_pairs_same_name_calls_by_id_out_of_order():
+    # Same-name calls can finish out of order (b returns before a). Pairing by
+    # call id must keep every result on its own call, so a later repeat of "a"
+    # forms a consecutive identical run and trips the loop block — a name-based
+    # FIFO would instead record b's result under a's key and break the chain.
+    det = RepeatToolCallDetector(repeat_warn=100, pingpong_warn=100, loop_block=2, global_stop=100)
+
+    def _before(args: dict, call_id: str) -> None:
+        det.observe(
+            Signal(
+                kind=SignalKind.BEFORE_TOOL_CALL,
+                member_name="m",
+                tool_name="read",
+                tool_args=args,
+                tool_call_id=call_id,
+            )
+        )
+
+    def _after(result: str, call_id: str):
+        return det.observe(
+            Signal(
+                kind=SignalKind.AFTER_TOOL_CALL,
+                member_name="m",
+                tool_name="read",
+                tool_result=result,
+                tool_call_id=call_id,
+            )
+        )
+
+    _before({"p": "a"}, "1")
+    _before({"p": "b"}, "2")
+    _after("b-result", "2")
+    _after("a-result", "1")
+
+    _before({"p": "a"}, "3")
+    anomaly = _after("a-result", "3")
+    assert anomaly is not None
+    assert anomaly.severity == Severity.HIGH
+    assert anomaly.kind == AnomalyKind.TOOL_CALL_LOOP
+
+
+def test_repeat_detector_falls_back_to_oldest_pending_without_matching_name():
+    # A completion whose tool name matches no pending call (id-less legacy
+    # producer) resolves to the oldest pending call via the global order.
+    det = RepeatToolCallDetector(repeat_warn=2, pingpong_warn=100, loop_block=100, global_stop=200)
+    det.observe(Signal(kind=SignalKind.BEFORE_TOOL_CALL, member_name="m", tool_name="read", tool_args={"p": "a"}))
+    det.observe(Signal(kind=SignalKind.AFTER_TOOL_CALL, member_name="m", tool_name="other", tool_result="r"))
+
+    anomaly = _call_cycle(det, "read", {"p": "a"}, tool_result="r")
+    assert anomaly is not None
+    assert anomaly.kind == AnomalyKind.REPEAT_TOOL_CALL
+
+
+def test_repeat_detector_bounds_pending_calls():
+    # The pending set is capped; the oldest entry is dropped once exceeded and
+    # its completion is a silent no-op rather than a misattributed record.
+    det = RepeatToolCallDetector(repeat_warn=100, pingpong_warn=100, loop_block=100, global_stop=200, max_pending=2)
+    for index in range(4):
+        det.observe(
+            Signal(
+                kind=SignalKind.BEFORE_TOOL_CALL,
+                member_name="m",
+                tool_name="read",
+                tool_args={"p": index},
+                tool_call_id=str(index),
+            )
+        )
+    dropped = det.observe(
+        Signal(kind=SignalKind.AFTER_TOOL_CALL, member_name="m", tool_name="read", tool_result="r", tool_call_id="0")
+    )
+    assert dropped is None
+    recorded = det.observe(
+        Signal(kind=SignalKind.AFTER_TOOL_CALL, member_name="m", tool_name="read", tool_result="r", tool_call_id="2")
+    )
+    assert recorded is None

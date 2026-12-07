@@ -65,6 +65,13 @@ def _args_as_dict(tool_args: Any) -> dict[str, Any] | None:
     return None
 
 
+def _tool_call_id(inputs: Any) -> str | None:
+    """Extract the raw tool-call id from per-call inputs (None when absent)."""
+    tool_call = getattr(inputs, "tool_call", None)
+    call_id = getattr(tool_call, "id", None) if tool_call is not None else None
+    return str(call_id) if call_id else None
+
+
 def _measure_response(response: Any) -> tuple[int | None, int | None]:
     """Best-effort extraction of output text / thinking lengths.
 
@@ -157,6 +164,7 @@ class ReliabilityRail(DeepAgentRail):
                 kind=SignalKind.BEFORE_TOOL_CALL,
                 member_name=self._member,
                 tool_name=getattr(inputs, "tool_name", "") or "",
+                tool_call_id=_tool_call_id(inputs),
                 tool_args=_args_as_dict(getattr(inputs, "tool_args", None)),
             ),
             ctx,
@@ -175,6 +183,7 @@ class ReliabilityRail(DeepAgentRail):
                 kind=SignalKind.AFTER_TOOL_CALL,
                 member_name=self._member,
                 tool_name=getattr(inputs, "tool_name", "") or "",
+                tool_call_id=_tool_call_id(inputs),
                 tool_result=getattr(inputs, "tool_result", None),
             ),
             ctx,
@@ -188,6 +197,7 @@ class ReliabilityRail(DeepAgentRail):
                 kind=SignalKind.TOOL_EXCEPTION,
                 member_name=self._member,
                 tool_name=getattr(inputs, "tool_name", "") or "",
+                tool_call_id=_tool_call_id(inputs),
                 error=_error_text(ctx.exception),
             ),
             ctx,
