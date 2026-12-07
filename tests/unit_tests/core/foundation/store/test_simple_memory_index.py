@@ -686,5 +686,50 @@ class TestSimpleMemoryIndexWithCodec:
             crypt.decrypt = original_decrypt
 
 
+class TestKVDataToMemoryDocTimestamps:
+    """Corrupted numeric timestamps must not crash the read-back path."""
+
+    @staticmethod
+    def test_millisecond_timestamp_is_recovered():
+        """A timestamp stored in milliseconds is losslessly recoverable (/1000)."""
+        doc = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": 1700000000000}, "m1")
+        assert doc.timestamp == datetime.fromtimestamp(1700000000, tz=timezone.utc)
+        assert "timestamp_raw" not in doc.fields
+
+    @staticmethod
+    def test_out_of_range_timestamp_falls_back_to_stable_epoch():
+        # Truly unreadable numerics (e.g. 1e15 ms => ~year 33000 in seconds)
+        # fall back to a stable epoch sentinel, not now(): list_memories sorts
+        # by timestamp, so a per-read now() would float the dirty record above
+        # every real memory with an ever-changing value.
+        doc = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": 1e15}, "m1")
+        assert isinstance(doc.timestamp, datetime)
+        assert doc.timestamp.tzinfo is not None
+        assert doc.timestamp == datetime.fromtimestamp(0, tz=timezone.utc)
+        assert doc.fields["timestamp_raw"] == 1e15
+
+    @staticmethod
+    def test_sentinel_timestamp_is_stable_across_reads():
+        """The fallback must not change between reads (dedup / incremental sync)."""
+        first = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": 1e15}, "m1").timestamp
+        second = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": 1e15}, "m1").timestamp
+        assert first == second
+
+    @staticmethod
+    def test_bool_timestamp_keeps_stable_sentinel():
+        # bool is an int subclass and lands in the numeric branch: True/False
+        # resolve to the same stable epoch-adjacent sentinel as before, never
+        # to a per-read now() that would float the record above real memories.
+        doc_true = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": True}, "m1")
+        doc_false = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": False}, "m2")
+        assert doc_true.timestamp == datetime.fromtimestamp(1, tz=timezone.utc)
+        assert doc_false.timestamp == datetime.fromtimestamp(0, tz=timezone.utc)
+
+    @staticmethod
+    def test_valid_numeric_timestamp_still_converts():
+        doc = SimpleMemoryIndex._kv_data_to_memory_doc({"timestamp": 1700000000}, "m1")
+        assert doc.timestamp == datetime.fromtimestamp(1700000000, tz=timezone.utc)
+
+
 if __name__ == "__main__":
     pytest.main([__file__])
