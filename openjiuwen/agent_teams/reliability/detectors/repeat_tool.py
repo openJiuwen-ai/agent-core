@@ -17,8 +17,9 @@ class RepeatToolCallDetector:
 
     Records ``(call_key, outcome_key)`` pairs for the last ``history_size``
     completed calls. ``call_key`` is a stable hash of the tool name plus its
-    recursively key-sorted args (computed at BEFORE_TOOL_CALL and held until
-    the call completes); ``outcome_key`` is a stable hash of the result on
+    recursively key-sorted args (computed at BEFORE_TOOL_CALL and held in a
+    per-tool queue until the matching call completes, so interleaved parallel
+    calls keep their own keys); ``outcome_key`` is a stable hash of the result on
     success (so identical results count as a loop and changing results do not)
     or the error text on failure.
 
@@ -46,7 +47,13 @@ class RepeatToolCallDetector:
         self._loop_block = loop_block
         self._global_stop = global_stop
         self._history: deque[tuple[str, str]] = deque(maxlen=history_size)
-        self._pending_call_key: str | None = None
+        # Pending calls per tool name, FIFO: several calls of one tool can be
+        # in flight at once (parallel tool use), and their completions arrive
+        # in call order.
+        self._pending_calls: dict[str, deque[str]] = {}
+        # Global insertion order, used only as a fallback when a completion
+        # signal carries no tool name.
+        self._pending_order: deque[tuple[str, str]] = deque()
         self._fired_severity: Severity | None = None
 
     @property
@@ -57,26 +64,57 @@ class RepeatToolCallDetector:
     def observe(self, signal: Signal) -> Anomaly | None:
         """Hold the call key at BEFORE, record + classify at completion."""
         if signal.kind == SignalKind.BEFORE_TOOL_CALL:
-            self._pending_call_key = stable_call_hash(signal.tool_name or "", signal.tool_args)
+            tool_name = signal.tool_name or ""
+            call_key = stable_call_hash(tool_name, signal.tool_args)
+            self._pending_calls.setdefault(tool_name, deque()).append(call_key)
+            self._pending_order.append((tool_name, call_key))
             return None
         if signal.kind == SignalKind.AFTER_TOOL_CALL:
-            return self._record_and_classify(signal.member_name, stable_result_hash(signal.tool_result))
+            return self._complete(signal, stable_result_hash(signal.tool_result))
         if signal.kind == SignalKind.TOOL_EXCEPTION:
-            return self._record_and_classify(signal.member_name, signal.error or "error")
+            return self._complete(signal, signal.error or "error")
         return None
 
     def reset(self) -> None:
         """Clear history and pending state."""
         self._history.clear()
-        self._pending_call_key = None
+        self._pending_calls.clear()
+        self._pending_order.clear()
         self._fired_severity = None
 
-    def _record_and_classify(self, member: str, outcome: str) -> Anomaly | None:
-        """Append the completed call and run the tiered classifier."""
-        if self._pending_call_key is None:
+    def _complete(self, signal: Signal, outcome: str) -> Anomaly | None:
+        """Pair a completion with its own pending call and classify it."""
+        call_key = self._take_pending_call(signal.tool_name or "")
+        if call_key is None:
             return None
-        call_key = self._pending_call_key
-        self._pending_call_key = None
+        return self._record_and_classify(signal.member_name, call_key, outcome)
+
+    def _take_pending_call(self, tool_name: str) -> str | None:
+        """Pop the oldest pending call of ``tool_name`` (global fallback)."""
+        queue = self._pending_calls.get(tool_name)
+        if queue:
+            call_key = queue.popleft()
+            if not queue:
+                del self._pending_calls[tool_name]
+        else:
+            if not self._pending_order:
+                return None
+            # A completion without a (matching) tool name: consume the oldest
+            # pending call, as the previous single-slot implementation did.
+            tool_name, call_key = self._pending_order[0]
+            queue = self._pending_calls.get(tool_name)
+            if queue:
+                queue.remove(call_key)
+                if not queue:
+                    del self._pending_calls[tool_name]
+        try:
+            self._pending_order.remove((tool_name, call_key))
+        except ValueError:
+            pass
+        return call_key
+
+    def _record_and_classify(self, member: str, call_key: str, outcome: str) -> Anomaly | None:
+        """Append the completed call and run the tiered classifier."""
         self._history.append((call_key, outcome))
         severity, kind, evidence = self._classify(call_key)
         if severity is None:
