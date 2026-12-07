@@ -67,6 +67,10 @@ from openjiuwen.core.events.ops import EventHandlerOps
 from openjiuwen.core.events.types import Event, EventType, SessionContext
 
 if TYPE_CHECKING:
+    from typing import Callable
+
+    from openjiuwen.agent_teams.extensions.models import TeamDetectorContext
+    from openjiuwen.agent_teams.reliability.detectors.base import Detector
     from openjiuwen.core.events.protocol import ExtensionEventBusProtocol
 
 TEAM_MONITOR_EVENT: Final[EventType] = "team.monitor_event"
