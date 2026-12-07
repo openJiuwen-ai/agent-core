@@ -78,12 +78,6 @@ def _state() -> CwdState:
 
 # ---- Layer 3: CWD (high-frequency updates) ---------------------------------
 
-def has_cwd() -> bool:
-    """Return whether this context has a working directory without the process fallback."""
-    state = _cwd_state.get()
-    return state is not None and bool(state.cwd or state.original_cwd)
-
-
 def get_cwd() -> str:
     """Single read entry point for current working directory.
 
@@ -197,6 +191,7 @@ def init_cwd(
     *,
     workspace: str | None = None,
     team_workspace: str | None = None,
+    preserve_existing: bool = False,
 ) -> None:
     """Initialize all CWD layers with a NEW CwdState instance.
 
@@ -213,13 +208,23 @@ def init_cwd(
             agents without a workspace directory.
         team_workspace: Team shared workspace root.  Optional -- only
             set when the agent belongs to a team with a shared workspace.
+        preserve_existing: Keep directories already set in this context.
     """
-    resolved = _resolve(cwd)
+    existing = (_cwd_state.get() if preserve_existing else None) or CwdState()
+    if (
+        existing.cwd and existing.original_cwd and existing.project_root
+        and (existing.workspace or not workspace) and (existing.team_workspace or not team_workspace)
+    ):
+        return
+    resolved = existing.cwd or existing.original_cwd or _resolve(cwd)
+    project = existing.project_root or (_resolve(project_root) if project_root else resolved)
+    workspace_root = existing.workspace or (_resolve(workspace) if workspace else None)
+    team_root = existing.team_workspace or (_resolve(team_workspace) if team_workspace else None)
     state = CwdState(
         cwd=resolved,
-        original_cwd=resolved,
-        project_root=_resolve(project_root) if project_root else resolved,
-        workspace=_resolve(workspace) if workspace else None,
-        team_workspace=_resolve(team_workspace) if team_workspace else None,
+        original_cwd=existing.original_cwd or resolved,
+        project_root=project,
+        workspace=workspace_root,
+        team_workspace=team_root,
     )
     _cwd_state.set(state)

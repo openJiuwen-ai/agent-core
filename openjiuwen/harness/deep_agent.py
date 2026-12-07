@@ -1730,40 +1730,28 @@ class DeepAgent(BaseAgent):
         )
         schedule_image_support_probe(config.model)
 
-    def _apply_inherited_artifact_cwd(self) -> None:
-        """Set cwd from ``_inherited_artifact_root`` for a reused subagent.
-
-        No-op on the main agent (field is unset), so host-seeded runtime cwd
-        is not overwritten on every invoke.
-        """
-        if not self._inherited_artifact_root:
-            return
-        if not (self._deep_config and self._deep_config.workspace):
-            return
-        self._initialize_configured_cwd()
-
-    def _initialize_configured_cwd(self) -> None:
+    def _initialize_configured_cwd(self, *, reused: bool = False) -> None:
         """Bind the agent's directories to the current task context."""
         config = self._deep_config
-        if config is None or not (config.workspace or config.cwd):
+        artifact_root = self._inherited_artifact_root
+        if config is None or not (artifact_root or config.workspace or config.cwd):
             return
         from openjiuwen.core.sys_operation.cwd import init_cwd
 
-        workspace_root = (config.workspace.root_path if config.workspace else None) or os.getcwd()
-        artifact_root = self._inherited_artifact_root
-        cwd_root = artifact_root or config.cwd or workspace_root
+        workspace_root = config.workspace.root_path if config.workspace else None
+        cwd_root = artifact_root or config.cwd or workspace_root or os.getcwd()
         project_root = artifact_root or config.project_root or cwd_root
-        init_cwd(cwd_root, project_root=project_root, workspace=workspace_root)
+        init_cwd(
+            cwd_root,
+            project_root=project_root,
+            workspace=workspace_root,
+            preserve_existing=reused and not artifact_root,
+        )
 
     async def _ensure_initialized(self) -> None:
         """Perform lazy async initialization."""
         if self._initialized:
-            from openjiuwen.core.sys_operation.cwd import has_cwd
-
-            if self._inherited_artifact_root:
-                self._apply_inherited_artifact_cwd()
-            elif not has_cwd():
-                self._initialize_configured_cwd()
+            self._initialize_configured_cwd(reused=True)
             await self._register_online_training_rail_from_env_if_needed()
             return
 

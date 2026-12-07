@@ -445,9 +445,10 @@ async def test_add_rail_lazy_register_on_first_invoke() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.level1
-@pytest.mark.parametrize("host_sets_cwd", [False, True])
-async def test_reused_deep_agent_initializes_cwd_for_a_new_task(tmp_path, host_sets_cwd):
-    from openjiuwen.core.sys_operation.cwd import get_cwd, get_project_root, get_workspace, init_cwd
+@pytest.mark.parametrize("seed", ["none", "partial", "full"])
+@pytest.mark.parametrize("has_workspace", [True, False])
+async def test_reused_deep_agent_initializes_cwd_for_a_new_task(tmp_path, seed, has_workspace):
+    from openjiuwen.core.sys_operation.cwd import get_cwd, get_project_root, get_workspace, init_cwd, set_cwd
 
     configured_cwd = tmp_path / "cwd"
     project = tmp_path / "project"
@@ -458,23 +459,29 @@ async def test_reused_deep_agent_initializes_cwd_for_a_new_task(tmp_path, host_s
     agent = DeepAgent(AgentCard(name="deep", description="test")).configure(DeepAgentConfig(
         cwd=str(configured_cwd),
         project_root=str(project),
-        workspace=Workspace(root_path=str(workspace)),
+        workspace=Workspace(root_path=str(workspace)) if has_workspace else None,
         auto_create_workspace=False,
         enable_task_loop=False,
     ))
     agent.set_react_agent(FakeReactAgent(), initialized=False)
 
-    async def turn(query, seed_cwd=False):
-        if seed_cwd:
-            init_cwd(str(host_cwd), workspace=str(workspace))
+    async def turn(query, seed_cwd="none"):
+        if seed_cwd == "partial":
+            set_cwd(str(host_cwd))
+        elif seed_cwd == "full":
+            init_cwd(str(host_cwd), workspace=str(workspace) if has_workspace else None)
         result = await agent.invoke({"query": query, "conversation_id": "reused-cwd"})
         assert result["output"] == f"echo:{query}"
         return get_cwd(), get_project_root(), get_workspace()
 
-    configured = (str(configured_cwd.resolve()), str(project.resolve()), str(workspace.resolve()))
+    workspace_root = str(workspace.resolve()) if has_workspace else None
+    configured = (str(configured_cwd.resolve()), str(project.resolve()), workspace_root)
     assert await asyncio.create_task(turn("first"), context=Context()) == configured
-    expected = (str(host_cwd.resolve()), str(host_cwd.resolve()), configured[2]) if host_sets_cwd else configured
-    assert await asyncio.create_task(turn("second", host_sets_cwd), context=Context()) == expected
+    expected = configured
+    if seed != "none":
+        host = str(host_cwd.resolve())
+        expected = (host, host if seed == "full" else configured[1], workspace_root)
+    assert await asyncio.create_task(turn("second", seed), context=Context()) == expected
 
 
 @pytest.mark.asyncio
