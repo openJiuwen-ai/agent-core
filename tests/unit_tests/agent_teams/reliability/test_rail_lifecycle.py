@@ -283,10 +283,6 @@ async def test_real_tool_lifecycle_preserves_args_for_repeat_detection(agent_fac
     assert tool_before.tool_args == {"a": 1, "b": 2}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AFTER_MODEL_CALL fires after an exception and currently resets the model-error streak",
-)
 @pytest.mark.asyncio
 async def test_real_model_failures_reach_consecutive_threshold(agent_factory):
     agent = agent_factory("reliability_unused_model_streak_tool", lambda a, b: a + b)

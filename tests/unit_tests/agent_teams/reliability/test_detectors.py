@@ -97,6 +97,18 @@ def test_model_error_consecutive_triggers():
     assert second.kind == AnomalyKind.MODEL_ERROR
 
 
+def test_model_error_only_a_successful_after_call_resets_streak():
+    clock = _Clock()
+    det = ModelStreamErrorDetector(window_seconds=120.0, rate_threshold=100, consecutive_threshold=2, now=clock)
+    det.observe(Signal(kind=SignalKind.MODEL_EXCEPTION, member_name="m", error="boom"))
+    det.observe(Signal(kind=SignalKind.AFTER_MODEL_CALL, member_name="m", success=False))
+    second = det.observe(Signal(kind=SignalKind.MODEL_EXCEPTION, member_name="m", error="boom"))
+    assert second is not None
+
+    det.observe(Signal(kind=SignalKind.AFTER_MODEL_CALL, member_name="m", success=True))
+    assert det.observe(Signal(kind=SignalKind.MODEL_EXCEPTION, member_name="m", error="boom")) is None
+
+
 # ---- OutputLengthDetector ----
 
 
