@@ -32,56 +32,24 @@ PROGRESSIVE_TOOL_NAVIGATION_EMPTY: Dict[str, str] = {
 }
 
 
-PROGRESSIVE_TOOL_RULES_HEADER: Dict[str, str] = {
-    "cn": "# 渐进式工具使用规则\n",
-    "en": '# Progressive Tool Usage Rules\n',
-}
-
-PROGRESSIVE_TOOL_RULES_BODY: Dict[str, str] = {
+PROGRESSIVE_TOOL_RULES: Dict[str, str] = {
     "cn": (
-        "当前启用了渐进式工具加载。工具分为两类：\n"
-        "- direct 工具：可以直接调用。\n"
-        "- deferred 工具：已注册且可用，但需要先通过 `tool_search` 搜索；"
-        "搜索结果会提供完整 schema，但结果工具不会加入顶层 `tools`；"
-        "下一轮必须通过固定的 `tool_call` 执行。\n\n"
-        "当前 session 启动时的 deferred 工具初始目录列在本节末尾。"
-        "后续新增、修改和删除的工具不会改写这条稳定系统提示词，而是通过新的 system attachment 提供；"
-        "如果多个 attachment 都涉及工具目录，应按顺序应用，并以最新内容为准。"
-        "\n"
-        "## 动态工具状态优先级\n"
-        "- 当前 session 启动时的 deferred 工具目录只是初始快照，不代表永久可用。\n"
-        "- `deferred 工具目录更新` attachment 表示本次请求的最新工具状态，即使它在消息序列中出现在当前 user 消息之后，也必须在回答前应用。\n"
-        "- 最新目录覆盖初始目录、历史消息、历史 tool_search 结果、历史 toolResult，以及 task_tool 或子代理描述中的工具名称。\n"
-        "- 工具被标记为删除后，当前不可用；不得声称仍支持，不得复用旧结果，也不得通过 `tool_call`、`task_tool` 或子代理间接调用。\n"
-        "- 如果工具仍在当前注册表中且没有变化，可以继续复用历史结果；如果工具描述或 schema 已修改，应重新搜索获取最新结果。\n\n"
-        "## tool_search 使用规则\n"
-        "1. 先判断用户真正想完成的操作。\n"
-        "2. 如果 direct 工具明确支持该操作，可以直接调用。\n"
-        "3. 如果没有匹配的 direct 工具，必须调用 `tool_search`，不能猜测 deferred 工具名称。\n"
-        "4. 搜索时使用用户意图和所需能力描述作为 `query`。\n"
-        "5. 搜索结果包含工具的完整 `parameters` schema；结果工具不会加入顶层 `tools`，"
-        "下一轮必须调用固定的 `tool_call`，并把搜索结果中的准确工具名称放入 `name`，"
-        "把符合 schema 的参数放入 `args`。不要直接调用搜索结果工具名称。\n"
-        "6. 不要使用 `bash` 或其他 direct 工具去执行搜索到的工具。\n"
-        "7. 同一用户意图不要重复调用相同或相近的搜索；若返回结果不适用，不要猜测工具名称，"
-        "必要时调用 `ask_user`，否则说明当前没有合适工具。\n"
+        "# 工具选路与发现\n"
+        "需要工具时，优先使用本次已暴露且适合任务的直接工具。文件查找、读写或编辑优先用专用工具；"
+        "缺合适的直接工具时用 tool_search 按意图发现，再用 tool_call 执行延迟工具。"
+        "按版本应用当前会话的目录更新；旧消息、旧搜索结果或子 Agent 提到的名称不能证明工具现在可用。"
+        "不要通过 Bash、其他工具或委派绕过工具可用性及审批。"
     ),
     "en": (
-        (
-            (
-                '- Call direct tools directly. Otherwise use tool_search with intent/capability (BM25),'
-                ' never guessed names. Results include full schemas but are not added to top-level '
-                'tools: in the next turn invoke fixed tool_call with the exact name and '
-                'schema-compatible args. Never call a result name directly or execute it through '
-                'bash/another direct tool.\n- The initial directory is a snapshot. Apply subsequent '
-                'directory updates in order, including attachments serialized after the user message, '
-                'before answering. Latest state overrides initial directory, historical '
-                'searches/results and names mentioned by task_tool/subagents. Removed tools are '
-                'unavailable by every route. Reuse only unchanged registered results; re-search after '
-                'description/schema changes. Do not repeat equivalent searches for one intent; if '
-                'unsuitable, ask_user when necessary or explain unavailability rather than guess.\n\n'
-            )
-        )
+        "# Tool Selection and Discovery\n"
+        "Use a suitable exposed direct tool first. "
+        "Use `read_file`, `glob`, and `grep` for file operations they cover. "
+        "Issue independent reads and searches in the same response. "
+        "Reserve Bash for operations that require a shell. "
+        "When no direct tool fits, use tool_search to discover by intent and tool_call to execute a deferred tool. "
+        "Apply the current session's catalog updates in version order. "
+        "Old messages, search results or subagent references cannot establish current tool availability. "
+        "Do not bypass availability or approval via Bash, other tools or delegation."
     ),
 }
 
@@ -157,6 +125,8 @@ def _compact_tool_description(description: str) -> str:
 def build_progressive_tool_rules_prompt(
     language: str = "cn",
     deferred_tool_descriptions: Optional[Dict[str, str]] = None,
+    *,
+    include_catalog: bool = True,
 ) -> str:
     """Build the stable rules and this session's initial deferred-tool catalog.
 
@@ -165,8 +135,11 @@ def build_progressive_tool_rules_prompt(
     so the stable prompt prefix is not rewritten.
     """
 
-    lang = language if language in PROGRESSIVE_TOOL_RULES_HEADER else "cn"
-    prompt = PROGRESSIVE_TOOL_RULES_HEADER[lang] + PROGRESSIVE_TOOL_RULES_BODY[lang]
+    lang = language if language in PROGRESSIVE_TOOL_RULES else "cn"
+    prompt = PROGRESSIVE_TOOL_RULES[lang]
+    if not include_catalog:
+        return prompt
+    prompt += "\n\n"
     if lang == "cn":
         prompt += (
             "## 当前可通过 tool_search 搜索的 deferred 工具（session 初始目录）\n\n"
@@ -188,7 +161,7 @@ def render_deferred_tool_catalog_snapshot(
 ) -> str:
     """Render a complete deferred-tool directory attachment."""
 
-    lang = language if language in PROGRESSIVE_TOOL_RULES_HEADER else "cn"
+    lang = language if language in PROGRESSIVE_TOOL_RULES else "cn"
     description_text = _render_deferred_tool_descriptions(tool_descriptions, lang)
     if lang == "cn":
         return (
@@ -213,7 +186,7 @@ def render_deferred_tool_catalog_delta(
 ) -> str:
     """Render an incremental deferred-tool directory update attachment."""
 
-    lang = language if language in PROGRESSIVE_TOOL_RULES_HEADER else "cn"
+    lang = language if language in PROGRESSIVE_TOOL_RULES else "cn"
     added = added or {}
     updated = updated or {}
     removed = sorted(removed or [])
@@ -316,6 +289,8 @@ def build_multilingual_navigation_section(
 
 def build_multilingual_progressive_tool_rules_section(
     deferred_tool_descriptions: Optional[Dict[str, str]] = None,
+    *,
+    include_catalog: bool = True,
 ) -> "PromptSection":
     return PromptSection(
         name=SectionName.PROGRESSIVE_TOOL_RULES,
@@ -323,10 +298,12 @@ def build_multilingual_progressive_tool_rules_section(
             "cn": build_progressive_tool_rules_prompt(
                 "cn",
                 deferred_tool_descriptions,
+                include_catalog=include_catalog,
             ),
             "en": build_progressive_tool_rules_prompt(
                 "en",
                 deferred_tool_descriptions,
+                include_catalog=include_catalog,
             ),
         },
         priority=75,

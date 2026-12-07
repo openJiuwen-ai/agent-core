@@ -1527,3 +1527,108 @@ async def test_framework_bootstrap_leaves_member_tools_alone(db):
         )
     )
     assert default == framework
+
+
+# ---------------------------------------------------------------------------
+# Scheduled dispatch with task verification switched off: no verify gate
+# ---------------------------------------------------------------------------
+
+
+def _unverified_scheduled_tools(db, *, team_name: str = TEAM_NAME):
+    backend = TeamBackend(
+        team_name=team_name,
+        member_name=LEADER_NAME,
+        is_leader=True,
+        db=db,
+        messager=AsyncMock(spec=Messager),
+        dispatch_mode="scheduled",
+        enable_task_verification=False,
+    )
+    return backend, create_team_tools(role="leader", agent_team=backend, dispatch_mode="scheduled")
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_verification_off_drops_the_verify_gate_from_every_leader_tool(db):
+    """Off means reviewers are dropped on write, so no tool may offer or describe them."""
+    _, tools = _unverified_scheduled_tools(db)
+    create = _by_name(tools, "create_task")
+    update = _by_name(tools, "update_task")
+    build = _by_name(tools, "build_team")
+
+    node = create.card.input_params["properties"]["tasks"]["items"]["properties"]
+    assert "reviewer" not in node and "max_review_rounds" not in node
+    assert "assignee" in node
+    update_props = update.card.input_params["properties"]
+    assert "reviewer" not in update_props and "max_review_rounds" not in update_props
+    assert "enable_task_verification" not in build.card.input_params["properties"]
+    for tool in (create, update, build):
+        assert "reviewer" not in tool.card.description, tool.card.name
+        assert "{{" not in tool.card.description, tool.card.name
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_verification_off_rejects_smuggled_verify_gate_arguments(db):
+    """MCP clients bypass the schema: invoke refuses reviewers before any write."""
+    backend, tools = _unverified_scheduled_tools(db)
+    create = _by_name(tools, "create_task")
+    update = _by_name(tools, "update_task")
+
+    rejected = await create.invoke({
+        "tasks": [{"title": "t", "content": "c", "assignee": DEV_1, "reviewer": [{"type": "verifier"}]}],
+    })
+    assert rejected.success is False
+    assert "task verification is switched off" in rejected.error
+
+    created = await create.invoke({"tasks": [{"title": "t", "content": "c", "assignee": DEV_1}]})
+    assert created.success is True
+    task_id = created.data["task_id"]
+    result = await update.invoke({"task_id": task_id, "max_review_rounds": 2})
+    assert result.success is False
+    assert "task verification is switched off" in result.error
+    assert (await backend.task_manager.get(task_id)).reviewers() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_build_team_reports_verification_off_and_discloses_no_reviewer_policy(db):
+    """The build result states the effective flag, and the policy it carries omits the gate."""
+    backend = _fresh_backend(db, "scheduled", verification_ceiling=False)
+    build = _by_name(create_team_tools(role="leader", agent_team=backend, dispatch_mode="scheduled"), "build_team")
+
+    output = await build.invoke(dict(_BUILD_ARGS))
+    rendered = build.render_for_llm(output)
+
+    assert output.success is True
+    assert output.data["enable_task_verification"] is False
+    assert "task_verification=False" in rendered
+    assert "reviewer" not in rendered
+    assert "in_review" not in rendered
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+@pytest.mark.parametrize("dispatch_mode", ["autonomous", "scheduled"])
+@pytest.mark.parametrize("verification", [True, False])
+async def test_member_review_tools_follow_task_verification(db, dispatch_mode: str, verification: bool):
+    """``verify_task`` and ``view_task(action=in_review)`` exist only with verification on."""
+    backend = TeamBackend(
+        team_name=TEAM_NAME,
+        member_name=DEV_1,
+        is_leader=False,
+        db=db,
+        messager=AsyncMock(spec=Messager),
+        dispatch_mode=dispatch_mode,
+        enable_task_verification=verification,
+    )
+    tools = create_team_tools(role="teammate", agent_team=backend, dispatch_mode=dispatch_mode)
+    view = _by_name(tools, "view_task")
+    action = view.card.input_params["properties"]["action"]
+
+    assert ("verify_task" in _tool_names(tools)) is verification
+    assert ("in_review" in action["enum"]) is verification
+    assert ("in_review" in action["description"]) is verification
+    if not verification:
+        assert "{{" not in view.card.description
+        assert "in_review" not in view.card.input_params["properties"]["status"]["description"]

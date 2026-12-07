@@ -16,7 +16,9 @@ from openjiuwen.harness.moa._validation import (
     validate_optional_budget,
     validate_positive_int,
     validate_positive_timeout,
+    validate_threshold,
 )
+from openjiuwen.harness.moa.context import ReferenceContextBuilder
 
 
 @dataclass(frozen=True)
@@ -41,19 +43,21 @@ class VerifierConfig:
 
 @dataclass(frozen=True, kw_only=True)
 class JevConfig:
-    """Direct consultation decisions through a caller-owned System One client.
+    """Execution and proposal scoring through a caller-owned System One client.
 
     Each checkpoint spends one decision attempt, including failed attempts.
-    ``timeout`` bounds the complete checkpoint, including todo reads and any
+    ``timeout`` independently bounds each complete scoring stage, including
     client retries. The client remains owned and closed by the caller.
     """
 
     client: JevSystemOneClient
-    interval: int = 3
+    interval: int = 10
     recent_messages: int = 5
     timeout: float = 30.0
     max_jev_calls: int | None = None
     max_reference_calls: int | None = None
+    execution_score_threshold: float = 0.5
+    proposal_score_threshold: float = 0.7
 
     def __post_init__(self) -> None:
         if not isinstance(self.client, JevSystemOneClient):
@@ -66,6 +70,8 @@ class JevConfig:
         validate_positive_timeout("JEV timeout", self.timeout)
         validate_optional_budget("JEV max_jev_calls", self.max_jev_calls)
         validate_optional_budget("JEV max_reference_calls", self.max_reference_calls)
+        validate_threshold("execution_score_threshold", self.execution_score_threshold)
+        validate_threshold("proposal_score_threshold", self.proposal_score_threshold)
 
 
 @dataclass(frozen=True)
@@ -81,8 +87,23 @@ class MoAConfig:
     reference_timeout: float = 60.0
     consultation_skill_dir: str | None = None
     jev: JevConfig | None = field(default=None, kw_only=True)
+    persist_reference_proposals: bool = field(default=True, kw_only=True)
+    reference_context_builder: ReferenceContextBuilder | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
+        builder = self.reference_context_builder
+        if builder is not None:
+            cache_key = getattr(builder, "cache_key", None)
+            valid_key = isinstance(cache_key, str) and bool(cache_key.strip())
+            if not valid_key or not callable(getattr(builder, "build", None)):
+                raise build_error(
+                    StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR,
+                    error_msg="reference_context_builder requires build and a stable non-empty cache_key",
+                )
+        if not isinstance(self.persist_reference_proposals, bool):
+            raise build_error(
+                StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR, error_msg="persist_reference_proposals must be a boolean",
+            )
         try:
             references = tuple(self.reference_models)
         except TypeError as exc:
@@ -119,10 +140,10 @@ class MoAConfig:
         validate_positive_int("max_advice_chars", self.max_advice_chars)
         validate_positive_timeout("reference_timeout", self.reference_timeout)
         if self.consultation_skill_dir is not None:
-            if self.mode != "aggregator_on_demand":
+            if self.mode not in ("aggregator_on_demand", "jev_routed"):
                 raise build_error(
                     StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR,
-                    error_msg="consultation_skill_dir is only supported in aggregator_on_demand mode",
+                    error_msg="consultation_skill_dir requires aggregator_on_demand or jev_routed mode",
                 )
             if not isinstance(self.consultation_skill_dir, str) or not self.consultation_skill_dir.strip():
                 raise build_error(

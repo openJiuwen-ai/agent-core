@@ -2647,6 +2647,7 @@ def _make_external_member_context_handler(
     *,
     harness: Any,
     backend: MagicMock | None = None,
+    role: TeamRole = TeamRole.TEAMMATE,
 ) -> tuple[MagicMock, SimpleNamespace, MemberHandler]:
     backend = backend if backend is not None else _external_backend()
     host = SimpleNamespace(
@@ -2658,7 +2659,7 @@ def _make_external_member_context_handler(
     handler = MemberHandler(
         host=host,
         blueprint=SimpleNamespace(
-            role=TeamRole.TEAMMATE,
+            role=role,
             lifecycle="persistent",
             member_name="claude-1",
             language="cn",
@@ -2692,6 +2693,19 @@ async def test_external_member_receives_team_context_on_roster_event():
     assert "member_name=claude-1" not in content
     # The announcement rides its own message, not the round-driving path.
     host.deliver_input.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+@pytest.mark.parametrize(("role", "announced"), [(TeamRole.TEAMMATE, 1), (TeamRole.LEADER, 0)])
+async def test_start_refresh_announces_team_context_to_teammates_only(role: TeamRole, announced: int):
+    """A leader's pending team state rides the input that wakes it, never a turn of its own."""
+    runtime = _external_runtime(_external_backend())
+    _, _, handler = _make_external_member_context_handler(harness=runtime, backend=None, role=role)
+
+    await handler.on_refresh_team_context(InnerEventMessage(event_type=InnerEventType.REFRESH_TEAM_CONTEXT))
+
+    assert len(runtime.sent) == announced
 
 
 @pytest.mark.asyncio
@@ -3247,9 +3261,10 @@ async def test_completion_commits_before_notification_failure_or_cancellation(ca
     handler = agent._coordination.dispatcher.team_completion
     event = InnerEventMessage(event_type=InnerEventType.POLL_TASK)
 
+    snapshots = []
+
     async def fail_notification(topic_id, message):
-        assert handler._team_completed_emitted
-        assert agent.stream_controller.stream_queue.qsize() == 2
+        snapshots.append((handler._team_completed_emitted, agent.stream_controller.stream_queue.qsize()))
         await asyncio.sleep(0)
         if cancel:
             raise asyncio.CancelledError
@@ -3262,6 +3277,7 @@ async def test_completion_commits_before_notification_failure_or_cancellation(ca
     else:
         await handler.on_poll_task(event)
     await handler.on_poll_task(event)
+    assert snapshots == [(True, 2)]
     assert agent.stream_controller.stream_queue.qsize() == 2
     bus.publish.assert_awaited_once()
 

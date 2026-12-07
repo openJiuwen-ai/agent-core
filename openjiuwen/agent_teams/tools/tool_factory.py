@@ -351,6 +351,7 @@ def create_team_tools(
             t,
             desc_key=_VIEW_TASK_DESC_KEY[dispatch_mode],
             language=lang,
+            review_enabled=agent_team.task_verification_enabled(),
         ),
         "claim_task": ClaimTaskTool(task_mgr, t),
         "submit_plan": SubmitPlanTool(task_mgr, t),
@@ -471,6 +472,11 @@ def create_team_tools(
     # list.
     if not agent_team.fork_enabled():
         allowed = allowed - {"checkpoint", "list_checkpoints"}
+    # Task verification (F_62): with it off no task carries reviewers, so a
+    # member is never asked to rule on one. ``verify_task`` goes with the
+    # verify-gate prose the member's policy drops on the same flag.
+    if not agent_team.task_verification_enabled():
+        allowed = allowed - {"verify_task"}
     # Member subtasks (F_128 / F_129): a scheduled member's ``create_task`` and
     # ``update_task`` exist only when the team allows splitting. The leader's
     # are never gated by it.

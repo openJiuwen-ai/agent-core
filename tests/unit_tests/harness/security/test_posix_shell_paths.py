@@ -426,3 +426,74 @@ def test_subshell_archive_isolated_from_parent_cwd(tmp_path, has_source):
             assert saved.extractfile(member).read() == b"SYNTHETIC LOG\n"
     else:
         assert result.returncode != 0 and not copy.exists() and not ref.exists()
+
+
+@pytest.mark.parametrize(("command", "relative_path", "action", "coverage", "skill_enabled"), [
+    ('timeout 120 bash ./test.sh 2>&1; echo finished', 'test.sh', 'exec', 'partial', False),
+    ("sed -i.bak 's/x/y/' ./test.sh && echo finished", 'test.sh', 'write', 'partial', True),
+    (r'cat ./dir\ with\ space/file.txt', 'dir with space/file.txt', 'read', 'complete', False),
+    ('VAR=x bash ./test.sh', 'test.sh', 'exec', 'partial', False),
+])
+def test_native_static_operands_reach_file_guard(tmp_path, command, relative_path, action, coverage, skill_enabled):
+    workspace = tmp_path.resolve()
+    target = workspace / relative_path
+    args = {"command": command, "workdir": str(workspace)}
+    analysis = _analysis(command, workspace)
+    assert analysis.coverage == coverage
+    observed = {(entry.path, entry.action) for entry in analysis.accesses}
+    assert (target, action) in observed
+    if command.startswith("sed"):
+        assert (target, "read") in observed
+    assert analysis.blocks_remember(set()) is (coverage != "complete")
+    checker = build_file_guard_checker({
+        "skill_authorization": {"enabled": skill_enabled},
+        "file_guard": {
+            "enabled": True,
+            "defaults": {"read": "allow", "write": "allow", "exec": "allow"},
+            "paths": [{"path": str(target), "read": "allow", "write": "allow", "exec": "allow", action: "deny"}],
+        },
+    }, workspace_root=workspace)
+    with shell_path_call() as scope:
+        scope.bind(SimpleNamespace(analyze_local_paths=lambda _: analysis), args)
+        result = checker.evaluate("bash", args)
+    assert result.permission == PermissionLevel.DENY
+    assert str(target) in result.external_paths
+
+
+@pytest.mark.parametrize(("command", "relative_paths"), [
+    ('cd sub && timeout 5 bash ./test.sh', {'sub/test.sh'}),
+    ('cd missing; bash ./test.sh', {'test.sh', 'missing/test.sh'}),
+])
+def test_native_script_observations_use_existing_directory_branches(tmp_path, command, relative_paths):
+    workspace = tmp_path.resolve()
+    analysis = _analysis(command, workspace)
+    assert analysis.coverage == "partial"
+    assert {entry.path.relative_to(workspace).as_posix()
+            for entry in analysis.accesses if entry.action == "exec"} == relative_paths
+
+
+@pytest.mark.parametrize(("platform", "command"), [
+    ('linux', "sed -i 's/x/y/' ./target.txt"),
+    ('darwin', "sed -i '' 's/x/y/' ./target.txt"),
+])
+def test_native_in_place_sed_uses_executor_dialect(tmp_path, monkeypatch, platform, command):
+    monkeypatch.setattr("sys.platform", platform)
+    analysis = _analysis(command, tmp_path.resolve())
+    assert analysis.coverage == "partial"
+    assert {(entry.path.name, entry.action) for entry in analysis.accesses} == {
+        ('target.txt', 'read'), ('target.txt', 'write'),
+    }
+
+
+@pytest.mark.parametrize("command", [
+    'bash "$SCRIPT"',
+    'bash -c "echo ./script.sh"',
+    'python -m package ./script.py',
+    'timeout --unknown 5 bash ./script.sh',
+    "'VAR=x' bash ./script.sh",
+    'VAR=$(pwd) bash ./script.sh',
+])
+def test_native_unknown_script_forms_do_not_invent_path_evidence(tmp_path, command):
+    analysis = _analysis(command, tmp_path.resolve())
+    assert analysis.coverage == "partial"
+    assert not analysis.accesses

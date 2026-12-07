@@ -463,5 +463,5 @@ def test_plugin_manifest_loads_prompt_sections_from_routed_files(tmp_path: Path)
         ("wellness_guidance", 30),
         ("safety_rules", 100),
     ]
-    assert spec.prompt_sections[0].content == {"cn": "drink water", "en": "drink water"}
-    assert spec.prompt_sections[1].content == {"cn": "do not harm", "en": "do not harm"}
+    assert spec.prompt_sections[0].content == {"cn": "drink water"}
+    assert spec.prompt_sections[1].content == {"cn": "do not harm"}

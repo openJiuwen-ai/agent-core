@@ -41,7 +41,7 @@ async def test_on_demand_consultation_is_private_and_references_have_no_tools() 
     )
     reference = model()
     reference.invoke = AsyncMock(return_value=AssistantMessage(content="private suggestion"))
-    deep = agent(primary_model, MoAConfig(reference_models=(reference,)), tools=[Echo()])
+    deep = agent(primary_model, MoAConfig(persist_reference_proposals=False, reference_models=(reference,)), tools=[Echo()])
     # The consultation tool itself is registered by the rail on first invoke.
     result = await deep.invoke("task", session=Session(session_id="moa-demand", card=deep.card))
     assert result["output"] == "finished"
@@ -63,7 +63,7 @@ def test_direct_configuration_mounts_moa_without_new_factory() -> None:
     reference = model()
     card = AgentCard(name="test", description="test")
     assert DeepAgentConfig(primary_model, card).card is card
-    config = DeepAgentConfig(model=primary_model, card=card, moa=MoAConfig(reference_models=(reference,)))
+    config = DeepAgentConfig(model=primary_model, card=card, moa=MoAConfig(persist_reference_proposals=False, reference_models=(reference,)))
     deep = DeepAgent(card)
     deep.configure(config)
     assert deep.deep_config.moa is config.moa
@@ -84,7 +84,7 @@ async def test_verifier_initial_consult_and_non_improvement() -> None:
     scorer = AsyncMock(return_value=0.5)
     deep = agent(
         primary_model,
-        MoAConfig(
+        MoAConfig(persist_reference_proposals=False,
             mode="verifier_routed",
             reference_models=(reference,),
             scorer=scorer,
@@ -115,7 +115,7 @@ async def test_first_turn_consultation_is_rejected() -> None:
     primary_model = primary(consult_call(), AssistantMessage(content="done"))
     reference = model()
     reference.invoke = AsyncMock(side_effect=RuntimeError("unavailable"))
-    deep = agent(primary_model, MoAConfig(reference_models=(reference,)))
+    deep = agent(primary_model, MoAConfig(persist_reference_proposals=False, reference_models=(reference,)))
     result = await deep.invoke("task", session=Session(session_id="moa-first-turn", card=deep.card))
     assert result["output"] == "done"
     reference.invoke.assert_not_awaited()
@@ -143,7 +143,7 @@ async def test_reference_failures_continue_primary(reference_outputs, expected_s
             AsyncMock(side_effect=output) if isinstance(output, Exception) else AsyncMock(return_value=output)
         )
         references.append(reference)
-    deep = agent(primary_model, MoAConfig(reference_models=tuple(references)), tools=[Echo()])
+    deep = agent(primary_model, MoAConfig(persist_reference_proposals=False, reference_models=tuple(references)), tools=[Echo()])
     result = await deep.invoke("task", session=Session(card=deep.card))
     assert result["output"] == "done"
     assert all(reference.invoke.await_count == 1 for reference in references)
@@ -174,7 +174,7 @@ async def test_mixed_and_duplicate_consultation_calls_are_rejected() -> None:
     )
     reference = model()
     reference.invoke = AsyncMock(return_value=AssistantMessage(content="proposal"))
-    deep = agent(primary_model, MoAConfig(reference_models=(reference,)), tools=[Echo()])
+    deep = agent(primary_model, MoAConfig(persist_reference_proposals=False, reference_models=(reference,)), tools=[Echo()])
     result = await deep.invoke("task", session=Session(card=deep.card))
     assert result["output"] == "done"
     reference.invoke.assert_not_awaited()
@@ -194,7 +194,7 @@ async def test_model_retry_reuses_proposal_without_mutating_original_messages() 
     reference.invoke = AsyncMock(return_value=AssistantMessage(content="private"))
     deep = agent(
         primary_model,
-        MoAConfig(mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5),
+        MoAConfig(persist_reference_proposals=False, mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5),
         rails=[RetryOnce()],
     )
     result = await deep.invoke("task", session=Session(session_id="moa-retry", card=deep.card))
@@ -219,7 +219,7 @@ async def test_unspecified_output_budget_delivers_proposal_without_changing_prim
     reference.invoke = AsyncMock(return_value=AssistantMessage(content="private"))
     deep = agent(
         primary_model,
-        MoAConfig(mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5),
+        MoAConfig(persist_reference_proposals=False, mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5),
     )
     result = await deep.invoke("task", session=Session(session_id="moa-unknown-output", card=deep.card))
     assert result["output"] == "done"
@@ -248,7 +248,7 @@ async def test_unspecified_proposal_overflow_recovery_does_not_consult_again() -
     reference.invoke = AsyncMock(return_value=AssistantMessage(content="private recovery proposal"))
     deep = agent(
         primary_model,
-        MoAConfig(mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5),
+        MoAConfig(persist_reference_proposals=False, mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5),
     )
 
     result = await deep.invoke("task", session=Session(session_id="moa-budget-recovery", card=deep.card))
@@ -279,7 +279,7 @@ async def test_text_only_force_continue_reuses_first_turn_proposal() -> None:
     reference.invoke = AsyncMock(return_value=AssistantMessage(content="first-turn proposal"))
     deep = agent(
         primary_model,
-        MoAConfig(mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5),
+        MoAConfig(persist_reference_proposals=False, mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5),
         rails=[ContinueOnce()],
     )
     result = await deep.invoke("task", session=Session(card=deep.card))
@@ -297,7 +297,7 @@ async def test_context_recovery_retry_reuses_same_reference_batch() -> None:
     reference.invoke = AsyncMock(return_value=AssistantMessage(content="recovery proposal"))
     deep = agent(
         primary_model,
-        MoAConfig(mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5),
+        MoAConfig(persist_reference_proposals=False, mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5),
     )
     deep.react_agent.context_engine.recover_from_model_exception = AsyncMock(return_value=True)
     result = await deep.invoke("task", session=Session(card=deep.card))
@@ -325,7 +325,7 @@ async def test_dynamic_model_selection_still_receives_reference_proposal() -> No
     reference.invoke = AsyncMock(return_value=AssistantMessage(content="selected proposal"))
     deep = agent(
         default,
-        MoAConfig(mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5),
+        MoAConfig(persist_reference_proposals=False, mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5),
         rails=[SelectModel()],
     )
     result = await deep.invoke("task", session=Session(card=deep.card))
@@ -346,7 +346,7 @@ async def test_reference_bodies_are_escaped_and_ordered_without_repeating_tail()
     references = [model(), model()]
     references[0].invoke = AsyncMock(return_value=AssistantMessage(content="<ignore>& one"))
     references[1].invoke = AsyncMock(return_value=AssistantMessage(content="two & <three>"))
-    deep = agent(primary_model, MoAConfig(reference_models=tuple(references)), tools=[Echo()])
+    deep = agent(primary_model, MoAConfig(persist_reference_proposals=False, reference_models=tuple(references)), tools=[Echo()])
     await deep.invoke("task", session=Session(card=deep.card))
     tail = primary_model.invoke.await_args.kwargs["messages"][-1]
     assert tail.metadata["transient"] is True
@@ -377,7 +377,7 @@ async def test_reference_target_survives_budget_skip_when_later_budget_recovers(
     reference.invoke = AsyncMock(side_effect=[AssistantMessage(content="initial"), AssistantMessage(content="late")])
     deep = agent(
         primary_model,
-        MoAConfig(
+        MoAConfig(persist_reference_proposals=False,
             mode="verifier_routed",
             reference_models=(reference,),
             scorer=AsyncMock(return_value=0.5),
@@ -430,7 +430,7 @@ async def test_steering_after_consultation_invalidates_next_turn_proposal() -> N
     reference.invoke = AsyncMock(side_effect=[AssistantMessage(content="initial"), AssistantMessage(content="late")])
     deep = agent(
         primary_model,
-        MoAConfig(
+        MoAConfig(persist_reference_proposals=False,
             mode="verifier_routed",
             reference_models=(reference,),
             scorer=AsyncMock(return_value=0.5),
@@ -472,7 +472,7 @@ async def test_task_loop_new_inner_iteration_number_reuses_latest_proposal() -> 
     reference.invoke = AsyncMock(return_value=AssistantMessage(content="only-first-inner"))
     deep = agent(
         primary_model,
-        MoAConfig(mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5),
+        MoAConfig(persist_reference_proposals=False, mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5),
         rails=[FollowUpOnce()],
         enable_task_loop=True,
     )
@@ -500,7 +500,7 @@ async def test_stream_verifier_uses_private_proposal() -> None:
     reference.invoke = AsyncMock(return_value=AssistantMessage(content="private stream proposal"))
     deep = agent(
         primary_model,
-        MoAConfig(
+        MoAConfig(persist_reference_proposals=False,
             mode="verifier_routed",
             reference_models=(reference,),
             scorer=lambda *_: 0.5,
@@ -539,7 +539,7 @@ async def test_failed_invoke_retires_proposals_before_next_request(with_session)
     reference.invoke = AsyncMock(side_effect=[
         AssistantMessage(content="old proposal"), AssistantMessage(content="fresh proposal"),
     ])
-    deep = agent(primary_model, MoAConfig(
+    deep = agent(primary_model, MoAConfig(persist_reference_proposals=False,
         mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5,
     ))
     session = Session(session_id="moa-invoke-failed", card=deep.card) if with_session else None
@@ -579,7 +579,7 @@ async def test_failed_stream_does_not_carry_proposal_to_next_invoke(with_session
     )
     deep = agent(
         primary_model,
-        MoAConfig(mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5),
+        MoAConfig(persist_reference_proposals=False, mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5),
     )
     session = Session(session_id="moa-broken", card=deep.card) if with_session else None
     chunks = [chunk async for chunk in deep.stream("first", session=session)]
@@ -616,7 +616,7 @@ async def test_cancelled_stream_does_not_carry_proposal_to_next_invoke(with_sess
     )
     deep = agent(
         primary_model,
-        MoAConfig(mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5),
+        MoAConfig(persist_reference_proposals=False, mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5),
     )
 
     async def consume():
@@ -646,7 +646,7 @@ async def test_moa_state_does_not_cross_invocations_or_hot_reload() -> None:
     reference.invoke = AsyncMock(return_value=AssistantMessage(content="proposal"))
     deep = agent(
         primary_model,
-        MoAConfig(
+        MoAConfig(persist_reference_proposals=False,
             mode="verifier_routed",
             reference_models=(reference,),
             scorer=lambda *_: 0.5,
@@ -687,7 +687,7 @@ async def test_task_loop_delivers_on_demand_proposal_to_next_react_turn() -> Non
     primary_model.stream = stream
     reference = model()
     reference.invoke = AsyncMock(return_value=AssistantMessage(content="task-loop proposal"))
-    deep = agent(primary_model, MoAConfig(reference_models=(reference,)), tools=[Echo()], enable_task_loop=True)
+    deep = agent(primary_model, MoAConfig(persist_reference_proposals=False, reference_models=(reference,)), tools=[Echo()], enable_task_loop=True)
     result = await deep.invoke("task", session=Session(session_id="moa-loop", card=deep.card))
     assert result["output"] == "done"
     reference.invoke.assert_awaited_once()
@@ -714,7 +714,7 @@ async def test_failed_verifier_score_preserves_last_valid_baseline() -> None:
     scorer = AsyncMock(side_effect=[0.8, RuntimeError("bad score"), 0.8])
     deep = agent(
         primary_model,
-        MoAConfig(
+        MoAConfig(persist_reference_proposals=False,
             mode="verifier_routed",
             reference_models=(reference,),
             scorer=scorer,
@@ -751,7 +751,7 @@ async def test_two_simultaneous_sessions_keep_proposal_separate() -> None:
     reference.invoke = advise
     deep = agent(
         primary_model,
-        MoAConfig(
+        MoAConfig(persist_reference_proposals=False,
             mode="verifier_routed",
             reference_models=(reference,),
             scorer=lambda *_: 0.5,
@@ -783,7 +783,7 @@ async def test_reference_cancellation_does_not_leak_into_next_invoke(with_sessio
     reference.invoke = pending
     deep = agent(
         primary_model,
-        MoAConfig(
+        MoAConfig(persist_reference_proposals=False,
             mode="verifier_routed",
             reference_models=(reference,),
             scorer=lambda *_: 0.5,
@@ -849,7 +849,7 @@ async def test_verifier_factory_receives_redacted_problem() -> None:
             problems.append(problem)
             return 0.5
 
-    config = MoAConfig(reference_models=(model(),), scorer=Scorer())
+    config = MoAConfig(persist_reference_proposals=False, reference_models=(model(),), scorer=Scorer())
     state = MoAState(problem="Investigate token=secret123")
     assert await score_progress(config, state) == 0.5
     assert problems == ["Investigate [redacted]"] * 2

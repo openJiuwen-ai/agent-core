@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Drain responder-owned Jiuwen memory before closing a Team session."""
+"""Route Team memory deliveries to their responder-owned Rails."""
 from __future__ import annotations
 
 from typing import Any
@@ -29,15 +29,3 @@ def record_jiuwen_task_delivery(harness: Any, task_id: str, version: str) -> Non
                 rail.record_task_delivery(task_id, version)
             except Exception as exc:
                 logger.warning("[TeamMemory] delivery failed: %s", type(exc).__name__)
-
-
-async def drain_jiuwen_team_memory(host: Any) -> None:
-    """Wait for submitted writes while the Team session is still available."""
-    harness = host.resources.harness
-    find_rails = getattr(harness, "find_rails", None)
-    if callable(find_rails):
-        for rail in find_rails(JiuwenTeamMemoryRail):
-            try:
-                await rail.drain()
-            except Exception as exc:
-                logger.warning("[TeamMemory] drain failed: %s", type(exc).__name__)

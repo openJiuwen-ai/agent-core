@@ -197,7 +197,11 @@ def inline_members_on(monkeypatch):
 
 
 def _backend(
-    db: TeamDatabase, *external: ExternalCliAgentSpec, enable_fork: bool = False, dispatch_mode: str = "autonomous"
+    db: TeamDatabase,
+    *external: ExternalCliAgentSpec,
+    enable_fork: bool = False,
+    dispatch_mode: str = "autonomous",
+    leader_forkable: bool = True,
 ) -> TeamBackend:
     return TeamBackend(
         team_name=_TEAM,
@@ -207,6 +211,7 @@ def _backend(
         messager=AsyncMock(spec=Messager),
         external_cli_agents=list(external),
         enable_fork=enable_fork,
+        leader_forkable=leader_forkable,
         dispatch_mode=dispatch_mode,
     )
 
@@ -1414,3 +1419,56 @@ async def test_rejected_batch_rolls_back_external_cli_members(db: TeamDatabase, 
     assert not result.success
     assert await _member_count(db) == 0
     assert backend.external_cli_agent_names() == frozenset()
+
+
+@pytest.mark.level0
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", [None, "leader1"])
+async def test_cli_leader_rejects_forking_from_itself(
+    db: TeamDatabase, catalog: FakeCatalog, source: str | None
+) -> None:
+    backend = _backend(db, enable_fork=True, leader_forkable=False)
+    capture = MagicMock()
+    backend.set_expert_fork_capture(capture)
+    tools = _tools(backend, catalog)
+    expert_inputs = {"expert": "finance", "member_name": "finance-1", "fork": True}
+    teammate_inputs = {"member_name": "dev-1", "display_name": "Dev", "desc": "Developer", "fork": True}
+    if source is not None:
+        expert_inputs["fork_source"] = source
+        teammate_inputs["fork_source"] = source
+    for name, inputs in (("spawn_expert", expert_inputs), ("spawn_teammate", teammate_inputs)):
+        result = await tools[name].invoke(inputs)
+        assert not result.success
+        assert "native in-process teammate" in result.error
+    capture.assert_not_called()
+    assert await _member_count(db) == 0
+
+
+@pytest.mark.level0
+@pytest.mark.asyncio
+async def test_cli_leader_forks_a_teammate_from_a_native_source(db: TeamDatabase, catalog: FakeCatalog) -> None:
+    backend = _backend(db, enable_fork=True, leader_forkable=False)
+    tool = _tools(backend, catalog)["spawn_teammate"]
+    result = await tool.invoke(
+        {"member_name": "dev-1", "display_name": "Dev", "desc": "Developer", "fork": True, "fork_source": "reader"}
+    )
+    assert result.success
+    assert backend.pending_fork_on_spawn("dev-1")["source"] == "reader"
+
+
+@pytest.mark.level0
+@pytest.mark.parametrize("lang", ["cn", "en"])
+@pytest.mark.parametrize("leader_forkable", [True, False])
+def test_fork_prose_follows_whether_the_leader_can_be_a_source(
+    db: TeamDatabase, catalog: FakeCatalog, lang: str, leader_forkable: bool
+) -> None:
+    backend = _backend(db, enable_fork=True, leader_forkable=leader_forkable)
+    backend.set_expert_fork_capture(MagicMock())
+    tools = _tools(backend, catalog, lang=lang)
+    marker = "harness"
+    for name in ("spawn_teammate", "spawn_expert"):
+        card = tools[name].card
+        fork_source = card.input_params["properties"]["fork_source"]["description"]
+        assert (marker in card.description) is not leader_forkable
+        assert (marker in fork_source) is not leader_forkable
+        assert "{{" not in card.description

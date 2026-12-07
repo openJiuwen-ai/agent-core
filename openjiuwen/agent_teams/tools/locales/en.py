@@ -131,6 +131,11 @@ STRINGS: dict[str, str] = {
         "Set to a teammate name (e.g. 'understander') to fork from that member. "
         "The source member must already be spawned and running in-process"
     ),
+    "spawn_teammate.fork_source_member_only": (
+        "Name of the member whose context to fork from; required when forking. Must be a native "
+        "teammate already spawned in-process, never the leader (the leader runs on a third-party "
+        "harness and holds no context to inherit)"
+    ),
     "spawn_teammate.fork_mode": (
         "Which side of the checkpoint to keep. Options: 'full' (the source's "
         "whole context, default for fork=true), 'before' (messages before the "
@@ -306,6 +311,10 @@ STRINGS: dict[str, str] = {
     "spawn_expert.fork_source": (
         "Requires fork=true. Omit or name the leader for live self-context, "
         "or name an idle native teammate for its last completed turn"
+    ),
+    "spawn_expert.fork_source_member_only": (
+        "Required with fork=true. Name an idle in-process native teammate to inherit its last "
+        "completed turn; never the leader, which runs on a third-party harness"
     ),
     "spawn_expert.expert": (
         "Required. A single expert's package name; with group, a member name of that group (not leader)"
@@ -513,10 +522,21 @@ STRINGS: dict[str, str] = {
         "'claimable' (pending tasks ready to claim), "
         "'in_review' (tasks assigned to you to verify, currently in_review)"
     ),
+    "view_task.action_unreviewed": (
+        "View mode: 'list' (default, summary of all tasks), "
+        "'get' (single task detail, requires task_id), "
+        "'note' (a task's full completion summary and note, requires task_id), "
+        "'claimable' (pending tasks ready to claim)"
+    ),
     "view_task.task_id": "Task ID — required when action=get or note, ignored otherwise",
     "view_task.status": (
         "Status filter for action=list only: "
         "pending/blocked/planning/in_progress/in_review/completed/cancelled. "
+        "Omit to list all."
+    ),
+    "view_task.status_unreviewed": (
+        "Status filter for action=list only: "
+        "pending/blocked/planning/in_progress/completed/cancelled. "
         "Omit to list all."
     ),
     # ===== update_task =========================================================
@@ -594,6 +614,7 @@ STRINGS: dict[str, str] = {
     "claim_task.upstream_note_hint": (
         "For an upstream task's full completion note, call `view_task(action='note', task_id=...)`."
     ),
+    "claim_task.unblocked_header": "This completion unblocked the following tasks (ready to start or claim):",
     # ===== member_complete_task ===============================================
     # member_complete_task._desc lives in descs/en/task/member_complete_task.md
     "member_complete_task.task_id": (

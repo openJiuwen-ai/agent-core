@@ -478,3 +478,36 @@ async def test_contribution_detection_uses_actual_worktree_head_when_branch_chan
     state = await TeammateWorktreeLifecycle._classify_worktree_contribution(info, "/repo")
 
     assert state is WorktreeContributionState.CONTRIBUTED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row_value", [True, False])
+async def test_member_context_carries_the_teams_task_verification(row_value: bool):
+    """A member follows ``team_info``, not the spec: the leader may have narrowed it."""
+    member = _member()
+    spawn_manager = _spawn_manager(member, _FakeWorktreeManager(), None)
+    backend = spawn_manager._configurator.team_backend
+
+    async def team_info() -> SimpleNamespace:
+        return SimpleNamespace(desc=None, prompt=None, enable_task_verification=row_value)
+
+    backend.get_team_info = team_info
+
+    ctx = await spawn_manager.build_context_from_db("dev-one")
+
+    assert ctx is not None
+    assert ctx.team_task_verification is row_value
+    # The team row wins over the spec value in either direction.
+    assert ctx.task_verification(not row_value) is row_value
+
+
+@pytest.mark.asyncio
+async def test_member_context_without_a_team_row_falls_back_to_the_spec():
+    spawn_manager = _spawn_manager(_member(), _FakeWorktreeManager(), None)
+
+    ctx = await spawn_manager.build_context_from_db("dev-one")
+
+    assert ctx is not None
+    assert ctx.team_task_verification is None
+    assert ctx.task_verification(True) is True
+    assert ctx.task_verification(False) is False

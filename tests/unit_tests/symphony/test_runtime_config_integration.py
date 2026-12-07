@@ -8,7 +8,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from openjiuwen.symphony import CapabilityDescriptor, EvolutionSubmitResult, SymphonyConfig, SymphonyRuntime
+from openjiuwen.symphony import (
+    CapabilityDescriptor, EvolutionSubmitResult, FingerprintService, SymphonyConfig, SymphonyRuntime,
+)
 from openjiuwen.symphony.discovery import CapabilityCandidate
 
 
@@ -259,13 +261,17 @@ async def test_snapshot_before_first_build_leaves_runtime_unbound(tmp_path, forc
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_lock", [False, True])
-async def test_first_graph_build_recovers_snapshot_scaffold(tmp_path, with_lock):
+@pytest.mark.parametrize("with_finder_metadata", [False, True])
+async def test_first_graph_build_recovers_snapshot_scaffold(tmp_path, with_lock, with_finder_metadata):
     write_capability(tmp_path)
     root = tmp_path / "runtime"
     graph = root / "graph"
     graph.mkdir(parents=True)
     if with_lock:
         (graph / ".publish.lock").touch()
+    finder_metadata = graph / ".DS_Store"
+    if with_finder_metadata:
+        finder_metadata.write_bytes(b"finder metadata")
     runtime = SymphonyRuntime(GraphModel(), make_config(tmp_path))
     try:
         assert not runtime.orchestration.status().exists
@@ -274,12 +280,67 @@ async def test_first_graph_build_recovers_snapshot_scaffold(tmp_path, with_lock)
         built = await runtime.orchestration.build()
         assert runtime.orchestration.status().version == built.version
         assert (root / "runtime.json").is_file()
+        if with_finder_metadata:
+            assert finder_metadata.read_bytes() == b"finder metadata"
     finally:
         await runtime.aclose()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["current.json", "versions", "lock-directory", "nonempty-lock", "lock-symlink"])
+@pytest.mark.parametrize("operation", ["lstat", "iterdir"])
+async def test_graph_build_recovers_when_snapshot_scaffold_disappears(tmp_path, monkeypatch, operation):
+    write_capability(tmp_path)
+    root = tmp_path / "runtime"
+    graph = root / "graph"
+    graph.mkdir(parents=True)
+    read_directory = getattr(type(graph), operation)
+
+    def remove_before_read(path):
+        if path == graph:
+            graph.rmdir()
+        return read_directory(path)
+
+    runtime = SymphonyRuntime(GraphModel(), make_config(tmp_path))
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(type(graph), operation, remove_before_read)
+            assert not runtime.orchestration.status().exists
+        assert not graph.exists()
+        assert not (root / "runtime.json").exists()
+
+        built = await runtime.orchestration.build()
+        assert runtime.orchestration.status().version == built.version
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_first_graph_build_preserves_unreadable_directory_error(tmp_path, monkeypatch):
+    write_capability(tmp_path)
+    root = tmp_path / "runtime"
+    graph = root / "graph"
+    graph.mkdir(parents=True)
+    list_directory = type(graph).iterdir
+
+    def deny_graph_listing(path):
+        if path == graph:
+            raise PermissionError("cannot list the graph directory")
+        return list_directory(path)
+
+    monkeypatch.setattr(type(graph), "iterdir", deny_graph_listing)
+    runtime = SymphonyRuntime(GraphModel(), make_config(tmp_path))
+    try:
+        with pytest.raises(PermissionError, match="cannot list the graph directory"):
+            await runtime.orchestration.build()
+        assert not (root / "runtime.json").exists()
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", [
+    "current.json", "versions", "lock-directory", "nonempty-lock", "lock-symlink", "finder-directory", "finder-symlink",
+])
 async def test_graph_binding_rejects_other_contents_in_unbound_graph_dir(tmp_path, entry):
     write_capability(tmp_path)
     root = tmp_path / "runtime"
@@ -289,9 +350,14 @@ async def test_graph_binding_rejects_other_contents_in_unbound_graph_dir(tmp_pat
         (graph / entry).mkdir()
     elif entry == "lock-directory":
         (graph / ".publish.lock").mkdir()
-    elif entry == "lock-symlink":
+    elif entry == "finder-directory":
+        (graph / ".DS_Store").mkdir()
+    elif entry in {"lock-symlink", "finder-symlink"}:
+        filename = ".publish.lock" if entry == "lock-symlink" else ".DS_Store"
+        target = tmp_path / "outside-graph"
+        target.touch()
         try:
-            (graph / ".publish.lock").symlink_to(tmp_path / "missing-lock")
+            (graph / filename).symlink_to(target)
         except OSError:
             pytest.skip("Creating a symlink requires filesystem support")
     else:
@@ -451,6 +517,72 @@ class GraphModel:
             {"id": item["id"], "direction": next(iter(item["directions"])), "confidence": 0.95}
             for item in payload.get("candidates", [])
         ]}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first, second, force, extractions", [
+    ("retrieval", "orchestration", False, 1),
+    ("orchestration", "retrieval", True, 2),
+])
+async def test_concurrent_graph_and_tree_builds_wait_for_shared_skill_fingerprints(
+    tmp_path, monkeypatch, first, second, force, extractions,
+):
+    write_capability(tmp_path)
+    config = make_config(
+        tmp_path,
+        retrieval={"enabled": True},
+        orchestration={"enabled": True},
+        capability={
+            "sources": [{"type": "skill", "root": str(tmp_path / "capabilities")}],
+            "fingerprint": {"extraction": {"llm_enabled": True}},
+        },
+    )
+    extracting, release, acquiring = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    acquire_process_lock = FingerprintService._acquire_process_lock
+
+    async def observe_acquire(service):
+        if extracting.is_set():
+            acquiring.set()
+        await acquire_process_lock(service)
+
+    monkeypatch.setattr(FingerprintService, "_acquire_process_lock", observe_acquire)
+
+    class Model(GraphModel):
+        model_config = SimpleNamespace(model_name="fixture")
+        extractions = 0
+
+        async def invoke(self, messages, **kwargs):
+            if "Extract a capability fingerprint" in messages[0]["content"]:
+                self.extractions += 1
+                extracting.set()
+                await release.wait()
+                return SimpleNamespace(content='{"semantic_profile": {"summary": "Invoice helper"}}')
+            return await super().invoke(messages, **kwargs)
+
+    model = Model()
+    owner, waiter = SymphonyRuntime(model, config), SymphonyRuntime(model, config)
+    owner_task = asyncio.create_task(getattr(owner, first).build())
+    try:
+        await asyncio.wait_for(extracting.wait(), 5)
+        build = getattr(waiter, second).build
+        cancelled = asyncio.create_task(build(force=force))
+        await asyncio.wait_for(acquiring.wait(), 5)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        assert not owner_task.done()
+
+        acquiring.clear()
+        pending = asyncio.create_task(build(force=force))
+        await asyncio.wait_for(acquiring.wait(), 5)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(owner_task, pending), 5)
+        assert waiter.orchestration.status().exists and waiter.retrieval.status()["index_exists"]
+        assert model.extractions == extractions
+    finally:
+        release.set()
+        await asyncio.gather(owner_task, return_exceptions=True)
+        await asyncio.gather(owner.aclose(), waiter.aclose())
 
 
 @pytest.mark.asyncio

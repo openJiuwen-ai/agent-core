@@ -26,6 +26,19 @@ class ProposalSource:
 
 
 @dataclass(frozen=True)
+class ReferenceGeneration:
+    """Separate normal empty responses from failed reference calls."""
+
+    sources: tuple[ProposalSource, ...]
+    empty_count: int = 0
+    failure_count: int = 0
+
+    @property
+    def success_count(self) -> int:
+        return len(self.sources)
+
+
+@dataclass(frozen=True)
 class ProposalAttempt:
     """Request-local diagnostic; never used to decide delivery eligibility."""
 
@@ -45,6 +58,40 @@ class ProposalBatch:
     batch_id: int = field(default_factory=lambda: next(_batch_ids), compare=False)
     disabled_reason: str | None = None
     origin: TurnKey | None = None
+    delivery_id: str = field(default_factory=lambda: uuid4().hex)
+
+
+@dataclass(frozen=True)
+class ConsultationResult:
+    """Detached, accepted output of one reference generation/scoring batch."""
+
+    sources: tuple[ProposalSource, ...]
+    success_count: int
+    action: Literal["replace", "clear", "retain"]
+    delivery_id: str = field(default_factory=lambda: uuid4().hex)
+    reference_empty_count: int = field(default=0, kw_only=True)
+    reference_failure_count: int = field(default=0, kw_only=True)
+    scoring_failure_count: int = field(default=0, kw_only=True)
+    accepted: bool = field(default=True, kw_only=True)
+
+    @property
+    def failure_stages(self) -> tuple[str, ...]:
+        stages = []
+        if self.reference_failure_count:
+            stages.append("reference")
+        if self.scoring_failure_count:
+            stages.append("scoring")
+        return tuple(stages)
+
+    @property
+    def outcome(self) -> Literal["retained", "no_candidates", "filtered_out", "unavailable"]:
+        if not self.accepted:
+            return "unavailable"
+        if self.sources:
+            return "retained"
+        if self.failure_stages:
+            return "unavailable"
+        return "filtered_out" if self.success_count else "no_candidates"
 
 
 @dataclass
@@ -57,11 +104,16 @@ class ProposalStore:
     issued_ticket: int = 0
     accepted_ticket: int = 0
     closed: bool = False
+    user_input: str | None = None
+    input_message_id: str | None = None
+    previous_message_ids: set[str] = field(default_factory=set)
+    input_boundary_captured: bool = False
+    delivered: set[str] = field(default_factory=set)
 
     def activate(self, key: TurnKey) -> None:
         """Promote ready advice only at a different logical decision."""
         if not self.closed and self.ready is not None and self.ready.origin != key:
-            self.active = self.ready
+            self.active = self.ready if self.ready.sources else None
             self.ready = None
 
     def invalidate(self, reason: str, *, clear: bool = True) -> None:
@@ -100,6 +152,11 @@ class MoAState:
     jev_calls: int = 0
     last_jev_decision: bool | None = None
     last_jev_reason: str | None = None
+    last_execution_score: float | None = None
+    proposal_score_calls: int = 0
+    persist_reference_proposals: bool = False
+    active_consultations: set[tuple[int, TurnKey]] = field(default_factory=set)
+    consultation_results: dict[tuple[int, TurnKey, str | None, str], ConsultationResult] = field(default_factory=dict)
     invoke_id: str = field(default_factory=lambda: uuid4().hex)
 
     def accepts_result(self, epoch: int) -> bool:
@@ -142,6 +199,8 @@ class MoASnapshot:
     jev_calls: int = 0
     last_jev_decision: bool | None = None
     last_jev_reason: str | None = None
+    last_execution_score: float | None = None
+    proposal_score_calls: int = 0
 
 
 def get_moa_snapshot() -> MoASnapshot | None:
@@ -174,4 +233,6 @@ def get_moa_snapshot() -> MoASnapshot | None:
         jev_calls=state.jev_calls,
         last_jev_decision=state.last_jev_decision,
         last_jev_reason=state.last_jev_reason,
+        last_execution_score=state.last_execution_score,
+        proposal_score_calls=state.proposal_score_calls,
     )
