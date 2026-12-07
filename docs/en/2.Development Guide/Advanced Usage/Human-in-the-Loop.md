@@ -379,10 +379,12 @@ from openjiuwen.harness.rails.interrupt import ConfirmInterruptRail, InterruptDe
 class ReportPreviewRail(ConfirmInterruptRail):
     @staticmethod
     def _preview_format(tool_call: ToolCall) -> str | None:
-        try:
-            arguments = json.loads(tool_call.arguments)
-        except json.JSONDecodeError:
-            return None
+        arguments = tool_call.arguments
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except json.JSONDecodeError:
+                return None
         if not isinstance(arguments, dict):
             return None
         preview_format = arguments.get("format")
@@ -398,7 +400,9 @@ class ReportPreviewRail(ConfirmInterruptRail):
         user_input: Any,
         auto_confirm_config: dict | None = None,
     ) -> InterruptDecision:
-        if tool_call is None or self._preview_format(tool_call) is None:
+        if tool_call is None:
+            return self.reject(tool_result='Report preview requires a tool call.')
+        if self._preview_format(tool_call) is None:
             return self.reject(tool_result="Choose text or html for the preview format.")
         return await super().resolve_interrupt(ctx, tool_call, user_input, auto_confirm_config)
 ```
