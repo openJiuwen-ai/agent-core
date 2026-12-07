@@ -720,7 +720,7 @@ def test_native_trajectory_event_copies_request_model_from_parent() -> None:
 @pytest.mark.asyncio
 async def test_provider_model_name_reaches_commit_when_invoke_lacks_model() -> None:
     """End to end: llm.call opens before the model is known, and the provider's
-    LLM_INPUT model_name is stamped on the commit event without a parent join."""
+    LLM_INPUT model_name is backfilled onto the llm span and the commit event."""
     exporter = InMemorySpanExporter()
     runtime = ObservabilityRuntime()
     runtime.initialize(
@@ -760,7 +760,8 @@ async def test_provider_model_name_reaches_commit_when_invoke_lacks_model() -> N
         reset_state()
 
     llm_span = next(span for span in exporter.get_finished_spans() if span.name == "llm.call")
-    assert GEN_AI_REQUEST_MODEL not in _attrs(llm_span)
+    # The provider-level model is now backfilled onto the llm span itself.
+    assert _attrs(llm_span)[GEN_AI_REQUEST_MODEL] == "pangu-pro"
     event = next(
         span for span in exporter.get_finished_spans() if span.name == "context.window.commit"
     )

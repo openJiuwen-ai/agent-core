@@ -83,6 +83,7 @@ from openjiuwen.extensions.observability.semconv import (
 from openjiuwen.extensions.observability.span_context import (
     ActiveSpanTracker,
     clear_root_span,
+    get_current_llm_span,
     reset_state,
     set_active_span_tracker,
     set_current_agent_span,
@@ -129,6 +130,91 @@ def test_llm_span_omits_unknown_request_model(monkeypatch: pytest.MonkeyPatch) -
     span.end()
     root.end()
     provider.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_on_llm_input_backfills_request_model_on_llm_span() -> None:
+    provider = TracerProvider()
+    tracker = ActiveSpanTracker()
+    provider.add_span_processor(tracker)
+    tracer = provider.get_tracer("llm-model-backfill-test")
+    reset_state()
+    set_active_span_tracker(tracker)
+    root = tracer.start_span(
+        "agent.root",
+        attributes={OJ_TRACE_ROOT: True, "gen_ai.conversation.id": "backfill-session"},
+    )
+    set_root_span(root, session_id="backfill-session")
+    handler = OtelCallbackHandler(
+        ObservabilityConfig(enabled=True, service_name="llm-model-backfill-test"),
+        tracer=tracer,
+    )
+
+    try:
+        with LlmCallScope(unified_completion=True):
+            await handler.on_llm_stream_input(messages=[{"role": "user", "content": "hi"}])
+            span = get_current_llm_span()
+            assert span is not None
+            assert GEN_AI_REQUEST_MODEL not in span.attributes
+            await handler.on_llm_input(
+                messages=[{"role": "user", "content": "hi"}],
+                model_name="pangu-pro",
+            )
+            assert span.attributes[GEN_AI_REQUEST_MODEL] == "pangu-pro"
+            await handler.on_llm_stream_completed(
+                result=AssistantMessage(content="ok", finish_reason="stop"),
+            )
+    finally:
+        if root.is_recording():
+            root.end()
+        clear_root_span(session_id="backfill-session", expected_span=root)
+        set_active_span_tracker(None)
+        reset_state()
+        provider.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_on_llm_input_keeps_existing_request_model() -> None:
+    provider = TracerProvider()
+    tracker = ActiveSpanTracker()
+    provider.add_span_processor(tracker)
+    tracer = provider.get_tracer("llm-model-backfill-keep-test")
+    reset_state()
+    set_active_span_tracker(tracker)
+    root = tracer.start_span(
+        "agent.root",
+        attributes={OJ_TRACE_ROOT: True, "gen_ai.conversation.id": "keep-session"},
+    )
+    set_root_span(root, session_id="keep-session")
+    handler = OtelCallbackHandler(
+        ObservabilityConfig(enabled=True, service_name="llm-model-backfill-keep-test"),
+        tracer=tracer,
+    )
+
+    try:
+        with LlmCallScope(unified_completion=True):
+            await handler.on_llm_stream_input(
+                messages=[{"role": "user", "content": "hi"}],
+                model="test-model",
+            )
+            span = get_current_llm_span()
+            assert span is not None
+            assert span.attributes[GEN_AI_REQUEST_MODEL] == "test-model"
+            await handler.on_llm_input(
+                messages=[{"role": "user", "content": "hi"}],
+                model_name="pangu-pro",
+            )
+            assert span.attributes[GEN_AI_REQUEST_MODEL] == "test-model"
+            await handler.on_llm_stream_completed(
+                result=AssistantMessage(content="ok", finish_reason="stop"),
+            )
+    finally:
+        if root.is_recording():
+            root.end()
+        clear_root_span(session_id="keep-session", expected_span=root)
+        set_active_span_tracker(None)
+        reset_state()
+        provider.shutdown()
 
 
 def test_usage_does_not_fallback_to_legacy_cache_fields() -> None:

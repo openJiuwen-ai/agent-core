@@ -489,6 +489,16 @@ class OtelCallbackHandler:
                     )
                 else:
                     trajectory_messages = [dict(item) for item in state.initial_trajectory_messages]
+                model_name = str(kwargs.get("model_name") or "")
+                if (
+                    state.span.is_recording()
+                    and model_name
+                    and model_name.lower() != "unknown"
+                    and not state.span.attributes.get(GEN_AI_REQUEST_MODEL)
+                ):
+                    # The model client normalizes the request after the span
+                    # opened; backfill so llm.call spans never lack the model.
+                    state.span.set_attribute(GEN_AI_REQUEST_MODEL, model_name)
                 publish_span_snapshot(state.span, "attributes")
                 emit_context_window_commit(
                     tracer=self._tracer(),
