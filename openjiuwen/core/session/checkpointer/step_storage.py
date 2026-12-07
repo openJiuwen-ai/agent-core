@@ -13,13 +13,15 @@ that baseline, never against whatever happens to be on disk, so a writer
 process can keep appending without re-reading its own records, and a failed
 write leaves the baseline untouched for the next round to cover.
 """
-from dataclasses import dataclass
-from typing import Any, Literal
+from dataclasses import asdict, dataclass
+from typing import Any, Literal, Union
 
 from openjiuwen.core.common.logging import LogEventType, session_logger
-from openjiuwen.core.graph.store import create_serializer
+from openjiuwen.core.graph.store import Serializer, create_serializer
+from openjiuwen.core.graph.store.serde import JsonSerializer
 from openjiuwen.core.session.checkpointer.base import build_key_with_namespace, safe_agent_id
 from openjiuwen.core.session.checkpointer.step_delta import (
+    RangeDelta,
     StepKind,
     StepRecord,
     apply_step_context,
@@ -31,6 +33,7 @@ from openjiuwen.core.session.checkpointer.step_delta import (
     split_step_state,
 )
 from openjiuwen.core.session.session import BaseSession
+from openjiuwen.core.session.vcs.models import MessageDelta, StateDelta
 
 SESSION_NAMESPACE_AGENT_STEP = "agent-step"
 SEQ_WIDTH = 20
@@ -68,9 +71,11 @@ class _StepTrack:
 class AgentStepStorage:
     """Append, replay and clear agent step records on a ``BaseKVStore``."""
 
-    def __init__(self, kv_store):
+    def __init__(self, kv_store, serializer: Union[str, Serializer] = "pickle"):
         self._kv_store = kv_store
-        self._serde = create_serializer("pickle")
+        self._serde: Serializer = (
+            serializer if isinstance(serializer, Serializer) else create_serializer(serializer)
+        )
         self._tracks: dict[tuple[str, str], _StepTrack] = {}
 
     # --- public API ---
@@ -372,9 +377,57 @@ class AgentStepStorage:
             return "interrupted"
         return "idle"
 
-    def _serialize(self, record: StepRecord) -> bytes:
+    @staticmethod
+    def _encode_record_json(record: StepRecord) -> dict[str, Any]:
+        encoded_context: list[dict[str, Any]] = []
+        for delta in record.context:
+            if isinstance(delta, RangeDelta):
+                encoded_context.append(asdict(delta))
+            else:
+                encoded_context.append(delta.model_dump())
+        return {
+            "seq": record.seq,
+            "iteration": record.iteration,
+            "kind": record.kind,
+            "query": record.query,
+            "context": encoded_context,
+            "state": record.state.model_dump(),
+            "state_full": record.state_full,
+        }
+
+    @staticmethod
+    def _decode_record_json(data: dict[str, Any]) -> StepRecord:
+        context: list[MessageDelta | RangeDelta] = []
+        for item in data.get("context") or []:
+            if not isinstance(item, dict):
+                raise ValueError("Invalid JSON step context delta")
+            if item.get("kind") == "replace_range":
+                context.append(RangeDelta(**item))
+            else:
+                context.append(MessageDelta.model_validate(item))
+        state = StateDelta.model_validate(data.get("state") or {})
+        return StepRecord(
+            seq=data["seq"],
+            iteration=data["iteration"],
+            kind=data["kind"],
+            query=data["query"],
+            context=context,
+            state=state,
+            state_full=data.get("state_full"),
+        )
+
+    def _serialize(self, record: StepRecord) -> str | bytes:
+        if isinstance(self._serde, JsonSerializer):
+            _, blob = self._serde.dumps_typed(self._encode_record_json(record))
+            return blob.decode("utf-8")
         _, blob = self._serde.dumps_typed(record)
         return blob
 
     def _deserialize(self, blob: Any) -> StepRecord:
+        if isinstance(self._serde, JsonSerializer):
+            raw = blob.encode("utf-8") if isinstance(blob, str) else blob
+            data = self._serde.loads_typed(("json", raw))
+            if not isinstance(data, dict):
+                raise ValueError("Invalid JSON step record payload")
+            return self._decode_record_json(data)
         return self._serde.loads_typed(("pickle", blob))

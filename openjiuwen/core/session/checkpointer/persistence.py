@@ -39,6 +39,8 @@ from openjiuwen.core.graph.store import (
     Serializer,
     Store,
 )
+from openjiuwen.core.graph.store.base import PendingNode
+from openjiuwen.core.graph.store.serde import JsonSerializer
 from openjiuwen.core.session.checkpointer import (
     build_key,
     build_key_with_namespace,
@@ -59,6 +61,33 @@ from openjiuwen.core.session.internal.workflow import NodeSession
 from openjiuwen.core.session.session import BaseSession
 
 
+def _resolve_serializer(serializer: str | Serializer = "pickle") -> Serializer:
+    """Resolve a serializer name or instance to a concrete Serializer."""
+    if isinstance(serializer, Serializer):
+        return serializer
+    if isinstance(serializer, str):
+        return create_serializer(serializer)
+    raise ValueError(f"Unsupported serializer configuration: {type(serializer).__name__}")
+
+
+def _encode_blob_for_store(dump_type_str: str, blob: Any) -> str | bytes:
+    """Encode a serialized blob for KV storage; keep JSON payloads as plain UTF-8 text."""
+    if dump_type_str == "json" and isinstance(blob, (bytes, bytearray)):
+        return bytes(blob).decode("utf-8")
+    return blob
+
+
+def _decode_blob_bytes(dump_type_str: str, blob: Any) -> bytes:
+    """Convert a persisted KV blob to bytes for typed deserialization."""
+    if isinstance(blob, (bytes, bytearray)):
+        return bytes(blob)
+    if isinstance(blob, str):
+        if dump_type_str == "json":
+            return blob.encode("utf-8")
+        return base64.b64decode(blob)
+    return blob
+
+
 class BaseStorage(Storage, ABC):
     """
     Base class for persistence-based storage implementations with common functionality.
@@ -66,16 +95,17 @@ class BaseStorage(Storage, ABC):
     This class uses BaseKVStore interface and does not depend on specific implementations.
     """
 
-    def __init__(self, kv_store: BaseKVStore):
+    def __init__(self, kv_store: BaseKVStore, serializer: str | Serializer = "pickle"):
         """
         Initialize BaseStorage with a BaseKVStore instance.
 
         Args:
             kv_store (BaseKVStore): The BaseKVStore instance for all storage operations.
-            ttl (Optional[dict[str, Any]]): Optional TTL configuration.
+            serializer (str | Serializer): Serializer name ("pickle" or "json") or
+                custom Serializer instance (default: "pickle").
         """
         self._kv_store = kv_store
-        self._serde: Serializer = create_serializer("pickle")
+        self._serde: Serializer = _resolve_serializer(serializer)
 
     def _serialize_state(self, state: Any) -> Optional[Tuple[str, bytes]]:
         """Serialize state and return (dump_type, blob) tuple."""
@@ -94,12 +124,7 @@ class BaseStorage(Storage, ABC):
         # Decode dump_type if needed
         dump_type_str = self._decode_dump_type(dump_type)
         try:
-            # Convert blob string back to bytes if needed
-            if isinstance(blob, str):
-                # Assume base64 encoding for bytes stored as string
-                blob_bytes = base64.b64decode(blob)
-            else:
-                blob_bytes = blob
+            blob_bytes = _decode_blob_bytes(dump_type_str, blob)
             return self._serde.loads_typed((dump_type_str, blob_bytes))
         except Exception as e:
             session_logger.error(
@@ -190,10 +215,11 @@ class BaseSingleStateStorage(BaseStorage, ABC):
 
         try:
             dump_type, blob = state_blob
+            dump_type_str = self._decode_dump_type(dump_type)
             pipeline = self._kv_store.pipeline()
             dump_type_key, blob_key = self._build_state_keys(session_id, entity_id)
-            await pipeline.set(dump_type_key, dump_type)
-            await pipeline.set(blob_key, blob)
+            await pipeline.set(dump_type_key, dump_type_str)
+            await pipeline.set(blob_key, _encode_blob_for_store(dump_type_str, blob))
             await pipeline.execute()
             session_logger.debug(
                 f"{self._entity_label.capitalize()} state saved successfully",
@@ -367,14 +393,15 @@ class WorkflowStorage(BaseStorage):
         state_blob = self._serialize_state(state)
         if state_blob:
             dump_type, blob = state_blob
+            dump_type_str = self._decode_dump_type(dump_type)
             dump_type_key = build_key_with_namespace(
                 session_id, SESSION_NAMESPACE_WORKFLOW, workflow_id, self._STATE_BLOBS_DUMP_TYPE
             )
             blob_key = build_key_with_namespace(
                 session_id, SESSION_NAMESPACE_WORKFLOW, workflow_id, self._STATE_BLOBS
             )
-            await pipeline.set(dump_type_key, dump_type)
-            await pipeline.set(blob_key, blob)
+            await pipeline.set(dump_type_key, dump_type_str)
+            await pipeline.set(blob_key, _encode_blob_for_store(dump_type_str, blob))
             has_operations = True
         else:
             session_logger.warning(
@@ -389,14 +416,15 @@ class WorkflowStorage(BaseStorage):
         updates_blob = self._serialize_state(updates)
         if updates_blob:
             dump_type, blob = updates_blob
+            dump_type_str = self._decode_dump_type(dump_type)
             dump_type_key = build_key_with_namespace(
                 session_id, SESSION_NAMESPACE_WORKFLOW, workflow_id, self._UPDATE_BLOBS_DUMP_TYPE
             )
             blob_key = build_key_with_namespace(
                 session_id, SESSION_NAMESPACE_WORKFLOW, workflow_id, self._UPDATE_BLOBS
             )
-            await pipeline.set(dump_type_key, dump_type)
-            await pipeline.set(blob_key, blob)
+            await pipeline.set(dump_type_key, dump_type_str)
+            await pipeline.set(blob_key, _encode_blob_for_store(dump_type_str, blob))
             has_operations = True
 
         if has_operations:
@@ -569,18 +597,33 @@ class GraphStore(Store):
     _DATA_VALUE = "checkpoint_data_value"
     _KEY_NUMS = 2
 
-    def __init__(self, kv_store: BaseKVStore) -> None:
+    def __init__(self, kv_store: BaseKVStore, serializer: str | Serializer = "pickle") -> None:
         """
         Initialize GraphStore with a BaseKVStore instance.
 
         Args:
             kv_store (BaseKVStore): The BaseKVStore instance for all storage operations.
+            serializer (str | Serializer): Serializer name ("pickle" or "json") or
+                custom Serializer instance (default: "pickle").
         """
         self._kv_store = kv_store
-        self._serde: Serializer = create_serializer("pickle")
+        self._serde: Serializer = _resolve_serializer(serializer)
 
     def _serialize_graph_state(self, graph_state: GraphState) -> Optional[Tuple[str, bytes]]:
         """Serialize graph state and return (dump_type, blob) tuple."""
+        if isinstance(self._serde, JsonSerializer):
+            payload = {
+                "ns": graph_state.ns,
+                "step": graph_state.step,
+                "channel_values": graph_state.channel_values,
+                "pending_buffer": graph_state.pending_buffer,
+                "pending_node": {
+                    k: {"node_name": v.node_name, "status": v.status}
+                    for k, v in (graph_state.pending_node or {}).items()
+                },
+                "node_version": graph_state.node_version,
+            }
+            return self._serde.dumps_typed(payload)
         return self._serde.dumps_typed(graph_state)
 
     def _decode_dump_type(self, dump_type: Any) -> str:
@@ -595,12 +638,24 @@ class GraphStore(Store):
             return None
         dump_type_str = self._decode_dump_type(dump_type)
         try:
-            # Convert blob string back to bytes if needed
-            if isinstance(blob, str):
-                blob_bytes = base64.b64decode(blob)
-            else:
-                blob_bytes = blob
-            return self._serde.loads_typed((dump_type_str, blob_bytes))
+            blob_bytes = _decode_blob_bytes(dump_type_str, blob)
+            loaded = self._serde.loads_typed((dump_type_str, blob_bytes))
+            if loaded is None:
+                return None
+            if isinstance(self._serde, JsonSerializer) and isinstance(loaded, dict):
+                pending_node = {
+                    k: PendingNode(node_name=v["node_name"], status=v["status"])
+                    for k, v in (loaded.get("pending_node") or {}).items()
+                }
+                return GraphState(
+                    ns=loaded["ns"],
+                    step=loaded["step"],
+                    channel_values=loaded.get("channel_values") or {},
+                    pending_buffer=loaded.get("pending_buffer") or [],
+                    pending_node=pending_node,
+                    node_version=loaded.get("node_version") or {},
+                )
+            return loaded
         except Exception as e:
             session_logger.error(
                 "Failed to deserialize graph state",
@@ -677,7 +732,7 @@ class GraphStore(Store):
             key_value = build_key_with_namespace(
                 session_id, WORKFLOW_NAMESPACE_GRAPH, ns, self._DATA_VALUE
             )
-            await pipeline.set(key_value, blob)
+            await pipeline.set(key_value, _encode_blob_for_store(dump_type_str, blob))
             await pipeline.execute()
             session_logger.debug(
                 "Graph state saved successfully",
@@ -736,19 +791,23 @@ class PersistenceCheckpointer(Checkpointer):
     supporting any KV store implementation (shelve, database, etc.).
     """
 
-    def __init__(self, kv_store: BaseKVStore):
+    def __init__(self, kv_store: BaseKVStore, serializer: str | Serializer = "pickle"):
         """
         Initialize PersistenceCheckpointer with a BaseKVStore instance.
 
         Args:
             kv_store (BaseKVStore): The BaseKVStore instance for all storage operations.
+            serializer (str | Serializer): Serializer name ("pickle" or "json") or
+                custom Serializer instance (default: "pickle").
         """
+        resolved_serde = _resolve_serializer(serializer)
         self._kv_store = kv_store
-        self._agent_storage = AgentStorage(kv_store)
-        self._agent_team_storage = AgentTeamStorage(kv_store)
-        self._workflow_storage = WorkflowStorage(kv_store)
-        self._graph_state = GraphStore(kv_store)
-        self._step_storage = AgentStepStorage(kv_store)
+        self._serde = resolved_serde
+        self._agent_storage = AgentStorage(kv_store, serializer=resolved_serde)
+        self._agent_team_storage = AgentTeamStorage(kv_store, serializer=resolved_serde)
+        self._workflow_storage = WorkflowStorage(kv_store, serializer=resolved_serde)
+        self._graph_state = GraphStore(kv_store, serializer=resolved_serde)
+        self._step_storage = AgentStepStorage(kv_store, serializer=resolved_serde)
 
     async def pre_agent_execute(self, session: BaseSession, inputs):
         """Prepare agent execution by recovering agent state."""
@@ -1151,6 +1210,7 @@ class PersistenceCheckpointerProvider(CheckpointerProvider):
             "db_client": AsyncEngine,         # Optional: Pre-configured database engine
             "db_timeout": 30,                 # Optional: SQLite lock wait seconds (default: 30)
             "db_enable_wal": True,            # Optional: Enable SQLite WAL mode (default: True)
+            "serializer": "pickle" | "json",  # Optional: Serializer name or Serializer instance (default: "pickle")
         }
     """
 
@@ -1165,12 +1225,21 @@ class PersistenceCheckpointerProvider(CheckpointerProvider):
                 - 'db_client': Pre-configured AsyncEngine instance (optional)
                 - 'db_timeout': Seconds to wait when SQLite DB is locked (default: 30)
                 - 'db_enable_wal': Enable SQLite WAL mode for better concurrency (default: True)
+                - 'serializer': Serializer name ("pickle" or "json") or Serializer instance (default: "pickle")
         
         Returns:
             Checkpointer: A PersistenceCheckpointer instance.
         """
         db_type = conf.get("db_type", "sqlite")
         db_path = conf.get("db_path", "checkpointer")
+        serializer = conf.get("serializer", "pickle")
+        try:
+            resolved_serde = _resolve_serializer(serializer)
+        except ValueError as exc:
+            raise build_error(
+                StatusCode.CHECKPOINTER_CONFIG_ERROR,
+                reason=f"serializer[{serializer}] is not supported: {exc}",
+            ) from exc
 
         if db_type == "sqlite":
             db_client = conf.get("db_client")
@@ -1212,4 +1281,4 @@ class PersistenceCheckpointerProvider(CheckpointerProvider):
             kv_store = ShelveStore(db_path)
         else:
             raise build_error(StatusCode.CHECKPOINTER_CONFIG_ERROR, reason=f"db type[{db_type}] is not supported")
-        return PersistenceCheckpointer(kv_store)
+        return PersistenceCheckpointer(kv_store, serializer=resolved_serde)
