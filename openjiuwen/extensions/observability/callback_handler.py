@@ -119,6 +119,7 @@ from openjiuwen.extensions.observability.semconv import (
     OJ_REQUEST_PURPOSE,
     OJ_RUN_ID,
     OJ_SESSION_ID,
+    OJ_SESSION_PARENT_ID,
     OJ_STEP_ID,
     OJ_STEP_NUMBER,
     OJ_STREAM_KIND,
@@ -2042,6 +2043,7 @@ class OtelCallbackHandler:
                 for key in (
                     GEN_AI_CONVERSATION_ID,
                     OJ_SESSION_ID,
+                    OJ_SESSION_PARENT_ID,
                     OJ_REQUEST_ID,
                     OJ_RUN_ID,
                     OJ_TURN_ID,
@@ -2097,6 +2099,7 @@ class OtelCallbackHandler:
             GEN_AI_AGENT_NAME,
             GEN_AI_AGENT_VERSION,
             OJ_SESSION_ID,
+            OJ_SESSION_PARENT_ID,
             OJ_INFERENCE_ID,
             OJ_REQUEST_ID,
             OJ_RUN_ID,

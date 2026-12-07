@@ -15,6 +15,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from openjiuwen.extensions.observability import setup as shared_setup
 from openjiuwen.extensions.observability import span_context as shared_span_context
+from openjiuwen.extensions.observability.callback_handler import OtelCallbackHandler
 from openjiuwen.extensions.observability.semconv import (
     ERROR_TYPE,
     GEN_AI_CONVERSATION_ID,
@@ -30,6 +31,7 @@ from openjiuwen.extensions.observability.semconv import (
     OJ_REQUEST_ID,
     OJ_RUN_ID,
     OJ_SESSION_ID,
+    OJ_SESSION_PARENT_ID,
     OJ_SPAN_FORCED_CLOSE,
     OJ_SPAN_FORCED_CLOSE_REASON,
     OJ_TRACE_COMPLETE,
@@ -161,6 +163,50 @@ def test_root_uses_explicit_execution_subject_for_out_of_turn_team_work(exporter
     assert root.attributes[OJ_EXECUTION_SUBJECT_DISPLAY_NAME] == "Leader"
     assert root.attributes[OJ_EXECUTION_SUBJECT_KIND] == "team_leader"
     assert root.attributes[OJ_EXECUTION_SUBJECT_SESSION_ID] == "sess-team"
+
+
+def test_parent_session_id_is_stamped_on_the_run_root(exporter) -> None:
+    """A handoff team session carries the originating conversation as lineage."""
+    handle = open_agent_run_span(
+        session_id="sess-team",
+        parent_session_id="sess-main",
+        mode="team.work.normal",
+    )
+    close_agent_run_span(handle, session_id="sess-team")
+
+    root = exporter.get_finished_spans()[0]
+    assert root.attributes[OJ_SESSION_ID] == "sess-team"
+    assert root.attributes[OJ_SESSION_PARENT_ID] == "sess-main"
+
+
+def test_parent_session_id_is_omitted_when_not_reported(exporter) -> None:
+    """Absence means "not reported" — never an empty-string placeholder."""
+    handle = open_agent_run_span(session_id="sess-A", mode="agent.fast")
+    close_agent_run_span(handle, session_id="sess-A")
+
+    root = exporter.get_finished_spans()[0]
+    assert OJ_SESSION_PARENT_ID not in root.attributes
+
+
+def test_parent_session_id_propagates_to_child_spans(exporter) -> None:
+    """The session-context propagation list carries the lineage to llm/tool spans."""
+    handle = open_agent_run_span(
+        session_id="sess-team",
+        parent_session_id="sess-main",
+        mode="agent.fast",
+    )
+    try:
+        child = shared_setup.get_tracer("propagation-test").start_span("llm.child")
+        OtelCallbackHandler._propagate_session_context(child)
+        child.end()
+    finally:
+        close_agent_run_span(handle, session_id="sess-team")
+
+    child_record = next(
+        span for span in exporter.get_finished_spans() if span.name == "llm.child"
+    )
+    assert child_record.attributes[OJ_SESSION_ID] == "sess-team"
+    assert child_record.attributes[OJ_SESSION_PARENT_ID] == "sess-main"
 
 
 def test_close_ends_the_span_stamps_the_output_and_clears_the_root(exporter) -> None:

@@ -103,6 +103,9 @@ OJ_TRACE_FORCED_CLOSE = "openjiuwen.trace.forced_close"
 OJ_SPAN_FORCED_CLOSE = "openjiuwen.span.forced_close"
 OJ_SPAN_FORCED_CLOSE_REASON = "openjiuwen.span.forced_close.reason"
 OJ_SESSION_ID = "openjiuwen.session.id"
+# Host session this session was spawned from (e.g. the main conversation id
+# behind a handoff team session). Absence means "not reported".
+OJ_SESSION_PARENT_ID = "openjiuwen.session.parent_id"
 OJ_REQUEST_ID = "openjiuwen.request.id"
 OJ_RUN_ID = "openjiuwen.run.id"
 OJ_TURN_ID = "openjiuwen.turn.id"
