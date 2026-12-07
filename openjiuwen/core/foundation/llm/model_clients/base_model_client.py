@@ -725,6 +725,10 @@ class BaseModelClient(ABC):
 
         return params
 
+    def supports_reference_streaming(self) -> bool:
+        """Return False unless a client implements the reference invoke contract."""
+        return False
+
     @abstractmethod
     async def invoke(
             self,

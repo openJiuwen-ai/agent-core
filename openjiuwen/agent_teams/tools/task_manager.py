@@ -756,7 +756,10 @@ class TeamTaskManager:
                 the stored value.
 
         Returns:
-            ``TaskOpResult`` describing the outcome.
+            ``TaskOpResult`` describing the outcome. On success with unblocked
+            dependents, ``data["unblocked"]`` carries lightweight projections
+            (task_id / title / assignee) of the tasks this completion
+            unblocked, for the tool layer to render to the completing member.
         """
         # Get member to check mode (drives the plan-index write below).
         member = await self.db.member.get_member(self.member_name, self.team_name)
@@ -829,7 +832,19 @@ class TeamTaskManager:
             )
         await self._handle_unblocked_tasks(unblocked_tasks)
         await self._maybe_publish_task_list_drained()
-        return TaskOpResult.success()
+        # The unblocked dependents ride the result so the completing member
+        # learns them from the tool text itself: the TASK_UNBLOCKED events it
+        # just published are dropped by its own kernel self-filter, so the
+        # tool result is the only channel that reaches it.
+        data = None
+        if unblocked_tasks:
+            data = {
+                "unblocked": [
+                    {"task_id": t.task_id, "title": t.title, "assignee": t.assignee}
+                    for t in unblocked_tasks
+                ]
+            }
+        return TaskOpResult.success(data=data)
 
     async def _submit_for_review(
         self,

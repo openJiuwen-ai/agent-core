@@ -6,12 +6,15 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import stat
+import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from openjiuwen.harness.security.literal_shell import is_script_interpreter
 from openjiuwen.harness.security.permission_engine.toolguard.shell_ast import (
     _get_tree_sitter_bash_parser,
     _node_text,
@@ -90,8 +93,10 @@ class _State:
 
 def _literal(node: Any, source: bytes, *, status_data: bool = False) -> str:
     raw = _node_text(node, source)
-    if node.type == "word" and not _DYNAMIC_WORD.search(raw):
-        return raw
+    if node.type in {"word", "number"} and not _DYNAMIC_WORD.search(re.sub(r"\\[^\r\n]", "", raw)):
+        words = shlex.split(raw, posix=True)
+        if len(words) == 1:
+            return words[0]
     if node.type == "raw_string":
         return raw[1:-1]
     if node.type == "string" and "\\" not in raw and all(
@@ -124,6 +129,40 @@ def _is_plain_variable(node: Any, source: bytes) -> bool:
     return _PLAIN_VARIABLE.fullmatch(raw) is not None
 
 
+def _script_accesses(name: str, words: list[str]) -> tuple[tuple[str, FileAction], ...]:
+    if not is_script_interpreter(Path(name).name) or not words:
+        raise _UnsupportedSyntax
+    if not words[0] or words[0].startswith("-"):
+        raise _UnsupportedSyntax
+    return ((words[0], "exec"),)
+
+
+def _observed_accesses(name: str, words: list[str]) -> tuple[tuple[str, FileAction], ...]:
+    """Observe explicit operands without claiming the command's full effects."""
+    executable = Path(name).name
+    if executable == "timeout":
+        if len(words) < 3 or re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", words[0]) is None:
+            raise _UnsupportedSyntax
+        return _script_accesses(words[1], words[2:])
+    if executable == "sed":
+        if not words or not words[0].startswith("-i"):
+            raise _UnsupportedSyntax
+        index = 1
+        if words[0] == "-i" and (sys.platform == "darwin" or "bsd" in sys.platform):
+            index += 1
+        elif words[0] == "-i" and not sys.platform.startswith("linux"):
+            raise _UnsupportedSyntax
+        # One expression followed by explicit file operands; options/program files
+        # and the expression's own r/w/e effects are outside this observation.
+        if len(words) <= index + 1 or words[index].startswith("-"):
+            raise _UnsupportedSyntax
+        files = words[index + 1:]
+        if any(not word or word.startswith("-") for word in files):
+            raise _UnsupportedSyntax
+        return tuple((word, action) for word in files for action in ("read", "write"))
+    return _script_accesses(name, words)
+
+
 def _simple_command(
     node: Any, source: bytes, redirects: tuple[tuple[str, FileAction], ...],
 ) -> _Command:
@@ -132,8 +171,15 @@ def _simple_command(
         raise _UnsupportedSyntax
     name = _literal(name_node.named_children[0], source)
     arguments = node.children_by_field_name("argument")
-    if len(node.children) != len(arguments) + 1:
+    assignments = [child for child in node.children if child.type == "variable_assignment"]
+    if len(node.children) != len(arguments) + len(assignments) + 1:
         raise _UnsupportedSyntax
+    for assignment in assignments:
+        if re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", _node_text(assignment, source)) is None:
+            raise _UnsupportedSyntax
+        value = assignment.child_by_field_name("value")
+        if value is not None:
+            _literal(value, source)
     words = []
     partial = False
     for word in arguments:
@@ -142,6 +188,8 @@ def _simple_command(
             partial = True
             continue
         words.append(_literal(word, source, status_data=name == "echo"))
+    if assignments or Path(name).name in {"timeout", "sed"} or is_script_interpreter(Path(name).name):
+        return _Command(accesses=(*redirects, *_observed_accesses(name, words)), partial=True)
     if name == "cd":
         if words[:1] == ["--"]:
             words = words[1:]

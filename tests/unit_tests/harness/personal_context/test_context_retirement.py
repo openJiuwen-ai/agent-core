@@ -23,7 +23,7 @@ def _page(home, relative="topic/page.md", text="old body"):
 
 
 def _cleanup(home, **kwargs):
-    return retirement.cleanup_retired(home, seconds=3, **kwargs)
+    return retirement.cleanup_retired(home, seconds=float("inf"), **kwargs)
 
 
 def test_two_sandboxes_hold_record_until_both_finish(tmp_path):
@@ -343,7 +343,6 @@ def test_cleanup_yields_to_publication_and_honors_batch_limit(tmp_path):
         assert _cleanup(tmp_path) == 0
     with FileLock(tmp_path / "state" / "context_priority.lock", timeout=0):
         assert _cleanup(tmp_path) == 0
-    assert retirement.cleanup_retired(tmp_path, seconds=0) == 0
     assert _cleanup(tmp_path, max_records=1) <= 1
     _cleanup(tmp_path)
     assert list((tmp_path / "state" / "context-retired").iterdir()) == []

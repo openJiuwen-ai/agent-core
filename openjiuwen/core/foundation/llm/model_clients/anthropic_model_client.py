@@ -71,6 +71,9 @@ from openjiuwen.core.foundation.llm.schema.message import (
     UserMessage,
 )
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
+from openjiuwen.core.foundation.llm.schema.reference_stream import (
+    IncompleteReferenceStreamError, ReferenceStreamContract, ReferenceStreamTimeoutError,
+)
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.runner.callback import trigger
@@ -1015,6 +1018,10 @@ class AnthropicModelClient(BaseModelClient):
 
         return sanitize_message_content(params, anthropic=True)
 
+    def supports_reference_streaming(self) -> bool:
+        """Support reference-native streaming independently of model-name aliases."""
+        return True
+
     async def invoke(
             self,
             messages: Union[str, List[BaseMessage], List[dict]],
@@ -1029,9 +1036,13 @@ class AnthropicModelClient(BaseModelClient):
             timeout: float = None,
             **kwargs,
     ) -> AssistantMessage:
+        reference_contract = kwargs.pop("reference_stream_contract", None)
+        if reference_contract is not None and not isinstance(reference_contract, ReferenceStreamContract):
+            raise build_error(StatusCode.MODEL_CALL_FAILED, error_msg="Invalid reference stream contract")
         tracer_record_data = kwargs.pop("tracer_record_data", None)
         request_custom_headers = kwargs.pop("custom_headers", None)
 
+        reference_log_metadata = {"logical_api": "invoke", "provider_transport": "stream", "reference_stream": True}
         params = self._build_anthropic_params(
             messages=messages,
             tools=tools,
@@ -1040,7 +1051,7 @@ class AnthropicModelClient(BaseModelClient):
             model=model,
             stop=stop,
             max_tokens=max_tokens,
-            stream=False,
+            stream=reference_contract is not None,
             **kwargs,
         )
 
@@ -1072,21 +1083,41 @@ class AnthropicModelClient(BaseModelClient):
             if timeout is not None:
                 params["timeout"] = timeout
 
-            response = await self._request_fallback.call(
-                async_client.messages.create,
-                params,
-                is_stream=False,
-            )
+            if reference_contract is None:
+                response = await self._request_fallback.call(
+                    async_client.messages.create,
+                    params,
+                    is_stream=False,
+                )
+                llm_logger.info(
+                    "Anthropic API response received.",
+                    event_type=LogEventType.LLM_CALL_END,
+                    model_name=params.get("model"),
+                    model_provider=self.model_client_config.client_provider,
+                    is_stream=False,
+                )
+                assistant_message = await self._parse_response(response, output_parser)
+            else:
+                from openjiuwen.core.foundation.llm.model_clients.reference_stream import invoke_reference_stream
 
-            llm_logger.info(
-                "Anthropic API response received.",
-                event_type=LogEventType.LLM_CALL_END,
-                model_name=params.get("model"),
-                model_provider=self.model_client_config.client_provider,
-                is_stream=False,
-            )
+                async def parse_message(message):
+                    return await self._parse_response(message, output_parser)
 
-            assistant_message = await self._parse_response(response, output_parser)
+                stream_client = async_client
+                async_client = None  # The bounded helper owns response cleanup and any fallback client.
+                assistant_message = await invoke_reference_stream(
+                    stream_client, params, reference_contract, owned_client=not self._use_shared_client(),
+                    parse_response=parse_message,
+                )
+
+                llm_logger.info(
+                    "Anthropic API response received.",
+                    event_type=LogEventType.LLM_CALL_END,
+                    model_name=params.get("model"),
+                    model_provider=self.model_client_config.client_provider,
+                    is_stream=True,
+                    metadata=reference_log_metadata,
+                )
 
             if tracer_record_data:
                 await tracer_record_data(llm_response=assistant_message)
@@ -1102,15 +1133,19 @@ class AnthropicModelClient(BaseModelClient):
             return assistant_message
 
         except Exception as e:
-            error_detail = format_provider_exception(e, include_exc_type=False)
+            error_detail = (
+                format_provider_exception(e, include_exc_type=False) if reference_contract is None
+                else f"{type(e).__module__}.{type(e).__qualname__}: reference transport failed"
+            )
             await trigger(
                 LLMCallEvents.LLM_CALL_ERROR,
                 model_name=params.get("model"),
                 model_provider=self.model_client_config.client_provider,
-                is_stream=False,
+                is_stream=reference_contract is not None,
                 error=e,
                 error_message=(
-                    format_provider_exception(e) if not str(e).strip() else None
+                    (format_provider_exception(e) if not str(e).strip() else None)
+                    if reference_contract is None else error_detail
                 ),
             )
             llm_logger.error(
@@ -1118,9 +1153,14 @@ class AnthropicModelClient(BaseModelClient):
                 event_type=LogEventType.LLM_CALL_ERROR,
                 model_name=params.get("model"),
                 model_provider=self.model_client_config.client_provider,
-                is_stream=False,
+                is_stream=reference_contract is not None,
                 exception=error_detail,
+                **({"metadata": reference_log_metadata} if reference_contract is not None else {}),
             )
+            if reference_contract is not None and isinstance(
+                e, (IncompleteReferenceStreamError, ReferenceStreamTimeoutError),
+            ):
+                raise
             raise build_error(
                 StatusCode.MODEL_CALL_FAILED,
                 error_msg=f"Anthropic API async invoke error: {error_detail}",
