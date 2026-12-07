@@ -1350,14 +1350,24 @@ class TeamTaskManager:
                 "task_id": task_id,
                 "message": f"Task {task_id} is assigned to {task.assignee}, not {member_name}",
             }
-        # PENDING (first submission, reserved into PLANNING below), PLANNING
-        # (re-submit after a reject, stays PLANNING), and IN_PROGRESS (scheduled
-        # owner submits a plan against an already-started task without
-        # re-claiming) are the states a member plan can be recorded from.
+        # PENDING (first submission, reserved into PLANNING below) and PLANNING
+        # (re-submit after a reject, stays PLANNING) are the only states a
+        # member plan can be recorded from. IN_PROGRESS is rejected: the plan
+        # gate is closed once execution starts, so a new plan could never be
+        # approved and recording it would only mislead the member.
+        if task.status == TaskStatus.IN_PROGRESS.value:
+            return {
+                "success": False,
+                "task_id": task_id,
+                "status": task.status,
+                "message": (
+                    f"Task {task_id} is already in progress; its plan was approved before "
+                    "execution and cannot be submitted again"
+                ),
+            }
         if task.status not in (
             TaskStatus.PENDING.value,
             TaskStatus.PLANNING.value,
-            TaskStatus.IN_PROGRESS.value,
         ):
             return {
                 "success": False,
@@ -1385,17 +1395,15 @@ class TeamTaskManager:
             }
 
         if task.status == TaskStatus.PENDING.value:
-            # A PENDING task with no owner is reserved into the plan gate
-            # (PENDING -> PLANNING) by the first submission. A task already
-            # assigned to this member (pre-assigned, reassigned, or unblocked)
-            # must be started with start_task: claim_task only accepts rows
-            # whose assignee is still NULL.
-            if task.assignee == member_name:
-                # Scheduled dispatch owns every start. The scheduler's scan
-                # takes PENDING(assignee) to PLANNING/IN_PROGRESS and sends the
-                # matching start handoff; starting it here would race that scan
-                # and leave the task without a handoff.
-                if self._dispatch_mode == "scheduled":
+            # Scheduled dispatch owns every start, including the unassigned
+            # case: a member must not self-claim a task the leader has not
+            # assigned. The scheduler's scan only starts PENDING(assignee).
+            if self._dispatch_mode == "scheduled":
+                if task.assignee == member_name:
+                    # The scheduler's scan takes PENDING(assignee) to
+                    # PLANNING/IN_PROGRESS and sends the matching start
+                    # handoff; starting it here would race that scan and leave
+                    # the task without a handoff.
                     return {
                         "success": True,
                         "task_id": task_id,
@@ -1406,10 +1414,20 @@ class TeamTaskManager:
                             "no plan was recorded. Submit the plan again after the start notice."
                         ),
                     }
-                # Autonomous dispatch has no scheduler: the owner starts its
-                # own pre-assigned task into the plan gate. resume_pending is
-                # a scheduled member-subtask marker (F_128), so it cannot
-                # reach this path; the scheduler handles it above.
+                return {
+                    "success": False,
+                    "task_id": task_id,
+                    "status": TaskStatus.PENDING.value,
+                    "message": (
+                        f"Task {task_id} has no assignee; the scheduler starts only assigned "
+                        "tasks. Wait for the leader to assign an owner before submitting a plan."
+                    ),
+                }
+            # Autonomous dispatch has no scheduler: the owner starts its own
+            # pre-assigned task into the plan gate, while an unassigned task is
+            # claimed by the first submitter. claim_task only accepts rows
+            # whose assignee is still NULL.
+            if task.assignee == member_name:
                 moved = await self.db.task.start_task(
                     task_id,
                     member_name,
@@ -1434,9 +1452,9 @@ class TeamTaskManager:
                 "message": f"Task {task_id} is assigned to {task.assignee}, not {member_name}",
             }
         else:
-            # Already owned by this member: PLANNING (re-plan after reject) or
-            # IN_PROGRESS (scheduled). Planning records against it without a
-            # status change.
+            # Already owned by this member in PLANNING (re-plan after a
+            # reject). The plan gate records against it without a status
+            # change.
             active_status = task.status
 
         member_plan_path = self._task_plan_path(task_id, plan_id)

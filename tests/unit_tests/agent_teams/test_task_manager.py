@@ -1399,8 +1399,158 @@ async def test_plan_mode_submit_plan_scheduled_waits_for_scheduler(db, message_b
 
 @pytest.mark.asyncio
 @pytest.mark.level0
+async def test_plan_mode_submit_plan_scheduled_rejects_unassigned_task(db, message_bus, tmp_path):
+    """Scheduled members must not self-claim an unassigned task via submit_plan."""
+    await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
+    await db.member.create_member(
+        member_name="member1",
+        team_name="plan_team",
+        display_name="member1",
+        agent_card=AgentCard().model_dump_json(),
+        status="BUSY",
+        mode=MemberMode.PLAN_MODE.value,
+    )
+    manager = TeamTaskManager(
+        team_name="plan_team",
+        member_name="member1",
+        db=db,
+        messager=message_bus,
+        plans_dir=tmp_path / "plans",
+        team_plan_id="plan_1",
+        dispatch_mode="scheduled",
+    )
+    task = await manager.add(title="Plan task", content="Do work")
+    assert task.ok
+    assert task.assignee is None
+    plan_path = tmp_path / "member_plan.md"
+    plan_path.write_text("1. inspect\n2. implement\n", encoding="utf-8")
+
+    result = await manager.submit_plan(task.task_id, plan_path=str(plan_path))
+
+    assert result["success"] is False
+    assert result["status"] == TaskStatus.PENDING.value
+    assert "has no assignee" in result["message"]
+    updated = await manager.get(task.task_id)
+    assert updated.status == TaskStatus.PENDING.value
+    assert updated.assignee is None
+    assert _published_events(message_bus, TeamEvent.TASK_PLAN_REQUEST) == []
+    assert _published_events(message_bus, TeamEvent.TASK_STARTED) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_plan_mode_submit_plan_scheduled_after_start_records_plan_once(db, message_bus, tmp_path):
+    """After the scheduler starts the task, the same plan_id is recorded once."""
+    await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
+    await db.member.create_member(
+        member_name="member1",
+        team_name="plan_team",
+        display_name="member1",
+        agent_card=AgentCard().model_dump_json(),
+        status="BUSY",
+        mode=MemberMode.PLAN_MODE.value,
+    )
+    manager = TeamTaskManager(
+        team_name="plan_team",
+        member_name="member1",
+        db=db,
+        messager=message_bus,
+        plans_dir=tmp_path / "plans",
+        team_plan_id="plan_1",
+        dispatch_mode="scheduled",
+    )
+    created = await manager.add_graph(
+        [TaskGraphSpec(title="Plan task", content="Do work", task_id="preassigned", assignee="member1")]
+    )
+    assert created.ok
+    plan_path = tmp_path / "member_plan.md"
+    plan_path.write_text("1. inspect\n2. implement\n", encoding="utf-8")
+
+    first = await manager.submit_plan("preassigned", plan_path=str(plan_path), plan_id="plan-a")
+    assert first["success"] is True
+    assert first["status"] == TaskStatus.PENDING.value
+    assert first["pending_dispatch"] is True
+    assert _published_events(message_bus, TeamEvent.TASK_PLAN_REQUEST) == []
+    assert not (tmp_path / "plans" / "index.json").exists()
+
+    started = await manager.start_task("preassigned")
+    assert started.ok
+    updated = await manager.get("preassigned")
+    assert updated.status == TaskStatus.PLANNING.value
+    assert len(_published_events(message_bus, TeamEvent.TASK_STARTED)) == 1
+
+    second = await manager.submit_plan("preassigned", plan_path=str(plan_path), plan_id="plan-a")
+    assert second["success"] is True
+    assert second["status"] == TaskStatus.PLANNING.value
+    assert second["plan_id"] == "plan-a"
+
+    plan_index = json.loads((tmp_path / "plans" / "index.json").read_text(encoding="utf-8"))
+    assert plan_index["task_plans"]["plan-a"]["decision"] == "pending"
+    assert plan_index["tasks"]["preassigned"]["latest_plan_id"] == "plan-a"
+    assert len(_published_events(message_bus, TeamEvent.TASK_PLAN_REQUEST)) == 1
+    leader_messages = await db.message.get_messages("plan_team", "leader")
+    assert len(leader_messages) == 1
+    assert "plan-a" in leader_messages[0].content
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_plan_mode_submit_plan_rejects_in_progress_task(db, message_bus, tmp_path):
+    """A plan cannot be submitted after approval; the plan gate is closed."""
+    await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
+    await db.member.create_member(
+        member_name="member1",
+        team_name="plan_team",
+        display_name="member1",
+        agent_card=AgentCard().model_dump_json(),
+        status="BUSY",
+        mode=MemberMode.PLAN_MODE.value,
+    )
+    manager = TeamTaskManager(
+        team_name="plan_team",
+        member_name="member1",
+        db=db,
+        messager=message_bus,
+        plans_dir=tmp_path / "plans",
+        team_plan_id="plan_1",
+    )
+    task = await manager.add(title="Plan task", content="Do work")
+    assert task.ok
+    plan_path = tmp_path / "member_plan.md"
+    plan_path.write_text("1. inspect\n2. implement\n", encoding="utf-8")
+
+    submitted = await manager.submit_plan(task.task_id, plan_path=str(plan_path), plan_id="plan-a")
+    assert submitted["success"] is True
+    approved = await manager.approve_plan(plan_id="plan-a", approved=True, leader_name="leader")
+    assert approved.ok
+    in_progress = await manager.get(task.task_id)
+    assert in_progress.status == TaskStatus.IN_PROGRESS.value
+
+    revised_plan_path = tmp_path / "revised_member_plan.md"
+    revised_plan_path.write_text("1. inspect deeper\n2. implement\n", encoding="utf-8")
+    resubmitted = await manager.submit_plan(
+        task.task_id,
+        plan_path=str(revised_plan_path),
+        plan_id="plan-b",
+    )
+
+    assert resubmitted["success"] is False
+    assert resubmitted["status"] == TaskStatus.IN_PROGRESS.value
+    assert "already in progress" in resubmitted["message"]
+    still_in_progress = await manager.get(task.task_id)
+    assert still_in_progress.status == TaskStatus.IN_PROGRESS.value
+    plan_index = json.loads((tmp_path / "plans" / "index.json").read_text(encoding="utf-8"))
+    assert "plan-b" not in plan_index["task_plans"]
+    assert plan_index["tasks"][task.task_id]["latest_plan_id"] == "plan-a"
+    assert len(_published_events(message_bus, TeamEvent.TASK_PLAN_REQUEST)) == 1
+    leader_messages = await db.message.get_messages("plan_team", "leader")
+    assert len(leader_messages) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
 async def test_plan_mode_submit_plan_claims_unassigned_pending_task(db, message_bus, tmp_path):
-    """An unassigned PENDING task is still claimed by the first plan submission."""
+    """An unassigned PENDING task is still claimed by the first autonomous submission."""
     await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
     await db.member.create_member(
         member_name="member1",
