@@ -489,7 +489,13 @@ class AgentStepStorage:
                 elif dump_type_str == "pickle":
                     loaded = PickleSerializer().loads_typed(("pickle", payload_bytes))
                 else:
-                    loaded = self._serde.loads_typed((dump_type_str, payload_bytes))
+                    try:
+                        loaded = self._serde.loads_typed((dump_type_str, payload_bytes))
+                    except Exception as exc:
+                        raise _StepSerializerMismatchError(
+                            f"Configured serializer raised while decoding step record "
+                            f"dump_type={dump_type_str!r}: {exc}"
+                        ) from exc
                 if loaded is None:
                     raise _StepSerializerMismatchError(
                         f"Configured serializer cannot decode step record dump_type={dump_type_str!r}"

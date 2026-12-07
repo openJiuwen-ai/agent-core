@@ -386,6 +386,20 @@ class _TaggingJsonSerializer(Serializer):
         return json.loads(text)
 
 
+class _RaisingMismatchSerializer(Serializer):
+    """Custom Serializer that raises on incompatible dump_type instead of returning None."""
+
+    def dumps_typed(self, obj):
+        return "strict-custom", json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+    def loads_typed(self, data):
+        if data is None or data[0] != "strict-custom":
+            raise RuntimeError(f"unsupported dump_type: {None if data is None else data[0]}")
+        raw = data[1]
+        text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+        return json.loads(text)
+
+
 @pytest.mark.asyncio
 async def test_custom_serializer_instance_injection_across_agent_graph_and_step_stores():
     kv_store = MockKVStore()
@@ -426,10 +440,18 @@ async def test_custom_serializer_instance_injection_across_agent_graph_and_step_
     assert loaded_g.node_version["new_node"] == 1
 
     # 3. Incompatible serializer must raise instead of deleting custom step records
+    # (both when loads_typed returns None AND when loads_typed raises an exception)
     step_keys_before = {k for k in kv_store._store if ":agent-step:" in k}
     incompatible_step_reader = AgentStepStorage(kv_store, serializer="json")
     s_bad = AgentSession(session_id="sess-custom", config=Config())
     s_bad.agent_id = Mock(return_value="agent-custom")
     with pytest.raises(ValueError, match="dump_type='custom-json'"):
         await incompatible_step_reader.recover(s_bad)
+    assert step_keys_before.issubset(set(kv_store._store.keys()))
+
+    raising_step_reader = AgentStepStorage(kv_store, serializer=_RaisingMismatchSerializer())
+    s_bad2 = AgentSession(session_id="sess-custom", config=Config())
+    s_bad2.agent_id = Mock(return_value="agent-custom")
+    with pytest.raises(ValueError, match="dump_type='custom-json'"):
+        await raising_step_reader.recover(s_bad2)
     assert step_keys_before.issubset(set(kv_store._store.keys()))
