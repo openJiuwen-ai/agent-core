@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import json
+from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
 
@@ -102,7 +103,7 @@ class ToolInterruptHandler:
             original_query=original_query,
         )
 
-        return state, payloads
+        return state, [item for group in payloads.values() for item in group]
 
     @staticmethod
     def is_sub_agent_interrupt(result: Any) -> bool:
@@ -237,7 +238,7 @@ class ToolInterruptHandler:
             results: list,
             tool_calls: list,
             unanswered: Optional[_Unanswered] = None,
-    ) -> tuple[Dict[str, ToolInterruptEntry], list]:
+    ) -> tuple[Dict[str, ToolInterruptEntry], Dict[str, list]]:
         """Collect tool interrupts and sub-agent interrupts.
 
         Each tool interrupt gets its id here (``issue_interrupt_id``; ids the
@@ -246,19 +247,22 @@ class ToolInterruptHandler:
 
         Returns:
             interrupted_tools: outer_id -> ToolInterruptEntry
-            payloads: List[Tuple[inner_id, payload]]
+            payloads: outer_id -> list of (inner_id, payload) pairs
         """
         interrupted_tools: Dict[str, ToolInterruptEntry] = {}
-        payloads: list = []
+        payloads: Dict[str, list] = {}
 
         for i, (tool_result, tool_msg) in enumerate(results):
             tool_call = tool_calls[i]
+            call_payloads = []
 
             if isinstance(tool_result, ToolInterruptException):
                 issue_interrupt_id(tool_result.request, (tool_result.tool_call or tool_call).id, unanswered)
-                self._handle_tool_interrupt_exception(tool_result, tool_call, interrupted_tools, payloads)
+                self._handle_tool_interrupt_exception(tool_result, tool_call, interrupted_tools, call_payloads)
             elif self.is_sub_agent_interrupt(tool_result):
-                self._handle_sub_agent_interrupt(tool_result, tool_call, interrupted_tools, payloads)
+                self._handle_sub_agent_interrupt(tool_result, tool_call, interrupted_tools, call_payloads)
+            if call_payloads:
+                payloads.setdefault(tool_call.id, []).extend(call_payloads)
 
         return interrupted_tools, payloads
 
@@ -376,14 +380,15 @@ class ToolInterruptHandler:
                 auto_confirm = stored
         held = {}
         child_inputs = {}
-        explicit_answers = user_input.interrupt_answers if isinstance(user_input, InteractiveInput) else {}
+        pending = pending_interrupts(state)
+        counts_by_call = Counter(item.tool_call_id for item in pending)
+        addressed_dict = isinstance(user_input, dict) and any(call_id in user_input for call_id in counts_by_call)
         for outer_id, entry in state.interrupted_tools.items():
             if entry.child_session_id is not None:
-                child_input = InteractiveInput()
-                for request in entry.interrupt_requests.values():
-                    if request.interrupt_id in explicit_answers:
-                        child_input.answer(request.interrupt_id, explicit_answers[request.interrupt_id])
-                if child_input.interrupt_answers:
+                child_input = self._delegated_resume_input(
+                    entry, user_input, fresh_answers, counts_by_call, len(pending), addressed_dict
+                )
+                if child_input is not None:
                     child_inputs[outer_id] = (entry.child_session_id, child_input)
                 else:
                     held[outer_id] = entry
@@ -441,6 +446,40 @@ class ToolInterruptHandler:
         return None
 
     @staticmethod
+    def _delegated_resume_input(
+        entry: ToolInterruptEntry,
+        user_input: Any,
+        answers: Dict[str, InterruptAnswer],
+        counts_by_call: Counter[str],
+        pending_count: int,
+        addressed_dict: bool,
+    ) -> Any:
+        """Route an answer only when its child request can be identified."""
+        if not isinstance(user_input, InteractiveInput) and not addressed_dict:
+            request = next(iter(entry.interrupt_requests.values()), None)
+            if pending_count == 1 and request is not None and request.interrupt_id in answers:
+                return user_input
+            return None
+
+        if addressed_dict:
+            # Preserve dict resume semantics in the child, including auto-confirm handling.
+            return {
+                request.tool_call_id: answers[request.interrupt_id].value
+                for request in entry.interrupt_requests.values()
+                if request.interrupt_id in answers and counts_by_call[request.tool_call_id] == 1
+            } or None
+
+        child_input = InteractiveInput()
+        for request in entry.interrupt_requests.values():
+            interrupt_id = request.interrupt_id
+            answer = answers.get(interrupt_id)
+            if answer is None or answer.value is None:
+                continue
+            if interrupt_id in user_input.interrupt_answers or counts_by_call[request.tool_call_id] == 1:
+                child_input.answer(interrupt_id, answer.value)
+        return child_input if child_input.interrupt_answers else None
+
+    @staticmethod
     def _permission_call_stays_paused(
             entry: ToolInterruptEntry,
             fresh_answers: Dict[str, InterruptAnswer],
@@ -478,7 +517,7 @@ class ToolInterruptHandler:
             state: ToolInterruptionState,
             held: Dict[str, ToolInterruptEntry],
             replayed: Dict[str, ToolInterruptEntry],
-            payloads: list,
+            payloads: Dict[str, list],
     ) -> tuple[Dict[str, ToolInterruptEntry], list]:
         """Put the calls kept waiting for input back, in the turn's original order.
 
@@ -486,11 +525,7 @@ class ToolInterruptHandler:
         the paused tool call if the request came from this agent.
         """
         if not held:
-            return replayed, payloads
-        payload_by_interrupt_id = {
-            (payload.payload.value if isinstance(payload, OutputSchema) else payload).interrupt_id: payload
-            for _, payload in payloads
-        }
+            return replayed, [item for group in payloads.values() for item in group]
         merged: Dict[str, ToolInterruptEntry] = {}
         merged_payloads: list = []
         for outer_id in state.interrupted_tools:
@@ -502,14 +537,8 @@ class ToolInterruptHandler:
                     call_id = request.tool_call_id if entry.child_session_id is not None else inner_id
                     merged_payloads.append((call_id, request))
             elif outer_id in replayed:
-                entry = merged[outer_id] = replayed[outer_id]
-                merged_payloads.extend(
-                    (
-                        request.tool_call_id if entry.child_session_id is not None else inner_id,
-                        payload_by_interrupt_id[request.interrupt_id],
-                    )
-                    for inner_id, request in entry.interrupt_requests.items()
-                )
+                merged[outer_id] = replayed[outer_id]
+                merged_payloads.extend(payloads.get(outer_id, ()))
         return merged, merged_payloads
 
     @staticmethod

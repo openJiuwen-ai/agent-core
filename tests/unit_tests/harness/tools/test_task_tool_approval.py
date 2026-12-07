@@ -37,12 +37,12 @@ async def runner():
         await Runner.stop()
 
 
-def echo_worker(name, echo):
+def echo_worker(name, echo, rail_type=ConfirmInterruptRail):
     return SubAgentConfig(
         agent_card=AgentCard(name=name),
         system_prompt="Echo a message only after approval.",
         tools=[echo],
-        rails=[ConfirmInterruptRail(tool_names=[echo.card.name])],
+        rails=[rail_type(tool_names=[echo.card.name])],
         enable_task_loop=False,
     )
 
@@ -55,13 +55,22 @@ def delegation(name, call_id):
 @pytest.mark.level0
 @pytest.mark.asyncio
 @pytest.mark.parametrize("approved", [True, False])
-async def test_task_tool_returns_the_host_decision_to_the_paused_child(tmp_path, runner, approved):
+@pytest.mark.parametrize("address", ["interrupt_id", "call_id", "keyed_dict", "raw_dict", "text"])
+async def test_task_tool_returns_the_host_decision_to_the_paused_child(tmp_path, runner, approved, address):
+    class TextConfirmationRail(ConfirmInterruptRail):
+        async def resolve_interrupt(self, ctx, tool_call, user_input, auto_confirm_config=None):
+            if isinstance(user_input, str):
+                answer = self.find_own_answer(ctx.extra, tool_call.id)
+                assert answer.unaddressed
+                user_input = {"approved": user_input == "Approve the echo."}
+            return await super().resolve_interrupt(ctx, tool_call, user_input, auto_confirm_config)
+
     echo = CountingTool("echo_message")
     agent = create_deep_agent(
         fake_model(),
         card=AgentCard(name="parent"),
         workspace=str(tmp_path),
-        subagents=[echo_worker("echo_worker", echo)],
+        subagents=[echo_worker("echo_worker", echo, TextConfirmationRail)],
         enable_task_loop=False,
     )
     llm = MockLLMModel()
@@ -92,8 +101,19 @@ async def test_task_tool_returns_the_host_decision_to_the_paused_child(tmp_path,
         assert echo.invoke_count == 0
         assert llm.call_count == 2
 
-        answer = InteractiveInput()
-        answer.answer(pause.interrupt_id, {"approved": approved, "feedback": "Please skip the echo."})
+        decision = {"approved": approved, "feedback": "Please skip the echo."}
+        if address == "interrupt_id":
+            answer = InteractiveInput()
+            answer.answer(pause.interrupt_id, decision)
+        elif address == "call_id":
+            answer = InteractiveInput()
+            answer.update(pause.tool_call_id, decision)
+        elif address == "keyed_dict":
+            answer = {pause.tool_call_id: decision}
+        elif address == "text":
+            answer = "Approve the echo." if approved else "Deny the echo."
+        else:
+            answer = decision
         final = await stream(answer)
 
     assert [chunk.payload["output"] for chunk in final if chunk.type == "answer"] == ["parent finished"]
@@ -134,6 +154,15 @@ async def test_task_tool_distinguishes_children_with_the_same_inner_call_id(tmp_
         requests = {chunk.payload.value.tool_name: chunk.payload.value for chunk in first if chunk.type == INTERACTION}
         first_request, second_request = requests["echo_first"], requests["echo_second"]
         assert first_request.interrupt_id != second_request.interrupt_id
+
+        ambiguous = InteractiveInput()
+        ambiguous.update("same_inner_id", {"approved": True})
+        for reply in (ambiguous, {"same_inner_id": {"approved": True}}, {"approved": True}, "yes"):
+            still_waiting = await stream(reply)
+            assert [chunk.payload.value for chunk in still_waiting if chunk.type == INTERACTION] == [
+                first_request, second_request,
+            ]
+            assert [echo.invoke_count for echo in echoes] == [0, 0]
 
         first_answer = InteractiveInput()
         first_answer.answer(first_request.interrupt_id, {"approved": True})

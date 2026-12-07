@@ -862,9 +862,10 @@ See F_27 for replay boundaries and validation results.
 
 - 通过常规 Agent 工具调用发起同步委派时，子代理发出的工具交互请求进入父会话的
   等待状态，保留子调用的 `interrupt_id`。父模型在此时尚未收到委派结果。
-- 宿主用 `InteractiveInput.answer(interrupt_id, value)` 回答。父会话只把属于该
-  委派的答案转发给原子会话，子代理按自身的交互规则处理答案。其他委派仍保持等待。
-  委派结束后，父模型收到该委派的正常工具结果。
+- 宿主用 `InteractiveInput.answer(interrupt_id, value)` 回答。如果工具调用 ID 唯一，也可使用
+  `InteractiveInput.update(tool_call_id, value)` 或按调用 ID 索引的字典。当前只有一个待答请求时，
+  父会话可把直接传入的字典或纯文本转发给原子会话，由子代理按自身交互规则处理。
+  其他待答委派继续等待各自的答复。委派结束后，父模型收到该委派的正常工具结果。
 - 浏览器和桌面专用委派使用各自的续跑协议。
 
 ## 执行环境作用域（F_20261104_1720_tool-execution-environment）

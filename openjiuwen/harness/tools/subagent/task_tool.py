@@ -1246,10 +1246,12 @@ class TaskTool(Tool):
 
         normalized_type, task_description, resume_task_id, browser_capabilities = self._parse_invocation_inputs(inputs)
         callback = kwargs.get("_tool_callback_context")
-        can_resume_tool_interrupt = callback is not None and normalized_type not in _EXPLICIT_RESUME_SUBAGENT_TYPES
+        tool_call = getattr(getattr(callback, "inputs", None), "tool_call", None)
+        call_id = getattr(tool_call, "id", None)
+        can_resume_tool_interrupt = bool(call_id) and normalized_type not in _EXPLICIT_RESUME_SUBAGENT_TYPES
         child_resume = None
         if can_resume_tool_interrupt:
-            child_resume = callback.extra.get(SUBAGENT_RESUME_INPUTS_KEY, {}).get(callback.inputs.tool_call.id)
+            child_resume = callback.extra.get(SUBAGENT_RESUME_INPUTS_KEY, {}).get(call_id)
         runtime_parent_session_id = parent_session.get_session_id()
         affinity_enabled = kv_cache_subagent_lifecycle.affinity_enabled(self.parent_agent)
         parent_cache_id = runtime_parent_session_id
