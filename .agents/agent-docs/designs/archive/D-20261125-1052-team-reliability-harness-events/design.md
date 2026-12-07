@@ -25,7 +25,7 @@ files: []
 ## 1. 设计定位与阅读说明
 
 从 [D-20261125-1951-team-extension-mechanism](../D-20261125-1951-team-extension-mechanism/design.md) 拆出（母设计，其已落地部分由
-[F_100](../../features/agent_teams/F_100_team-extension-wiring.md) 实施归档），并按
+[F_100](../../../features/agent_teams/F_100_team-extension-wiring.md) 实施归档），并按
 2026-11 的代码现状校准接入点。本设计自包含：事件契约以本文为准，母设计正文作为历史方案
 资产不再回改。实施归档将落在新的 feature 文档。
 
@@ -147,9 +147,11 @@ sequenceDiagram
 ```
 
 - **config**：通用键集（cwd / env / inherit_process_env / skills /
-  skill_conflict，配置时含 cli_path / system_prompt_mode）。键集开放——链上
-  Handler 改值或加键都进 mapping，由供给 Handler 消费；无 model 键（无 provider
-  可映射，spec 模型池不自动映射，插件自管模型）。
+  skill_conflict，配置时含 cli_path / system_prompt_mode）。`env` 只载宿主
+  声明环境（join 描述符 + spec `extra_env` + home），不载继承的进程环境——
+  进程内 handler 需要时可自读 `os.environ`，事件面不经此泄漏凭证。键集开放——
+  链上 Handler 改值或加键都进 mapping，由供给 Handler 消费；无 model 键
+  （无 provider 可映射，spec 模型池不自动映射，插件自管模型）。
 - **供给契约**：Handler 必须返回未启动实例，实例须暴露 `card`（装配链挂载团队
   MCP 前检查 `harness.card.supports(MCP_TOOLS)`）；未接扩展总线的宿主上创建明确
   失败（不静默回退）；链尾（CORE）即"无供给"的显式失败——插件卸载后 Handler 随包
@@ -269,5 +271,5 @@ class TeamHarnessCreateOutput:
   creator 概念）；creator 绑定机制随之移除，链尾（CORE）即"无供给"的显式失败。
 
 - 2026-11-25 归档：两个扩展点均已实施——可靠性见
-  [F_20261125_1727](../../features/F_20261125_1727_team-build-reliability-event.md)，
-  harness 创建见 [F_20261125_1927](../../features/F_20261125_1927_team-create-harness-event.md)。
+  [F_20261125_1727](../../../features/F_20261125_1727_team-build-reliability-event.md)，
+  harness 创建见 [F_20261125_1927](../../../features/F_20261125_1927_team-create-harness-event.md)。

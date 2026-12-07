@@ -693,6 +693,37 @@ async def test_build_cli_runtime_supplies_plugin_agent_via_create_harness():
 
 @pytest.mark.asyncio
 @pytest.mark.level0
+async def test_extension_config_env_carries_only_host_declared_environment(monkeypatch):
+    """The event config never leaks the inherited process environment.
+
+    ``env`` is the host-declared set (join descriptor + spec extra_env +
+    home); credentials living in the process env stay off the event
+    surface — handlers read ``os.environ`` themselves if their harness
+    needs it.
+    """
+    monkeypatch.setenv("JIUWEN_TEST_SECRET", "do-not-leak")
+    bus = await _ready_extension_bus()
+    handler_id = _register_supply_handler(bus, _PLUGIN_CARD)
+    token = set_session_id("sess-1")
+    try:
+        runtime = await build_cli_runtime(
+            _ctx(member="dev-1", cli_agent="acme.my_agent"),
+            extension_bus=bus,
+            extra_env={"ACME_HOST_ONLY": "1"},
+        )
+    finally:
+        reset_session_id(token)
+        bus.unregister_event_handler(handler_id)
+
+    env = runtime.harness.config["env"]
+    assert "OPENJIUWEN_TEAM_JOIN" in env
+    assert env.get("ACME_HOST_ONLY") == "1"
+    assert "JIUWEN_TEST_SECRET" not in env
+    assert "PATH" not in env
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
 async def test_build_cli_runtime_plugin_agent_without_bus_fails():
     """A host without the extension bus rejects plugin agents explicitly."""
     token = set_session_id("sess-1")

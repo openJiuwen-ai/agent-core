@@ -45,7 +45,9 @@ Agent 种类缺少声明式入口（见需求来源）。本特性提供 `team.c
 - **Input** `TeamHarnessCreateInput`：`config` 为通用创建键集（cwd / env /
   inherit_process_env / skills / skill_conflict，配置时含 cli_path /
   system_prompt_mode）；无 model 键（无 provider 可映射，spec 模型池不自动映射）。
-  团队身份、宿主权限、会话、凭证与 checkpoint 不进入该映射。
+  `env` 只载宿主声明环境（team join 描述符 + spec `extra_env` + home），
+  **不载继承的进程环境**——进程内 handler 需要时可自读 `os.environ`，事件面
+  不经此泄漏凭证。团队身份、宿主权限、会话、凭证与 checkpoint 不进入该映射。
 - **Output** `TeamHarnessCreateOutput`：Handler 供给的未启动实例，经校验后由成员
   装配链接管（Team 继续持有身份、工具接线、启动、恢复与停止）；实例必须暴露
   `card`（装配链挂载团队 MCP 前检查）。

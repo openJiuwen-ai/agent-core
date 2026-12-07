@@ -1205,7 +1205,13 @@ async def _build_extension_member_runtime(
             ),
         )
     provider_name = ctx.cli_agent or ""
-    env = _with_home_env({**dict(os.environ), **(extra_env or {}), **descriptor.to_env()})
+    # Only the host-declared environment enters the event mapping: the team
+    # join descriptor (the member's team binding; the team MCP server env is
+    # built from it) plus the spec's ``extra_env``. The inherited process
+    # environment stays out — the mapping's contract keeps credentials off
+    # the event surface, and in-process handlers can read ``os.environ``
+    # themselves should the harness they supply need it.
+    env = _with_home_env({**(extra_env or {}), **descriptor.to_env()})
     config: dict[str, Any] = {
         "cwd": cwd,
         "env": env,
