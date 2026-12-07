@@ -309,6 +309,21 @@ def test_fallback_directory_rejected_before_enumeration(tmp_path: Path, monkeypa
         )
 
 
+def test_anchored_directory_rejects_outside_root_before_open(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(safe_filesystem_module, "supports_anchored_open", lambda: True)
+
+    def unexpected_open(*args, **kwargs):
+        pytest.fail("out-of-root paths must be rejected before opening any directory")
+
+    monkeypatch.setattr(safe_filesystem_module, "_opened_directory_descriptor", unexpected_open)
+    assert safe_filesystem_module.open_directory_no_follow(tmp_path / "other", root=tmp_path / "root") is None
+
+
+@pytest.mark.parametrize("reparse_tag", [0xA0000003, 0xA000000C])
+def test_link_stat_recognizes_windows_tags(reparse_tag: int) -> None:
+    assert safe_filesystem_module.is_link_stat(SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=reparse_tag))
+
+
 @pytest.mark.parametrize("operation", ["directory_scan", "manifest_parse"])
 def test_anchored_ancestor_open_failure_stops_io(tmp_path: Path, monkeypatch, operation: str) -> None:
     root = tmp_path.resolve()
@@ -427,7 +442,7 @@ def test_scanner_allows_non_link_reparse_points() -> None:
     placeholder_tag = 0x9000001A
     path_stat = SimpleNamespace(st_mode=stat.S_IFREG, st_reparse_tag=placeholder_tag)
 
-    assert not scanner_module._is_link_stat(path_stat)
+    assert not safe_filesystem_module.is_link_stat(path_stat)
 
 
 def test_windows_fallback_rejects_symlinked_ancestor(tmp_path: Path, monkeypatch) -> None:

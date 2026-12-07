@@ -278,7 +278,8 @@ loaded = fingerprints.read()
 
 `SkillFolderScanner("./skills")` 是显式根目录的扫描便利实现。它只将 `SKILL.md` 作为语义输入，完整资产只
 用于安全 hash；调用方提供的扫描根目录被视为可信本地目录。支持 anchored no-follow open 的平台继续使用
-目录描述符锚定读取；Windows 使用经过路径与文件类型检查的本地路径 I/O。扫描跳过 symlink 和 junction。
+目录描述符锚定读取；Windows 等不支持目录描述符锚定的平台使用经过路径与文件类型检查的本地路径 I/O。
+回退检查是尽力而为，仅适用于可信本地目录，扫描期间应避免其他进程修改目录树。扫描跳过 symlink 和 junction。
 非链接型 reparse point（例如云占位文件）仍可能在读取时由系统下载。扫描排除凭据、版本控制和缓存目录，
 并对目录、文件、字节数及 manifest 深度设置显式上限。
 

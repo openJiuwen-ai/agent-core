@@ -27,6 +27,7 @@ from openjiuwen.symphony.shared.fingerprint.parser import (
 )
 from openjiuwen.symphony.shared.fingerprint.safe_filesystem import (
     is_checked_path_beneath,
+    is_link_stat,
     open_directory_no_follow,
     open_regular_file_no_follow,
     supports_anchored_open,
@@ -411,7 +412,7 @@ def _validated_root(root: Path) -> Path:
         root_stat = absolute.lstat()
     except OSError as exc:
         _raise_inventory_error("scan root does not exist or cannot be inspected", cause=exc)
-    if _is_link_stat(root_stat):
+    if is_link_stat(root_stat):
         _raise_inventory_error("symlinked scan roots are not allowed")
     if not stat.S_ISDIR(root_stat.st_mode):
         _raise_inventory_error("scan root must be a directory")
@@ -448,7 +449,7 @@ def _read_directory_entries(
                 try:
                     entry_stat = entry.stat(follow_symlinks=False)
                     mode = entry_stat.st_mode
-                    is_link = _is_link_stat(entry_stat)
+                    is_link = is_link_stat(entry_stat)
                 except OSError:
                     mode = None
                     is_link = False
@@ -458,17 +459,6 @@ def _read_directory_entries(
             os.close(directory_fd)
     entries.sort(key=lambda item: (item.name.casefold(), item.name))
     return entries
-
-
-def _is_link_stat(path_stat: object) -> bool:
-    """Return whether a stat result represents a symlink or junction."""
-
-    mode = getattr(path_stat, "st_mode", 0)
-    reparse_tag = getattr(path_stat, "st_reparse_tag", None)
-    return stat.S_ISLNK(mode) or reparse_tag in (
-        getattr(stat, "IO_REPARSE_TAG_SYMLINK", None),
-        getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None),
-    ) and reparse_tag is not None
 
 
 def _discover_entrypoints(

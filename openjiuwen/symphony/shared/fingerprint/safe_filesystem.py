@@ -17,7 +17,7 @@ _LINK_REPARSE_TAGS = (
 
 
 def open_regular_file_no_follow(path: Path, *, root: Path | None = None) -> int | None:
-    """Use anchored opens on supported systems and a checked path on Windows."""
+    """Use anchored opens when supported and checked paths otherwise."""
 
     if root is not None:
         if supports_anchored_open():
@@ -42,12 +42,13 @@ def open_directory_no_follow(path: Path, *, root: Path) -> int | None:
     """Open a directory beneath the root using anchored descriptors."""
     if not supports_anchored_open():
         return None
+    root_absolute = Path(os.path.abspath(root))
+    try:
+        relative = Path(os.path.abspath(path)).relative_to(root_absolute)
+    except ValueError:
+        return None
     with ExitStack() as descriptors:
-        current = descriptors.enter_context(_opened_directory_descriptor(Path(os.path.abspath(root))))
-        try:
-            relative = Path(os.path.abspath(path)).relative_to(Path(os.path.abspath(root)))
-        except ValueError:
-            return None
+        current = descriptors.enter_context(_opened_directory_descriptor(root_absolute))
         for component in relative.parts:
             current = descriptors.enter_context(_opened_directory_descriptor(component, dir_fd=current))
         result = os.dup(current)
@@ -126,11 +127,13 @@ def is_checked_path_beneath(root: Path, path: Path, *, directory: bool = False) 
         return False
 
 
+def is_link_stat(path_stat: os.stat_result) -> bool:
+    """Return whether a stat result represents a symlink or junction."""
+    return stat.S_ISLNK(path_stat.st_mode) or getattr(path_stat, "st_reparse_tag", None) in _LINK_REPARSE_TAGS
+
+
 def _is_non_link_directory(path_stat: os.stat_result) -> bool:
-    return (
-        stat.S_ISDIR(path_stat.st_mode)
-        and getattr(path_stat, "st_reparse_tag", None) not in _LINK_REPARSE_TAGS
-    )
+    return stat.S_ISDIR(path_stat.st_mode) and not is_link_stat(path_stat)
 
 
 def _open_regular_file(path: Path) -> int | None:
@@ -155,6 +158,7 @@ def _open_regular_file(path: Path) -> int | None:
 
 __all__ = [
     "is_checked_path_beneath",
+    "is_link_stat",
     "open_directory_no_follow",
     "open_regular_file_no_follow",
     "supports_anchored_open",
