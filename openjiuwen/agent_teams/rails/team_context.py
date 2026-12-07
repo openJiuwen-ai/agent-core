@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from openjiuwen.agent_teams.models.allocator import ModelAllocator
     from openjiuwen.agent_teams.schema.deep_agent_spec import DeepAgentSpec  # isort: skip
     from openjiuwen.agent_teams.reliability.factory import ReliabilityComponents
+    from openjiuwen.agent_teams.reliability.pending_rail import PendingReliabilityPlan
     from openjiuwen.agent_teams.team_context import TaskOutcomeTracker, TaskRevisionTracker
     from openjiuwen.agent_teams.team_workspace.manager import TeamWorkspaceManager
     from openjiuwen.agent_teams.tools.team import TeamBackend
@@ -72,6 +73,7 @@ class TeamHandleKey:
     SWARMFLOW_CONCURRENCY_GOVERNOR = "team.swarmflow_concurrency_governor"
     SWARMFLOW_BUDGET = "team.swarmflow_budget"
     RELIABILITY_COMPONENTS = "team.reliability_components"
+    RELIABILITY_PENDING = "team.reliability_pending"
     PERMISSIONS_OVERRIDE = "team.permissions_override"
     WORKTREE_MANAGER = "team.worktree_manager"
     SWARMFLOW_EXTERNAL_CLI_AGENTS = "team.swarmflow_external_cli_agents"
@@ -94,6 +96,7 @@ def inject_team_handles(
     swarmflow_concurrency_governor: Any = None,
     swarmflow_budget: Any = None,
     reliability_components: Optional["ReliabilityComponents"] = None,
+    reliability_pending: Optional["PendingReliabilityPlan"] = None,
     permissions_override: Optional[dict[str, str]] = None,
     worktree_manager: Optional["WorktreeManager"] = None,
     swarmflow_external_cli_agents: tuple[Any, ...] = (),
@@ -126,6 +129,9 @@ def inject_team_handles(
         reliability_components: The member's reused reliability core (detectors /
             remediator / local reporter), if reliability is enabled. Built once
             and wrapped by a fresh rail each cycle so its state outlives rebuilds.
+        reliability_pending: The deferred build plan handed to the rail factory
+            when a host extension bus is wired — the factory then produces a
+            ``PendingReliabilityRail`` that completes the plan on first invoke.
         permissions_override: Per-member permission narrowing from
             ``spawn_teammate.permissions``.  ``None`` when no override was
             specified at spawn time.
@@ -156,6 +162,7 @@ def inject_team_handles(
     extras[TeamHandleKey.SWARMFLOW_CONCURRENCY_GOVERNOR] = swarmflow_concurrency_governor
     extras[TeamHandleKey.SWARMFLOW_BUDGET] = swarmflow_budget
     extras[TeamHandleKey.RELIABILITY_COMPONENTS] = reliability_components
+    extras[TeamHandleKey.RELIABILITY_PENDING] = reliability_pending
     extras[TeamHandleKey.PERMISSIONS_OVERRIDE] = permissions_override
     extras[TeamHandleKey.WORKTREE_MANAGER] = worktree_manager
     extras[TeamHandleKey.SWARMFLOW_EXTERNAL_CLI_AGENTS] = swarmflow_external_cli_agents
@@ -245,6 +252,18 @@ def get_reliability_components(context: Any) -> Optional["ReliabilityComponents"
     return _get(context, TeamHandleKey.RELIABILITY_COMPONENTS)
 
 
+def get_reliability_pending(context: Any) -> Optional["PendingReliabilityPlan"]:
+    """Return the deferred reliability build plan, or None.
+
+    Present when a host extension bus is wired and reliability is enabled:
+    the rail factory then hands the plan to a ``PendingReliabilityRail``
+    instead of building synchronously. Once the deferred build completes it
+    publishes the components into the reuse slot, so later rebuilds read
+    those instead and this key stays empty for them.
+    """
+    return _get(context, TeamHandleKey.RELIABILITY_PENDING)
+
+
 def get_task_event_tracker(context: Any) -> "TaskOutcomeTracker | TaskRevisionTracker | None":
     """Return the member's shared task notice tracker, or None (leader / no configurator)."""
     return _get(context, TeamHandleKey.TASK_EVENT_TRACKER)
@@ -292,6 +311,7 @@ __all__ = [
     "get_swarmflow_concurrency_governor",
     "get_swarmflow_budget",
     "get_reliability_components",
+    "get_reliability_pending",
     "get_task_event_tracker",
     "get_worktree_manager",
     "get_swarmflow_external_cli_agents",

@@ -18,6 +18,7 @@ generated: true
 | [agent_evolving/trajectory](#module-agent_evolving-trajectory) |
 | [agent_evolving/ttse](#module-agent_evolving-ttse) |
 | [agent_teams](#module-agent_teams) |
+| [agent_teams/extensions](#module-agent_teams-extensions) |
 | [agent_teams/group_chat](#module-agent_teams-group_chat) |
 | [agent_teams/harness](#module-agent_teams-harness) |
 | [agent_teams/memory](#module-agent_teams-memory) |
@@ -106,6 +107,7 @@ generated: true
 | [D-20261110-1839-leader-external-harness](designs/active/D-20261110-1839-leader-external-harness/design.md) | D | Leader 三方 Harness 插拔设计方案 | alan_cheng | — |
 | [D-20261110-1903-team-goal-mode](designs/active/D-20261110-1903-team-goal-mode/design.md) | D | Team Leader 与成员 Goal 模式设计方案 | alan_cheng | — |
 | [D-20261121-0832-group-member-notification](designs/proposals/D-20261121-0832-group-member-notification/design.md) | D | 群聊成员通知入口设计方案 | weichenhao | — |
+| [D-20261125-1052-team-reliability-harness-events](designs/archive/D-20261125-1052-team-reliability-harness-events/design.md) | D | Team 可靠性检测器与成员 Harness 创建扩展事件 | zhanglongmin | — |
 | [D-20261125-1414-team-stopped-approval-recovery](designs/active/D-20261125-1414-team-stopped-approval-recovery/design.md) | D | 恢复阻塞持久化团队完成的审批邮箱 | MaxMadMax | — |
 | [D-20261126-1704-team-lifecycle-boundaries](designs/active/D-20261126-1704-team-lifecycle-boundaries/design.md) | D | 收敛通知关闭与审批恢复接管边界 | MaxMadMax | — |
 | [SDD-0011](designs/archive/SDD-0011-evolvable-team-workspace/design.md) | D | 可演进 Team 工作区 | @xiajing | — |
@@ -130,7 +132,7 @@ generated: true
 | [F_09_team-stream-logging](features/agent_teams/F_09_team-stream-logging.md) | F | Team Stream Logging | alan_cheng | 待核实 |
 | [F_100_harness-system-prompt-modes](features/agent_teams/F_100_harness-system-prompt-modes.md) | F | Codex / DSH 系统提示词保留与替换模式 | alan_cheng | 待核实 |
 | [F_100_swarmflow-verify-fork-progress-events](features/agent_teams/F_100_swarmflow-verify-fork-progress-events.md) | F | Swarmflow verify/fork 结构化进度事件（VERIFY_STARTED/COMPLETED + fork 父标识） | hwxiajing | 待核实 |
-| [F_100_team-extension-wiring](features/agent_teams/F_100_team-extension-wiring.md) | F | Team 扩展机制接入（契约层 + 成员侧接线） | zhanglongmin | 无独立 D：本仓未维护独立设计文档；方案与取舍记录在本文档正文中（含历次设计缩减） |
+| [F_100_team-extension-wiring](features/agent_teams/F_100_team-extension-wiring.md) | F | Team 扩展机制接入（契约层 + 成员侧接线） | zhanglongmin | [D-20261125-1951-team-extension-mechanism](designs/archive/D-20261125-1951-team-extension-mechanism/design.md) |
 | [F_101_portable-skills-for-external-harnesses](features/agent_teams/F_101_portable-skills-for-external-harnesses.md) | F | 三方 Harness 的 Portable Skills | alan_cheng | 待核实 |
 | [F_109_send-message-recipient-parameter-split](features/agent_teams/F_109_send-message-recipient-parameter-split.md) | F | `send_message` 收件参数分离 | alan_cheng | 待核实 |
 | [F_10_temporary-leader-clean-team-stream-end](features/agent_teams/F_10_temporary-leader-clean-team-stream-end.md) | F | 临时团队 leader clean_team 后确定性结束自身 stream | alan_cheng | 待核实 |
@@ -182,7 +184,10 @@ generated: true
 | [F_20261117_1752_host-managed-group-member](features/F_20261117_1752_host-managed-group-member.md) | F | 宿主管理群成员角色 | weichenhao | jiuwenclaw/D-20261116-1201-colleague-swarmchat-membership（非本仓或待定位） |
 | [F_20261121_0906_group-member-notification](features/F_20261121_0906_group-member-notification.md) | F | 群聊成员通知入口实施记录 | weichenhao | [D-20261121-0832-group-member-notification](designs/proposals/D-20261121-0832-group-member-notification/design.md) |
 | [F_20261123_1059_external-member-execution-environment](features/F_20261123_1059_external-member-execution-environment.md) | F | 三方 harness 成员的执行环境注入 | alan_cheng | 无独立 D：无独立 D；把 F_20261104_1720 的成员执行环境扩展到三方 harness 成员，沿用既有 BuildContext 扩展点与 HarnessContext.env 协议字段。 |
+| [F_20261125_1727_team-build-reliability-event](features/F_20261125_1727_team-build-reliability-event.md) | F | Team 可靠性检测器构建事件 | zhanglongmin | [D-20261125-1052-team-reliability-harness-events](designs/archive/D-20261125-1052-team-reliability-harness-events/design.md) |
+| [F_20261125_1927_team-create-harness-event](features/F_20261125_1927_team-create-harness-event.md) | F | Team 成员 Harness 创建事件 | zhanglongmin | [D-20261125-1052-team-reliability-harness-events](designs/archive/D-20261125-1052-team-reliability-harness-events/design.md) |
 | [F_20261203_2023_external-leader-native-fork](features/F_20261203_2023_external-leader-native-fork.md) | F | 外部 Leader 下从原生队友 fork | alan_cheng | [D-20261110-1839-leader-external-harness](designs/active/D-20261110-1839-leader-external-harness/design.md) |
+| [F_20261205_1806_spawn-cli-agent-enum](features/F_20261205_1806_spawn-cli-agent-enum.md) | F | spawn_teammate 与内联成员的 cli_agent 枚举 | zhanglongmin | 无独立 D：设计在本特性对话内定稿（enum vs 动态描述行 vs STRINGS 插值的取舍见拒绝方案），动机源于 F_20261125_1927 的插件供给场景，无独立设计文档。 |
 | [F_20_human-agent-mailbox-unread-flip](features/agent_teams/F_20_human-agent-mailbox-unread-flip.md) | F | Human-Agent Mailbox: Flip Auto-Read Off | alan_cheng | 待核实 |
 | [F_21_external-agent-access](features/agent_teams/F_21_external-agent-access.md) | F | External Agent Access: skill+cli / mcp Wrappers | alan_cheng | 待核实 |
 | [F_21_team-completion-auto-pause](features/agent_teams/F_21_team-completion-auto-pause.md) | F | Team Completion Auto-Pause | alan_cheng | 待核实 |
@@ -310,6 +315,7 @@ generated: true
 | [B_20261203_2125_external-leader-reply-never-committed](bugfix/agent_teams/B_20261203_2125_external-leader-reply-never-committed.md) | B | 外部 Leader 的回复没有收尾 answer，宿主不提交最后一段回复 | alan_cheng | 无独立 D：补齐外部 Leader 与原生 Leader 相同的回合收尾输出，协议不变，无需独立设计。 |
 | [B_20261204_0954_verification-off-leader-still-told-about-reviewers](bugfix/agent_teams/B_20261204_0954_verification-off-leader-still-told-about-reviewers.md) | B | 任务验证关闭后，Leader 与成员的准则和工具描述仍大段讲验证者 | alan_cheng | 无独立 D：沿用既有 capability 槽门控（编辑规则 2：能力关掉时文案跟着消失、gate 与工具同源），新增一个 gate 信号，无需独立设计。 |
 | [B_20261204_1057_external-leader-runs-incompatible-pool-model](bugfix/agent_teams/B_20261204_1057_external-leader-runs-incompatible-pool-model.md) | B | 三方 harness Leader 拿到协议不兼容的池模型，CLI 报模型不存在 | alan_cheng | 无独立 D：把成员侧既有的 CLI 协议过滤补到 Leader 的模型解析上，模型分配契约不变，无需独立设计。 |
+| [B_20261207_1449_reliability-deferred-build-defects](bugfix/agent_teams/B_20261207_1449_reliability-deferred-build-defects.md) | B | 可靠性延迟构建的发布目标 / 绑定时序 / 配置透传 / 输出校验 / 快照隔离 / 失败中止缺陷 | zhanglongmin | [D-20261125-1052-team-reliability-harness-events](designs/archive/D-20261125-1052-team-reliability-harness-events/design.md) |
 | [S_01_public-api-and-spec-flow](specs/agent_teams/S_01_public-api-and-spec-flow.md) | S | S_01 公开 API 表面与 Spec 流 | alan_cheng | — |
 | [S_02_team-agent-architecture](specs/agent_teams/S_02_team-agent-architecture.md) | S | TeamAgent 架构规约 | alan_cheng | — |
 | [S_03_coordination-protocol](specs/agent_teams/S_03_coordination-protocol.md) | S | Coordination Protocol | alan_cheng | — |
@@ -341,6 +347,14 @@ generated: true
 | [S_27_external-harness-member-runtime](specs/agent_teams/S_27_external-harness-member-runtime.md) | S | S_27 External Harness Member Runtime | alan_cheng | — |
 | [S_28_group-conversation-and-delegation](specs/agent_teams/S_28_group-conversation-and-delegation.md) | S | S_28 群聊输入与文件归档 | openJiuwen-bot | — |
 | [S_29_team-organization](specs/agent_teams/S_29_team-organization.md) | S | Team Organization | ZezeChang | — |
+
+<a id="module-agent_teams-extensions"></a>
+
+## agent_teams/extensions
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [D-20261125-1951-team-extension-mechanism](designs/archive/D-20261125-1951-team-extension-mechanism/design.md) | D | Team 扩展机制设计（事件 + Ops + 成员接入） | zhanglongmin | — |
 
 <a id="module-agent_teams-group_chat"></a>
 
@@ -500,6 +514,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261203_1653_empty-text-provider-boundary](bugfix/core_runtime/B_20261203_1653_empty-text-provider-boundary.md) | B | 模型请求空文本过滤与工具空结果语义保护 | zmingh | 无独立 D：修复已有消息内容与工具结果契约，无独立设计。 |
+
 <a id="module-core-foundation-tool-mcp"></a>
 
 ## core/foundation/tool/mcp
@@ -864,14 +879,6 @@ generated: true
 |---|---|---|---|---|
 | [B_20261202_1123_symphony-first-graph-binding](bugfix/openjiuwen/symphony/B_20261202_1123_symphony-first-graph-binding.md) | B | 首次技能图谱构建前的目录绑定 | lin-xiaoyu | 无独立 D：修复首次绑定前读取图谱快照的文件副作用，并兼容旧版本留下的目录。 |
 
-<a id="module-symphony"></a>
-
-## symphony
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [B_20261202_1123_symphony-first-graph-binding](bugfix/openjiuwen/symphony/B_20261202_1123_symphony-first-graph-binding.md) | B | 首次技能图谱构建前的目录绑定 | lin-xiaoyu | 无独立 D：修复首次绑定前读取图谱快照的文件副作用，并兼容旧版本留下的目录。 |
-
 <a id="module-symphony-shared-fingerprint"></a>
 
 ## symphony/shared/fingerprint
@@ -900,6 +907,3 @@ generated: true
 | [legacy-documents](designs/legacy-documents.md) | D | 旧格式设计资料 | 待确认 | — |
 | [migration-20261026](designs/migration-20261026.md) | D | 设计文档迁移与跨仓引用 | 待确认 | — |
 | [swarmchat_design](designs/archive/SSD-0012-swarmchat-design/swarmchat_design.md) | D | 群聊设计 | 待确认 | — |
-| [source-14](history/develop-sync-57ee93807/source-14.md) | reference | upstream 原稿：README.zh.md | henry hu | — |
-| [source-29](history/develop-sync-57ee93807/source-29.md) | reference | local-worktree 原稿：README.zh.md | henry hu | — |
-| [source-c9-document-governance-boundaries](history/document-governance/source-c9-document-governance-boundaries.md) | reference | C9 文档资产治理与技能维护边界来源记录 | henry hu | — |

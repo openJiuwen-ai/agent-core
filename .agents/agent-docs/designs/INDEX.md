@@ -17,6 +17,7 @@ generated: true
 | [agent_evolving](#module-agent_evolving) |
 | [agent_evolving/trajectory](#module-agent_evolving-trajectory) |
 | [agent_teams](#module-agent_teams) |
+| [agent_teams/extensions](#module-agent_teams-extensions) |
 | [agent_teams/workflow](#module-agent_teams-workflow) |
 | [core/foundation/llm](#module-core-foundation-llm) |
 | [extensions/observability](#module-extensions-observability) |
@@ -75,6 +76,10 @@ generated: true
 | [SDD-0011](archive/SDD-0011-evolvable-team-workspace/design.md) | 可演进 Team 工作区 | shipped | @xiajing | core | 2026-08-20 |
 | [SDD-0016](archive/SDD-0016-third-party-agent-reliability/design.md) | 三方 Agent 可靠性设计 | shipped | @zhanglongmin | core | 2026-08-31 |
 | [SDD-0018](archive/SDD-0018-swarmflow-team-runtime-binding/design.md) | Swarmflow 启停与 Team 生命周期联动（小飞机控灯 / 恢复裁决 / 冷启动续跑） | shipped | @chenchunzhou | core | 2026-09-18 |
+
+<a id="module-agent_teams-extensions"></a>
+
+## agent_teams/extensions
 
 <a id="module-agent_teams-workflow"></a>
 

@@ -107,18 +107,24 @@ def build_reliability_components(
     team_name: str,
     sender_id: str,
     is_leader: bool = False,
+    detectors: "list[Detector] | None" = None,
 ) -> ReliabilityComponents:
     """Assemble the stateful reliability core (detectors + reporter + remediator).
 
     The leader gets a ``LocalAnomalyReporter`` — its own anomalies route
     in-process, bypassing the messager self-filter — while other roles get an
     ``EventAnomalyReporter`` that publishes across processes to the leader.
+
+    Args:
+        detectors: Pre-built detector instances (e.g. from the extension
+            build chain). None keeps the configured default set — callers
+            without the extension chain see no change.
     """
     policy = build_remediation_policy(config)
-    detectors = build_member_detectors(config.detectors)
+    built_detectors = detectors if detectors is not None else build_member_detectors(config.detectors)
     local_reporter = LocalAnomalyReporter() if is_leader else None
     reporter = local_reporter or EventAnomalyReporter(messager=messager, team_name=team_name, sender_id=sender_id)
-    monitor = ReliabilityMonitor(detectors, reporter, policy)
+    monitor = ReliabilityMonitor(built_detectors, reporter, policy)
     auto = LocalAutoRemediator(
         policy,
         intensity=config.restart_intensity.intensity,

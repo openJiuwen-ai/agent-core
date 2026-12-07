@@ -679,7 +679,8 @@ class SpawnTeammateTool(_SpawnToolBase):
     - context inheritance (``fork`` / ``fork_source`` / ``fork_mode``):
       ``fork_enabled`` (``TeamAgentSpec.enable_fork``);
     - running on an external CLI (``cli_agent`` / ``external_cli``):
-      ``team.external_cli_kinds()`` is non-empty;
+      ``team.external_cli_kinds()`` is non-empty — the ``cli_agent`` enum
+      lists the declared kinds, so the leader sees the legal values;
     - the CLI's built-in models (``external_cli.builtin_model`` / ``effort``):
       ``team.builtin_models_enabled()``.
 
@@ -794,7 +795,11 @@ class SpawnTeammateTool(_SpawnToolBase):
             properties["goal"] = {"type": "boolean", "description": t("spawn_teammate", "goal")}
         if external_cli_enabled:
             properties.update({
-                "cli_agent": {"type": "string", "description": t("spawn_teammate", "cli_agent")},
+                "cli_agent": {
+                    "type": "string",
+                    "enum": sorted(team.external_cli_kinds()),
+                    "description": t("spawn_teammate", "cli_agent"),
+                },
                 "external_cli": {
                     "type": "object",
                     "description": t("spawn_teammate", "external_cli"),
