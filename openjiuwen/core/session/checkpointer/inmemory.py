@@ -9,7 +9,7 @@ from openjiuwen.core.common.logging import session_logger, LogEventType
 from openjiuwen.core.graph.store import (
     Serializer,
     Store,
-    create_serializer,
+    create_checkpoint_serializer,
 )
 from openjiuwen.core.session.checkpointer import Checkpointer
 from openjiuwen.core.session.checkpointer.base import Storage
@@ -405,7 +405,7 @@ class BaseSingleStateStorage(Storage, ABC):
             str,
             tuple[str, bytes],
         ] = {}
-        self.serde: Serializer = create_serializer("pickle")
+        self.serde: Serializer = create_checkpoint_serializer()
 
     @abstractmethod
     def _get_entity_id(self, session: BaseSession) -> str:
@@ -454,7 +454,7 @@ class AgentStorage(BaseSingleStateStorage):
 
 class WorkflowStorage(Storage):
     def __init__(self):
-        self.serde: Serializer = create_serializer("pickle")
+        self.serde: Serializer = create_checkpoint_serializer()
         self.state_blobs: dict[
             str,
             tuple[str, bytes],

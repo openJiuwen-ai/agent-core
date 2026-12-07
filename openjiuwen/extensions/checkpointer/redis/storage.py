@@ -12,7 +12,7 @@ from typing import (
 from openjiuwen.core.common.constants.constant import INTERACTIVE_INPUT
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.graph.store import (
-    create_serializer,
+    create_checkpoint_serializer,
     GraphState,
     Serializer,
     Store,
@@ -54,7 +54,7 @@ class BaseRedisStorage(Storage, ABC):
             ttl (Optional[dict[str, Any]]): Optional TTL configuration for stored data.
         """
         self._redis_store = redis_store
-        self._serde: Serializer = create_serializer("pickle")
+        self._serde: Serializer = create_checkpoint_serializer()
         self._ttl_seconds = None
         self._refresh_on_read = False
         if ttl and _DEFAULT_TTL in ttl:
@@ -476,7 +476,7 @@ class GraphStore(Store):
             ttl (Optional[Dict[str, Any]]): Optional TTL configuration for stored data.
         """
         self._redis_store = redis_store
-        self._serde: Serializer = create_serializer("pickle")
+        self._serde: Serializer = create_checkpoint_serializer()
         self._ttl_seconds = None
         self._refresh_on_read = False
         if ttl and _DEFAULT_TTL in ttl:

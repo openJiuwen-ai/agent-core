@@ -34,7 +34,7 @@ from openjiuwen.core.foundation.store import (
 from openjiuwen.core.foundation.store.kv import ShelveStore
 from openjiuwen.core.graph.pregel import TASK_STATUS_INTERRUPT
 from openjiuwen.core.graph.store import (
-    create_serializer,
+    create_checkpoint_serializer,
     GraphState,
     Serializer,
     Store,
@@ -77,7 +77,9 @@ class BaseStorage(Storage, ABC):
             ttl (Optional[dict[str, Any]]): Optional TTL configuration.
         """
         self._kv_store = kv_store
-        self._serde: Serializer = create_serializer("pickle")
+        # 统一序列化器入口：OPENJIWEN_CHECKPOINT_SERIALIZER（默认 json），
+        # 见 openjiuwen.core.graph.store.serde.create_checkpoint_serializer。
+        self._serde: Serializer = create_checkpoint_serializer()
 
     def _serialize_state(self, state: Any) -> Optional[Tuple[str, bytes]]:
         """Serialize state and return (dump_type, blob) tuple."""
@@ -579,7 +581,7 @@ class GraphStore(Store):
             kv_store (BaseKVStore): The BaseKVStore instance for all storage operations.
         """
         self._kv_store = kv_store
-        self._serde: Serializer = create_serializer("pickle")
+        self._serde: Serializer = create_checkpoint_serializer()
 
     def _serialize_graph_state(self, graph_state: GraphState) -> Optional[Tuple[str, bytes]]:
         """Serialize graph state and return (dump_type, blob) tuple."""

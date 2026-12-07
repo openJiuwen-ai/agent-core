@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from openjiuwen.core.foundation.llm.schema.message import UserMessage
 from openjiuwen.core.foundation.store import DbBasedKVStore
-from openjiuwen.core.graph.store import create_serializer
+from openjiuwen.core.graph.store import create_checkpoint_serializer
 from openjiuwen.core.session.checkpointer.step_storage import (
     SESSION_NAMESPACE_AGENT_STEP,
     AgentStepStorage,
@@ -18,7 +18,7 @@ from openjiuwen.core.session.config.base import Config
 from openjiuwen.core.session.internal.agent import AgentSession
 from tests.unit_tests.core.session.checkpointer.test_persistence_storage import MockKVStore
 
-_SERDE = create_serializer("pickle")
+_SERDE = create_checkpoint_serializer()
 
 
 def make_session(sid: str, aid: str) -> AgentSession:
@@ -53,7 +53,7 @@ def keys(kv: MockKVStore, sid: str = "s1", aid: str = "agent-1") -> list[str]:
 
 
 def load(kv: MockKVStore, key: str):
-    return _SERDE.loads_typed(("pickle", kv._store[key]))
+    return _SERDE.loads_typed((_SERDE.dump_type, kv._store[key]))
 
 
 class _FlakyKVStore(MockKVStore):

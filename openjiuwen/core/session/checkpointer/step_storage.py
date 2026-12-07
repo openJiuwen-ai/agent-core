@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from openjiuwen.core.common.logging import LogEventType, session_logger
-from openjiuwen.core.graph.store import create_serializer
+from openjiuwen.core.graph.store import create_checkpoint_serializer
 from openjiuwen.core.session.checkpointer.base import build_key_with_namespace, safe_agent_id
 from openjiuwen.core.session.checkpointer.step_delta import (
     StepKind,
@@ -70,7 +70,9 @@ class AgentStepStorage:
 
     def __init__(self, kv_store):
         self._kv_store = kv_store
-        self._serde = create_serializer("pickle")
+        # 统一序列化器入口：OPENJIWEN_CHECKPOINT_SERIALIZER（默认 json），
+        # 见 openjiuwen.core.graph.store.serde.create_checkpoint_serializer。
+        self._serde = create_checkpoint_serializer()
         self._tracks: dict[tuple[str, str], _StepTrack] = {}
 
     # --- public API ---
@@ -377,4 +379,6 @@ class AgentStepStorage:
         return blob
 
     def _deserialize(self, blob: Any) -> StepRecord:
-        return self._serde.loads_typed(("pickle", blob))
+        # dump_type 与写入端一致：序列化器统一由
+        # OPENJIWEN_CHECKPOINT_SERIALIZER 选择，读写两端同源。
+        return self._serde.loads_typed((self._serde.dump_type, blob))
