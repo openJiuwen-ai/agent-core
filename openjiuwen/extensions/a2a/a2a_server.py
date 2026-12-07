@@ -51,6 +51,10 @@ def _normalize_jsonrpc_interface_url(interface_url: str | None) -> str | None:
     return urlunparse((parts.scheme, parts.netloc, norm_path, parts.params, parts.query, parts.fragment))
 
 
+def _is_loopback_host(host: str | None) -> bool:
+    return bool(host) and (host in ("localhost", "::1") or host.startswith("127."))
+
+
 class A2AServer:
     """Minimal A2A server wrapper for openjiuwen.
 
@@ -190,6 +194,16 @@ class A2AServer:
         port: int = 8000,
         log_level: str = "warning",
     ) -> None:
+        # CWE-306 fail closed：非回环监听（0.0.0.0/::/公网地址）且未配置认证
+        # token 时拒绝启动，避免服务匿名暴露（与 A2AServerAdapter 的启动校验
+        # 呼应，覆盖直接构造 A2AServer 并 start 的调用方）。
+        if not _is_loopback_host(host) and self._auth_token is None:
+            raise ValueError(
+                f"A2A server host {host!r} is not a loopback address and no auth "
+                "token is configured; refusing to start (fail closed). Either "
+                "configure `auth_token` to enforce Bearer / X-API-Key auth, or "
+                "bind to a loopback address (127.0.0.1 / localhost / ::1)"
+            )
         app = self.build_app()
         self._uvicorn_server = uvicorn.Server(
             uvicorn.Config(

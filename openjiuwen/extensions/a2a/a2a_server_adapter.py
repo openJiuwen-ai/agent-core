@@ -74,6 +74,21 @@ class A2AServerAdapter:
         self._serve_host, self._serve_port = self._resolve_bind_address(
             resolved_interface_url, bind_host
         )
+        # CWE-306 fail closed：解析出的监听地址为非回环（如 0.0.0.0/::/公网地址）
+        # 且未配置认证 token 时拒绝启动，避免服务匿名暴露到非回环网络。
+        # 默认（未显式配置 bind_host）解析结果恒为回环地址，行为保持不变。
+        if (
+            self._serve_host is not None
+            and not self._is_loopback_host(self._serve_host)
+            and not (auth_token or "").strip()
+        ):
+            raise ValueError(
+                f"A2A bind host {self._serve_host!r} is not a loopback address and no "
+                "auth token is configured; refusing to start (fail closed). Either "
+                "configure `a2a_auth_token` (RunnerConfig) / auth_token to enforce "
+                "Bearer / X-API-Key auth, or bind to a loopback address "
+                "(127.0.0.1 / localhost / ::1)"
+            )
 
     def start(self) -> None:
         """Launch the A2A server adapter and, when configured, its runtime thread."""
