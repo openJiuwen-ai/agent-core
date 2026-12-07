@@ -636,8 +636,24 @@ def test_approval_answers_read_typed_words_and_edits() -> None:
     assert respond({"approved": 1}).decision is ToolApprovalDecision.DENY
     remembered = respond({"approved": True, "auto_confirm": "true"})
     assert remembered.decision is ToolApprovalDecision.ALLOW_FOR_SESSION
+    # Omitted persist_allow keeps the legacy permanent-allow default.
+    assert remembered.provider_data.get("persist_allow") is True
     not_remembered = respond({"approved": True, "auto_confirm": "false"})
     assert not_remembered.decision is ToolApprovalDecision.ALLOW
+    assert "persist_allow" not in not_remembered.provider_data
+    # Form-string persist_allow=false must stay session-only, not permanent.
+    session_only = respond({"approved": True, "auto_confirm": "true", "persist_allow": "false"})
+    assert session_only.decision is ToolApprovalDecision.ALLOW_FOR_SESSION
+    assert "persist_allow" not in session_only.provider_data
+    session_only_no = respond({"approved": True, "auto_confirm": True, "persist_allow": "no"})
+    assert session_only_no.decision is ToolApprovalDecision.ALLOW_FOR_SESSION
+    assert "persist_allow" not in session_only_no.provider_data
+    session_only_bool = respond({"approved": True, "auto_confirm": True, "persist_allow": False})
+    assert session_only_bool.decision is ToolApprovalDecision.ALLOW_FOR_SESSION
+    assert "persist_allow" not in session_only_bool.provider_data
+    permanent = respond({"approved": True, "auto_confirm": True, "persist_allow": "true"})
+    assert permanent.decision is ToolApprovalDecision.ALLOW_FOR_SESSION
+    assert permanent.provider_data.get("persist_allow") is True
 
 
 @pytest.mark.asyncio

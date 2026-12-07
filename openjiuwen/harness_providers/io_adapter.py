@@ -692,8 +692,10 @@ def _response_for(request: HarnessInteractionRequest, value: Any) -> HarnessInte
             else:
                 approved = "updated_arguments" in answer
             remember = _flag_is_true(answer.get("auto_confirm"))
-            if remember and answer.get("persist_allow") is not False:
-                # auto_confirm without persist_allow=False allows permanently; the native harness honours it.
+            persist_allow = answer.get("persist_allow")
+            # Omitted persist_allow still means permanent; explicit form strings
+            # like "false"/"no" must not be treated as permanent allow.
+            if remember and (persist_allow is None or _flag_is_true(persist_allow)):
                 provider_data["persist_allow"] = True
         if not approved:
             decision = ToolApprovalDecision.DENY
@@ -720,10 +722,10 @@ def _response_for(request: HarnessInteractionRequest, value: Any) -> HarnessInte
 def _flag_is_true(value: Any) -> bool:
     """True only for boolean ``True`` or an approval word (``yes``, ``true``, …).
 
-    A dict answer may carry ``approved`` / ``auto_confirm`` as form strings
-    (``"false"``, ``"no"``). ``bool("false")`` is True, so those must be
-    parsed with the same word list as a bare-text answer; any other type
-    is a denial.
+    A dict answer may carry ``approved`` / ``auto_confirm`` /
+    ``persist_allow`` as form strings (``"false"``, ``"no"``).
+    ``bool("false")`` is True, so those must be parsed with the same word
+    list as a bare-text answer; any other type is a denial.
     """
     if value is True:
         return True
