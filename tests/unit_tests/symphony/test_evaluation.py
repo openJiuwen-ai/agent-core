@@ -465,6 +465,28 @@ async def test_window_aggregates_success_and_separate_latency_observations() -> 
 
 
 @pytest.mark.asyncio
+async def test_single_sample_latency_window_uses_nested_statistics() -> None:
+    result = await EvaluationSuite.default().evaluate(
+        fingerprint(),
+        (case(latency=Latency(ttft=50)),),
+        metric_ids=("latency",),
+    )
+    metric = metric_map(result)["latency"]
+
+    assert metric.status == MetricStatus.OBSERVED
+    assert metric.score is None
+    assert metric.details["window_result_count"] == 1
+    assert metric.details["ttft"] == {
+        "avg_ms": 50.0,
+        "p50_ms": 50.0,
+        "p95_ms": 50.0,
+        "max_ms": 50.0,
+        "count": 1,
+    }
+    assert not {"ttft_ms", "e2e_ms", "e2e"} & metric.details.keys()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     (
         "evaluator_type",

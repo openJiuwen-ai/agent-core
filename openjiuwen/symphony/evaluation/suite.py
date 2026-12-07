@@ -577,11 +577,28 @@ class EvaluationSuite:
             "error_count": sum(result.status == MetricStatus.ERROR for result in results),
             "observed_count": sum(result.status == MetricStatus.OBSERVED for result in results),
         }
+        latency_details = {}
+        if metric_id == "latency":
+            for latency_type in ("ttft", "e2e"):
+                samples = []
+                for result in results:
+                    latency_value = result.details.get(f"{latency_type}_ms")
+                    if isinstance(latency_value, (int, float)) and not isinstance(latency_value, bool):
+                        samples.append(float(latency_value))
+                if samples:
+                    statistics = latency_statistics(samples)
+                    statistics.pop("samples_ms", None)
+                    latency_details[latency_type] = statistics
         if len(results) == 1:
             details: dict[str, Any] = dict(template.details)
+            if metric_id == "latency":
+                details.pop("ttft_ms", None)
+                details.pop("e2e_ms", None)
             details.update(counts)
+            details.update(latency_details)
             return template.model_copy(update={"details": details})
         details = counts
+        details.update(latency_details)
         case_references = sorted(
             {
                 str(result.details["case_reference"])
@@ -600,19 +617,6 @@ class EvaluationSuite:
             details["case_references"] = case_references
         if not_applicable_codes:
             details["not_applicable_codes"] = not_applicable_codes
-        if metric_id == "latency":
-            for latency_type in ("ttft", "e2e"):
-                samples = []
-                for result in results:
-                    latency_value = result.details.get(f"{latency_type}_ms")
-                    if not isinstance(latency_value, (int, float)):
-                        continue
-                    if isinstance(latency_value, bool):
-                        continue
-                    samples.append(float(latency_value))
-                if samples:
-                    details[latency_type] = latency_statistics(samples)
-                    details[latency_type].pop("samples_ms", None)
         scored = [result for result in results if result.score is not None]
         evidence = self._deduplicate(item for result in results for item in result.evidence)
         failures = self._deduplicate(item for result in results for item in result.failures)
