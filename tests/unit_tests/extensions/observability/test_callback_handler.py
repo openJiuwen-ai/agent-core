@@ -74,6 +74,7 @@ from openjiuwen.extensions.observability.semconv import (
     OJ_SESSION_ID,
     OJ_SPAN_FORCED_CLOSE,
     OJ_STREAM_KIND,
+    OJ_TOOL_DYNAMIC_DEFINITIONS,
     OJ_TRACE_COMPLETE,
     OJ_TRACE_FORCED_CLOSE,
     OJ_TRACE_ROOT,
@@ -1243,6 +1244,94 @@ async def test_tool_definitions_model_dump_before_string_fallback() -> None:
         },
         dict_tool,
     ]
+
+
+@pytest.mark.asyncio
+async def test_dynamic_tool_definitions_recorded_when_reported() -> None:
+    """_dynamic_tool_names（助手主链路上报的注册面差集）必须去重排序后
+    落成 openjiuwen.tool.dynamic_definitions。"""
+    exporter = InMemorySpanExporter()
+    runtime = ObservabilityRuntime()
+    runtime.initialize(
+        ObservabilityConfig(
+            enabled=True,
+            service_name="dynamic-tool-definitions-contract-test",
+            sample_rate=1.0,
+            backend="otlp",
+        ),
+        span_exporter_override=exporter,
+    )
+    framework = Runner.callback_framework
+    root = runtime.get_tracer("dynamic-tool-definitions-contract-test").start_span("agent.root")
+    set_root_span(root, session_id="dynamic-tool-definitions-session")
+    try:
+        await framework.trigger(
+            LLMCallEvents.LLM_INVOKE_INPUT,
+            messages=[{"role": "user", "content": "pick a team"}],
+            model="fake",
+            tools=[],
+            _dynamic_tool_names=[
+                "request_team_recommendation",
+                "request_team_recommendation",
+                "browser_navigate",
+            ],
+        )
+        await framework.trigger(
+            LLMCallEvents.LLM_INVOKE_OUTPUT,
+            result=AssistantMessage(content="done", finish_reason="stop"),
+        )
+    finally:
+        if root.is_recording():
+            root.end()
+        clear_root_span(session_id="dynamic-tool-definitions-session", expected_span=root)
+        runtime.shutdown()
+        reset_state()
+
+    span = next(span for span in exporter.get_finished_spans() if span.name == "llm.call")
+    assert json.loads(span.attributes[OJ_TOOL_DYNAMIC_DEFINITIONS]) == [
+        "browser_navigate",
+        "request_team_recommendation",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_dynamic_tool_definitions_absent_when_not_reported() -> None:
+    """压缩等旁路调用不带 _dynamic_tool_names：属性必须缺失（未上报），
+    而不是误写空数组（会被读成「注册面为空」）。"""
+    exporter = InMemorySpanExporter()
+    runtime = ObservabilityRuntime()
+    runtime.initialize(
+        ObservabilityConfig(
+            enabled=True,
+            service_name="dynamic-tool-definitions-absent-test",
+            sample_rate=1.0,
+            backend="otlp",
+        ),
+        span_exporter_override=exporter,
+    )
+    framework = Runner.callback_framework
+    root = runtime.get_tracer("dynamic-tool-definitions-absent-test").start_span("agent.root")
+    set_root_span(root, session_id="dynamic-tool-definitions-absent-session")
+    try:
+        await framework.trigger(
+            LLMCallEvents.LLM_INVOKE_INPUT,
+            messages=[{"role": "user", "content": "hi"}],
+            model="fake",
+            tools=[],
+        )
+        await framework.trigger(
+            LLMCallEvents.LLM_INVOKE_OUTPUT,
+            result=AssistantMessage(content="done", finish_reason="stop"),
+        )
+    finally:
+        if root.is_recording():
+            root.end()
+        clear_root_span(session_id="dynamic-tool-definitions-absent-session", expected_span=root)
+        runtime.shutdown()
+        reset_state()
+
+    span = next(span for span in exporter.get_finished_spans() if span.name == "llm.call")
+    assert OJ_TOOL_DYNAMIC_DEFINITIONS not in span.attributes
 
 
 @pytest.mark.asyncio

@@ -641,6 +641,7 @@ class BaseModelClient(ABC):
             "output_parser",
             "request_purpose",
             "context_operation_id",
+            "_dynamic_tool_names",
         }
 
         # Get all fields from model_config (including extra fields)

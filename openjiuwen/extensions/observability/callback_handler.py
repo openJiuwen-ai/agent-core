@@ -129,6 +129,7 @@ from openjiuwen.extensions.observability.semconv import (
     OJ_TRACE_SCHEMA_VERSION,
     OJ_TRAJECTORY_RECORD_KIND,
     OJ_TOOL_AUTHORITATIVE,
+    OJ_TOOL_DYNAMIC_DEFINITIONS,
     OJ_TOOL_RESOURCE_ID,
     OJ_TOOL_TYPE,
     OJ_TRACE_ROOT,
@@ -1069,6 +1070,23 @@ class OtelCallbackHandler:
             # 即使本次调用未携带工具，也显式写入空数组，
             # 便于下游区分「未采集」与「模型请求确实没有工具」。
             span.set_attribute(GEN_AI_TOOL_DEFINITIONS, "[]")
+
+        # 注册面里本轮可执行、但请求 ``tools`` 参数未声明的能力
+        # （提示词指引的 MCP 连接器工具、tools_search/invoke_tool 元工具流）。
+        # 只有助手主链路会随 kwargs 携带 _dynamic_tool_names；属性缺失表示
+        # 「未上报」（如压缩链路调用），而不是「注册面为空」。
+        dynamic_tools = kwargs.get("_dynamic_tool_names")
+        if dynamic_tools is not None:
+            try:
+                span.set_attribute(
+                    OJ_TOOL_DYNAMIC_DEFINITIONS,
+                    json.dumps(
+                        sorted({str(name) for name in dynamic_tools}),
+                        ensure_ascii=False,
+                    ),
+                )
+            except Exception:
+                span.set_attribute(OJ_TOOL_DYNAMIC_DEFINITIONS, "[]")
 
         self._propagate_session_context(span, include_additive=True)
         subject_id = str(span.attributes.get(OJ_EXECUTION_SUBJECT_ID) or "")
