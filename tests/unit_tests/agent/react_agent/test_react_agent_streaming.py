@@ -419,6 +419,50 @@ class TestReActAgentStreaming(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frames[0].index, 0)
 
     @pytest.mark.asyncio
+    async def test_streaming_tool_calls_only_does_not_mark_visible_output_emitted(self):
+        """Pure tool_calls streams must keep MODEL_VISIBLE_OUTPUT_EMITTED_KEY False for retries."""
+        agent = _make_agent("agent_stream_tool_calls_only")
+        frames = []
+
+        class _CaptureSession(_FakeSession):
+            async def write_stream(self, frame):
+                frames.append(frame)
+
+        async def streaming_chunks(*args, **kwargs):
+            yield AssistantMessageChunk(
+                tool_calls=[
+                    ToolCall(id="call_1", type="function", name="write_file", arguments='{"path": ')
+                ],
+                finish_reason="null",
+            )
+            yield AssistantMessageChunk(
+                tool_calls=[
+                    ToolCall(id="call_1", type="function", name="", arguments='"a.txt"}')
+                ],
+                finish_reason="tool_calls",
+            )
+
+        ctx = AgentCallbackContext(
+            agent=agent,
+            session=_CaptureSession(),
+            context=_FakeContext(),
+            inputs=ModelCallInputs(messages=[], tools=[]),
+            extra={"_streaming": True},
+        )
+
+        with patch(
+            "openjiuwen.core.foundation.llm.model.Model.stream",
+            side_effect=streaming_chunks,
+        ):
+            result = await agent._railed_model_call(ctx)
+
+        self.assertEqual([f.type for f in frames], ["llm_output", "llm_output"])
+        self.assertEqual([f.index for f in frames], [0, 1])
+        self.assertEqual(result.tool_calls[0].name, "write_file")
+        self.assertEqual(result.tool_calls[0].arguments, '{"path": "a.txt"}')
+        self.assertFalse(ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY])
+
+    @pytest.mark.asyncio
     async def test_no_session_falls_back_to_invoke(self):
         """When _streaming is False (default), llm.invoke() is used instead of stream()."""
         mock_llm = MockLLMModel()

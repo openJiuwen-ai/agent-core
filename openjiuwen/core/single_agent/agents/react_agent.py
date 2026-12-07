@@ -2314,7 +2314,8 @@ class ReActAgent(BaseAgent):
                         tc.model_dump() for tc in chunk.tool_calls if tc.name or tc.arguments
                     ]
                     if tool_call_deltas:
-                        ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = True
+                        # Tool-call deltas are keyed by id and safe to retry; do not set
+                        # MODEL_VISIBLE_OUTPUT_EMITTED_KEY so transient retries still run.
                         await session.write_stream(
                             OutputSchema(
                                 type="llm_output",
