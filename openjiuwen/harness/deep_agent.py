@@ -127,6 +127,7 @@ from openjiuwen.harness.schema.stop_condition import (
     StopConditionEvaluator,
 )
 from openjiuwen.harness.security.factory import build_permission_interrupt_rail
+from openjiuwen.harness.security.permission_key import DEFAULT_KEY
 from openjiuwen.harness.subagent_type import (
     canonical_subagent_key,
     normalize_subagent_type,
@@ -1200,6 +1201,11 @@ class DeepAgent(BaseAgent):
                 model_name=model_name,
                 host=config.permission_host,
                 workspace_root=ws_root,
+                # 实例级 key：缺省时所有 DeepAgent 共享 manager 的 ``default``
+                # 槽，后构造的实例会整体替换仍在运行的实例的策略，且 default
+                # 槽不会随 uninit 清理（tool_security_rail._release_registration）。
+                # 段式风格与 permission_key.make_key 一致。
+                permission_key=f"{DEFAULT_KEY}/agent:{self._instance_id}",
             )
             if prail is not None:
                 self._pending_rails.append(prail)

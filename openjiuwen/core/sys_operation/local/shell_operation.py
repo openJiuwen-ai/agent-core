@@ -404,6 +404,27 @@ class ShellOperation(BaseShellOperation):
         creation = None
         process = None
         try:
+            from openjiuwen.core.sys_operation.local.process_launcher import get_process_launcher
+
+            launcher = get_process_launcher()
+            if launcher is not None and os.name == "nt":
+                async def spawn_before_resume(*_argv, **options):
+                    nonlocal creation, process
+                    if use_shell:
+                        spawn = asyncio.create_subprocess_shell(args, **options)
+                    else:
+                        spawn = asyncio.create_subprocess_exec(*args, **options)
+                    creation = asyncio.create_task(spawn)
+                    process = await asyncio.shield(creation)
+                    # The launcher owns the Job and resumes the suspended child.
+                    # Register it before returning control to the launcher.
+                    adopt_shell_process(ticket, process, None)
+                    return process
+
+                argv = ("cmd.exe", "/c", args) if use_shell else args
+                return await launcher(
+                    spawn_before_resume, *argv, cwd=str(cwd), env=env, stdin=stdin, stdout=stdout, stderr=stderr,
+                )
             owner = create_process_owner()
             subprocess_kw = owner.spawn_options() if owner is not None else {}
             if use_shell:

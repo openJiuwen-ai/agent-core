@@ -46,7 +46,7 @@ harness/
 ├── rails/                 # 行为约束层：三层基类 + 事件路由 + priority（见 rails/AGENTS.md，S_04）
 ├── resources/             # 扩展包：extension_loader / extension_resolver / template_card（展示卡片）（S_13）
 ├── schema/                # 数据模型：config / state / task / stop_condition / interaction（S_07）
-├── security/              # 工具权限引擎：tiered_policy / file_guard / shell_ast（S_08）
+├── security/              # 权限宿主契约层（models / host / factory / permission_checks / approval_rules / skill_authorization）；判定引擎在 agent_shield（openjiuwen-security 包）（S_08）
 ├── skills/                # skill 库状态（library_state）（S_16）
 ├── subagent_runtime/      # 子代理运行时：registry / instance / control / persistence（S_10）
 ├── subagents/             # 内置子代理：browser / code / cua / explore / mobile_gui / plan / research / verification（S_18）
@@ -68,7 +68,7 @@ harness/
 | 工具契约 | `tools/`（注册 / 描述 / lifecycle） | `S_05` |
 | 提示词与 i18n | `prompts/` | `S_06` |
 | 数据模型 | `schema/`（state / loop_event / task） | `S_07` |
-| 安全引擎 | `security/` + `rails/security/` | `S_08` |
+| 安全引擎 | `agent_shield`（openjiuwen-security 包）+ `security/`（宿主契约层）+ `rails/security/` | `S_08` |
 | 工作空间 | `workspace/` | `S_09` |
 | 子代理运行时 | `subagent_runtime/` | `S_10` |
 | 目标与评估 | `goal/` | `S_11` |
@@ -95,8 +95,11 @@ harness/
    详规在 `rails/AGENTS.md`，由
    `tests/unit_tests/harness/test_deep_agent_rail_event_routing.py` 强制。
 
-3. **工具必须过权限引擎**：工具描述 / 注册归 `tools/`，执行安全归 `security/`（tiered policy、
-   file_guard、shell AST 校验）。`PermissionInterruptRail` 拦截全量工具、`BaseSecurityRail` 多事件
+3. **工具必须过权限引擎**：工具描述 / 注册归 `tools/`；权限判定引擎在 `agent_shield`
+   （`openjiuwen-security` 包：tiered policy、file_guard、shell AST 校验、meta-tool 展开），
+   `security/` 只保留宿主契约层（`models` / `host` / `factory` / `permission_checks` /
+   `approval_rules` / `skill_authorization`，经 `agent_shield.tool_permission` 消费引擎）。
+   `PermissionInterruptRail` 拦截全量工具、`BaseSecurityRail` 多事件
    安全检查。安全 rail 忘了声明 `supported_events` 的子类一个回调都不会注册——这是坑不是特性。
 
 4. **扩展走 Manifest 声明式装配**：`@harness_element` 注册的元素（rail / tool / prompt section /
