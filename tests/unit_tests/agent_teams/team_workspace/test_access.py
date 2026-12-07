@@ -24,10 +24,13 @@ def workspace(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(os.name not in {"posix", "nt"}, reason="requires native directory links")
-def test_same_workspace_in_file_and_shell_tools(workspace):
-    real, _ = workspace
+@pytest.mark.parametrize("parent_name", ["links", "用户 Temp"])
+def test_same_workspace_in_file_and_shell_tools(workspace, monkeypatch, parent_name):
+    real, root = workspace
+    alias_root = root.with_name(parent_name)
+    monkeypatch.setattr(access, "_alias_root", lambda: alias_root)
     short = Path(access.team_workspace_access_path(str(real)))
-    assert short != real
+    assert short.parent == alias_root
     assert short == Path(access.team_workspace_access_path(str(real)))
     (short / "artifact.txt").write_text("shared", encoding="utf-8")
     assert (real / "artifact.txt").read_text(encoding="utf-8") == "shared"
