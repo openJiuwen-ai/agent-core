@@ -102,7 +102,10 @@ class ToolMgr:
         return f"{server_id}.{server_name}.{tool_name}"
 
     async def add_tool_server(
-        self, server_config: McpServerConfig, expiry_time: Optional[float] = None
+        self,
+        server_config: McpServerConfig,
+        expiry_time: Optional[float] = None,
+        timeout: Optional[float] = None,  # noqa: ASYNC109
     ) -> List[McpToolCard]:
         # Serialize registrations for the same server_id so concurrent callers
         # (e.g. team members starting in parallel and sharing a DeepAgentSpec)
@@ -110,6 +113,12 @@ class ToolMgr:
         async with self._mcp_server_lock(server_config.server_id):
             existing = self._mcp_server_resources.get(server_config.server_id)
             if existing is not None:
+                if existing.config.server_tls_verify != server_config.server_tls_verify:
+                    raise build_error(
+                        StatusCode.RESOURCE_MCP_SERVER_PARAM_INVALID,
+                        server_config=server_config.server_id,
+                        reason="remove the registered server before changing server_tls_verify",
+                    )
                 # Already registered — return the cached tool cards so the
                 # caller observes a successful add without spinning up a
                 # second stdio subprocess or duplicating tool entries.
@@ -121,8 +130,9 @@ class ToolMgr:
                 return cards
             client = self._create_client(server_config)
             connected = False
+            budget = {} if timeout is None else {"timeout": timeout}
             try:
-                connected = await client.connect()
+                connected = await client.connect(**budget)
                 if not connected:
                     last_err = getattr(client, "_last_connect_error", None)
                     reason = f"{type(last_err).__name__}: {last_err}" if last_err else ""
@@ -130,7 +140,9 @@ class ToolMgr:
                         StatusCode.RESOURCE_MCP_SERVER_CONNECTION_ERROR,
                         server_config=server_config, reason=reason,
                     )
-                results = await self._inner_refresh_mcp_tools(client, server_config, expiry_time)
+                results = await self._inner_refresh_mcp_tools(
+                    client, server_config, expiry_time, timeout=timeout
+                )
                 self._mcp_server_name_to_ids.setdefault(server_config.server_name, []).append(server_config.server_id)
                 return results
             except BaseException as e:
@@ -273,15 +285,18 @@ class ToolMgr:
         else:
             return []
 
-    async def _inner_refresh_mcp_tools(self, client, server_config, expiry_time):
-        mcp_cards = await client.list_tools()
+    async def _inner_refresh_mcp_tools(
+        self, client, server_config, expiry_time, timeout: Optional[float] = None  # noqa: ASYNC109
+    ):
+        list_kwargs = {} if timeout is None else {"timeout": timeout}
+        mcp_cards = await client.list_tools(**list_kwargs)
         mcp_cards = mcp_cards if mcp_cards else []
         for card in mcp_cards:
             card.id = self.generate_mcp_tool_id(server_config.server_id, server_config.server_name, card.name)
             self.add_tool(card.id, MCPTool(mcp_client=client, tool_info=deepcopy(card)))
         mcp_ids = [card.id for card in mcp_cards]
         self._mcp_server_resources[server_config.server_id] = McpServerResource(
-            config=server_config,
+            config=server_config.model_copy(update={"params": server_config.params.copy()}),
             expiry_time=expiry_time,
             client=client,
             last_update_time=time.time(),

@@ -24,6 +24,7 @@ from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.tool import Input, Output, Tool, ToolCard
 from openjiuwen.core.foundation.tool.base import render_payload_text
 from openjiuwen.core.session.agent import Session, create_agent_session
+from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
 from openjiuwen.core.single_agent.rail.base import (
     bind_usage_delegation,
     build_usage_delegation_attribution,
@@ -41,6 +42,7 @@ from openjiuwen.harness.subagent_lifecycle import (
     cleanup_subagent_task_resources,
     prepare_subagent_task_resources,
 )
+from openjiuwen.harness.subagent_type import resolve_subagent_type_name
 from openjiuwen.harness.tools.base_tool import ToolOutput
 
 try:
@@ -522,7 +524,11 @@ class TaskTool(Tool):
                 StatusCode.TOOL_TASK_TOOL_INVOKED,
                 reason="Both 'subagent_type' and 'task' are required",
             )
-        normalized_type = str(subagent_type).strip()
+        normalized_type = resolve_subagent_type_name(
+            self.parent_agent,
+            subagent_type,
+            self._allowed_subagent_types,
+        )
         if self._allowed_subagent_types is not None and normalized_type not in self._allowed_subagent_types:
             raise build_error(
                 StatusCode.TOOL_TASK_TOOL_INVOKED,
@@ -1167,26 +1173,29 @@ class TaskTool(Tool):
                     reason=f"Subagent {normalized_type} execution failed: {exc}",
                 ) from exc
             finally:
-                if owner_root is not None:
-                    unregister_run_root_span(
-                        owner_root,
-                        session_id=sub_session_id,
-                    )
                 try:
-                    await cleanup_subagent_task_resources(subagent)
-                finally:
-                    if browser_query is not None:
-                        self._active_browser_queries.discard(browser_query.key)
+                    if owner_root is not None:
+                        unregister_run_root_span(
+                            owner_root,
+                            session_id=sub_session_id,
+                        )
                     try:
-                        if child_session is not None and affinity_enabled:
-                            await kv_cache_subagent_lifecycle.finish_subagent(
-                                child_session,
-                                subagent_type=normalized_type,
-                                succeeded=succeeded,
-                            )
+                        await cleanup_subagent_task_resources(subagent)
                     finally:
-                        if child_session is not None:
-                            await child_session.post_run()
+                        if browser_query is not None:
+                            self._active_browser_queries.discard(browser_query.key)
+                        try:
+                            if child_session is not None and affinity_enabled:
+                                await kv_cache_subagent_lifecycle.finish_subagent(
+                                    child_session,
+                                    subagent_type=normalized_type,
+                                    succeeded=succeeded,
+                                )
+                        finally:
+                            if child_session is not None:
+                                await child_session.post_run()
+                finally:
+                    get_agent_runtime().unbind(sub_session_id, subagent)
 
     @staticmethod
     def _accepts_runtime_session(subagent: Any) -> bool:

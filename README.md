@@ -31,7 +31,9 @@ pip install -U openjiuwen
 
 ### Example
 
-Let's create a simple WorkflowAgent that calls a workflow to generate a piece of text:
+#### WorkflowAgent
+
+Create a simple WorkflowAgent that calls a workflow to generate a piece of text:
 
 ```python
 import os
@@ -49,14 +51,17 @@ os.environ.setdefault("API_BASE", "your_api_base")
 os.environ.setdefault("API_KEY", "your_api_key")
 os.environ.setdefault("MODEL_PROVIDER", "your_provider")
 os.environ.setdefault("MODEL_NAME", "your_model_name")
-os.environ.setdefault("LLM_SSL_VERIFY", "false")
+# Enable certificate verification by default. Only set to "false" temporarily
+# for local debugging with self-signed certificates (disabling verification
+# skips peer identity checks and risks MITM / credential leakage).
+os.environ.setdefault("LLM_SSL_VERIFY", "true")
 
 # Create LLM configuration object
 model_client_config = ModelClientConfig(
     client_provider=os.getenv("MODEL_PROVIDER"),
     api_key=os.getenv("API_KEY"),
     api_base=os.getenv("API_BASE"),
-    verify_ssl=os.getenv("LLM_SSL_VERIFY").lower() == "true"
+    verify_ssl=os.getenv("LLM_SSL_VERIFY", "true").lower() == "true"
 )
 model_config = ModelRequestConfig(
     model=os.getenv("MODEL_NAME")
@@ -138,6 +143,84 @@ asyncio.run(main())
 WorkflowAgent output result >>> Workflow output text: The refrigerator went on strike because it felt life was too cold.
 ```
 
+#### ReActAgent
+
+Create a minimal runnable ReActAgent: register a local add tool and let the model finish a calculation through **think → act → observe**:
+
+```python
+import os
+import asyncio
+
+from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
+from openjiuwen.core.runner import Runner
+from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
+
+# TODO: Please provide your LLM configuration information
+os.environ.setdefault("API_BASE", "your_api_base")
+os.environ.setdefault("API_KEY", "your_api_key")
+os.environ.setdefault("MODEL_PROVIDER", "your_provider")
+os.environ.setdefault("MODEL_NAME", "your_model_name")
+# Enable certificate verification by default. Only set to "false" temporarily
+# for local debugging with self-signed certificates (disabling verification
+# skips peer identity checks and risks MITM / credential leakage).
+os.environ.setdefault("LLM_SSL_VERIFY", "true")
+
+# Register a local add tool
+add_tool = LocalFunction(
+    card=ToolCard(
+        id="add",
+        name="add",
+        description="Add two numbers and return the sum",
+        input_params={
+            "type": "object",
+            "properties": {
+                "a": {"type": "number", "description": "First addend"},
+                "b": {"type": "number", "description": "Second addend"},
+            },
+            "required": ["a", "b"],
+        },
+    ),
+    func=lambda a, b: a + b,
+)
+Runner.resource_mgr.add_tool(add_tool)
+
+# Configure and create ReActAgent
+agent = ReActAgent(card=AgentCard(id="hello_react_agent", name="hello_react", description="Minimal ReAct example"))
+config = (
+    ReActAgentConfig()
+    .configure_model_client(
+        provider=os.getenv("MODEL_PROVIDER"),
+        api_key=os.getenv("API_KEY"),
+        api_base=os.getenv("API_BASE"),
+        model_name=os.getenv("MODEL_NAME"),
+        verify_ssl=os.getenv("LLM_SSL_VERIFY", "true").lower() == "true",
+    )
+    .configure_prompt_template([
+        {"role": "system", "content": "You are an AI assistant. Call the add tool for calculations, then answer from the tool result."},
+    ])
+    .configure_max_iterations(5)
+)
+agent.configure(config)
+agent.ability_manager.add(add_tool.card)
+
+
+async def main():
+    result = await Runner.run_agent(agent, {"query": "Use the add tool to compute 123 + 456"})
+    print(f"ReActAgent output result >>> {result.get('output')}")
+
+asyncio.run(main())
+```
+
+**Expected Output:**
+```
+ReActAgent output result >>> 123 + 456 = 579
+```
+
+#### Choosing ReActAgent vs WorkflowAgent
+
+- Prefer **ReActAgent** when you need multi-turn reasoning, dynamic decisions, and tool calling.
+- Prefer **WorkflowAgent** when the steps are fixed and must follow a predefined flow.
+
 
 ## Architecture Design
 
@@ -155,6 +238,8 @@ WorkflowAgent output result >>> Workflow output text: The refrigerator went on s
 
 - ReActAgent: Follows the ReAct (Reasoning + Action) planning paradigm, completing tasks through iterative cycles of **thinking → action → observation**. With powerful multi-round reasoning and self-correction capabilities, it has dynamic decision-making and environmental adaptation characteristics, suitable for diverse scenarios requiring complex reasoning and strategy adjustment.
 - WorkflowAgent: Focuses on multi-step task-oriented process automation, strictly executing complex tasks efficiently according to user-predefined processes, and can also flexibly switch tasks as user intent changes. It emphasizes standardized and efficient task execution based on preset processes, suitable for scenarios with clear task structures that can be decomposed into multiple steps.
+
+Selection tip: use ReActAgent for multi-turn reasoning, dynamic decisions, and tool calling; use WorkflowAgent when the multi-step flow is fixed and must run as predefined. See the Quick Start examples above.
 
 ### **High-Performance Execution Engine**
 
@@ -187,6 +272,15 @@ We welcome all forms of contributions, including but not limited to:
 4. **Push your branch** to your fork and open a Pull Request targeting the `develop` branch of this repository.
 5. **Sign the CLA**. Every commit author email must be covered by a signed Contributor License Agreement. You can sign it through the link the CLA bot posts on your PR. After signing (or fixing your email), comment `/check-cla` on the PR to re-check.
 6. **Address review feedback**. Maintainers may request changes; please update your branch and push again.
+
+### Local Development
+
+The repository uses `uv`, and the default `dev` dependency group already includes the test toolchain:
+
+```bash
+uv sync                  # install the default `dev` group (pytest, ruff, mypy, ...)
+uv run pytest -m level0  # smoke subset; marker definitions are in pyproject.toml
+```
 
 ### Contribution Guidelines
 

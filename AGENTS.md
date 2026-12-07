@@ -86,6 +86,13 @@ Pass `COMMITS=N` to check recent commits instead.
 
 ## AI coding 流程与文档基础设施
 
+
+历史追溯优先复用已有 Git 版本与原路径，未入 Git 的原稿在授权清理前保留仓外备份；默认不把全文 history 快照、恢复 JSON 或 ZIP 备份带入提交。具体边界见 [历史证据与版本追溯](.agents/skills/jw-design/references/document-metadata.md#历史证据与版本追溯)。
+
+以下边界只区分实际 M/D/F/S/B/P 文档资产与技能维护：技能说明、模板和流程规范自身按普通文档维护，不因维护技能创建资产、取号、登记业务模块、建立关联或生命周期、生成迁移映射、强制保存原文或执行资产写入同步。任务明确要求保留证据时据实保留；模板实例化的实际文档仍遵循对应资产规则。
+
+仅维护已有文档的正文、命名、元信息、引用或索引，不因此补建业务 D/F/P 或进入业务方案设计。只读任务只检查和报告；检查失败先定位，不自动切换为写入或扩大授权。涉及产品行为时按其实际范围单独判断流程和验证。
+
 本仓库项目级 skill 维护在 `.agents/skills/`，按当前任务阶段读取：
 
 - `.agents/skills/jw-coding-flow/SKILL.md`：需求、设计、开发、检视与交付的流程入口。
@@ -97,6 +104,10 @@ Pass `COMMITS=N` to check recent commits instead.
 **编码开发必须使用 jw-coding-flow**：凡是实现特性、修复缺陷、重构或补写测试等改动代码的任务，动手前先读取
 `.agents/skills/jw-coding-flow/SKILL.md`，按其阶段路由与强制要求选择 jw-design / jw-dev 等阶段 skill，不得跳过直接改代码。
 
+开发或检视 Symphony 相关改动前，必须先读 [Symphony 模块 AGENTS.md](openjiuwen/symphony/AGENTS.md)。
+适用范围包括 `openjiuwen/symphony/`、`tests/unit_tests/symphony/`、`scripts/export_symphony_config.py`，
+以及目录外调用方中影响 Symphony 行为的改动。
+
 实际资产位于 `.agents/agent-docs/` 的 `designs/`、`specs/`、`features/`、`bugfix/`。
 新 design 使用 `D-YYYYMMDD-HHMM-<slug>`；feature / bugfix 使用 `F_` / `B_` 加 `YYYYMMDD_HHMM` 和主题。时间均采用 Asia/Singapore，
 精确到分钟；历史编号不调整，spec 沿用原命名规则。具体位置与交接规则见对应 skill。
@@ -104,6 +115,8 @@ Pass `COMMITS=N` to check recent commits instead.
 
 
 ## D / F / B / S 文档约定
+
+本节的元数据、注册、迁移及 `sync_documents.py` 写作同步要求仅适用于 M/D/F/S/B/P 受管文档资产。技能、模板及 workflow/rule 文件自身按普通文档维护，不因使用 Markdown 而触发资产命名、取号、关联登记、生命周期、迁移、原文归档或写入同步。同一任务另行修改受管资产时，仅对这些资产执行对应治理；按实际范围核对文档、引用及适用示例，修改文档校验脚本或文档测试时执行获准的相关回归。来源证据见 [C9 边界澄清记录](.agents/agent-docs/history/document-governance/source-c9-document-governance-boundaries.md#agents)。
 
 文档根目录为 `.agents/agent-docs/`；元数据、作者与索引规则见 `.agents/skills/jw-design/references/document-metadata.md`。
 
@@ -114,15 +127,15 @@ Pass `COMMITS=N` to check recent commits instead.
 | B | 故障现象、根因、修复决策与回归证据 | `bugfix/<module>/B_YYYYMMDD_HHMM_<slug>.md` |
 | S | 当前有效契约、接口、状态与不变量 | `specs/<module>/S_NN_<slug>.md`，沿用已有编号 |
 
-受管文档（含说明与生成索引）必须有 YAML frontmatter。author 使用创建时仓库有效的 Git user.name，author_email 使用对应 user.email；后续普通修改不覆盖原作者。
+受管文档（含说明与生成索引）必须有 YAML frontmatter。author 使用创建时仓库有效的 Git user.name，不记录作者邮箱；后续普通修改不覆盖原作者。
 不再使用 owner 字段；历史 owner 就是 author，迁移时优先将原值保留为 author，不丢失或用 Git 推断值覆盖。只有原 owner/author 均不存在且无法可靠追溯时才以 null 和 author_note 明示；模板占位在创建时由工具填入。
 F/B 必须显式声明 designs；有 D 填完整标识列表，无独立 D 填 [] 并写 design_note，历史待核实用 null 并说明。
 modules/files 记录实际模块和代码范围，不能用作者表示长期维护权或把历史设计当成当前实现事实。
-写作、修改、迁移文档后在本任务中自动执行：
+文档收尾按 [只读检查与必要同步](.agents/skills/jw-design/references/document-metadata.md#同步与索引)：只读任务只运行 `python -B .agents/skills/jw-design/scripts/sync_documents.py --check`；仅改正文或链接时检查通过即可。新建、改名、迁移、元数据或必要索引更新才在已有授权内执行下述写入同步，检查失败不自动扩大写入范围：
 
 ```bash
 python .agents/skills/jw-design/scripts/sync_documents.py --document <本次新建文档路径>
 ```
 
-执行 Python 前按本仓要求初始化环境；仅刷新索引时省略 --document。工具维护根总索引及 D/F/B/S 分类索引，F 平铺后通过作者、模块、文件和关联 D 定位，不手工改索引。
+执行 Python 前按本仓要求初始化环境；--document 只处理指定文档；批量维护用可重复的 --scope 指明文档根内的实际文件或子目录。省略两者时仅刷新索引，不清理或重署源文档作者。写入前阻断选中资料/实际输出的错误及本次新造成的引用问题；无关未改资料的既有断链仍由全仓 --check 报告。工具维护根总索引及 D/F/B/S 分类索引，F 平铺后通过作者、模块、文件和关联 D 定位，不手工改索引。
 这项同步是写作收尾，不安装 watcher/Git hook，不授权提交；检视阶段保持候选只读。转测资料继续由 jw-testing 独立管理，不进入正式索引。

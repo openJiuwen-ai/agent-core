@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import inspect
 
 from openjiuwen.agent_teams import MeetingCoordinator, MeetingScope, SpeechRequestStatus
 from openjiuwen.agent_teams.context import get_session_id, reset_session_id, set_session_id
@@ -16,7 +17,12 @@ from openjiuwen.agent_teams.paths import reset_task_openjiuwen_home, set_task_op
 from openjiuwen.agent_teams.schema.events import MeetingQueueChangedEvent, TeamTopic
 from openjiuwen.agent_teams.schema.status import MemberStatus
 from openjiuwen.agent_teams.tools.database import DatabaseConfig, TeamDatabase
-from openjiuwen.agent_teams.tools.models import _get_meeting_model, _get_speech_request_model
+from openjiuwen.agent_teams.tools.models import (
+    _get_group_notification_model,
+    _get_meeting_model,
+    _get_message_model,
+    _get_speech_request_model,
+)
 
 
 SCOPE = MeetingScope("queue_session", "queue_team", "meeting")
@@ -153,6 +159,53 @@ async def test_failed_queue_wake_keeps_admission_and_request_retry_idempotent(qu
         await member.request_speech(speech_text="Changed", request_id="retry")
     assert await coordinator.list_pending() == (request,)
     messager.publish.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup", ["bound", "by_id", "force_delete", "global"])
+async def test_session_cleanup_drops_populated_meeting_and_notification_tables(tmp_path, cleanup):
+    db = TeamDatabase(DatabaseConfig(connection_string=str(tmp_path / "team.db")))
+    home = set_task_openjiuwen_home(tmp_path / "home")
+    token = set_session_id(SCOPE.session_id)
+    try:
+        await db.initialize()
+        assert await db.create_cur_session_tables()
+        await _seed_team(db)
+        await db.meeting.create_meeting(SCOPE)
+        assert await db.message.create_message("published", SCOPE.team_name, "first", "Content", broadcast=True)
+        await db.meeting.enqueue(SCOPE, "request", "first", speech_text="Speech", source_message_id="published")
+        assert await db.message.create_group_notification("notice", SCOPE.team_name, "second", "published")
+        await db.session_settings.initialize(SCOPE.session_id, {"enabled": True})
+
+        message_table = _get_message_model().__tablename__
+        request_table = _get_speech_request_model().__tablename__
+        session_tables = {
+            message_table, request_table, _get_meeting_model().__tablename__,
+            _get_group_notification_model().__tablename__,
+        }
+        async with db.engine.connect() as conn:
+            assert (await conn.exec_driver_sql("PRAGMA foreign_keys")).scalar_one() == 1
+            assert session_tables <= set(await conn.run_sync(lambda sync: inspect(sync).get_table_names()))
+
+        if cleanup == "bound":
+            await db.drop_cur_session_tables()
+        elif cleanup == "by_id":
+            dropped = await db.drop_session_tables_by_id(SCOPE.session_id)
+            assert dropped.index(request_table) < dropped.index(message_table)
+        elif cleanup == "force_delete":
+            assert await db.force_delete_team_session(SCOPE.team_name)
+        else:
+            dropped, cleared = await db.cleanup_all_runtime_state()
+            assert dropped.index(request_table) < dropped.index(message_table)
+            assert "team_session_settings" in cleared
+            assert await db.session_settings.get(SCOPE.session_id) is None
+
+        async with db.engine.connect() as conn:
+            assert session_tables.isdisjoint(await conn.run_sync(lambda sync: inspect(sync).get_table_names()))
+    finally:
+        await db.close()
+        reset_session_id(token)
+        reset_task_openjiuwen_home(home)
 
 
 @pytest.mark.asyncio

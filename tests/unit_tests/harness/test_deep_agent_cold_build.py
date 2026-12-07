@@ -13,10 +13,11 @@ from openjiuwen.core.foundation.llm import ModelClientConfig, ModelRequestConfig
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.core.sys_operation import LocalWorkConfig, OperationMode
 from openjiuwen.harness.manifest import ensure_builtin_elements_registered, get_catalog
+from openjiuwen.harness.prompts import PromptSection
 from openjiuwen.harness.rails.interrupt.ask_user_rail import AskUserRail
 from openjiuwen.harness.rails.sys_operation_rail import SysOperationRail
 from openjiuwen.harness.rails.task_completion_rail import TaskCompletionRail
-from openjiuwen.harness.schema.build_context import BuildContext
+from openjiuwen.harness.schema.build_context import SYSTEM_PROMPT_SECTIONS_EXTRAS_KEY, BuildContext
 from openjiuwen.harness.schema.deep_agent_spec import (
     DeepAgentSpec,
     ModelSpec,
@@ -51,6 +52,32 @@ def _sys_operation_spec(tmp_path: Path, *, suffix: str) -> SysOperationSpec:
 
 class TestDeepAgentColdBuild:
     """DeepAgentSpec composition: resolve_parts + build + ensure_initialized."""
+
+    def test_runtime_base_prompt_sections_build_without_identity_wrapper(self) -> None:
+        spec = DeepAgentSpec(
+            card=AgentCard(name="flat-prompt"),
+            language="en",
+            auto_create_workspace=False,
+            enable_sys_operation=False,
+            system_prompt="Fallback",
+        )
+        sections = (
+            PromptSection(name="agent_role", content={"en": "Role"}, priority=10),
+            PromptSection(name="task_execution_and_verification", content={"en": "Task"}, priority=15),
+        )
+        context = BuildContext(extras={SYSTEM_PROMPT_SECTIONS_EXTRAS_KEY: sections})
+        agent = spec.build(context)
+
+        assert agent.system_prompt_builder.build() == "Role\n\nTask"
+        assert not agent.system_prompt_builder.has_section("identity")
+        assert context.extras[SYSTEM_PROMPT_SECTIONS_EXTRAS_KEY] is sections
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_spec_controls_model_anomaly_rail(self, enabled: bool) -> None:
+        from openjiuwen.harness.rails.model_anomaly_detection_rail import ModelAnomalyDetectionRail
+        parts = DeepAgentSpec(auto_create_workspace=False,
+                              enable_model_anomaly_detection_rail=enabled).resolve_parts()
+        assert any(isinstance(rail, ModelAnomalyDetectionRail) for rail in parts.rails) is enabled
 
     def test_resolve_parts_materializes_tools_rails_and_task_loop(self) -> None:
         """resolve_parts materializes rails together and forwards enable_task_loop."""

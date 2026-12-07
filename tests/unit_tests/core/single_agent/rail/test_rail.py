@@ -3,8 +3,11 @@
 """Tests for Rail & Callback framework."""
 
 import asyncio
+import gc
 import os
 import unittest
+import weakref
+from dataclasses import dataclass
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -12,35 +15,36 @@ import pytest
 from openjiuwen.core.application.llm_agent.rails.memory_rail import MemoryRail
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
-from openjiuwen.core.memory.config.config import AgentMemoryConfig
-from openjiuwen.core.single_agent import (
-    AgentCard, ReActAgentConfig, ReActAgent,
-)
 from openjiuwen.core.foundation.llm import (
     AssistantMessage,
-    ModelRequestConfig,
     ModelClientConfig,
+    ModelRequestConfig,
     ToolCall,
     ToolMessage,
 )
 from openjiuwen.core.foundation.tool import (
-    LocalFunction, ToolCard,
+    LocalFunction,
+    ToolCard,
+)
+from openjiuwen.core.memory.config.config import AgentMemoryConfig
+from openjiuwen.core.single_agent import (
+    AgentCard,
+    ReActAgent,
+    ReActAgentConfig,
 )
 from openjiuwen.core.single_agent.rail.base import (
-    AgentRail,
     AgentCallbackContext,
     AgentCallbackEvent,
+    AgentRail,
     InvokeInputs,
     ModelCallInputs,
     ToolCallInputs,
 )
-
 from tests.unit_tests.fixtures.mock_llm import (
     MockLLMModel,
     create_text_response,
     create_tool_call_response,
 )
-
 
 # ============================================================
 # Test Rails
@@ -220,6 +224,197 @@ def _make_agent():
 # ============================================================
 # Test Cases
 # ============================================================
+
+class TestCallbackUnregistration(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.agent = ReActAgent(AgentCard(id="callback-removal"))
+        self.manager = self.agent.agent_callback_manager
+        self.context = AgentCallbackContext(agent=self.agent)
+        self.event = AgentCallbackEvent.BEFORE_INVOKE
+
+    async def asyncTearDown(self):
+        await self.agent.aclose()
+
+    async def test_unregister_sync_function(self):
+        calls = []
+
+        def callback(ctx):
+            calls.append("removed")
+
+        async def remaining(ctx):
+            calls.append("remaining")
+
+        await self.agent.register_callback(self.event, callback, priority=200)
+        await self.agent.register_callback(self.event, remaining)
+        await self.context.fire(self.event)
+        await self.manager.unregister(self.event, callback)
+        await self.manager.unregister(self.event, callback)
+        await self.context.fire(self.event)
+
+        assert calls == ["removed", "remaining", "remaining"]
+        assert self.manager.has_hooks(self.event)
+
+    async def test_unregister_sync_bound_method(self):
+        calls = []
+
+        class Observer:
+            def callback(self, ctx):
+                calls.append(ctx.event)
+
+        observer = Observer()
+        await self.agent.register_callback(self.event, observer.callback)
+        await self.context.fire(self.event)
+        await self.manager.unregister(self.event, observer.callback)
+        await self.context.fire(self.event)
+
+        assert calls == [self.event]
+        assert not self.manager.has_hooks(self.event)
+
+    async def test_equal_callable_instances_stay_distinct(self):
+        calls = []
+
+        @dataclass
+        class Observer:
+            enabled: bool = True
+
+            def __call__(self, ctx):
+                calls.append(self)
+
+        first, second = Observer(), Observer()
+        await self.agent.register_callback(self.event, first)
+        await self.agent.register_callback(self.event, second)
+        await self.context.fire(self.event)
+        assert len(calls) == 2 and calls[0] is first and calls[1] is second
+        await self.manager.unregister(self.event, first)
+        await self.context.fire(self.event)
+        assert len(calls) == 3 and calls[2] is second
+
+    async def test_equal_bound_method_owners_stay_distinct(self):
+        calls = []
+
+        @dataclass
+        class Observer:
+            enabled: bool = True
+
+            def callback(self, ctx):
+                calls.append(self)
+
+        first, second = Observer(), Observer()
+        await self.agent.register_callback(self.event, first.callback)
+        await self.agent.register_callback(self.event, second.callback)
+        await self.context.fire(self.event)
+        assert len(calls) == 2 and calls[0] is first and calls[1] is second
+        await self.manager.unregister(self.event, first.callback)
+        await self.context.fire(self.event)
+        assert len(calls) == 3 and calls[2] is second
+
+    async def test_unregister_builtin_bound_method(self):
+        calls = []
+        await self.agent.register_callback(self.event, calls.append)
+        await self.context.fire(self.event)
+        await self.manager.unregister(self.event, calls.append)
+        await self.context.fire(self.event)
+        assert calls == [self.context]
+        assert not self.manager.has_hooks(self.event)
+
+    async def test_unregister_async_callback(self):
+        calls = []
+
+        async def callback(ctx):
+            calls.append(ctx.event)
+
+        await self.agent.register_callback(self.event, callback)
+        await self.context.fire(self.event)
+        await self.manager.unregister(self.event, callback)
+        await self.context.fire(self.event)
+
+        assert calls == [self.event]
+        assert not self.manager.has_hooks(self.event)
+
+    async def test_unregister_duplicate_sync_registrations(self):
+        calls = []
+
+        def callback(ctx):
+            calls.append(ctx.event)
+
+        await self.agent.register_callback(self.event, callback)
+        await self.agent.register_callback(self.event, callback)
+        await self.context.fire(self.event)
+        await self.manager.unregister(self.event, callback)
+        await self.context.fire(self.event)
+
+        assert calls == [self.event, self.event]
+        assert not self.manager.has_hooks(self.event)
+
+    async def test_unregister_preserves_other_events_and_agents(self):
+        calls = []
+        other_event = AgentCallbackEvent.AFTER_INVOKE
+        other_agent = ReActAgent(AgentCard(id="callback-removal"))
+        other_context = AgentCallbackContext(agent=other_agent)
+
+        def callback(ctx):
+            calls.append((ctx.agent, ctx.event))
+
+        try:
+            await self.agent.register_callback(self.event, callback)
+            await self.agent.register_callback(other_event, callback)
+            await other_agent.register_callback(self.event, callback)
+            await self.manager.unregister(self.event, callback)
+            await self.context.fire(self.event)
+            await self.context.fire(other_event)
+            await other_context.fire(self.event)
+            assert calls == [(self.agent, other_event), (other_agent, self.event)]
+        finally:
+            await other_agent.aclose()
+
+    async def test_clear_releases_sync_callback_owner(self):
+        class Observer:
+            __hash__ = None
+
+            def __call__(self, ctx):
+                pass
+
+        for event_to_clear in (self.event, None):
+            observer = Observer()
+            reference = weakref.ref(observer)
+            await self.agent.register_callback(self.event, observer)
+            del observer
+            assert reference() is not None
+            await self.manager.clear(event_to_clear)
+            gc.collect()
+            assert reference() is None
+            assert not self.manager.has_hooks(self.event)
+
+    async def test_sync_callback_can_be_registered_after_clear(self):
+        calls = []
+
+        def callback(ctx):
+            calls.append(ctx.event)
+
+        await self.agent.register_callback(self.event, callback)
+        await self.manager.clear(self.event)
+        await self.agent.register_callback(self.event, callback)
+        await self.context.fire(self.event)
+        await self.manager.unregister(self.event, callback)
+        await self.context.fire(self.event)
+        assert calls == [self.event]
+
+    async def test_unregister_sync_rail(self):
+        calls = []
+
+        class SyncRail(AgentRail):
+            def before_invoke(self, ctx):
+                calls.append(ctx.event)
+
+        rail = SyncRail()
+        await self.agent.register_rail(rail)
+        await self.context.fire(self.event)
+        await self.agent.unregister_rail(rail)
+        await self.context.fire(self.event)
+
+        assert calls == [self.event]
+        assert not self.manager.has_hooks(self.event)
+
 
 class TestRailRegistration(unittest.IsolatedAsyncioTestCase):
     """test_agent_rail_registration"""
@@ -445,7 +640,9 @@ class TestRailExceptionRetry(
         with patch.object(agent, "_get_llm", return_value=mock_llm):
             result = await agent.invoke({"query": "finish on provider failure"})
 
-        assert result == expected
+        # termination_reason is additive; the reason itself must still be pinned
+        assert {k: v for k, v in result.items() if k != "termination_reason"} == expected
+        assert result["termination_reason"] == "force_finish"
 
     async def test_on_tool_exception_can_request_retry(
         self,
@@ -1050,7 +1247,9 @@ class TestForceFinish(
         ):
             result = await agent.invoke({"query": "test"})
 
-        assert result == expected
+        # termination_reason is additive; the reason itself must still be pinned
+        assert {k: v for k, v in result.items() if k != "termination_reason"} == expected
+        assert result["termination_reason"] == "force_finish"
         # LLM should NOT have been called
         assert mock_llm.call_count == 0
 
@@ -1079,7 +1278,9 @@ class TestForceFinish(
         ):
             result = await agent.invoke({"query": "test"})
 
-        assert result == expected
+        # termination_reason is additive; the reason itself must still be pinned
+        assert {k: v for k, v in result.items() if k != "termination_reason"} == expected
+        assert result["termination_reason"] == "force_finish"
         assert not tool_executed["called"]
 
     async def test_after_tool_call_force_finish(self):
@@ -1103,7 +1304,9 @@ class TestForceFinish(
         ):
             result = await agent.invoke({"query": "test"})
 
-        assert result == expected
+        # termination_reason is additive; the reason itself must still be pinned
+        assert {k: v for k, v in result.items() if k != "termination_reason"} == expected
+        assert result["termination_reason"] == "force_finish"
         # Only one LLM call (the one that returned tool_calls)
         assert mock_llm.call_count == 1
 
@@ -1128,7 +1331,9 @@ class TestForceFinish(
         ):
             result = await agent.invoke({"query": "test"})
 
-        assert result == expected
+        # termination_reason is additive; the reason itself must still be pinned
+        assert {k: v for k, v in result.items() if k != "termination_reason"} == expected
+        assert result["termination_reason"] == "force_finish"
         # Only one LLM call (the one that returned tool_calls)
         assert mock_llm.call_count == 1
 
@@ -1211,7 +1416,7 @@ class TestForceFinish(
 
     async def test_rail_decorator_returns_force_finish_payload(self):
         """@rail decorator returns the force_finish payload instead of None."""
-        from openjiuwen.core.single_agent.rail.base import rail, AgentCallbackEvent
+        from openjiuwen.core.single_agent.rail.base import AgentCallbackEvent, rail
 
         class Dummy:
             def __init__(self):
@@ -1239,7 +1444,7 @@ class TestForceFinish(
 
     async def test_rail_decorator_force_finish_dict_not_subscriptable(self):
         """force_finish payload (dict) is returned directly, not None causing subscript errors."""
-        from openjiuwen.core.single_agent.rail.base import rail, AgentCallbackEvent
+        from openjiuwen.core.single_agent.rail.base import AgentCallbackEvent, rail
 
         class Dummy:
             @rail(

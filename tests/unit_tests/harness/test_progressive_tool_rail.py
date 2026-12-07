@@ -12,9 +12,12 @@ from openjiuwen.core.context_engine.context.context import SessionModelContext
 from openjiuwen.core.context_engine.schema.config import ContextEngineConfig
 from openjiuwen.core.foundation.llm.schema.message import SystemMessage
 from openjiuwen.core.foundation.tool import ToolCard, ToolExposure, ToolInfo
-from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ModelCallInputs
+from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ModelCallInputs, ToolCallInputs
 from openjiuwen.harness.prompts.builder import PromptSection, SystemPromptBuilder
-from openjiuwen.harness.prompts.prompt_attachment_manager import PromptAttachmentManager
+from openjiuwen.harness.prompts.prompt_attachment_manager import (
+    PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY,
+    PromptAttachmentManager,
+)
 from openjiuwen.harness.rails.progressive_tool_rail import ProgressiveToolRail
 from openjiuwen.harness.schema.config import DeepAgentConfig
 
@@ -109,10 +112,46 @@ async def test_before_model_call_updates_builder_and_keeps_preview_messages_inta
     prompt = builder.build()
     assert "Base system prompt." in prompt
     assert "## 工具导航" not in prompt
-    assert "# 渐进式工具使用规则" in prompt
-    assert "固定的 `tool_call`" in prompt
+    assert "# 工具选路与发现" in prompt
+    assert "用 tool_call 执行延迟工具" in prompt
     assert preview_messages[0].content == "preview prompt"
     assert [tool.name for tool in ctx.inputs.tools] == ["tool_search", "tool_call"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_registry", [False, True])
+async def test_compact_root_progressive_tool_directory_uses_first_attachment(invalid_registry):
+    rail = ProgressiveToolRail(DeepAgentConfig(progressive_tool_enabled=True, language="en"))
+    builder = SystemPromptBuilder(language="en")
+    manager = PromptAttachmentManager(language="en")
+    agent = SimpleNamespace(
+        system_prompt_builder=builder,
+        ability_manager=_ToolRegistry([_deferred_card("calendar_query", "Read events")]),
+        prompt_attachment_manager=manager,
+        load_state=lambda session: SimpleNamespace(plan_mode=SimpleNamespace(mode="normal")),
+    )
+    rail.enable_catalog_attachment()
+    session = _AttachmentSession()
+    ctx = AgentCallbackContext(
+        agent=agent, session=session,
+        inputs=ModelCallInputs(tools=[ToolInfo(name="tool_search", description="Search tools")]),
+    )
+    if invalid_registry:
+        ctx.extra[PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY] = []
+    await rail.before_model_call(ctx)
+
+    (item,) = await manager.collect_for_session(session.session_id)
+    assert item.section == "progressive_deferred_tools"
+    assert item.metadata["catalog_mode"] == "snapshot"
+    assert "calendar_query" in item.content
+    assert builder.has_section("tool_selection_and_discovery")
+    assert "calendar_query" not in builder.build()
+
+    agent.ability_manager.cards.append(_deferred_card("calendar_update", "Update events"))
+    await ctx.extra[PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY][item.section]()
+    (rebuilt,) = await manager.collect_for_session(session.session_id)
+    assert rebuilt.metadata["catalog_mode"] == "snapshot"
+    assert "calendar_query" in rebuilt.content and "calendar_update" in rebuilt.content
 
 
 @pytest.mark.asyncio
@@ -420,3 +459,158 @@ async def test_deferred_catalog_recreates_full_snapshot_when_history_has_no_base
     recovered_again = await manager.sync_to_context(third_context, session.session_id)
     assert recovered_again is not None
     assert "目录版本：1" in recovered_again.content
+
+
+class _PathExpandingSession(_AttachmentSession):
+    """Session state that applies the real nested-path expansion."""
+
+    def get_state(self, key):
+        from openjiuwen.core.session.utils import get_by_schema
+
+        return get_by_schema(key, self._state)
+
+    def update_state(self, updates):
+        from openjiuwen.core.session.utils import update_dict
+
+        update_dict(updates, self._state)
+
+
+class _ExecutableRegistry(_ToolRegistry):
+    def get(self, name):
+        return next((card for card in self.cards if card.name == name), None)
+
+    async def execute(self, **_kwargs):
+        return [
+            (
+                SimpleNamespace(success=True, data={"ok": True}),
+                SimpleNamespace(content="ok"),
+            )
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("registered", [True, False], ids=["deferred", "unknown"])
+async def test_rejected_tool_call_has_explicit_failure(registered):
+    name = "agent_memory_conclude"
+    cards = [_deferred_card(name, "Remember a fact")] if registered else []
+    rail = ProgressiveToolRail(DeepAgentConfig(progressive_tool_enabled=True))
+    ctx = AgentCallbackContext(
+        agent=SimpleNamespace(ability_manager=_ExecutableRegistry(cards)),
+        inputs=ToolCallInputs(tool_name=name, tool_call=SimpleNamespace(id="rejected-1")),
+        session=_FakeSession(),
+    )
+
+    await rail.before_tool_call(ctx)
+
+    assert ctx.extra["_skip_tool"] is True
+    assert ctx.inputs.tool_result["success"] is False
+    assert name in ctx.inputs.tool_result["error"]
+    assert ctx.inputs.tool_msg.content == ctx.inputs.tool_result["error"]
+    assert ctx.inputs.tool_msg.tool_call_id == "rejected-1"
+
+
+@pytest.mark.asyncio
+async def test_direct_tool_call_is_not_rejected():
+    card = ToolCard(id="direct", name="direct", description="Direct tool")
+    rail = ProgressiveToolRail(DeepAgentConfig(progressive_tool_enabled=True))
+    ctx = AgentCallbackContext(
+        agent=SimpleNamespace(ability_manager=_ExecutableRegistry([card])),
+        inputs=ToolCallInputs(tool_name=card.name),
+        session=_FakeSession(),
+    )
+
+    await rail.before_tool_call(ctx)
+
+    assert not ctx.extra.get("_skip_tool")
+    assert ctx.inputs.tool_result is None
+
+
+def test_legacy_expanded_catalog_names_are_dropped():
+    """Legacy state stores dotted names as nested dicts; keep only real entries."""
+
+    normalized = ProgressiveToolRail._normalize_deferred_catalog({
+        "mcp_tencent-docs_manage": {"folder_list": "列出目录"},
+        "cron_create": "创建定时任务",
+    })
+
+    assert normalized == {"cron_create": "创建定时任务"}
+
+
+@pytest.mark.asyncio
+async def test_dotted_tool_name_stays_callable_after_search():
+    """A tool named ``manage.folder_list`` must keep its full authorization key."""
+
+    config = DeepAgentConfig(progressive_tool_enabled=True, language="cn")
+    rail = ProgressiveToolRail(config)
+    name = "mcp_tencent-docs_manage.folder_list"
+    registry = _ExecutableRegistry([_deferred_card(name, "列出目录")])
+    rail._tool_search_registry = registry
+    session = _PathExpandingSession()
+
+    await rail._search_tools(query=name, limit=1, session=session)
+
+    assert name in rail._get_discovered_tools(session)
+    assert name in (rail._get_discovered_tool_fingerprints(session) or {})
+
+    callback_context = SimpleNamespace(
+        agent=SimpleNamespace(ability_manager=registry),
+        inputs=SimpleNamespace(tool_call=SimpleNamespace(id="call-1")),
+        extra={},
+    )
+    output = await rail._call_discovered_tool(name, {}, session, callback_context)
+
+    assert output.success is True
+
+
+@pytest.mark.asyncio
+async def test_dotted_tool_name_catalog_is_stable_between_turns():
+    """Dotted names must not produce a bogus catalog delta on every turn."""
+
+    config = DeepAgentConfig(progressive_tool_enabled=True, language="cn")
+    registry = _ToolRegistry(
+        [_deferred_card("mcp_tencent-docs_manage.folder_list", "列出目录")]
+    )
+    manager = PromptAttachmentManager(language="cn")
+    builder = SystemPromptBuilder(language="cn")
+    agent = SimpleNamespace(
+        system_prompt_builder=builder,
+        ability_manager=registry,
+        prompt_attachment_manager=manager,
+    )
+    session = _PathExpandingSession()
+    context = SessionModelContext(
+        "ctx-dotted",
+        session.session_id,
+        ContextEngineConfig(),
+        history_messages=[],
+        processors=[],
+    )
+    ctx = AgentCallbackContext(
+        agent=agent,
+        inputs=ModelCallInputs(tools=[]),
+        session=session,
+        context=context,
+    )
+
+    rail = ProgressiveToolRail(config)
+    await rail.before_model_call(ctx)
+    await manager.add_section(
+        session_id=session.session_id,
+        section="runtime",
+        kind="runtime",
+        source="test.runtime",
+        content="runtime state",
+    )
+    assert await manager.sync_to_context(context, session.session_id) is not None
+
+    from openjiuwen.harness.rails.progressive_tool_rail import (
+        _DEFERRED_TOOL_CATALOG_STATE_KEY,
+        _decode_name_map,
+    )
+
+    stored = _decode_name_map(session.get_state(_DEFERRED_TOOL_CATALOG_STATE_KEY))
+    assert stored["tools"]["mcp_tencent-docs_manage.folder_list"] == "列出目录"
+
+    await rail.before_model_call(ctx)
+
+    assert await manager.sync_to_context(context, session.session_id) is None

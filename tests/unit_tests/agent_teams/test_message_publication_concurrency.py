@@ -4,6 +4,7 @@
 """Stable-ID sends must preserve the message accepted by the database."""
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -102,6 +103,24 @@ async def test_concurrent_stable_id_sends_preserve_accepted_content(publishers, 
             address = FileAddress("T", "S", "broadcast" if kind == "broadcast" else "direct",
                                   row.message_id, row.to_member_name)
             assert database.message._file_store.get(address) == expected_content
+
+
+@pytest.mark.asyncio
+async def test_routed_broadcast_retry_preserves_recipient_feedback(publishers):
+    manager = publishers.managers[0]
+    database = publishers.databases[0]
+    message_id = await manager.broadcast_message("Update", message_id="id_a", receiver_routed=True)
+    assert message_id == "id_a"
+    await database.message.save_delivery_mode(message_id, "a", "follow_up", {"task": 1})
+
+    assert await manager.broadcast_message("Update", message_id=message_id, receiver_routed=True) == message_id
+    row = await database.message.get_message(message_id)
+    assert json.loads(row.meta) == {
+        "receiver_routed": True,
+        "delivery_feedback": {"a": {"mode": "follow_up", "target_tasks": {"task": 1}}},
+    }
+    with pytest.raises(BaseError, match="different metadata"):
+        await manager.broadcast_message("Update", message_id=message_id)
 
 
 @pytest.mark.asyncio

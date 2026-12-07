@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, AsyncIterator, Tuple
 
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.controller.modules.task_manager import TaskFilter
 from openjiuwen.core.controller.modules.task_scheduler import (
     TaskExecutor,
     TaskExecutorDependencies,
@@ -20,7 +21,7 @@ from openjiuwen.core.controller.schema.dataframe import (
     TextDataFrame,
 )
 from openjiuwen.core.controller.schema.event import EventType
-from openjiuwen.core.controller.modules.task_manager import TaskFilter
+from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
 from openjiuwen.core.single_agent.rail.base import (
     bind_usage_delegation,
     build_usage_delegation_attribution,
@@ -64,7 +65,10 @@ class SessionSpawnExecutor(TaskExecutor):
         Yields:
             ControllerOutputChunk with task result or error.
         """
-        tasks = await self._task_manager.get_task(TaskFilter(task_id=task_id))
+        tasks = await self._task_manager.get_task(
+            TaskFilter(task_id=task_id),
+            deep_copy=False,
+        )
         if not tasks:
             yield self._build_error_chunk(task_id, "Task not found")
             return
@@ -158,11 +162,15 @@ class SessionSpawnExecutor(TaskExecutor):
             )
             yield self._build_error_chunk(task_id, str(exc))
         finally:
-            if subagent is not None:
-                await cleanup_subagent_task_resources(subagent)
-            if child_session is not None:
-                await kv_cache_subagent_lifecycle.evict_subagent(child_session)
-                await child_session.post_run()
+            try:
+                if subagent is not None:
+                    await cleanup_subagent_task_resources(subagent)
+                if child_session is not None:
+                    await kv_cache_subagent_lifecycle.evict_subagent(child_session)
+                    await child_session.post_run()
+            finally:
+                if subagent is not None:
+                    get_agent_runtime().unbind(cid, subagent)
 
     def _build_error_chunk(
         self, task_id: str, error: str
@@ -204,7 +212,10 @@ class SessionSpawnExecutor(TaskExecutor):
         logger.info(f"[SessionSpawnExecutor] Cancelling task_id={task_id}")
         if not kv_cache_subagent_lifecycle.affinity_enabled(self._deep_agent):
             return True
-        tasks = await self._task_manager.get_task(TaskFilter(task_id=task_id))
+        tasks = await self._task_manager.get_task(
+            TaskFilter(task_id=task_id),
+            deep_copy=False,
+        )
         if not tasks:
             logger.warning(
                 "[SessionSpawnExecutor] Skip KV evict for cancelled task: task_id=%s not found",

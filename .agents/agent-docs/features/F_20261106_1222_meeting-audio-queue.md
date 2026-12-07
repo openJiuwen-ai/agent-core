@@ -130,6 +130,13 @@ focused tests passed with the fix on Windows and Python 3.12.14 in UTF-8 mode.
 The run covered recipient validation, queue recovery, external meeting
 controls, and message publication and retries.
 
+The December 7 merge with develop d17da5a59 preserves recipient-routed
+broadcasts alongside stable meeting publication IDs. A retry checks the
+original routing mode and retains feedback already recorded by recipients.
+On Windows with Python 3.12.14 in UTF-8 mode, 454 targeted tests passed and one
+was skipped. The run covered meeting and message publication, the database,
+group conversation, delivery-mode routing, and Team runtime.
+
 ## Current contract and remaining work
 
 The publication field contract is maintained in

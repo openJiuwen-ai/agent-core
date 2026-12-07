@@ -103,6 +103,10 @@ STRINGS: dict[str, str] = {
         "上下文来源成员名。不填默认从 leader 取。填某 teammate 名（如 'understander'）"
         "则从该成员取上下文。该成员必须已通过 spawn_teammate 拉起来，且为 in-process 模式"
     ),
+    "spawn_teammate.fork_source_member_only": (
+        "上下文来源成员名，fork 时必填。必须是已通过 spawn_teammate 拉起的 in-process 原生队友，"
+        "不能是 leader 自己（leader 运行在三方 harness 上，没有可继承的上下文）"
+    ),
     "spawn_teammate.fork_mode": (
         "保留 checkpoint 的哪一侧。可选值：'full'（源成员全部上下文，fork=true 时的默认）、"
         "'before'（checkpoint 之前的消息，命名 fork 时的默认）、"
@@ -230,6 +234,12 @@ STRINGS: dict[str, str] = {
     "view_expert_groups.member": "仅 get 使用，可选：只展开该专家团内这一个成员的详情",
     # ===== spawn_expert ========================================================
     # spawn_expert._desc lives in descs/cn/expert/spawn_expert.md
+    "spawn_expert.fork": "设为 true 时，在本地专家首次启动时注入登记时选定的上下文",
+    "spawn_expert.fork_source": "仅在 fork=true 时可填。省略或指定 Leader 时继承实时对话，指定其他成员时继承空闲原生队友最近完成的 Turn",
+    "spawn_expert.fork_source_member_only": (
+        "fork=true 时必填。指定一个空闲的进程内原生队友，继承它最近完成的 Turn；"
+        "不能指定 Leader（Leader 运行在三方 harness 上，没有可继承的上下文）"
+    ),
     "spawn_expert.expert": (
         "必填。单个专家的包名；给了 group 时是该专家团内的成员名（不能是 leader）"
     ),
@@ -376,10 +386,19 @@ STRINGS: dict[str, str] = {
         "'note'（单个任务完整的完成摘要与详情，需传 task_id）、"
         "'claimable'（可认领的 pending 任务）、'in_review'（指派给你验证、正在 in_review 的任务）"
     ),
+    "view_task.action_unreviewed": (
+        "查看模式：'list'（默认，所有任务摘要）、'get'（单个任务详情，需传 task_id）、"
+        "'note'（单个任务完整的完成摘要与详情，需传 task_id）、"
+        "'claimable'（可认领的 pending 任务）"
+    ),
     "view_task.task_id": "任务 ID — action=get / note 时必填，其他模式忽略",
     "view_task.status": (
         "仅 action=list 时使用的状态过滤："
         "pending/blocked/planning/in_progress/in_review/completed/cancelled，不传则返回全部"
+    ),
+    "view_task.status_unreviewed": (
+        "仅 action=list 时使用的状态过滤："
+        "pending/blocked/planning/in_progress/completed/cancelled，不传则返回全部"
     ),
     # ===== update_task =========================================================
     # update_task._desc lives in descs/cn/task/update_task.md
@@ -447,8 +466,7 @@ STRINGS: dict[str, str] = {
     "send_message.to": (
         '单个收件人：填 member_name（如 "backend-dev-1"）发送点对点 DM/私聊，仅你与该成员可见；'
         '填 "user"（仅 teammate 用于回复用户，leader 调用会被拒绝）；'
-        '填 "*" 广播到团队频道 channel，所有成员可见——一次广播会唤醒每一个成员各跑一轮 '
-        "LLM 交互，开销与团队规模成正比，仅用于全员必须知晓的公告，务必慎用。"
+        '填 "*" 登记团队广播；各成员可立即接收、延后接收或丢弃，广播成功不代表收到。'
         "多播不要填写本字段，改用 targets"
     ),
     "send_message.targets": (
@@ -458,6 +476,10 @@ STRINGS: dict[str, str] = {
     ),
     "send_message.content": "消息内容，应包含明确的行动指引或信息",
     "send_message.summary": "5-10 词摘要，用于消息预览和日志",
+    "send_message.broadcast_receipt_pending": (
+        "广播已登记，由各成员决定何时接收或丢弃。此结果不确认任何成员已收到。"
+        "没有明确回执时，只能说“尚未确认收到”；任务完成也不代表已收到。"
+    ),
     "send_message.error_group_to_user": (
         "群聊回复必须使用 group_send_message；send_message(to='user') 不是公开群消息入口。"
     ),
@@ -486,7 +508,7 @@ STRINGS: dict[str, str] = {
         '单个收件人："leader"（角色名，系统自动投递给真正的 Leader）、'
         '其他成员的 member_name（点对点私聊，用于协作沟通）、'
         '"user"（仅当收到的消息来源是 user 时用于回复），'
-        '或 "*" 广播给全体成员——一次广播会唤醒每一个成员各跑一轮 LLM 交互，务必慎用。'
+        '或 "*" 登记团队广播；各成员可延后接收或丢弃，广播成功不代表收到。'
         "多播不要填写本字段，改用 targets"
     ),
     "send_message_scheduled_peers.targets": (

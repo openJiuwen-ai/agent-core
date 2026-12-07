@@ -72,8 +72,12 @@ def render_tool_output(output: ToolOutput) -> str:
         The model-facing text, never empty.
     """
     if output.success:
-        return render_payload_text(output.data) or EMPTY_SUCCESS_TEXT
-    return output.error or render_payload_text(output.data) or EMPTY_FAILURE_TEXT
+        text = render_payload_text(output.data)
+        return text if text.strip() else EMPTY_SUCCESS_TEXT
+    if output.error and output.error.strip():
+        return output.error
+    text = render_payload_text(output.data)
+    return f"{EMPTY_FAILURE_TEXT}\n{text}" if text.strip() else EMPTY_FAILURE_TEXT
 
 
 class ToolCard(BaseCard):

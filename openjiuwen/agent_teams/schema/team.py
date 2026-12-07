@@ -142,6 +142,7 @@ class TeamRole(str, Enum):
     TEAMMATE = "teammate"
     HUMAN_AGENT = "human_agent"
     PASSIVE_HUMAN = "passive_human"
+    HOST_MANAGED = "host_managed"
     BRIDGE_AGENT = "bridge_agent"
     WORKER = "worker"
     EXTERNAL_CLI = "external_cli"
@@ -261,6 +262,7 @@ class TeamMemberSpec(MemberSpecBase):
         TeamRole.TEAMMATE,
         TeamRole.HUMAN_AGENT,
         TeamRole.PASSIVE_HUMAN,
+        TeamRole.HOST_MANAGED,
     ] = TeamRole.TEAMMATE
     goal: Optional[bool] = None
     """Per-member goal-mode switch, meaningful only when the team sets
@@ -595,11 +597,19 @@ class TeamSpec(BaseModel):
     ``TeamRuntimeContext`` (external CLI member spawn) resolve the same
     tool set and prompt as in-process members.
     """
+    enable_message_delivery_modes: bool = False
     enable_member_messaging: bool = False
     """Scheduled peer messaging — mirrors ``TeamAgentSpec.enable_member_messaging``.
 
     Carried for the same reason as ``dispatch_mode``: an external CLI member's
     ``send_message`` variant has to match the prompt it was spawned with.
+    """
+    enable_task_verification: bool = False
+    """Task verification — mirrors ``TeamAgentSpec.enable_task_verification`` (F_62).
+
+    Carried for the same reason as ``enable_member_messaging``: an external CLI
+    member keeps ``verify_task`` only when the prompt it was spawned with
+    describes the verify gate.
     """
     max_subtask_depth: int = 0
     """Member subtask ceiling — mirrors ``TeamAgentSpec.max_subtask_depth`` (F_128).
@@ -703,6 +713,18 @@ class TeamRuntimeContext(BaseModel):
     """
     team_prompt: Optional[str] = None
     """Team-level prompt (DB ``team_info.prompt``), same lifecycle as ``team_desc``."""
+    team_task_verification: Optional[bool] = None
+    """Team-level task verification (DB ``team_info.enable_task_verification``).
+
+    The effective value ``build_team`` settled -- the leader may narrow the
+    spec's ceiling -- resolved at spawn time like ``team_desc``. A member's
+    backend, prompt and tool set follow it; ``None`` (no team row yet) falls
+    back to ``TeamAgentSpec.enable_task_verification``.
+    """
+
+    def task_verification(self, spec_value: bool) -> bool:
+        """The team's task-verification flag: the ``team_info`` value, else the spec's."""
+        return self.team_task_verification if self.team_task_verification is not None else spec_value
     messager_config: Optional[MessagerTransportConfig] = None
     db_config: DatabaseConfig = Field(default_factory=DatabaseConfig)
     member_model: Optional[TeamModelConfig] = None
@@ -750,6 +772,7 @@ class TeamRuntimeContext(BaseModel):
             "to tighten the base config. None when no override was specified."
         ),
     )
+    agent_template_ref: dict[str, str | None] | None = None
     agent_template_spec: Optional[dict[str, Any]] = None
     """Capability snapshot of a member spawned from an expert template.
 

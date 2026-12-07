@@ -3,6 +3,7 @@
 
 """A team leader driven by a third-party harness instead of the local DeepAgent."""
 
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
@@ -10,6 +11,9 @@ from pydantic import ValidationError
 
 from openjiuwen.agent_teams.external.cli_agent import spawn as cli_spawn
 from openjiuwen.agent_teams.external.member_runtime import ExternalHarnessMemberRuntime, checkpoint_to_dict
+from openjiuwen.agent_teams.rails.team_context import get_team_backend
+from openjiuwen.agent_teams.schema.build_context import BuildContext
+from openjiuwen.core.sys_operation.execution_environment import ExecutionEnvironment
 from openjiuwen.agent_teams.schema.blueprint import LeaderSpec, StorageSpec, TeamAgentSpec, TransportSpec
 from openjiuwen.agent_teams.schema.deep_agent_spec import DeepAgentSpec
 from openjiuwen.agent_teams.schema.team import ExternalCliAgentSpec
@@ -88,6 +92,42 @@ def test_leader_with_cli_agent_is_built_on_the_external_runtime() -> None:
     assert "OPENJIUWEN_TEAM_JOIN" not in runtime.harness.config.env
     # Nobody is above the leader: a failed turn has to reach the user's stream.
     assert runtime._adapter._emit_turn_failure is True
+
+
+@dataclass
+class _IdentityBuildContext(BuildContext):
+    """Platform context whose policy names the member it was derived for."""
+
+    async def resolve_execution_environment(self) -> ExecutionEnvironment:
+        assert get_team_backend(self) is not None, "the member's team backend must be injected"
+        return ExecutionEnvironment(overrides={"GIT_AUTHOR_NAME": self.member_name})
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_external_member_starts_with_the_platform_execution_environment() -> None:
+    """The per-member policy a native member gets per tool call reaches the provider env."""
+    base_context = _IdentityBuildContext()
+    spec = _spec("ext_leader_env", build_context=base_context)
+    _agent, runtime = await _started_leader(spec, _TeamSession())
+    try:
+        context = runtime.harness.start_contexts[-1]
+        assert context.env["GIT_AUTHOR_NAME"] == context.agent_name
+        assert context.agent_name
+        # The member's extras are its own: the platform's base context is untouched.
+        assert get_team_backend(base_context) is None
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_external_member_without_a_platform_context_gets_no_policy_env() -> None:
+    _agent, runtime = await _started_leader(_spec("ext_leader_no_env"), _TeamSession())
+    try:
+        assert dict(runtime.harness.start_contexts[-1].env) == {}
+    finally:
+        await runtime.stop()
 
 
 @pytest.mark.asyncio
@@ -284,9 +324,44 @@ async def test_restored_history_with_a_provider_checkpoint_is_kept() -> None:
             },
             "cannot drive a leader",
         ),
-        ({"enable_fork": True}, "enable_fork"),
     ],
 )
 def test_spec_rejects_a_leader_harness_the_team_cannot_host(overrides: dict[str, Any], message: str) -> None:
     with pytest.raises(ValidationError, match=message):
         _spec("ext_leader_invalid", **overrides)
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_leader_with_fork_forks_only_from_native_teammates() -> None:
+    session = _TeamSession()
+    _agent, runtime = await _started_leader(_spec("ext_leader_fork", enable_fork=True), session)
+    try:
+        names = await _tool_names(runtime)
+        assert "list_checkpoints" in names
+        assert "checkpoint" not in names
+        backend = _agent.team_backend
+        assert backend.leader_forkable() is False
+        assert backend.fork_source_error(None) is not None
+        assert backend.fork_source_error(backend.leader_member_name) is not None
+        assert backend.fork_source_error("reader") is None
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_user_input_with_a_run_context_reaches_the_external_leader(monkeypatch: pytest.MonkeyPatch) -> None:
+    from openjiuwen.core.common.run_context import RunContext
+
+    agent = _spec("ext_leader_run_context").build()
+    runtime = agent.resources.harness
+    delivered: list[tuple[Any, bool]] = []
+
+    # The MemberRuntime signature: no request-local context argument.
+    async def send(content: Any, *, immediate: bool = False) -> None:
+        delivered.append((content, immediate))
+
+    monkeypatch.setattr(runtime, "send", send)
+    await agent.deliver_input("hello", use_steer=True, run_context=RunContext(extra={"request": "r1"}))
+    assert delivered == [("hello", True)]

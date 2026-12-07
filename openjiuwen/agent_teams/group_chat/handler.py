@@ -89,6 +89,7 @@ async def post_message(conversation, message_manager, sender: str, content: str,
     """
     from openjiuwen.agent_teams.context import reset_session_id, set_session_id
     from openjiuwen.agent_teams.schema.status import MEMBER_DEPARTED_STATUSES
+    from openjiuwen.agent_teams.schema.team import TeamRole
 
     for label, value in (("sender", sender), ("client_message_id", client_message_id)):
         if not isinstance(value, str) or not value.strip() or len(value) > 255:
@@ -106,8 +107,10 @@ async def post_message(conversation, message_manager, sender: str, content: str,
     token = set_session_id(conversation.session_id)
     try:
         await db.initialize()
-        if await db.team.get_team(conversation.team_name) is None:
+        team = await db.team.get_team(conversation.team_name)
+        if team is None:
             raise ValueError("Group team does not exist")
+        leader_member_name = team.leader_member_name or ""
 
         async def member(name):
             value = await db.member.get_member(name, conversation.team_name)
@@ -119,10 +122,16 @@ async def post_message(conversation, message_manager, sender: str, content: str,
         mentions = list(dict.fromkeys(mentions))
         targets = []
         for name in mentions:
-            if name != "user" and (await member(name)).role != "passive_human":
+            if name == "user":
+                continue
+            target = await member(name)
+            if target.role == TeamRole.LEADER.value or (leader_member_name and name == leader_member_name):
+                raise ValueError(f"Group leader cannot be mentioned: {name}")
+            if target.role not in ("passive_human", "host_managed"):
                 targets.append(name)
         meta = dict(type="group_chat", client_message_id=client_message_id,
                     sender_name=author.display_name if author else "user", mentions=mentions, attachments=attachments)
+        meta["delivery_feedback"] = {name: {"state": "pending", "mode": None} for name in targets}
         identity = str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(
             [conversation.team_name, conversation.session_id, client_message_id], ensure_ascii=False)))
         stored = await db.message.get_message(identity)

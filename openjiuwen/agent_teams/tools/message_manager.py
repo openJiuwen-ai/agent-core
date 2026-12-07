@@ -13,6 +13,7 @@ from typing import (
     Optional,
 )
 
+from openjiuwen.agent_teams.schema.status import TaskStatus
 from openjiuwen.agent_teams.messager import Messager
 from openjiuwen.agent_teams.schema.events import (
     BroadcastEvent,
@@ -25,6 +26,68 @@ from openjiuwen.agent_teams.tools.database import TeamDatabase, TeamMessageBase
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import raise_error
 from openjiuwen.core.common.logging import team_logger
+
+
+MODE_KEY = "private_delivery_mode"
+MODES = ("steer", "follow_up", "abort")
+ACTIVE_TASKS = frozenset(
+    status.value for status in (TaskStatus.PLANNING, TaskStatus.IN_PROGRESS, TaskStatus.IN_REVIEW)
+)
+
+
+def message_metadata(message):
+    raw = getattr(message, "meta", None)
+    try:
+        value = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def read_delivery(message):
+    raw = message_metadata(message)
+    if getattr(message, "broadcast", False) or raw.get(MODE_KEY) not in MODES:
+        return None, {}
+    tasks = raw.get("target_tasks")
+    return raw[MODE_KEY], tasks if isinstance(tasks, dict) else {}
+
+
+def is_receiver_routed(message):
+    return getattr(message, "broadcast", False) and message_metadata(message).get("receiver_routed") is True
+
+
+def parse_approval_message(msg: TeamMessageBase) -> dict | None:
+    """Recognize control mail independently of its validity and sender."""
+    if msg.protocol != "json" or not msg.content or msg.broadcast:
+        return None
+    try:
+        data = json.loads(msg.content)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(data, dict) or data.get("type") != "tool_approval_result":
+        return None
+    return data
+
+
+def validate_approval_payload(data: dict) -> dict | None:
+    """Keep historical optional nulls compatible without coercing decisions."""
+    tool_call_id = data.get("tool_call_id")
+    if not isinstance(tool_call_id, str) or not tool_call_id.strip() or not isinstance(data.get("approved"), bool):
+        return None
+    feedback = data.get("feedback", "")
+    auto_confirm = data.get("auto_confirm", False)
+    if feedback is None:
+        feedback = ""
+    if auto_confirm is None:
+        auto_confirm = False
+    if not isinstance(feedback, str) or not isinstance(auto_confirm, bool):
+        return None
+    return {
+        "tool_call_id": tool_call_id,
+        "approved": data["approved"],
+        "feedback": feedback,
+        "auto_confirm": auto_confirm,
+    }
 
 
 class TeamMessageManager:
@@ -71,9 +134,17 @@ class TeamMessageManager:
         if (row.team_name, row.from_member_name, row.content, row.to_member_name,
                 row.broadcast, row.protocol) != (self.team_name, sender, content, to, broadcast, protocol):
             raise_error(StatusCode.AGENT_TEAM_STATE_INVALID, reason="Message ID belongs to different content")
-        if (json.loads(row.meta) if row.meta else None) != (meta or None):
+        stored_meta = json.loads(row.meta) if row.meta else None
+        if broadcast and isinstance(stored_meta, dict) and stored_meta.get("receiver_routed") is True:
+            # Recipient decisions can change between publication attempts.
+            stored_meta["delivery_feedback"] = {}
+        if stored_meta != (meta or None):
             raise_error(StatusCode.AGENT_TEAM_STATE_INVALID, reason="Message ID belongs to different metadata")
         return True
+
+    async def host_managed_recipients(self, names: list[str]) -> set[str]:
+        """Identify direct recipients that require a public group mention instead."""
+        return await self.db.member.host_managed_members(self.team_name, names)
 
     async def send_message(
         self,
@@ -94,11 +165,18 @@ class TeamMessageManager:
             from_member_name: Override sender ID. Defaults to self.member_name.
             protocol: Message format — ``"plain"`` for normal text,
                 ``"json"`` for structured payloads.
-            meta: Framework-only delivery payload (template key + refs +
-                params). Not reachable from the send_message tool — only the
-                framework (scheduler handoffs) sets it. See
-                ``message_template.py``.
+            meta: Framework-owned metadata, e.g. a scheduler template or
+                validated private delivery mode. Callers of the send_message
+                tool cannot provide arbitrary metadata.
+            message_id: Optional stable publication ID.
+
+        Returns:
+            The persisted message ID, or None if the recipient is host-managed
+            or persistence failed.
         """
+        if await self.host_managed_recipients([to_member_name]):
+            team_logger.warning("Direct message rejected for host-managed recipient %s", to_member_name)
+            return None
         sender = from_member_name or self.member_name
         supplied_id = message_id is not None
         message_id = message_id or str(uuid.uuid4())
@@ -152,6 +230,7 @@ class TeamMessageManager:
         *,
         message_id: str | None = None,
         protocol: str = "plain",
+        receiver_routed: bool = False,
     ) -> Optional[str]:
         """Send a broadcast message.
 
@@ -159,11 +238,15 @@ class TeamMessageManager:
             content: Message content.
             from_member_name: Override sender ID. Defaults to
                 ``self.member_name``.
+            message_id: Optional stable publication ID.
+            protocol: Message format (``"plain"`` / ``"json"``).
+            receiver_routed: Let recipients choose how to handle delivery.
         """
         sender = from_member_name or self.member_name
         supplied_id = message_id is not None
         message_id = message_id or str(uuid.uuid4())
-        exists = supplied_id and await self._publication_exists(message_id, sender, content, None, True, protocol)
+        meta = {"receiver_routed": True, "delivery_feedback": {}} if receiver_routed else None
+        exists = supplied_id and await self._publication_exists(message_id, sender, content, None, True, protocol, meta)
 
         success = exists or await self.db.message.create_message(
             message_id=message_id,
@@ -173,17 +256,20 @@ class TeamMessageManager:
             to_member_name=None,
             broadcast=True,
             protocol=protocol,
+            meta=meta,
         )
         if not success and supplied_id:
-            success = await self._publication_exists(message_id, sender, content, None, True, protocol)
+            success = await self._publication_exists(message_id, sender, content, None, True, protocol, meta)
         if not success:
             team_logger.error(f"Failed to create broadcast message {message_id}")
             return None
 
-        await self.publish_broadcast(message_id, sender)
+        await self.publish_broadcast(message_id, sender, receiver_routed=receiver_routed)
         return message_id
 
-    async def publish_broadcast(self, message_id: str, from_member_name: str) -> None:
+    async def publish_broadcast(
+        self, message_id: str, from_member_name: str, *, receiver_routed: bool = False,
+    ) -> None:
         """Publish an already persisted broadcast (also used after group history sync)."""
         try:
             await self.messager.publish(
@@ -193,6 +279,7 @@ class TeamMessageManager:
                         message_id=message_id,
                         team_name=self.team_name,
                         from_member_name=from_member_name,
+                        receiver_routed=receiver_routed,
                     )
                 ),
             )
@@ -230,11 +317,16 @@ class TeamMessageManager:
             message_ids: Optional distinct publication IDs in recipient order.
 
         Returns:
-            The created message ids in recipient order, or an empty list when
-            there were no recipients or the batch write failed.
+            The persisted message IDs in recipient order, or an empty list
+            if the batch is empty, includes a host-managed recipient, or fails.
         """
         sender = from_member_name or self.member_name
         if not to_member_names:
+            return []
+
+        blocked = await self.host_managed_recipients(to_member_names)
+        if blocked:
+            team_logger.warning("Multicast rejected for host-managed recipients %s", sorted(blocked))
             return []
 
         if message_ids is not None and len(message_ids) != len(to_member_names):
@@ -433,8 +525,12 @@ class TeamMessageManager:
             return 0
 
         direct_ids = [m.message_id for m in messages if not m.broadcast]
-        broadcasts = [m for m in messages if m.broadcast]
-        ids = list(direct_ids)
+        tracked = []
+        for message in messages:
+            if message.broadcast and "delivery_feedback" in message_metadata(message):
+                tracked.append(message)
+        broadcasts = [m for m in messages if m.broadcast and m not in tracked]
+        ids = list(direct_ids) + [m.message_id for m in tracked]
         if broadcasts:
             newest_broadcast = max(broadcasts, key=lambda m: m.timestamp)
             ids.append(newest_broadcast.message_id)

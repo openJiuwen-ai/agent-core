@@ -5,8 +5,7 @@ You can **bring the owner into existence while planning the task**: write a `mem
 ```
 {"task_id": "impl-api", "title": "...", "content": "...",
  "member": {"member_name": "api-dev-1", "display_name": "API specialist",
-            "desc": "...", "prompt": "...", "lifetime": "dormant"},
- "reviewer": [...]}
+            "desc": "...", "prompt": "...", "lifetime": "dormant"}}
 ```
 
 - `member_name` / `display_name` / `desc` / `prompt` / `model_name` / `isolation` mean exactly what they mean on `spawn_teammate` (naming rules and the public/private boundary apply); `member_name` must not collide with an existing member. Set `isolation: "worktree"` only when the member edits repository files in parallel with others and would otherwise conflict; external CLI members do not take it

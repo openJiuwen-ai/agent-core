@@ -24,7 +24,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterable, List
 from pydantic import BaseModel, Field
 
 from openjiuwen.core.common.exception.codes import StatusCode
-from openjiuwen.core.common.exception.errors import BaseError, build_error, raise_error
+from openjiuwen.core.common.exception.errors import BaseError, ModelError, build_error, raise_error
 from openjiuwen.core.common.logging import logger
 
 try:
@@ -46,6 +46,12 @@ from openjiuwen.core.context_engine.usage import (
     ContextUsageAnalyzer,
     SessionKVCacheAggregator,
     request_usage_from_metadata,
+)
+from openjiuwen.core.events.builtins.event_types.prompt_compose import (
+    PROMPT_COMPOSE,
+    PromptComposeInput,
+    PromptComposeOutput,
+    PromptSectionSpec,
 )
 from openjiuwen.core.foundation.llm import (
     OPENJIUWEN_MESSAGE_ORIGIN_EXTERNAL_USER,
@@ -70,6 +76,8 @@ from openjiuwen.core.kv_cache.kv_cache_metadata import (
 )
 from openjiuwen.core.session import with_session
 from openjiuwen.core.session.agent import Session, create_agent_session
+from openjiuwen.core.session.checkpointer.step_storage import StepResume
+from openjiuwen.core.session.interaction.base import AgentInterrupt
 from openjiuwen.core.session.stream import OutputSchema
 from openjiuwen.core.session.stream.base import StreamMode
 from openjiuwen.core.single_agent.base import BaseAgent
@@ -92,26 +100,50 @@ from openjiuwen.core.single_agent.rail.base import (
     MODEL_VISIBLE_OUTPUT_EMITTED_KEY,
     AgentCallbackContext,
     AgentCallbackEvent,
+    AgentTerminationReason,
     InvokeInputs,
     ModelCallInputs,
     SteeringDrainInputs,
     UserMessageInputs,
+    _NonRetryableRailError,
     bind_usage_attribution,
     bind_usage_invocation_id,
+    claim_terminal_frame,
+    current_termination_reason,
     current_usage_attribution,
     current_usage_delegation,
     current_usage_invocation_id,
     rail,
+    reason_for_result,
+    record_termination_reason,
     reset_usage_attribution,
     reset_usage_invocation_id,
+    terminal_frame_reason,
+    termination_reason_of,
 )
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+from openjiuwen.core.single_agent.tool_call_events import react_tool_call_scope
+
+
+def _is_model_error(err: BaseError) -> bool:
+    """Whether a framework error belongs to the model error family.
+
+    Production model errors are built from ``StatusCode.MODEL_*`` (whose name
+    carries the ``MODEL_`` prefix) and map to the generic ``FrameworkError``
+    class; an explicitly constructed ``ModelError`` counts as well.
+    """
+    if isinstance(err, ModelError):
+        return True
+    status = getattr(err, "status", None)
+    return str(getattr(status, "name", "")).startswith("MODEL_")
+
 
 _IDENTITY_SECTION = "identity"
 _SKILLS_SECTION = "legacy_skills"
 _IDENTITY_SECTION_PRIORITY = 10
 _SKILLS_SECTION_PRIORITY = 90
 _PROMPT_ATTACHMENT_COMMIT_CALLBACKS_KEY = "_openjiuwen_prompt_attachment_commit_callbacks"
+_PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY = "_openjiuwen_prompt_attachment_rebuild_callbacks"
 _IMAGE_INPUT_SCAN_MAX_DEPTH = 8
 # UserMessage metadata: content indexes of tool images the model sees only until
 # it answers (multimodal item ``"keep_in_context": False``).
@@ -560,6 +592,23 @@ class InterruptionState(BaseInterruptionState):
 FinalRequestCheck = Callable[[AgentCallbackContext], Awaitable[Optional[Dict[str, Any]]]]
 
 
+@dataclass(frozen=True)
+class _AbortPersistResult:
+    """Outcome of persisting the cleaned context after an abort.
+
+    ``steps_closed`` tells ``invoke`` that the abort path already closed this
+    run's step track, so its ``finally`` must not close it a second time after
+    ``commit`` has cleared the records.
+    """
+
+    persisted: bool
+    steps_closed: bool = False
+
+
+class _PromptAttachmentRecoveryError(_NonRetryableRailError):
+    """The final request could not recover its required attachment snapshot."""
+
+
 class ReActAgent(BaseAgent):
     """ReAct paradigm Agent implementation
     ReAct loop: Reasoning -> Acting -> Observation -> Repeat
@@ -600,6 +649,9 @@ class ReActAgent(BaseAgent):
         self._llm = None
         self.prompt_builder: SystemPromptBuilder = SystemPromptBuilder()
         self.system_prompt_builder: SystemPromptBuilder = self.prompt_builder
+        self._is_team_agent = False
+        self._usage_build_context: Any = None
+        self._usage_agent_id: str | None = None
         super().__init__(card)
         self._hitl_handler = ToolInterruptHandler(self)
         self._ability_manager.set_context_engine(self.context_engine)
@@ -627,6 +679,27 @@ class ReActAgent(BaseAgent):
         exception recovery follow it; cancellation still propagates.
         """
         self._final_request_check = check
+
+    @property
+    def is_team_agent(self) -> bool:
+        """Whether this agent is running as a member of an agent team."""
+        return self._is_team_agent
+
+    def set_runtime_context(
+        self,
+        *,
+        is_team_agent: bool,
+        usage_build_context: Any = None,
+        usage_agent_id: str | None = None,
+    ) -> None:
+        """Set host-owned runtime metadata for nested harness execution.
+
+        Harnesses use this public boundary to configure prompt composition mode
+        and usage attribution without reaching into private agent state.
+        """
+        self._is_team_agent = is_team_agent
+        self._usage_build_context = usage_build_context
+        self._usage_agent_id = usage_agent_id
 
     async def _final_request_finish(self, ctx: AgentCallbackContext) -> Optional[Dict[str, Any]]:
         """The installed check's result for this final request; None when none is installed or it allows the call."""
@@ -985,7 +1058,9 @@ class ReActAgent(BaseAgent):
             ctx.inputs = previous_inputs
         if not parts:
             return
-        await self._sync_prompt_attachments(ctx, context)
+        attachment_manager = getattr(self, "prompt_attachment_manager", None)
+        if getattr(attachment_manager, "group_after_user_message", False) is not True:
+            await self._sync_prompt_attachments(ctx, context)
         body = "\n".join(parts)
         await context.add_messages(
             UserMessage(
@@ -1052,7 +1127,7 @@ class ReActAgent(BaseAgent):
             preview_messages.insert(0, SystemMessage(content=preview_system_prompt))
         return preview_messages
 
-    async def _call_model(
+    async def _execute_model_step(
         self,
         ctx: AgentCallbackContext,
         context: ModelContext,
@@ -1083,6 +1158,8 @@ class ReActAgent(BaseAgent):
         rail_attempt_cap = {"_rail_max_attempts": 1} if finalizing else {}
         try:
             ai_message = await self._railed_model_call(ctx, **rail_attempt_cap)
+        except _PromptAttachmentRecoveryError:
+            raise
         except Exception as exc:
             if ctx.extra.get("_model_exception_recovery_attempted"):
                 raise
@@ -1114,6 +1191,8 @@ class ReActAgent(BaseAgent):
                 react_iteration=int(ctx.extra.get("_react_iteration", 0) or 0),
             )
             ai_message = await self._railed_model_call(ctx, **rail_attempt_cap)
+        finally:
+            ctx.extra.pop(_PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY, None)
 
         if not isinstance(ai_message, AssistantMessage):
             return ai_message
@@ -1121,6 +1200,92 @@ class ReActAgent(BaseAgent):
         log_llm_response(logger, ai_message)
 
         return ai_message
+
+    @staticmethod
+    def _next_turn_step(ctx: AgentCallbackContext) -> tuple[str, int] | None:
+        turn_state = ctx.extra.get("_turn_state")
+        if turn_state is None:
+            return None
+        turn_id = getattr(turn_state, "turn_id", None)
+        if not isinstance(turn_id, str) or not turn_id:
+            return None
+        step_index = getattr(turn_state, "step_index", None)
+        if not isinstance(step_index, int) or isinstance(step_index, bool):
+            return None
+        if step_index < 0:
+            return None
+        turn_state.step_index = step_index + 1
+        return turn_id, step_index
+
+    async def _call_model(
+        self,
+        ctx: AgentCallbackContext,
+        context: ModelContext,
+        tools: Optional[List[ToolInfo]],
+    ) -> object:
+        """Run one model step directly or through the active turn event bus."""
+        from openjiuwen.core.events import Event
+        from openjiuwen.core.events.builtins.event_types.turn import (
+            TURN_STEP,
+            TurnStepInput,
+            TurnStepTriggerContext,
+            apply_turn_step_output,
+            build_turn_step_message,
+            turn_step_core_executed,
+            validate_turn_step_identity,
+        )
+        from openjiuwen.core.runner import Runner
+
+        step = self._next_turn_step(ctx)
+        bus = Runner.get_extension_bus()
+        if step is None or bus is None:
+            return await self._execute_model_step(ctx, context, tools)
+
+        turn_id, index = step
+        step_input = TurnStepInput(
+            turn_id=turn_id,
+            index=index,
+            model=str(self._config.model_name or ""),
+            agent_id=getattr(self.card, "id", None),
+        )
+
+        async def execute_step(final_input: TurnStepInput) -> object:
+            if final_input != step_input:
+                raise_error(
+                    StatusCode.EVENTS_PAYLOAD_INVALID,
+                    reason="turn.step input cannot be modified",
+                )
+            return await self._execute_model_step(ctx, context, tools)
+
+        trigger_context = TurnStepTriggerContext(execute_step=execute_step)
+        output = await bus.trigger(
+            Event(TURN_STEP, step_input),
+            ctx.session,
+            trigger_context=trigger_context,
+        )
+        step_output = validate_turn_step_identity(output, turn_id, index)
+
+        if not turn_step_core_executed(trigger_context):
+            message = build_turn_step_message(
+                step_output,
+                turn_id=turn_id,
+                index=index,
+            )
+            ctx.inputs.response = message
+            return message
+
+        original = trigger_context.original_result
+        if not isinstance(original, AssistantMessage):
+            return original
+
+        message = apply_turn_step_output(
+            original,
+            step_output,
+            turn_id=turn_id,
+            index=index,
+        )
+        ctx.inputs.response = message
+        return message
 
     async def _recover_from_model_exception(
         self,
@@ -1185,6 +1350,8 @@ class ReActAgent(BaseAgent):
         self,
         ctx: AgentCallbackContext,
         context: ModelContext,
+        *,
+        force_snapshot: bool = False,
     ) -> None:
         """Append changed prompt attachments to conversation history."""
         manager = getattr(self, "prompt_attachment_manager", None)
@@ -1192,15 +1359,25 @@ class ReActAgent(BaseAgent):
         if not callable(sync_to_context):
             return
         session_id = ctx.session.get_session_id() if ctx.session is not None else context.session_id()
-        try:
-            await sync_to_context(context, session_id)
-        except Exception as exc:  # noqa: BLE001 - attachment updates must not block the model
-            logger.warning(
-                "[ReActAgent] prompt attachment history sync failed: %s",
-                exc,
-                exc_info=True,
-            )
-            return
+        if force_snapshot or await self._needs_prompt_attachment_recovery(ctx, context):
+            await self._rebuild_prompt_attachments(ctx)
+            try:
+                await sync_to_context(context, session_id, force_snapshot=True)
+            except Exception as exc:  # noqa: BLE001 - propagate a request preparation failure
+                raise _PromptAttachmentRecoveryError(f"failed to write prompt attachment snapshot: {exc}") from exc
+        else:
+            try:
+                if self._is_team_agent:
+                    await sync_to_context(context, session_id, trigger_events=False)
+                else:
+                    await sync_to_context(context, session_id)
+            except Exception as exc:  # noqa: BLE001 - preserve legacy best-effort updates
+                logger.warning(
+                    "[ReActAgent] prompt attachment history sync failed: %s",
+                    exc,
+                    exc_info=True,
+                )
+                return
 
         callbacks = ctx.extra.pop(_PROMPT_ATTACHMENT_COMMIT_CALLBACKS_KEY, [])
         if not isinstance(callbacks, list):
@@ -1219,32 +1396,80 @@ class ReActAgent(BaseAgent):
                     exc_info=True,
                 )
 
+    @staticmethod
+    async def _rebuild_prompt_attachments(ctx: AgentCallbackContext) -> None:
+        callbacks = ctx.extra.get(_PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY, {})
+        if not isinstance(callbacks, dict):
+            cause = TypeError(f"expected a dict, got {type(callbacks).__name__}")
+            raise _PromptAttachmentRecoveryError(
+                f"invalid prompt attachment rebuild callback registry: {cause}"
+            ) from cause
+        for section, rebuild in tuple(callbacks.items()):
+            try:
+                if not callable(rebuild):
+                    raise TypeError("callback is not callable")
+                result = rebuild()
+                if not inspect.isawaitable(result):
+                    raise TypeError("callback must return an awaitable")
+                if await result is False:
+                    raise RuntimeError("provider did not rebuild the section")
+            except Exception as exc:  # noqa: BLE001 - identify the failed section
+                raise _PromptAttachmentRecoveryError(
+                    f"prompt attachment rebuild callback for {section!r} failed: {exc}"
+                ) from exc
+
+    async def _needs_prompt_attachment_recovery(
+        self, ctx: AgentCallbackContext, context: ModelContext, *, window: ContextWindow | None = None,
+    ) -> bool:
+        manager = getattr(self, "prompt_attachment_manager", None)
+        if getattr(manager, "group_after_user_message", False) is not True or self._is_team_agent:
+            return False
+        session_id = ctx.session.get_session_id() if ctx.session is not None else context.session_id()
+        try:
+            return await manager.needs_compaction_recovery(context, session_id, window=window)
+        except Exception as exc:  # noqa: BLE001 - a failed check cannot authorize a request
+            raise _PromptAttachmentRecoveryError(f"failed to check prompt attachment snapshot: {exc}") from exc
+
     async def _build_model_context_window(
         self,
         ctx: AgentCallbackContext,
         *,
         model_client_config: Any = None,
+        compose: bool = True,
+        commit_attachments: bool = True,
+        force_attachment_snapshot: bool = False,
     ) -> tuple[ContextWindow, tuple[tuple[ContextCategory, str, str], ...]]:
         """Build the final context window used by a model request.
 
-        Keep this preparation shared by the provider call and out-of-band
-        context operations that need to report the usage of the next request.
-        In particular, usage must observe the same prompt attachment sync,
-        context processors, truncation, and window mutators as the request
-        path instead of assembling a second approximate window.
+        Out-of-band usage keeps the same window projection but skips attachment
+        commits and processors that can rewrite context.
         """
         # Enforce the finalization boundary after BEFORE_MODEL_CALL rails, which
         # can otherwise reintroduce tools even when _call_model receives None.
         if ctx.extra.get("_finalizing_max_iterations"):
             ctx.inputs.tools = None
-        usage_prompt_sections = tuple(self._context_usage_prompt_sections())
-        final_system = [SystemMessage(content=self.prompt_builder.build())]
-        await self._sync_prompt_attachments(ctx, ctx.context)
+        compose_output = await self._compose_prompt_sections(ctx) if compose else None
+        if compose_output is None:
+            ctx.extra.pop("_prompt_compose_sections", None)
+            final_prompt = self.prompt_builder.build()
+            usage_prompt_sections = tuple(self._context_usage_prompt_sections())
+        else:
+            ctx.extra["_prompt_compose_sections"] = compose_output.sections
+            final_prompt = self.prompt_builder.render_sections(section.text for section in compose_output.sections)
+            usage_prompt_sections = tuple(self._context_usage_prompt_sections(compose_output.sections))
+        final_system = [SystemMessage(content=final_prompt)]
+        if commit_attachments:
+            if force_attachment_snapshot:
+                await self._sync_prompt_attachments(ctx, ctx.context, force_snapshot=True)
+            else:
+                await self._sync_prompt_attachments(ctx, ctx.context)
 
         context_window_kwargs = self._build_context_window_kwargs(
             ctx,
             final_system,
         )
+        if not commit_attachments:
+            context_window_kwargs["run_processors"] = False
         attachment_manager = getattr(self, "prompt_attachment_manager", None)
         build_window_mutator = getattr(attachment_manager, "build_model_window_mutator", None)
         if callable(build_window_mutator):
@@ -1255,10 +1480,15 @@ class ReActAgent(BaseAgent):
                 model_client_config = getattr(self._llm, "model_client_config", None)
             if model_client_config is None:
                 model_client_config = getattr(self._config, "model_client_config", None)
+            compaction_options = (
+                {"track_compaction": True}
+                if getattr(attachment_manager, "group_after_user_message", False) is True else {}
+            )
             context_window_kwargs["window_mutators"] = [
                 build_window_mutator(
                     session_id=attachment_session_id,
                     model_client_config=model_client_config,
+                    **compaction_options,
                 )
             ]
         context_window_kwargs.setdefault("window_mutators", []).append(self._hide_answered_images_shown_once)
@@ -1271,6 +1501,60 @@ class ReActAgent(BaseAgent):
         if ctx.extra.get("_finalizing_max_iterations"):
             ctx.inputs.tools = None
         return context_window, usage_prompt_sections
+
+    async def _compose_prompt_sections(self, ctx: AgentCallbackContext) -> PromptComposeOutput | None:
+        """Trigger prompt composition at the final post-rail render boundary.
+
+        Team members already have their own builder populated by
+        ``TeamPolicyRail``. They share a session id, so the CORE
+        ``prompt.compose`` handler cannot use that id to identify the current
+        member without risking another member's builder being rendered here.
+        """
+        if self._is_team_agent:
+            return None
+
+        from openjiuwen.core.events import Event
+        from openjiuwen.core.runner import Runner
+
+        bus = Runner.get_extension_bus()
+        if bus is None:
+            return None
+        if ctx.session is None:
+            return None
+
+        from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
+
+        session_id = ctx.session.get_session_id()
+        bound_agent = get_agent_runtime().get(session_id)
+        if bound_agent is None or not callable(getattr(bound_agent, "compose_prompt_sections", None)):
+            # Standalone ReActAgent callers can publish the Bus for unrelated
+            # events without having a DeepAgent composition owner.
+            return None
+
+        prompt_mode = getattr(self.prompt_builder, "mode", None)
+        compose_input = PromptComposeInput(
+            model=str(self._config.model_name or ""),
+            prompt_model=None,
+            surfaces=(),
+            tools=tuple(
+                str(getattr(tool, "name", ""))
+                for tool in (getattr(ctx.inputs, "tools", None) or ())
+                if str(getattr(tool, "name", ""))
+            ),
+            output_style=None,
+            traits=(),
+            detail={
+                "language": str(getattr(self.prompt_builder, "language", "")),
+                "prompt_mode": getattr(prompt_mode, "value", prompt_mode),
+            },
+        )
+        output = await bus.trigger(
+            Event(PROMPT_COMPOSE, compose_input),
+            ctx.session,
+        )
+        if not isinstance(output, PromptComposeOutput):
+            raise_error(StatusCode.EVENTS_PAYLOAD_INVALID, reason="prompt.compose returned an invalid output")
+        return output
 
     @staticmethod
     async def _hide_answered_images_shown_once(_context: ModelContext, window: ContextWindow) -> ContextWindow:
@@ -1303,18 +1587,28 @@ class ReActAgent(BaseAgent):
         ]
         return message.model_copy(update={"content": content})
 
-    def _context_usage_prompt_sections(self) -> list[tuple[ContextCategory, str, str]]:
+    def _context_usage_prompt_sections(
+        self,
+        composed_sections: Iterable[PromptSectionSpec] | None = None,
+    ) -> list[tuple[ContextCategory, str, str]]:
         """Return builder sections using the four-category product taxonomy."""
         sections: list[tuple[ContextCategory, str, str]] = []
-        get_sections_for_build = getattr(self.prompt_builder, "_get_sections_for_build", None)
-        prompt_sections = (
-            get_sections_for_build()
-            if callable(get_sections_for_build)
-            else self.prompt_builder.get_all_sections().values()
-        )
+        if composed_sections is None:
+            get_effective_sections = getattr(self.prompt_builder, "get_effective_sections", None)
+            prompt_sections = (
+                get_effective_sections()
+                if callable(get_effective_sections)
+                else self.prompt_builder.get_all_sections().values()
+            )
+        else:
+            prompt_sections = composed_sections
         for section in prompt_sections:
-            name = getattr(section, "name", "")
-            content = section.render(self.prompt_builder.language)
+            name = getattr(section, "id", getattr(section, "name", ""))
+            content = getattr(section, "text", None)
+            if content is None and hasattr(section, "render"):
+                content = section.render(self.prompt_builder.language)
+            if not isinstance(content, str):
+                continue
             if not content.strip():
                 continue
             raw_category = getattr(section, "category", None)
@@ -1527,7 +1821,9 @@ class ReActAgent(BaseAgent):
                 try:
                     report = build_report(
                         context_window,
-                        system_prompt_sections=tuple(self._context_usage_prompt_sections()),
+                        system_prompt_sections=tuple(
+                            self._context_usage_prompt_sections(ctx.extra.get("_prompt_compose_sections"))
+                        ),
                         model=model_name,
                         provider=model_provider or None,
                         deployment=str(self._config.api_base or "") or None,
@@ -1628,7 +1924,9 @@ class ReActAgent(BaseAgent):
                     agent_id=attribution.get("agent_id") or getattr(self.card, "id", None),
                     sequence=sequence,
                     provider_input_tokens=request_usage.input_tokens if phase == "post_call" else None,
-                    system_prompt_sections=tuple(self._context_usage_prompt_sections()),
+                    system_prompt_sections=tuple(
+                        self._context_usage_prompt_sections(ctx.extra.get("_prompt_compose_sections"))
+                    ),
                     kv_cache=kv_cache,
                     deployment=str(self._config.api_base or "") or None,
                     attribution=attribution,
@@ -1668,8 +1966,10 @@ class ReActAgent(BaseAgent):
         run outside the normal model-call callback chain and therefore have no
         provider ``usage_metadata``.  The returned ``post_compact`` event is
         based on local measurement/estimation and is not an authoritative
-        provider token count.  The caller decides how to transport and persist
-        it.
+        provider token count.  They use the native prompt builder without
+        triggering prompt composition events, because those handlers may have
+        side effects and there is no provider request to compose.  The caller
+        decides how to transport and persist the snapshot.
         """
         if context is None:
             return None
@@ -1702,9 +2002,12 @@ class ReActAgent(BaseAgent):
         if isinstance(attribution, dict):
             ctx.context_usage_attribution.update(attribution)
 
+        attachment_manager = getattr(self, "prompt_attachment_manager", None)
         context_window, usage_prompt_sections = await self._build_model_context_window(
             ctx,
             model_client_config=getattr(self._llm, "model_client_config", None),
+            compose=False,
+            commit_attachments=getattr(attachment_manager, "group_after_user_message", False) is not True,
         )
 
         if isinstance(request_id, str) and request_id.strip():
@@ -1783,29 +2086,50 @@ class ReActAgent(BaseAgent):
             llm,
             self._config.kv_cache_affinity_config,
         )
-        for rebuild_attempt in range(2):
-            context_window, usage_prompt_sections = await self._build_model_context_window(
-                ctx,
-                model_client_config=getattr(llm, "model_client_config", None),
-            )
-            self._last_model_tools = list(ctx.inputs.tools or [])
+        rebuild_attachments = False
+        try:
+            for rebuild_attempt in range(2):
+                try:
+                    context_window, usage_prompt_sections = await self._build_model_context_window(
+                        ctx,
+                        model_client_config=getattr(llm, "model_client_config", None),
+                        force_attachment_snapshot=rebuild_attachments,
+                    )
+                except _PromptAttachmentRecoveryError:
+                    if rebuild_attempt:
+                        raise
+                    rebuild_attachments = True
+                    continue
 
-            # The final request is now known; an installed check may finish the round or
-            # replace the context and request one fresh build before the provider is called.
-            ctx.extra["_final_request_context_window"] = context_window
-            try:
-                finish = await self._final_request_finish(ctx)
-            finally:
-                ctx.extra.pop("_final_request_context_window", None)
-            rebuild = ctx.consume_context_rebuild_request()
-            if finish is not None:
-                if rebuild:
-                    raise RuntimeError("final request check cannot finish and rebuild the same model call")
-                return finish
-            if not rebuild:
-                break
-            if rebuild_attempt:
-                raise RuntimeError("final request check requested more than one context rebuild")
+                self._last_model_tools = list(ctx.inputs.tools or [])
+                rebuild_attachments = await self._needs_prompt_attachment_recovery(
+                    ctx, ctx.context, window=context_window,
+                )
+                if not rebuild_attachments:
+                    # The final check may finish the round or request one fresh build.
+                    ctx.extra["_final_request_context_window"] = context_window
+                    try:
+                        finish = await self._final_request_finish(ctx)
+                    finally:
+                        ctx.extra.pop("_final_request_context_window", None)
+                    rebuild = ctx.consume_context_rebuild_request()
+                    if finish is not None:
+                        if rebuild:
+                            raise RuntimeError("final request check cannot finish and rebuild the same model call")
+                        return finish
+                    rebuild_attachments = await self._needs_prompt_attachment_recovery(
+                        ctx, ctx.context, window=context_window,
+                    )
+                    if not rebuild and not rebuild_attachments:
+                        break
+                if rebuild_attempt:
+                    if rebuild_attachments:
+                        raise _PromptAttachmentRecoveryError(
+                            "compacted context is missing its prompt attachment snapshot"
+                        )
+                    raise RuntimeError("final request check requested more than one context rebuild")
+        finally:
+            ctx.extra.pop(_PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY, None)
 
         # Freeze the final-window report before the provider call.  The same
         # request-local object is used by post_call; post_call must not ask the
@@ -1922,7 +2246,10 @@ class ReActAgent(BaseAgent):
                 phase="post_call",
                 usage_metadata=getattr(ai_message, "usage_metadata", None),
             )
-            self._raise_for_model_response_error(ai_message)
+            self._raise_for_model_response_error(
+                ai_message,
+                configured_output_limit=self._has_configured_output_limit(),
+            )
             return ai_message
 
         # Streaming path: accumulate chunks via __add__, write to session in real-time
@@ -2028,7 +2355,10 @@ class ReActAgent(BaseAgent):
             phase="post_call",
             usage_metadata=ai_message.usage_metadata,
         )
-        self._raise_for_model_response_error(ai_message)
+        self._raise_for_model_response_error(
+            ai_message,
+            configured_output_limit=self._has_configured_output_limit(),
+        )
         if ai_message.usage_metadata:
             perf_metrics = {}
             call_latency = (time.monotonic() - call_start_time) * 1000
@@ -2075,24 +2405,37 @@ class ReActAgent(BaseAgent):
             )
         return ai_message
 
+    def _has_configured_output_limit(self) -> bool:
+        """Return whether this agent explicitly limits a single model response."""
+        model_config = getattr(self._config, "model_config_obj", None)
+        if isinstance(model_config, dict):
+            return model_config.get("max_tokens") is not None
+        return getattr(model_config, "max_tokens", None) is not None
+
     @staticmethod
-    def _raise_for_model_response_error(message: AssistantMessage) -> None:
+    def _raise_for_model_response_error(
+        message: AssistantMessage,
+        *,
+        configured_output_limit: bool = False,
+    ) -> None:
         """Turn provider error responses into rail-visible exceptions."""
         finish_reason = str(getattr(message, "finish_reason", "") or "").strip().lower()
         usage = getattr(message, "usage_metadata", None)
         code = int(getattr(usage, "code", 0) or 0)
         content = getattr(message, "content", "")
-        no_answer = not getattr(message, "tool_calls", None) and not (isinstance(content, str) and content.strip())
-        if finish_reason in {"length", "max_tokens"} and no_answer:
-            # A reasoning model can spend its whole output budget thinking and stop
-            # before any answer or tool call. Treating that as the final answer
-            # would end the turn with an empty "successful" result.
+        no_answer = not getattr(message, "tool_calls", None) and not (
+            isinstance(content, str) and content.strip()
+        )
+        if finish_reason in {"length", "max_tokens"} and (configured_output_limit or no_answer):
+            # A response that has no answer is always incomplete. When the
+            # caller explicitly sets max_tokens, a partial answer or tool call
+            # is incomplete as well and must be surfaced to the session.
             output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
             raise_error(
                 StatusCode.MODEL_CALL_FAILED,
                 error_msg=(
                     f"model hit its output limit (finish_reason={finish_reason}, output_tokens={output_tokens}) "
-                    "before producing an answer or a tool call"
+                    "before completing the response"
                 ),
                 details={"finish_reason": finish_reason, "output_tokens": output_tokens},
             )
@@ -2428,6 +2771,7 @@ class ReActAgent(BaseAgent):
             summary["redacted_values"] = redacted_values
         return summary
 
+    @react_tool_call_scope
     async def _execute_tool_call(
         self,
         ctx: AgentCallbackContext,
@@ -2700,10 +3044,12 @@ class ReActAgent(BaseAgent):
     def _build_interrupt_result(self, state: InterruptionState) -> Dict[str, Any]:
         """Build the interrupt result dict returned to the caller."""
         pending_entry = state.interrupted_workflows[state.pending_workflow_id]
+        record_termination_reason(AgentTerminationReason.TOOL_INTERRUPT)
         return {
             "result_type": "interrupt",
             "workflow_execution_state": pending_entry.workflow_execution_state,
             "component_ids": [state.pending_component_id],
+            "termination_reason": AgentTerminationReason.TOOL_INTERRUPT.value,
         }
 
     async def _commit_interrupt(
@@ -3011,6 +3357,9 @@ class ReActAgent(BaseAgent):
         )
         ctx = AgentCallbackContext(agent=self, inputs=invoke_inputs, session=session)
         abort_persisted = False
+        steps_started = False
+        steps_closed = False
+        agent_interrupted = False
         stream_lifecycle_owner = bool(kwargs.get("_stream_lifecycle_owner"))
         commit_on_abort = self._session_supports_agent_lifecycle(session)
         invocation_token = bind_usage_invocation_id(invocation_id)
@@ -3037,6 +3386,9 @@ class ReActAgent(BaseAgent):
         attribution_token = bind_usage_attribution(ctx.context_usage_attribution)
         ctx.extra["_streaming"] = kwargs.get("_streaming", False)
         if isinstance(inputs, dict):
+            turn_state = inputs.get("_turn_state")
+            if turn_state is not None:
+                ctx.extra["_turn_state"] = turn_state
             if invoke_inputs.turn_number is not None:
                 ctx.extra["_turn_number"] = invoke_inputs.turn_number
             ctx.extra["user_id"] = inputs.get("user_id", "")
@@ -3078,6 +3430,16 @@ class ReActAgent(BaseAgent):
                         self._clear_interruption_state(session)
                     # Restore original query so MemoryRail.after_invoke writes the right UserMessage
                     ctx.extra["_original_query"] = interruption_state.original_query
+                # Step increments are consumed once per run, right after the
+                # HITL state is known and before the loop picks its first round.
+                step_checkpoint = (
+                    self._iteration_checkpoint_enabled()
+                    and self._session_has_step_sink(session)
+                )
+                step_resume = self._begin_agent_steps(session) if step_checkpoint else None
+                steps_started = step_checkpoint
+                if not step_checkpoint:
+                    await self._settle_stale_agent_steps(session)
 
                 state_loaded_at = time.monotonic()
 
@@ -3152,6 +3514,17 @@ class ReActAgent(BaseAgent):
                             pass  # invoke_inputs.result already set by _handle_resume/_commit_interrupt
                         else:
                             start_iteration = ctx.extra.pop(RESUME_START_ITERATION_KEY, 0)
+                elif step_resume is not None:
+                    # Crash resume: the replayed context already holds the
+                    # original question, so only a different query is added.
+                    start_iteration = step_resume.iteration + 1
+                    if not resume_continuation and self._step_query(ctx, user_input) != step_resume.query:
+                        await self._admit_user_message(
+                            ctx,
+                            context,
+                            self._extract_user_parts(ctx, user_input),
+                            source="query",
+                        )
                 elif not resume_continuation:
                     await self._admit_user_message(
                         ctx,
@@ -3196,11 +3569,23 @@ class ReActAgent(BaseAgent):
                             tools = await self.ability_manager.list_tool_info()
                             tools_revision = self.ability_manager.registry_revision
 
-                        ai_message = await self._call_model(
-                            ctx,
-                            context,
-                            tools,
-                        )
+                        try:
+                            ai_message = await self._call_model(
+                                ctx,
+                                context,
+                                tools,
+                            )
+                        except BaseError as err:
+                            # The model error family ends the
+                            # run as model_error; any other framework error is a plain
+                            # error and keeps the frame-less stream it has always had. The
+                            # exception still propagates unchanged.
+                            ctx.finish(
+                                AgentTerminationReason.MODEL_ERROR
+                                if _is_model_error(err)
+                                else AgentTerminationReason.ERROR
+                            )
+                            raise
 
                         finish = ctx.consume_force_finish()
                         if finish:
@@ -3210,6 +3595,12 @@ class ReActAgent(BaseAgent):
 
                         if not isinstance(ai_message, AssistantMessage):
                             invoke_inputs.result = ai_message if isinstance(ai_message, dict) else {}
+                            # Java parity: the non-AssistantMessage branch maps by
+                            # result_type with MODEL_ERROR as its fallback
+                            # (agent-core-java ReActAgent#terminationReasonForResult call site).
+                            record_termination_reason(
+                                reason_for_result(invoke_inputs.result, AgentTerminationReason.MODEL_ERROR)
+                            )
                             break
 
                         await context.add_messages(
@@ -3261,16 +3652,30 @@ class ReActAgent(BaseAgent):
                                     )
                                     continue
                                 await self.context_engine.save_contexts(session)
+                                if step_checkpoint:
+                                    await self._save_agent_step(
+                                        session, iteration,
+                                        self._step_query(ctx, user_input), final=True,
+                                    )
                                 invoke_inputs.result = {
                                     "output": EMPTY_RESPONSE_MSG,
                                     "result_type": "error",
                                     "finish_reason": ai_message.finish_reason or "null",
                                     "reasoning_present": bool(ai_message.reasoning_content),
                                 }
+                                # No usable final answer from the model.
+                                ctx.finish(AgentTerminationReason.MODEL_ERROR)
                                 break
                             await self.context_engine.save_contexts(session)
                             result = {"output": ai_message.content, "result_type": "answer"}
+                            # The final answer is a completed step too.
+                            if step_checkpoint:
+                                await self._save_agent_step(
+                                    session, iteration,
+                                    self._step_query(ctx, user_input), final=True,
+                                )
                             invoke_inputs.result = result
+                            ctx.finish(AgentTerminationReason.TEXT_TERMINATION)
                             break
 
                         results = await self._execute_tool_call(ctx, ai_message.tool_calls, session, context)
@@ -3313,6 +3718,13 @@ class ReActAgent(BaseAgent):
                         # all written). Fire AFTER_REACT_ITERATION so rails (e.g.
                         # SnapshotRail) can capture a safe-state snapshot.
                         await ctx.fire(AgentCallbackEvent.AFTER_REACT_ITERATION)
+                        if step_checkpoint:
+                            # Persist the increment after rails had their say, so
+                            # a todo snapshot they wrote belongs to this record.
+                            await self.context_engine.save_contexts(session)
+                            await self._save_agent_step(
+                                session, iteration, self._step_query(ctx, user_input)
+                            )
                     else:
                         # The loop exhausted its iteration budget. Honor a
                         # force_finish requested by the final iteration's
@@ -3328,32 +3740,60 @@ class ReActAgent(BaseAgent):
                                 await self.context_engine.save_contexts(session)
 
             # after_invoke rails have fired; return result (possibly adapted by rails via ctx.extra)
-            return ctx.extra.get("invoke_result", invoke_inputs.result)
+            final_result = ctx.extra.get("invoke_result", invoke_inputs.result)
+            if isinstance(final_result, dict):
+                # The invoke result carries the same reason as the
+                # terminal frame (a dict a rail injected may lack the key).
+                reason = ctx.termination_reason or reason_for_result(final_result, AgentTerminationReason.ERROR)
+                final_result = {**final_result, "termination_reason": str(reason)}
+            return final_result
         except asyncio.CancelledError:
             # 外部取消（非工具级 CancelledError）。工具级 CancelledError
             # 在 AbilityManager.execute 中会被转成 ToolMessage，不会传播到这里。
             if stream_lifecycle_owner:
                 raise
-            abort_persisted = await self._handle_context_abort(
+            abort_result = await self._handle_context_abort(
                 session,
                 marker="[Request cancelled by user]",
                 commit_session=commit_on_abort,
+                close_steps=steps_started,
             )
+            abort_persisted = abort_result.persisted
+            steps_closed = abort_result.steps_closed
             raise  # Re-raise to propagate cancellation signal
-        except Exception:
+        except Exception as exc:
+            agent_interrupted = isinstance(exc, AgentInterrupt)
             # A model/rail/context failure may happen after the current turn has
             # already been appended to the in-memory context. Preserve the same
             # safe prefix used for cancellation instead of falling back to the
             # last persisted snapshot on the next invocation.
             if stream_lifecycle_owner:
                 raise
-            abort_persisted = await self._handle_context_abort(
+            abort_result = await self._handle_context_abort(
                 session,
                 marker="[Request interrupted by an unexpected error]",
                 commit_session=commit_on_abort,
+                close_steps=steps_started,
+                interrupted=agent_interrupted,
             )
+            abort_persisted = abort_result.persisted
+            steps_closed = abort_result.steps_closed
             raise  # Preserve the original ReAct failure for the caller
         finally:
+            # Close this run's step records before any commit, so
+            # post_agent_execute sees an idle or interrupted agent. An invoke
+            # rejected before the loop began keeps its resume point. The abort
+            # path may have closed them already, before its own commit.
+            if steps_started and not steps_closed:
+                step_result = invoke_inputs.result
+                await self._end_agent_steps(
+                    session,
+                    interrupted=agent_interrupted
+                    or (
+                        isinstance(step_result, dict)
+                        and step_result.get("result_type") == "interrupt"
+                    ),
+                )
             try:
                 if need_cleanup and not stream_lifecycle_owner:
                     if not abort_persisted:
@@ -3362,6 +3802,8 @@ class ReActAgent(BaseAgent):
                     if not abort_persisted:
                         await session.commit()
             finally:
+                # The invoke scope (reset, classification, exception
+                # publication and restore) is owned by AgentCallbackContext.lifecycle.
                 reset_usage_attribution(attribution_token)
                 reset_usage_invocation_id(invocation_token)
 
@@ -3393,11 +3835,17 @@ class ReActAgent(BaseAgent):
         This is outside the tool loop: even a provider that ignores the tool-free
         request cannot execute another tool. Cancellation still propagates through
         invoke's normal abort/persistence path.
+
+        The exhaustion reason is recorded only on the returns that
+        actually deliver this result. The finalization call can end the run by
+        itself — a rail's forceFinish (its consumption records ``force_finish``
+        or ``cancelled``) or a cancellation (the AFTER_INVOKE fallback records
+        ``cancelled``) — and an entry-time record would win over both.
         """
         result = {
             "output": "Max iterations reached without completion",
             "result_type": "error",
-            "termination_reason": "max_iterations",
+            "termination_reason": AgentTerminationReason.MAX_ITERATIONS.value,
             "iterations_used": int(ctx.extra.get("_react_iteration", 0)),
             "truncated_by_max_iterations": True,
             "max_iterations": ctx.extra.get("_iteration_limit", self._config.max_iterations),
@@ -3405,9 +3853,14 @@ class ReActAgent(BaseAgent):
             "finalization_succeeded": False,
         }
         strategy = cast(ReActAgentConfig, self._config).on_max_iterations
-        logger.warning("ReAct iteration limit reached: iterations_used=%s limit=%s strategy=%s",
-                       result["iterations_used"], result["max_iterations"], strategy)
+        logger.warning(
+            "ReAct iteration limit reached: iterations_used=%s limit=%s strategy=%s",
+            result["iterations_used"],
+            result["max_iterations"],
+            strategy,
+        )
         if strategy == "error":
+            ctx.finish(AgentTerminationReason.MAX_ITERATIONS)
             return result
 
         observations = list(ctx.extra.get("_iteration_observations", []))
@@ -3420,6 +3873,7 @@ class ReActAgent(BaseAgent):
         result["observations"] = observations
         if strategy == "return_observations":
             # Do not label partial tool evidence as a successful answer.
+            ctx.finish(AgentTerminationReason.MAX_ITERATIONS)
             return result
 
         await context.add_messages(
@@ -3440,6 +3894,9 @@ class ReActAgent(BaseAgent):
             if finish is not None:
                 return finish.result
             if isinstance(answer, dict):
+                # The run still ended by exhausting its iterations; a rail that
+                # force-finished already recorded its own reason first.
+                ctx.finish(AgentTerminationReason.MAX_ITERATIONS)
                 return answer
             if ctx.consume_model_continue_request() or ctx.has_pending_steering():
                 result["finalization_error"] = "Finalization requires further model work or pending user input"
@@ -3459,6 +3916,7 @@ class ReActAgent(BaseAgent):
             result["finalization_error"] = str(exc)
         finally:
             ctx.extra.pop("_finalizing_max_iterations", None)
+        ctx.finish(AgentTerminationReason.MAX_ITERATIONS)
         return result
 
     async def write_invoke_result_to_stream(
@@ -3466,7 +3924,13 @@ class ReActAgent(BaseAgent):
         result: Dict[str, Any],
         session: Session,
     ) -> None:
-        """Public wrapper — delegates to the internal implementation."""
+        """Public wrapper — delegates to the internal implementation.
+
+        Each run's terminal frame is written at most once: writing the same
+        result object a second time is dropped (the next run has its own
+        result). The delivered ``termination_reason`` value set is an additive
+        wire contract; consumers must ignore unknown values.
+        """
         await self._write_invoke_result_to_stream(result, session)
 
     async def _write_invoke_result_to_stream(
@@ -3499,13 +3963,47 @@ class ReActAgent(BaseAgent):
                     if hasattr(schema, "payload") and hasattr(schema.payload, "id") and schema.payload.id == pending_id:
                         await session.write_stream(schema)
         else:
+            if not claim_terminal_frame(result):
+                # At most one answer-class terminal frame per run.
+                logger.debug("terminal frame already written; dropping duplicate result_type=%s", result_type)
+                return
+            # The frame always describes the run the payload belongs to: the
+            # reason invoke wrote into the payload wins, then a record still in
+            # scope, then the payload's own result_type mapping.
+            declared = result.get("termination_reason")
+            reason: Union[AgentTerminationReason, str] = (
+                declared if declared else current_termination_reason() or terminal_frame_reason(result)
+            )
             await session.write_stream(
                 OutputSchema(
                     type="answer",
                     index=0,
-                    payload={**result, "output": result.get("output", ""), "result_type": result_type},
+                    payload={
+                        **result,
+                        "output": result.get("output", ""),
+                        "result_type": result_type,
+                        "termination_reason": str(reason),
+                    },
                 )
             )
+
+    async def _write_best_effort_frame(
+        self,
+        result: Dict[str, Any],
+        session: Session,
+        note: str,
+    ) -> None:
+        """Write a terminal frame that is a courtesy, not a promise.
+
+        A consumer that stopped reading must not change how the run ended: the
+        caller's error is what propagates, so a failed delivery is logged, not
+        raised. Cancellation is not swallowed here — it propagates as usual.
+        ``note`` labels the frame in the warning line when delivery fails.
+        """
+        try:
+            await self._write_invoke_result_to_stream(result, session)
+        except Exception:  # noqa: BLE001 - the caller's cause must win
+            logger.warning("%s frame not delivered", note, exc_info=True)
 
     async def stream(
         self,
@@ -3565,6 +4063,7 @@ class ReActAgent(BaseAgent):
 
         async def stream_process():
             nonlocal abort_persisted
+            result_received = False
             try:
                 final_result = await self.invoke(
                     inputs,
@@ -3572,36 +4071,70 @@ class ReActAgent(BaseAgent):
                     _streaming=True,
                     _stream_lifecycle_owner=True,
                 )
+                result_received = True
                 if isinstance(final_result, list):
                     for schema in final_result:
                         await session.write_stream(schema)
                 else:
                     await self._write_invoke_result_to_stream(final_result, session)
-            except asyncio.CancelledError:
+            except asyncio.CancelledError as cancelled:
                 if _background_task_lifecycle is not None:
                     _background_task_lifecycle.begin_finalization(asyncio.current_task())
-                abort_persisted = await self._handle_context_abort(
+                # Best-effort cancelled frame (the consumer may
+                # already be gone; delivery is not a hard promise). The reason
+                # was recorded by the AFTER_INVOKE fallback inside invoke.
+                cancelled_reason = termination_reason_of(cancelled) or AgentTerminationReason.CANCELLED
+                # A cancellation that lands while this run's own result is
+                # being written must not add a second terminal frame — the run ended
+                # by delivering a result, the frame already describes it.
+                if not result_received:
+                    await self._write_best_effort_frame(
+                        {
+                            "output": "Cancelled by user",
+                            "result_type": "cancelled",
+                            "termination_reason": str(cancelled_reason),
+                        },
+                        session,
+                        "cancelled",
+                    )
+                abort_result = await self._handle_context_abort(
                     session,
                     marker="[Request cancelled by user]",
                     commit_session=self.is_agent_session,
                 )
+                abort_persisted = abort_result.persisted
                 raise
-            except BaseError:
-                abort_persisted = await self._handle_context_abort(
+            except BaseError as err:
+                # Only a model-class framework error gets a terminal frame; other
+                # BaseError keep the frame-less stream they had before. The frame
+                # is written before the abort marker, matching the cancel branch.
+                if termination_reason_of(err) is AgentTerminationReason.MODEL_ERROR:
+                    await self._write_best_effort_frame(
+                        {
+                            "output": str(err),
+                            "result_type": "error",
+                            "termination_reason": AgentTerminationReason.MODEL_ERROR.value,
+                        },
+                        session,
+                        "model-error",
+                    )
+                abort_result = await self._handle_context_abort(
                     session,
                     marker="[Request interrupted by an unexpected error]",
                     commit_session=self.is_agent_session,
                 )
+                abort_persisted = abort_result.persisted
                 raise
             except Exception as e:
                 logger.error("ReActAgent stream error: %s", e, exc_info=True)
                 if _background_task_lifecycle is not None:
                     _background_task_lifecycle.begin_finalization(asyncio.current_task())
-                abort_persisted = await self._handle_context_abort(
+                abort_result = await self._handle_context_abort(
                     session,
                     marker="[Request interrupted by an unexpected error]",
                     commit_session=self.is_agent_session,
                 )
+                abort_persisted = abort_result.persisted
                 error_result = {"output": str(e), "result_type": "error"}
                 await self._write_invoke_result_to_stream(error_result, session)
             finally:
@@ -3689,19 +4222,139 @@ class ReActAgent(BaseAgent):
             callable(getattr(session, method_name, None)) for method_name in ("pre_run", "close_stream", "commit")
         )
 
+    @staticmethod
+    def _session_has_step_sink(session) -> bool:
+        """Whether the session really implements the step API.
+
+        Duck-typed doubles (MagicMock sessions used by older tests) expose the
+        attribute without being a bound method; they do not participate, so the
+        loop keeps its pre-feature save pattern for them.
+        """
+        save = getattr(session, "save_agent_step", None)
+        return inspect.ismethod(save) or inspect.isfunction(save)
+
+    def _iteration_checkpoint_enabled(self) -> bool:
+        """Whether this run persists a step after each completed iteration."""
+        config = getattr(self._config, "context_engine_config", None)
+        return bool(getattr(config, "enable_iteration_checkpoint", True))
+
+    @staticmethod
+    def _begin_agent_steps(session) -> "StepResume | None":
+        """Take the step resume point, if this session keeps step records."""
+        begin = getattr(session, "begin_agent_steps", None)
+        if not callable(begin):
+            return None
+        try:
+            resume = begin()
+        except Exception:  # noqa: BLE001 - a broken checkpointer must not break the turn
+            logger.debug("[ReActAgent] begin_agent_steps failed", exc_info=True)
+            return None
+        return resume if isinstance(resume, StepResume) else None
+
+    async def _save_agent_step(
+        self,
+        session,
+        iteration: int,
+        query: str,
+        *,
+        final: bool = False,
+    ) -> None:
+        """Append this iteration's increment without failing the run."""
+        save = getattr(session, "save_agent_step", None)
+        if not callable(save):
+            return
+        try:
+            result = save(iteration, query, final=final)
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            logger.warning(
+                "[ReActAgent] failed to persist agent step session_id=%s iteration=%s final=%s",
+                session.get_session_id() if hasattr(session, "get_session_id") else "",
+                iteration,
+                final,
+                exc_info=True,
+            )
+
+    async def _end_agent_steps(self, session, *, interrupted: bool) -> bool:
+        """Close step records without masking the exception that got us here.
+
+        Returns True when the session accepted the close, so the abort path can
+        tell ``invoke``'s ``finally`` not to repeat it after a commit clears
+        the records.
+        """
+        end = getattr(session, "end_agent_steps", None)
+        if not callable(end):
+            return False
+        try:
+            result = end(interrupted)
+            if inspect.isawaitable(result):
+                await asyncio.shield(result)
+        except (Exception, asyncio.CancelledError):
+            logger.warning(
+                "[ReActAgent] failed to close agent steps session_id=%s interrupted=%s",
+                session.get_session_id() if hasattr(session, "get_session_id") else "",
+                interrupted,
+                exc_info=True,
+            )
+            return False
+        return True
+
+    async def _settle_stale_agent_steps(self, session) -> None:
+        """Drop a replayed resume point when this run writes no step records.
+
+        A host that turned ``enable_iteration_checkpoint`` off never begins a
+        new track. Without settling the replayed ``resume_pending`` track, every
+        ``post_agent_execute`` would skip the blob and the session would never
+        persist again.
+        """
+        if not self._session_has_step_sink(session):
+            return
+        peek = getattr(session, "peek_agent_step_resume", None)
+        settle = getattr(session, "settle_agent_steps", None)
+        if not callable(peek) or not callable(settle):
+            return
+        try:
+            if peek() is None:
+                return
+            result = settle()
+            if inspect.isawaitable(result):
+                await result
+        except Exception:  # noqa: BLE001 - a broken checkpointer must not break the turn
+            logger.warning(
+                "[ReActAgent] failed to settle leftover agent steps session_id=%s",
+                session.get_session_id() if hasattr(session, "get_session_id") else "",
+                exc_info=True,
+            )
+
+    @staticmethod
+    def _step_query(ctx, user_input) -> str:
+        """Query the step records belong to."""
+        original = ctx.extra.get("_original_query")
+        if original:
+            return original
+        return user_input if isinstance(user_input, str) else repr(user_input)
+
+
     async def _handle_context_abort(
         self,
         session: Session,
         *,
         marker: str,
         commit_session: Optional[bool] = None,
-    ) -> bool:
+        close_steps: bool = False,
+        interrupted: bool = False,
+    ) -> _AbortPersistResult:
         """Clean and persist the current turn after cancellation or failure.
 
         The context is cleaned before persistence so a subsequent invocation
         can continue from the current turn rather than restoring the previous
         checkpoint. The original exception/cancellation is still propagated by
         the caller.
+
+        ``interrupted`` lets a HITL abort close its step track as an interrupt
+        instead of writing a ``final`` record, so a crash before the blob is
+        written still resumes the pending confirmation.
         """
         try:
             await asyncio.shield(self._cleanup_context_after_abort(session, marker=marker))
@@ -3720,6 +4373,8 @@ class ReActAgent(BaseAgent):
         return await self._persist_context_after_abort(
             session,
             commit_session=commit_session,
+            close_steps=close_steps,
+            interrupted=interrupted,
         )
 
     async def _cleanup_context_after_abort(
@@ -3755,7 +4410,9 @@ class ReActAgent(BaseAgent):
         session: Session,
         *,
         commit_session: Optional[bool] = None,
-    ) -> bool:
+        close_steps: bool = False,
+        interrupted: bool = False,
+    ) -> _AbortPersistResult:
         """Persist cleaned context and commit only agent-owned sessions.
 
         An externally supplied agent session is still committed on abort: the
@@ -3770,23 +4427,30 @@ class ReActAgent(BaseAgent):
                 "Context save was shielded but the caller was cancelled again for session %s",
                 session.get_session_id(),
             )
-            return False
+            return _AbortPersistResult(False)
         except Exception:
             logger.warning(
                 "Failed to save context after ReAct abort for session %s",
                 session.get_session_id(),
                 exc_info=True,
             )
-            return False
+            return _AbortPersistResult(False)
 
         if commit_session is None:
             commit_session = self._session_supports_agent_lifecycle(session)
         if not commit_session:
-            return True
+            return _AbortPersistResult(True)
 
         commit = getattr(session, "commit", None)
         if not callable(commit):
-            return True
+            return _AbortPersistResult(True)
+
+        steps_closed = False
+        if close_steps:
+            # post_agent_execute writes the full state only once the agent is
+            # idle or interrupted, so close the track before committing the
+            # cleaned prefix.
+            steps_closed = await self._end_agent_steps(session, interrupted=interrupted)
 
         try:
             commit_result = commit()
@@ -3797,16 +4461,16 @@ class ReActAgent(BaseAgent):
                 "Session commit was shielded but the caller was cancelled again for session %s",
                 session.get_session_id(),
             )
-            return False
+            return _AbortPersistResult(False, steps_closed)
         except Exception:
             logger.warning(
                 "Failed to commit session after ReAct abort for session %s",
                 session.get_session_id(),
                 exc_info=True,
             )
-            return False
+            return _AbortPersistResult(False, steps_closed)
 
-        return True
+        return _AbortPersistResult(True, steps_closed)
 
     async def _save_contexts_on_cancel(self, session: Session) -> None:
         """Compatibility wrapper for cancellation-specific callers."""
@@ -3850,7 +4514,7 @@ class ReActAgent(BaseAgent):
         Each tool call group is kept: results already in the context stay, results the
         batch obtained but did not write yet are added from ``journal`` in call order, and
         calls still without a result are left for the caller to resolve. Orphan tool
-        results are dropped and a bare trailing UserMessage gets the abort marker, as in
+        results are dropped and the turn ends with the abort marker, as in
         ``_sanitize_cancelled_turn_messages``.
         """
         kept: List[Any] = []
@@ -3884,8 +4548,15 @@ class ReActAgent(BaseAgent):
             kept.append(msg)
             i += 1
 
-        if kept and isinstance(kept[-1], UserMessage):
-            kept.append(AssistantMessage(content=marker))
+        if kept:
+            last = kept[-1]
+            already_marked = (
+                isinstance(last, AssistantMessage)
+                and not last.tool_calls
+                and last.content == marker
+            )
+            if not already_marked:
+                kept.append(AssistantMessage(content=marker))
         return kept
 
     @staticmethod
@@ -3896,8 +4567,8 @@ class ReActAgent(BaseAgent):
         """Return a LLM-safe prefix of an aborted turn's messages.
 
         Keeps user text and completed assistant/tool pairs. Drops incomplete
-        tool_call blocks. Ensures the turn does not end on a bare UserMessage
-        by appending the supplied abort marker when needed.
+        tool_call blocks. Appends the supplied abort marker unless it already
+        ends the retained turn.
         """
         kept: List[Any] = []
         i = 0
@@ -3931,8 +4602,15 @@ class ReActAgent(BaseAgent):
             kept.append(msg)
             i += 1
 
-        if kept and isinstance(kept[-1], UserMessage):
-            kept.append(AssistantMessage(content=marker))
+        if kept:
+            last = kept[-1]
+            already_marked = (
+                isinstance(last, AssistantMessage)
+                and not last.tool_calls
+                and last.content == marker
+            )
+            if not already_marked:
+                kept.append(AssistantMessage(content=marker))
         return kept
 
 

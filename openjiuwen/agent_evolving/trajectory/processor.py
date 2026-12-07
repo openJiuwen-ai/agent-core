@@ -11,12 +11,11 @@ from __future__ import annotations
 
 import json
 import logging
-from contextlib import suppress
 import threading
 import uuid
 from collections import deque
 from collections.abc import Collection
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
@@ -29,6 +28,9 @@ from openjiuwen.agent_evolving.trajectory.model import Trajectory
 from openjiuwen.agent_evolving.trajectory.schema import TRAJECTORY_ID
 from openjiuwen.agent_evolving.trajectory.spans import attributes_from_map, attributes_to_map
 from openjiuwen.extensions.observability import semconv
+from openjiuwen.extensions.observability.content_addressing import parse_sequence_reference
+from openjiuwen.extensions.observability.otlp_codec import ADDRESSED_ATTRIBUTE_KEYS
+from openjiuwen.extensions.observability.sequence_registry import lookup_sequence_head, unresolvable_placeholder
 
 __all__ = ["TrajectorySpanProcessor"]
 
@@ -71,6 +73,7 @@ class _SubscriptionState:
     handle: _SubscriptionHandle
     categories: frozenset[str]
     trace_id: str | None
+    member_name: str | None
     pending: deque[_PendingSpan]
     pending_ids: set[tuple[str, str]]
     issues: list[Mapping[str, object]]
@@ -183,18 +186,31 @@ def _span_kind(span: Any) -> str:
 
 
 def _span_to_otlp(span: ReadableSpan) -> tuple[dict[str, Any], tuple[str, str]]:
-    """Copy one ended span into the canonical OTLP JSON representation."""
+    """Copy one ended span, owning each addressed attribute by its sequence head."""
 
     trace_id, span_id = _span_identity(span)
     parent_context = getattr(span, "parent", None)
     parent_span_id = _normalise_span_id(getattr(parent_context, "span_id", None))
+
+    attrs = dict(getattr(span, "attributes", None) or {})
+    for key in ADDRESSED_ATTRIBUTE_KEYS:
+        reference = parse_sequence_reference(attrs.get(key))
+        if reference is None:
+            continue
+        seq_hash, depth = reference
+        head = lookup_sequence_head(seq_hash)
+        if head is None:
+            _LOGGER.warning("sequence reference %s is not registered; stating an unresolvable placeholder", seq_hash)
+            attrs[key] = unresolvable_placeholder(seq_hash, depth)
+        else:
+            attrs[key] = head
 
     encoded: dict[str, Any] = {
         "traceId": trace_id,
         "spanId": span_id,
         "name": str(getattr(span, "name", "")),
         "kind": _span_kind(span),
-        "attributes": attributes_from_map(getattr(span, "attributes", None) or {}),
+        "attributes": attributes_from_map(attrs, preserve_sequences=True),
         "status": _span_status(span),
     }
     if parent_span_id:
@@ -314,6 +330,7 @@ class TrajectorySpanProcessor(SpanProcessor):
         *,
         include_span_categories: Collection[str],
         trace_id: str | None = None,
+        member_name: str | None = None,
     ) -> object:
         categories = frozenset(
             {include_span_categories} if isinstance(include_span_categories, str) else include_span_categories
@@ -328,12 +345,15 @@ class TrajectorySpanProcessor(SpanProcessor):
         normalized_trace_id = _normalise_trace_id(trace_id)
         if trace_id is not None and normalized_trace_id is None:
             raise ValueError("trace_id must not be empty")
+        if member_name is not None and (not member_name or normalized_trace_id is None):
+            raise ValueError("member subscriptions require a member name and trace_id")
         with self._lock:
             handle = _SubscriptionHandle()
             self._subscriptions[handle] = _SubscriptionState(
                 handle=handle,
                 categories=categories,
                 trace_id=normalized_trace_id,
+                member_name=member_name,
                 pending=deque(),
                 pending_ids=set(),
                 issues=[],
@@ -428,6 +448,8 @@ class TrajectorySpanProcessor(SpanProcessor):
             return
         current_handles = set(_ACTIVE_SUBSCRIPTIONS.get())
         trace_id = identity[0]
+        attrs = getattr(span, "attributes", None) or {}
+        member_name = attrs.get(semconv.AT_MEMBER_NAME) or attrs.get(semconv.GEN_AI_AGENT_NAME)
         with self._lock:
             matched: list[_SubscriptionState] = []
             for state in self._subscriptions.values():
@@ -437,6 +459,8 @@ class TrajectorySpanProcessor(SpanProcessor):
                     if state.handle not in current_handles:
                         continue
                 elif state.trace_id != trace_id:
+                    continue
+                if state.member_name is not None and state.member_name != member_name:
                     continue
                 matched.append(state)
             for state in matched:
@@ -571,6 +595,8 @@ class TrajectorySpanProcessor(SpanProcessor):
         )
         current_handles = set(_ACTIVE_SUBSCRIPTIONS.get())
         trace_id = identity[0]
+        attrs = getattr(span, "attributes", None) or {}
+        member_name = attrs.get(semconv.AT_MEMBER_NAME) or attrs.get(semconv.GEN_AI_AGENT_NAME)
         with self._lock:
             for state in self._subscriptions.values():
                 if not state.active:
@@ -581,6 +607,8 @@ class TrajectorySpanProcessor(SpanProcessor):
                     if state.handle not in current_handles:
                         continue
                 elif trace_id is None or state.trace_id != trace_id:
+                    continue
+                if state.member_name is not None and state.member_name != member_name:
                     continue
                 self._append_issue(state, issue)
 

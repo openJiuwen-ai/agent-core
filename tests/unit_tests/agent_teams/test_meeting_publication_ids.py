@@ -3,6 +3,7 @@
 
 """Public Meeting publication IDs bridge queue claims and Team messaging."""
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -19,6 +20,7 @@ from openjiuwen.agent_teams.meeting import (
 from openjiuwen.agent_teams.messager import Messager
 from openjiuwen.agent_teams.tools.database import DatabaseConfig, TeamDatabase
 from openjiuwen.agent_teams.tools.message_manager import TeamMessageManager
+from openjiuwen.core.common.exception.errors import BaseError
 
 
 @pytest_asyncio.fixture
@@ -56,7 +58,7 @@ def test_meeting_route_normalizes_recipients_to_tuple(recipients):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", [
     MeetingRoute("direct", ("alice",)),
-    MeetingRoute("multicast", ("alice", "bob")),
+    MeetingRoute("multicast", ("bob", "alice")),
     MeetingRoute("broadcast"),
 ])
 async def test_reserved_ids_complete_public_send_flow(runtime, route):
@@ -109,6 +111,53 @@ async def test_reserved_ids_complete_public_send_flow(runtime, route):
     assert restored.status == SpeechRequestStatus.COMPLETED
     assert restored.publication_message_ids == sent_ids
     assert restored.source_message_ids == sent_ids
+
+
+@pytest.mark.asyncio
+async def test_direct_publication_retry_preserves_metadata(runtime):
+    manager = runtime.manager
+    manager.messager.publish.reset_mock()
+    metadata = {"template": "original", "params": {"count": 1}}
+    first = await manager.send_message("Body", "observer", message_id="stable", meta=metadata)
+    assert first == "stable"
+    assert await manager.send_message("Body", "observer", message_id=first, meta=metadata) == first
+    with pytest.raises(BaseError, match="different metadata"):
+        await manager.send_message("Body", "observer", message_id=first, meta={"template": "changed"})
+    assert json.loads((await runtime.db.message.get_message(first)).meta) == metadata
+    assert manager.messager.publish.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["direct", "multicast"])
+async def test_queued_publication_rejects_newly_host_managed_recipient(runtime, kind):
+    team = runtime.scope.team_name
+    recipient = "alice"
+    assert await runtime.db.member.create_member(recipient, team, "Alice", "{}", "unstarted")
+    recipients = (recipient,) if kind == "direct" else ("observer", recipient)
+    member = runtime.meeting.for_member("speaker")
+    await member.enqueue_message("Body", speech_text="Speech", route=MeetingRoute(kind, recipients))
+    following = await member.request_speech(speech_text="Next")
+
+    assert await runtime.db.member.delete_unstarted_member(recipient, team)
+    assert await runtime.db.member.create_member(recipient, team, "Alice", "{}", "ready", role="host_managed")
+
+    claim = await runtime.meeting.grant_next()
+    ids = claim.publication_message_ids
+    runtime.manager.messager.publish.reset_mock()
+    if kind == "direct":
+        assert await runtime.manager.send_message(claim.content, recipient, message_id=ids[0]) is None
+    else:
+        assert await runtime.manager.multicast_message(claim.content, list(recipients), message_ids=list(ids)) == []
+    for message_id in ids:
+        assert await runtime.db.message.get_message(message_id) is None
+    runtime.manager.messager.publish.assert_not_awaited()
+
+    assert not await runtime.meeting.release(claim.lease_token)
+    assert await runtime.meeting.grant_next() is None
+    assert not await runtime.meeting.force_release(expected_token="stale")
+    assert await runtime.meeting.force_release(expected_token=claim.lease_token)
+    assert (await runtime.meeting.get_request(claim.request_id)).status == SpeechRequestStatus.INTERRUPTED
+    assert (await runtime.meeting.grant_next()).request_id == following.request_id
 
 
 @pytest.mark.asyncio

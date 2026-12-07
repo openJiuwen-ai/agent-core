@@ -8,6 +8,24 @@ from typing import Any, Dict, Optional
 from openjiuwen.agent_evolving.trajectory.model import Trajectory
 from openjiuwen.agent_evolving.trajectory.processor import TrajectorySpanProcessor
 from openjiuwen.harness.rails.evolution.evolution_rail import EvolutionTriggerPoint
+from openjiuwen.harness.execution_subject import ExecutionSubject
+from openjiuwen.harness.observability.run_span import close_agent_run_span, open_agent_run_span
+
+
+ROLLOUT_RUN_MODE = "agent_evolving.agent_rl.offline"
+
+
+def _rollout_execution_subject(agent: Any, session_id: str) -> ExecutionSubject:
+    """Describe the rollout as an execution subject for a uniquely named run root."""
+    card = getattr(agent, "card", None)
+    subject_id = str(getattr(card, "id", "") or "") or "offline_rollout"
+    display_name = str(getattr(card, "name", "") or "") or subject_id
+    return ExecutionSubject(
+        subject_id=subject_id,
+        display_name=display_name,
+        kind="main_agent",
+        session_id=session_id,
+    )
 
 
 async def run_agent_and_collect_trajectory(
@@ -48,6 +66,8 @@ async def run_agent_and_collect_trajectory(
     session = None
     session_ready = False
     trajectory: Trajectory | None = None
+    run_span = None
+    run_error: BaseException | None = None
     try:
         session = create_agent_session(
             session_id=effective_session_id,
@@ -55,6 +75,11 @@ async def run_agent_and_collect_trajectory(
         )
         await session.pre_run(inputs=inputs)
         session_ready = True
+        run_span = open_agent_run_span(
+            session_id=effective_session_id,
+            mode=ROLLOUT_RUN_MODE,
+            execution_subject=_rollout_execution_subject(agent, effective_session_id),
+        )
         try:
             if hasattr(agent, "invoke"):
                 await agent.invoke(inputs, session=session)
@@ -63,11 +88,23 @@ async def run_agent_and_collect_trajectory(
 
                 await Runner.run_agent(agent=agent, inputs=inputs, session=session)
         except Exception as exc:
+            # Partial trajectory by design, but the root span must record the
+            # failure: a healthy-looking trace is otherwise indistinguishable
+            # from a rollout that produced nothing.
+            run_error = exc
             logger.warning(
                 "Agent invoke raised exception during trajectory collection, returning partial trajectory. error=%s",
                 exc,
             )
+    except BaseException as exc:
+        run_error = exc
+        raise
     finally:
+        close_agent_run_span(
+            run_span,
+            session_id=effective_session_id,
+            exception=run_error,
+        )
         # Read the clean window while its processor subscription is still
         # active, including the invoke-failure path.
         if session_ready:
@@ -104,4 +141,4 @@ async def run_agent_and_collect_trajectory(
     return trajectory
 
 
-__all__ = ["run_agent_and_collect_trajectory"]
+__all__ = ["ROLLOUT_RUN_MODE", "run_agent_and_collect_trajectory"]

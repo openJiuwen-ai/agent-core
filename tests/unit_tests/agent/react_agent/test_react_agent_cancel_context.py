@@ -9,7 +9,9 @@ import pytest
 
 from openjiuwen.core.foundation.llm import AssistantMessage, ToolMessage, UserMessage
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
 from openjiuwen.core.runner.callback.errors import AbortError
+from openjiuwen.core.session.agent import create_agent_session
 from openjiuwen.core.single_agent.agents.react_agent import ReActAgent, ReActAgentConfig
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
@@ -74,7 +76,8 @@ def test_sanitize_keeps_completed_tool_pair():
     ]
     kept = ReActAgent._sanitize_cancelled_turn_messages(messages)
 
-    assert len(kept) == 4
+    assert len(kept) == 5
+    assert kept[-1] == AssistantMessage(content="[Request cancelled by user]")
     assert isinstance(kept[0], UserMessage)
     assert isinstance(kept[1], AssistantMessage) and kept[1].tool_calls
     assert isinstance(kept[2], ToolMessage)
@@ -269,6 +272,9 @@ async def test_stream_abort_error_propagates_without_error_result(owned_session)
             pass
 
     assert exc_info.value is abort
+    # FEAT-127 FR-04 / J-05: only a model-class framework error adds a terminal
+    # frame; a non-model BaseError keeps the frame-less stream it has always had and still
+    # propagates unchanged.
     agent._write_invoke_result_to_stream.assert_not_awaited()
     agent.context_engine.save_contexts.assert_awaited_once_with(session)
     context.set_messages.assert_called_once()
@@ -436,3 +442,84 @@ async def test_save_contexts_on_cancel_keeps_legacy_cancel_swallowing_contract()
     await agent._save_contexts_on_cancel(session)
 
     agent._persist_context_after_abort.assert_awaited_once_with(session)
+
+
+@pytest.mark.parametrize("retain", [False, True])
+@pytest.mark.parametrize("partial_reply", [False, True])
+@pytest.mark.parametrize("marker", [
+    "[Request cancelled by user]",
+    "[Request interrupted by an unexpected error]",
+])
+def test_abort_marks_completed_tool_facts_before_next_query(retain, partial_reply, marker):
+    messages = [
+        UserMessage(content="query1"),
+        AssistantMessage(content="", tool_calls=[_tool_call("tc1")]),
+        ToolMessage(content="file updated", tool_call_id="tc1"),
+    ]
+    if partial_reply:
+        messages.append(AssistantMessage(content="Now checking the result"))
+
+    def cleanup(values):
+        if retain:
+            return ReActAgent._retain_cancelled_turn_messages(values, {}, marker=marker)
+        return ReActAgent._sanitize_cancelled_turn_messages(values, marker=marker)
+
+    kept = cleanup(messages)
+    assert kept[:-1] == messages
+    assert kept[-1] == AssistantMessage(content=marker)
+    assert cleanup(kept) == kept
+
+@pytest.mark.asyncio
+async def test_cancelled_tool_round_marker_reaches_the_next_model_input():
+    agent = ReActAgent(card=AgentCard(id="cancel-roundtrip", name="cancel-roundtrip"))
+    agent.configure(ReActAgentConfig().configure_model("mock-model").configure_max_iterations(5))
+    executions = []
+
+    async def change():
+        executions.append("changed")
+        return "file updated"
+
+    tool = LocalFunction(
+        card=ToolCard(
+            id="change", name="change", description="Record a completed change",
+            input_params={"type": "object", "properties": {}},
+        ),
+        func=change,
+    )
+    agent.ability_manager.add_ability(tool.card, tool)
+    session = create_agent_session(session_id="cancel-roundtrip", card=agent.card)
+    waiting = asyncio.Event()
+    model = MockLLMModel()
+    model_inputs = []
+
+    async def invoke(messages, **kwargs):
+        model_inputs.append(messages)
+        if len(model_inputs) == 1:
+            return AssistantMessage(content="", tool_calls=[_tool_call("tc1", "change")])
+        if len(model_inputs) == 2:
+            waiting.set()
+            await asyncio.Future()
+        return AssistantMessage(content="query2 answer")
+
+    model.invoke = invoke
+    task = None
+    try:
+        with patch.object(agent, "_get_llm", return_value=model):
+            task = asyncio.create_task(agent.invoke({"query": "query1"}, session=session))
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await agent.invoke({"query": "query2"}, session=session)
+        assert executions == ["changed"]
+        messages = model_inputs[-1]
+        assert any(
+            isinstance(message, AssistantMessage) and message.content == "[Request cancelled by user]"
+            for message in messages
+        )
+        assert any(isinstance(message, UserMessage) and message.content == "query2" for message in messages)
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        agent.ability_manager.teardown_tools()

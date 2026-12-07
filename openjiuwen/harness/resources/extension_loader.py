@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 import yaml
 
+from openjiuwen.core.common.logging import logger
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.harness.schema.deep_agent_spec import BuiltinToolSpec, ModelSpec, RailSpec
 from openjiuwen.harness.schema.extension_spec import (
@@ -236,6 +237,7 @@ def load_agent_template_package(manifest_path: str | Path) -> AgentTemplateSpec:
         ),
         tools=_build_tool_specs(payload.get("tools"), base_dir=base_dir, package_root=package_root),
         mcps=_build_mcp_specs(payload.get("mcps"), base_dir=base_dir, package_root=package_root),
+        connectors=_build_connector_names(payload.get("mcps")),
         rails=_build_rail_specs(payload.get("rails"), base_dir=base_dir, package_root=package_root),
         skills=_build_skill_specs(payload.get("skills"), base_dir=base_dir, package_root=package_root),
         memories=[MemorySpec.model_validate(item) for item in _as_list(payload.get("memories"))],
@@ -394,6 +396,158 @@ def _resolve_new_manifest_path(
     return candidate
 
 
+# Package assets use ``zh`` / ``en`` (same as display_name). Runtime prompt slots stay
+# ``cn`` / ``en``; ``zh`` maps into ``cn``. Legacy package-side ``cn`` is still accepted.
+_LANGUAGE_SLOT_BY_TOKEN = {"cn": "cn", "zh": "cn", "en": "en"}
+_PERSONA_SINGLE_LANGUAGE_TAG = "[persona-single-language]"
+
+
+def language_slot(token: str | None) -> str | None:
+    """Map a package language token to a prompt slot (``zh`` → ``cn``); unknown → ``None``."""
+    if not isinstance(token, str):
+        return None
+    return _LANGUAGE_SLOT_BY_TOKEN.get(token.strip().lower())
+
+
+def _slot_from_md_stem(path: Path) -> str | None:
+    """``persona.zh.md`` / legacy ``AGENT.cn.md`` → slot; plain ``persona.md`` → ``None``."""
+    stem = path.stem
+    if "." not in stem:
+        return None
+    return language_slot(stem.rsplit(".", 1)[-1])
+
+
+def _join_markdown_files(files: list[Path]) -> str:
+    return "\n\n".join(path.read_text(encoding="utf-8") for path in files)
+
+
+def _sorted_markdown_files(root: Path, *, recursive: bool) -> list[Path]:
+    iterator = root.rglob("*.md") if recursive else root.glob("*.md")
+    return sorted(
+        (candidate for candidate in iterator if candidate.is_file()),
+        key=lambda candidate: candidate.relative_to(root).as_posix(),
+    )
+
+
+def _warn_single_language(*, label: str, slots: list[str], path: Path) -> None:
+    logger.warning(
+        "%s %s filled slots %s only (missing bilingual pair): %s",
+        _PERSONA_SINGLE_LANGUAGE_TAG,
+        label,
+        slots,
+        path,
+    )
+
+
+def _content_from_slotted_files(files: list[Path]) -> dict[str, str]:
+    buckets: dict[str, list[Path]] = {}
+    for path in files:
+        slot = _slot_from_md_stem(path)
+        if slot is None:
+            continue
+        buckets.setdefault(slot, []).append(path)
+    return {slot: _join_markdown_files(paths) for slot, paths in buckets.items()}
+
+
+def localized_markdown_files(
+    files: list[Path],
+    *,
+    declared_language: str | None = None,
+    label: str = "markdown",
+) -> dict[str, str]:
+    """Build prompt-slot content from an explicit markdown file list.
+
+    Priority: language-suffixed files (``*.zh.md`` / ``*.en.md``, legacy ``*.cn.md``)
+    → monolingual bare ``*.md`` into one declared-or-``cn`` slot. Never mirrors one
+    body into both ``cn`` and ``en``.
+    """
+    ordered = sorted(files, key=lambda path: path.as_posix())
+    slotted = [path for path in ordered if _slot_from_md_stem(path) is not None]
+    if slotted:
+        content = _content_from_slotted_files(slotted)
+        if content and ("cn" not in content or "en" not in content):
+            _warn_single_language(label=label, slots=sorted(content), path=ordered[0].parent)
+        return content
+
+    bare = [path for path in ordered if path.suffix.lower() == ".md"]
+    if not bare:
+        return {}
+    slot = language_slot(declared_language) or "cn"
+    _warn_single_language(label=label, slots=[slot], path=bare[0].parent)
+    return {slot: _join_markdown_files(bare)}
+
+
+def localized_markdown_content(
+    root: Path,
+    *,
+    declared_language: str | None = None,
+    label: str = "persona",
+) -> dict[str, str]:
+    """Load markdown under ``root`` with layout priority: lang dirs → suffixes → mono.
+
+    Packages should use ``zh`` / ``en``. Runtime slots are ``cn`` / ``en`` (``zh`` → ``cn``).
+
+    1. ``root/{zh|en}/`` (legacy ``cn/`` still accepted; ``zh/`` preferred over ``cn/``)
+    2. Else ``*.{zh|en}.md`` (legacy ``*.cn.md``) under ``root`` (bare ``*.md`` not mixed in)
+    3. Else all ``*.md`` under ``root`` fill one slot (``persona.language`` or ``cn``)
+    """
+    lang_dirs: dict[str, Path] = {}
+    # Prefer package-canonical ``zh/`` over legacy ``cn/`` when both exist.
+    for token in ("zh", "cn", "en"):
+        candidate = root / token
+        slot = language_slot(token)
+        if slot is not None and candidate.is_dir() and slot not in lang_dirs:
+            lang_dirs[slot] = candidate
+
+    if lang_dirs:
+        content: dict[str, str] = {}
+        for slot, directory in lang_dirs.items():
+            files = _sorted_markdown_files(directory, recursive=True)
+            if files:
+                content[slot] = _join_markdown_files(files)
+        if content:
+            if "cn" not in content or "en" not in content:
+                _warn_single_language(label=label, slots=sorted(content), path=root)
+            return content
+        # Empty zh/cn/en dirs are not authoritative; fall through to suffix / flat.
+
+    all_files = _sorted_markdown_files(root, recursive=True)
+    return localized_markdown_files(
+        all_files,
+        declared_language=declared_language,
+        label=label,
+    )
+
+
+def localized_mapping_content(
+    value: Any,
+    *,
+    declared_language: str | None = None,
+    label: str = "content",
+) -> dict[str, str]:
+    """Normalize a string or ``{zh|en: text}`` map (legacy ``cn`` key OK) into slots."""
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return {}
+        slot = language_slot(declared_language) or "cn"
+        _warn_single_language(label=label, slots=[slot], path=Path(label))
+        return {slot: text}
+    if isinstance(value, dict):
+        content: dict[str, str] = {}
+        for key, raw in value.items():
+            slot = language_slot(str(key))
+            if slot is None or not isinstance(raw, str):
+                continue
+            text = raw.strip()
+            if text and slot not in content:
+                content[slot] = text
+        if content and ("cn" not in content or "en" not in content):
+            _warn_single_language(label=label, slots=sorted(content), path=Path(label))
+        return content
+    return {}
+
+
 def _build_persona_prompt_sections(persona: Any, *, base_dir: Path, package_root: Path) -> list[PromptSectionSpec]:
     if not persona:
         return []
@@ -403,15 +557,15 @@ def _build_persona_prompt_sections(persona: Any, *, base_dir: Path, package_root
     persona_dir = _resolve_new_manifest_path(
         str(persona["dir"]), base_dir=base_dir, package_root=package_root, must_be_dir=True
     )
-    markdown_files = sorted(
-        (candidate for candidate in persona_dir.rglob("*.md") if candidate.is_file()),
-        key=lambda candidate: candidate.relative_to(persona_dir).as_posix(),
+    declared = persona.get("language") if isinstance(persona.get("language"), str) else None
+    content = localized_markdown_content(
+        persona_dir,
+        declared_language=declared,
+        label=f"persona {persona_dir}",
     )
-    if not markdown_files:
+    if not content:
         raise ValueError(f"persona dir {persona_dir} has no markdown files")
-
-    text = "\n\n".join(md_file.read_text(encoding="utf-8") for md_file in markdown_files)
-    return [PromptSectionSpec(name="identity", content={"cn": text, "en": text}, priority=10)]
+    return [PromptSectionSpec(name="identity", content=content, priority=10)]
 
 
 def _build_model_spec(model_ref: Any, *, base_dir: Path, package_root: Path) -> ModelSpec | None:
@@ -582,7 +736,8 @@ def _build_mcp_specs(items: Any, *, base_dir: Path, package_root: Path) -> list[
                 specs.append(_build_mcp_server_spec(raw_entry, base_dir=mcp_dir, package_root=package_root))
             continue
         if "connector" in item:
-            # Host-managed external MCP ref, Strict shape only — skip; never expand into a local McpServerSpec.
+            # Host-managed external MCP ref, Strict shape only — never expand into a local McpServerSpec;
+            # the name is kept on AgentTemplateSpec.connectors by _build_connector_names.
             connector = item.get("connector")
             if set(item) != {"connector"} or not isinstance(connector, str) or not connector:
                 raise ValueError(
@@ -591,6 +746,25 @@ def _build_mcp_specs(items: Any, *, base_dir: Path, package_root: Path) -> list[
             continue
         specs.append(_build_mcp_server_spec(item, base_dir=base_dir, package_root=package_root))
     return specs
+
+
+def _build_connector_names(items: Any) -> list[str]:
+    """Host-managed connector names from manifest ``mcps``, in order, without duplicates.
+
+    Shape validation stays in :func:`_build_mcp_specs`; non-connector entries are ignored.
+    """
+    names: list[str] = []
+    for item in _as_list(items):
+        connector = item.get("connector") if isinstance(item, dict) else None
+        if not isinstance(connector, str):
+            continue
+        name = connector.strip()
+        if not name:
+            logger.warning("Skipping blank mcp connector name in agent template manifest: %r", connector)
+            continue
+        if name not in names:
+            names.append(name)
+    return names
 
 
 def _mcp_payload_entries(payload: Any) -> list[dict[str, Any]]:
@@ -1007,7 +1181,8 @@ def _as_list(value: Any) -> list[Any]:
 
 
 def _section_content(content: str) -> dict[str, str]:
-    return {"cn": content, "en": content}
+    """Unknown monolingual text fills the ``cn`` slot only (never mirrored to ``en``)."""
+    return {"cn": content}
 
 
 def _normalize_skill(item: Any) -> Any:
@@ -1126,7 +1301,11 @@ __all__ = [
     "aload_agent_template_package",
     "find_agent_template_manifest",
     "find_plugin_manifest",
+    "language_slot",
     "load_agent_template_package",
     "load_plugin_package",
+    "localized_mapping_content",
+    "localized_markdown_content",
+    "localized_markdown_files",
     "normalize_package_mcps",
 ]

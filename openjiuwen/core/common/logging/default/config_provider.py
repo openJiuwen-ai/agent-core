@@ -177,7 +177,6 @@ def build_default_logger_config(logging_config: Dict[str, Any], log_type: str) -
         config["level"] = level_override
 
     config["level"] = normalize_log_level(config["level"], WARNING)
-    config["log_file"] = _resolve_log_file(log_path, config["log_file"])
     return config
 
 

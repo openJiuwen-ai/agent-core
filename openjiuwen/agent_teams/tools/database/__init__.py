@@ -16,6 +16,8 @@ from typing import Optional
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from openjiuwen.agent_teams.context import get_session_id
+from openjiuwen.agent_teams.schema.status import MemberStatus
+from openjiuwen.agent_teams.tools.database.session_settings_dao import SessionSettingsDao
 from openjiuwen.agent_teams.tools.database.config import (
     DatabaseConfig as DatabaseConfig,
 )
@@ -31,6 +33,9 @@ from openjiuwen.agent_teams.tools.database.engine import (
 )
 from openjiuwen.agent_teams.tools.database.engine import (
     create_cur_session_tables as _create_cur_session_tables,
+)
+from openjiuwen.agent_teams.tools.database.engine import (
+    cur_session_table_exists as _cur_session_table_exists,
 )
 from openjiuwen.agent_teams.tools.database.engine import (
     drop_cur_session_tables as _drop_cur_session_tables,
@@ -89,7 +94,7 @@ class TeamDatabase:
 
     Owns the engine lifecycle and cross-table transactions. Single-table
     operations live on the DAO attributes (``team`` / ``member`` /
-    ``task`` / ``message`` / ``meeting``) — call them directly.
+    ``task`` / ``message`` / ``meeting`` / ``session_settings``) — call them directly.
     """
 
     def __init__(self, config: DatabaseConfig):
@@ -114,11 +119,28 @@ class TeamDatabase:
         # Background WAL checkpointer task (file-backed SQLite +
         # wal_checkpoint_interval_s > 0 only); None otherwise.
         self._checkpoint_task: Optional[asyncio.Task] = None
+        self.session_settings: SessionSettingsDao | None = None
         self.team: Optional[TeamDao] = None
         self.member: Optional[MemberDao] = None
         self.task: Optional[TaskDao] = None
         self.message: Optional[MessageDao] = None
         self.meeting: MeetingDao | None = None
+
+    async def claim_approval_restart(
+        self, team_name: str, member_name: str, leader: str, expected_ids: frozenset[str],
+    ) -> bool:
+        """Atomically claim a stopped teammate whose mail is still approval-only."""
+        async with self._sessions.write() as session:
+            claimed = await self.member.claim_restart_in_session(
+                session, member_name, team_name, MemberStatus.STOPPED, role="teammate",
+            )
+            if not claimed or not await self.message.approval_mail_matches(
+                session, team_name, member_name, leader, expected_ids,
+            ):
+                await session.rollback()
+                return False
+            await session.commit()
+            return True
 
     @staticmethod
     def get_current_time() -> int:
@@ -164,10 +186,16 @@ class TeamDatabase:
     async def _wire_up(self, engines: SqlEngines) -> None:
         """Create the shared ``DbSessions`` and DAOs on freshly built engines."""
         # One DbSessions (one write lock) shared by every DAO: SQLite's
-        # write lock is database-wide, so all four tables must serialise
+        # write lock is database-wide, so all DAO tables must serialise
         # writes through the same lock. Reads go to the reader factory
         # (a separate pool for file-backed SQLite) — see DbSessions.
-        sessions = DbSessions(engines.write_session_local, engines.read_session_local)
+        sessions = DbSessions(
+            engines.write_session_local,
+            engines.read_session_local,
+            single_connection=(
+                self.config.db_type == DatabaseType.SQLITE and self.config.connection_string == ":memory:"
+            ),
+        )
         # Bind-time session-table DDL runs under the same write lock: the
         # engine-level variant (``engine.begin()``) bypassed it and could
         # hold both write-pool connections during concurrent binds.
@@ -179,6 +207,7 @@ class TeamDatabase:
         from openjiuwen.agent_teams.team_workspace.session_file_store import SessionFileStore
 
         file_store = SessionFileStore()
+        self.session_settings = SessionSettingsDao(sessions)
         self.team = TeamDao(sessions)
         self.member = MemberDao(sessions)
         self.task = TaskDao(sessions, file_store=file_store)
@@ -258,6 +287,18 @@ class TeamDatabase:
             return False
         return await _create_cur_session_tables(self._sessions)
 
+    async def has_cur_session_tables(self, table_kind: str) -> bool:
+        """Check whether the bound session's dynamic tables of one kind exist.
+
+        ``table_kind`` is ``"task"`` or ``"message"``. Read-only: read paths
+        use it to answer empty for sessions that never ran a team instead
+        of surfacing a missing-table error — reads never run DDL.
+        """
+        await self._ensure_initialized()
+        if self._sessions is None:
+            return False
+        return await _cur_session_table_exists(self._sessions, table_kind)
+
     async def drop_cur_session_tables(self) -> None:
         """Drop dynamic tables for current session."""
         if self.engine is None:
@@ -306,8 +347,7 @@ class TeamDatabase:
         if session_id:
             cleanup_success = await remove_session_worktrees(team_name, session_id)
 
-        await self.team.delete_team(team_name)
-
+        # Drop speech requests before the team row can cascade to their source messages.
         try:
             await _drop_cur_session_tables(self._sessions)
         except Exception as e:
@@ -318,6 +358,7 @@ class TeamDatabase:
             )
             return False
 
+        await self.team.delete_team(team_name)
         team_logger.info("Force deleted team session data for %s", team_name)
         return cleanup_success
 
@@ -364,6 +405,7 @@ class TeamDatabase:
         self.read_session_local = None
         self._sessions = None
         self._initialized = False
+        self.session_settings = None
         self.team = None
         self.member = None
         self.task = None

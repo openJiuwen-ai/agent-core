@@ -7,6 +7,7 @@ from __future__ import annotations
 import inspect
 import json
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Dict, List, Optional, Set
 
 from pydantic import BaseModel
@@ -17,7 +18,10 @@ from openjiuwen.core.foundation.tool import ToolCard, ToolExposure, ToolInfo
 from openjiuwen.core.single_agent.interrupt.exception import ToolInterruptException
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
 from openjiuwen.harness.prompts.builder import SystemPromptBuilder
-from openjiuwen.harness.prompts.prompt_attachment_manager import PromptAttachmentKind
+from openjiuwen.harness.prompts.prompt_attachment_manager import (
+    PromptAttachmentKind,
+    register_prompt_attachment_rebuild_callback,
+)
 from openjiuwen.harness.prompts.sections.progressive_tool_rail import (
     build_multilingual_progressive_tool_rules_section,
     render_deferred_tool_catalog_delta,
@@ -47,6 +51,25 @@ _DEFERRED_TOOL_REGISTRY_REVISION_METADATA_KEY = "registry_revision"
 _DEFERRED_TOOL_FULL_SNAPSHOT_INTERVAL = 10
 _NESTED_TOOL_CALL_KEY = "__progressive_nested_tool_call__"
 _PROGRESSIVE_DISCOVERY_PROPERTY = "progressive_discovery"
+
+
+def _encode_name_map(value: Dict[str, Any]) -> str:
+    """Encode a tool-name-keyed mapping for session state.
+
+    Session state expands dots in dict keys as a nested path, which would
+    split a tool name such as ``manage.folder_list``.
+    """
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _decode_name_map(value: Any) -> Optional[Dict[str, Any]]:
+    """Decode a mapping written by ``_encode_name_map``; plain dicts are legacy."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return None
+    return value if isinstance(value, dict) else None
 
 
 @dataclass(frozen=True)
@@ -88,6 +111,7 @@ class ProgressiveToolRail(DeepAgentRail):
         """
         super().__init__()
         self._config = config
+        self._catalog_in_attachment = False
 
         self._meta_tool_names: Set[str] = set()
         # Meta tools this rail actually registered, mapped from tool name to the
@@ -99,6 +123,10 @@ class ProgressiveToolRail(DeepAgentRail):
         self._tool_search_index: Optional[BM25ToolIndex] = None
         self._tool_search_index_revision: Optional[int] = None
         self._tool_search_registry: Any = None
+
+    def enable_catalog_attachment(self) -> None:
+        """Publish the main agent's initial directory as an attachment."""
+        self._catalog_in_attachment = True
 
     def _resolve_catalog_language(self, agent: Any = None) -> str:
         """Resolve the language shared by catalog content and rendering."""
@@ -207,6 +235,9 @@ class ProgressiveToolRail(DeepAgentRail):
         self._tool_search_index = None
         self._tool_search_index_revision = None
         self._tool_search_registry = None
+        builder = getattr(agent, "system_prompt_builder", None)
+        if builder is not None:
+            builder.remove_section("tool_selection_and_discovery")
 
     async def before_invoke(self, ctx: AgentCallbackContext) -> None:
         """Cache the full registered tool inventory for discovery authorization."""
@@ -230,20 +261,26 @@ class ProgressiveToolRail(DeepAgentRail):
         builder = self._get_prompt_builder(ctx)
         agent = getattr(ctx, "agent", None)
         current_deferred_tools = self._collect_deferred_tool_descriptions(agent)
+        catalog_in_attachment = (
+            self._catalog_in_attachment and ctx.session is not None
+            and getattr(agent, "prompt_attachment_manager", None) is not None
+        )
         initial_deferred_tools = self._ensure_initial_deferred_catalog(
-            ctx,
-            current_tools=current_deferred_tools,
+            ctx, current_tools=current_deferred_tools,
         )
-
-        rules_section = self._build_progressive_tool_rules_section(
+        builder.remove_section("progressive_tool_rules")
+        builder.add_section(build_multilingual_progressive_tool_rules_section(
             deferred_tool_descriptions=initial_deferred_tools,
-        )
-
-        builder.add_section(rules_section)
+            include_catalog=not catalog_in_attachment,
+        ))
         await self._sync_deferred_tool_attachment(
-            ctx,
-            current_tools=current_deferred_tools,
+            ctx, current_tools=current_deferred_tools, catalog_in_attachment=catalog_in_attachment,
         )
+        if catalog_in_attachment:
+            register_prompt_attachment_rebuild_callback(
+                ctx.extra, _DEFERRED_TOOL_ATTACHMENT_SECTION,
+                partial(self._sync_deferred_tool_attachment, ctx, catalog_in_attachment=True, force_rebuild=True),
+            )
 
         inputs = getattr(ctx, "inputs", None)
         tools = getattr(inputs, "tools", None)
@@ -755,13 +792,13 @@ class ProgressiveToolRail(DeepAgentRail):
     ) -> Optional[Dict[str, str]]:
         if session is None:
             return None
-        state = session.get_state(_DISCOVERED_TOOL_FINGERPRINTS_KEY)
-        if not isinstance(state, dict):
+        state = _decode_name_map(session.get_state(_DISCOVERED_TOOL_FINGERPRINTS_KEY))
+        if state is None:
             return None
         return {
-            str(name).strip(): str(fingerprint).strip()
+            str(name).strip(): fingerprint.strip()
             for name, fingerprint in state.items()
-            if str(name).strip() and str(fingerprint).strip()
+            if str(name).strip() and isinstance(fingerprint, str) and fingerprint.strip()
         }
 
     def _set_discovered_tools(
@@ -788,11 +825,13 @@ class ProgressiveToolRail(DeepAgentRail):
         session.update_state(
             {
                 _DISCOVERED_TOOLS_KEY: normalized_names,
-                _DISCOVERED_TOOL_FINGERPRINTS_KEY: {
-                    name: discovered_fingerprints[name]
-                    for name in normalized_names
-                    if name in discovered_fingerprints
-                },
+                _DISCOVERED_TOOL_FINGERPRINTS_KEY: _encode_name_map(
+                    {
+                        name: discovered_fingerprints[name]
+                        for name in normalized_names
+                        if name in discovered_fingerprints
+                    }
+                ),
             }
         )
 
@@ -861,7 +900,7 @@ class ProgressiveToolRail(DeepAgentRail):
         if hasattr(ctx, "extra"):
             ctx.extra["_skip_tool"] = True
         if inputs is not None:
-            inputs.tool_result = {"error": message}
+            inputs.tool_result = {"error": message, "success": False}
             inputs.tool_msg = ToolMessage(content=message, tool_call_id=tool_call_id)
 
     @staticmethod
@@ -875,25 +914,13 @@ class ProgressiveToolRail(DeepAgentRail):
             ),
         }
 
-    def _build_progressive_tool_rules_section(
-        self,
-        agent: Any = None,
-        session: Any = None,
-        deferred_tool_descriptions: Optional[Dict[str, str]] = None,
-    ):
-        """Build stable rules plus the session's initial deferred catalog."""
-        if deferred_tool_descriptions is None:
-            deferred_tool_descriptions = self._collect_deferred_tool_descriptions(agent)
-        _ = session
-        return build_multilingual_progressive_tool_rules_section(
-            deferred_tool_descriptions=deferred_tool_descriptions,
-        )
-
     async def _sync_deferred_tool_attachment(
         self,
         ctx: AgentCallbackContext,
         *,
         current_tools: Optional[Dict[str, str]] = None,
+        catalog_in_attachment: bool = False,
+        force_rebuild: bool = False,
     ) -> None:
         """Publish only changes after the initial static catalog.
 
@@ -927,32 +954,18 @@ class ProgressiveToolRail(DeepAgentRail):
         current_tools = self._normalize_deferred_catalog(current_tools) or {}
         current_fingerprints = self._collect_deferred_tool_fingerprints(agent)
         registry_revision = self._get_registry_revision(agent)
-        state = session.get_state(_DEFERRED_TOOL_CATALOG_STATE_KEY)
-        if not isinstance(state, dict):
-            state = {}
+        state = _decode_name_map(session.get_state(_DEFERRED_TOOL_CATALOG_STATE_KEY)) or {}
 
-        initial_tools = state.get("initial_tools")
-        if not isinstance(initial_tools, dict):
+        initial_tools = self._normalize_deferred_catalog(state.get("initial_tools"))
+        if initial_tools is None:
             initial_tools = dict(current_tools)
-        initial_tools = {
-            str(name): str(description or "")
-            for name, description in initial_tools.items()
-            if str(name).strip()
-        }
         initial_fingerprints = self._normalize_deferred_catalog(
             state.get(_DEFERRED_TOOL_CATALOG_INITIAL_FINGERPRINTS_STATE_KEY)
         )
         if initial_fingerprints is None:
             initial_fingerprints = dict(current_fingerprints)
 
-        previous_tools = state.get("tools")
-        if not isinstance(previous_tools, dict):
-            previous_tools = {}
-        previous_tools = {
-            str(name): str(description or "")
-            for name, description in previous_tools.items()
-            if str(name).strip()
-        }
+        previous_tools = self._normalize_deferred_catalog(state.get("tools")) or {}
         previous_fingerprints = self._normalize_deferred_catalog(
             state.get(_DEFERRED_TOOL_CATALOG_FINGERPRINTS_STATE_KEY)
         )
@@ -1069,29 +1082,37 @@ class ProgressiveToolRail(DeepAgentRail):
         if invalidated_names:
             self._invalidate_discovered_tools(session, invalidated_names)
 
-        if not initialized:
+        missing_catalog = catalog_in_attachment and bool(current_tools) and existing_attachment is None
+        if force_rebuild or missing_catalog:
+            version = next_version
+            next_delta_count = 0
+            mode = "snapshot"
+            content = render_deferred_tool_catalog_snapshot(current_tools, language=str(language), version=version)
+        elif not initialized:
             # The initial static prompt is the baseline.  If registration
             # changed between startup and the first model call, report that
             # difference as the first attachment; otherwise emit nothing.
             if not changed:
                 session.update_state(
                     {
-                        _DEFERRED_TOOL_CATALOG_STATE_KEY: {
-                            **state,
-                            "initialized": True,
-                            "version": version,
-                            "delta_count": 0,
-                            "language": str(language),
-                            "initial_tools": dict(initial_tools),
-                            "tools": dict(current_tools),
-                            _DEFERRED_TOOL_CATALOG_INITIAL_FINGERPRINTS_STATE_KEY: dict(
-                                initial_fingerprints
-                            ),
-                            _DEFERRED_TOOL_CATALOG_FINGERPRINTS_STATE_KEY: dict(
-                                current_fingerprints
-                            ),
-                            _DEFERRED_TOOL_REGISTRY_REVISION_METADATA_KEY: registry_revision,
-                        }
+                        _DEFERRED_TOOL_CATALOG_STATE_KEY: _encode_name_map(
+                            {
+                                **state,
+                                "initialized": True,
+                                "version": version,
+                                "delta_count": 0,
+                                "language": str(language),
+                                "initial_tools": dict(initial_tools),
+                                "tools": dict(current_tools),
+                                _DEFERRED_TOOL_CATALOG_INITIAL_FINGERPRINTS_STATE_KEY: dict(
+                                    initial_fingerprints
+                                ),
+                                _DEFERRED_TOOL_CATALOG_FINGERPRINTS_STATE_KEY: dict(
+                                    current_fingerprints
+                                ),
+                                _DEFERRED_TOOL_REGISTRY_REVISION_METADATA_KEY: registry_revision,
+                            }
+                        )
                     }
                 )
                 return
@@ -1159,6 +1180,8 @@ class ProgressiveToolRail(DeepAgentRail):
                 content_kind="text/markdown",
             )
         except Exception as exc:
+            if force_rebuild:
+                raise
             logger.warning(
                 "[ProgressiveToolRail] failed to update deferred-tool attachment: %s",
                 exc,
@@ -1167,21 +1190,23 @@ class ProgressiveToolRail(DeepAgentRail):
 
         session.update_state(
             {
-                _DEFERRED_TOOL_CATALOG_STATE_KEY: {
-                    "initialized": True,
-                    "version": version,
-                    "delta_count": next_delta_count,
-                    "language": str(language),
-                    "initial_tools": dict(initial_tools),
-                    "tools": dict(current_tools),
-                    _DEFERRED_TOOL_CATALOG_INITIAL_FINGERPRINTS_STATE_KEY: dict(
-                        initial_fingerprints
-                    ),
-                    _DEFERRED_TOOL_CATALOG_FINGERPRINTS_STATE_KEY: dict(
-                        current_fingerprints
-                    ),
-                    _DEFERRED_TOOL_REGISTRY_REVISION_METADATA_KEY: registry_revision,
-                }
+                _DEFERRED_TOOL_CATALOG_STATE_KEY: _encode_name_map(
+                    {
+                        "initialized": True,
+                        "version": version,
+                        "delta_count": next_delta_count,
+                        "language": str(language),
+                        "initial_tools": dict(initial_tools),
+                        "tools": dict(current_tools),
+                        _DEFERRED_TOOL_CATALOG_INITIAL_FINGERPRINTS_STATE_KEY: dict(
+                            initial_fingerprints
+                        ),
+                        _DEFERRED_TOOL_CATALOG_FINGERPRINTS_STATE_KEY: dict(
+                            current_fingerprints
+                        ),
+                        _DEFERRED_TOOL_REGISTRY_REVISION_METADATA_KEY: registry_revision,
+                    }
+                )
             }
         )
 
@@ -1199,10 +1224,11 @@ class ProgressiveToolRail(DeepAgentRail):
             return None
         if not isinstance(value, dict):
             return None
+        # Nested dicts are dotted names expanded by legacy state; drop them.
         return dict(sorted({
             str(name): str(description or "")
             for name, description in value.items()
-            if str(name).strip()
+            if str(name).strip() and not isinstance(description, dict)
         }.items()))
 
     @staticmethod
@@ -1315,17 +1341,11 @@ class ProgressiveToolRail(DeepAgentRail):
                 else self._collect_deferred_tool_descriptions(agent)
             )
 
-        state = session.get_state(_DEFERRED_TOOL_CATALOG_STATE_KEY)
-        if not isinstance(state, dict):
-            state = {}
+        state = _decode_name_map(session.get_state(_DEFERRED_TOOL_CATALOG_STATE_KEY)) or {}
 
-        initial_tools = state.get("initial_tools")
-        if isinstance(initial_tools, dict):
-            return dict(sorted({
-                str(name): str(description or "")
-                for name, description in initial_tools.items()
-                if str(name).strip()
-            }.items()))
+        initial_tools = self._normalize_deferred_catalog(state.get("initial_tools"))
+        if initial_tools is not None:
+            return initial_tools
 
         if current_tools is None:
             current_tools = self._collect_deferred_tool_descriptions(agent)
@@ -1334,17 +1354,15 @@ class ProgressiveToolRail(DeepAgentRail):
             if state.get("initialized") and isinstance(state.get("tools"), dict)
             else current_tools
         )
-        initial_tools = dict(sorted({
-            str(name): str(description or "")
-            for name, description in seed_tools.items()
-            if str(name).strip()
-        }.items()))
+        initial_tools = self._normalize_deferred_catalog(seed_tools) or {}
         session.update_state(
             {
-                _DEFERRED_TOOL_CATALOG_STATE_KEY: {
-                    **state,
-                    "initial_tools": dict(initial_tools),
-                }
+                _DEFERRED_TOOL_CATALOG_STATE_KEY: _encode_name_map(
+                    {
+                        **state,
+                        "initial_tools": dict(initial_tools),
+                    }
+                )
             }
         )
         return initial_tools

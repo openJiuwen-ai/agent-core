@@ -420,3 +420,20 @@ async def test_start_handoff_note_hint_is_localized_and_absent_without_upstream(
 def test_upstream_brief_is_empty_without_upstream():
     assert upstream_brief([]) == ""
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+@pytest.mark.parametrize("language", ["cn", "en"])
+async def test_start_handoff_names_reviewers_only_when_the_task_has_them(language: str):
+    """A task with no reviewers (e.g. task verification off) gets no reviewer line at all."""
+    reviewed = (await _expand_start(_FakeTask(), language=language)).body
+    unreviewed = (await _expand_start(_FakeTask(reviewer_names=()), language=language)).body
+
+    assert "rev-1, rev-2" in reviewed
+    marker = "验证者" if language == "cn" else "Reviewers"
+    assert marker in reviewed
+    assert marker not in unreviewed
+    assert "{{" not in unreviewed
+    # The submit bullet the reviewer line used to follow is intact.
+    assert "member_complete_task(task_id='t-1'" in unreviewed

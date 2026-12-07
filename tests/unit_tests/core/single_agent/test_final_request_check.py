@@ -10,9 +10,19 @@ import pytest
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.context_engine.context.context import SessionModelContext
+from openjiuwen.core.context_engine.processor.base import ContextEvent, ContextProcessor
+from openjiuwen.core.context_engine.schema.config import ContextEngineConfig
 from openjiuwen.core.foundation.llm import ModelClientConfig, ModelRequestConfig, SystemMessage, UserMessage
+from openjiuwen.core.session.agent import Session
 from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
-from openjiuwen.core.single_agent.rail.base import AgentRail
+from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, AgentRail, ModelCallInputs
+from openjiuwen.harness.prompts.prompt_attachment_manager import (
+    PROMPT_ATTACHMENT_HISTORY_METADATA_KEY,
+    PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY,
+    PromptAttachmentKind,
+    PromptAttachmentManager,
+)
 from tests.unit_tests.fixtures.mock_llm import MockLLMModel, create_text_response
 
 FINISH = {"result_type": "stopped_before_model", "output": ""}
@@ -100,6 +110,170 @@ async def test_a_check_can_replace_context_and_rebuild_the_same_final_request_on
     assert len(seen) == 2
     assert seen[0][-1].content == "hello"
     assert seen[1][-1].content == "replacement request"
+
+
+class KeepAttachmentsCompressor(ContextProcessor):
+    def __init__(self):
+        super().__init__(ContextEngineConfig())
+        self.calls = 0
+
+    async def trigger_get_context_window(self, context, context_window):
+        return self.calls == 0
+
+    async def on_get_context_window(self, context, context_window, **kwargs):
+        self.calls += 1
+        before = context_window.context_messages
+        after = [UserMessage(content="<memory_block_dialogue>summary</memory_block_dialogue>"), *before[1:]]
+        context.set_messages(after)
+        return ContextEvent(event_type=self.processor_type()), context_window.model_copy(update={"context_messages": after})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compress_during_request", [False, True])
+async def test_final_request_rebuilds_attachments_even_when_compression_retains_them(compress_during_request):
+    agent = make_agent()
+    manager = PromptAttachmentManager(group_after_user_message=True)
+    agent.prompt_attachment_manager = manager
+    compressor = KeepAttachmentsCompressor()
+    ctx = AgentCallbackContext(
+        agent=agent, session=Session(session_id="compact-test"), inputs=ModelCallInputs(),
+        context=SessionModelContext(
+            "ctx", "compact-test", ContextEngineConfig(),
+            history_messages=[UserMessage(content="previous query"), UserMessage(content="query")],
+            processors=[compressor],
+        ),
+    )
+    await manager.add_section(
+        session_id="compact-test", section="runtime.paths", kind=PromptAttachmentKind.RUNTIME,
+        source="test", content="current cwd",
+    )
+    await manager.sync_to_context(ctx.context, "compact-test")
+    await manager.add_section(
+        session_id="compact-test", section="skills.catalog", kind=PromptAttachmentKind.SKILL,
+        source="test", content="incremental skills only",
+    )
+    rebuilt = []
+
+    async def rebuild_catalog():
+        rebuilt.append(ctx.context.summary_compaction_id)
+        await manager.add_section(
+            session_id="compact-test", section="skills.catalog", kind=PromptAttachmentKind.SKILL,
+            source="test", content="current skills",
+        )
+
+    ctx.extra[PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY] = {"skills.catalog": rebuild_catalog}
+    if not compress_during_request:
+        await ctx.context.compress_context()
+        compacted_state = ctx.context.save_state()
+        ctx.context = SessionModelContext(
+            "ctx", "compact-test", ContextEngineConfig(), history_messages=[], processors=[compressor],
+        )
+        ctx.context.load_state({"ctx": compacted_state})
+        before_preview = ctx.context.get_messages()
+        await agent.build_context_usage_snapshot(ctx.context, session=ctx.session, tools=[])
+        assert ctx.context.get_messages() == before_preview
+
+    check = Check(result=FINISH)
+    agent.set_final_request_check(check)
+    with patch.object(agent, "_get_llm", return_value=model()):
+        await agent._railed_model_call(ctx)
+        await agent._railed_model_call(ctx)
+
+    assert len(check.seen) == 2
+    messages, _tools = check.seen[0]
+    assert [message.content for message in messages] == [message.content for message in check.seen[1][0]]
+    attachments = [message for message in messages if message.metadata.get(PROMPT_ATTACHMENT_HISTORY_METADATA_KEY)]
+    assert len(attachments) == 2
+    assert all("currently active" in message.content for message in attachments)
+    assert sum("current cwd" in message.content for message in attachments) == 1
+    assert sum("current skills" in message.content for message in attachments) == 1
+    assert rebuilt == [ctx.context.summary_compaction_id]
+    assert rebuilt[0] is not None
+    assert compressor.calls == 1
+    assert PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY not in ctx.extra
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("registry", [[], {"skills.catalog": None}])
+async def test_invalid_attachment_rebuild_callbacks_abort_before_provider_call(registry):
+    agent = make_agent()
+    manager = PromptAttachmentManager(group_after_user_message=True)
+    agent.prompt_attachment_manager = manager
+    session_id = "invalid-rebuild"
+    context = SessionModelContext(
+        "ctx", session_id, ContextEngineConfig(),
+        history_messages=[UserMessage(content="previous query"), UserMessage(content="query")],
+        processors=[KeepAttachmentsCompressor()],
+    )
+    await manager.add_section(
+        session_id=session_id, section="skills.catalog", kind=PromptAttachmentKind.SKILL,
+        source="test", content="current skills",
+    )
+    await context.compress_context()
+    ctx = AgentCallbackContext(agent=agent, session=Session(session_id=session_id), inputs=ModelCallInputs(),
+                               context=context)
+    ctx.extra[PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY] = registry
+    llm = model()
+
+    with patch.object(agent, "_get_llm", return_value=llm):
+        with pytest.raises(RuntimeError, match="rebuild callback") as error:
+            await agent._railed_model_call(ctx)
+
+    assert isinstance(error.value.__cause__, TypeError)
+    assert llm.call_count == 0
+    assert PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY not in ctx.extra
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transient", [False, True])
+async def test_snapshot_write_failure_uses_only_the_attachment_recovery_retry(monkeypatch, transient):
+    agent = make_agent()
+    manager = PromptAttachmentManager(group_after_user_message=True)
+    agent.prompt_attachment_manager = manager
+    session_id = "write-failure"
+    context = SessionModelContext(
+        "ctx", session_id, ContextEngineConfig(),
+        history_messages=[UserMessage(content="previous query"), UserMessage(content="query")],
+        processors=[KeepAttachmentsCompressor()],
+    )
+    await manager.add_section(
+        session_id=session_id, section="runtime.paths", kind=PromptAttachmentKind.RUNTIME,
+        source="test", content="current cwd",
+    )
+    await context.compress_context()
+    ctx = AgentCallbackContext(agent=agent, session=Session(session_id=session_id), inputs=ModelCallInputs(),
+                               context=context)
+    add_messages = context.add_messages
+    writes = 0
+
+    async def write_snapshot(messages):
+        nonlocal writes
+        writes += 1
+        if writes <= (1 if transient else 2):
+            raise OSError("attachment history unavailable")
+        return await add_messages(messages)
+
+    class ProviderRetry(AgentRail):
+        async def on_model_exception(self, ctx):
+            if ctx.retry_attempt == 0:
+                ctx.request_retry()
+
+    await agent.register_rail(ProviderRetry())
+    monkeypatch.setattr(context, "add_messages", write_snapshot)
+    llm = model()
+    with patch.object(agent, "_get_llm", return_value=llm):
+        if transient:
+            await agent._execute_model_step(ctx, context, [])
+        else:
+            with pytest.raises(RuntimeError, match="write prompt attachment snapshot") as error:
+                await agent._execute_model_step(ctx, context, [])
+            assert isinstance(error.value.__cause__, OSError)
+            assert str(error.value.__cause__) == "attachment history unavailable"
+
+    assert writes == 2
+    assert llm.call_count == int(transient)
+    if transient:
+        assert any("current cwd" in message.content for message in ctx.inputs.messages)
 
 
 @pytest.mark.asyncio
@@ -191,7 +365,13 @@ async def test_a_streamed_call_is_checked_before_the_provider_stream():
         chunks = [chunk async for chunk in agent.stream({"query": "hello"})]
     assert llm.call_count == 0
     answers = [chunk.payload for chunk in chunks if getattr(chunk, "type", None) == "answer"]
-    assert answers == [FINISH], "the stream ends with the check's result"
+    # The terminal frame carries an additive termination_reason; a rail
+    # result outside the answer/interrupt categories takes the model-leg fallback
+    # (Java parity: terminationReasonForResult(..., MODEL_ERROR)).
+    assert [{k: v for k, v in a.items() if k != "termination_reason"} for a in answers] == [FINISH], (
+        "the stream ends with the check's result"
+    )
+    assert answers[0]["termination_reason"] == "model_error"
 
 
 @pytest.mark.asyncio

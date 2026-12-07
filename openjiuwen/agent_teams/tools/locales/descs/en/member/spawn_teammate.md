@@ -11,6 +11,8 @@ Create a new AI teammate with domain expertise. Members are long-lived entities 
 
 {{fork_usage}}
 
+{{fork_member_source}}
+
 {{external_cli_usage}}
 {{builtin_model_param_rows}}
 

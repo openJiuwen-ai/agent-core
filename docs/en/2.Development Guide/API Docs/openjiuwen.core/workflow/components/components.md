@@ -815,7 +815,10 @@ recall_times: 2, my_state: {'recall_times': 2, 'messages': ['你好', '你好']}
 update_global_state(self, data: dict)
 ```
 
-Update **globally shared** state, takes effect after current component execution completes.
+Update **globally shared** state. The values are written to the current component's staging area and are merged into the global state only after a commit:
+
+- Within the same component: `get_global_state` still returns the previous value right after this call. Save the new value to a local variable if you need it immediately.
+- Across components: the global state is committed at the end of each super-step (after all parallel nodes in the batch finish), so the update is visible to components in the next super-step and invisible to other components running in parallel within the same super-step.
 
 **Parameters**:
 

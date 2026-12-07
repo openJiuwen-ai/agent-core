@@ -7,15 +7,27 @@ import asyncio
 import hashlib
 import json
 import re
+from collections import Counter
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Awaitable, Callable, Iterable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.context_engine.base import ContextWindow, ModelContext
+from openjiuwen.core.events.builtins.event_types.prompt_attachment import (
+    PROMPT_ATTACHMENT,
+    PromptAttachmentInput,
+    PromptAttachmentOutput,
+)
+from openjiuwen.core.events.types import Event, SessionContext
 from openjiuwen.core.foundation.llm import BaseMessage, SystemMessage, UserMessage
+
+if TYPE_CHECKING:
+    from openjiuwen.core.events.protocol import ExtensionEventBusProtocol
 
 
 class PromptAttachmentKind(str, Enum):
@@ -50,6 +62,7 @@ class PromptAttachment(BaseModel):
     content_kind: str = "text/plain"
     content_path: str | None = None
     content_sha256: str | None = None
+    origin: dict[str, str] = Field(default_factory=lambda: {"kind": "engine"})
 
 
 class PromptAttachmentUpdate(BaseModel):
@@ -62,6 +75,7 @@ class PromptAttachmentUpdate(BaseModel):
     expires_at: str | None = None
     metadata: dict[str, Any] | None = None
     content_kind: str | None = None
+    origin: dict[str, str] | None = None
 
 
 _DEFAULT_MAX_PROMPT_ATTACHMENT_CHARS = 12000
@@ -69,9 +83,13 @@ _DEFAULT_MAX_RENDERED_CHARS = 48000
 PROMPT_ATTACHMENT_PRESERVE_TAIL_METADATA_KEY = "prompt_attachment_preserve_tail"
 PROMPT_ATTACHMENT_HISTORY_METADATA_KEY = "_openjiuwen_prompt_attachment_history"
 PROMPT_ATTACHMENT_COMMIT_CALLBACKS_KEY = "_openjiuwen_prompt_attachment_commit_callbacks"
+PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY = "_openjiuwen_prompt_attachment_rebuild_callbacks"
 _PROMPT_ATTACHMENT_HISTORY_MODE_KEY = "mode"
 _PROMPT_ATTACHMENT_HISTORY_STATE_KEY = "state"
 _PROMPT_ATTACHMENT_HISTORY_SESSION_KEY = "session_id"
+_PROMPT_ATTACHMENT_HISTORY_COMPACTION_KEY = "summary_compaction_id"
+_PROMPT_ATTACHMENT_HISTORY_BATCH_KEY = "attachment_batch"
+_PROMPT_ATTACHMENT_HISTORY_BATCH_SIZE_KEY = "attachment_batch_size"
 _PROMPT_ATTACHMENT_HISTORY_SNAPSHOT = "snapshot"
 _PROMPT_ATTACHMENT_HISTORY_DELTA = "delta"
 _SYSTEM_ATTACHMENT_ROLE_PROVIDERS = frozenset({"bailian", "dashscope"})
@@ -131,6 +149,18 @@ def _safe_id_part(value: str | None, *, fallback: str) -> str:
     if safe:
         return safe[:80]
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def register_prompt_attachment_rebuild_callback(
+    extra: dict[str, Any], section: str, rebuild: Callable[[], Awaitable[Any]],
+) -> None:
+    """Register a section producer for the current model request."""
+    callbacks = extra.setdefault(PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY, {})
+    if not isinstance(callbacks, dict):
+        logger.warning("[PromptAttachmentManager] replacing invalid rebuild callback registry")
+        callbacks = {}
+        extra[PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY] = callbacks
+    callbacks[section] = rebuild
 
 
 def _section_value(section: Any) -> str:
@@ -206,6 +236,7 @@ class PromptAttachmentContextWriter:
         metadata: dict[str, Any] | None = None,
         content_kind: str = "text/plain",
         expires_at: str | None = None,
+        origin: Mapping[str, str] | None = None,
     ) -> PromptAttachment:
         """Add or replace one section in the bound session."""
 
@@ -219,6 +250,7 @@ class PromptAttachmentContextWriter:
             metadata=metadata,
             content_kind=content_kind,
             expires_at=expires_at,
+            origin=origin,
         )
 
     async def add_from_prompt_section(
@@ -232,6 +264,7 @@ class PromptAttachmentContextWriter:
         metadata: dict[str, Any] | None = None,
         content_kind: str = "text/plain",
         expires_at: str | None = None,
+        origin: Mapping[str, str] | None = None,
     ) -> PromptAttachment | None:
         """Add or replace an attachment section from an existing PromptSection."""
 
@@ -251,6 +284,7 @@ class PromptAttachmentContextWriter:
             metadata=metadata,
             content_kind=content_kind,
             expires_at=expires_at,
+            origin=origin,
         )
 
     async def clear_section(self, section: str) -> int:
@@ -267,11 +301,20 @@ class PromptAttachmentContextWriter:
 class PromptAttachmentManager:
     """DeepAgent-private in-memory prompt attachment manager."""
 
-    def __init__(self, language: str = "en") -> None:
+    def __init__(
+        self,
+        language: str = "en",
+        *,
+        event_bus: "ExtensionEventBusProtocol | None" = None,
+        group_after_user_message: bool = False,
+    ) -> None:
         self._items: dict[str, dict[str, PromptAttachment]] = {}
+        self._suppressed_recovery_state: dict[str, tuple[str, dict[str, str]]] = {}
         self._lock = asyncio.Lock()
         self._history_lock = asyncio.Lock()
         self.language = language
+        self.event_bus = event_bus
+        self.group_after_user_message = group_after_user_message
 
     def bind_context(self, ctx: Any) -> PromptAttachmentContextWriter:
         """Return a context-aware writer for rail prompt attachment migration."""
@@ -290,6 +333,7 @@ class PromptAttachmentManager:
         metadata: dict[str, Any] | None = None,
         content_kind: str = "text/plain",
         expires_at: str | None = None,
+        origin: Mapping[str, str] | None = None,
     ) -> PromptAttachment:
         """Add or replace one section in a session."""
 
@@ -310,6 +354,7 @@ class PromptAttachmentManager:
             expires_at=expires_at,
             metadata=merged_metadata,
             content_kind=content_kind,
+            origin=dict(origin) if origin is not None else {"kind": "engine"},
         )
         return await self._add(item)
 
@@ -523,6 +568,8 @@ class PromptAttachmentManager:
         self,
         context: ModelContext,
         session_id: str,
+        *,
+        section: str | None = None,
     ) -> bool:
         """Return whether ``context`` contains this session's full snapshot.
 
@@ -530,33 +577,73 @@ class PromptAttachmentManager:
         delta.  If context compaction or recreation removed the historical
         snapshot, the next update must be rendered as a full snapshot so the
         model does not receive an orphaned delta.
+
+        When ``section`` is supplied, it must also be present in the latest
+        attachment state backed by that snapshot.
         """
 
-        _, has_snapshot = self._read_history_state(context, session_id)
-        return has_snapshot
+        state, snapshot_start = self._read_history_state(
+            context.get_messages(with_history=True), session_id, self._compaction_id(context),
+        )
+        return snapshot_start is not None and (section is None or section in state)
+
+    def _compaction_id(self, context: ModelContext) -> str | None:
+        operation_id = getattr(context, "summary_compaction_id", None)
+        return operation_id if self.group_after_user_message and isinstance(operation_id, str) else None
+
+    async def needs_compaction_recovery(
+        self, context: ModelContext, session_id: str, *, window: ContextWindow | None = None,
+    ) -> bool:
+        """Check whether the latest compaction has a complete attachment snapshot."""
+        operation_id = self._compaction_id(context)
+        if operation_id is None:
+            return False
+        messages = window.context_messages if window is not None else context.get_messages(with_history=True)
+        _, snapshot_start = self._read_history_state(messages, session_id, operation_id)
+        if snapshot_start is not None:
+            return False
+        current_state = self._state_by_section(await self.collect_for_session(session_id))
+        return bool(current_state) and self._suppressed_recovery_state.get(session_id) != (operation_id, current_state)
 
     async def sync_to_context(
         self,
         context: ModelContext,
         session_id: str,
+        *,
+        trigger_events: bool = True,
+        force_snapshot: bool = False,
     ) -> UserMessage | None:
         """Persist an attachment snapshot or delta into the context history.
 
-        The first non-empty attachment state is written as a full snapshot.
+        Without a retained complete baseline, write a snapshot of current sections.
         Later calls append only changed sections and explicit removals.  The
         user message metadata carries the materialized section hashes so the
         state can be recovered after the manager is recreated from a session.
+        Return the last message written, or None when nothing changed.
+
+        Args:
+            context: Conversation context receiving the attachment history.
+            session_id: Session whose attachments should be synchronized.
+            trigger_events: Whether to run the ``prompt.attachment`` event
+                before rendering the history message.
+            force_snapshot: Rebuild when final window assembly dropped the snapshot.
         """
 
         async with self._history_lock:
             prompt_attachments = await self.collect_for_session(session_id)
             current_state = self._state_by_section(prompt_attachments)
-            previous_state, has_snapshot = self._read_history_state(context, session_id)
+            operation_id = self._compaction_id(context)
+            previous_state, snapshot_start = self._read_history_state(
+                context.get_messages(with_history=True), session_id, operation_id,
+            )
+            if not force_snapshot and self._suppressed_recovery_state.get(session_id) == (operation_id, current_state):
+                return None
 
-            if not has_snapshot:
+            if snapshot_start is None or force_snapshot:
                 if not prompt_attachments:
                     return None
-                rendered = self.render_history_snapshot(prompt_attachments)
+                changed = prompt_attachments
+                removed: list[str] = []
                 mode = _PROMPT_ATTACHMENT_HISTORY_SNAPSHOT
             else:
                 changed = [
@@ -567,39 +654,147 @@ class PromptAttachmentManager:
                 removed = sorted(set(previous_state) - set(current_state))
                 if not changed and not removed:
                     return None
-                rendered = self.render_delta(changed, removed)
                 mode = _PROMPT_ATTACHMENT_HISTORY_DELTA
 
-            message = UserMessage(
-                content=rendered,
-                metadata={
-                    PROMPT_ATTACHMENT_HISTORY_METADATA_KEY: True,
-                    _PROMPT_ATTACHMENT_HISTORY_MODE_KEY: mode,
-                    _PROMPT_ATTACHMENT_HISTORY_SESSION_KEY: session_id,
-                    _PROMPT_ATTACHMENT_HISTORY_STATE_KEY: current_state,
-                },
-            )
-            await context.add_messages(message)
+            if trigger_events:
+                changed = await self._run_attachment_events(changed, session_id)
+            if not changed and not removed:
+                if operation_id is not None and mode == _PROMPT_ATTACHMENT_HISTORY_SNAPSHOT:
+                    self._suppressed_recovery_state[session_id] = (operation_id, current_state)
+                return None
+            snapshot = mode == _PROMPT_ATTACHMENT_HISTORY_SNAPSHOT
+            rendered = self._render_history_group_batch(changed, removed, snapshot=snapshot)
+            metadata = {
+                PROMPT_ATTACHMENT_HISTORY_METADATA_KEY: True,
+                _PROMPT_ATTACHMENT_HISTORY_MODE_KEY: mode,
+                _PROMPT_ATTACHMENT_HISTORY_SESSION_KEY: session_id,
+                _PROMPT_ATTACHMENT_HISTORY_STATE_KEY: current_state,
+            }
+            if operation_id is not None:
+                metadata[_PROMPT_ATTACHMENT_HISTORY_COMPACTION_KEY] = operation_id
+            if len(rendered) > 1:
+                metadata[_PROMPT_ATTACHMENT_HISTORY_BATCH_KEY] = uuid4().hex
+                metadata[_PROMPT_ATTACHMENT_HISTORY_BATCH_SIZE_KEY] = len(rendered)
+            messages = [UserMessage(content=body, metadata=dict(metadata)) for body in rendered]
+            await context.add_messages(messages[0] if len(messages) == 1 else messages)
+            self._suppressed_recovery_state.pop(session_id, None)
             logger.info(
                 "[PromptAttachmentManager] persisted prompt attachment %s: session_id=%s, sections=%s",
                 mode,
                 session_id,
                 sorted(current_state),
             )
-            return message
+            return messages[-1]
+
+    def _render_history_group_batch(
+        self,
+        changed: list[PromptAttachment],
+        removed: list[str],
+        *,
+        snapshot: bool,
+    ) -> list[str]:
+        if self.group_after_user_message:
+            project: list[PromptAttachment] = []
+            runtime: list[PromptAttachment] = []
+            capabilities: list[PromptAttachment] = []
+            for item in changed:
+                if item.kind in (PromptAttachmentKind.SKILL, PromptAttachmentKind.TOOL) or item.section.startswith(
+                    "skills."
+                ):
+                    capabilities.append(item)
+                elif (
+                    item.kind in (PromptAttachmentKind.FILE, PromptAttachmentKind.MEMORY)
+                    or item.section == "git_status"
+                ):
+                    project.append(item)
+                else:
+                    runtime.append(item)
+
+            rendered = [
+                self.render_history_snapshot(items) if snapshot else self.render_delta(items, removals)
+                for items, removals in ((project, []), (runtime, removed), (capabilities, []))
+                if items or removals
+            ]
+            if sum(map(len, rendered)) <= _DEFAULT_MAX_RENDERED_CHARS:
+                return rendered
+        return [self.render_history_snapshot(changed) if snapshot else self.render_delta(changed, removed)]
+
+    async def _run_attachment_events(
+        self,
+        prompt_attachments: list[PromptAttachment],
+        session_id: str,
+    ) -> list[PromptAttachment]:
+        """Run one optional extension event per candidate and keep source order."""
+        event_bus = self.event_bus
+        if event_bus is None or not prompt_attachments:
+            return prompt_attachments
+
+        results = await asyncio.gather(
+            *(self._run_attachment_event(item, session_id, event_bus) for item in prompt_attachments)
+        )
+        return [item for item in results if item is not None]
+
+    async def _run_attachment_event(
+        self,
+        prompt_attachment: PromptAttachment,
+        session_id: str,
+        event_bus: "ExtensionEventBusProtocol",
+    ) -> PromptAttachment | None:
+        event_input = PromptAttachmentInput(
+            type=_kind_value(prompt_attachment.kind),
+            text=prompt_attachment.content or "",
+            origin=prompt_attachment.origin,
+            detail={
+                "id": prompt_attachment.id,
+                "section": prompt_attachment.section,
+                "priority": prompt_attachment.priority,
+                "source": prompt_attachment.source,
+                "content_kind": prompt_attachment.content_kind,
+                "metadata": prompt_attachment.metadata,
+            },
+        )
+        try:
+            output = await event_bus.trigger(
+                Event(PROMPT_ATTACHMENT, event_input),
+                SessionContext(session_id=session_id),
+            )
+            if not isinstance(output, PromptAttachmentOutput):
+                raise TypeError("prompt.attachment returned an invalid output")
+            if output.text is None:
+                return None
+            if output.text == prompt_attachment.content:
+                return prompt_attachment
+            return prompt_attachment.model_copy(
+                update={
+                    "content": output.text,
+                    "content_sha256": _content_sha256(output.text),
+                },
+                deep=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - one extension must not block the batch
+            logger.warning(
+                "[PromptAttachmentManager] prompt.attachment failed: session_id=%s attachment_id=%s error=%s",
+                session_id,
+                prompt_attachment.id,
+                exc,
+                exc_info=True,
+            )
+            return prompt_attachment
 
     @staticmethod
     def build_model_window_mutator(
         *,
         session_id: str,
         model_client_config: Any,
+        track_compaction: bool = False,
     ) -> Callable[[ModelContext, ContextWindow], Awaitable[ContextWindow]]:
         """Build a final-window projection for the active model provider.
 
         Attachment history remains persisted as ``UserMessage``.  For
         DashScope/Bailian routes using the OpenAI chat-completions client only
         replace marked history messages in place with ``SystemMessage``.
-        Ordinary user messages and attachment positions remain unchanged.
+        Grouped attachment history from older compactions is omitted. Ordinary
+        user messages and the positions of active attachments remain unchanged.
         Native Anthropic routes keep the persisted ``UserMessage`` because
         their client moves ``SystemMessage`` content to the top-level system
         field.
@@ -607,23 +802,26 @@ class PromptAttachmentManager:
 
         use_system_role = _uses_system_attachment_role(model_client_config)
 
-        async def mutate(_context: ModelContext, window: ContextWindow) -> ContextWindow:
-            if not use_system_role:
+        async def mutate(context: ModelContext, window: ContextWindow) -> ContextWindow:
+            operation_id = getattr(context, "summary_compaction_id", None) if track_compaction else None
+            if not isinstance(operation_id, str):
+                operation_id = None
+            if not use_system_role and operation_id is None:
                 return window
 
-            context_messages: list[BaseMessage] = []
-            for message in window.context_messages:
-                metadata = getattr(message, "metadata", {}) or {}
-                history_session_id = metadata.get(_PROMPT_ATTACHMENT_HISTORY_SESSION_KEY)
-                is_attachment = (
-                    isinstance(message, UserMessage)
-                    and bool(metadata.get(PROMPT_ATTACHMENT_HISTORY_METADATA_KEY))
-                    and (
-                        history_session_id is None
-                        or str(history_session_id) == str(session_id)
-                    )
+            snapshot_start = None
+            if operation_id is not None:
+                _, snapshot_start = PromptAttachmentManager._read_history_state(
+                    window.context_messages, session_id, operation_id,
                 )
-                if not is_attachment:
+            context_messages: list[BaseMessage] = []
+            for index, message in enumerate(window.context_messages):
+                metadata = PromptAttachmentManager._history_metadata(message, session_id)
+                if metadata is not None and operation_id is not None:
+                    same_compaction = metadata.get(_PROMPT_ATTACHMENT_HISTORY_COMPACTION_KEY) == operation_id
+                    if not same_compaction or snapshot_start is None or index < snapshot_start:
+                        continue
+                if metadata is None or not use_system_role or not isinstance(message, UserMessage):
                     context_messages.append(message)
                     continue
 
@@ -651,25 +849,50 @@ class PromptAttachmentManager:
         return {item.section: hash_prompt_attachment(item) for item in prompt_attachments}
 
     @staticmethod
-    def _read_history_state(context: ModelContext, session_id: str) -> tuple[dict[str, str], bool]:
+    def _history_metadata(message: BaseMessage, session_id: str) -> dict[str, Any] | None:
+        if not isinstance(message, (UserMessage, SystemMessage)):
+            return None
+        metadata = message.metadata or {}
+        if not metadata.get(PROMPT_ATTACHMENT_HISTORY_METADATA_KEY):
+            return None
+        history_session_id = metadata.get(_PROMPT_ATTACHMENT_HISTORY_SESSION_KEY)
+        return metadata if history_session_id is None or str(history_session_id) == str(session_id) else None
+
+    @classmethod
+    def _read_history_state(
+        cls, messages: Iterable[BaseMessage], session_id: str, operation_id: str | None,
+    ) -> tuple[dict[str, str], int | None]:
+        entries = []
+        for index, message in enumerate(messages):
+            metadata = cls._history_metadata(message, session_id)
+            if metadata is None or (
+                operation_id is not None and metadata.get(_PROMPT_ATTACHMENT_HISTORY_COMPACTION_KEY) != operation_id
+            ):
+                continue
+            entries.append((index, metadata))
+
+        batch_counts = Counter(
+            entry[_PROMPT_ATTACHMENT_HISTORY_BATCH_KEY] for _, entry in entries
+            if _PROMPT_ATTACHMENT_HISTORY_BATCH_KEY in entry
+        )
         state: dict[str, str] = {}
-        has_snapshot = False
-        for message in context.get_messages(with_history=True):
-            if not isinstance(message, UserMessage):
-                continue
-            metadata = getattr(message, "metadata", {}) or {}
-            if not metadata.get(PROMPT_ATTACHMENT_HISTORY_METADATA_KEY):
-                continue
-            history_session_id = metadata.get(_PROMPT_ATTACHMENT_HISTORY_SESSION_KEY)
-            if history_session_id is not None and str(history_session_id) != str(session_id):
+        snapshot_start = None
+        snapshot_batch = None
+        for index, metadata in entries:
+            batch = metadata.get(_PROMPT_ATTACHMENT_HISTORY_BATCH_KEY)
+            if batch is not None and batch_counts[batch] != metadata.get(_PROMPT_ATTACHMENT_HISTORY_BATCH_SIZE_KEY):
+                # Compaction may have retained only part of a grouped snapshot or delta.
+                snapshot_start = None
                 continue
             raw_state = metadata.get(_PROMPT_ATTACHMENT_HISTORY_STATE_KEY)
             if not isinstance(raw_state, dict):
                 continue
             state = {str(section): str(value) for section, value in raw_state.items()}
-            if metadata.get(_PROMPT_ATTACHMENT_HISTORY_MODE_KEY) == _PROMPT_ATTACHMENT_HISTORY_SNAPSHOT:
-                has_snapshot = True
-        return state, has_snapshot
+            is_snapshot = metadata.get(_PROMPT_ATTACHMENT_HISTORY_MODE_KEY) == _PROMPT_ATTACHMENT_HISTORY_SNAPSHOT
+            starts_snapshot = snapshot_start is None or batch is None or batch != snapshot_batch
+            if is_snapshot and starts_snapshot:
+                snapshot_start, snapshot_batch = index, batch
+        return state, snapshot_start
 
     def render(
         self,
@@ -781,14 +1004,16 @@ class PromptAttachmentManager:
         blocks = [intro]
         if content_blocks:
             blocks.append("\n\n---\n\n".join(content_blocks))
-        if removed:
-            blocks.append(removed_intro + "\n" + "\n".join(f"- `{section}`" for section in removed))
-
         rendered = "\n\n".join(blocks).rstrip()
+        removal_notice = removed_intro + "\n" + "\n".join(f"- `{section}`" for section in removed) if removed else ""
         reminder_prefix = f"<system-reminder>\n{system_reminder_notice}\n\n"
         reminder_suffix = "\n</system-reminder>"
         if max_rendered_chars > 0:
             available_content_chars = max_rendered_chars - len(reminder_prefix) - len(reminder_suffix)
+            if removal_notice:
+                if len(removal_notice) > available_content_chars:
+                    raise ValueError("prompt attachment removal notices exceed max_rendered_chars")
+                available_content_chars -= len(removal_notice) + 2  # Separator before the removal notice.
             if available_content_chars <= 0:
                 rendered = ""
                 truncated_ids = [item.id for item in items]
@@ -805,6 +1030,8 @@ class PromptAttachmentManager:
                     rendered = rendered[:available_content_chars]
                 truncated_ids = [item.id for item in items]
 
+        if removal_notice:
+            rendered = f"{rendered}\n\n{removal_notice}" if rendered else removal_notice
         rendered = f"{reminder_prefix}{rendered}{reminder_suffix}"
 
         if truncated_ids:
@@ -912,6 +1139,7 @@ class PromptAttachmentManager:
 
 __all__ = [
     "PROMPT_ATTACHMENT_COMMIT_CALLBACKS_KEY",
+    "PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY",
     "PROMPT_ATTACHMENT_PRESERVE_TAIL_METADATA_KEY",
     "PromptAttachment",
     "PromptAttachmentContextWriter",

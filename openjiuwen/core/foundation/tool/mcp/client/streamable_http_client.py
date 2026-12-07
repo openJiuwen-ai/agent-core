@@ -304,13 +304,16 @@ class StreamableHttpClient(McpClient):
                         self._server_path,
                         timeout=actual_timeout,
                         auth=self._auth_provider,
+                        **self._http_client_factory_options(),
                     )
                 else:
                     http_client = await self._exit_stack.enter_async_context(
                         httpx.AsyncClient(
                             timeout=httpx.Timeout(actual_timeout, read=300.0),
                             auth=self._auth_provider,
-                            follow_redirects=True,
+                            verify=self._server_tls_verify,
+                            # An exception for this endpoint must not follow an arbitrary redirect.
+                            follow_redirects=self._server_tls_verify,
                         )
                     )
                     self._client = streamable_http_module.streamable_http_client(
