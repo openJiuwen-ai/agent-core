@@ -78,6 +78,11 @@ def test_resolve_uses_registered_name_before_allowed_list() -> None:
     assert resolve_subagent_type_name(parent, "general_purpose", {"general-purpose"}) == "general-purpose"
 
 
+def test_resolve_keeps_registered_name_when_allowed_excludes_it() -> None:
+    parent = _parent("writer-v1", "writer_v1")
+    assert resolve_subagent_type_name(parent, "writer_v1", {"writer-v1"}) == "writer_v1"
+
+
 def test_resolve_falls_back_to_unique_allowed_match() -> None:
     parent = SimpleNamespace()  # host/mock parent without _find_subagent_spec
     assert resolve_subagent_type_name(parent, "GENERAL_PURPOSE", {"general-purpose"}) == "general-purpose"
@@ -163,6 +168,15 @@ def test_task_tool_still_rejects_unknown_or_disallowed_types() -> None:
         )
 
 
+def test_task_tool_rejects_registered_type_excluded_from_allowed() -> None:
+    tool = _task_tool(_parent("writer-v1", "writer_v1"), {"writer-v1"})
+
+    with pytest.raises(Exception, match="not available through task_tool"):
+        tool._parse_invocation_inputs(
+            {"subagent_type": "writer_v1", "task_description": "run"}
+        )
+
+
 @pytest.mark.asyncio
 async def test_subagent_spawn_resolves_variant_before_allowed_validation() -> None:
     parent = _parent("general-purpose")
@@ -223,6 +237,28 @@ async def test_subagent_spawn_still_rejects_unknown_type() -> None:
                 "subagent_type": "general-purpos",
                 "task_description": "hello",
                 "display_name": "General",
+                "role": "worker",
+            },
+            session=session,
+        )
+
+
+@pytest.mark.asyncio
+async def test_subagent_spawn_rejects_registered_type_excluded_from_allowed() -> None:
+    parent = _parent("writer-v1", "writer_v1")
+    tool = SubagentSpawnTool(
+        ToolCard(id="subagent_spawn", name="subagent_spawn", description="spawn"),
+        parent,
+        allowed_subagent_types={"writer-v1"},
+    )
+    session = Session(session_id="parent_sess")
+
+    with pytest.raises(Exception, match="not available through subagent_spawn"):
+        await tool.invoke(
+            {
+                "subagent_type": "writer_v1",
+                "task_description": "hello",
+                "display_name": "Writer",
                 "role": "worker",
             },
             session=session,

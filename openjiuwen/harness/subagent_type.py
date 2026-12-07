@@ -76,10 +76,14 @@ def resolve_subagent_type_name(
 
     When no unique match exists, the normalized input is returned unchanged so
     the caller keeps its existing "not found / not allowed" error path.  This
-    function never invents an alias or expands the delegation scope.
+    function never invents an alias or expands the delegation scope: once the
+    parent registry resolves a registered name, that name is returned even when
+    it is absent from ``allowed_subagent_types`` so the caller rejects it
+    instead of remapping it to a different allowed sibling.
     """
     normalized = normalize_subagent_type(requested_type)
     resolved = normalized
+    registry_resolved = False
 
     find_spec = getattr(parent_agent, "_find_subagent_spec", None)
     if callable(find_spec):
@@ -88,8 +92,16 @@ def resolve_subagent_type_name(
             name = registered_subagent_name(spec)
             if name:
                 resolved = name
+                registry_resolved = True
 
     if allowed_subagent_types is None or resolved in allowed_subagent_types:
+        return resolved
+    if registry_resolved:
+        # The input identified a real registered subagent by its registered
+        # name (or a registered variant). Do not remap it to a different
+        # allowed sibling that merely shares the canonical key; leave the
+        # registered name in place so the caller's normal "not allowed" error
+        # path rejects it instead of expanding the delegation scope.
         return resolved
 
     key = canonical_subagent_key(resolved)
