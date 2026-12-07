@@ -1141,6 +1141,17 @@ async def _commit_durability_issue(engine: AsyncEngine) -> str | None:
     return None
 
 
+def _default_db_path() -> str:
+    """默认 checkpoint 数据库路径：专用用户数据目录，而非进程 CWD。
+
+    CWD 下的 ``./checkpointer.db`` 可能落在 agent 可写工作区内，任何能写该
+    目录的主体都可篡改 checkpoint（CWE-502 利用前提）；改为用户主目录下的
+    专用数据目录可缩小默认攻击面。
+    """
+    data_dir = Path.home() / ".openjiuwen" / "checkpointer"
+    return str(data_dir / "checkpointer.db")
+
+
 @CheckpointerFactory.register("persistence")
 class PersistenceCheckpointerProvider(CheckpointerProvider):
     """
@@ -1150,6 +1161,7 @@ class PersistenceCheckpointerProvider(CheckpointerProvider):
         {
             "db_type": "sqlite" | "shelve",  # Optional: Type of storage backend (default: "sqlite")
             "db_path": "checkpointer.db",     # Optional: Path to database file
+                                              # (default: ~/.openjiuwen/checkpointer/checkpointer.db)
             "db_client": AsyncEngine,         # Optional: Pre-configured database engine
             "db_timeout": 30,                 # Optional: SQLite lock wait seconds (default: 30)
             "db_enable_wal": True,            # Optional: Enable SQLite WAL mode (default: True)
@@ -1163,7 +1175,8 @@ class PersistenceCheckpointerProvider(CheckpointerProvider):
         Args:
             conf (dict): Configuration dictionary with optional keys:
                 - 'db_type': Type of storage backend ("sqlite" or "shelve", default: "sqlite")
-                - 'db_path': Path to database file (default: "checkpointer")
+                - 'db_path': Path to database file (default: dedicated user data dir
+                  ``~/.openjiuwen/checkpointer/checkpointer.db`` instead of process CWD)
                 - 'db_client': Pre-configured AsyncEngine instance (optional)
                 - 'db_timeout': Seconds to wait when SQLite DB is locked (default: 30)
                 - 'db_enable_wal': Enable SQLite WAL mode for better concurrency (default: True)
@@ -1172,7 +1185,7 @@ class PersistenceCheckpointerProvider(CheckpointerProvider):
             Checkpointer: A PersistenceCheckpointer instance.
         """
         db_type = conf.get("db_type", "sqlite")
-        db_path = conf.get("db_path", "checkpointer")
+        db_path = conf.get("db_path", _default_db_path())
 
         if db_type == "sqlite":
             db_client = conf.get("db_client")
