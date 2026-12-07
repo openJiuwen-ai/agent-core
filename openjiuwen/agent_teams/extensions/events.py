@@ -405,6 +405,18 @@ async def build_team_reliability_factories(
             StatusCode.AGENT_TEAM_STATE_INVALID,
             reason="team.build_reliability returned an invalid output",
         )
+    for contribution in output.factories:
+        # The output validator only checks the container type; a handler
+        # returning bare strings / dicts would otherwise crash the name
+        # extraction below with a raw AttributeError instead of the
+        # documented AGENT_TEAM_STATE_INVALID.
+        if not isinstance(contribution, TeamReliabilityFactoryContribution) or not callable(
+            contribution.create
+        ):
+            raise_error(
+                StatusCode.AGENT_TEAM_STATE_INVALID,
+                reason="team.build_reliability returned an invalid factory contribution",
+            )
     names = [contribution.name for contribution in output.factories]
     if len(names) != len(set(names)):
         raise_error(

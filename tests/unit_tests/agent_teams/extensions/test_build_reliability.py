@@ -115,6 +115,63 @@ async def test_no_bus_builds_the_default_set_locally() -> None:
 
 
 @pytest.mark.asyncio
+async def test_non_contribution_factory_entries_fail_the_build() -> None:
+    """A handler returning bare strings fails with the documented error.
+
+    The bus-level output validator only checks the container type, so the
+    entry's per-contribution check is what keeps a sloppy handler from
+    crashing the name extraction with a raw ``AttributeError``.
+    """
+    from openjiuwen.core.common.exception.errors import BaseError
+
+    async def sloppy_plugin(event, ops, next_handler):
+        del event, ops, next_handler
+        return TeamReliabilityBuildOutput(factories=("not-a-contribution",))
+
+    bus = await _ready_bus()
+    bus.register_event_handler(TEAM_BUILD_RELIABILITY, sloppy_plugin, {}, handler_level=HandlerLevel.USER)
+    with pytest.raises(BaseError, match="invalid factory contribution"):
+        await build_team_reliability_factories(
+            _build_input(),
+            _context(detectors=DetectorsConfig()),
+            bus=bus,
+            session_id=SESSION_ID,
+        )
+
+
+def test_reliability_context_isolates_the_spec_config_sections() -> None:
+    """The snapshot deep-copies the mutable config sections it is given.
+
+    ``frozen`` only protects field rebinding; without the deep copy a
+    handler holding the snapshot could mutate the host's ``spec.reliability``
+    through the shared pydantic references — across members and builds.
+    """
+    from openjiuwen.agent_teams.reliability.config import (
+        DetectorsConfig,
+        RemediationPolicyConfig,
+        RestartIntensityConfig,
+    )
+
+    detectors = DetectorsConfig()
+    policy = RemediationPolicyConfig()
+    restart_intensity = RestartIntensityConfig()
+    context = TeamReliabilityContext(
+        enabled=True,
+        detectors=detectors,
+        policy=policy,
+        restart_intensity=restart_intensity,
+    )
+
+    assert context.detectors is not detectors
+    assert context.policy is not policy
+    assert context.restart_intensity is not restart_intensity
+
+    # Mutating the snapshot never reaches the host spec's config.
+    context.detectors.tool_error.enabled = False
+    assert detectors.tool_error.enabled is True
+
+
+@pytest.mark.asyncio
 async def test_plugin_appends_a_contribution() -> None:
     """A USER handler appends its contribution after the default set."""
 

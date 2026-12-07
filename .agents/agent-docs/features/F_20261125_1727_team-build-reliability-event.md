@@ -49,7 +49,10 @@ Team 扩展机制已交付 `team.monitor_event` / `team.build_policy` / Ops 查�
   每项 `name`（集合内唯一）+ `create(TeamDetectorContext) -> Detector`。
   传**创建函数而非实例**：Detector 有状态（窗口/历史），每成员独立实例化。
 - **`TeamReliabilityContext`**（生效配置快照）经构建入口绑定（contextvar），
-  `ops.team.reliability_context()` 读取；CORE 与 Handler 读同一份。
+  `ops.team.reliability_context()` 读取；CORE 与 Handler 读同一份。字段集从
+  `ReliabilityConfig` 提取：`enabled` / `monitor_roles` / `detectors` / `policy` /
+  `restart_intensity`——bus 路径经 `_config_from` 重建视图时**逐字段透传**（含
+  `policy.severity_actions`，不落默认）。
 - **CORE 默认集**：把 `build_member_detectors(config.detectors)` 的产出包装成
   一比一贡献（预构建实例的闭包包装）——默认集与插件贡献同一契约形态。
 
@@ -60,9 +63,9 @@ Team 扩展机制已交付 `team.monitor_event` / `team.build_policy` / Ops 查�
 
 | 消费点 | 接入 |
 | --- | --- |
-| `agent_configurator.setup_agent` | bus 存在时不构建 components，注入 `PendingReliabilityPlan`（目标 + 快照 + 工厂参数 + publish 回调）到 extras |
+| `agent_configurator.setup_agent` | bus 存在时不构建 components，注入 `PendingReliabilityPlan`（目标 + 快照 + 工厂参数 + publish 回调）到 extras；**publish 写成员自己的解耦 extras**（成员上下文在 plan 构造前派生）——共享 spec 上下文不写（成员间互不可见），同一次写入把 pending 计划摘除（后续重建复用而非重规划） |
 | `rails/elements.py` rail 工厂 | 三级分派：复用组件（跨重建）→ pending 计划 → 同步 fallback（跨进程成员等无 bus 场景，行为不变） |
-| `PendingReliabilityRail` | `before_invoke`（AgentRail async 钩子，**先于一切模型/工具信号**）走链构建，之后全部钩子转发给真 rail；构建产物经 publish 写回 extras 复用槽——下一次 rail 重建直接复用（跨重建复用 detector windows 的语义保持） |
+| `PendingReliabilityRail` | `before_invoke`（AgentRail async 钩子，**先于一切模型/工具信号**）走链构建，之后全部钩子转发给真 rail；构建产物经 publish 写回 extras 复用槽——下一次 rail 重建直接复用（跨重建复用 detector windows 的语义保持）。**构建前到达的 leader 绑定（异常 sink / route-notice 排空）缓存在 pending rail 上、构建完成时重放**——`TeamAgent._register_reliability_local_sink` 在 setup 期绑定，早于首次 invoke，且按类型查找需同时覆盖 pending 形态（它不是 `ReliabilityRail` 子类） |
 
 `build_reliability_components` 加 `detectors` 参数（None 走配置默认——同步路径
 行为不变）。
@@ -87,12 +90,19 @@ Team 扩展机制已交付 `team.monitor_event` / `team.build_policy` / Ops 查�
 
 ## 验证基线
 
-- `tests/unit_tests/agent_teams/extensions/test_build_reliability.py`（7 用例）：
+- `tests/unit_tests/agent_teams/extensions/test_build_reliability.py`（9 用例）：
   真 bus 端到端——默认集=配置驱动、无 bus 本地构建、追加/短路、重名拒绝、
-  CORE/Handler 同快照、无绑定 CORE 报错。
-- `tests/unit_tests/agent_teams/extensions/test_pending_reliability_rail.py`（3 用例）：
+  CORE/Handler 同快照、无绑定 CORE 报错、**非贡献元素（裸字符串）报
+  `AGENT_TEAM_STATE_INVALID` 而非裸 `AttributeError`**、**快照深拷贝隔离
+  宿主 spec 配置**。
+- `tests/unit_tests/agent_teams/extensions/test_pending_reliability_rail.py`（6 用例）：
   惰性门——首次 invoke 构建并发布（插件贡献到达 monitor 的 detector 列表）、
-  构建前钩子 no-op、handler 抛错被框架隔离（链落 CORE）。
+  构建前钩子 no-op、handler 抛错被框架隔离（链落 CORE）、**构建前绑定的
+  sink / route-notice 构建后到达真 rail 的 reporter**、
+  **`_config_from` 透传 policy 快照**、**坏 factory 的构建失败经真实回调
+  分发以原始异常中止本轮（AbortError cause 边界转换）**。
+- `tests/unit_tests/agent_teams/agent/test_agent_configurator.py` 新增 1 用例：
+  **plan 的 publish 写成员解耦 extras 且摘除 pending，共享 spec 上下文零写入**。
 - 全量回归：`extensions/ + ops_build_handlers/ + reliability/` 230 passed, 2 xfailed。
 
 ## 已知遗留

@@ -829,89 +829,6 @@ class AgentConfigurator:
         reliability_cfg = spec.reliability
         reliability_components = None
         reliability_pending = None
-        if reliability_cfg and reliability_cfg.enabled and member_name:
-            role_value = ctx.role.value
-            is_leader = role_value == "leader"
-            # Leader uses a LocalAnomalyReporter (no messager needed); teammates
-            # need one for the cross-process EventAnomalyReporter.
-            if role_value in reliability_cfg.monitor_roles and (is_leader or self.messager):
-                from openjiuwen.agent_teams.reliability.factory import (
-                    build_reliability_components,
-                )
-                from openjiuwen.agent_teams.rails.team_context import (
-                    TeamHandleKey,
-                    get_extension_bus,
-                )
-
-                extension_bus = (
-                    get_extension_bus(spec.build_context)
-                    if spec.build_context is not None
-                    else None
-                )
-                # Build the stateful core once here (single writer of extras) and
-                # inject it below; each native rebuild wraps it in a fresh rail so
-                # detector windows / the leader sink survive across run cycles.
-                # With a host extension bus the build defers: the rail factory
-                # gets a pending plan and completes it on first invoke — the
-                # synchronous build chain cannot await the event chain.
-                if extension_bus is None:
-                    reliability_components = build_reliability_components(
-                        reliability_cfg,
-                        member_name=member_name,
-                        messager=self.messager,
-                        team_name=resolved_team_name,
-                        sender_id=member_name,
-                        is_leader=is_leader,
-                    )
-                else:
-                    from openjiuwen.agent_teams.extensions.models import (
-                        TeamReliabilityBuildInput,
-                        TeamReliabilityContext,
-                    )
-                    from openjiuwen.agent_teams.reliability.pending_rail import (
-                        PendingReliabilityPlan,
-                    )
-
-                    extras_target = (
-                        spec.build_context.extras
-                        if spec.build_context is not None
-                        else {}
-                    )
-                    reliability_pending = PendingReliabilityPlan(
-                        build_input=TeamReliabilityBuildInput(
-                            team_name=resolved_team_name,
-                            role=ctx.role,
-                            member_name=member_name,
-                        ),
-                        context=TeamReliabilityContext(
-                            enabled=reliability_cfg.enabled,
-                            monitor_roles=tuple(reliability_cfg.monitor_roles),
-                            detectors=reliability_cfg.detectors,
-                            restart_intensity=reliability_cfg.restart_intensity,
-                        ),
-                        bus=extension_bus,
-                        factory_kwargs={
-                            "messager": self.messager,
-                            "team_name": resolved_team_name,
-                            "sender_id": member_name,
-                            "is_leader": is_leader,
-                        },
-                        publish=lambda components: extras_target.__setitem__(
-                            TeamHandleKey.RELIABILITY_COMPONENTS,
-                            components,
-                        ),
-                    )
-                team_rail_specs.append(
-                    RailSpec(
-                        type=TEAM_RELIABILITY,
-                        params={
-                            "reliability_cfg": reliability_cfg.model_dump(),
-                            "team_name": resolved_team_name,
-                            "sender_id": member_name,
-                            "is_leader": is_leader,
-                        },
-                    ),
-                )
 
         # Build the per-member context that carries the team live handles in
         # extras. With a platform-supplied build_context, derive a per-member
@@ -920,8 +837,11 @@ class AgentConfigurator:
         # Workspace root controls where the agent runs; project_dir controls
         # project-scoped providers such as LSP and prompt workspace context.
         # Keep both on the same worktree to avoid a teammate running in the
-        # isolated checkout while project-aware capabilities still point at the
-        # original repository.
+        # isolated checkout while project-aware capabilities still point at
+        # the original repository.
+        # Derived ahead of the rail-spec sections: the deferred reliability
+        # plan below publishes into this member's decoupled extras, so it
+        # must already exist here.
         member_project_dir = ctx.worktree_path if ctx.worktree_path else None
         if spec.build_context is not None:
             context_overrides: dict[str, Any] = {
@@ -946,6 +866,102 @@ class AgentConfigurator:
             )
         if ctx.agent_template_ref:
             member_build_context.extras["team.agent_template_ref"] = dict(ctx.agent_template_ref)
+
+        if reliability_cfg and reliability_cfg.enabled and member_name:
+            role_value = ctx.role.value
+            is_leader = role_value == "leader"
+            # Leader uses a LocalAnomalyReporter (no messager needed); teammates
+            # need one for the cross-process EventAnomalyReporter.
+            if role_value in reliability_cfg.monitor_roles and (is_leader or self.messager):
+                from openjiuwen.agent_teams.reliability.factory import (
+                    build_reliability_components,
+                )
+                from openjiuwen.agent_teams.rails.team_context import (
+                    TeamHandleKey,
+                    get_extension_bus,
+                )
+
+                extension_bus = (
+                    get_extension_bus(spec.build_context)
+                    if spec.build_context is not None
+                    else None
+                )
+                # Build the stateful core once here (single writer of extras) and
+                # inject it below; each native rebuild wraps it in a fresh rail so
+                # detector windows / the leader sink survive across run cycles.
+                # With a host extension bus the build defers: the rail factory
+                # gets a pending plan and completes it on first invoke — the
+                # synchronous build chain cannot await the event chain. The
+                # plan publishes into the member's decoupled extras (derived
+                # above): that is the dict the rail factory reads on rebuild,
+                # and writing the shared spec context would never reach it.
+                if extension_bus is None:
+                    reliability_components = build_reliability_components(
+                        reliability_cfg,
+                        member_name=member_name,
+                        messager=self.messager,
+                        team_name=resolved_team_name,
+                        sender_id=member_name,
+                        is_leader=is_leader,
+                    )
+                else:
+                    from openjiuwen.agent_teams.extensions.models import (
+                        TeamReliabilityBuildInput,
+                        TeamReliabilityContext,
+                    )
+                    from openjiuwen.agent_teams.reliability.pending_rail import (
+                        PendingReliabilityPlan,
+                    )
+
+                    member_extras = member_build_context.extras
+
+                    def _publish_reliability(components: Any) -> None:
+                        """Land the built components in the member's reuse slot.
+
+                        The member extras is decoupled from the shared spec
+                        context: the rail factory reads it on rebuild, while
+                        the shared context never sees a member's components.
+                        Retiring the pending plan in the same write keeps a
+                        later rebuild from re-planning once the components
+                        are in place.
+                        """
+                        member_extras[TeamHandleKey.RELIABILITY_COMPONENTS] = components
+                        member_extras.pop(TeamHandleKey.RELIABILITY_PENDING, None)
+
+                    reliability_pending = PendingReliabilityPlan(
+                        build_input=TeamReliabilityBuildInput(
+                            team_name=resolved_team_name,
+                            role=ctx.role,
+                            member_name=member_name,
+                        ),
+                        context=TeamReliabilityContext(
+                            enabled=reliability_cfg.enabled,
+                            monitor_roles=tuple(reliability_cfg.monitor_roles),
+                            detectors=reliability_cfg.detectors,
+                            policy=reliability_cfg.policy,
+                            restart_intensity=reliability_cfg.restart_intensity,
+                        ),
+                        bus=extension_bus,
+                        factory_kwargs={
+                            "messager": self.messager,
+                            "team_name": resolved_team_name,
+                            "sender_id": member_name,
+                            "is_leader": is_leader,
+                        },
+                        publish=_publish_reliability,
+                    )
+                team_rail_specs.append(
+                    RailSpec(
+                        type=TEAM_RELIABILITY,
+                        params={
+                            "reliability_cfg": reliability_cfg.model_dump(),
+                            "team_name": resolved_team_name,
+                            "sender_id": member_name,
+                            "is_leader": is_leader,
+                        },
+                    ),
+                )
+
         # Swarmflow shared infrastructure (worker-model resolver / worker +
         # human base specs / concurrency governor / budget ledger /
         # external-CLI allowlist / expert table). It is a team-level

@@ -57,8 +57,11 @@ class PendingReliabilityRail(DeepAgentRail):
     Hooks before the build completes are no-ops: ``before_invoke`` — the
     build trigger — runs ahead of every signal-producing callback
     (``before_model_call`` / tool hooks), so the wrapped rail never misses
-    a signal. A failed build raises (the member's invoke fails loudly),
-    matching the policy rail's no-silent-fallback contract.
+    a signal. A failed build aborts the member's invoke loudly: the
+    callback framework records an ordinary exception and continues the
+    round, so the build converts every failure to an ``AbortError`` whose
+    ``cause`` is re-raised at the trigger boundary — the round never runs
+    with the reliability hooks silently disabled.
     """
 
     priority = 5
@@ -68,6 +71,11 @@ class PendingReliabilityRail(DeepAgentRail):
         self._plan = plan
         self._rail: "ReliabilityRail | None" = None
         self._lock: Any | None = None
+        # Bindings made while the rail is still pending (the leader binds
+        # once at setup, before the first invoke runs the build): cached
+        # here and applied to the wrapped rail when the build completes.
+        self._local_sink: Callable[[Any], Awaitable[None]] | None = None
+        self._route_notice_source: Callable[[], list[str]] | None = None
 
     @property
     def rail(self) -> "ReliabilityRail | None":
@@ -92,7 +100,18 @@ class PendingReliabilityRail(DeepAgentRail):
         async with self._lock:
             if self._rail is not None:
                 return
-            self._rail = await self._build(session_id)
+            try:
+                self._rail = await self._build(session_id)
+            except Exception as exc:
+                # The callback framework records an ordinary exception and
+                # continues the round; a failed reliability build must abort
+                # it instead — the member would otherwise run with no rail
+                # while every later hook stays a silent no-op. AbortError
+                # re-raises ``cause`` at the trigger boundary, so the
+                # invoke fails with the original error.
+                from openjiuwen.core.runner.callback.errors import AbortError
+
+                raise AbortError(reason=f"reliability build failed: {exc}", cause=exc) from exc
 
     async def _build(self, session_id: str | None) -> "ReliabilityRail":
         """Trigger the build chain and assemble the real rail from its output."""
@@ -117,12 +136,20 @@ class PendingReliabilityRail(DeepAgentRail):
             **self._plan.factory_kwargs,
         )
         self._plan.publish(components)
+        rail = reliability_rail_from_components(components)
+        # Re-apply the bindings cached before the build — the wrapped rail
+        # did not exist when the leader bound its sink and route-notice
+        # drain, so forwarding at bind time could only reach a later build.
+        if self._local_sink is not None:
+            rail.bind_local_sink(self._local_sink)
+        if self._route_notice_source is not None:
+            rail.bind_route_notice_source(self._route_notice_source)
         team_logger.info(
             "[reliability] extension build completed: member=%s factories=%d",
             self._plan.build_input.member_name,
             len(output.factories),
         )
-        return reliability_rail_from_components(components)
+        return rail
 
     # -- forwarded hooks (no-ops until the build completed) --
 
@@ -155,12 +182,19 @@ class PendingReliabilityRail(DeepAgentRail):
             await self._rail.after_model_call(ctx)
 
     def bind_local_sink(self, sink: Callable[[Any], Awaitable[None]]) -> None:
-        """Forward the leader's in-process anomaly sink binding."""
+        """Cache the leader's in-process anomaly sink; applied after the build.
+
+        Called once at setup, before the first invoke runs the deferred
+        build — forwarding alone would silently drop the binding, so it is
+        cached and re-applied to the wrapped rail in ``_build``.
+        """
+        self._local_sink = sink
         if self._rail is not None:
             self._rail.bind_local_sink(sink)
 
     def bind_route_notice_source(self, source: Callable[[], list[str]]) -> None:
-        """Forward the leader's pending route-notice drain binding."""
+        """Cache the leader's pending route-notice drain; applied after the build."""
+        self._route_notice_source = source
         if self._rail is not None:
             self._rail.bind_route_notice_source(source)
 
@@ -179,11 +213,21 @@ def _detector_context(build_input: TeamReliabilityBuildInput) -> Any:
 
 
 def _config_from(context: TeamReliabilityContext) -> Any:
-    """Rebuild a ReliabilityConfig view from the effective snapshot."""
-    from openjiuwen.agent_teams.reliability.config import ReliabilityConfig
+    """Rebuild a ReliabilityConfig view from the effective snapshot.
 
+    Carries the remediation policy verbatim — a team with a configured
+    ``severity_actions`` mapping keeps it on the bus path, matching the
+    no-bus build that passes the full ``ReliabilityConfig``.
+    """
+    from openjiuwen.agent_teams.reliability.config import (
+        ReliabilityConfig,
+        RemediationPolicyConfig,
+    )
+
+    policy = context.policy if context.policy is not None else RemediationPolicyConfig()
     return ReliabilityConfig(
         enabled=True,
         detectors=context.detectors,
+        policy=policy,
         restart_intensity=context.restart_intensity,
     )

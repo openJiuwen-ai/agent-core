@@ -26,7 +26,11 @@ from openjiuwen.agent_teams.schema.team import TeamRole
 from openjiuwen.core.single_agent.prompts.builder import PromptSection
 
 if TYPE_CHECKING:
-    from openjiuwen.agent_teams.reliability.config import DetectorsConfig, RestartIntensityConfig
+    from openjiuwen.agent_teams.reliability.config import (
+        DetectorsConfig,
+        RemediationPolicyConfig,
+        RestartIntensityConfig,
+    )
     from openjiuwen.agent_teams.reliability.detectors.base import Detector
     from openjiuwen.agent_teams.reliability.signals import SignalKind
 
@@ -179,13 +183,24 @@ class TeamReliabilityContext:
 
     The effective values the detectors were configured from: the default
     CORE factory set and any handler read the same snapshot so both build
-    from one truth; nothing here is mutable by a handler.
+    from one truth; nothing here is mutable by a handler. ``frozen`` only
+    protects field rebinding, so the mutable pydantic config sections are
+    deep-copied on construction — a handler holding this snapshot cannot
+    reach the host's ``spec.reliability`` through shared references.
     """
 
     enabled: bool = False
     monitor_roles: tuple[str, ...] = ("leader", "teammate")
     detectors: "DetectorsConfig | None" = None
+    policy: "RemediationPolicyConfig | None" = None
     restart_intensity: "RestartIntensityConfig | None" = None
+
+    def __post_init__(self) -> None:
+        """Deep-copy the mutable config sections; the snapshot owns them."""
+        for field_name in ("detectors", "policy", "restart_intensity"):
+            value = getattr(self, field_name)
+            if value is not None:
+                object.__setattr__(self, field_name, value.model_copy(deep=True))
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,10 +209,13 @@ class TeamHarnessCreateInput:
 
     ``config`` is the creation config in mapping form — the generic keys
     (cwd / env / inherit_process_env / skills / skill_conflict, plus
-    cli_path / system_prompt_mode when configured). Handlers on the chain
-    may rewrite the values of keys already present or add new ones; the
-    supplying handler decides what it consumes. Team identity, host
-    permissions, sessions, credentials and checkpoints never appear here.
+    cli_path / system_prompt_mode when configured). ``env`` carries only
+    the host-declared environment (the team join descriptor plus the
+    spec's ``extra_env``), never the inherited process environment.
+    Handlers on the chain may rewrite the values of keys already present
+    or add new ones; the supplying handler decides what it consumes.
+    Team identity, host permissions, sessions, credentials and
+    checkpoints never appear here.
     """
 
     team_name: str

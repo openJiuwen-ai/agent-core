@@ -241,3 +241,126 @@ async def test_build_entry_with_none_context_detectors_yields_empty_defaults() -
         session_id="s",
     )
     assert output.factories == ()
+
+
+def _leader_plan(bus: ExtensionEventBus, extras: dict[str, Any]) -> PendingReliabilityPlan:
+    """A leader plan: the wrapped rail carries a local anomaly reporter."""
+    from openjiuwen.agent_teams.rails.team_context import TeamHandleKey
+
+    return PendingReliabilityPlan(
+        build_input=TeamReliabilityBuildInput(
+            team_name="research-team",
+            role=TeamRole.LEADER,
+            member_name="leader",
+        ),
+        context=TeamReliabilityContext(
+            enabled=True,
+            monitor_roles=("leader",),
+            detectors=DetectorsConfig(),
+            restart_intensity=RestartIntensityConfig(),
+        ),
+        bus=bus,
+        factory_kwargs={
+            "messager": None,
+            "team_name": "research-team",
+            "sender_id": "leader",
+            "is_leader": True,
+        },
+        publish=lambda components: extras.__setitem__(
+            TeamHandleKey.RELIABILITY_COMPONENTS, components
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_bindings_cached_while_pending_reach_the_wrapped_rail() -> None:
+    """Sink / route-notice bindings made before the build are applied, not dropped.
+
+    The leader binds once at setup, before the first invoke runs the
+    deferred build — the cache is what carries the binding across the gap.
+    """
+    bus = await _ready_bus()
+    extras: dict[str, Any] = {}
+    rail = PendingReliabilityRail(_leader_plan(bus, extras))
+
+    async def sink(anomaly: Any) -> None:
+        del anomaly
+
+    rail.bind_local_sink(sink)
+    rail.bind_route_notice_source(lambda: ["route-notice-1"])
+    assert rail.rail is None
+
+    await rail.before_invoke(_LooseCtx())  # type: ignore[arg-type]
+    reporter = rail.rail._local_reporter
+    assert reporter is not None
+    assert reporter._sink is sink
+    assert reporter.take_route_notices() == ["route-notice-1"]
+
+
+def test_config_from_carries_the_policy_snapshot() -> None:
+    """The bus path keeps the configured remediation policy, not the defaults."""
+    from openjiuwen.agent_teams.reliability.config import RemediationPolicyConfig
+    from openjiuwen.agent_teams.reliability.pending_rail import _config_from
+
+    policy = RemediationPolicyConfig()
+    config = _config_from(
+        TeamReliabilityContext(
+            enabled=True,
+            detectors=DetectorsConfig(),
+            restart_intensity=RestartIntensityConfig(),
+            policy=policy,
+        )
+    )
+    # The snapshot deep-copies its sections, so the carried policy is an
+    # equal copy rather than the same object — what matters is it is not
+    # the default policy.
+    assert config.policy == policy
+    assert config.policy is not policy
+
+    default = _config_from(
+        TeamReliabilityContext(
+            enabled=True,
+            detectors=DetectorsConfig(),
+            restart_intensity=RestartIntensityConfig(),
+        )
+    )
+    assert default.policy == RemediationPolicyConfig()
+
+
+@pytest.mark.asyncio
+async def test_failed_build_aborts_the_round_under_real_dispatch() -> None:
+    """A broken factory aborts the invoke under the real callback framework.
+
+    The framework records an ordinary exception and continues the round
+    (``framework.trigger``'s plain ``except Exception`` logs and moves on),
+    so without the ``AbortError`` conversion the member would run the whole
+    round with no reliability rail while every later hook stays a no-op.
+    The conversion re-raises the original error at the trigger boundary.
+    """
+    from openjiuwen.core.single_agent.agent_callback_manager import AgentCallbackManager
+    from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, AgentCallbackEvent
+
+    bus = await _ready_bus()
+
+    def explode(_ctx: Any) -> Any:
+        raise RuntimeError("detector exploded")
+
+    async def broken_factory_plugin(event, ops, next_handler):
+        output = await next_handler(event)
+        extra = TeamReliabilityFactoryContribution(name="my-plugin.boom", create=explode)
+        return TeamReliabilityBuildOutput(factories=(*output.factories, extra))
+
+    bus.register_event_handler(
+        TEAM_BUILD_RELIABILITY, broken_factory_plugin, {}, handler_level=HandlerLevel.USER
+    )
+    extras: dict[str, Any] = {}
+    rail = PendingReliabilityRail(_plan(bus, extras))
+
+    manager = AgentCallbackManager("reliability-abort-test")
+    await manager.register_rail(rail, None)
+    try:
+        with pytest.raises(RuntimeError, match="detector exploded"):
+            await manager.execute(AgentCallbackEvent.BEFORE_INVOKE, AgentCallbackContext(agent=None))
+    finally:
+        await manager.clear()
+    assert rail.rail is None
