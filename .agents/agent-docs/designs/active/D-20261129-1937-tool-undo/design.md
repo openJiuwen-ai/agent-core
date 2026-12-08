@@ -228,6 +228,7 @@ flowchart LR
 - 选择与依据：扫描不知道改动来自哪个会话；两个会话共用目录时，另一个会话的改动会算到本次调用上。由工作区锁确定记录归属。
   操作与撤销单保存工作区键，确认时重新认领工作区锁，持有至宿主释放。SDK 宿主在确认和执行期间更换工作区或沙箱模式会被拒绝。校验失败时释放本次新取得的锁，已有会话持锁关系保留。环境管理器进入动作签名，计算时包括本单先前会恢复的 Node 清单和锁文件。
   同一进程内的多个管理器共用这把锁（2026-12-08 修订，见 §10）：宿主可以给每个会话各建一个管理器。
+  跨进程用存储目录下的文件锁，Windows 同样生效（2026-12-09 修订）；存储目录不同的管理器互相看不到对方的锁。
 - 确认依据：讨论中以默认项提出，需求方未反对；放宽见 P-01。
 
 #### D-13 Core 和宿主分别交付
@@ -373,7 +374,7 @@ Core 提供 SDK 和独立演示页。WorkSwarm 接入同一套清单、确认和
 | --- | --- | --- | --- |
 | `OperationRecord` | 一次工具调用：`op_id`、`round`、`tool_name`、`args_summary`、类别、状态、`changes`、撤销方式、`revert_of`（若本身是撤销）、`initiator`、`reverted_by`。能否撤与原因不存，在 `OperationView` 中按 `planning.blockers` 计算 | kv `revert:<所属会话键>:session:<Core 会话键>:op:<12 位号>` | `before_tool_call` 写意图，`after_*` 写完成；被撤销时填 `reverted_by` |
 | `Change` | 一个对象的改动：`kind`（`path` / `package` / `environment` / `global` / `external` / `process`）、`key`、`before`、`after` | 内嵌于 `OperationRecord` | 同上 |
-| 文件内容 | 改前、改后的字节 | `objects/<所属会话键>/<sha256 前两位>/<sha256>` | 扫描时写入，永久删除会话时回收 |
+| 文件内容 | 改前、改后的字节，只给本用户（目录 0700、文件 0400） | `objects/<所属会话键>/<sha256 前两位>/<sha256>` | 扫描时写入，永久删除会话时回收 |
 | 基线清单 | 最近一次扫描结果 | kv `revert:<所属会话键>:session:<Core 会话键>:workspace:<工作区键>:baseline` | 内存中每次扫描更新，每轮结束存入 kv |
 | `RoundRecord`（清单视图为 `RoundView`） | 轮号、用户输入前 200 字、起止时间 | kv `revert:<所属会话键>:session:<Core 会话键>:round:<6 位号>` | `before_invoke` 创建，`after_invoke` 填结束时间 |
 | `RevertPlan` | 撤销单、执行状态与逐项结果 | kv `revert:<所属会话键>:plan:<id>` | `plan_revert` 创建，`apply_revert`/`decline_revert` 更新 |
@@ -581,6 +582,7 @@ Core 由宿主显式挂载撤销 rail。挂载后，可能写入的调用串行�
 | 2026-12-08 | 需求方（会话讨论） | 统一撤销逻辑：人的改动只标注，撤销就是回到调用前 | 确认：人为改动只标注不另存；外部路径同样处理；保留取消单个命令；调用新建的目录和环境整个删除 | D-04、D-07、R-07、G-03、§2.2、§2.4、§5.2.2、§5.3、§5.7.2、§5.8、§5.11、V-05、§9.2；`RevertApproval.include_changed` 删除，`RevertAction.overwrites` 新增 |
 | 2026-12-08 | 需求方（会话讨论） | 调用后读不回的外部路径照样撤销，但确认框什么都不提示 | 照样撤销，加一行提示：调用后的状态没有记下、无法确认之后有没有人改动，并写原因 | §5.8、S_20 不变量 16；`RevertAction.unchecked` |
 | 2026-12-09 | 需求方（审阅后要求修复） | 失败调用仍保留反向命令；对外命令包一层就漏判；未声明 `side_effect` 的调用整条不可撤；PowerShell 不按调用声明；sudo 装的全局包撤不掉、已撤好的包命令又执行一次 | 失败调用不留反向命令；对外命令按实际执行的程序判断；未声明的调用照常撤工作区并写明缺口；PowerShell 按调用声明、经自己的 shell 撤销；生成的包命令带 sudo、包已回到原版本时不执行 | D-04、D-05、§5.2.1；S_20 不变量 28–30；`B_20261209_0208_call-declarations-and-reverse-commands` |
+| 2026-12-09 | 需求方（审阅后要求修复） | 备份副本其他用户可读；工作区里一个不能进入的目录让之后所有调用被跳过；Windows 没有跨进程锁 | 存储只给本用户；读不了的目录记为读不了，扫描和调用照常；扫描中消失的条目跳过；stat 缓存比较 ctime；工作区锁改用 portalocker | D-12、§5.5；S_20 不变量 10、11、27；`B_20261209_0222_revert-storage-and-unreadable-scans` |
 
 ## 11. 参考与交接
 

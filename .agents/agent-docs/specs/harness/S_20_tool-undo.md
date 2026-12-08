@@ -86,10 +86,13 @@ files:
 9. **撤销是终态**：每次执行产生一条 `tool_name="revert"`、`revert_of=[…]` 的操作记录，执行前后同样扫描工作区和依赖环境（清单列出它改回的路径，基线随之更新），
    不列全局包、不备份外部路径。它本身不能撤销（`planning.blockers` 只返回 `FINAL_REVERT`），也不会被连带（见 5）。
 10. **一个目录一个会话**：工作区锁被其他会话持有时，本会话该轮不记录任何操作、照常运行，并发一次 `RevertEventKind.UNAVAILABLE`。
-    锁以 `storage_dir` 下的锁文件为键：同一进程内所有管理器共用一把（宿主可以给每个会话各建一个管理器），跨进程靠文件锁；
-    没有文件锁的平台（Windows）只在进程内生效。人工确认也必须先取得同一把锁，执行中持有，完成后由宿主释放。旧单失效或动作选项无效时，只释放本次确认刚取得的锁；保留会话原有的锁。
+    锁以 `storage_dir` 下的锁文件为键：同一进程内所有管理器共用一把（宿主可以给每个会话各建一个管理器），跨进程靠文件锁
+    （`portalocker`：POSIX 为 `flock`，Windows 为 `LockFileEx`）；`storage_dir` 不同的管理器互相看不到对方的锁。
+    锁文件打不开或加锁出错时与被占用同样处理（本轮照常运行、不记录），原因写 `the workspace lock file <路径> could not be opened|locked: …`。人工确认也必须先取得同一把锁，执行中持有，完成后由宿主释放。旧单失效或动作选项无效时，只释放本次确认刚取得的锁；保留会话原有的锁。
     之前被占用的会话在下一次成功接纳时发 `AVAILABLE`。宿主只清除临时占用，目录变更等永久原因单独保存。
-11. **存储在工作区外**：`storage_dir` 位于工作区内时绑定失败（`check_workspace`）。
+11. **存储在工作区外，只给本用户**：`storage_dir`（缺省值同样解析链接）位于工作区内时绑定失败（`check_workspace`）。
+    副本是改前文件的完整内容，可能是密钥：撤销建的目录为 0700（`objects.make_private_dir`，缺的上级目录也一样），
+    `objects/` 与 `locks/` 已存在时也改为 0700，副本为 0400，`revert.db` 为 0600。宿主给的、已经存在的 `storage_dir` 不改权限。
 12. **模型的撤销必经人确认**：`revert_operations` 每次调用都由 `RevertConfirmRail` 先 `plan_revert(initiator=MODEL)`，以撤销单发起确认中断
     （`InterruptRequest.metadata["revert_plan"]`；`ui_options` 只给 `allow_once`、`reject` 两项，宿主不提供"记住"），不适用自动确认；人批准后 rail 把撤销单号写进调用参数，工具才 `apply_revert`；人拒绝时作废撤销单、不执行工具。
     编号不存在或灰显时直接拒绝调用，不打扰人。模型发起的撤销说明只作为工具结果返回，不进待写说明。
@@ -160,7 +163,9 @@ files:
 24. 工作区路径及声明的外部路径执行文件恢复时逐级固定真实父目录。目录被同名文件或链接替换时，恢复目录对象，再写入子项。重建的目录先给所有者读写权限，子文件写完后从深到浅恢复并核对原权限。删除环境后核对目录项确已消失。
 25. 本地 shell 返回的宿主所有权凭据与 SDK 登记的进程对象匹配才生成 STOP。使用保留的进程组或 Windows Job 句柄终止并确认退出。同一 worker 内已经回收的进程视为结束。worker 重启且凭据失效时显示不可停止及原因。连带依据所有权凭据；同号 PID 可以属于不同进程。混合操作仍可恢复文件，结论为部分完成；只有停止进程的操作灰显。沙箱和其他工具返回的 PID 不用于本机进程操作。
 26. 操作记录与撤销单持久化 `workspace_key`。历史清单和连带规划只取当前工作区。确认时先校验工作区，再取得工作区锁，重新比较动作及其标注、阻塞原因和环境管理器。选择 Node 管理器时预演本单在环境动作前恢复的清单和锁文件。单外变化导致恢复策略改变时旧单失效。SDK 执行中重新绑定同一配置是幂等操作，更换目录、保留目录配置或本地/沙箱模式会被拒绝，原锁保持到执行结束。
-27. 扫描无法读取目录时，保留能观察到的目录权限，不把不可见子项推断成删除。已有目录在调用前后跨越可读边界时，将无法核对的内容列为阻塞；例如写文件后将目录改为 0000，撤销可以恢复目录权限，结果为部分完成。恢复需要写入的子项前临时开放计划内父目录的所有者权限，结束时从深到浅恢复权限。备份声明的外部目录时在固定的父目录下逐层读取条目和文件内容。确认恢复时可先还原备份中目录的可访问权限，然后核对并恢复子文件；持续无权限或内容校验失败会记为失败。外部路径依据对象类型、内容及权限判定变化。备份和写回优先使用同盘克隆，失败时复制。轮末只保存一份完整基线供下轮复用。
+27. 扫描无法读取目录时，保留能观察到的目录权限，不把不可见子项推断成删除。无法读取包括：列不出目录（`chmod 000`）、
+    列得出但读不了其中条目（没有进入权限，如 `chmod 600`）、其中有名字不是 UTF-8 的条目（记录存不下）；这样的目录记进 `unreadable_dirs`，
+    里面的东西都不记录，扫描照常完成、调用照常执行。扫描过程中消失的条目跳过。stat 缓存在大小、修改时间、inode、权限之外还比较 ctime。已有目录在调用前后跨越可读边界时，将无法核对的内容列为阻塞；例如写文件后将目录改为 0000，撤销可以恢复目录权限，结果为部分完成。恢复需要写入的子项前临时开放计划内父目录的所有者权限，结束时从深到浅恢复权限。备份声明的外部目录时在固定的父目录下逐层读取条目和文件内容。确认恢复时可先还原备份中目录的可访问权限，然后核对并恢复子文件；持续无权限或内容校验失败会记为失败。外部路径依据对象类型、内容及权限判定变化。备份和写回优先使用同盘克隆，失败时复制。轮末只保存一份完整基线供下轮复用。
 28. **shell 与 code 调用按调用声明**（`effects.PER_CALL_TOOLS`：`bash`、`powershell`、`code`；宿主为它们登记的声明优先）：
 
     | `side_effect` | 声明 |
@@ -254,7 +259,7 @@ files:
 | 数据 | 键 / 位置 | 说明 |
 |---|---|---|
 | `OperationRecord` | `revert:<所属会话键>:session:<Core 会话键>:op:<12 位号>`，序号 `revert:<所属会话键>:session:<Core 会话键>:op_seq` | `changes`、`revert_tool`/`revert_args`/`revert_check`（不变量 18）、`cwd`（不变量 20）、`generated_revert`/`generated_managers`/`generated_cannot`（不变量 21、28、29）、`packages_before`/`packages_after`（不变量 14、7）、`external_backups`、`workspace_key`、`pid`/`ownership_receipt`、`revert_of`、`initiator`、`reverted_by`；`status` 为 `INTENDED` 且不在本进程执行中时视为已中断、结果未知（不变量 13） |
-| `Change` | 内嵌 | `PATH`（值为清单条目列表）、`PACKAGE`、`ENVIRONMENT`（`"present"`/`None`）、`GLOBAL`（`<manager>::<name>`）、`EXTERNAL`、`PROCESS` |
+| `Change` | 内嵌 | `PATH`（值为清单条目列表 `[kind, digest, size, mtime_ns, ino, mode, link, ctime_ns]`，旧记录没有 `ctime_ns`；比较软链接时不看权限位）、`PACKAGE`、`ENVIRONMENT`（`"present"`/`None`）、`GLOBAL`（`<manager>::<name>`）、`EXTERNAL`、`PROCESS` |
 | 声明（`effects.py`） | `DeclarationTable.for_call` 计算，不存储 | `CallDeclaration(declaration, detail, tracked, gap)`：`detail` 是选这条声明的原因，`gap` 是可选但撤不全的缺口（不变量 28）；`EffectDeclaration` 含 `category`、`revert_tool`/`revert_args`/`revert_constants`、`revert_check` |
 | `PathBackup` | 内嵌于 `OperationRecord.external_backups` | `path`；`before`（调用前的条目，`None` 为不存在）与 `error`（调用前没备份的原因）；`after`/`after_taken`（调用后的条目）与 `after_error`（调用后没读回的原因，不变量 16） |
 | `RoundRecord` | `revert:<所属会话键>:session:<Core 会话键>:round:<6 位号>`，`revert:<所属会话键>:session:<Core 会话键>:round_seq` | 轮号、用户输入前 200 字、起止时间 |
@@ -262,7 +267,7 @@ files:
 | `RevertPlan` | `revert:<所属会话键>:plan:<id>` | `workspace_key`、`selected`、`operations`（降序）、`changed_after`（不变量 7）、`signature`、`status`、`revert_op_id`。每个操作（`PlannedOperation`）：`pulled_in`、`pulled_by`、`shared`、`irreversible`、`actions`（环境动作带 `environment_manager`，待核实命令带 `requires_verification`，每个 `RevertAction` 带 `overwrites`；调用后读不回的外部路径带 `unchecked`，不变量 16）、`blockers`，执行后 `reverted`、`partial` |
 | 待写说明 | `revert:<所属会话键>:session:<Core 会话键>:notes` | `[{"id", "text"}]`，id 为撤销单号；写进上下文并保存后移除（不变量 1） |
 | 基线清单 | `revert:<所属会话键>:session:<Core 会话键>:workspace:<工作区键>:baseline` | 每轮结束保存，下次进程复用其 stat 缓存 |
-| 文件内容 | `storage_dir/objects/<所属会话键>/<sha256 前两位>/<sha256>` | 按内容寻址，能克隆时克隆 |
+| 文件内容 | `storage_dir/objects/<所属会话键>/<sha256 前两位>/<sha256>` | 按内容寻址，0400；能克隆时克隆，文件系统不支持克隆时停用，单个文件克隆失败（如跨卷）只复制这一个 |
 
 宿主指定的 `storage_owner` 是撤销数据的所有者，省略时使用 Core 会话 ID。上表中的会话键是对应 ID 的完整 SHA-256；锁仍以工作区为单位。
 宿主和 Core 的 ID 可能不同，每轮开始在 `revert:<所属会话键>:records_id` 登记实际 Core ID。
