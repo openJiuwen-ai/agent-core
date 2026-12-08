@@ -9,7 +9,8 @@ This module implements Agent Team which manages team members, tasks, and message
 import asyncio
 import json
 import shutil
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -72,6 +73,21 @@ from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 # further build_team calls are refused fast (no DB hit) with an explicit
 # degrade-to-solo instruction instead of burning another retry cycle.
 _BUILD_CIRCUIT_THRESHOLD = 2
+# Unknown-state brake: a failed failure-state probe leaves "built or not"
+# undeterminable. Those attempts deliberately do NOT feed the circuit
+# (a transient DB stress must not poison into permanent degrade), but they
+# must not be unbounded either — every retry re-hits the already-stressed
+# DB (create_team attempt + probe retries). After this many consecutive
+# undeterminable attempts the tool wrapper refuses fast (no DB hit) and
+# directs degrade-to-solo. Any determinate outcome resets the streak.
+_BUILD_UNKNOWN_THRESHOLD = 2
+# Cooldown before a half-open probe after the unknown-state brake engaged.
+# Without it the fast-refuse gate at the tool boundary blocks every path
+# that could reset the streak (build_team / the state probe), turning two
+# transient read failures into a session-permanent build_team lockout.
+# After this cooldown one attempt is allowed again; a determinate outcome
+# clears the streak, another unknown re-arms the cooldown.
+_BUILD_UNKNOWN_COOLDOWN_SECONDS = 30.0
 
 
 @dataclass
@@ -90,6 +106,48 @@ class CapabilityOverrides:
     enable_task_verification: bool | None = None
 
 
+@dataclass
+class MemberRestoreFailure:
+    """One roster entry whose reconcile registration did not complete.
+
+    ``member_name`` is the member-name routing token (or ``"roster"`` for a
+    roster-read failure); ``reason`` is the human-readable cause. Keeping the
+    two fields apart lets logs and the LLM-facing error format them
+    consistently instead of parsing pre-joined strings.
+    """
+
+    member_name: str
+    reason: str
+
+
+@dataclass
+class MemberReconcileReport:
+    """Outcome of ``TeamBackend.reconcile_predefined_members``.
+
+    ``expected`` counts the leader plus every predefined spec that the current
+    capability flags say must exist; ``present`` counts how many of those are
+    on the roster after the reconcile attempt. ``created`` / ``failed`` list
+    the per-member outcomes for diagnostics (and for the LLM-facing error when
+    the roster still cannot be completed).
+    """
+
+    expected: int = 0
+    present: int = 0
+    created: list[str] = field(default_factory=list)
+    failed: list[MemberRestoreFailure] = field(default_factory=list)
+
+    @property
+    def complete(self) -> bool:
+        """True when every expected member is on the roster and none failed."""
+        return not self.failed and self.present >= self.expected
+
+    def failure_summary(self) -> str:
+        """One-line ``name: reason; ...`` rendering for logs and tool errors."""
+        return "; ".join(
+            f"{item.member_name}: {item.reason}" for item in self.failed
+        )
+
+
 class TeamBackend:
     """Agent Team Manager
 
@@ -104,33 +162,35 @@ class TeamBackend:
     """
 
     def __init__(
-        self,
-        team_name: str,
-        member_name: str,
-        is_leader: bool,
-        db: TeamDatabase,
-        messager: Messager,
-        teammate_mode: MemberMode = MemberMode.BUILD_MODE,
-        predefined_members: list[TeamMemberSpec] | None = None,
-        model_config_allocator: Optional[Callable[[Optional[str]], Optional["Allocation"]]] = None,
-        leader_allocation: Optional["Allocation"] = None,
-        enable_hitt: bool = False,
-        enable_bridge: bool = False,
-        *,
-        dispatch_mode: str = "autonomous",
-        enable_task_verification: bool = False,
-        external_cli_agents: list[ExternalCliAgentSpec] | None = None,
-        on_before_team_cleaned: Callable[[], Awaitable[None]] | None = None,
-        on_team_cleaned: Callable[[], Awaitable[None]] | None = None,
-        on_team_built: Callable[[], Awaitable[None]] | None = None,
-        on_team_build_failed: Callable[[str], Awaitable[None]] | None = None,
-        on_team_build_recovered: Callable[[], Awaitable[None]] | None = None,
-        on_member_started: Callable[[str], Awaitable[None]] | None = None,
-        member_reviver: Callable[[str], Awaitable[None]] | None = None,
-        plan_storage_dir: str | None = None,
-        plan_id: str | None = None,
-        leader_member_name: str | None = None,
-        leader_prompt: str = "",
+            self,
+            team_name: str,
+            member_name: str,
+            is_leader: bool,
+            db: TeamDatabase,
+            messager: Messager,
+            teammate_mode: MemberMode = MemberMode.BUILD_MODE,
+            predefined_members: list[TeamMemberSpec] | None = None,
+            model_config_allocator: Optional[Callable[[Optional[str]], Optional["Allocation"]]] = None,
+            leader_allocation: Optional["Allocation"] = None,
+            enable_hitt: bool = False,
+            enable_bridge: bool = False,
+            *,
+            dispatch_mode: str = "autonomous",
+            enable_task_verification: bool = False,
+            external_cli_agents: list[ExternalCliAgentSpec] | None = None,
+            on_before_team_cleaned: Callable[[], Awaitable[None]] | None = None,
+            on_team_cleaned: Callable[[], Awaitable[None]] | None = None,
+            on_team_built: Callable[[], Awaitable[None]] | None = None,
+            on_team_build_failed: Callable[[str], Awaitable[None]] | None = None,
+            on_team_build_recovered: Callable[[], Awaitable[None]] | None = None,
+            on_member_started: Callable[[str], Awaitable[None]] | None = None,
+            member_reviver: Callable[[str], Awaitable[None]] | None = None,
+            plan_storage_dir: str | None = None,
+            plan_id: str | None = None,
+            leader_member_name: str | None = None,
+            leader_prompt: str = "",
+            leader_display_name: str = "",
+            leader_desc: str = "",
     ):
         """Initialize agent team manager.
 
@@ -213,9 +273,13 @@ class TeamBackend:
             leader_prompt: The leader's private prompt (``LeaderSpec.prompt``
                 via ``ctx.prompt``). Persisted on the leader's DB row at
                 ``build_team`` so cold-recovery — which rebuilds the leader
-                context from the DB — restores the same private prompt. The
-                public ``leader_desc`` is supplied separately by the
-                ``build_team`` caller (LLM-filled tool arg).
+                context from the DB — restores the same private prompt.
+            leader_display_name: Leader display identity from the runtime
+                context (``ctx.display_name``). Baseline for leader
+                (re)registration; ``build_team`` overrides it with its
+                explicit LLM-filled arg when present.
+            leader_desc: Leader description from the runtime context
+                (``ctx.desc``), same override rule as ``leader_display_name``.
         """
         self.team_name = team_name
         self.member_name = member_name
@@ -235,6 +299,11 @@ class TeamBackend:
         # on the leader's DB row at build_team so cold-recovery, which rebuilds
         # the leader context from the DB, restores the same private prompt.
         self._leader_prompt = leader_prompt
+        # Leader identity from the runtime context (ctx.display_name/desc for
+        # the leader role). Injected at construction so leader (re)registration
+        # never depends on a prior build_team call having run.
+        self.leader_display_name = leader_display_name or ""
+        self.leader_desc = leader_desc or ""
         # HITT capability ceiling (immutable, from spec) and the runtime
         # effective flag that ``build_team`` may downgrade. All human-agent
         # creation paths gate on ``_enable_hitt``; the spec ceiling is
@@ -268,6 +337,16 @@ class TeamBackend:
         # (see the ``build_circuit_open`` property below).
         self._consecutive_build_failures = 0
         self._last_build_error: str | None = None
+        # Separate streak for "outcome undeterminable" attempts (probe read
+        # failed) — see ``_BUILD_UNKNOWN_THRESHOLD``.
+        self._consecutive_build_unknown = 0
+        self._last_unknown_error: str | None = None
+        self._last_build_unknown_at: float | None = None
+        # Instance copies so tests (and future config) can shrink the
+        # threshold / cooldown without touching the module constants; both
+        # knobs of the same brake stay symmetric.
+        self._build_unknown_threshold = _BUILD_UNKNOWN_THRESHOLD
+        self._build_unknown_cooldown_s = _BUILD_UNKNOWN_COOLDOWN_SECONDS
         # Spawns one member's agent process. The single injection point for
         # every auto-start path that goes through ``autostart_unstarted``.
         self._on_member_started = on_member_started
@@ -325,6 +404,10 @@ class TeamBackend:
             messager,
             member_reviver=member_reviver,
         )
+        # Autonomous review rounds have no scheduler to flag a round whose
+        # reviewers all became unusable; the task manager escalates through
+        # the durable mailbox, which exists only after this point.
+        self.task_manager.set_message_manager(self.message_manager)
 
         # Filesystem paths to remove when the team is cleaned.
         # Populated by the hosting TeamAgent once the actual (possibly
@@ -372,21 +455,22 @@ class TeamBackend:
                 team_logger.error(f"Failed to remove path {target}: {e}")
 
     async def spawn_member(
-        self,
-        member_name: str,
-        display_name: str,
-        agent_card: AgentCard,
-        *,
-        desc: Optional[str] = None,
-        prompt: Optional[str] = None,
-        status: MemberStatus = MemberStatus.UNSTARTED,
-        execution_status: ExecutionStatus = ExecutionStatus.IDLE,
-        mode: MemberMode = MemberMode.BUILD_MODE,
-        allocation: Optional["Allocation"] = None,
-        role: TeamRole = TeamRole.TEAMMATE,
-        isolation: Optional[str] = None,
-        cli_agent: Optional[str] = None,
-        permissions_override: Optional[dict[str, str]] = None,
+            self,
+            member_name: str,
+            display_name: str,
+            agent_card: AgentCard,
+            *,
+            desc: Optional[str] = None,
+            prompt: Optional[str] = None,
+            status: MemberStatus = MemberStatus.UNSTARTED,
+            execution_status: ExecutionStatus = ExecutionStatus.IDLE,
+            mode: MemberMode = MemberMode.BUILD_MODE,
+            allocation: Optional["Allocation"] = None,
+            role: TeamRole = TeamRole.TEAMMATE,
+            isolation: Optional[str] = None,
+            cli_agent: Optional[str] = None,
+            permissions_override: Optional[dict[str, str]] = None,
+            skip_team_exists: bool = False,
     ) -> MemberOpResult:
         """Create a team member record in the database.
 
@@ -418,6 +502,17 @@ class TeamBackend:
                 from ``spawn_teammate.permissions``.  Only tightening
                 rules are valid (see ``narrow_permissions``).  Persisted
                 as JSON on the member row so it survives process restarts.
+            skip_team_exists: Set only by ``build_team``: the team row was
+                created moments earlier in the same call stack, so the
+                existence probe is guaranteed True and each one costs a
+                shared read-pool checkout — on the concurrent-assembly
+                burst (4 teams × N+1 members) those checkouts queue behind
+                every other reader and help push the 30s session watchdog
+                over the line. The FK on ``team_member.team_name`` still
+                rejects a member insert against a missing team
+                (``create_member`` returns False), so skipping the probe
+                only changes the failure text in a pathological
+                deleted-mid-build race.
 
         Returns:
             ``MemberOpResult`` describing the outcome. ``__bool__`` falls
@@ -430,7 +525,7 @@ class TeamBackend:
         if isolation is not None and isolation != "worktree":
             return MemberOpResult.fail("Invalid isolation: expected 'worktree' or None")
 
-        if not await self.db.team.team_exists(self.team_name):
+        if not skip_team_exists and not await self.db.team.team_exists(self.team_name):
             return MemberOpResult.fail(
                 f"Team {self.team_name} does not exist; call build_team first"
             )
@@ -464,9 +559,9 @@ class TeamBackend:
         return MemberOpResult.success()
 
     async def _spawn_and_publish(
-        self,
-        member_name: str,
-        on_created: Callable[[str], Awaitable[None]],
+            self,
+            member_name: str,
+            on_created: Callable[[str], Awaitable[None]],
     ) -> None:
         """Spawn a member agent and publish MemberSpawnedEvent.
 
@@ -492,9 +587,11 @@ class TeamBackend:
         team_logger.info("Member {} started", member_name)
 
     async def set_member_status(
-        self,
-        member_name: str,
-        new_status: MemberStatus,
+            self,
+            member_name: str,
+            new_status: MemberStatus,
+            *,
+            allowed_from: Optional[set[str]] = None,
     ) -> bool:
         """Persist a member status change AND publish MemberStatusChangedEvent.
 
@@ -505,15 +602,35 @@ class TeamBackend:
         used to write the DAO directly, so no status_changed event was emitted and
         frontends only learned about ERROR/PAUSED at the next snapshot poll.
         Event publish failure is logged but does not affect the write result.
+
+        Args:
+            member_name: Member whose status changes.
+            new_status: Target status.
+            allowed_from: Optional CAS guard: when given, the write applies
+                only while the row's current status is one of these values
+                (single conditional UPDATE). Pass it from writers that do
+                not own the row — e.g. the unhealthy-recovery normalization,
+                which runs on its own task and must not overwrite a
+                PAUSED/STOPPED the leader just wrote.
         """
         old = await self.db.member.get_member_status(self.team_name, member_name)
         if old is None:
             return False
         if old == new_status.value:
             return True
-        success = await self.db.member.update_member_status(
-            member_name, self.team_name, new_status.value
-        )
+        if allowed_from is None:
+            success = await self.db.member.update_member_status(
+                member_name, self.team_name, new_status.value
+            )
+        else:
+            # old 只用于日志/事件；并发防护在 WHERE status IN (...) 里——
+            # 读后若权威方改了状态，条件 UPDATE 落空而不是覆盖。
+            success = await self.db.member.update_member_status_if_in(
+                member_name,
+                self.team_name,
+                tuple(allowed_from),
+                new_status.value,
+            )
         if not success:
             return False
         try:
@@ -536,8 +653,8 @@ class TeamBackend:
         return True
 
     async def startup(
-        self,
-        on_created: Callable[[str], Awaitable[None]],
+            self,
+            on_created: Callable[[str], Awaitable[None]],
     ) -> list[str]:
         """Start all unstarted members.
 
@@ -608,9 +725,13 @@ class TeamBackend:
         specific member, so only that member needs to exist — starting
         the whole roster would spawn teammates the leader never
         addressed. An assigned-but-never-started member is otherwise a
-        structural dead end: the assignment event has no subscriber, the
-        member-side stale self-check requires a running kernel, and the
-        leader-side stale-pending sweep only scans unassigned tasks.
+        structural dead end: the assignment event has no subscriber and
+        the member-side stale self-check requires a running kernel. The
+        leader-side stale-pending sweep does cover it as its
+        "assigned-but-never-started" slice, but only as a delayed,
+        leader-driven prompt (``send_message`` retry or ``update_task``) —
+        starting the member here is what turns that reminder into action
+        at assignment time.
 
         Same guards as ``autostart_unstarted`` (leader-only,
         callback-gated); the UNSTARTED→STARTING CAS in ``startup_member``
@@ -629,9 +750,9 @@ class TeamBackend:
         return await self.startup_member(member_name, self._on_member_started)
 
     async def startup_member(
-        self,
-        member_name: str,
-        on_created: Callable[[str], Awaitable[None]],
+            self,
+            member_name: str,
+            on_created: Callable[[str], Awaitable[None]],
     ) -> bool:
         """Start a single UNSTARTED member.
 
@@ -666,10 +787,10 @@ class TeamBackend:
         return True
 
     async def approve_plan(
-        self,
-        plan_id: str,
-        approved: bool = True,
-        feedback: Optional[str] = None,
+            self,
+            plan_id: str,
+            approved: bool = True,
+            feedback: Optional[str] = None,
     ) -> bool:
         """Approve or reject a member's submitted task plan.
 
@@ -732,12 +853,12 @@ class TeamBackend:
         return True
 
     async def approve_tool(
-        self,
-        member_name: str,
-        tool_call_id: str,
-        approved: bool,
-        feedback: Optional[str] = None,
-        auto_confirm: bool = False,
+            self,
+            member_name: str,
+            tool_call_id: str,
+            approved: bool,
+            feedback: Optional[str] = None,
+            auto_confirm: bool = False,
     ) -> bool:
         """Approve or reject one interrupted teammate tool call."""
         member_data = await self.db.member.get_member(member_name, self.team_name)
@@ -1172,10 +1293,11 @@ class TeamBackend:
                (``TASK_TERMINAL_STATUSES``).
             2. Every member -- including the leader -- is in a settled
                status (``MEMBER_SETTLED_STATUSES``).
-            3. No message is left unread by any member, broadcasts
-               included. Completion is judged strictly: any undelivered
-               message -- direct or fan-out broadcast -- blocks the team
-               from concluding.
+            3. No unread message is left for a reachable member,
+               broadcasts included. Messages addressed to members with no
+               runtime (``SHUTDOWN`` / ``UNSTARTED`` / ``STOPPED``) do not
+               block: those members cannot drain their mailbox, and waiting
+               on them would deadlock completion forever.
 
         Read-only; safe to call repeatedly. Queries the member DAO directly
         so the leader itself is part of the roster check (``list_members``
@@ -1197,7 +1319,13 @@ class TeamBackend:
         if any(member.status not in MEMBER_SETTLED_STATUSES for member in members):
             return None
 
-        if await self.message_manager.has_unread_messages(include_broadcast=True):
+        if await self.message_manager.has_blocking_unread_messages(
+                include_broadcast=True
+        ):
+            team_logger.debug(
+                "[TeamBackend] completion blocked by reachable unread messages: "
+                "team=%s", self.team_name,
+            )
             return None
 
         return TeamCompletionSnapshot(member_count=len(members), task_count=len(tasks))
@@ -1286,13 +1414,16 @@ class TeamBackend:
         return True
 
     async def cancel_all_tasks(
-        self,
-        skip_assignees: Optional[set[str]] = None,
+            self,
+            skip_assignees: Optional[set[str]] = None,
     ) -> int:
         """Cancel all tasks in team atomically
 
         Cancels all non-cancelled and non-completed tasks in a single transaction.
-        After cancellation, sends a broadcast message to all team members.
+        Each cancelled task emits a targeted ``TASK_CANCELLED`` event carrying
+        its assignee; no team-wide mailbox broadcast is sent. A broadcast would
+        be persisted for every roster member — including UNSTARTED/STOPPED
+        members with no consumer — and permanently block team completion.
 
         The cancel operation is atomic at the database level via task_manager.cancel_all_tasks().
 
@@ -1317,9 +1448,6 @@ class TeamBackend:
             team_logger.info(f"No tasks to cancel in team {self.team_name}")
             return 0
 
-        # Send broadcast message to all team members
-        broadcast_content = f"All tasks ({len(cancelled_tasks)}) have been cancelled by team leader."
-        await self.message_manager.broadcast_message(content=broadcast_content)
 
         team_logger.info(f"Cancelled {len(cancelled_tasks)} tasks in team {self.team_name}")
         return len(cancelled_tasks)
@@ -1388,6 +1516,55 @@ class TeamBackend:
         self._last_build_error = error
 
     @property
+    def build_state_unknown_exhausted(self) -> bool:
+        """True once the failure-state probe failed ``_BUILD_UNKNOWN_THRESHOLD``
+        times in a row. NOT a failure count — the circuit breaker stays closed
+        for these (state undeterminable ≠ confirmed-not-built).
+        """
+        return self._consecutive_build_unknown >= self._build_unknown_threshold
+
+    def note_build_unknown(self, error: str) -> None:
+        """Record one attempt whose build state could not be determined."""
+        self._consecutive_build_unknown += 1
+        self._last_unknown_error = error
+        self._last_build_unknown_at = time.monotonic()
+
+    def reset_build_unknown(self) -> None:
+        """Clear the unknown-state streak after any determinate outcome
+        (success / confirmed-not-built / partial-built).
+        """
+        self._consecutive_build_unknown = 0
+        self._last_unknown_error = None
+        self._last_build_unknown_at = None
+
+    @property
+    def build_unknown_cooldown_elapsed(self) -> bool:
+        """True when the unknown-state brake's cooldown has run out — the
+        tool wrapper then allows one half-open attempt (see
+        ``_BUILD_UNKNOWN_COOLDOWN_SECONDS``).
+        """
+        if self._last_build_unknown_at is None:
+            return True
+        return (
+                time.monotonic() - self._last_build_unknown_at
+                >= self._build_unknown_cooldown_s
+        )
+
+    @property
+    def build_unknown_cooldown_seconds(self) -> float:
+        """Cooldown length handed to the degrade copy (seconds)."""
+        return self._build_unknown_cooldown_s
+
+    @property
+    def consecutive_build_unknown(self) -> int:
+        return self._consecutive_build_unknown
+
+    @property
+    def last_unknown_error(self) -> str:
+        """The most recent undeterminable-attempt text (for exhausted messages)."""
+        return self._last_unknown_error or "unknown"
+
+    @property
     def consecutive_build_failures(self) -> int:
         return self._consecutive_build_failures
 
@@ -1397,12 +1574,12 @@ class TeamBackend:
         return self._last_build_error or "unknown"
 
     async def build_team(
-        self,
-        display_name: str,
-        desc: str,
-        leader_display_name: str,
-        leader_desc: str,
-        overrides: Optional[CapabilityOverrides] = None,
+            self,
+            display_name: str,
+            desc: str,
+            leader_display_name: str,
+            leader_desc: str,
+            overrides: Optional[CapabilityOverrides] = None,
     ):
         """Create a team and register the leader as a member.
 
@@ -1470,6 +1647,15 @@ class TeamBackend:
         # the effective verification flag is persisted alongside.
         team_name = self.team_name
         leader_member_name = self.member_name
+        # Retain the leader identity args for half-built reconciliation: the
+        # leader row is registered earlier than any teammate and is the first
+        # write after create_team, so its failure is exactly the case a later
+        # build_team retry cannot repair without these values.
+        # build_team's explicit args win over the ctx defaults injected at
+        # construction: they are what the intended leader row would carry, and
+        # leader (re)registration must stay byte-identical to the first try.
+        self.leader_display_name = leader_display_name
+        self.leader_desc = leader_desc
         success = await self.db.team.create_team(
             team_name=team_name,
             display_name=display_name,
@@ -1482,23 +1668,41 @@ class TeamBackend:
         if not success:
             raise RuntimeError(f"Failed to create team {team_name}")
 
-        # Register leader as a member — starts busy/running immediately
-        leader_card_id = f"{team_name}_{leader_member_name}"
-        leader_card = AgentCard(
-            id=leader_card_id,
-            name=leader_display_name,
-            description=leader_desc,
-        )
-        await self.spawn_member(
-            member_name=leader_member_name,
-            display_name=leader_display_name,
-            agent_card=leader_card,
-            desc=leader_desc,
-            prompt=self._leader_prompt,
-            status=MemberStatus.BUSY,
-            execution_status=ExecutionStatus.RUNNING,
-            mode=MemberMode.BUILD_MODE,
-            allocation=self.leader_allocation,
+        # 成员注册失败统一累积、尾段（_on_team_built / TeamCreatedEvent /
+        # 熔断复位）照跑，最后一次性上抛：循环内立即 raise 会中断其余成员
+        # 注册，并把团队行留着——工具层会按"半建成"告知模型团队可用，
+        # 而 scheduled 团队的调度器装载与 created 事件都被跳过，二者
+        # 自相矛盾。累积后上抛，缺失成员名称随异常文案进入 partial_built
+        # 提示，模型可如实告知用户花名册不完整。
+        registration_failures: list[str] = []
+
+        async def _record_registration(
+                label: str,
+                registration: Awaitable[MemberOpResult],
+        ) -> None:
+            """登记单个成员的注册结果：not ok 与异常一律累积，不中断整批。
+
+            spawn_member 内部有裸读（get_member）与仅吞 IntegrityError 的
+            写（create_member），读池超时/锁异常会直接抛出——逃出循环即
+            "剩余成员不注册 + 尾段跳过 + 工具层仍按 partial_built 宣告团队
+            可用"的矛盾态在异常路径上复发。
+            """
+            try:
+                result = await registration
+            except Exception as exc:
+                registration_failures.append(
+                    f"{label}: {type(exc).__name__}: {exc}"
+                )
+                return
+            if not result.ok:
+                registration_failures.append(f"{label}: {result.reason}")
+
+        # Register leader as a member — starts busy/running immediately.
+        # Parameters come from the single registration source shared with
+        # half-built reconciliation, so the two paths cannot drift apart.
+        await _record_registration(
+            f"leader {leader_member_name}",
+            self.spawn_member(**self._leader_registration()),
         )
 
         # Register predefined teammates (UNSTARTED, launched later via broadcast).
@@ -1524,17 +1728,23 @@ class TeamBackend:
                 description=member_spec.desc,
             )
             allocation = self._allocate_model_config(member_spec.model_name) if self._allocate_model_config else None
-            await self.spawn_member(
-                member_name=member_spec.member_name,
-                display_name=member_spec.display_name,
-                agent_card=member_card,
-                desc=member_spec.desc,
-                prompt=member_spec.prompt,
-                status=MemberStatus.UNSTARTED,
-                execution_status=ExecutionStatus.IDLE,
-                mode=self.teammate_mode,
-                allocation=allocation,
-                role=member_spec.role_type,
+            # 不在循环内 raise：注册异常/失败都累积，其余成员继续注册，
+            # 汇总到结尾统一上抛。
+            await _record_registration(
+                f"predefined member {member_spec.member_name}",
+                self.spawn_member(
+                    member_name=member_spec.member_name,
+                    display_name=member_spec.display_name,
+                    agent_card=member_card,
+                    desc=member_spec.desc,
+                    prompt=member_spec.prompt,
+                    status=MemberStatus.UNSTARTED,
+                    execution_status=ExecutionStatus.IDLE,
+                    mode=self.teammate_mode,
+                    allocation=allocation,
+                    role=member_spec.role_type,
+                    skip_team_exists=True,
+                ),
             )
         if skipped_bridge_specs:
             team_logger.warning(
@@ -1552,11 +1762,15 @@ class TeamBackend:
         human_specs = [m for m in self.predefined_members if m.role_type == TeamRole.HUMAN_AGENT]
         if effective_enable_hitt:
             for human_spec in human_specs:
-                await self.spawn_human_agent(
-                    member_name=human_spec.member_name,
-                    display_name=human_spec.display_name,
-                    desc=human_spec.desc,
-                    prompt=human_spec.prompt,
+                await _record_registration(
+                    f"human agent {human_spec.member_name}",
+                    self.spawn_human_agent(
+                        member_name=human_spec.member_name,
+                        display_name=human_spec.display_name,
+                        desc=human_spec.desc,
+                        prompt=human_spec.prompt,
+                        skip_team_exists=True,
+                    ),
                 )
         elif human_specs:
             team_logger.warning(
@@ -1573,9 +1787,11 @@ class TeamBackend:
                 team_logger.error(f"on_team_built callback failed for team {team_name}: {e}")
 
         # Build succeeded — re-arm the circuit breaker (a recovered build
-        # proves the failure was transient).
+        # proves the failure was transient) and clear the unknown streak
+        # (the state is now determinate).
         self._consecutive_build_failures = 0
         self._last_build_error = None
+        self.reset_build_unknown()
 
         # Publish team created event
         session_id = get_session_id()
@@ -1595,15 +1811,314 @@ class TeamBackend:
         except Exception as e:
             team_logger.error(f"Failed to publish team created event for {team_name}: {e}")
 
+        # 尾段已完成（调度器装载/事件发布/熔断复位），此时再统一上抛：
+        # 团队行与可用的部分花名册都在，工具层按"半建成"收口，文案携带
+        # 逐成员失败原因；不能在此前 raise，否则收尾被跳过的状态冲突即
+        # 五轮检视指认的回归。
+        if registration_failures:
+            summary = "; ".join(registration_failures)
+            team_logger.error(
+                "[TeamBackend] Team %s created but %d member registration(s) failed: %s",
+                team_name,
+                len(registration_failures),
+                summary,
+            )
+            raise RuntimeError(f"Failed to register team members: {summary}")
+
         team_logger.info(f"Team {team_name} created successfully")
 
+    def _predefined_spawn_plan(self) -> list[TeamMemberSpec]:
+        """Predefined specs that must be registered under the current flags.
+
+        Mirrors the ``build_team`` registration filter: HUMAN_AGENT specs only
+        when HITT is engaged, BRIDGE_AGENT specs only when the bridge
+        capability is on. Shared with ``reconcile_predefined_members`` so a
+        recovery run cannot register a different roster than the original
+        build would have.
+        """
+        plan: list[TeamMemberSpec] = []
+        for spec in self.predefined_members:
+            if spec.role_type == TeamRole.HUMAN_AGENT:
+                if self._enable_hitt:
+                    plan.append(spec)
+                continue
+            if isinstance(spec, BridgeMemberSpec) and not self._enable_bridge:
+                continue
+            plan.append(spec)
+        return plan
+
+    async def _spawn_predefined_spec(self, spec: TeamMemberSpec) -> MemberOpResult:
+        """Register one predefined member (teammate / human) idempotently.
+
+        The caller is responsible for roster de-duplication; this method maps
+        a spec onto the same registration parameters ``build_team`` uses, so
+        late registration (reconcile) is indistinguishable from initial one.
+        """
+        if spec.role_type == TeamRole.HUMAN_AGENT:
+            return await self.spawn_human_agent(
+                member_name=spec.member_name,
+                display_name=spec.display_name,
+                desc=spec.desc,
+                prompt=spec.prompt,
+                skip_team_exists=True,
+            )
+        member_card = AgentCard(
+            id=f"{self.team_name}_{spec.member_name}",
+            name=spec.display_name,
+            description=spec.desc,
+        )
+        allocation = (
+            self._allocate_model_config(spec.model_name)
+            if self._allocate_model_config
+            else None
+        )
+        return await self.spawn_member(
+            member_name=spec.member_name,
+            display_name=spec.display_name,
+            agent_card=member_card,
+            desc=spec.desc,
+            prompt=spec.prompt,
+            status=MemberStatus.UNSTARTED,
+            execution_status=ExecutionStatus.IDLE,
+            mode=self.teammate_mode,
+            allocation=allocation,
+            role=spec.role_type,
+            # 与 build_team 的注册点同参：团队行已存在，逐成员探针是
+            # 纯冗余读池 checkout（补齐路径恰在 DB 受压时使用）。
+            skip_team_exists=True,
+        )
+
+    def expected_member_count(self) -> int:
+        """Size of the roster a completed ``build_team`` must have produced."""
+        plan = self._predefined_spawn_plan()
+        return len(plan) + (1 if self.leader_member_name else 0)
+
+    def _leader_registration(self) -> dict[str, Any]:
+        """Registration parameters for the leader's own member row.
+
+        Single source of truth for the initial ``build_team`` write and for
+        half-built reconciliation — "restored leader == originally intended
+        leader" is guaranteed by construction instead of by comment.
+        """
+        display_name = self.leader_display_name or self.leader_member_name
+        desc = self.leader_desc or ""
+        return {
+            "member_name": self.leader_member_name,
+            "display_name": display_name,
+            "agent_card": AgentCard(
+                id=f"{self.team_name}_{self.leader_member_name}",
+                name=display_name,
+                description=desc,
+            ),
+            "desc": desc,
+            "prompt": self._leader_prompt,
+            "status": MemberStatus.BUSY,
+            "execution_status": ExecutionStatus.RUNNING,
+            "mode": MemberMode.BUILD_MODE,
+            "allocation": self.leader_allocation,
+            "skip_team_exists": True,
+        }
+
+    async def _restore_leader_member(self) -> MemberOpResult:
+        """Register the leader's own row for a half-built team.
+
+        The leader runtime is already live (it is the caller); only its
+        persisted identity row is missing, so this reuses the exact
+        registration used by ``build_team``.
+        """
+        return await self.spawn_member(**self._leader_registration())
+
+    async def _leader_restore_blocker(self, team: Any | None) -> str | None:
+        """Refuse leader restore when the persisted team row disagrees.
+
+        ``team_info.leader_member_name`` is the team's durability record; a
+        mismatch (session rebind / rename / manual edit) means restoring the
+        caller would silently rewrite another leader's roster. ``team`` is the
+        row the caller already probed (the tool boundary read it to classify
+        the half-built state); direct callers may pass ``None`` to read it
+        here. Transient read failures do not block recovery — the caller only
+        reaches here after a positive team-row probe.
+        """
+        if team is None:
+            try:
+                team = await self.db.team.get_team(self.team_name)
+            except Exception as e:  # noqa: BLE001 - transient read, do not block
+                team_logger.warning(
+                    "[TeamBackend] reconcile_predefined_members: team row read "
+                    "failed before leader restore (%s); proceeding: %s",
+                    type(e).__name__,
+                    e,
+                )
+                return None
+        if team is None:
+            return "team row missing"
+        stored = str(getattr(team, "leader_member_name", "") or "").strip()
+        if stored and stored != self.leader_member_name:
+            return (
+                f"team row leader is {stored!r}, "
+                f"not {self.leader_member_name!r}"
+            )
+        return None
+
+    async def _reconcile_leader(
+            self,
+            report: MemberReconcileReport,
+            present: set[str],
+            team: Any | None,
+    ) -> int:
+        """Restore the leader row when absent; return its roster contribution."""
+        if not self.leader_member_name:
+            return 0
+        if self.leader_member_name in present:
+            return 1
+        blocker = await self._leader_restore_blocker(team)
+        if blocker is not None:
+            report.failed.append(
+                MemberRestoreFailure(
+                    self.leader_member_name,
+                    f"restore skipped — {blocker}",
+                )
+            )
+            return 0
+        try:
+            result = await self._restore_leader_member()
+        except Exception as e:  # noqa: BLE001 - collected in report
+            team_logger.warning(
+                "[TeamBackend] reconcile_predefined_members: leader restore "
+                "failed for team %s: %s",
+                self.team_name,
+                e,
+            )
+            report.failed.append(
+                MemberRestoreFailure(
+                    self.leader_member_name,
+                    f"{type(e).__name__}: {e}",
+                )
+            )
+            return 0
+        if not result.ok:
+            report.failed.append(
+                MemberRestoreFailure(self.leader_member_name, result.reason)
+            )
+            return 0
+        report.created.append(self.leader_member_name)
+        team_logger.info(
+            "[TeamBackend] reconcile_predefined_members: leader row restored "
+            "for team %s",
+            self.team_name,
+        )
+        return 1
+
+    async def reconcile_predefined_members(
+            self,
+            *,
+            team: Any | None = None,
+    ) -> MemberReconcileReport:
+        """Register predefined members missing from the persisted roster.
+
+        Recovery path for a ``build_team`` that persisted the team row but
+        failed mid-registration (e.g. a DB read watchdog trip): reads the
+        roster, first restores the leader's own row when it is missing (the
+        leader is the first member write after ``create_team``, so its failure
+        is the earliest half-built shape), then diffs the rest against
+        ``_predefined_spawn_plan`` and registers each missing member through
+        the same path ``build_team`` uses. Idempotent — re-running after a
+        partial success only fills the remaining gaps.
+
+        Args:
+            team: The ``team_info`` row the caller already probed to classify
+                the half-built state. Reusing it avoids a second read on the
+                recovery path; ``None`` makes this method read the row itself.
+
+        Never raises: roster-read and per-member failures are collected in the
+        report so the caller can decide whether the team is usable. Registration
+        failures are logged as warnings (the tool boundary surfaces the report
+        to the LLM).
+
+        Returns:
+            ``MemberReconcileReport`` with expected/present counts and the
+            per-member created/failed lists.
+        """
+        report = MemberReconcileReport()
+        plan = self._predefined_spawn_plan()
+        report.expected = len(plan) + (1 if self.leader_member_name else 0)
+        try:
+            rows = await self.db.member.get_team_members(self.team_name)
+        except Exception as e:  # noqa: BLE001 - recovery probe must not raise
+            team_logger.warning(
+                "[TeamBackend] reconcile_predefined_members: roster read failed "
+                "for team %s: %s",
+                self.team_name,
+                e,
+            )
+            report.failed.append(
+                MemberRestoreFailure(
+                    "roster",
+                    f"{type(e).__name__}: {e}",
+                )
+            )
+            return report
+
+        present = {row.member_name for row in rows}
+        # leader 行是 create_team 后的第一笔成员写，也是半建成的第一个失败点；
+        # 补齐它才算真正恢复团队（否则 expected 含 leader、present 永远差一）。
+        report.present += await self._reconcile_leader(report, present, team)
+        for spec in plan:
+            if spec.member_name in present:
+                report.present += 1
+                continue
+            try:
+                result = await self._spawn_predefined_spec(spec)
+            except Exception as e:  # noqa: BLE001 - one member must not abort the rest
+                team_logger.warning(
+                    "[TeamBackend] reconcile_predefined_members: spawn %s "
+                    "failed for team %s: %s",
+                    spec.member_name,
+                    self.team_name,
+                    e,
+                )
+                report.failed.append(
+                    MemberRestoreFailure(
+                        spec.member_name,
+                        f"{type(e).__name__}: {e}",
+                    )
+                )
+                continue
+            if result.ok:
+                report.created.append(spec.member_name)
+                report.present += 1
+            else:
+                report.failed.append(
+                    MemberRestoreFailure(spec.member_name, result.reason)
+                )
+
+        if report.created:
+            team_logger.info(
+                "[TeamBackend] reconcile_predefined_members: registered %d "
+                "missing member(s) for team %s: %s",
+                len(report.created),
+                self.team_name,
+                ", ".join(report.created),
+            )
+        if report.failed:
+            team_logger.warning(
+                "[TeamBackend] reconcile_predefined_members: team %s still "
+                "incomplete (expected=%d present=%d): %s",
+                self.team_name,
+                report.expected,
+                report.present,
+                report.failure_summary(),
+            )
+        return report
+
     async def spawn_human_agent(
-        self,
-        *,
-        member_name: str,
-        display_name: Optional[str] = None,
-        desc: Optional[str] = None,
-        prompt: Optional[str] = None,
+            self,
+            *,
+            member_name: str,
+            display_name: Optional[str] = None,
+            desc: Optional[str] = None,
+            prompt: Optional[str] = None,
+            skip_team_exists: bool = False,
     ) -> MemberOpResult:
         """Register a human-agent member as an UNSTARTED team member.
 
@@ -1629,6 +2144,12 @@ class TeamBackend:
             desc: Optional member description; falls back to the
                 framework default.
             prompt: Optional startup hint forwarded to the avatar.
+            skip_team_exists: Forwarded to ``spawn_member``. Set only by
+                ``build_team`` (the team row was created moments earlier
+                in the same call stack) to skip the redundant
+                ``team_exists`` read-pool checkout; the FK on
+                ``team_member.team_name`` still rejects inserts for a
+                missing team.
 
         Returns:
             ``MemberOpResult``. Returns failure when HITT is disabled
@@ -1658,6 +2179,7 @@ class TeamBackend:
             execution_status=ExecutionStatus.IDLE,
             mode=MemberMode.BUILD_MODE,
             role=TeamRole.HUMAN_AGENT,
+            skip_team_exists=skip_team_exists,
         )
         if not result.ok:
             team_logger.warning(
@@ -1725,9 +2247,9 @@ class TeamBackend:
         return await member_dao.get_member_status(self.team_name, member_name)
 
     async def register_human_agent_inbound(
-        self,
-        member_name: str,
-        callback: Optional[Any],
+            self,
+            member_name: str,
+            callback: Optional[Any],
     ) -> None:
         """Register / clear a team→user notification callback for a human agent.
 
@@ -1844,9 +2366,9 @@ class TeamBackend:
         return self._bridge_member_specs.get(member_name)
 
     def set_bridge_adapter(
-        self,
-        member_name: str,
-        adapter: Optional[BridgeProtocolAdapter],
+            self,
+            member_name: str,
+            adapter: Optional[BridgeProtocolAdapter],
     ) -> None:
         """Register / clear the protocol adapter for a bridge member.
 
@@ -1871,16 +2393,16 @@ class TeamBackend:
         return self._bridge_adapters.get(member_name)
 
     async def spawn_bridge_agent(
-        self,
-        *,
-        member_name: str,
-        display_name: str,
-        desc: str = "",
-        prompt: str,
-        model_name: Optional[str] = None,
-        mailbox_inject_mode: BridgeMailboxInjectMode = BridgeMailboxInjectMode.PASSTHROUGH,
-        protocol: str = "",
-        adapter_config: Optional[dict[str, Any]] = None,
+            self,
+            *,
+            member_name: str,
+            display_name: str,
+            desc: str = "",
+            prompt: str,
+            model_name: Optional[str] = None,
+            mailbox_inject_mode: BridgeMailboxInjectMode = BridgeMailboxInjectMode.PASSTHROUGH,
+            protocol: str = "",
+            adapter_config: Optional[dict[str, Any]] = None,
     ) -> MemberOpResult:
         """Register a bridge-agent member dynamically.
 
@@ -2003,14 +2525,14 @@ class TeamBackend:
         return frozenset(self._external_cli_configs)
 
     async def spawn_external_cli_agent(
-        self,
-        *,
-        member_name: str,
-        display_name: str,
-        cli_agent: str,
-        desc: str = "",
-        prompt: str,
-        model_name: Optional[str] = None,
+            self,
+            *,
+            member_name: str,
+            display_name: str,
+            cli_agent: str,
+            desc: str = "",
+            prompt: str,
+            model_name: Optional[str] = None,
     ) -> MemberOpResult:
         """Register an external-CLI teammate dynamically.
 

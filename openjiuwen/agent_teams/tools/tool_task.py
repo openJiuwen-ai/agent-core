@@ -3,6 +3,7 @@
 
 """Task management tools: create, view, update, submit, claim, and complete."""
 
+import json
 from typing import Any
 
 from openjiuwen.agent_teams.schema.status import TaskStatus
@@ -41,9 +42,9 @@ def _base_task_node_properties(t: Translator) -> dict[str, Any]:
 
 
 def _task_node_schema(
-    properties: dict[str, Any],
-    *,
-    extra_required: list[str] | None = None,
+        properties: dict[str, Any],
+        *,
+        extra_required: list[str] | None = None,
 ) -> dict:
     """Build a per-task JSON schema from mode-specific properties.
 
@@ -87,10 +88,10 @@ def _scheduled_task_node_schema(t: Translator) -> dict:
 
 
 async def _validate_assignees(
-    agent_team: TeamBackend,
-    tasks: list[dict],
-    *,
-    required: bool,
+        agent_team: TeamBackend,
+        tasks: list[dict],
+        *,
+        required: bool,
 ) -> str | None:
     """Reject assignees that are missing, unknown, or point to the leader."""
     leader_member_name = await agent_team.resolve_leader_member_name()
@@ -148,20 +149,79 @@ def _validate_task_batch(tasks: list[dict]) -> str | None:
     return None
 
 
+def _normalize_reviewer_arg(raw: Any) -> tuple[list[str] | None, str | None]:
+    """Normalize a ``reviewer`` argument into a list of reviewer role labels.
+
+    Accepts ``None`` (field omitted), a list of names and — for older model
+    output — a JSON array string (``"[]"`` / ``'["qa"]'``). A bare string must
+    never be iterated directly: ``"[]"`` would become the two "names" ``[``
+    and ``]``, activating a review gate no member can ever clear.
+
+    Reviewer entries are **role labels, not member-name tokens**: the shipped
+    prompts/docs ask for values like ``"security review"`` / ``"安全性审查"``
+    and the scheduler spawns a temporary harness per name, so whitespace and
+    non-ASCII labels are valid. Only blank entries are dropped. Whether a
+    label resolves to an executable verifier is enforced by the dispatch
+    mode's write path (autonomous members only; scheduled spawns a temp
+    harness for any label).
+
+    Returns:
+        ``(names, error)``. ``names`` is ``None`` only when the field was
+        omitted (leave reviewers unchanged); an empty list means "clear the
+        gate". ``error`` is set when the raw value cannot be normalized.
+    """
+    if raw is None:
+        return None, None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return [], None
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return None, (
+                "'reviewer' must be an array of role labels "
+                f"(got string {raw!r}); omit it to leave reviewers unchanged"
+            )
+        raw = parsed
+    if not isinstance(raw, (list, tuple)):
+        return None, (
+            f"'reviewer' must be an array of role labels (got {type(raw).__name__})"
+        )
+    names: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            return None, f"'reviewer' entries must be role-label strings; got {item!r}"
+        name = item.strip()
+        if not name:
+            continue
+        names.append(name)
+    return list(dict.fromkeys(names)), None
+
+
 def _clean_reviewers(spec: dict) -> list[str]:
-    """Extract a spec's reviewer list, trimmed and de-blanked."""
-    return [str(r).strip() for r in (spec.get("reviewer") or ()) if str(r).strip()]
+    """Extract a spec's normalized reviewer list (invalid input → empty).
+
+    The error text for invalid input is produced by ``_validate_reviewers``;
+    this helper stays total so the round-ceiling pre-check cannot raise.
+    """
+    names, _error = _normalize_reviewer_arg(spec.get("reviewer"))
+    return names or []
 
 
 async def _validate_reviewers(agent_team: TeamBackend, tasks: list[dict]) -> str | None:
-    """Reject a batch whose reviewer equals the task's own author.
+    """Reject malformed reviewer arguments and self-review.
 
     Reviewers no longer must be pre-existing team members — the scheduler
-    spawns a temporary harness for any reviewer name not found in the roster.
-    Only the self-review guard remains.
+    spawns a temporary harness for any reviewer name not found in the roster,
+    and reviewer entries are role labels (spaces/CJK allowed) rather than
+    member-name routing tokens. Only the argument *shape* (array / JSON array
+    string) and the self-review guard are enforced here.
     """
     for spec in tasks:
-        reviewers = _clean_reviewers(spec)
+        reviewers, error = _normalize_reviewer_arg(spec.get("reviewer"))
+        if error:
+            return f"Task {_spec_label(spec)!r}: {error}"
         if not reviewers:
             continue
         assignee = (spec.get("assignee") or "").strip()
@@ -213,6 +273,27 @@ class TaskCreateTool(TeamTool):
         if not tasks:
             return ToolOutput(success=False, error="'tasks' is required")
 
+        # This variant has no verify-gate fields in its card. Reject them
+        # explicitly instead of silently dropping the argument: the leader
+        # would otherwise believe a review gate was set when the task will
+        # complete directly. The gated entry point is update_task.
+        unsupported = [
+            _spec_label(spec)
+            for spec in tasks
+            if "reviewer" in spec or "max_review_rounds" in spec
+        ]
+        if unsupported:
+            return ToolOutput(
+                success=False,
+                error=(
+                        "create_task in autonomous dispatch does not accept "
+                        "'reviewer'/'max_review_rounds' (task(s): "
+                        + ", ".join(unsupported)
+                        + "). Create the task, then assign reviewers with "
+                          "update_task(reviewer=[...])."
+                ),
+            )
+
         error = _validate_task_batch(tasks)
         if error:
             return ToolOutput(success=False, error=error)
@@ -239,7 +320,30 @@ class TaskCreateTool(TeamTool):
         if not result.ok:
             return ToolOutput(success=False, error=result.reason)
 
-        await self._auto_start_members([task.assignee for task in result.tasks])
+        # 依赖门：只拉起本批可执行（非 BLOCKED）任务的 assignee。
+        # BLOCKED 任务的 assignee 保持 UNSTARTED——否则成员被提前拉起，首巡
+        # 看板把自己的 blocked 任务当可执行活，claim 必败、产出后 complete
+        # 再撞非法迁移。依赖解除后任务转 PENDING(assignee)，由 leader 的
+        # stale-pending 自催「已指派未启动」扫描面拉起。
+        startable_assignees = [
+            task.assignee
+            for task in result.tasks
+            if task.status != TaskStatus.BLOCKED.value
+        ]
+        # 只记录「本次确实没拉起」的 blocked assignee：同一成员若同时拥有
+        # 可执行任务，它已随可执行任务被拉起，日志不得再报 Skipped。
+        startable_names = {name for name in startable_assignees if name}
+        blocked_names = {
+            task.assignee
+            for task in result.tasks
+            if task.assignee and task.status == TaskStatus.BLOCKED.value
+        }
+        skipped_blocked = sorted(blocked_names - startable_names)
+        if skipped_blocked:
+            team_logger.info(
+                f"Skipped blocked-task assignees (start on UNBLOCKED): {skipped_blocked}"
+            )
+        await self._auto_start_members(startable_assignees)
 
         briefs = [{**task.brief(), "assignee": task.assignee} for task in result.tasks]
         if len(briefs) == 1:
@@ -267,6 +371,12 @@ class TaskCreateTool(TeamTool):
         spawn failure is logged and the remaining assignees still start —
         a tool failure here would invite the model to create the tasks a
         second time.
+
+        ``BLOCKED`` tasks are excluded by the caller (their assignee is not
+        in ``assignees``): a blocked task has unmet dependencies, so waking
+        its owner here would only produce a claim that must fail. Those
+        members start later, once a dependency completes and the leader's
+        stale-pending sweep pulls them up.
         """
         started: list[str] = []
         for assignee in dict.fromkeys(a for a in assignees if a):
@@ -351,7 +461,14 @@ class ScheduledTaskCreateTool(TeamTool):
                 continue
             if not isinstance(rounds, int) or isinstance(rounds, bool) or rounds < 1:
                 return f"Task {_spec_label(spec)!r}: 'max_review_rounds' must be an integer >= 1"
-            if not _clean_reviewers(spec):
+            reviewers, reviewer_error = _normalize_reviewer_arg(
+                spec.get("reviewer")
+            )
+            if reviewer_error:
+                # 参数形态错误由 _validate_reviewers 报精确原因；这里不能
+                # 当成"没设 reviewer"误报轮次上限错误。
+                continue
+            if not reviewers:
                 return (
                     f"Task {_spec_label(spec)!r}: 'max_review_rounds' only applies to reviewed "
                     f"tasks — set 'reviewer' as well, or drop the round ceiling"
@@ -603,6 +720,14 @@ class UpdateTaskTool(TeamTool):
         content = inputs.get("content")
         assignee = inputs.get("assignee")
         reviewer = inputs.get("reviewer")
+        # Normalize/validate once, up front: a bare string is never iterated
+        # (``"[]"`` used to become reviewers ``['[', ']']`` and strand the
+        # task in ``in_review``).
+        reviewer_names: list[str] | None = None
+        if reviewer is not None:
+            reviewer_names, reviewer_error = _normalize_reviewer_arg(reviewer)
+            if reviewer_error:
+                return ToolOutput(success=False, error=reviewer_error)
         max_review_rounds = inputs.get("max_review_rounds")
         add_blocked_by = inputs.get("add_blocked_by")
 
@@ -713,10 +838,10 @@ class UpdateTaskTool(TeamTool):
             await self._autostart_assignee(assignee)
 
         # Set / clear verify-gate reviewers. A leader may (re)assign reviewers
-        # at any status; an empty list clears the gate. Reviewers must be real
-        # members and none may be the task's author (no self-verification).
-        if reviewer is not None:
-            reviewer_names = [str(r).strip() for r in reviewer if str(r).strip()]
+        # at any status; an empty list clears the gate. The manager enforces
+        # mode-aware executability (autonomous: current member, not the leader)
+        # and the no-self-review rule.
+        if reviewer_names is not None:
             current_assignee = (assignee or task.assignee or "").strip()
             for name in reviewer_names:
                 if current_assignee and name == current_assignee:
@@ -724,6 +849,22 @@ class UpdateTaskTool(TeamTool):
                         success=False,
                         error=f"Reviewer '{name}' cannot review their own task (they are the assignee)",
                     )
+            # A lazily-spawned reviewer has no coordination kernel yet, so the
+            # submit event would have no subscriber. Start it before the
+            # manager (re)publishes the event on an IN_REVIEW task; a no-op for
+            # members already running and for non-members (validated next).
+            if self.agent_team.dispatch_mode == "autonomous":
+                for name in reviewer_names:
+                    try:
+                        await self.agent_team.autostart_member(name)
+                    except Exception as exc:
+                        team_logger.error(
+                            "[UpdateTaskTool] reviewer auto-start failed: "
+                            "reviewer=%s error=%s",
+                            name,
+                            exc,
+                            exc_info=True,
+                        )
             reviewer_result = await self.task_manager.set_reviewer(task_id, reviewer_names)
             if not reviewer_result.ok:
                 return ToolOutput(success=False, error=reviewer_result.reason)
@@ -737,7 +878,7 @@ class UpdateTaskTool(TeamTool):
             if not isinstance(max_review_rounds, int) or isinstance(max_review_rounds, bool) or max_review_rounds < 1:
                 return ToolOutput(success=False, error="'max_review_rounds' must be an integer >= 1")
             effective_reviewers = (
-                [str(r).strip() for r in reviewer if str(r).strip()] if reviewer is not None else task.reviewers()
+                reviewer_names if reviewer_names is not None else task.reviewers()
             )
             if not effective_reviewers:
                 return ToolOutput(
@@ -783,11 +924,12 @@ class UpdateTaskTool(TeamTool):
         Assignment only writes the board — it never launched anybody.
         A leader that assigns without a send_message leaves the task
         with an owner whose agent was never started: the assignment
-        event has no subscriber, the member-side stale self-check needs
-        a running kernel, and the leader-side stale-pending sweep only
-        scans unassigned tasks, so nothing ever notices. Starting the
-        member here is the assignment-path counterpart of create_task's
-        roster-wide autostart.
+        event has no subscriber and the member-side stale self-check
+        needs a running kernel. The leader-side stale-pending sweep does
+        cover that state as its "assigned-but-never-started" slice, but
+        only as a delayed prompt — starting the member here is what turns
+        the reminder into action at assignment time (the assignment-path
+        counterpart of create_task's assignee autostart).
 
         Best-effort: the assignment is already committed, so a spawn
         failure is logged and left to the stale-claim sweep rather than
@@ -817,12 +959,12 @@ class SubmitPlanTool(TeamTool):
     """Submit an execution plan for a plan-mode task."""
 
     def __init__(
-        self,
-        task_manager: TeamTaskManager,
-        t: Translator,
-        *,
-        name: str = "submit_plan",
-        tool_id: str = "team.submit_plan",
+            self,
+            task_manager: TeamTaskManager,
+            t: Translator,
+            *,
+            name: str = "submit_plan",
+            tool_id: str = "team.submit_plan",
     ):
         super().__init__(
             ToolCard(

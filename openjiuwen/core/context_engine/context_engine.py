@@ -2,7 +2,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 from typing import Any, Awaitable, Callable, List, Dict, Optional, Tuple
-import asyncio
 import functools
 
 from pydantic import BaseModel
@@ -44,14 +43,27 @@ class ContextEngine:
                  config: ContextEngineConfig = None,
                  workspace=None,
                  sys_operation=None,
+                 history_flush: Callable[[], Awaitable[bool]] = None,
                  ):
         self._config = config or ContextEngineConfig()
         self._workspace = workspace
         self._sys_operation = sys_operation
+        self._history_flush = history_flush
         self._context_pool: Dict[str, ModelContext] = dict()
         self._window_mutators: List[
             Callable[[ModelContext, ContextWindow], Awaitable[ContextWindow]]
         ] = []
+
+    def get_history_flush(self) -> Callable[[], Awaitable[bool]] | None:
+        """Return the history durability callback shared by this engine."""
+        return self._history_flush
+
+    def set_history_flush(self, history_flush: Callable[[], Awaitable[bool]] = None) -> None:
+        """Set the history durability callback for existing and future contexts."""
+        self._history_flush = history_flush
+        for context in self._context_pool.values():
+            if isinstance(context, SessionModelContext):
+                context.set_history_flush(history_flush)
 
     def register_window_mutator(
             self,
@@ -130,6 +142,8 @@ class ContextEngine:
             processors=processor_instances,
             token_counter=token_counter,
             session_ref=session,
+            history_flush=self._history_flush,
+            context_engine=self,
             workspace=self._workspace,
             sys_operation=self._sys_operation,
             window_mutators=self._window_mutators,

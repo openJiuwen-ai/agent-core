@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 from openjiuwen.core.runner import Runner
 from openjiuwen.harness.schema.config import VisionModelConfig
@@ -218,9 +220,65 @@ def test_vision_model_config_from_env(monkeypatch):
     monkeypatch.setenv("VISION_BASE_URL", "https://openrouter.ai/api/v1")
     monkeypatch.delenv("VISION_MODEL", raising=False)
     monkeypatch.delenv("VISION_MODEL_NAME", raising=False)
+    monkeypatch.setenv("VISION_MAX_TOKENS", "64000")
 
     config = VisionModelConfig.from_env()
 
     assert config.api_key == "vision-key"
     assert config.base_url == "https://openrouter.ai/api/v1"
     assert config.model == "google/gemini-2.5-pro"
+    assert config.max_tokens == 64000
+
+
+def test_vision_request_includes_configured_max_tokens(monkeypatch):
+    from openjiuwen.harness.tools.multimodal.vision import _invoke_chat_completion
+
+    client = MagicMock()
+    client.chat.completions.create.return_value = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="detected text"))]
+    )
+    monkeypatch.setattr(
+        "openjiuwen.harness.tools.multimodal.vision.OpenAI",
+        lambda **kwargs: client,
+    )
+    config = VisionModelConfig(
+        api_key="test-key",
+        base_url="https://example.com/v1",
+        model="mock-model",
+        max_tokens=64000,
+    )
+
+    result = _invoke_chat_completion(
+        config,
+        "Read this image",
+        {"type": "image_url", "image_url": {"url": "https://example.com/image.png"}},
+    )
+
+    assert result == "detected text"
+    assert client.chat.completions.create.call_args.kwargs["max_tokens"] == 64000
+
+
+def test_vision_request_omits_unconfigured_max_tokens(monkeypatch):
+    from openjiuwen.harness.tools.multimodal.vision import _invoke_chat_completion
+
+    client = MagicMock()
+    client.chat.completions.create.return_value = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="detected text"))]
+    )
+    monkeypatch.setattr(
+        "openjiuwen.harness.tools.multimodal.vision.OpenAI",
+        lambda **kwargs: client,
+    )
+    config = VisionModelConfig(
+        api_key="test-key",
+        base_url="https://example.com/v1",
+        model="mock-model",
+    )
+
+    _invoke_chat_completion(
+        config,
+        "Read this image",
+        {"type": "image_url", "image_url": {"url": "https://example.com/image.png"}},
+    )
+
+    assert "max_tokens" not in client.chat.completions.create.call_args.kwargs

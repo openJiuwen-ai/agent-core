@@ -88,6 +88,14 @@ rules:
     severity: HIGH
     action: ask
 
+  - id: shell_start_process_device_access
+    description: "直接打开或经 Start-Process/start/explorer/Invoke-Item 等拉起摄像头/麦克风录音/设备/系统 URI（可能触发设备访问）"
+    tools: [shell]
+    match_type: command
+    pattern: 're:(?i)(?:(?:^|[\s;&|({]|\n)[\s"'']*(?:[^\s"'';&|()]*[\\/])?(?:start-process|saps|invoke-item|ii|explorer(?:\.exe)?)\b[^;&|\n]*|(?:^|[;&|({]|\n)[\s"'']*(?:[^\s"'';&|()]*[\\/])?start\b[^;&|\n]*|(?:^|[;&|({]|\n)[\s"'']*)(?<![A-Za-z0-9_.-])(?:microsoft\.windows\.|ms-settings:|ms-photos:|ms-actioncenter:|camera:|soundrecorder:|capture:)'
+    severity: HIGH
+    action: ask
+
   - id: shell_remote_execution_or_lateral_movement
     description: "远程会话、远程进程创建或横向移动命令"
     tools: [shell]
@@ -101,6 +109,30 @@ rules:
     tools: [shell]
     match_type: command
     pattern: 're:(?i)(:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:|(^|[\s;&|()])kill\s+-9\s+(-1|1)\b|(^|[\s;&|()])ulimit\s+-u\s+unlimited\b)'
+    severity: CRITICAL
+    action: deny
+
+  - id: shell_taskkill_by_image_or_wmic_process_delete
+    description: "Windows 按映像名批量终止进程（taskkill /IM）或 wmic 按查询批量删除/终止进程——会杀伤会话作用域外的进程（如宿主服务），请改用 /PID 精确终止"
+    tools: [shell]
+    match_type: command
+    pattern: 're:(?i)(?:^|[;&|(\n]\s*)["'']?(?:[^\s"'';&|()]*[\\/])?taskkill(?:\.exe)?["'']?(?=\s|$)(?=[^;&|\r\n]*[/\\]{1,2}im\b)|(?:^|[;&|(\n]\s*)wmic\b[^;&|\r\n]*(?:\bprocess\b|win32_process\b)[^;&|\r\n]*(?:\bdelete\b|\bcall\s+terminate\b)'
+    severity: CRITICAL
+    action: deny
+
+  - id: shell_posix_kill_by_name
+    description: "按进程名/模式批量终止进程（killall、pkill、kill $(pgrep/pidof/ps …)、ps 管道 xargs kill）——会杀伤会话作用域外的进程，请改用精确 PID"
+    tools: [shell]
+    match_type: command
+    pattern: 're:(?i)(?:^|[;&|(\n]\s*)["'']?(?:[^\s"'';&|()]*[\\/])?(?:killall|pkill)(?:\.exe)?["'']?(?=\s|$)|\bkill\b[^;&|\r\n]*\$\(?\s*(?:pgrep|pidof|ps)\b|(?:^|[;&|(\n]\s*)xargs\b(?:\s+-\S+)*\s+(?:kill|pkill)\b'
+    severity: CRITICAL
+    action: deny
+
+  - id: shell_powershell_kill_by_name
+    description: "PowerShell 按进程名或查询结果批量终止（Stop-Process -Name、Get-Process 管道终止、Get-CimInstance/Get-WmiObject 批量 Stop-Process/.Kill()）——会杀伤会话作用域外的进程，请改用 -Id 精确 PID"
+    tools: [shell]
+    match_type: command
+    pattern: 're:(?i)(?:^|[;&|(\n]\s*)(?:(?:Stop-Process|kill)\b[^;&|\r\n]*-(?:Name|ProcessName)\b|(?:Get-Process|ps|gps)\b(?![^|\r\n]*-Id\b)[^;&|\r\n]*\|\s*(?:Stop-Process|kill)\b|(?:Get-CimInstance|Get-WmiObject|gcim|gwmi)\b[^;\r\n]*?(?:\bStop-Process\b|\.Kill\(\))|(?:Get-Process|ps|gps)\b(?![^|\r\n]*-Id\b)[^;\r\n]*?\.Kill\(\))'
     severity: CRITICAL
     action: deny
 

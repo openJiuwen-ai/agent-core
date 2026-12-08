@@ -112,9 +112,9 @@ def _invoke_chat_completion(
         )
 
     client = OpenAI(api_key=config.api_key, base_url=config.base_url)
-    response = client.chat.completions.create(
-        model=config.model,
-        messages=[
+    request_params: Dict[str, Any] = {
+        "model": config.model,
+        "messages": [
             {
                 "role": "user",
                 "content": [
@@ -123,7 +123,10 @@ def _invoke_chat_completion(
                 ],
             }
         ],
-    )
+    }
+    if config.max_tokens is not None and config.max_tokens > 0:
+        request_params["max_tokens"] = config.max_tokens
+    response = client.chat.completions.create(**request_params)
     response_text = _extract_response_text(response)
     if not response_text:
         raise ValueError("Vision model returned empty content.")

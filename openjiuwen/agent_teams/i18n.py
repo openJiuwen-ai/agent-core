@@ -32,7 +32,6 @@ Language = Literal["cn", "en"]
 _DEFAULT_LANGUAGE: Language = "cn"
 _current_language: Language = _DEFAULT_LANGUAGE
 
-
 STRINGS: dict[str, dict[str, str]] = {
     "cn": {
         # timefmt.py — relative-time buckets ({value} is the bucket count)
@@ -86,6 +85,17 @@ STRINGS: dict[str, dict[str, str]] = {
             "但我已连续空闲 {minutes} 分钟未推进（多次自我催促无效）。"
             "请评估是否需要问询、改派或更换成员。"
         ),
+        # budget wrap-up trigger: delivered as a team event
+        "dispatcher.budget_wrap_up": (
+            "[预算收尾] 本轮迭代预算已经用完，所有成员都已停下。"
+            "任务板现状：待办 {pending} 个，被前置任务卡住 {blocked} 个，"
+            "已完成 {completed} 个。可重派的无主待办任务（含刚退回的）："
+            "{tasks}。仍未完成且仍指派给成员的任务：{assigned}。"
+            "请直接输出最终交付总结：已经做完了什么、哪些没做完"
+            "（包括仍指派给成员的任务）、下一轮怎么接着做。"
+            "不要重新开工，也不要再派活。"
+        ),
+        "dispatcher.budget_wrap_up_none": "无",
         # agent/dispatcher.py — task assignment notification
         "dispatcher.task_assigned_to_self": (
             "[任务指派] 任务 [{task_id}] 已指派给你，请通过 view_task 工具查看任务详情并执行。"
@@ -382,6 +392,18 @@ STRINGS: dict[str, dict[str, str]] = {
             "idle for {minutes} minute(s) without progressing it (repeated self-nudges did not "
             "help). Please consider checking in, reassigning, or replacing the assignee."
         ),
+        # budget wrap-up trigger: delivered as a team event
+        "dispatcher.budget_wrap_up": (
+            "[Budget wrap-up] The iteration budget is used up and all members "
+            "have stopped. Task board: {pending} to do, {blocked} blocked by "
+            "prerequisites, {completed} done. Unassigned to-do tasks ready for "
+            "reassignment (including just-returned ones): {tasks}. Unfinished "
+            "tasks still assigned to members: {assigned}. Produce the final "
+            "delivery summary now: what is done, what is not (including tasks "
+            "still assigned to members), and how the next round should "
+            "continue. Do not restart work or dispatch new tasks."
+        ),
+        "dispatcher.budget_wrap_up_none": "none",
         # agent/dispatcher.py — task assignment notification
         "dispatcher.task_assigned_to_self": (
             "[Task Assigned] Task [{task_id}] has been assigned to you. "

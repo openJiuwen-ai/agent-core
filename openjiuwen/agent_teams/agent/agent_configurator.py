@@ -144,7 +144,13 @@ class AgentConfigurator:
 
     @property
     def infra(self) -> TeamInfra:
-        """Return the per-process infrastructure container."""
+        """Return this agent's infrastructure container.
+
+        One ``TeamInfra`` per ``AgentConfigurator`` (and therefore per
+        ``TeamAgent`` instance): it is process-local, but **never shared
+        between agents** — the leader and each teammate own their own, so
+        e.g. ``tiny_agents`` caches are per-agent, not process-global.
+        """
         return self._infra
 
     @property
@@ -488,6 +494,7 @@ class AgentConfigurator:
                 "tools": list(agent_spec.tools or []),
                 "enable_skill_discovery": True,
                 "enable_task_loop": True,
+                "task_loop_iteration_budget": agent_spec.task_loop_iteration_budget,
                 "enable_read_image_multimodal": enable_read_image_multimodal,
             }
         )
@@ -881,6 +888,11 @@ class AgentConfigurator:
             model_config_allocator=self.model_allocator.allocate if self.model_allocator else None,
             leader_allocation=self.leader_allocation if is_leader else None,
             leader_prompt=ctx.prompt if is_leader else "",
+            # Leader identity from the runtime context, available before any
+            # build_team call — leader reconciliation must not depend on a
+            # prior build attempt having populated these.
+            leader_display_name=(ctx.display_name or "") if is_leader else "",
+            leader_desc=(ctx.desc or "") if is_leader else "",
             enable_hitt=spec.enable_hitt,
             enable_bridge=spec.enable_bridge,
             dispatch_mode=spec.dispatch_mode,

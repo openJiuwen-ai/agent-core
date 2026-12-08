@@ -170,8 +170,8 @@ async def test_create_task_variant_classes_and_schema(db):
 
     # Parameter descriptions are shared: same locale key, same string.
     assert (
-        node(autonomous)["properties"]["title"]["description"]
-        == node(scheduled)["properties"]["title"]["description"]
+            node(autonomous)["properties"]["title"]["description"]
+            == node(scheduled)["properties"]["title"]["description"]
     )
 
 
@@ -199,8 +199,8 @@ async def test_send_message_variant_narrows_to_enum(db):
 
     # content/summary descriptions are reused verbatim from send_message.*
     assert (
-        member_send.card.input_params["properties"]["content"]["description"]
-        == leader_send.card.input_params["properties"]["content"]["description"]
+            member_send.card.input_params["properties"]["content"]["description"]
+            == leader_send.card.input_params["properties"]["content"]["description"]
     )
 
 
@@ -655,6 +655,169 @@ async def test_create_task_allows_role_based_reviewer(db):
         {"tasks": [{"task_id": "r1", "title": "t", "content": "c", "assignee": DEV_1, "reviewer": ["ghost"]}]}
     )
     assert result.success
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_update_task_string_empty_reviewer_clears_gate(db):
+    """reviewer="[]"（字符串）归一为空数组清空验收，不得逐字符成 ['[', ']']（PM-93）。
+
+    事故形态：leader 传字符串 "[]"，旧实现 list(str) 得到 ['[', ']'] 两个
+    非法审核人，T5 永远停在 in_review，settle 永不为 True，主对话 40 分钟
+    「正在思考」。
+    """
+    from openjiuwen.agent_teams.schema.task import TaskGraphSpec
+
+    backend = _backend(db, LEADER_NAME, True, dispatch_mode="scheduled")
+    await backend.task_manager.add_graph(
+        [TaskGraphSpec(title="t", content="c", task_id="r1", assignee=DEV_1, reviewer=(DEV_2,))]
+    )
+    tools = create_team_tools(role="leader", agent_team=backend, dispatch_mode="scheduled")
+    update_task = _by_name(tools, "update_task")
+
+    result = await update_task.invoke({"task_id": "r1", "reviewer": "[]"})
+
+    assert result.success, result.error
+    task = await backend.task_manager.get("r1")
+    assert task.reviewers() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_update_task_json_string_reviewer_is_parsed(db):
+    """兼容旧模型输出：JSON 数组字符串按数组解析，而不是逐字符拆分。"""
+    from openjiuwen.agent_teams.schema.task import TaskGraphSpec
+
+    backend = _backend(db, LEADER_NAME, True, dispatch_mode="scheduled")
+    await backend.task_manager.add_graph(
+        [TaskGraphSpec(title="t", content="c", task_id="r1", assignee=DEV_1)]
+    )
+    tools = create_team_tools(role="leader", agent_team=backend, dispatch_mode="scheduled")
+    update_task = _by_name(tools, "update_task")
+
+    result = await update_task.invoke({"task_id": "r1", "reviewer": f'["{DEV_2}"]'})
+
+    assert result.success, result.error
+    task = await backend.task_manager.get("r1")
+    assert task.reviewers() == [DEV_2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_update_task_rejects_malformed_reviewer(db):
+    """非 JSON 字符串（参数形态错误）拒绝且不写库——不能产生无人能清的验收门。"""
+    from openjiuwen.agent_teams.schema.task import TaskGraphSpec
+
+    backend = _backend(db, LEADER_NAME, True, dispatch_mode="scheduled")
+    await backend.task_manager.add_graph(
+        [TaskGraphSpec(title="t", content="c", task_id="r1", assignee=DEV_1, reviewer=(DEV_2,))]
+    )
+    tools = create_team_tools(role="leader", agent_team=backend, dispatch_mode="scheduled")
+    update_task = _by_name(tools, "update_task")
+
+    not_json = await update_task.invoke({"task_id": "r1", "reviewer": f"[{DEV_2}]"})
+    assert not not_json.success
+    assert "array of role labels" in not_json.error
+
+    task = await backend.task_manager.get("r1")
+    assert task.reviewers() == [DEV_2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_autonomous_create_task_rejects_review_fields(db):
+    """自主模式 create_task 没有验收字段：显式拒绝，不静默丢弃 reviewer。"""
+    backend = _backend(db, LEADER_NAME, True)
+    create_task = _by_name(
+        create_team_tools(role="leader", agent_team=backend), "create_task"
+    )
+
+    result = await create_task.invoke(
+        {"tasks": [{"title": "t", "content": "c", "reviewer": [DEV_2]}]}
+    )
+
+    assert not result.success
+    assert "update_task(reviewer=" in result.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_update_task_rejects_unusable_reviewers_in_autonomous(db):
+    """自认领模式没有调度器造临时验证者，reviewer 必须是当前成员且不是 leader。
+
+    非成员名（如模型产出的 "["）或 leader 都无法调用 verify_task：任务会
+    永挂 in_review。写入口直接拒绝，不落库。
+    """
+    from openjiuwen.agent_teams.schema.task import TaskGraphSpec
+
+    backend = _backend(db, LEADER_NAME, True)
+    await backend.task_manager.add_graph(
+        [TaskGraphSpec(title="t", content="c", task_id="r1", assignee=DEV_1)]
+    )
+    update_task = _by_name(
+        create_team_tools(role="leader", agent_team=backend), "update_task"
+    )
+
+    ghost = await update_task.invoke({"task_id": "r1", "reviewer": ["["]})
+    assert not ghost.success
+    assert "current team members" in ghost.error
+
+    leader = await update_task.invoke({"task_id": "r1", "reviewer": [LEADER_NAME]})
+    assert not leader.success
+    assert "cannot be the leader" in leader.error
+
+    assert (await backend.task_manager.get("r1")).reviewers() == []
+
+    ok = await update_task.invoke({"task_id": "r1", "reviewer": [DEV_2]})
+    assert ok.success, ok.error
+    assert (await backend.task_manager.get("r1")).reviewers() == [DEV_2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_autonomous_reviewer_assignment_starts_member(db):
+    """懒拉起成员被指派 reviewer 时要主动启动，否则送审事件没有订阅者。"""
+    from openjiuwen.agent_teams.schema.task import TaskGraphSpec
+
+    backend = _backend(db, LEADER_NAME, True)
+    backend.autostart_member = AsyncMock(return_value=True)
+    await backend.task_manager.add_graph(
+        [TaskGraphSpec(title="t", content="c", task_id="r1", assignee=DEV_1)]
+    )
+    update_task = _by_name(
+        create_team_tools(role="leader", agent_team=backend), "update_task"
+    )
+
+    result = await update_task.invoke({"task_id": "r1", "reviewer": [DEV_2]})
+
+    assert result.success, result.error
+    backend.autostart_member.assert_awaited_once_with(DEV_2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_update_task_accepts_reviewer_role_labels(db):
+    """reviewer 是验证角色标签（可含空格/CJK），不是成员名 token。
+
+    系统提示词/desc 要求 leader 写 "security review"、"安全性审查" 这类
+    角色名；按成员名模式校验会把这些文档规定的写法全部拒绝。
+    """
+    from openjiuwen.agent_teams.schema.task import TaskGraphSpec
+
+    backend = _backend(db, LEADER_NAME, True, dispatch_mode="scheduled")
+    await backend.task_manager.add_graph(
+        [TaskGraphSpec(title="t", content="c", task_id="r1", assignee=DEV_1)]
+    )
+    tools = create_team_tools(role="leader", agent_team=backend, dispatch_mode="scheduled")
+    update_task = _by_name(tools, "update_task")
+
+    result = await update_task.invoke(
+        {"task_id": "r1", "reviewer": ["security review", "安全性审查"]}
+    )
+
+    assert result.success, result.error
+    task = await backend.task_manager.get("r1")
+    assert task.reviewers() == ["security review", "安全性审查"]
 
 
 @pytest.mark.asyncio
