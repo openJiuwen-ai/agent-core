@@ -22,7 +22,7 @@ def resolve_agent(context: SessionContext | None) -> Any | None:
         return None
     from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
 
-    return get_agent_runtime().get(str(context.session_id))
+    return get_agent_runtime().get(str(context.session_id), agent_id=context.agent_id)
 
 
 def resolve_sys_operation(agent: Any | None) -> Any | None:
