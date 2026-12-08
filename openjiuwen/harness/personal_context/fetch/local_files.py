@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pdfplumber
+from pydantic import ValidationError
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.harness.personal_context.config import PersonalContextFetchServiceConfig
@@ -132,6 +133,13 @@ class LocalFilesFetchService(ContextFetchService):
                             operation_name="file_read",
                             classify=classify_file_error,
                         )
+                        content = materialized.get("content")
+                        if not isinstance(content, str):
+                            raise _fetch_error("local file materialization returned invalid content")
+                        if not content.strip():
+                            skipped_offsets.append(offset)
+                            continue
+                        item = _change_item(root, materialized)
                     except BaseError as exc:
                         if exc.code != StatusCode.CONTEXT_PROACTIVE_FILE_EXECUTION_ERROR.code:
                             raise
@@ -144,13 +152,7 @@ class LocalFilesFetchService(ContextFetchService):
                             }
                         )
                         continue
-                    content = materialized.get("content")
-                    if not isinstance(content, str):
-                        raise _fetch_error("local file materialization returned invalid content")
-                    if not content.strip():
-                        skipped_offsets.append(offset)
-                        continue
-                    items.append(_change_item(root, materialized))
+                    items.append(item)
                     success_offsets.append(offset)
                 yield FetchBatch(
                     batch_id=f"batch-{batch_index}",
@@ -512,9 +514,5 @@ def _change_item(root: Path, change: Mapping[str, object]) -> RawChangeItem:
             metadata=metadata,
             raw_snapshot=raw_snapshot,
         )
-    except asyncio.CancelledError:
-        raise
-    except BaseError:
-        raise
-    except Exception as exc:
+    except ValidationError as exc:
         raise _file_error("local file change is invalid", exc) from None
