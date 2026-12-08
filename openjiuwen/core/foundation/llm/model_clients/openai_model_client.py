@@ -326,6 +326,15 @@ def _gateway_nested_error_message(payload: Any) -> Optional[str]:
     return None
 
 
+def _normalize_tool_arguments(value: object) -> str:
+    """Normalize gateway tool arguments to the JSON string expected by ToolCall."""
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+    if value is None:
+        return ""
+    return str(value)
+
+
 def _parse_gateway_stream_line(
         line: str, *, model_name: str = "",
 ) -> Optional[AssistantMessageChunk]:
@@ -385,7 +394,7 @@ def _parse_gateway_stream_line(
             id=str(raw_tool_call.get("id") or ""),
             type=str(raw_tool_call.get("type") or "function"),
             name=str(function.get("name") or ""),
-            arguments=str(function.get("arguments") or ""),
+            arguments=_normalize_tool_arguments(function.get("arguments")),
             index=raw_tool_call.get("index", fallback_index),
         ))
     finish_reason = choice.get("finish_reason") or "null"
