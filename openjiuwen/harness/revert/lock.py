@@ -8,10 +8,10 @@ session's calls, and reverted with them. The first session to start a round hold
 the workspace until it is released or its process ends.
 
 Inside a process one lock holds the workspace, whichever manager made it: a host
-may give each session its own manager. Across processes it is an exclusive
-``flock`` on a file under the storage directory, which the operating system drops
-when the process exits, even after a crash. Without ``fcntl`` (Windows) only the
-in-process check applies.
+may give each session its own manager. Across processes it is an exclusive lock
+on a file under the storage directory (``flock``; on Windows ``LockFileEx``), which
+the operating system drops when the process exits, even after a crash. Managers
+with different storage directories do not see each other's locks.
 """
 
 from __future__ import annotations
@@ -19,11 +19,11 @@ from __future__ import annotations
 import os
 import threading
 from pathlib import Path
+from typing import BinaryIO
 
-try:
-    import fcntl
-except ImportError:  # Windows
-    fcntl = None
+import portalocker
+
+from openjiuwen.harness.revert.objects import make_private_dir
 
 _HOLDING: dict[Path, "WorkspaceLock"] = {}
 """The lock holding each lock file's workspace in this process."""
@@ -35,7 +35,7 @@ class WorkspaceLock:
 
     def __init__(self, path: Path):
         self.path = path
-        self._fd: int | None = None
+        self._file: BinaryIO | None = None
         self.holder: str | None = None
         """The session this lock holds the workspace for, if any."""
 
@@ -55,18 +55,27 @@ class WorkspaceLock:
 
     def _lock_file(self, session_id: str) -> str | None:
         """Hold the lock file, so another process does not record in the workspace."""
-        if fcntl is not None:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                holder = os.read(fd, 200).decode(errors="replace").strip() or "unknown"
-                os.close(fd)
-                return f"another process already has revert on in this workspace ({holder})"
-            os.ftruncate(fd, 0)
-            os.write(fd, f"session {session_id}, pid {os.getpid()}".encode())
-            self._fd = fd
+        try:
+            make_private_dir(self.path.parent)
+            file = os.fdopen(os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600), "r+b")
+        except OSError as exc:
+            return f"the workspace lock file {self.path} could not be opened: {exc}"
+        try:
+            portalocker.lock(file, portalocker.LOCK_EX | portalocker.LOCK_NB)
+        except portalocker.exceptions.AlreadyLocked:
+            holder = _read_holder(file)
+            file.close()
+            return f"another process already has revert on in this workspace ({holder})"
+        except portalocker.exceptions.LockException as exc:
+            file.close()
+            return f"the workspace lock file {self.path} could not be locked: {exc}"
+        try:
+            file.truncate(0)
+            file.write(f"session {session_id}, pid {os.getpid()}".encode())
+            file.flush()
+        except OSError:
+            pass  # Only names the holder for others; the lock is held.
+        self._file = file
         return None
 
     def release(self, session_id: str | None = None) -> bool:
@@ -74,9 +83,18 @@ class WorkspaceLock:
         with _HOLDING_GUARD:
             if self.holder is None or (session_id is not None and session_id != self.holder):
                 return False
-            if self._fd is not None:
-                os.close(self._fd)  # Closing the descriptor drops the flock.
-                self._fd = None
+            if self._file is not None:
+                self._file.close()  # Closing the file drops the lock.
+                self._file = None
             self.holder = None
             del _HOLDING[self.path]
             return True
+
+
+def _read_holder(file: BinaryIO) -> str:
+    """Who holds the lock, as its holder wrote it; Windows keeps a locked file from being read."""
+    try:
+        file.seek(0)
+        return file.read(200).decode(errors="replace").strip() or "unknown"
+    except OSError:
+        return "unknown"

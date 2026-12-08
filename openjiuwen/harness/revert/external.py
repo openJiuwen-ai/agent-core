@@ -52,8 +52,11 @@ def resolve_paths(declared: list[str], cwd: Path) -> list[Path]:
         path = Path(os.path.abspath(path if path.is_absolute() else cwd / path))
         path = Path(os.path.realpath(path.parent)) / path.name if path.name else path
         found = [path]
-        if path.is_symlink():
-            found.append(Path(os.path.realpath(path)))  # Writing through the link changes its target.
+        try:
+            if path.is_symlink():
+                found.append(Path(os.path.realpath(path)))  # Writing through the link changes its target.
+        except OSError:
+            pass  # A directory above it cannot be searched: the backup says why it cannot read the path.
         paths.extend(p for p in found if p not in paths)
     return paths
 

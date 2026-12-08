@@ -104,43 +104,72 @@ class WorkspaceSnapshot:
     # --------------------------------------------------------------------- scan
 
     def scan(self, cache: Manifest | None) -> Manifest:
-        """Record every path under the root; reuse digests whose stat ``cache`` still trusts."""
+        """Record every path under the root; reuse digests whose stat ``cache`` still trusts.
+
+        A directory whose entries cannot all be read is recorded as unreadable, and nothing
+        in it is: a directory without search permission (``chmod 600``), or one holding a
+        name that is not UTF-8, which the records cannot hold. A path removed while the scan
+        runs is left out.
+        """
         manifest = Manifest(scan_ns=time.time_ns())
         if not self.root.is_dir():
             return manifest
+
         def record_error(error: OSError) -> None:
             manifest.unreadable_dirs.add(Path(error.filename).relative_to(self.root).as_posix())
 
         for dirpath, dirnames, filenames in os.walk(self.root, followlinks=False, onerror=record_error):
             base = Path(dirpath)
-            candidates = [
-                (base / name).relative_to(self.root).as_posix()
-                for name in dirnames
-                if name in self._build_output_dirs and not (base / name).is_symlink()
-            ]
-            ignored = self._git_ignored(candidates) if candidates else set()
-            manifest.build_outputs.extend(sorted(ignored))
-            kept = []
-            for name in dirnames:
-                full = base / name
-                rel = full.relative_to(self.root).as_posix()
+            found = Manifest()
+            try:
+                dirnames[:] = self._scan_directory(base, dirnames, filenames, found, cache)
+            except (OSError, UnicodeError) as exc:
+                logger.warning("revert: cannot read the entries of %s: %s", base, exc)
+                manifest.unreadable_dirs.add(base.relative_to(self.root).as_posix())
+                dirnames[:] = []
+                continue
+            manifest.entries.update(found.entries)
+            manifest.build_outputs.extend(found.build_outputs)
+            manifest.dependency_dirs.extend(found.dependency_dirs)
+            manifest.unreadable_dirs |= found.unreadable_dirs
+        return manifest
+
+    def _scan_directory(
+        self, base: Path, dirnames: list[str], filenames: list[str], found: Manifest, cache: Manifest | None,
+    ) -> list[str]:
+        """Record the entries of one directory in ``found``; return the subdirectories to scan next."""
+        for name in (*dirnames, *filenames):
+            name.encode("utf-8")  # A name the file system gave as bytes that are not UTF-8.
+        candidates = [
+            (base / name).relative_to(self.root).as_posix()
+            for name in dirnames
+            if name in self._build_output_dirs and not (base / name).is_symlink()
+        ]
+        ignored = self._git_ignored(candidates) if candidates else set()
+        found.build_outputs.extend(sorted(ignored))
+        descend = []
+        for name in dirnames:
+            full = base / name
+            rel = full.relative_to(self.root).as_posix()
+            try:
                 if full.is_symlink():
-                    manifest.entries[rel] = self._link_entry(full)
-                elif name in self._dependency_dirs or self._conda_directory(full, manifest, rel):
-                    manifest.dependency_dirs.append(rel)
+                    found.entries[rel] = self._link_entry(full)
+                elif name in self._dependency_dirs or self._conda_directory(full, found, rel):
+                    found.dependency_dirs.append(rel)
                 elif rel in ignored or rel in self._kept_dirs:
                     continue
                 else:
-                    manifest.entries[rel] = Entry(EntryKind.DIR, mode=full.lstat().st_mode)
-                    kept.append(name)
-            dirnames[:] = kept
-            for name in filenames:
-                full = base / name
-                rel = full.relative_to(self.root).as_posix()
-                entry = self._file_entry(full, rel, cache)
-                if entry is not None:
-                    manifest.entries[rel] = entry
-        return manifest
+                    found.entries[rel] = Entry(EntryKind.DIR, mode=full.lstat().st_mode)
+                    descend.append(name)
+            except FileNotFoundError:
+                continue  # Removed during the scan.
+        for name in filenames:
+            full = base / name
+            rel = full.relative_to(self.root).as_posix()
+            entry = self._file_entry(full, rel, cache)
+            if entry is not None:
+                found.entries[rel] = entry
+        return descend
 
     @staticmethod
     def _conda_directory(full: Path, manifest: Manifest, rel: str) -> bool:
@@ -150,7 +179,8 @@ class WorkspaceSnapshot:
             manifest.unreadable_dirs.add(rel)
             return False
 
-    def _link_entry(self, full: Path) -> Entry:
+    @staticmethod
+    def _link_entry(full: Path) -> Entry:
         st = full.lstat()
         return Entry(EntryKind.LINK, size=st.st_size, mtime_ns=st.st_mtime_ns, ino=st.st_ino,
                      mode=st.st_mode, link=os.readlink(full))
@@ -158,14 +188,14 @@ class WorkspaceSnapshot:
     def _file_entry(self, full: Path, rel: str, cache: Manifest | None) -> Entry | None:
         try:
             st = full.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                return self._link_entry(full)
         except FileNotFoundError:
-            return None
-        if stat.S_ISLNK(st.st_mode):
-            return self._link_entry(full)
+            return None  # Removed during the scan.
         if not stat.S_ISREG(st.st_mode):
             return None  # Devices, pipes and sockets are not recorded.
         if cache is not None:
-            trusted = cache.trusted(rel, st.st_size, st.st_mtime_ns, st.st_ino, st.st_mode)
+            trusted = cache.trusted(rel, st.st_size, st.st_mtime_ns, st.st_ino, st.st_mode, st.st_ctime_ns)
             if trusted is not None and (trusted.digest is None or self.objects.has(trusted.digest)):
                 return trusted
         capped = not (rel == ".git" or rel.startswith(".git/"))
@@ -177,7 +207,7 @@ class WorkspaceSnapshot:
             logger.warning("revert: cannot read %s; its content is not stored", rel)
             digest = None
         kind = EntryKind.FILE if digest is not None else EntryKind.SKIPPED
-        return Entry(kind, digest, st.st_size, st.st_mtime_ns, st.st_ino, st.st_mode)
+        return Entry(kind, digest, st.st_size, st.st_mtime_ns, st.st_ino, st.st_mode, ctime_ns=st.st_ctime_ns)
 
     def _git_ignored(self, paths: list[str]) -> set[str]:
         """The ``paths`` git ignores; none when this is not a git work tree."""

@@ -24,7 +24,6 @@ import hashlib
 import inspect
 import json
 import os
-import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -104,7 +103,7 @@ from openjiuwen.harness.revert.models import (
     RevertResult,
     RevertStatus,
 )
-from openjiuwen.harness.revert.objects import ObjectStore
+from openjiuwen.harness.revert.objects import ObjectStore, make_private_dir, remove_tree
 from openjiuwen.harness.revert.presentation import FROM_LISTS, MODEL_GIVEN, action_text, later_text, unchecked_text
 from openjiuwen.core.sys_operation.shell_process_registry import SHELL_PROCESS_REGISTRY
 from openjiuwen.harness.tools.shell.background import BackgroundShellOutput
@@ -238,7 +237,9 @@ class RevertManager:
         display_language: Callable[[], str] | None = None,
         command_check: Callable[["DeepAgent", str], str | None | Awaitable[str | None]] | None = None,
     ):
-        self._storage_dir = Path(storage_dir).expanduser().resolve() if storage_dir else DEFAULT_STORAGE_DIR
+        # Resolved, so a link in the path (a linked home directory) cannot hide it inside the workspace.
+        self._storage_dir = Path(storage_dir or DEFAULT_STORAGE_DIR).expanduser().resolve()
+        self._storage_private = False
         self._storage_owner = storage_owner
         self._deleting_owners: set[str] = set()
         self._deleted_owners: set[str] = set()
@@ -378,6 +379,7 @@ class RevertManager:
         root, kept_dirs = self._workspace_config
         self._snapshot_owner = owner
         directory = self._storage_dir / "objects" / owner_key(owner)
+        self._private_storage()
         objects = ObjectStore(directory, size_cap=self._file_size_cap, use_clones=self._use_clones)
         self._outside_objects = ObjectStore(directory, size_cap=None, use_clones=self._use_clones)
         self._workspace = WorkspaceSnapshot(root, objects, dependency_dirs=self._dependency_dirs,
@@ -465,7 +467,7 @@ class RevertManager:
             self._deleted_owners.add(session_id)
             directory = self._storage_dir / "objects" / owner_key(session_id)
             try:
-                await asyncio.to_thread(shutil.rmtree, directory)
+                await asyncio.to_thread(remove_tree, directory)
             except FileNotFoundError:
                 if directory.exists():
                     raise
@@ -1495,11 +1497,34 @@ class RevertManager:
     def _revert_store(self) -> RevertStore:
         if self._store is None:
             if self._kv_store is None:
-                self._storage_dir.mkdir(parents=True, exist_ok=True)
-                engine = create_async_engine(f"sqlite+aiosqlite:///{self._storage_dir / _DB_FILENAME}")
+                self._private_storage()
+                database = self._storage_dir / _DB_FILENAME
+                os.close(os.open(database, os.O_CREAT | os.O_RDWR, 0o600))  # SQLite gives its journal the same mode.
+                if os.name != "nt":
+                    os.chmod(database, 0o600)  # Made before it was private.
+                engine = create_async_engine(f"sqlite+aiosqlite:///{database}")
                 self._kv_store = DbBasedKVStore(engine)
             self._store = RevertStore(self._kv_store, self._storage_owner)
         return self._store
+
+    def _private_storage(self) -> None:
+        """Keep revert data from other users of this machine: it holds copies of the files it backs up.
+
+        Directories it makes are for this user only. ``objects`` and ``locks`` are its own, so
+        they are made private even when an earlier version made them readable to everyone.
+        """
+        if self._storage_private:
+            return
+        make_private_dir(self._storage_dir)
+        for name in ("objects", "locks"):
+            directory = self._storage_dir / name
+            make_private_dir(directory)
+            if os.name != "nt":
+                try:
+                    os.chmod(directory, 0o700)
+                except OSError as exc:
+                    logger.warning("revert: cannot make %s private: %s", directory, exc)
+        self._storage_private = True
 
     def _session_lock(self, session_id: str) -> asyncio.Lock:
         return self._session_locks.setdefault(self._storage_owner or session_id, asyncio.Lock())

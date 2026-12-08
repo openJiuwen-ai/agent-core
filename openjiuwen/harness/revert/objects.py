@@ -5,17 +5,20 @@
 Each stored file is named by the sha256 of its content, so identical content is
 stored once. On file systems that support clones (APFS, btrfs, XFS) a file is
 cloned: both copies share blocks until one changes. Elsewhere it is copied, and
-files over the size cap are not stored. Everything here is synchronous; callers
-run it in a worker thread.
+files over the size cap are not stored. Stored files are readable by their owner
+only, in directories only the owner can enter: they may be copies of secrets.
+Everything here is synchronous; callers run it in a worker thread.
 """
 
 from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import errno
 import hashlib
 import os
 import shutil
+import stat
 import sys
 import uuid
 from pathlib import Path
@@ -24,18 +27,52 @@ from typing import BinaryIO
 _CHUNK = 1 << 20
 _FICLONE = 0x40049409  # Linux ioctl: reflink the whole file.
 
+_NO_CLONES = frozenset({errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.ENOTTY})
+"""Errors that say the file system cannot clone at all, unlike one file on another volume (``EXDEV``)."""
+
 _libc = None
 if sys.platform == "darwin":
     _libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
 
 
-def clone_file(source: BinaryIO, dst: Path) -> bool:
-    """Clone the open source without resolving its pathname again."""
+def make_private_dir(path: Path) -> None:
+    """Create ``path`` and its missing parents for this user only; an existing directory keeps its mode."""
+    if path.is_dir():
+        return
+    if path.parent != path:
+        make_private_dir(path.parent)
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        if not path.is_dir():
+            raise
+
+
+def _writable_again(function, name, _error) -> None:
+    """Clear the read-only flag that keeps Windows from deleting a stored file, and try again."""
+    os.chmod(name, stat.S_IWRITE)
+    function(name)
+
+
+def remove_tree(path: Path) -> None:
+    """Delete a directory of stored files, which are read-only."""
+    if os.name != "nt":
+        shutil.rmtree(path)
+    elif sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_writable_again)
+    else:
+        shutil.rmtree(path, onerror=_writable_again)
+
+
+def clone_file(source: BinaryIO, dst: Path) -> int:
+    """Clone the open source without resolving its pathname again; ``0``, or the error number of the failure."""
     try:
         if _libc is not None:
             parent = os.open(dst.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
-                return _libc.fclonefileat(source.fileno(), parent, os.fsencode(dst.name), 0) == 0
+                if _libc.fclonefileat(source.fileno(), parent, os.fsencode(dst.name), 0) == 0:
+                    return 0
+                return ctypes.get_errno() or errno.EIO
             finally:
                 os.close(parent)
         if sys.platform.startswith("linux"):
@@ -43,10 +80,11 @@ def clone_file(source: BinaryIO, dst: Path) -> bool:
 
             with dst.open("xb") as target:
                 fcntl.ioctl(target.fileno(), _FICLONE, source.fileno())
-            return True
-    except OSError:
+            return 0
+    except OSError as exc:
         dst.unlink(missing_ok=True)
-    return False
+        return exc.errno or errno.EIO
+    return errno.ENOTSUP
 
 
 def hash_stream(source: BinaryIO, target: BinaryIO | None = None) -> str:
@@ -125,14 +163,16 @@ class ObjectStore:
 
     def put_stream(self, source: BinaryIO, size: int, *, capped: bool) -> str | None:
         """Store bytes from the caller's already opened regular file."""
-        self._tmp.mkdir(parents=True, exist_ok=True)
+        make_private_dir(self._tmp)
         tmp = self._tmp / uuid.uuid4().hex
         try:
-            if self._clones and clone_file(source, tmp):
+            error = clone_file(source, tmp) if self._clones else errno.ENOTSUP
+            if not error:
                 with tmp.open("rb") as cloned:
                     digest = hash_stream(cloned)
             else:
-                self._clones = False
+                if error in _NO_CLONES:
+                    self._clones = False  # Another file on another volume may still clone.
                 if capped and self._size_cap is not None and size > self._size_cap:
                     return None
                 with tmp.open("wb") as target:
@@ -141,8 +181,8 @@ class ObjectStore:
             if final.exists():
                 tmp.unlink()
             else:
-                final.parent.mkdir(parents=True, exist_ok=True)
-                os.chmod(tmp, 0o444)
+                final.parent.mkdir(exist_ok=True)
+                os.chmod(tmp, 0o400)
                 os.replace(tmp, final)
                 self.added_bytes += size
             return digest

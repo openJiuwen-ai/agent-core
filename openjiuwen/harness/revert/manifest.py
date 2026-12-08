@@ -43,10 +43,18 @@ class Entry:
     ino: int = 0
     mode: int = 0
     link: str | None = None
+    ctime_ns: int = 0
+    """When the inode last changed. Unlike ``mtime_ns`` no tool can set it back; ``0`` in records made before it was kept."""
 
     def same_content(self, other: "Entry | None") -> bool:
-        """Same thing at this path, ignoring when it was last touched."""
-        if other is None or self.kind != other.kind or (self.mode & 0o7777) != (other.mode & 0o7777):
+        """Same thing at this path, ignoring when it was last touched.
+
+        The permissions of a link do not count: Linux gives every link 0777, and on macOS a
+        link takes the umask of whoever made it, so a link put back may read differently.
+        """
+        if other is None or self.kind != other.kind:
+            return False
+        if self.kind != EntryKind.LINK and (self.mode & 0o7777) != (other.mode & 0o7777):
             return False
         if self.kind == EntryKind.FILE:
             return self.digest == other.digest
@@ -57,12 +65,12 @@ class Entry:
         return True
 
     def to_list(self) -> list:
-        return [self.kind.value, self.digest, self.size, self.mtime_ns, self.ino, self.mode, self.link]
+        return [self.kind.value, self.digest, self.size, self.mtime_ns, self.ino, self.mode, self.link, self.ctime_ns]
 
     @classmethod
     def from_list(cls, raw: list) -> "Entry":
-        kind, digest, size, mtime_ns, ino, mode, link = raw
-        return cls(EntryKind(kind), digest, size, mtime_ns, ino, mode, link)
+        kind, digest, size, mtime_ns, ino, mode, link, *rest = raw
+        return cls(EntryKind(kind), digest, size, mtime_ns, ino, mode, link, rest[0] if rest else 0)
 
 
 @dataclass
@@ -83,12 +91,15 @@ class Manifest:
             return True
         return not any(parent.as_posix() in self.unreadable_dirs for parent in Path(path).parents)
 
-    def trusted(self, path: str, size: int, mtime_ns: int, ino: int, mode: int) -> Entry | None:
-        """The cached entry for ``path`` when its stat still matches and is not racy."""
+    def trusted(self, path: str, size: int, mtime_ns: int, ino: int, mode: int, ctime_ns: int) -> Entry | None:
+        """The cached entry for ``path`` when its stat still matches and is not racy.
+
+        ``ctime_ns`` catches a rewrite that kept the size and set the old mtime back (``touch -r``, ``cp -p``).
+        """
         entry = self.entries.get(path)
         if entry is None or entry.kind not in (EntryKind.FILE, EntryKind.SKIPPED):
             return None
-        if (entry.size, entry.mtime_ns, entry.ino, entry.mode) != (size, mtime_ns, ino, mode):
+        if (entry.size, entry.mtime_ns, entry.ino, entry.mode, entry.ctime_ns) != (size, mtime_ns, ino, mode, ctime_ns):
             return None
         if entry.mtime_ns >= self.scan_ns - RACY_WINDOW_NS:
             return None
