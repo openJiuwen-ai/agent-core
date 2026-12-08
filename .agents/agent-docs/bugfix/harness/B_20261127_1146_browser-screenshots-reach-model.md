@@ -114,8 +114,10 @@ More changes keep the fix from wasting context or misleading the model:
 - A screenshot the model was shown counts as task evidence (`screenshot_observation`: the page URL
   and a hash of the image data). Before, an answer read only from a screenshot ended as `partial`
   (`no_task_observation`). This is a deliberate choice: what the model saw in a screenshot is as much
-  an observation as page text. A screenshot that Playwright only saved to a file returns no image and
-  counts for nothing.
+  an observation as page text. Delivery and evidence stay separate: every valid image still goes to
+  the model, but only a successful capture by this browser's own screenshot tool, with at least one
+  image the model receives, counts. A failed capture's diagnostic image, an image from another tool, a
+  result with no valid image, and a screenshot that Playwright only saved to a file count for nothing.
 - The system prompt and the batch-screenshot refusal name `browser_take_screenshot` only when this
   run's tool list offers it. The worker's prompt tells it to leave out `filename` when it needs to see
   the page.
@@ -153,9 +155,11 @@ Behaviour changes worth knowing:
 
 ## Regression evidence and scope
 
-- New unit tests, one or more per cause. Without the source changes, 25 of the 30 new test cases
-  fail. The 5 that pass are guards: a caller's own summarizer rail is used as is, and a lone audio
-  block or resource link from another MCP server still gives the same short text as before.
+- New unit tests, one or more per cause. Without the source changes, 27 of the 34 new test cases
+  fail. The 7 that pass are guards: a caller's own summarizer rail is used as is, a lone audio block
+  or resource link from another MCP server still gives the same short text as before, and a result
+  with no valid image or a file-only save gives no screenshot evidence. With only the evidence check
+  undone, the failed capture, the other tool's image and the result with no valid image fail.
   - `test_config.py`: both clients, the config flag, the per-run image switch, audio and resource
     links;
   - `test_browser_runtime_tools.py`: config → client → `MCPTool` → rail → collector; the batch tool
@@ -163,9 +167,11 @@ Behaviour changes worth knowing:
   - `test_browser_runtime_rail.py`: image support decided on the DeepAgent and used by the model and
     tool hooks; batch screenshots refused; no base64 in tool text; images restored when the rail fails;
     the screenshot tool named only when the run offers it;
-  - `test_deep_agent_terminal_stream.py`: the real browser rail under TaskTool takes two screenshots and
-    answers; the later model turns keep the task and the screenshot evidence, and the parent receives
-    the answer with status `completed`;
+  - `test_deep_agent_terminal_stream.py`: the real browser rail under TaskTool, with the real MCP result
+    conversion, takes two screenshots and answers; the later model turns keep the task and the
+    screenshot evidence, and the parent receives the answer with status `completed`. A failed capture,
+    another tool's image, a result with no valid image and a file-only save give no screenshot evidence
+    and end as `partial`, while the model still gets the images among them;
   - `test_browser_worker_allowlist.py`: the worker's prompt leaves out `filename` to see the page;
   - `test_service.py`: the worker gets images only with image support;
   - `test_create_browser_agent.py` and `test_multimodal_context_summarizer_rail.py`: summarizer rail;

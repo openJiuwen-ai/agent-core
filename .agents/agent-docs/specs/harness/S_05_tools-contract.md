@@ -192,7 +192,8 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
       不进 `model_dump` / `str()`，只由 `ToolCallTool.render_for_llm` 读取。目标结果带
       `data["multimodal"]` 时，包装器把这份图片列表移到自身 `data["multimodal"]`（嵌套的
       `result` 不再带它），图片照常送达模型，且只序列化一次。
-    - 工具图片走 `data["multimodal"]`（`type="image"`、`data_url`）：代理在该批工具消息之后追加
+    - 工具图片走 `data["multimodal"]`（`type="image"`、`data:image/` 开头的 `data_url`，判定由
+      `tool_result_image_items` 统一给出）：代理在该批工具消息之后追加
       一条用户消息交给模型。该消息带元数据 origin `harness_internal`、source kind `tool_result_images`
       （`OPENJIUWEN_MESSAGE_SOURCE_KIND_TOOL_RESULT_IMAGES`），不是用户请求：找用户请求或新一轮时
       按元数据识别，不匹配说明文字。结果本身是裸 dict 时读其顶层 `multimodal`（`BrowserRuntimeRail` 把
