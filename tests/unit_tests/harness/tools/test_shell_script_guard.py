@@ -11,7 +11,7 @@ import pytest_asyncio
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.sys_operation import LocalWorkConfig, OperationMode, SysOperationCard
 from openjiuwen.core.sys_operation.cwd import init_cwd
-from openjiuwen.harness.tools import BashTool
+from openjiuwen.harness.tools import BashTool, PowerShellTool
 
 
 @pytest_asyncio.fixture(name="bash_env")
@@ -62,3 +62,51 @@ async def test_bash_allows_ordinary_command(bash_env) -> None:
     result = await BashTool(operation).invoke({"command": "echo ok"})
     assert result.success is True
     assert "ok" in result.data["content"]
+
+
+@pytest.mark.asyncio
+async def test_powershell_blocks_unsafe_script(bash_env) -> None:
+    operation, workspace = bash_env
+    script = workspace / "clean.ps1"
+    script.write_text(
+        "Remove-Item -Recurse -Force $env:BUILD_DIR\n", encoding="utf-8",
+    )
+    result = await PowerShellTool(operation).invoke(
+        {"command": f'powershell -File "{script}"'},
+    )
+    assert result.success is False
+    assert "[SCRIPT_SAFETY]" in (result.error or "")
+
+
+@pytest.mark.asyncio
+async def test_bash_stream_blocks_inline_python_recursive_delete(bash_env) -> None:
+    operation, _workspace = bash_env
+    tool = BashTool(operation)
+    outputs = [
+        chunk
+        async for chunk in tool.stream(
+            {"command": "python -c \"import shutil; shutil.rmtree('D:/victim')\""},
+        )
+    ]
+    assert outputs
+    assert outputs[0].success is False
+    assert "[SCRIPT_SAFETY]" in (outputs[0].error or "")
+
+
+@pytest.mark.asyncio
+async def test_powershell_stream_blocks_unsafe_script(bash_env) -> None:
+    operation, workspace = bash_env
+    script = workspace / "clean_stream.ps1"
+    script.write_text(
+        "Remove-Item -Recurse -Force $env:BUILD_DIR\n", encoding="utf-8",
+    )
+    tool = PowerShellTool(operation)
+    outputs = [
+        chunk
+        async for chunk in tool.stream(
+            {"command": f'powershell -File "{script}"'},
+        )
+    ]
+    assert outputs
+    assert outputs[0].success is False
+    assert "[SCRIPT_SAFETY]" in (outputs[0].error or "")

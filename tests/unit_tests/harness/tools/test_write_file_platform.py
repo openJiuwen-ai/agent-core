@@ -135,3 +135,11 @@ def test_detect_encoding_recognizes_gbk_batch() -> None:
 def test_detect_encoding_recognizes_utf8_bom() -> None:
     raw = b"\xef\xbb\xbfWrite-Host 1"
     assert WriteFileTool._detect_encoding(raw, "build.ps1") == "utf-8-sig"
+
+
+def test_detect_encoding_falls_back_to_gbk_when_acp_cannot_decode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(script_safety, "active_code_page_encoding", lambda: "cp1252")
+    raw = "REM 中文".encode("gbk")
+    assert WriteFileTool._detect_encoding(raw, "build.bat") == "gbk"

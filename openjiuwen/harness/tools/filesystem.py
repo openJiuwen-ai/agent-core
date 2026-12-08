@@ -34,6 +34,7 @@ from openjiuwen.harness.security.permission_engine.fileguard.glob_patterns impor
     validated_glob_patterns,
 )
 from openjiuwen.harness.security.script_safety import (
+    active_code_page_encoding,
     check_generated_script,
     prepare_script_text,
 )
@@ -1191,7 +1192,16 @@ class WriteFileTool(Tool):
             return "utf-8"
         except UnicodeDecodeError:
             if str(path).lower().endswith((".bat", ".cmd")):
-                return "gbk"
+                codec = active_code_page_encoding()
+                try:
+                    raw.decode(codec)
+                    return codec
+                except UnicodeDecodeError:
+                    try:
+                        raw.decode("gbk")
+                        return "gbk"
+                    except UnicodeDecodeError:
+                        pass
             return "utf-8"
 
     def _build_history_path(self, session: Any) -> str:
@@ -1500,7 +1510,16 @@ class EditFileTool(Tool):
             return "utf-8"
         except UnicodeDecodeError:
             if str(path).lower().endswith((".bat", ".cmd")):
-                return "gbk"
+                codec = active_code_page_encoding()
+                try:
+                    raw.decode(codec)
+                    return codec
+                except UnicodeDecodeError:
+                    try:
+                        raw.decode("gbk")
+                        return "gbk"
+                    except UnicodeDecodeError:
+                        pass
             return "utf-8"
 
     @classmethod

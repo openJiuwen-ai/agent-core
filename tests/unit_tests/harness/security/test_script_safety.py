@@ -270,3 +270,46 @@ def test_check_script_invocation_blocks_cmd_chained_delete(workspace: Path) -> N
     )
     assert error is not None
     assert "[SCRIPT_SAFETY]" in error
+
+
+def test_single_line_if_delete_is_detected(workspace: Path) -> None:
+    assert _dangerous('if exist "D:\\" rmdir /s /q "D:\\"', workspace) is True
+
+
+def test_single_line_if_echo_is_not_a_delete(workspace: Path) -> None:
+    assert _dangerous('if exist "build" echo rmdir /s /q "build"', workspace) is False
+
+
+def test_multiple_deletes_in_one_segment_are_all_scanned(workspace: Path) -> None:
+    intents = script_safety.scan_script_text(
+        'if exist "a" ( rmdir /s /q "D:\\" ) else ( rmdir /s /q "E:\\" )',
+        workspace,
+    )
+    assert len(intents) == 2
+    assert all(intent.dangerous for intent in intents)
+
+
+def test_pipeline_delete_without_target_is_unresolvable(workspace: Path) -> None:
+    intents = script_safety.scan_script_text(
+        "Get-Item x | Remove-Item -Recurse -Force", workspace,
+    )
+    assert intents
+    assert intents[0].unresolvable is True
+    assert intents[0].dangerous is True
+
+
+def test_home_target_is_unresolvable(workspace: Path) -> None:
+    intents = script_safety.scan_script_text("rm -rf ~", workspace)
+    assert intents
+    assert intents[0].unresolvable is True
+
+
+def test_recursive_delete_without_target_is_unresolvable(workspace: Path) -> None:
+    intents = script_safety.scan_script_text("rmdir /s /q", workspace)
+    assert intents
+    assert intents[0].unresolvable is True
+    assert intents[0].dangerous is True
+
+
+def test_single_line_if_comparison_delete_is_detected(workspace: Path) -> None:
+    assert _dangerous('if 1==1 rmdir /s /q "D:\\"', workspace) is True

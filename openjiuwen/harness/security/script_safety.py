@@ -25,10 +25,16 @@ MAX_SCAN_LINES = 4000
 _SCRIPT_SAFETY_PREFIX = "[SCRIPT_SAFETY] blocked: "
 
 _DELETE_CMD_RE = re.compile(
-    r"(?i)(?:^|[&|(;{]\s*|\b(?:do|then)\s+)"
+    r"(?i)(?:^|[&|(;{]\s*"
+    r"|\b(?:do|then|else)\b\s*\(?\s*"
+    r"|\bif\s+(?:not\s+)?exist\s+(?:\"[^\"]*\"|'[^']*'|[^\s&|;)]+)\s+"
+    r"|\bif\s+\S+\s*==\s*\S+\s+"
+    r"|\bif\s+\S+\s+(?:equ|neq|lss|leq|gtr|geq)\s+\S+\s+"
+    r"|\bif\s+(?:defined\s+\S+|errorlevel\s+\d+)\s+"
+    r")"
     r"(?:(?:call|start)\s+)?"
     r"(?P<cmd>rmdir|rd|del|erase|remove-item|ri|rm|unlink|shred)\b"
-    r"(?P<rest>[^\r\n]*)"
+    r"(?=(?P<rest>[^\r\n)&|;]*))"
 )
 _PY_DELETE_RE = re.compile(
     r"(?i)\b(?:shutil\.rmtree|os\.(?:remove|unlink|rmdir))\s*\((?P<args>[^)]*)"
@@ -513,8 +519,7 @@ def _split_segments(line: str) -> list[str]:
 
 def _scan_segment(segment: str, workspace: Path) -> list[DeleteIntent]:
     intents: list[DeleteIntent] = []
-    match = _DELETE_CMD_RE.search(segment)
-    if match:
+    for match in _DELETE_CMD_RE.finditer(segment):
         intent = _intent_from_match(match, workspace)
         if intent is not None:
             intents.append(intent)
@@ -589,7 +594,17 @@ def _intent_from_match(match: re.Match[str], workspace: Path) -> DeleteIntent | 
     force = _has_force_flag(tokens, command)
     targets = _target_tokens(tokens, command)
     if not targets:
-        return None
+        if not recursive:
+            return None
+        return DeleteIntent(
+            command=command,
+            recursive=True,
+            force=force,
+            targets=("<pipeline/stdin input>",),
+            unresolvable=True,
+            catastrophic=False,
+            outside_workspace=False,
+        )
     return _make_intent(command, recursive, force, targets, workspace)
 
 
@@ -718,6 +733,9 @@ def _classify_target(
     """Return ``(catastrophic, unresolvable, outside_workspace)``."""
     target = _strip_quotes(token).strip()
     if not target:
+        return False, True, False
+    if target.startswith("~"):
+        # Do not trust the shell/CLI to expand this relative to the workspace.
         return False, True, False
 
     normalized = target.replace("\\", "/")
