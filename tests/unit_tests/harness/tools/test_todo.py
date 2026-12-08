@@ -1,26 +1,17 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-import json
 import unittest
 import uuid
-from unittest.mock import patch, MagicMock, mock_open, AsyncMock, PropertyMock
 
-from openjiuwen.core.common.exception.errors import FrameworkError, ValidationError
-from openjiuwen.core.common.logging import tool_logger
-from openjiuwen.core.sys_operation import SysOperation
-from openjiuwen.core.sys_operation.fs import BaseFsOperation
-from openjiuwen.harness.schema.task import (
-    STATUS_ICONS,
-    TodoItem,
-    TodoStatus,
-)
-from openjiuwen.harness.tools import (
-    TodoTool,
-    TodoCreateTool,
-    TodoListTool,
-    TodoModifyTool,
-)
-from openjiuwen.harness.tools.todo import TodoGetTool
+from openjiuwen.harness.schema.task import TodoItem, TodoStatus
+
+import asyncio
+import json
+import hashlib
+from types import SimpleNamespace
+import pytest
+import pytest_asyncio
+from openjiuwen.core.common.exception.errors import BaseError
+from openjiuwen.harness.tools import TodoWriteTool
 
 
 class TestTodoItem(unittest.TestCase):
@@ -81,427 +72,526 @@ class TestTodoItem(unittest.TestCase):
         self.assertEqual(todo.selected_model_id, "smart")
 
 
-class TestTodoTool(unittest.IsolatedAsyncioTestCase):
-    """Test TodoTool base class persistence operations."""
-
-    def setUp(self):
-        self.test_todos = [
-            TodoItem(id="task_1", content="Task 1", status=TodoStatus.IN_PROGRESS),
-            TodoItem(id="task_2", content="Task 2", status=TodoStatus.PENDING),
-        ]
-        self.mock_operation = MagicMock(spec=SysOperation)
-        self.mock_fs = MagicMock(spec=BaseFsOperation)
-        self.mock_operation.fs.return_value = self.mock_fs
-        self.mock_fs.read_file = AsyncMock()
-        self.mock_fs.write_file = AsyncMock()
-        self.logger_mocks = {
-            "info": patch.object(tool_logger, "info", MagicMock()).start(),
-            "error": patch.object(tool_logger, "error", MagicMock()).start(),
-            "warning": patch.object(tool_logger, "warning", MagicMock()).start(),
-        }
-
-    def tearDown(self):
-        for mock in self.logger_mocks.values():
-            mock.stop()
-
-    async def test_load_todos_success(self):
-        """load_todos deserializes JSON file into TodoItem list."""
-        mock_read_result = MagicMock(
-            code=0,
-            data=MagicMock(content=json.dumps([todo.to_dict() for todo in self.test_todos]))
-        )
-        self.mock_fs.read_file.return_value = mock_read_result
-        tool = TodoTool(MagicMock(), self.mock_operation)
-        with patch("os.path.abspath", return_value="/mock/path"):
-            loaded = await tool.load_todos("test_session")
-        self.mock_fs.read_file.assert_awaited_once_with("/mock/path", mode="text")
-        self.assertEqual(len(loaded), 2)
-        self.assertEqual(loaded[0].content, "Task 1")
-        self.assertEqual(loaded[1].status, TodoStatus.PENDING)
-
-    async def test_load_todos_read_fail(self):
-        """load_todos raises FrameworkError on read failure."""
-        self.mock_fs.read_file.return_value = MagicMock(code=1, data=None)
-        tool = TodoTool(MagicMock(), self.mock_operation)
-        with patch("os.path.abspath", return_value="/mock/path"), \
-             patch("os.path.isfile", return_value=False):
-            with self.assertRaises(FrameworkError) as cm:
-                await tool.load_todos("test_session")
-        self.mock_fs.read_file.assert_awaited_once_with("/mock/path", mode="text")
-        self.assertIn("todo tool loads failed", str(cm.exception))
-
-    async def test_save_todos_success(self):
-        """save_todos serializes TodoItem list to JSON file."""
-        self.mock_fs.write_file.return_value = MagicMock(code=0)
-        tool = TodoTool(MagicMock(), self.mock_operation)
-        await tool.save_todos("test_session", self.test_todos)
-        self.mock_fs.write_file.assert_called_once()
-        call_args = self.mock_fs.write_file.call_args
-        self.assertIn("Task 1", call_args[0][1])
-        self.assertEqual(call_args[1].get("mode"), "text")
-
-    async def test_save_todos_write_fail(self):
-        """save_todos raises FrameworkError on write failure."""
-        self.mock_fs.write_file.return_value = MagicMock(code=1)
-        tool = TodoTool(MagicMock(), self.mock_operation)
-        with self.assertRaises(FrameworkError) as cm:
-            await tool.save_todos("test_session", self.test_todos)
-        self.assertIn("Failed to save todo list, because write_file fail", str(cm.exception))
+def _session(session_id="session"):
+    return SimpleNamespace(get_session_id=lambda: session_id)
 
 
-class TestTodoCreateTool(unittest.IsolatedAsyncioTestCase):
-    """Test TodoCreateTool functionality."""
-
-    def setUp(self):
-        self.mock_operation = MagicMock(spec=SysOperation)
-        self.mock_fs = MagicMock(spec=BaseFsOperation)
-        self.mock_operation.fs.return_value = self.mock_fs
-        self.tool = TodoCreateTool(operation=self.mock_operation)
-        self.tool.load_todos = AsyncMock(return_value=[])
-        self.tool.save_todos = AsyncMock()
-        self.mock_session = MagicMock()
-        self.mock_session.get_session_id.return_value = "test_session_id"
-        self.logger_mocks = {
-            "info": patch.object(tool_logger, "info", MagicMock()).start(),
-            "error": patch.object(tool_logger, "error", MagicMock()).start(),
-            "warning": patch.object(tool_logger, "warning", MagicMock()).start(),
-        }
-
-    def tearDown(self):
-        patch.stopall()
-
-    async def test_invoke_create_json_array(self):
-        """Creates todos from JSON array."""
-        result = await self.tool.invoke({
-            "todos": [
-                {"content": "Task 1", "activeForm": "Doing Task 1", "description": "Desc 1"},
-                {"content": "Task 2", "activeForm": "Doing Task 2", "description": "Desc 2"},
-                {"content": "Task 3", "activeForm": "Doing Task 3", "description": "Desc 3"}
-            ]
-        }, session=self.mock_session)
-        self.assertIn("Successfully created 3 task(s)", result["message"])
-        saved = self.tool.save_todos.call_args[0][1]
-        self.assertEqual(len(saved), 3)
-        self.assertEqual(saved[0].status, TodoStatus.IN_PROGRESS)
-        self.assertEqual(saved[1].status, TodoStatus.PENDING)
-
-    async def test_invoke_create_with_chinese_content(self):
-        """Chinese content in task fields works correctly."""
-        inputs = {
-            "todos": [
-                {"content": "需求分析", "activeForm": "正在分析需求", "description": "明确项目目标、用户需求及功能边界"},
-                {"content": "技术选型", "activeForm": "正在选型", "description": "评估并选择合适的技术栈"},
-                {"content": "实施方案", "activeForm": "正在制定方案", "description": "制定开发计划、分配任务"},
-            ]
-        }
-        result = await self.tool.invoke(inputs, session=self.mock_session)
-        self.assertIn("Successfully created 3 task(s)", result["message"])
-        saved = self.tool.save_todos.call_args[0][1]
-        self.assertEqual(len(saved), 3)
-        self.assertIn("目标、用户需求及功能边界", saved[0].description)
-        self.assertIn("开发计划、分配任务", saved[2].description)
-
-    async def test_invoke_create_json_array(self):
-        """Creates todos from JSON array with selected_model_id."""
-        tasks = [
-            {"content": "Translate doc", "activeForm": "Translating doc", "description": "Translate document to English", "selected_model_id": "fast"},
-            {"content": "Analyze code", "activeForm": "Analyzing code", "description": "Analyze code architecture", "selected_model_id": "smart"},
-        ]
-        result = await self.tool.invoke({"todos": tasks}, session=self.mock_session)
-        self.assertIn("Successfully created 2 task(s)", result["message"])
-        saved = self.tool.save_todos.call_args[0][1]
-        self.assertEqual(saved[0].selected_model_id, "fast")
-        self.assertEqual(saved[1].selected_model_id, "smart")
-        self.assertEqual(saved[0].status, TodoStatus.IN_PROGRESS)
-
-    async def test_invoke_create_empty_tasks(self):
-        """Raises error for empty task list."""
-        with self.assertRaises(Exception):
-            await self.tool.invoke({"todos": []}, session=self.mock_session)
-
-    async def test_invoke_missing_todos_param(self):
-        """Raises error when todos parameter is missing."""
-        with self.assertRaises(Exception):
-            await self.tool.invoke({}, session=self.mock_session)
-
-    async def test_invoke_create_invalid_json_string(self):
-        """Raises error for non-array input (string format no longer supported)."""
-        with self.assertRaises(Exception):
-            await self.tool.invoke({"todos": "not a valid json array"}, session=self.mock_session)
-
-    async def test_invoke_create_missing_required_field(self):
-        """Raises error when required field (content, activeForm, or description) is missing."""
-        with self.assertRaises(Exception):
-            await self.tool.invoke({"todos": [{"activeForm": "Doing"}]}, session=self.mock_session)
-        with self.assertRaises(Exception):
-            await self.tool.invoke({"todos": [{"content": "Task 1"}]}, session=self.mock_session)
-        with self.assertRaises(Exception):
-            await self.tool.invoke({"todos": [{"content": "Task 1", "activeForm": "Doing"}]}, session=self.mock_session)
+def _todo(todo_id="verify", status="pending", **kwargs):
+    return {"id": todo_id, "content": f"Task {todo_id}", "status": status, **kwargs}
 
 
-class TestTodoListTool(unittest.IsolatedAsyncioTestCase):
-    """Test TodoListTool functionality."""
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workspace_exists", [False, True], ids=["missing-workspace", "existing-workspace"])
+async def test_todo_write_first_write_creates_missing_session_directory(tmp_path, workspace_exists):
+    workspace = tmp_path / "workspace" / "todos"
+    if workspace_exists:
+        workspace.mkdir(parents=True)
+    session_id = "brand-new-session"
+    path = workspace / session_id / "todo.json"
+    tool = TodoWriteTool(workspace=workspace, language="en")
 
-    def setUp(self):
-        self.mock_operation = MagicMock(spec=SysOperation)
-        self.mock_fs = MagicMock(spec=BaseFsOperation)
-        self.mock_operation.fs.return_value = self.mock_fs
-        self.tool = TodoListTool(operation=self.mock_operation)
-        self.test_todos = [
-            TodoItem(id="in_progress_task", content="In Progress Task", status=TodoStatus.IN_PROGRESS),
-            TodoItem(id="pending_task", content="Pending Task", status=TodoStatus.PENDING),
-            TodoItem(id="completed_task", content="Completed Task", status=TodoStatus.COMPLETED),
-            TodoItem(id="cancelled_task", content="Cancelled Task", status=TodoStatus.CANCELLED),
-        ]
-        self.tool.load_todos = AsyncMock(return_value=self.test_todos)
-        self.mock_session = MagicMock()
-        self.mock_session.get_session_id.return_value = "test_session_id"
-        self.logger_mocks = {
-            "info": patch.object(tool_logger, "info", MagicMock()).start(),
-            "error": patch.object(tool_logger, "error", MagicMock()).start(),
-        }
+    assert workspace.exists() is workspace_exists
+    assert not path.parent.exists()
+    assert not path.exists()
+    assert await tool.load_snapshot(session_id) is None
+    assert not path.parent.exists()
 
-    def tearDown(self):
-        patch.stopall()
+    result = await tool.invoke({"todos": [_todo()]}, session=_session(session_id))
 
-    async def test_invoke_list_success(self):
-        """Returns only active (non-completed, non-cancelled) tasks in simplified format."""
-        result = await self.tool.invoke({}, session=self.mock_session)
-        self.assertIn("todos", result)
-        tasks = result["todos"]
-        # Only IN_PROGRESS and PENDING should be returned
-        self.assertEqual(len(tasks), 2)
-        contents = [t["content"] for t in tasks]
-        self.assertIn("In Progress Task", contents)
-        self.assertIn("Pending Task", contents)
-        self.assertNotIn("Completed Task", contents)
-        self.assertNotIn("Cancelled Task", contents)
-        # Each item has id, content, status, depends_on
-        self.assertIn("id", tasks[0])
-        self.assertIn("depends_on", tasks[0])
+    assert not result.get("conflict")
+    assert result["revision"]
+    assert result["todos"] == [_todo()]
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved[0]["id"] == "verify"
+    assert saved[0]["content"] == "Task verify"
+    assert saved[0]["status"] == "pending"
+    assert await tool.load_snapshot(session_id) == result
 
 
-class TestTodoModifyTool(unittest.IsolatedAsyncioTestCase):
-    """Test TodoModifyTool functionality."""
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.asyncio
+async def test_todo_write_reopens_legacy_plan_and_preserves_metadata(tmp_path):
+    path = tmp_path / "session" / "todo.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps([_todo(activeForm="Verifying", description="Details",
+                                      selected_model_id="fast", meta_data={"source": "existing"})]))
+    tool = TodoWriteTool(workspace=tmp_path, language="en")
+    snapshot = await tool.load_snapshot("session")
 
-    def setUp(self):
-        self.mock_operation = MagicMock(spec=SysOperation)
-        self.mock_fs = MagicMock(spec=BaseFsOperation)
-        self.mock_operation.fs.return_value = self.mock_fs
-        self.tool = TodoModifyTool(operation=self.mock_operation)
-        self.test_todos = [
-            TodoItem(
-                id="task_1",
-                content="Task 1",
-                status=TodoStatus.IN_PROGRESS,
-                activeForm="Executing Task 1",
-            ),
-            TodoItem(
-                id="task_2",
-                content="Task 2",
-                status=TodoStatus.PENDING,
-                activeForm="Executing Task 2",
-            ),
-            TodoItem(
-                id="task_3",
-                content="Task 3",
-                status=TodoStatus.PENDING,
-                activeForm="Executing Task 3",
-            ),
-        ]
-        self.test_todo_ids = [todo.id for todo in self.test_todos]
-        self.tool.load_todos = AsyncMock(return_value=self.test_todos.copy())
-        self.tool.save_todos = AsyncMock()
-        self.mock_session = MagicMock()
-        self.mock_session.get_session_id.return_value = "test_session_id"
-        self.logger_mocks = {
-            "info": patch.object(tool_logger, "info", MagicMock()).start(),
-            "error": patch.object(tool_logger, "error", MagicMock()).start(),
-            "warning": patch.object(tool_logger, "warning", MagicMock()).start(),
-        }
+    result = await tool.invoke(
+        {"todos": [_todo(status="completed"), _todo("next")], "revision": snapshot["revision"]},
+        session=_session(),
+    )
 
-    def tearDown(self):
-        patch.stopall()
-
-    async def test_invoke_delete_success(self):
-        """Deletes specified task by ID."""
-        result = await self.tool.invoke({"action": "delete", "ids": [self.test_todo_ids[1]]}, session=self.mock_session)
-        self.assertIn(f"Successfully deleted 1 task(s)", result["message"])
-        saved = self.tool.save_todos.call_args[0][1]
-        self.assertEqual(len(saved), 2)
-        self.assertEqual(saved[0].content, "Task 1")
-        self.assertEqual(saved[1].content, "Task 3")
-
-    async def test_invoke_delete_nonexistent(self):
-        """Returns message when deleting nonexistent ID."""
-        result = await self.tool.invoke({"action": "delete", "ids": ["nonexistent_id"]}, session=self.mock_session)
-        self.assertIn("No tasks deleted", result["message"])
-
-    async def test_invoke_update_rejects_ids_instead_of_todos(self):
-        """A missing todos array is a parameter error, not an internal iteration failure."""
-        for payload in (
-            {"action": "update", "ids": [self.test_todo_ids[0]], "status": "completed"},
-            {"action": "update", "id": self.test_todo_ids[0], "status": "in_progress"},
-            {"action": "append", "ids": ["new_task"]},
-        ):
-            with self.assertRaises(Exception) as caught:
-                await self.tool.invoke(payload, session=self.mock_session)
-            message = str(caught.exception)
-            self.assertIn("todos", message)
-            self.assertNotIn("NoneType", message)
-        self.tool.save_todos.assert_not_called()
-
-    async def test_invoke_update_success(self):
-        """Updates task content and status."""
-        update_data = [{"id": self.test_todo_ids[0], "content": "Updated Task 1",
-                        "activeForm": "Executing Updated Task 1", "status": TodoStatus.COMPLETED.value}]
-        result = await self.tool.invoke({"action": "update", "todos": update_data}, session=self.mock_session)
-        self.assertIn("Successfully updated 1 task(s)", result["message"])
-        saved = self.tool.save_todos.call_args[0][1]
-        updated = next(t for t in saved if t.id == self.test_todo_ids[0])
-        self.assertEqual(updated.content, "Updated Task 1")
-        self.assertEqual(updated.status, TodoStatus.COMPLETED)
-
-    async def test_invoke_update_partial_fields_success(self):
-        """Partial update (status only) preserves existing content and activeForm."""
-        result = await self.tool.invoke({
-            "action": "update",
-            "todos": [{"id": self.test_todo_ids[0], "status": TodoStatus.COMPLETED.value}],
-        }, session=self.mock_session)
-        self.assertIn("Successfully updated 1 task(s)", result["message"])
-        saved = self.tool.save_todos.call_args[0][1]
-        updated = next(t for t in saved if t.id == self.test_todo_ids[0])
-        self.assertEqual(updated.status, TodoStatus.COMPLETED)
-        self.assertEqual(updated.content, "Task 1")
-        self.assertEqual(updated.activeForm, "Executing Task 1")
-
-    async def test_invoke_update_selected_model_id(self):
-        """Update can change selected_model_id."""
-        result = await self.tool.invoke({
-            "action": "update",
-            "todos": [{"id": self.test_todo_ids[0], "selected_model_id": "smart",
-                       "status": TodoStatus.PENDING.value}],
-        }, session=self.mock_session)
-        self.assertIn("Successfully updated 1 task(s)", result["message"])
-        saved = self.tool.save_todos.call_args[0][1]
-        updated = next(t for t in saved if t.id == self.test_todo_ids[0])
-        self.assertEqual(updated.selected_model_id, "smart")
-
-    async def test_invoke_append_success(self):
-        """Appends new task to end of list."""
-        new_id = str(uuid.uuid4())
-        result = await self.tool.invoke({
-            "action": "append",
-            "todos": [{"id": new_id, "content": "New Task 4", "activeForm": "Executing New Task 4",
-                       "description": "description of New Task 4", "status": TodoStatus.PENDING.value}],
-        }, session=self.mock_session)
-        self.assertIn("Successfully appended 1 task(s)", result["message"])
-        saved = self.tool.save_todos.call_args[0][1]
-        self.assertEqual(len(saved), 4)
-        self.assertEqual(saved[-1].id, new_id)
-
-    async def test_invoke_insert_after_success(self):
-        """Inserts task after target."""
-        new_id = str(uuid.uuid4())
-        result = await self.tool.invoke({
-            "action": "insert_after",
-            "todo_data": {"target_id": self.test_todo_ids[0], "items": [
-                {"id": new_id, "content": "Inserted Task", "activeForm": "Executing Inserted Task",
-                 "description": "description of New Task 4", "status": TodoStatus.PENDING.value}
-            ]},
-        }, session=self.mock_session)
-        self.assertIn(f"Successfully inserted 1 task(s) after target task", result["message"])
-        saved = self.tool.save_todos.call_args[0][1]
-        self.assertEqual(len(saved), 4)
-        self.assertEqual(saved[1].id, new_id)
-
-    async def test_invoke_insert_before_success(self):
-        """Inserts task before target."""
-        new_id = str(uuid.uuid4())
-        result = await self.tool.invoke({
-            "action": "insert_before",
-            "todo_data": {"target_id": self.test_todo_ids[1], "items": [
-                {"id": new_id, "content": "Inserted Before Task", "activeForm": "Executing",
-                 "description": "description of New Task 4", "status": TodoStatus.PENDING.value}
-            ]},
-        }, session=self.mock_session)
-        self.assertIn(f"Successfully inserted 1 task(s) before target task", result["message"])
-        saved = self.tool.save_todos.call_args[0][1]
-        self.assertEqual(len(saved), 4)
-        self.assertEqual(saved[1].id, new_id)
-
-    async def test_invoke_cancel_success(self):
-        """Cancels specified task."""
-        result = await self.tool.invoke({"action": "cancel", "ids": [self.test_todo_ids[1]]}, session=self.mock_session)
-        self.assertIn(f"Successfully cancelled 1 task(s)", result["message"])
-        saved = self.tool.save_todos.call_args[0][1]
-        cancelled = next(t for t in saved if t.id == self.test_todo_ids[1])
-        self.assertEqual(cancelled.status, TodoStatus.CANCELLED)
-
-    async def test_invoke_cancel_nonexistent(self):
-        """Returns message when cancelling nonexistent ID."""
-        result = await self.tool.invoke({"action": "cancel", "ids": ["nonexistent_id"]}, session=self.mock_session)
-        self.assertIn("No tasks cancelled", result["message"])
+    saved = await tool.load_todos("session")
+    assert [todo.id for todo in saved] == ["verify", "next"]
+    assert saved[0].status.value == "completed"
+    assert saved[0].activeForm == "Verifying"
+    assert saved[0].description == "Details"
+    assert saved[0].meta_data == {"source": "existing"}
+    assert saved[0].selected_model_id == "fast"
+    assert result["revision"] != snapshot["revision"]
 
 
-class TestTodoGetTool(unittest.IsolatedAsyncioTestCase):
-    """Test TodoGetTool functionality."""
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.asyncio
+async def test_todo_write_only_one_concurrent_update_can_use_a_revision(tmp_path):
+    first = TodoWriteTool(workspace=tmp_path)
+    second = TodoWriteTool(workspace=tmp_path)
+    start = await first.invoke({"todos": [_todo()]}, session=_session())
 
-    def setUp(self):
-        self.mock_operation = MagicMock(spec=SysOperation)
-        self.mock_fs = MagicMock(spec=BaseFsOperation)
-        self.mock_operation.fs.return_value = self.mock_fs
-        self.tool = TodoGetTool(operation=self.mock_operation)
-        self.test_todos = [
-            TodoItem(
-                id="task_1",
-                content="Task 1",
-                status=TodoStatus.IN_PROGRESS,
-                activeForm="Executing Task 1",
-                description="Detailed description for Task 1",
-                selected_model_id="smart",
-            ),
-            TodoItem(
-                id="task_2",
-                content="Task 2",
-                status=TodoStatus.PENDING,
-                activeForm="Executing Task 2",
-                description="Detailed description for Task 2",
-            ),
-        ]
-        self.test_todo_ids = [todo.id for todo in self.test_todos]
-        self.tool.load_todos = AsyncMock(return_value=self.test_todos.copy())
-        self.mock_session = MagicMock()
-        self.mock_session.get_session_id.return_value = "test_session_id"
-        self.logger_mocks = {
-            "info": patch.object(tool_logger, "info", MagicMock()).start(),
-            "error": patch.object(tool_logger, "error", MagicMock()).start(),
-        }
-
-    def tearDown(self):
-        patch.stopall()
-
-    async def test_invoke_get_success(self):
-        """Returns full details of a single task by ID."""
-        result = await self.tool.invoke({"id": self.test_todo_ids[0]}, session=self.mock_session)
-        self.assertIn("todo", result)
-        todo = result["todo"]
-        self.assertEqual(todo["id"], self.test_todo_ids[0])
-        self.assertEqual(todo["content"], "Task 1")
-        self.assertEqual(todo["status"], "in_progress")
-        self.assertEqual(todo["description"], "Detailed description for Task 1")
-        self.assertEqual(todo["selected_model_id"], "smart")
-
-    async def test_invoke_get_not_found(self):
-        """Raises error when task ID is not found."""
-        with self.assertRaises(FrameworkError):
-            await self.tool.invoke({"id": "nonexistent_id"}, session=self.mock_session)
-
-    async def test_invoke_get_missing_id(self):
-        """Raises error when id parameter is missing."""
-        with self.assertRaises(ValidationError):
-            await self.tool.invoke({}, session=self.mock_session)
+    results = await asyncio.gather(
+        first.invoke({"todos": [_todo("one")], "revision": start["revision"]}, session=_session()),
+        second.invoke({"todos": [_todo("two")], "revision": start["revision"]}, session=_session()),
+    )
+    conflict = next(result for result in results if result.get("conflict"))
+    current = await first.load_snapshot("session")
+    assert sum(bool(result.get("conflict")) for result in results) == 1
+    assert conflict["revision"] == current["revision"]
+    assert conflict["todos"] == current["todos"]
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.asyncio
+async def test_todo_write_clear_requires_latest_revision(tmp_path):
+    tool = TodoWriteTool(workspace=tmp_path)
+    created = await tool.invoke({"todos": [_todo()]}, session=_session())
+    conflict = await tool.invoke({"todos": []}, session=_session())
+    assert conflict["conflict"]
+    assert (await tool.load_todos("session"))[0].id == "verify"
+
+    cleared = await tool.invoke({"todos": [], "revision": created["revision"]}, session=_session())
+    assert cleared["todos"] == []
+    assert (await tool.load_snapshot("session"))["revision"] == cleared["revision"]
+    assert cleared["revision"] != created["revision"]
+
+
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.asyncio
+async def test_cancel_updates_version_without_replacing_completed_todos(tmp_path):
+    tool = TodoWriteTool(workspace=tmp_path)
+    created = await tool.invoke(
+        {"todos": [_todo("done", status="completed"), _todo("active", status="in_progress")]},
+        session=_session(),
+    )
+    cancelled = await TodoWriteTool(workspace=tmp_path).cancel_pending("session")
+    assert [todo.status.value for todo in cancelled] == ["completed", "cancelled"]
+    assert (await tool.load_snapshot("session"))["revision"] != created["revision"]
+
+
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("items", [
+    [_todo(), _todo()],
+    [_todo(status="in_progress"), _todo("another", status="in_progress")],
+    [_todo(status="unknown")],
+])
+async def test_todo_write_rejects_invalid_list_without_saving(tmp_path, items):
+    tool = TodoWriteTool(workspace=tmp_path)
+    with pytest.raises(BaseError):
+        await tool.invoke({"todos": items}, session=_session())
+    assert (await tool.load_snapshot("session")) is None
+
+
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.parametrize("language", ["cn", "en"])
+def test_todo_write_schema_exposes_shared_optional_model_selection(tmp_path, language):
+    schema = TodoWriteTool(workspace=tmp_path, language=language).card.input_params
+    assert set(schema["properties"]) == {"todos", "revision"}
+    assert schema["required"] == ["todos"]
+    item = schema["properties"]["todos"]["items"]
+    assert set(item["required"]) == {"id", "content", "status"}
+    assert item["properties"]["selected_model_id"]["type"] == "string"
+
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.asyncio
+async def test_failed_atomic_replace_keeps_existing_plan(tmp_path, monkeypatch):
+    tool = TodoWriteTool(workspace=tmp_path)
+    before = await tool.invoke({"todos": [_todo()]}, session=_session())
+
+    def fail_replace(source, destination):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr("openjiuwen.core.sys_operation.local.fs_operation.os.replace", fail_replace)
+    with pytest.raises(BaseError, match="replace failed"):
+        await tool.invoke({"todos": [], "revision": before["revision"]}, session=_session())
+
+    assert await tool.load_snapshot("session") == before
+    assert {path.name for path in (tmp_path / "session").iterdir()} - {"todo.lock"} == {"todo.json"}
+
+
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.asyncio
+async def test_todo_write_keeps_valid_dependencies_and_rejects_dangling_ids(tmp_path):
+    path = tmp_path / "session" / "todo.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps([_todo("source"), _todo("target", depends_on=["source"])]))
+    tool = TodoWriteTool(workspace=tmp_path)
+    before = await tool.load_snapshot("session")
+    with pytest.raises(BaseError, match="missing dependency"):
+        await tool.invoke({"todos": [_todo("target")], "revision": before["revision"]}, session=_session())
+    assert await tool.load_snapshot("session") == before
+
+
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.parametrize(("language", "rules", "list_rules", "model_rule"), [
+    (
+        "cn",
+        ("多步", "简单单步", "开始前", "可验证的里程碑", "首次提交", "最多一项", "验证后", "同一次整表提交"),
+        ("完整有序列表", "原 ID", "省略已有 ID 即删除", "[]"),
+        "省略时保留",
+    ),
+    (
+        "en",
+        ("multi-step", "simple single-step", "before starting", "verifiable milestones", "after verification",
+         "first write", "at most one", "one full-list write"),
+        ("full ordered list", "original IDs", "Omitting an existing ID deletes", "[]"),
+        "Omitting preserves",
+    ),
+])
+def test_todo_card_explains_when_to_plan_and_how_to_replace_safely(
+    tmp_path, language, rules, list_rules, model_rule,
+):
+    card = TodoWriteTool(workspace=tmp_path, language=language).card
+    for rule in rules:
+        assert rule.casefold() in card.description.casefold()
+    properties = card.input_params["properties"]
+    for rule in list_rules:
+        assert rule.casefold() in properties["todos"]["description"].casefold()
+    for rule in ("todo_snapshot", "conflict=true"):
+        assert rule in properties["revision"]["description"]
+    item_fields = properties["todos"]["items"]["properties"]
+    assert model_rule in item_fields["selected_model_id"]["description"]
+    for status in item_fields["status"]["enum"]:
+        assert status in item_fields["status"]["description"]
+
+
+@pytest_asyncio.fixture
+async def close_todo_storage_locks():
+    yield
+    from openjiuwen.core.sys_operation.local._rw_lock_manager import ReadWriteLockManager
+    await ReadWriteLockManager.stop()
+
+
+class _SandboxTodoGateway:
+    """An isolated gateway test double implementing atomic provider-side CAS."""
+
+    def __init__(self):
+        self.files = {}
+        self.calls = []
+        self.lock = asyncio.Lock()
+        self.read_error = None
+        self.write_error = None
+        self.concurrent_item = None
+        self.allow_unconditional = False
+
+    async def invoke(self, op_type, method, **params):
+        assert op_type == "fs"
+        self.calls.append((method, params))
+        path = params["path"]
+        assert path.startswith("/sandbox/todos/")
+        async with self.lock:
+            if method == "read_file":
+                if self.read_error:
+                    return {"code": 199000, "message": self.read_error}
+                if path not in self.files:
+                    return {"code": 199000, "message": f"File not found: {path}"}
+                return {"code": 0, "message": "ok", "data": {
+                    "path": path, "mode": "bytes", "content": self.files[path],
+                }}
+            assert method == "write_file"
+            if self.write_error:
+                return {"code": 199000, "message": self.write_error}
+            if self.concurrent_item is not None:
+                items = json.loads(self.files[path])
+                items.append(self.concurrent_item)
+                self.files[path] = json.dumps(items, ensure_ascii=False).encode("utf-8")
+                self.concurrent_item = None
+            condition = params["options"]
+            current = self.files.get(path)
+            if condition is None:
+                assert self.allow_unconditional
+                conflict = False
+            elif condition.get("create_if_absent"):
+                conflict = current is not None
+            else:
+                assert "expected_content_sha256" in condition
+                conflict = (
+                    current is None or hashlib.sha256(current).hexdigest() != condition["expected_content_sha256"]
+                )
+            if conflict:
+                from openjiuwen.core.common.exception.codes import StatusCode
+                return {"code": StatusCode.SYS_OPERATION_FILE_VERSION_CONFLICT.code, "message": "version conflict"}
+            assert params["mode"] == "bytes" and params["prepend_newline"] is False
+            self.files[path] = params["content"]
+            return {"code": 0, "message": "ok", "data": {
+                "path": path, "mode": "bytes", "size": len(params["content"]),
+            }}
+
+
+@pytest.fixture
+def sandbox_todo_store(monkeypatch):
+    from openjiuwen.core.sys_operation import OperationMode, SysOperation, SysOperationCard
+    from openjiuwen.core.sys_operation.config import SandboxGatewayConfig
+    from openjiuwen.harness.tools import todo as module
+
+    operation = SysOperation(SysOperationCard(
+        id="todo-sandbox-test", mode=OperationMode.SANDBOX,
+        gateway_config=SandboxGatewayConfig(
+            launcher_config={"launcher_type": "pre_deploy", "base_url": "http://sandbox.invalid"},
+            supports_conditional_write=True,
+        ),
+    ))
+    gateway = _SandboxTodoGateway()
+    operation.fs()._gateway_client = gateway
+
+    def forbid_host_path(*_args, **_kwargs):
+        raise AssertionError("Sandbox Todo must not resolve a path on the host")
+
+    monkeypatch.setattr(module, "Path", forbid_host_path)
+    tool = TodoWriteTool(workspace="/sandbox/todos", language="en", operation=operation)
+    return tool, operation, gateway
+
+
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.asyncio
+async def test_sandbox_todo_first_write_update_and_reopen_use_the_gateway(sandbox_todo_store):
+    tool, operation, gateway = sandbox_todo_store
+    assert gateway.files == {}
+    assert await tool.load_snapshot("session") is None
+    created = await tool.invoke({"todos": [_todo()]}, session=_session())
+    reopened = TodoWriteTool("/sandbox/todos", operation=operation)
+    assert await reopened.load_snapshot("session") == created
+    updated = await reopened.invoke({"todos": [_todo(status="completed")], "revision": created["revision"]},
+                                    session=_session())
+    assert updated["todos"][0]["status"] == "completed"
+    path = "/sandbox/todos/session/todo.json"
+    assert updated["revision"] == hashlib.sha256(gateway.files[path]).hexdigest()
+    writes = [params for method, params in gateway.calls if method == "write_file"]
+    assert writes[0]["options"] == {"create_if_absent": True}
+    assert writes[1]["options"] == {"expected_content_sha256": created["revision"]}
+
+
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.asyncio
+async def test_sandbox_todo_conflicts_do_not_overwrite_the_winner(sandbox_todo_store):
+    tool, operation, _gateway = sandbox_todo_store
+    other = TodoWriteTool("/sandbox/todos", operation=operation)
+    results = await asyncio.gather(
+        tool.invoke({"todos": [_todo("first")]}, session=_session()),
+        other.invoke({"todos": [_todo("second")]}, session=_session()),
+    )
+    assert sum(bool(result.get("conflict")) for result in results) == 1
+    snapshot = await tool.load_snapshot("session")
+    conflict = next(result for result in results if result.get("conflict"))
+    assert conflict["revision"] == snapshot["revision"]
+    assert conflict["todos"] == snapshot["todos"]
+
+
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.asyncio
+async def test_sandbox_status_sync_retries_on_conflict_and_preserves_new_items(sandbox_todo_store):
+    from openjiuwen.harness.schema.task import TodoStatus
+    tool, _operation, gateway = sandbox_todo_store
+    await tool.invoke({"todos": [_todo()]}, session=_session())
+    gateway.concurrent_item = _todo("concurrent")
+    await tool.sync_statuses("session", {"verify": TodoStatus.COMPLETED})
+    snapshot = await tool.load_snapshot("session")
+    assert [(item["id"], item["status"]) for item in snapshot["todos"]] == [
+        ("verify", "completed"), ("concurrent", "pending"),
+    ]
+    await tool.cancel_pending("session")
+    assert [item.status.value for item in await tool.load_todos("session")] == ["completed", "cancelled"]
+
+
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.asyncio
+async def test_sandbox_storage_errors_are_not_treated_as_missing_files(sandbox_todo_store):
+    tool, _operation, gateway = sandbox_todo_store
+    gateway.read_error = "Permission denied"
+    with pytest.raises(OSError, match="Permission denied"):
+        await tool.load_snapshot("session")
+    assert not any(method == "write_file" for method, _params in gateway.calls)
+    gateway.read_error = None
+    before = await tool.invoke({"todos": [_todo()]}, session=_session())
+    gateway.write_error = "Storage unavailable"
+    with pytest.raises(BaseError, match="Storage unavailable"):
+        await tool.invoke({"todos": [], "revision": before["revision"]}, session=_session())
+    assert await tool.load_snapshot("session") == before
+
+
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.parametrize("session_id", ["../escape", "/absolute", "C:/outside", "", "."])
+def test_sandbox_todo_rejects_escaping_session_paths(sandbox_todo_store, session_id):
+    tool, _operation, gateway = sandbox_todo_store
+    with pytest.raises(ValueError, match="Invalid todo session ID"):
+        tool._path(session_id)
+    assert gateway.calls == []
+
+
+@pytest.mark.usefixtures("close_todo_storage_locks")
+def test_todo_rejects_backends_without_atomic_conditional_writes(sandbox_todo_store):
+    _tool, operation, gateway = sandbox_todo_store
+    operation.fs().supports_conditional_write = False
+    with pytest.raises(ValueError, match="atomic conditional writes"):
+        TodoWriteTool("/sandbox/todos", operation=operation)
+    assert gateway.files == {}
+
+
+@pytest.mark.asyncio
+async def test_sandbox_todo_serializes_whole_updates_with_host_lock(sandbox_todo_store):
+    _, operation, gateway = sandbox_todo_store
+    operation.fs().supports_conditional_write = False
+    gateway.allow_unconditional = True
+    lock = asyncio.Lock()
+    first = TodoWriteTool("/sandbox/todos", operation=operation, storage_lock=lambda _path: lock)
+    second = TodoWriteTool("/sandbox/todos", operation=operation, storage_lock=lambda _path: lock)
+
+    created = await first.invoke({"todos": [_todo()]}, session=_session())
+    revision = created["revision"]
+    variants = [dict(_todo(), content="first update"), dict(_todo(), content="second update")]
+    results = await asyncio.gather(
+        first.invoke({"todos": [variants[0]], "revision": revision}, session=_session()),
+        second.invoke({"todos": [variants[1]], "revision": revision}, session=_session()),
+    )
+
+    winner, = [result for result in results if not result.get("conflict")]
+    conflict, = [result for result in results if result.get("conflict")]
+    assert conflict["revision"] == winner["revision"]
+    assert await second.load_snapshot(_session().get_session_id()) == winner
+    writes = [request for method, request in gateway.calls if method == "write_file"]
+    assert len(writes) == 2
+    assert all(request["options"] is None for request in writes)
+
+
+@pytest.mark.asyncio
+async def test_sandbox_todo_holds_host_lock_until_cancelled_write_finishes(sandbox_todo_store, monkeypatch):
+    _, operation, gateway = sandbox_todo_store
+    operation.fs().supports_conditional_write = False
+    gateway.allow_unconditional = True
+    lock = asyncio.Lock()
+    tool = TodoWriteTool("/sandbox/todos", operation=operation, storage_lock=lambda _path: lock)
+    write_started = asyncio.Event()
+    allow_write = asyncio.Event()
+    invoke = gateway.invoke
+
+    async def slow_gateway(op_type, method, **params):
+        if method == "write_file":
+            write_started.set()
+            await allow_write.wait()
+        return await invoke(op_type, method, **params)
+
+    monkeypatch.setattr(gateway, "invoke", slow_gateway)
+    writer = asyncio.create_task(tool.invoke({"todos": [_todo()]}, session=_session()))
+    await asyncio.wait_for(write_started.wait(), timeout=1)
+    writer.cancel()
+    await asyncio.sleep(0)
+    try:
+        assert lock.locked()
+        assert not writer.done()
+    finally:
+        allow_write.set()
+        with pytest.raises(asyncio.CancelledError):
+            await writer
+
+    assert not lock.locked()
+    assert await tool.load_snapshot(_session().get_session_id()) is not None
+
+
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.asyncio
+async def test_todo_honors_local_sys_operation_path_restrictions(tmp_path):
+    from openjiuwen.core.sys_operation import SysOperation, SysOperationCard
+    from openjiuwen.core.sys_operation.config import LocalWorkConfig
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    operation = SysOperation(SysOperationCard(id="restricted-todo", work_config=LocalWorkConfig(
+        sandbox_root=[str(allowed)], restrict_to_sandbox=True,
+    )))
+    outside = tmp_path / "outside"
+    tool = TodoWriteTool(outside, operation=operation)
+    with pytest.raises(BaseError):
+        await tool.invoke({"todos": [_todo()]}, session=_session())
+    assert not outside.exists()
+
+
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_host_lock", [False, True])
+async def test_sandbox_task_planning_registration_snapshot_and_status_sync(sandbox_todo_store, use_host_lock):
+    from unittest.mock import AsyncMock
+    from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+    from openjiuwen.harness.deep_agent import DeepAgent
+    from openjiuwen.harness.rails.task_planning_rail import TaskPlanningRail
+    from openjiuwen.harness.schema.config import DeepAgentConfig
+    from openjiuwen.harness.schema.state import DeepAgentState
+    from openjiuwen.harness.schema.task import TaskPlan, TodoItem, TodoStatus
+    from openjiuwen.harness.workspace.workspace import Workspace
+
+    _tool, operation, gateway = sandbox_todo_store
+    if use_host_lock:
+        operation.fs().supports_conditional_write = False
+        gateway.allow_unconditional = True
+    agent = DeepAgent(AgentCard(id="sandbox-todo-rail", name="sandbox-todo-rail"))
+    agent.configure(DeepAgentConfig(
+        sys_operation=operation,
+        workspace=Workspace(root_path="/sandbox", directories=[{"name": "todo", "path": "todos"}]),
+    ))
+    rail = TaskPlanningRail()
+    if use_host_lock:
+        lock = asyncio.Lock()
+        rail.todo_storage_lock = lambda _path: lock
+    rail.init(agent)
+    tool = rail._find_todo_tool()
+    assert tool is not None and tool.fs is operation.fs()
+    manager = SimpleNamespace(add_section=AsyncMock(), clear_section=AsyncMock())
+    state = DeepAgentState(task_plan=TaskPlan(goal="verify", tasks=[
+        TodoItem(id="verify", content="Task verify", status=TodoStatus.COMPLETED),
+    ]))
+    ctx = SimpleNamespace(
+        session=_session(), agent=SimpleNamespace(prompt_attachment_manager=manager, load_state=lambda _session: state),
+    )
+    try:
+        await tool.invoke({"todos": [_todo()]}, session=ctx.session)
+        await rail.after_task_iteration(ctx)
+        await rail._publish_todo_snapshot(ctx)
+        snapshot = json.loads(manager.add_section.await_args.kwargs["content"])
+        assert snapshot == await tool.load_snapshot("session")
+        assert snapshot["todos"][0]["status"] == "completed"
+        assert gateway.files
+        assert all(params["path"].startswith("/sandbox/todos/") for _method, params in gateway.calls)
+    finally:
+        rail.uninit(agent)
+
+
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.asyncio
+async def test_failed_conditional_create_leaves_no_partial_todo_file(tmp_path, monkeypatch):
+    from openjiuwen.core.sys_operation.local import fs_operation as module
+    tool = TodoWriteTool(tmp_path)
+
+    def fail_publish(source, destination):
+        raise OSError("atomic publish failed")
+
+    monkeypatch.setattr(module.os, "link", fail_publish)
+    with pytest.raises(BaseError, match="atomic publish failed"):
+        await tool.invoke({"todos": [_todo()]}, session=_session())
+    assert await tool.load_snapshot("session") is None
+    assert list((tmp_path / "session").iterdir()) == []
+
+
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.asyncio
+async def test_conditional_todo_update_keeps_target_permission_checks(tmp_path, monkeypatch):
+    from openjiuwen.core.sys_operation.local import fs_operation as module
+    tool = TodoWriteTool(tmp_path)
+    before = await tool.invoke({"todos": [_todo()]}, session=_session())
+    target = tmp_path / "session" / "todo.json"
+    original_access = module.os.access
+    monkeypatch.setattr(
+        module.os, "access", lambda path, mode: False if path == target else original_access(path, mode),
+    )
+    with pytest.raises(BaseError, match="Permission denied"):
+        await tool.invoke({"todos": [], "revision": before["revision"]}, session=_session())
+    assert await tool.load_snapshot("session") == before

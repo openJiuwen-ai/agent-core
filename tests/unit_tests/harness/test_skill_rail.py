@@ -9,9 +9,12 @@ from typing import Any, Dict, List
 
 import pytest
 
+from openjiuwen.core.context_engine.context.context import SessionModelContext
+from openjiuwen.core.context_engine.schema.config import ContextEngineConfig
 from openjiuwen.core.foundation.llm.model import init_model
-from openjiuwen.core.foundation.llm.schema.message import SystemMessage
+from openjiuwen.core.foundation.llm.schema.message import SystemMessage, UserMessage
 from openjiuwen.core.runner.runner import Runner
+from openjiuwen.core.single_agent.agents.react_agent import ReActAgent
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ModelCallInputs
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.core.sys_operation import (
@@ -766,6 +769,138 @@ async def test_skill_rail_reload_updated_skill_by_update_at(tmp_path: Path):
     )
     await skill_rail.before_invoke(ctx2)
     assert skill_rail.load_calls == ["invoice-parser"]
+
+
+@pytest.mark.asyncio
+async def test_skill_catalog_compact_root_uses_attachment(tmp_path: Path):
+    from types import SimpleNamespace
+
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir()
+    _write_skill(skills_root, "invoice-parser", "Parse invoice PDF files")
+    rail = SkillUseRail(
+        skills_dir=str(skills_root), skill_mode="all", include_tools=False, catalog_attachment=True,
+    )
+    rail.set_sys_operation(_make_sys_operation(tmp_path))
+    builder = SystemPromptBuilder()
+    manager = PromptAttachmentManager()
+    rail.init(SimpleNamespace(
+        system_prompt_builder=builder, prompt_attachment_manager=manager, ability_manager=None,
+        load_state=lambda session: SimpleNamespace(plan_mode=SimpleNamespace(mode="normal")),
+    ))
+    ctx = AgentCallbackContext(agent=None, inputs=ModelCallInputs(tools=[]), session=_SessionState("session-a"))
+    await rail.before_invoke(ctx)
+    attachments = await manager.collect_for_session("session-a")
+    assert [(item.section, "invoice-parser" in item.content) for item in attachments] == [
+        ("skills.catalog", True),
+    ]
+    assert not builder.has_section("skills")
+
+
+@pytest.mark.asyncio
+async def test_skill_catalog_refreshes_if_the_visible_view_changes_during_attachment_write(tmp_path: Path, monkeypatch):
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir()
+    _write_skill(skills_root, "invoice-parser", "Original invoice description")
+    rail = SkillUseRail(
+        skills_dir=str(skills_root), skill_mode="all", include_tools=False, catalog_attachment=True,
+    )
+    rail.set_sys_operation(_make_sys_operation(tmp_path))
+    rail.system_prompt_builder = SystemPromptBuilder(language="en")
+    rail.attachment_manager = manager = PromptAttachmentManager()
+    original_add = manager.add_section
+    catalog_writes = []
+
+    async def add_with_refresh(*args, **kwargs):
+        result = await original_add(*args, **kwargs)
+        if kwargs.get("section") == "skills.catalog":
+            catalog_writes.append(kwargs["content"])
+            if len(catalog_writes) == 1:
+                _write_skill(skills_root, "invoice-parser", "Updated invoice description")
+                await rail.reload_skills()
+        return result
+
+    monkeypatch.setattr(manager, "add_section", add_with_refresh)
+    ctx = AgentCallbackContext(agent=None, inputs=ModelCallInputs(tools=[]), session=_SessionState("catalog-race"))
+    await rail.before_invoke(ctx)
+
+    attachments = await manager.collect_for_session("catalog-race")
+    assert len(catalog_writes) == 2
+    assert len(attachments) == 1 and attachments[0].section == "skills.catalog"
+    assert "Updated invoice description" in attachments[0].content
+    assert "Original invoice description" not in attachments[0].content
+
+
+@pytest.mark.asyncio
+async def test_attached_skill_catalog_updates_summary_and_rebuilds_current_directory(tmp_path: Path):
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir()
+    _write_skill(skills_root, "invoice-parser", "Original invoice description")
+    removed = _write_skill(skills_root, "obsolete-skill", "Old skill description")
+    rail = SkillUseRail(
+        skills_dir=str(skills_root), skill_mode="all", include_tools=False, catalog_attachment=True,
+        evolution_store=_DummyEvolutionStore({"invoice-parser": "Keep this experience."}),
+    )
+    rail.set_sys_operation(_make_sys_operation(tmp_path))
+    rail.system_prompt_builder = SystemPromptBuilder(language="en")
+    rail.attachment_manager = manager = PromptAttachmentManager()
+    agent = ReActAgent(AgentCard(id="skill-agent", name="skill-agent"))
+    agent.prompt_attachment_manager = manager
+    session = _SessionState("skills-session")
+    query = UserMessage(content="Review invoices")
+    context = SessionModelContext("ctx", "skills-session", ContextEngineConfig(), history_messages=[query], processors=[])
+    ctx = AgentCallbackContext(
+        agent=agent, session=session, context=context, inputs=ModelCallInputs(messages=[query]),
+    )
+    await rail.before_invoke(ctx)
+    await rail.before_model_call(ctx)
+    assert session.get_state("skill_catalog_baseline") is None
+    await agent._sync_prompt_attachments(ctx, context)
+
+    _write_skill(skills_root, "invoice-parser", "Updated invoice description")
+    (removed / "SKILL.md").unlink()
+    _write_skill(skills_root, "new-skill", "New skill description")
+    await rail.before_model_call(ctx)
+    items = {item.section: item.content for item in await manager.collect_for_session("skills-session")}
+    assert "Original invoice description" in items["skills.catalog"]
+    assert "Updated invoice description" in items["skills.runtime_changes"]
+    assert "new-skill" in items["skills.runtime_changes"]
+    assert "obsolete-skill" in items["skills.runtime_changes"]
+    await agent._sync_prompt_attachments(ctx, context)
+
+    # The skill-loading baseline survives losing the model's catalog messages.
+    restored = SessionModelContext(
+        "restored", "skills-session", ContextEngineConfig(), history_messages=[query], processors=[],
+    )
+    ctx.context = restored
+    await rail.before_model_call(ctx)
+    await agent._sync_prompt_attachments(ctx, restored)
+    items = {item.section: item.content for item in await manager.collect_for_session("skills-session")}
+    assert "Updated invoice description" in items["skills.catalog"]
+    assert "new-skill" in items["skills.catalog"]
+    assert "obsolete-skill" not in items["skills.catalog"]
+    assert "Keep this experience." in items["skills.runtime_changes"]
+    assert "Newly available skills" not in items["skills.runtime_changes"]
+    assert session.get_state("skill_use")["baseline_skills"][0]["description"] == "Original invoice description"
+
+    # The release rail refreshes inline; a compression rebuild must use that
+    # path rather than depend on develop's asynchronous scan implementation.
+    await agent._sync_prompt_attachments(ctx, restored, force_snapshot=True)
+    items = {item.section: item.content for item in await manager.collect_for_session("skills-session")}
+    assert "Updated invoice description" in items["skills.catalog"]
+    assert "new-skill" in items["skills.catalog"]
+    assert "obsolete-skill" not in items["skills.catalog"]
+
+    # After committing the rebuild, the same state produces no further delta.
+    await rail.before_model_call(ctx)
+    assert await manager.sync_to_context(restored, "skills-session") is None
+
+    for name in ("invoice-parser", "new-skill"):
+        (skills_root / name / "SKILL.md").unlink()
+    await rail.before_model_call(ctx)
+    await agent._sync_prompt_attachments(ctx, restored)
+    assert not await manager.collect_for_session("skills-session")
+    assert session.get_state("skill_catalog_baseline") == []
 
 
 @pytest.mark.asyncio

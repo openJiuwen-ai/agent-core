@@ -103,6 +103,7 @@ from openjiuwen.core.single_agent.rail.base import (
     ModelCallInputs,
     SteeringDrainInputs,
     UserMessageInputs,
+    _NonRetryableRailError,
     bind_usage_attribution,
     bind_usage_invocation_id,
     claim_terminal_frame,
@@ -140,6 +141,7 @@ _SKILLS_SECTION = "legacy_skills"
 _IDENTITY_SECTION_PRIORITY = 10
 _SKILLS_SECTION_PRIORITY = 90
 _PROMPT_ATTACHMENT_COMMIT_CALLBACKS_KEY = "_openjiuwen_prompt_attachment_commit_callbacks"
+_PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY = "_openjiuwen_prompt_attachment_rebuild_callbacks"
 _IMAGE_INPUT_SCAN_MAX_DEPTH = 8
 # UserMessage metadata: content indexes of tool images the model sees only until
 # it answers (multimodal item ``"keep_in_context": False``).
@@ -586,6 +588,10 @@ class InterruptionState(BaseInterruptionState):
 # Check of one final model request: None lets the call go ahead; a result dict ends the round
 # without calling the model (see ReActAgent.set_final_request_check).
 FinalRequestCheck = Callable[[AgentCallbackContext], Awaitable[Optional[Dict[str, Any]]]]
+
+
+class _PromptAttachmentRecoveryError(_NonRetryableRailError):
+    """The final request could not recover its required attachment snapshot."""
 
 
 class ReActAgent(BaseAgent):
@@ -1037,7 +1043,9 @@ class ReActAgent(BaseAgent):
             ctx.inputs = previous_inputs
         if not parts:
             return
-        await self._sync_prompt_attachments(ctx, context)
+        attachment_manager = getattr(self, "prompt_attachment_manager", None)
+        if getattr(attachment_manager, "group_after_user_message", False) is not True:
+            await self._sync_prompt_attachments(ctx, context)
         body = "\n".join(parts)
         await context.add_messages(
             UserMessage(
@@ -1135,6 +1143,8 @@ class ReActAgent(BaseAgent):
         rail_attempt_cap = {"_rail_max_attempts": 1} if finalizing else {}
         try:
             ai_message = await self._railed_model_call(ctx, **rail_attempt_cap)
+        except _PromptAttachmentRecoveryError:
+            raise
         except Exception as exc:
             if ctx.extra.get("_model_exception_recovery_attempted"):
                 raise
@@ -1166,6 +1176,8 @@ class ReActAgent(BaseAgent):
                 react_iteration=int(ctx.extra.get("_react_iteration", 0) or 0),
             )
             ai_message = await self._railed_model_call(ctx, **rail_attempt_cap)
+        finally:
+            ctx.extra.pop(_PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY, None)
 
         if not isinstance(ai_message, AssistantMessage):
             return ai_message
@@ -1323,6 +1335,8 @@ class ReActAgent(BaseAgent):
         self,
         ctx: AgentCallbackContext,
         context: ModelContext,
+        *,
+        force_snapshot: bool = False,
     ) -> None:
         """Append changed prompt attachments to conversation history."""
         manager = getattr(self, "prompt_attachment_manager", None)
@@ -1330,18 +1344,25 @@ class ReActAgent(BaseAgent):
         if not callable(sync_to_context):
             return
         session_id = ctx.session.get_session_id() if ctx.session is not None else context.session_id()
-        try:
-            if self._is_team_agent:
-                await sync_to_context(context, session_id, trigger_events=False)
-            else:
-                await sync_to_context(context, session_id)
-        except Exception as exc:  # noqa: BLE001 - attachment updates must not block the model
-            logger.warning(
-                "[ReActAgent] prompt attachment history sync failed: %s",
-                exc,
-                exc_info=True,
-            )
-            return
+        if force_snapshot or await self._needs_prompt_attachment_recovery(ctx, context):
+            await self._rebuild_prompt_attachments(ctx)
+            try:
+                await sync_to_context(context, session_id, force_snapshot=True)
+            except Exception as exc:  # noqa: BLE001 - propagate a request preparation failure
+                raise _PromptAttachmentRecoveryError(f"failed to write prompt attachment snapshot: {exc}") from exc
+        else:
+            try:
+                if self._is_team_agent:
+                    await sync_to_context(context, session_id, trigger_events=False)
+                else:
+                    await sync_to_context(context, session_id)
+            except Exception as exc:  # noqa: BLE001 - preserve legacy best-effort updates
+                logger.warning(
+                    "[ReActAgent] prompt attachment history sync failed: %s",
+                    exc,
+                    exc_info=True,
+                )
+                return
 
         callbacks = ctx.extra.pop(_PROMPT_ATTACHMENT_COMMIT_CALLBACKS_KEY, [])
         if not isinstance(callbacks, list):
@@ -1360,20 +1381,53 @@ class ReActAgent(BaseAgent):
                     exc_info=True,
                 )
 
+    @staticmethod
+    async def _rebuild_prompt_attachments(ctx: AgentCallbackContext) -> None:
+        callbacks = ctx.extra.get(_PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY, {})
+        if not isinstance(callbacks, dict):
+            cause = TypeError(f"expected a dict, got {type(callbacks).__name__}")
+            raise _PromptAttachmentRecoveryError(
+                f"invalid prompt attachment rebuild callback registry: {cause}"
+            ) from cause
+        for section, rebuild in tuple(callbacks.items()):
+            try:
+                if not callable(rebuild):
+                    raise TypeError("callback is not callable")
+                result = rebuild()
+                if not inspect.isawaitable(result):
+                    raise TypeError("callback must return an awaitable")
+                if await result is False:
+                    raise RuntimeError("provider did not rebuild the section")
+            except Exception as exc:  # noqa: BLE001 - identify the failed section
+                raise _PromptAttachmentRecoveryError(
+                    f"prompt attachment rebuild callback for {section!r} failed: {exc}"
+                ) from exc
+
+    async def _needs_prompt_attachment_recovery(
+        self, ctx: AgentCallbackContext, context: ModelContext, *, window: ContextWindow | None = None,
+    ) -> bool:
+        manager = getattr(self, "prompt_attachment_manager", None)
+        if getattr(manager, "group_after_user_message", False) is not True or self._is_team_agent:
+            return False
+        session_id = ctx.session.get_session_id() if ctx.session is not None else context.session_id()
+        try:
+            return await manager.needs_compaction_recovery(context, session_id, window=window)
+        except Exception as exc:  # noqa: BLE001 - a failed check cannot authorize a request
+            raise _PromptAttachmentRecoveryError(f"failed to check prompt attachment snapshot: {exc}") from exc
+
     async def _build_model_context_window(
         self,
         ctx: AgentCallbackContext,
         *,
         model_client_config: Any = None,
         compose: bool = True,
+        commit_attachments: bool = True,
+        force_attachment_snapshot: bool = False,
     ) -> tuple[ContextWindow, tuple[tuple[ContextCategory, str, str], ...]]:
         """Build the final context window used by a model request.
 
-        Keep this preparation shared by the provider call and out-of-band
-        context operations that need to report the usage of the next request.
-        In particular, usage must observe the same prompt attachment sync,
-        context processors, truncation, and window mutators as the request
-        path instead of assembling a second approximate window.
+        Out-of-band usage keeps the same window projection but skips attachment
+        commits and processors that can rewrite context.
         """
         # Enforce the finalization boundary after BEFORE_MODEL_CALL rails, which
         # can otherwise reintroduce tools even when _call_model receives None.
@@ -1389,12 +1443,18 @@ class ReActAgent(BaseAgent):
             final_prompt = self.prompt_builder.render_sections(section.text for section in compose_output.sections)
             usage_prompt_sections = tuple(self._context_usage_prompt_sections(compose_output.sections))
         final_system = [SystemMessage(content=final_prompt)]
-        await self._sync_prompt_attachments(ctx, ctx.context)
+        if commit_attachments:
+            if force_attachment_snapshot:
+                await self._sync_prompt_attachments(ctx, ctx.context, force_snapshot=True)
+            else:
+                await self._sync_prompt_attachments(ctx, ctx.context)
 
         context_window_kwargs = self._build_context_window_kwargs(
             ctx,
             final_system,
         )
+        if not commit_attachments:
+            context_window_kwargs["run_processors"] = False
         attachment_manager = getattr(self, "prompt_attachment_manager", None)
         build_window_mutator = getattr(attachment_manager, "build_model_window_mutator", None)
         if callable(build_window_mutator):
@@ -1405,10 +1465,15 @@ class ReActAgent(BaseAgent):
                 model_client_config = getattr(self._llm, "model_client_config", None)
             if model_client_config is None:
                 model_client_config = getattr(self._config, "model_client_config", None)
+            compaction_options = (
+                {"track_compaction": True}
+                if getattr(attachment_manager, "group_after_user_message", False) is True else {}
+            )
             context_window_kwargs["window_mutators"] = [
                 build_window_mutator(
                     session_id=attachment_session_id,
                     model_client_config=model_client_config,
+                    **compaction_options,
                 )
             ]
         context_window_kwargs.setdefault("window_mutators", []).append(self._hide_answered_images_shown_once)
@@ -1922,10 +1987,12 @@ class ReActAgent(BaseAgent):
         if isinstance(attribution, dict):
             ctx.context_usage_attribution.update(attribution)
 
+        attachment_manager = getattr(self, "prompt_attachment_manager", None)
         context_window, usage_prompt_sections = await self._build_model_context_window(
             ctx,
             model_client_config=getattr(self._llm, "model_client_config", None),
             compose=False,
+            commit_attachments=getattr(attachment_manager, "group_after_user_message", False) is not True,
         )
 
         if isinstance(request_id, str) and request_id.strip():
@@ -2004,29 +2071,50 @@ class ReActAgent(BaseAgent):
             llm,
             self._config.kv_cache_affinity_config,
         )
-        for rebuild_attempt in range(2):
-            context_window, usage_prompt_sections = await self._build_model_context_window(
-                ctx,
-                model_client_config=getattr(llm, "model_client_config", None),
-            )
-            self._last_model_tools = list(ctx.inputs.tools or [])
+        rebuild_attachments = False
+        try:
+            for rebuild_attempt in range(2):
+                try:
+                    context_window, usage_prompt_sections = await self._build_model_context_window(
+                        ctx,
+                        model_client_config=getattr(llm, "model_client_config", None),
+                        force_attachment_snapshot=rebuild_attachments,
+                    )
+                except _PromptAttachmentRecoveryError:
+                    if rebuild_attempt:
+                        raise
+                    rebuild_attachments = True
+                    continue
 
-            # The final request is now known; an installed check may finish the round or
-            # replace the context and request one fresh build before the provider is called.
-            ctx.extra["_final_request_context_window"] = context_window
-            try:
-                finish = await self._final_request_finish(ctx)
-            finally:
-                ctx.extra.pop("_final_request_context_window", None)
-            rebuild = ctx.consume_context_rebuild_request()
-            if finish is not None:
-                if rebuild:
-                    raise RuntimeError("final request check cannot finish and rebuild the same model call")
-                return finish
-            if not rebuild:
-                break
-            if rebuild_attempt:
-                raise RuntimeError("final request check requested more than one context rebuild")
+                self._last_model_tools = list(ctx.inputs.tools or [])
+                rebuild_attachments = await self._needs_prompt_attachment_recovery(
+                    ctx, ctx.context, window=context_window,
+                )
+                if not rebuild_attachments:
+                    # The final check may finish the round or request one fresh build.
+                    ctx.extra["_final_request_context_window"] = context_window
+                    try:
+                        finish = await self._final_request_finish(ctx)
+                    finally:
+                        ctx.extra.pop("_final_request_context_window", None)
+                    rebuild = ctx.consume_context_rebuild_request()
+                    if finish is not None:
+                        if rebuild:
+                            raise RuntimeError("final request check cannot finish and rebuild the same model call")
+                        return finish
+                    rebuild_attachments = await self._needs_prompt_attachment_recovery(
+                        ctx, ctx.context, window=context_window,
+                    )
+                    if not rebuild and not rebuild_attachments:
+                        break
+                if rebuild_attempt:
+                    if rebuild_attachments:
+                        raise _PromptAttachmentRecoveryError(
+                            "compacted context is missing its prompt attachment snapshot"
+                        )
+                    raise RuntimeError("final request check requested more than one context rebuild")
+        finally:
+            ctx.extra.pop(_PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY, None)
 
         # Freeze the final-window report before the provider call.  The same
         # request-local object is used by post_call; post_call must not ask the
