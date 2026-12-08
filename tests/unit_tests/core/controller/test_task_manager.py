@@ -233,6 +233,27 @@ class TestTaskManager(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result), 3)  # parent + child + grandchild (with_children is recursive)
         self.assertEqual({t.task_id for t in result}, {"parent", "child", "grandchild"})
 
+    async def test_update_task_to_submitted_fires_notification(self):
+        """update_task re-submitting a task must fire the submitted callback"""
+        task = Task(
+            session_id="session1",
+            task_id="paused_task",
+            task_type="test_task",
+            description="Paused task",
+            priority=1,
+            status=TaskStatus.PAUSED
+        )
+        await self.task_manager.add_task(task)
+
+        notifications = []
+        self.task_manager.set_on_task_submitted(lambda: notifications.append("notify"))
+
+        task.status = TaskStatus.SUBMITTED
+        success = await self.task_manager.update_task(task)
+
+        self.assertTrue(success)
+        self.assertEqual(notifications, ["notify"])
+
     async def test_get_all_tasks(self):
         """Test getting all tasks when no filter is provided"""
         await self.task_manager.add_task(self.sample_tasks)
