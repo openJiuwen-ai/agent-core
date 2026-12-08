@@ -30,12 +30,32 @@ class PermissionLevel(str, Enum):
     UNDETERMINED = "undetermined"
 
 
+@dataclass(frozen=True)
+class PermissionMatch:
+    """A rule actually matched during evaluation, or a resource default.
+
+    ``source`` is a policy source id, never inferred from a display message.
+    Defaults have no source and ``is_default=True``. The trace is descriptive;
+    only PermissionResult.permission authorizes an operation.
+    """
+
+    category: str
+    target: str
+    permission: PermissionLevel
+    rule_id: str
+    source: str | None = None
+    operation: str | None = None
+    is_default: bool = False
+
+
 @dataclass
 class PermissionResult:
     permission: PermissionLevel
     matched_rule: str | None = None
     reason: str | None = None
     external_paths: list[str] | None = None
+    matches: tuple[PermissionMatch, ...] = ()
+    targets: tuple[PermissionMatch, ...] = ()
 
     @property
     def is_allowed(self) -> bool:
@@ -69,8 +89,9 @@ class PermissionConfirmResponse:
     feedback: str = ""
     auto_confirm: bool = False
     persist_allow: bool | None = None
-    authorization_mode: str = "allow"
-    authorization_scope: str = "exact"
+    # None lets the permission rail select the applicable default scope.
+    authorization_mode: str | None = None
+    authorization_scope: str | None = None
 
     def wants_permanent_persist(self) -> bool:
         if not self.approved or not self.auto_confirm:
@@ -142,6 +163,15 @@ class ShellGuardSection(TypedDict, total=False):
     builtin_rules_enabled: bool
     unknown_structure: bool
     interpreter_sink: bool
+    cross_tool_restrictions: bool  # Host opt-in: command DENY/ASK covers every shell entry; ALLOW stays scoped.
+
+
+class SoftDeleteSection(TypedDict, total=False):
+    """软删除与批量删除审批。``enabled`` 为真时删除进回收站/归档，并按数量审批。"""
+
+    enabled: bool
+    archive_dir: NotRequired[str]
+    batch_delete_threshold: NotRequired[int]  # 一次 shell 删除达到该文件数则 ASK；缺省 100，0 关闭计数
 
 
 class PermissionsSection(TypedDict, total=False):
@@ -152,6 +182,9 @@ class PermissionsSection(TypedDict, total=False):
 
     - 工具级策略由 :func:`openjiuwen.harness.security.permission_engine.toolguard.tool_policy.evaluate_tiered_policy` 评估。
     - 路径防护由 :mod:`openjiuwen.harness.security.file_guard` 评估（可独立关闭）。
+    - 宿主可在运行时副本上放 ``immutable_control_enabled``。这不是用户配置项，
+      缺省跟随 ``enabled``；为 false 时只跳过控制面写保护。``file_guard.enabled``
+      不控制这项保护。
 
     ``schema``（可选）：建议写 ``tiered_policy`` 等，便于人类阅读或与旧文档对齐；
     引擎**不**根据该字段切换实现路径。例如::
@@ -191,11 +224,13 @@ class PermissionsSection(TypedDict, total=False):
     file_guard: NotRequired[FileGuardSection]
     net_guard: NotRequired[NetGuardSection]
     shell_guard: NotRequired[ShellGuardSection]
+    soft_delete: NotRequired[SoftDeleteSection]
     external_directory: NotRequired[dict[str, str]]  # deprecated → file_guard
 
 
 __all__ = [
     "ApprovalOverrideEntry",
+    "SoftDeleteSection",
     "FileGuardDefaults",
     "FileGuardPathEntry",
     "FileGuardSection",

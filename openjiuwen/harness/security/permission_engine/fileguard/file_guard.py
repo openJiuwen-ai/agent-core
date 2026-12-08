@@ -8,6 +8,8 @@
 配置编译见 :func:`normalize_path_guard_config`（§5.5）；判定入口为
 :class:`FileGuardChecker`。
 """
+# Keep legacy normalization and the native checker together for compatibility.
+# pylint: disable=too-many-lines
 
 from __future__ import annotations
 
@@ -20,8 +22,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from openjiuwen.core.sys_operation.cwd import get_cwd
 from openjiuwen.harness.security.permission_engine.fileguard.glob_patterns import validated_glob_patterns
 from openjiuwen.harness.security.permission_engine.models import PermissionLevel, PermissionResult
+from openjiuwen.harness.security.permission_engine.match_trace import record_match, record_target
 from openjiuwen.harness.security.permission_engine.policy_sources import SOURCE_USER
 from openjiuwen.harness.security.permission_engine.toolguard.pattern_matchers import contains_path
 from openjiuwen.harness.security.permission_engine.toolguard.tool_categories import (
@@ -31,6 +35,8 @@ from openjiuwen.harness.security.permission_engine.toolguard.tool_categories imp
 from openjiuwen.harness.security.permission_engine.toolguard.tool_policy import (
     _PATH_TOOLS,
     _iter_path_strings,
+)
+from openjiuwen.harness.security.permission_engine.toolguard.tool_policy import (
     strictest as tiered_strictest,
 )
 
@@ -278,6 +284,7 @@ def normalize_path_guard_config(
         return _normalize_native(
             fg, ext=ext, workspace_root=ws, trusted_dirs=trusted,
             source_order=source_order, composed=composed,
+            composition=composition if composed else None,
         )
 
     return _normalize_legacy(
@@ -383,6 +390,7 @@ def _normalize_native(
     trusted_dirs: Sequence[Path],
     source_order: tuple[str, ...] = (),
     composed: bool = False,
+    composition: Mapping[str, Any] | None = None,
 ) -> EffectiveFileGuardConfig:
     raw_defaults = fg.get("defaults") if isinstance(fg.get("defaults"), dict) else {}
     # 若未写 defaults，可从 external_directory["*"] 迁移
@@ -428,7 +436,14 @@ def _normalize_native(
     ws_rule = _compile_workspace_axis_rule(fg.get("workspace"), workspace_root=workspace_root)
     if ws_rule is not None:
         if composed:
-            ws_rule = replace(ws_rule, source=SOURCE_USER, explicit_axes=frozenset({"read", "write", "exec"}))
+            axes = frozenset({"read", "write", "exec"})
+            source = SOURCE_USER
+            if composition and composition.get("schema_version") == 2:
+                source = composition.get("workspace_layer", SOURCE_USER)
+                axes = frozenset(axis for axis in ("read", "write", "exec") if axis in fg["workspace"])
+                if fg["workspace"].get("read") == "deny":
+                    axes |= {"write", "exec"}
+            ws_rule = replace(ws_rule, source=source, explicit_axes=axes)
         rules.append(ws_rule)
 
     # 运行时 trusted_dirs → allow 前缀（与 workspace 独立；项目 cwd / /add-dir 热更新）
@@ -537,7 +552,8 @@ def extract_paths_legacy(
         return [p for p, _action, _source in extract_accesses_native(tool_name, tool_args, workspace)]
     if is_shell_tool(tool_name, shell_tools_from_config(permission_config)):
         from openjiuwen.harness.security.permission_engine.fileguard.path_extract import (
-            extract_accesses_native, shell_type_for_file_access,
+            extract_accesses_native,
+            shell_type_for_file_access,
         )
 
         workdir = tool_args.get("workdir", "")
@@ -605,9 +621,18 @@ def _match_glob(pattern: str, path_posix: str) -> bool:
             out.append(re.escape(pattern[i]))
             i += 1
     try:
-        return bool(re.fullmatch("".join(out), path_posix))
+        return bool(re.fullmatch("".join(out), path_posix, flags=re.IGNORECASE if os.name == "nt" else 0))
     except re.error:
         return False
+
+
+def _coerce_guard_action(action: str) -> FileGuardAction:
+    """删除会改掉文件，策略轴仍走 write；展示和写前备份则使用独立的 delete。"""
+    if action in {"write", "delete"}:
+        return "write"
+    if action == "exec":
+        return "exec"
+    return "read"
 
 
 def _level_for_action(rule: FileGuardPathRule, action: FileGuardAction) -> PermissionLevel:
@@ -641,6 +666,7 @@ class FileGuardChecker:
         self,
         tool_name: str,
         tool_args: Mapping[str, Any],
+        *, literal_delete_targets: Sequence[Path] = (),
     ) -> PermissionResult | None:
         """评估路径层；无意见或全部 ALLOW 时返回 ``None``（不抬升 Pipeline A）。"""
         if not self._effective.enabled:
@@ -656,6 +682,12 @@ class FileGuardChecker:
                     matched_rule="file_guard:glob_pattern",
                 )
         workspace = self._effective.workspace_root
+        if workspace is None and self._effective.composed and (
+            self._permission_config.get("composition") or {}
+        ).get("schema_version") == 2:
+            # CWD resolves operands only. It is never compiled into a workspace
+            # grant: absolute/static rules and defaults must still be checked.
+            workspace = Path(get_cwd()).expanduser().resolve()
         if workspace is None:
             logger.debug("[file_guard] skip reason=no_workspace")
             return None
@@ -667,7 +699,7 @@ class FileGuardChecker:
             raw = extract_accesses_native(
                 tool_name, dict(tool_args), workspace, self._permission_config,
             )
-            accesses = [(p, act) for p, act, _src in raw]
+            accesses = [(p, _coerce_guard_action(act)) for p, act, _src in raw]
         else:
             paths = extract_paths_legacy(
                 tool_name, dict(tool_args), workspace, self._permission_config,
@@ -675,6 +707,30 @@ class FileGuardChecker:
             action = _tool_default_action(tool_name, self._permission_config)
             accesses = [(p, action) for p in paths]
 
+        accesses.extend((target, "write") for target in literal_delete_targets)
+        return self._evaluate_accesses(accesses)
+
+    def evaluate_accesses(
+        self, accesses: list[tuple[Path, FileGuardAction]],
+    ) -> PermissionResult | None:
+        """Evaluate concrete absolute resources reported by a trusted host.
+
+        The caller owns process authentication and path canonicalization. This
+        checks file policy only; control-plane protection must be checked first.
+        """
+        for path, action in accesses:
+            if not isinstance(path, Path) or not path.is_absolute():
+                raise ValueError("Runtime file access requires an absolute Path")
+            if action not in {"read", "write", "exec"}:
+                raise ValueError(f"Unsupported runtime file action: {action}")
+        if not self._effective.enabled:
+            return None
+        return self._evaluate_accesses(accesses)
+
+    def _evaluate_accesses(
+        self, accesses: list[tuple[Path, FileGuardAction]],
+    ) -> PermissionResult | None:
+        """Shared aggregation for extracted and directly reported accesses."""
         if not accesses:
             return None
 
@@ -683,6 +739,7 @@ class FileGuardChecker:
         matched_bits: list[str] = []
         for p, action in accesses:
             level, rule_id = self._resolve_one(p, action)
+            record_target("file", p, level, action)
             overall = tiered_strictest(overall, level)
             if level != PermissionLevel.ALLOW:
                 hit_external.append(p.as_posix())
@@ -715,6 +772,34 @@ class FileGuardChecker:
             external_paths=hit_external or None,
         )
 
+    def allows_workspace_delete(self, targets: Sequence[Path]) -> bool:
+        """Require an active v2 workspace write grant and normal path decisions."""
+        cfg = self._permission_config or {}
+        composition = cfg.get("composition") or {}
+        guard = cfg.get("file_guard") or {}
+        workspace = guard.get("workspace") or {}
+        layer = composition.get("workspace_layer", SOURCE_USER)
+        root = self._effective.workspace_root
+        if root is None:
+            return False
+        try:
+            return bool(
+                targets
+                and self._effective.enabled
+                and self._effective.mode == "native"
+                and composition.get("schema_version") == 2
+                and layer in self._effective.source_order
+                and workspace.get("write") == "allow"
+                and all(
+                    target.is_absolute()
+                    and root in target.resolve().parents
+                    and self._resolve_one(target, "write")[0] == PermissionLevel.ALLOW
+                    for target in targets
+                )
+            )
+        except (OSError, RuntimeError, ValueError):
+            return False
+
     def collect_ask_accesses(
         self,
         tool_name: str,
@@ -727,6 +812,10 @@ class FileGuardChecker:
         if not self._effective.enabled:
             return []
         workspace = self._effective.workspace_root
+        if workspace is None and self._effective.composed and (
+            self._permission_config.get("composition") or {}
+        ).get("schema_version") == 2:
+            workspace = Path(get_cwd()).expanduser().resolve()
         if workspace is None:
             return []
 
@@ -736,7 +825,7 @@ class FileGuardChecker:
             raw = extract_accesses_native(
                 tool_name, dict(tool_args), workspace, self._permission_config,
             )
-            accesses = [(p, act) for p, act, _src in raw]
+            accesses = [(p, _coerce_guard_action(act)) for p, act, _src in raw]
         else:
             paths = extract_paths_legacy(
                 tool_name, dict(tool_args), workspace, self._permission_config,
@@ -764,7 +853,7 @@ class FileGuardChecker:
     ) -> tuple[PermissionLevel, str | None]:
         if self._effective.composed:
             return self._resolve_composed(path, action)
-        path_posix = path.as_posix()
+        path_posix = os.path.normcase(path.as_posix()).replace("\\", "/")
         best_prefix: tuple[int, FileGuardPathRule] | None = None
         glob_hits: list[PermissionLevel] = []
 
@@ -772,9 +861,10 @@ class FileGuardChecker:
             if rule.match == "glob":
                 if _match_glob(rule.path.replace("\\", "/"), path_posix):
                     glob_hits.append(_level_for_action(rule, action))
+                    record_match("file", path, _level_for_action(rule, action), rule.path, rule.source, action)
                 continue
             # prefix
-            prefix = rule.path.rstrip("/")
+            prefix = os.path.normcase(rule.path).replace("\\", "/").rstrip("/")
             if path_posix == prefix or path_posix.startswith(prefix + "/"):
                 # also accept contains_path for Windows drive quirks
                 if contains_path(prefix, path) or path_posix == prefix or path_posix.startswith(prefix + "/"):
@@ -786,6 +876,7 @@ class FileGuardChecker:
         rule_id: str | None = None
         if best_prefix is not None:
             candidates.append(_level_for_action(best_prefix[1], action))
+            record_match("file", path, candidates[-1], best_prefix[1].path, best_prefix[1].source, action)
             rule_id = f"file_guard:prefix:{best_prefix[1].path}"
         candidates.extend(glob_hits)
         if glob_hits and rule_id is None:
@@ -798,6 +889,7 @@ class FileGuardChecker:
 
         # 未命中 paths → defaults
         defaults = self._effective.defaults
+        record_match("file", path, getattr(defaults, action), "file_guard:defaults", operation=action, is_default=True)
         if action == "write":
             return defaults.write, "file_guard:defaults"
         if action == "exec":
@@ -807,7 +899,7 @@ class FileGuardChecker:
     def _resolve_composed(
         self, path: Path, action: FileGuardAction,
     ) -> tuple[PermissionLevel, str | None]:
-        path_posix = path.as_posix()
+        path_posix = os.path.normcase(path.as_posix()).replace("\\", "/")
         hits: dict[str, list[tuple[int, PermissionLevel, FileGuardPathRule]]] = {
             source: [] for source in self._effective.source_order
         }
@@ -818,13 +910,14 @@ class FileGuardChecker:
                 if _match_glob(rule.path.replace("\\", "/"), path_posix):
                     hits[rule.source].append((0, _level_for_action(rule, action), rule))
                 continue
-            prefix = rule.path.rstrip("/")
+            prefix = os.path.normcase(rule.path).replace("\\", "/").rstrip("/")
             if path_posix == prefix or path_posix.startswith(prefix + "/"):
                 hits[rule.source].append((len(prefix), _level_for_action(rule, action), rule))
 
         for source in self._effective.source_order:
             for _length, level, rule in hits[source]:
                 if level == PermissionLevel.DENY:
+                    record_match("file", path, level, rule.path, source, action)
                     return level, f"file_guard:source:{source}:{rule.match}:{rule.path}"
         for source in self._effective.source_order:
             if not hits[source]:
@@ -833,8 +926,11 @@ class FileGuardChecker:
             globs = [hit for hit in hits[source] if hit[2].match == "glob"]
             candidates = ([max(prefixes, key=lambda hit: hit[0])] if prefixes else []) + globs
             chosen = min(candidates, key=lambda hit: _LEVEL_ORDER[hit[1]])
+            for _length, level, rule in candidates:
+                record_match("file", path, level, rule.path, source, action)
             return chosen[1], f"file_guard:source:{source}:{chosen[2].match}:{chosen[2].path}"
         defaults = self._effective.defaults
+        record_match("file", path, getattr(defaults, action), "file_guard:defaults", operation=action, is_default=True)
         return getattr(defaults, action), "file_guard:defaults"
 
 

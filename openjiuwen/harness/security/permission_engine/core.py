@@ -26,9 +26,19 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, cast
 
+from openjiuwen.core.common.exception.errors import BaseError
+from openjiuwen.harness.security.permission_engine.delguard.deletion_guard import (
+    DeletionGuard,
+    build_deletion_guard,
+)
 from openjiuwen.harness.security.permission_engine.fileguard.file_guard import (
+    FileGuardAction,
     FileGuardChecker,
     build_file_guard_checker,
+)
+from openjiuwen.harness.security.permission_engine.fileguard.git_control_plane import (
+    GIT_CONTROL_PLANE_RULE,
+    GitControlPlaneGuard,
 )
 from openjiuwen.harness.security.permission_engine.fileguard.immutable_control_plane import (
     ImmutableControlPlaneGuard,
@@ -37,10 +47,12 @@ from openjiuwen.harness.security.permission_engine.fileguard.sensitive_paths imp
     merge_package_sensitive_paths,
 )
 from openjiuwen.harness.security.permission_engine.host import ToolPermissionHost
-from openjiuwen.harness.security.permission_engine.models import PermissionsSection
+from openjiuwen.harness.security.permission_engine.match_trace import record_match, traced_permission
 from openjiuwen.harness.security.permission_engine.models import (
     PermissionLevel,
+    PermissionMatch,
     PermissionResult,
+    PermissionsSection,
 )
 from openjiuwen.harness.security.permission_engine.netguard.net_guard import (
     NetGuardChecker,
@@ -53,6 +65,7 @@ from openjiuwen.harness.security.permission_engine.netguard.net_urls import (
 from openjiuwen.harness.security.permission_engine.policy_sources import (
     SOURCE_BUILTIN,
     SOURCE_USER,
+    SOURCE_USER_GROUP,
     validate_source_order,
 )
 from openjiuwen.harness.security.permission_engine.toolguard.builtin_rules import (
@@ -65,7 +78,15 @@ from openjiuwen.harness.security.permission_engine.toolguard.tool_policy import 
     matched_rule_uses_approval_override,
     maybe_escalate_shell_operators,
     strict_tool_command_merge_enabled,
+)
+from openjiuwen.harness.security.permission_engine.toolguard.tool_policy import (
     strictest as tiered_policy_strictest,
+)
+from openjiuwen.harness.security.permission_engine.toolguard.workspace_delete import (
+    LocalDeleteExecution,
+    scoped_delete_policy,
+    validate_delete_metadata,
+    workspace_delete_targets,
 )
 
 if TYPE_CHECKING:
@@ -73,6 +94,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 COMPOSITION_SCHEMA_VERSION = 1
+# The legacy marker stays at 1 for older hosts that compare it for equality.
+SUPPORTED_COMPOSITION_SCHEMA_VERSIONS = (1, 2)
 
 
 def _has_builtin_layer(items: Any) -> bool:
@@ -114,6 +137,20 @@ def _fill_legacy_host_rule_actions(cfg: dict[str, Any]) -> dict[str, Any]:
     return cfg
 
 
+def _unlayered_restriction_ids(rules: Any) -> list[Any]:
+    """Return ASK/DENY rule ids that a composed snapshot left without a source layer."""
+    if not isinstance(rules, list):
+        return []
+    missing = []
+    for rule in rules:
+        if not isinstance(rule, dict) or rule.get("layer") is not None:
+            continue
+        action = str(rule.get("action") or "").strip().lower()
+        if action in {"ask", "deny"}:
+            missing.append(rule.get("id"))
+    return missing
+
+
 def prepare_permissions_for_engine(
     config: PermissionsSection | dict[str, Any] | None,
 ) -> dict[str, Any]:
@@ -129,11 +166,30 @@ def prepare_permissions_for_engine(
 
     composition = cfg.get("composition")
     if composition is not None:
-        if not isinstance(composition, dict) or composition.get("schema_version") != COMPOSITION_SCHEMA_VERSION:
+        if (
+            not isinstance(composition, dict)
+            or type(composition.get("schema_version")) is not int  # pylint: disable=unidiomatic-typecheck
+            or composition["schema_version"] not in SUPPORTED_COMPOSITION_SCHEMA_VERSIONS
+        ):
             raise ValueError("unsupported permissions.composition schema_version")
-        order = validate_source_order(composition.get("source_order"))
+        version = composition["schema_version"]
+        order = validate_source_order(composition.get("source_order"), schema_version=version)
+        if "workspace_layer" in composition and (
+            version != 2 or composition["workspace_layer"] not in (SOURCE_USER, SOURCE_USER_GROUP)
+        ):
+            raise ValueError("invalid permissions.composition workspace_layer")
+        validate_delete_metadata(cfg)
         # The composed snapshot already contains selected package rules.
         prepared = _fill_legacy_host_rule_actions(deepcopy(cfg))
+        from openjiuwen.core.common.logging import logger as diagnostic_logger
+
+        unlayered = _unlayered_restriction_ids(prepared.get("rules"))
+        if unlayered:
+            diagnostic_logger.warning(
+                "[PermissionEngine] permission.composition.unlayered_restrictions "
+                "rule_ids=%s source_order=%s; composed rules require their source layer",
+                unlayered, order,
+            )
         if SOURCE_USER not in order:
             prepared["approval_overrides"] = []
         return prepared
@@ -173,6 +229,7 @@ class PermissionEngine:
         workspace_root: Path | None = None,
         trusted_dirs: list[Path] | None = None,
         immutable_control_roots: list[Path] | None = None,
+        soft_delete_enabled: Any = None,
     ):
         # 运行时为可变 dict；TypedDict 仅作入参形状说明
         self.config: dict[str, Any] = prepare_permissions_for_engine(config)
@@ -183,17 +240,38 @@ class PermissionEngine:
         self._workspace_root = workspace_root
         self._trusted_dirs = trusted_dirs or []
         self._immutable_control_roots = immutable_control_roots or []
+        self._soft_delete_enabled_provider: Any = soft_delete_enabled
         self._immutable_control_guard = ImmutableControlPlaneGuard(
             self._immutable_control_roots,
             workspace_root=self._workspace_root,
             permission_config=self.config,
         )
+        # Host-independent floor: neither enabled/full-access nor a YAML flag
+        # can unload it. Construction errors abort the protected engine.
+        self._git_control_plane_guard = GitControlPlaneGuard(self.config)
         self._file_guard: FileGuardChecker | None = build_file_guard_checker(
             self.config,
             workspace_root=self._workspace_root,
             trusted_dirs=self._trusted_dirs,
         )
         self._net_guard: NetGuardChecker | None = build_net_guard_checker(self.config)
+        self._deletion_guard: DeletionGuard | None = build_deletion_guard(
+            self.config,
+            soft_delete_enabled=soft_delete_enabled,
+            workspace_root=str(workspace_root) if workspace_root is not None else None,
+        )
+
+    def _immutable_control_active(self) -> bool:
+        """Control-plane writes follow the master switch, not ``file_guard``.
+
+        An explicit boolean ``immutable_control_enabled`` wins so a host can
+        keep ordinary checks on while this guard is off. A missing flag
+        follows ``permissions.enabled``.
+        """
+        flag = self.config.get("immutable_control_enabled")
+        if isinstance(flag, bool):
+            return flag
+        return bool(self._enabled)
 
     # ---------- 配置 ----------
 
@@ -203,23 +281,43 @@ class PermissionEngine:
             workspace_root=self._workspace_root,
             permission_config=self.config,
         )
+        self._git_control_plane_guard = GitControlPlaneGuard(self.config)
         self._file_guard = build_file_guard_checker(
             self.config,
             workspace_root=self._workspace_root,
             trusted_dirs=self._trusted_dirs,
         )
         self._net_guard = build_net_guard_checker(self.config)
+        self._deletion_guard = build_deletion_guard(
+            self.config,
+            soft_delete_enabled=self._soft_delete_enabled_provider,
+            workspace_root=str(self._workspace_root) if self._workspace_root is not None else None,
+        )
 
-    def update_config(self, config: PermissionsSection | dict[str, Any]) -> None:
-        """热更新配置."""
+    def update_config(
+        self,
+        config: PermissionsSection | dict[str, Any],
+        *,
+        soft_delete_enabled: Any = None,
+    ) -> None:
+        """热更新配置。``soft_delete_enabled`` 为布尔或可调用对象时替换批量删除开关。"""
         self.config = prepare_permissions_for_engine(config)
         self._enabled = self.config.get("enabled", True)
+        if soft_delete_enabled is not None:
+            self._soft_delete_enabled_provider = soft_delete_enabled
         self._rebuild_file_guard()
 
     def update_trusted_dirs(self, trusted_dirs: list[Path]) -> None:
         """更新受信任目录列表."""
         self._trusted_dirs = trusted_dirs
         self._rebuild_file_guard()
+
+    def update_workspace_root(self, workspace_root: Path | None) -> None:
+        """Bind a runtime root, or clear an unavailable root and its old grants."""
+        root = Path(workspace_root).resolve() if workspace_root is not None else None
+        if root != self._workspace_root:
+            self._workspace_root = root
+            self._rebuild_file_guard()
 
     @property
     def trusted_dirs(self) -> list[Path]:
@@ -239,6 +337,15 @@ class PermissionEngine:
         """由宿主 / :class:`PermissionInterruptRail` 注入：当前上下文是否应执行工具权限校验。"""
         self._permission_checks_active = fn
 
+    def permission_checks_active(self) -> bool:
+        """Return whether the host enables ordinary tool checks in this context."""
+        return self._permission_checks_active is None or bool(self._permission_checks_active())
+
+    @property
+    def permission_checks_enabled(self) -> bool:
+        """Whether ordinary resource checks are active in the current host context."""
+        return bool(self._enabled and self.permission_checks_active())
+
     def check_tool_permission_directly(
         self,
         tool_name: str,
@@ -253,12 +360,38 @@ class PermissionEngine:
         """
         return self.evaluate_global_policy_directly(tool_name, tool_args)
 
+    def _workspace_delete_targets(
+        self, tool_args: dict[str, Any], execution: LocalDeleteExecution | None,
+    ) -> tuple[Path, ...] | None:
+        composition = self.config.get("composition") or {}
+        if (
+            execution is None or composition.get("schema_version") != 2
+            or "workspace_delete_defaults" not in composition
+        ):
+            return None
+        return workspace_delete_targets(
+            tool_args.get("command", ""), dialect=execution.dialect,
+            cwd=execution.cwd, workspace_root=self._workspace_root,
+        )
+
+    def _workspace_delete_input(
+        self, tool_name: str, tool_args: dict[str, Any], execution: LocalDeleteExecution | None,
+    ) -> tuple[dict[str, Any], bool, tuple[Path, ...] | None]:
+        """Keep derived command input separate from the shared native snapshot."""
+        targets = self._workspace_delete_targets(tool_args, execution)
+        if targets and self._file_guard is not None and self._file_guard.allows_workspace_delete(targets):
+            candidate = scoped_delete_policy(self.config, tool_name)
+            if candidate is not None:
+                return candidate, True, targets
+        return self.config, False, targets
+
     def evaluate_global_policy_directly(
         self,
         tool_name: str,
         tool_args: dict[str, Any],
         *,
         include_external_directory: bool = True,
+        workspace_delete_execution: LocalDeleteExecution | None = None,
     ) -> tuple[PermissionLevel | None, str | None]:
         """直接评估全局权限，不受 enabled 与宿主「是否校验」短路影响。
 
@@ -273,7 +406,12 @@ class PermissionEngine:
             tool_args = {}
 
         matched_rule: str | None = None
-        permission, matched_rule = evaluate_tiered_policy(self.config, tool_name, tool_args)
+        policy_config, scoped_delete, targets = self._workspace_delete_input(
+            tool_name, tool_args, workspace_delete_execution,
+        )
+        permission, matched_rule = evaluate_tiered_policy(
+            policy_config, tool_name, tool_args, workspace_delete_fallback=scoped_delete,
+        )
         if matched_rule == "tiered_policy:fallback(no_config)":
             permission = None
             matched_rule = None
@@ -281,7 +419,8 @@ class PermissionEngine:
             permission = maybe_escalate_shell_operators(tool_name, tool_args, permission)
 
         if include_external_directory and self._file_guard is not None:
-            path_result = self._file_guard.evaluate(tool_name, tool_args)
+            exact_paths = {"literal_delete_targets": targets} if targets else {}
+            path_result = self._file_guard.evaluate(tool_name, tool_args, **exact_paths)
             if path_result is not None:
                 path_rule = path_result.matched_rule or "file_guard"
                 if permission is None:
@@ -306,10 +445,153 @@ class PermissionEngine:
 
     # ---------- 权限检查 ----------
 
+    def resolve_tool_targets(self, tool_name: str, arguments: dict[str, Any]) -> tuple[PermissionMatch, ...]:
+        """Return targets from :meth:`inspect_tool_resources`, without authorizing a tool."""
+        return self.inspect_tool_resources(tool_name, arguments).targets
+
+    def inspect_tool_resources(self, tool_name: str, arguments: dict[str, Any]) -> PermissionResult:
+        """Resolve structured API resources using this effective policy snapshot.
+
+        Shell targets are intentionally absent. This is descriptive: callers
+        must still enforce the complete check_permission result for the tool.
+        """
+        from openjiuwen.core.sys_operation.cwd import get_cwd
+        from openjiuwen.harness.security.permission_engine.fileguard.path_extract import extract_accesses_native
+        from openjiuwen.harness.security.permission_engine.netguard.net_guard import extract_fetch_url
+        from openjiuwen.harness.security.permission_engine.toolguard.tool_categories import (
+            is_shell_tool, shell_tools_from_config,
+        )
+
+        if is_shell_tool(tool_name, shell_tools_from_config(self.config)):
+            return PermissionResult(PermissionLevel.UNDETERMINED)
+        targets, matches = [], []
+        for path, action, _source in extract_accesses_native(
+                tool_name, arguments, self._workspace_root or Path(get_cwd()), self.config):
+            verdict = self.check_file_accesses([(path, "write" if action == "delete" else action)])
+            targets.append(PermissionMatch("file", str(path), verdict.permission, "", operation=action))
+            matches.extend(verdict.matches)
+        # Only designated URL parameters are used; never scan arbitrary text.
+        url = extract_fetch_url(arguments)
+        if url:
+            verdict = self.check_network_access(url)
+            targets.append(PermissionMatch("domain", url, verdict.permission, ""))
+            matches.extend(verdict.matches)
+        return PermissionResult(PermissionLevel.UNDETERMINED, targets=tuple(dict.fromkeys(targets)),
+                                matches=tuple(dict.fromkeys(matches)))
+
+    @traced_permission
+    def check_file_accesses(self, accesses: list[tuple[Path, FileGuardAction]]) -> PermissionResult:
+        """Check authenticated runtime resources, without tool-level approvals.
+
+        Git's floor is independent of every ordinary permission switch. Delete
+        remains a distinct authorization action; legacy FileGuard retains its
+        existing write-axis projection.
+        """
+        for _path, action in accesses:
+            if action not in {"read", "write", "exec", "delete"}:
+                raise ValueError(f"Unsupported runtime file action: {action}")
+        try:
+            git_result = self._git_control_plane_guard.evaluate_accesses(accesses)
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            return PermissionResult(
+                permission=PermissionLevel.DENY,
+                matched_rule=GIT_CONTROL_PLANE_RULE,
+                reason=f"Git 控制面资源无法安全判定，已失败关闭：{type(exc).__name__}",
+            )
+        protected = (self._immutable_control_guard.evaluate_accesses(accesses)
+                     if self._enabled and self._immutable_control_active() else None)
+        if protected is not None and protected.is_denied:
+            return protected
+        ordinary_accesses = [(path, "write" if action == "delete" else action) for path, action in accesses]
+        file_result = None
+        if self.permission_checks_enabled and self._file_guard is not None:
+            file_result = self._file_guard.evaluate_accesses(ordinary_accesses)
+            if file_result is not None and file_result.is_denied:
+                return file_result
+        # A single Git result wins over another ASK/ALLOW so the legacy rule id
+        # activates once-only handling without producing a second approval.
+        if git_result is not None:
+            return git_result
+        if protected is not None:
+            return protected
+        if file_result is not None:
+            return file_result
+        return PermissionResult(permission=PermissionLevel.ALLOW)
+
+    @traced_permission
+    def check_network_access(self, resource: str) -> PermissionResult:
+        """Evaluate a concrete URL, DNS name or endpoint with the existing NetGuard."""
+        result = self._net_guard.check_url(resource) if self.permission_checks_enabled and self._net_guard else None
+        return result or PermissionResult(permission=PermissionLevel.ALLOW)
+
+    @traced_permission
     async def check_permission(
         self,
         tool_name: str,
         tool_args: dict[str, Any],
+        *,
+        workspace_delete_execution: LocalDeleteExecution | None = None,
+        file_accesses: list[tuple[Path, FileGuardAction]] | None = None,
+        delete_count_cwd: str | None = None,
+    ) -> PermissionResult:
+        """Return a complete policy decision, including denial on analysis limits.
+
+        A host runtime may supply authenticated actions for control-plane checks
+        and supplement FileGuard's existing path inference. Other rules,
+        approvals and deletion checks are unchanged.
+        This is a host argument, never a field accepted from tool arguments.
+        """
+        try:
+            if file_accesses is None:
+                return await self._check_permission(
+                    tool_name, tool_args,
+                    workspace_delete_execution=workspace_delete_execution, delete_count_cwd=delete_count_cwd,
+                )
+            return await self._check_permission(
+                tool_name, tool_args,
+                workspace_delete_execution=workspace_delete_execution,
+                file_accesses=file_accesses, delete_count_cwd=delete_count_cwd,
+            )
+        except BaseError as exc:
+            if not isinstance(exc.details, dict) or exc.details.get("rule_id") != "file_guard:analysis_limit":
+                raise
+            return PermissionResult(
+                permission=PermissionLevel.DENY, matched_rule="file_guard:analysis_limit", reason=str(exc),
+            )
+
+    @staticmethod
+    def _merge_git_results(
+        current: PermissionResult | None,
+        observed: PermissionResult | None,
+    ) -> PermissionResult | None:
+        if current is None:
+            return observed
+        if observed is None:
+            return current
+        # The guard currently returns ASK only. Preserve both static and native
+        # resource sets if a future category adds a stricter result.
+        if observed.is_denied:
+            return observed
+        if current.is_denied:
+            return current
+        return PermissionResult(
+            permission=PermissionLevel.ASK,
+            matched_rule=GIT_CONTROL_PLANE_RULE,
+            reason=observed.reason or current.reason,
+            external_paths=list(dict.fromkeys([
+                *(current.external_paths or []),
+                *(observed.external_paths or []),
+            ])),
+        )
+
+    async def _check_permission(
+        self,
+        tool_name: str,
+        tool_args: dict[str, Any],
+        *,
+        workspace_delete_execution: LocalDeleteExecution | None = None,
+        file_accesses: list[tuple[Path, FileGuardAction]] | None = None,
+        delete_count_cwd: str | None = None,
     ) -> PermissionResult:
         """检查工具调用权限.
 
@@ -322,30 +604,67 @@ class PermissionEngine:
             self._enabled,
         )
 
-        immutable_args = tool_args if isinstance(tool_args, dict) else {}
-        immutable_result = self._immutable_control_guard.evaluate(tool_name, immutable_args)
-        if immutable_result is not None:
-            logger.warning(
-                "[PermissionEngine] permission.immutable_control_plane.denied "
-                "tool=%s paths=%s",
-                tool_name,
-                immutable_result.external_paths or [],
+        try:
+            git_result = self._git_control_plane_guard.evaluate(
+                tool_name, tool_args if isinstance(tool_args, dict) else {}, self._workspace_root,
             )
-            return immutable_result
+            if file_accesses is not None:
+                git_result = self._merge_git_results(
+                    git_result, self._git_control_plane_guard.evaluate_accesses(file_accesses),
+                )
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            return PermissionResult(
+                permission=PermissionLevel.DENY,
+                matched_rule=GIT_CONTROL_PLANE_RULE,
+                reason=f"Git 控制面工具参数或实际资源无法安全判定，已失败关闭：{type(exc).__name__}",
+            )
 
         if not self._enabled:
             logger.info("[PermissionEngine] permission.check.skip reason=system_disabled decision=allow")
-            return PermissionResult(
+            return git_result or PermissionResult(
                 permission=PermissionLevel.ALLOW,
                 reason="Permission system is disabled",
             )
 
-        active_fn = self._permission_checks_active
-        if active_fn is not None and not active_fn():
+        if self._immutable_control_active():
+            immutable_args = tool_args if isinstance(tool_args, dict) else {}
+            immutable_result = self._immutable_control_guard.evaluate(tool_name, immutable_args)
+            if file_accesses is not None:
+                observed = self._immutable_control_guard.evaluate_accesses(file_accesses)
+                if observed is not None and (
+                    immutable_result is None
+                    or tiered_policy_strictest(
+                        immutable_result.permission,
+                        observed.permission,
+                    ) == observed.permission
+                ):
+                    immutable_result = observed
+            if immutable_result is not None:
+                logger.warning(
+                    "[PermissionEngine] permission.immutable_control_plane.denied "
+                    "tool=%s paths=%s",
+                    tool_name,
+                    immutable_result.external_paths or [],
+                )
+                if immutable_result.is_denied:
+                    return immutable_result
+                # Preserve the old early return only when there is no Git hit.
+                # A Git ASK must still pass global/file/net/delete guards so a
+                # concurrent ordinary DENY remains authoritative.
+                if git_result is None:
+                    return immutable_result
+        else:
+            logger.info(
+                "[PermissionEngine] permission.immutable_control_plane.skip "
+                "reason=master_switch_off tool=%s",
+                tool_name,
+            )
+
+        if not self.permission_checks_active():
             logger.info(
                 "[PermissionEngine] permission.check.skip reason=permission_checks_inactive decision=allow",
             )
-            return PermissionResult(
+            return git_result or PermissionResult(
                 permission=PermissionLevel.ALLOW,
                 reason="Tool permission checks are inactive for this context",
             )
@@ -363,6 +682,7 @@ class PermissionEngine:
             tool_name,
             tool_args,
             include_external_directory=False,
+            workspace_delete_execution=workspace_delete_execution,
         )
         if permission is None:
             permission = PermissionLevel.ASK
@@ -374,8 +694,42 @@ class PermissionEngine:
         )
 
         # 2. Pipeline B：file_guard（可独立关闭；含 ExternalDirectory Legacy 投影）
+        from openjiuwen.harness.security.permission_engine.approve.operation_grants import operation_subject
+
+        subject = operation_subject(tool_name, tool_args, self.config, self._workspace_root)
+        identity_control_result = None
+        if subject.get("command_identity"):
+            accesses = [(Path(path), "write" if action == "delete" else action)
+                        for path, action in subject["command_identity"]["accesses"]]
+            try:
+                git_result = self._merge_git_results(
+                    git_result, self._git_control_plane_guard.evaluate_accesses(accesses),
+                )
+            except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                return PermissionResult(
+                    permission=PermissionLevel.DENY,
+                    matched_rule=GIT_CONTROL_PLANE_RULE,
+                    reason=f"Git 控制面命令资源无法安全判定，已失败关闭：{type(exc).__name__}",
+                )
+            if self._immutable_control_active():
+                identity_control_result = self._immutable_control_guard.evaluate_accesses(accesses)
+                if identity_control_result is not None and identity_control_result.is_denied:
+                    return identity_control_result
+            file_accesses = [*(file_accesses or []), *accesses]
+        exact_paths = {}
         if self._file_guard is not None:
-            path_result = self._file_guard.evaluate(tool_name, tool_args)
+            if workspace_delete_execution is not None:
+                targets = self._workspace_delete_targets(tool_args, workspace_delete_execution)
+                if targets:
+                    exact_paths["literal_delete_targets"] = targets
+            path_result = self._file_guard.evaluate(tool_name, tool_args, **exact_paths)
+            if file_accesses is not None:
+                observed = self._file_guard.evaluate_accesses([
+                    (path, "write" if action == "delete" else action) for path, action in file_accesses
+                ])
+                if observed is not None and (path_result is None or
+                        tiered_policy_strictest(path_result.permission, observed.permission) != path_result.permission):
+                    path_result = observed
             if path_result is not None:
                 path_rule = path_result.matched_rule or "file_guard"
                 logger.info(
@@ -429,19 +783,91 @@ class PermissionEngine:
                 tool_name,
             )
 
+        # 4. Pipeline D：删除数量防护（软删除开启 + 删除数量达阈值 → ASK）
+        del_reason: str | None = None
+        del_result = None
+        if self._deletion_guard is not None:
+            delete_args = tool_args
+            # 删除计数必须按实际执行目录展开相对路径；file_guard 的
+            # literal_delete_targets 只是它自己的门槛，与计数无关。没有严格
+            # 执行证明时，退回宿主提供的计数目录（仅计数，不授权）。
+            count_cwd = (
+                str(workspace_delete_execution.cwd)
+                if workspace_delete_execution is not None else delete_count_cwd
+            )
+            if count_cwd:
+                delete_args = {**tool_args, "workdir": count_cwd}
+            del_result = self._deletion_guard.evaluate(tool_name, delete_args)
+            if del_result is not None:
+                del_rule = del_result.matched_rule or "del_guard"
+                if isinstance(del_result.reason, str) and del_result.reason.strip():
+                    del_reason = del_result.reason.strip()
+                logger.info(
+                    "[PermissionEngine] permission.del_guard.result tool=%s checked=true permission=%s "
+                    "matched_rule=%s external_paths=%s merged_with=%s",
+                    tool_name,
+                    del_result.permission.value,
+                    del_rule,
+                    del_result.external_paths,
+                    permission.value,
+                )
+                permission = tiered_policy_strictest(permission, del_result.permission)
+                matched_rule = f"{matched_rule}|{del_rule}"
+                if del_result.external_paths:
+                    external_paths = del_result.external_paths
+
         if permission == PermissionLevel.ASK or (
             permission == PermissionLevel.UNDETERMINED and strict_tool_command_merge_enabled(self.config)
         ):
             from openjiuwen.harness.security.permission_engine.approve.operation_grants import has_operation_grant
 
-            if has_operation_grant(self.config, tool_name, tool_args, self._workspace_root):
+            if has_operation_grant(self.config, tool_name, tool_args, self._workspace_root,
+                                   allow_semantic=del_result is None):
                 permission = PermissionLevel.ALLOW
                 matched_rule = "operation_grant"
+                record_match("tool", tool_name, permission, matched_rule, SOURCE_USER)
+            elif del_result is None:
+                from openjiuwen.harness.security.permission_engine.approve.operation_grants import (
+                    has_shared_file_operation,
+                )
 
+                if has_shared_file_operation(self.config, tool_name, tool_args, self._workspace_root):
+                    permission = PermissionLevel.ALLOW
+                    matched_rule = "file_resource_grant"
+                    record_match("tool", tool_name, permission, matched_rule, SOURCE_USER)
+
+        # Control-plane ASK is one-time consent, independent of remembered grants.
+        if identity_control_result is not None and (
+            tiered_policy_strictest(
+                permission, identity_control_result.permission,
+            ) == identity_control_result.permission
+        ):
+            permission = identity_control_result.permission
+            matched_rule = identity_control_result.matched_rule
+            external_paths = identity_control_result.external_paths or external_paths
+
+        # Local Git ASK is authoritative over every ALLOW/grant/profile but never
+        # lowers another guard's DENY. The same legacy rule id triggers exact-once.
+        if git_result is not None and permission != PermissionLevel.DENY:
+            permission = PermissionLevel.ASK
+            matched_rule = GIT_CONTROL_PLANE_RULE
+            external_paths = list(dict.fromkeys([
+                *(external_paths or []),
+                *(git_result.external_paths or []),
+            ]))
+
+        reason = (
+            git_result.reason
+            if git_result is not None and permission == PermissionLevel.ASK
+            else self._get_reason(permission, tool_name, matched_rule)
+        )
+        # 批量删除的 N/T 文案只在最终仍需确认时展示；更严格的 DENY 保留拒绝原因。
+        if permission == PermissionLevel.ASK and del_reason and "del_guard" in (matched_rule or ""):
+            reason = del_reason
         result = PermissionResult(
             permission=permission,
             matched_rule=matched_rule,
-            reason=self._get_reason(permission, tool_name, matched_rule),
+            reason=reason,
             external_paths=external_paths,
         )
 

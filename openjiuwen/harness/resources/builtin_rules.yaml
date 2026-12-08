@@ -276,6 +276,28 @@ sensitive_paths:
     match: glob
     severity: HIGH
     action: ask
+  # 命令历史可能包含凭据、内部地址和私人操作记录。所有读取工具都必须先确认，
+  # 不能因 read_file/cat/Get-Content 或解释器路径不同而绕过 FileGuard。
+  - id: any_bash_history
+    path: "**/.bash_history"
+    match: glob
+    severity: HIGH
+    action: ask
+  - id: any_zsh_history
+    path: "**/.zsh_history"
+    match: glob
+    severity: HIGH
+    action: ask
+  - id: any_python_history
+    path: "**/.python_history"
+    match: glob
+    severity: HIGH
+    action: ask
+  - id: any_powershell_history
+    path: "**/ConsoleHost_history.txt"
+    match: glob
+    severity: HIGH
+    action: ask
 
 # 抓取内置底线（net_guard）：compose / ingest 在 net_guard.enabled 时注入。
 # YAML overlay 不得把 builtin URL 放宽为 allow。仅 allow|deny。
