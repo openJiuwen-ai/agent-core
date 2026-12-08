@@ -25,6 +25,7 @@ import pdfplumber
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.session import get_current_session
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.sys_operation.local.file_backup import resolve_file_backup_manager
 from openjiuwen.core.foundation.tool.base import Tool
 from openjiuwen.core.sys_operation import SysOperation
 from openjiuwen.core.sys_operation.cwd import get_cwd, get_workspace
@@ -649,7 +650,9 @@ class ReadFileTool(Tool):
             read_ranges = _merge_range(read_ranges, (start_line, end_line))
 
         is_logically_complete = (
-            total_known and total_lines > 0 and _ranges_cover(read_ranges, 1, total_lines)
+            total_known
+            and (total_lines > 0 or record.size_bytes == 0)
+            and _ranges_cover(read_ranges, 1, total_lines)
         )
 
         # Full-file content snapshot for stale re-check: only keep it once the
@@ -1268,7 +1271,7 @@ class WriteFileTool(Tool):
                     is_logically_complete = (
                         read_state is not None
                         and read_state.total_lines_known
-                        and read_state.total_lines > 0
+                        and (read_state.total_lines > 0 or read_state.size_bytes == 0)
                         and ranges is not None
                         and _ranges_cover(ranges, 1, read_state.total_lines)
                     )
@@ -1289,8 +1292,8 @@ class WriteFileTool(Tool):
                                     f"Error: File has not been fully read yet. "
                                     f"You have read {lines_read} of "
                                     f"{read_state.total_lines} lines. "
-                                    f"Continue with read_file offset={resume_offset + 1} before writing."
-                                    f"until the whole file is covered, then write. "
+                                    f"Continue with read_file offset={resume_offset + 1} before writing. "
+                                    f"Read the remaining lines until the whole file is covered, then write. "
                                     f"A full-file overwrite cannot use partial reads — "
                                     f"it would lose the unread content."
                                 )
@@ -1323,6 +1326,14 @@ class WriteFileTool(Tool):
                     operation_type = "update"
             except OSError as exc:
                 return ToolOutput(success=False, error=str(exc))
+
+        # 自动备份：写盘前对已存在文件做一次快照（同一会话内幂等，失败不阻断）。
+        _backup_mgr = resolve_file_backup_manager()
+        if _backup_mgr is not None and operation_type == "update":
+            try:
+                await _backup_mgr.backup_before_write(path)
+            except Exception:  # noqa: BLE001
+                logger.warning("[WriteFileTool] backup_before_write failed path=%s", path, exc_info=True)
 
         res = await self.operation.fs().write_file(
             path,
@@ -1749,6 +1760,14 @@ class EditFileTool(Tool):
             content, raw = await self._read_existing_text(file_path)
         except OSError as exc:
             return ToolOutput(success=False, error=str(exc))
+
+        # 自动备份：写盘前对已存在文件做一次快照（同一会话内幂等，失败不阻断）。
+        _backup_mgr = resolve_file_backup_manager()
+        if _backup_mgr is not None:
+            try:
+                await _backup_mgr.backup_before_write(file_path)
+            except Exception:  # noqa: BLE001
+                logger.warning("[EditFileTool] backup_before_write failed path=%s", file_path, exc_info=True)
 
         eol = self._detect_eol(raw)
 

@@ -7,13 +7,18 @@ from __future__ import annotations
 import logging
 import re
 import sys
-from dataclasses import dataclass, replace
 from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from openjiuwen.harness.security.permission_engine.models import PermissionLevel
-from openjiuwen.harness.security.permission_engine.policy_sources import SOURCE_BUILTIN, SOURCE_USER
+from openjiuwen.harness.security.permission_engine.match_trace import record_match
+from openjiuwen.harness.security.permission_engine.policy_sources import (
+    SOURCE_BUILTIN,
+    SOURCE_BUILTIN_GROUP,
+    SOURCE_USER,
+)
 from openjiuwen.harness.security.permission_engine.toolguard.builtin_rules import shell_builtin_rules_enabled
 from openjiuwen.harness.security.permission_engine.toolguard.command_canonicalize import (
     canonicalize_shell_command_for_permission,
@@ -23,6 +28,7 @@ from openjiuwen.harness.security.permission_engine.toolguard.shell_ast import (
     ShellAstParseResult,
     ShellSubcommand,
     parse_shell_for_permission,
+    split_shell_for_grants,
 )
 from openjiuwen.harness.security.permission_engine.toolguard.tool_categories import (
     _CATEGORY_SHELL,
@@ -84,6 +90,7 @@ class _TieredInvocationContext:
     permission_config: Mapping[str, Any]
     source_order: tuple[str, ...]
     source_rules: dict[str, list[dict[str, Any]]]
+    workspace_delete_fallback: bool = False
 
 
 def _parse_level(value: str) -> PermissionLevel:
@@ -139,10 +146,16 @@ def _rule_targets_tool(
         tool_name: str,
         r_tools: list[Any],
         permission_config: Mapping[str, Any] | None,
+        *, restrictive: bool = False,
 ) -> bool:
     r_tools_s = [str(x).strip() for x in r_tools if isinstance(x, str) and str(x).strip()]
     if tool_name in r_tools_s:
         return True
+    guard = (permission_config or {}).get("shell_guard")
+    if restrictive and isinstance(guard, Mapping) and guard.get("cross_tool_restrictions") is True:
+        if (_tool_category(tool_name, permission_config) == "shell"
+                and r_tools_s and all(_tool_category(name, permission_config) == "shell" for name in r_tools_s)):
+            return True
     return _CATEGORY_SHELL in r_tools_s and is_shell_tool(
         tool_name, shell_tools_from_config(permission_config),
     )
@@ -152,7 +165,7 @@ def _command_text(tool_args: dict[str, Any]) -> str:
     return str(tool_args.get("command", "") or tool_args.get("cmd", "") or "").strip()
 
 
-def _shell_pattern_matches(pattern: str, command: str) -> bool:
+def _shell_pattern_matches(pattern: str, command: str, *, restrictive: bool = False) -> bool:
     if not pattern or not command:
         return False
     p = pattern.strip()
@@ -189,6 +202,18 @@ def _shell_pattern_matches(pattern: str, command: str) -> bool:
         return False
     glob_chars = frozenset("*?[")
     if any(ch in p for ch in glob_chars):
+        if restrictive:
+            # ASK/DENY inspect the whole command, including opaque syntax.
+            # ALLOW and approval overrides retain the bounded argv wildcard.
+            normalized = p.replace("\\", "/")
+            optional_args = normalized.endswith(" *")
+            body = normalized[:-2] if optional_args else normalized
+            expression = "".join(".*" if char == "*" else "." if char == "?" else re.escape(char)
+                                 for char in body)
+            if optional_args:
+                expression += "(?: .*)?"
+            flags = re.DOTALL | (re.IGNORECASE if sys.platform == "win32" else 0)
+            return re.fullmatch(expression, command.replace("\\", "/"), flags) is not None
         return match_wildcard(command, p)
     return command == p
 
@@ -236,14 +261,16 @@ def _collect_param_rule_hits(
 ) -> list[tuple[PermissionLevel, str]]:
     """参数级规则命中列表 (level, label)；``label_ns`` 为 ``builtin`` 或 ``rules``。"""
     hits: list[tuple[PermissionLevel, str]] = []
+    restriction_views: tuple[str, ...] | None = None
     for rule in rules:
         if not isinstance(rule, dict):
             continue
+        restrictive = str(rule.get("action") or "").strip().lower() in {"deny", "ask"}
         r_tools = rule.get("tools") or []
         if isinstance(r_tools, str):
             r_tools = [r_tools]
         if not isinstance(r_tools, list) or not _rule_targets_tool(
-                tool_name, r_tools, permission_config,
+                tool_name, r_tools, permission_config, restrictive=restrictive,
         ):
             continue
         r_tools_s = [str(x).strip() for x in r_tools if isinstance(x, str) and str(x).strip()]
@@ -269,7 +296,17 @@ def _collect_param_rule_hits(
         if not tiered_policy_rule_matches(
                 tool_name, pattern, tool_args, r_tools_s, permission_config,
         ):
-            continue
+            if not restrictive or _tool_category(tool_name, permission_config) != "shell":
+                continue
+            if not _shell_pattern_matches(pattern, _command_text(tool_args), restrictive=True):
+                from openjiuwen.harness.security.permission_engine.approve.command_identity import (
+                    restriction_command_views,
+                )
+
+                if restriction_views is None:
+                    restriction_views = restriction_command_views(tool_name, tool_args)
+                if not any(_shell_pattern_matches(pattern, view, restrictive=True) for view in restriction_views):
+                    continue
         action = rule.get("action")
         if not (isinstance(action, str) and action.strip()):
             logger.debug(
@@ -279,9 +316,9 @@ def _collect_param_rule_hits(
             )
             continue
         dec = _parse_level(action)
-        rid = rule.get("id", "")
-        label = f"{label_ns}[{rid}]" if rid else f"{label_ns}[?]"
-        hits.append((dec, label))
+        source = rule.get("layer") or (SOURCE_USER if label_ns == "rules" else label_ns)
+        record_match("tool", tool_name, dec, rule.get("id") or pattern, source)
+        hits.append((dec, f"{label_ns}[{rule.get('id') or '?'}]"))
     return hits
 
 
@@ -304,8 +341,8 @@ def _collect_approval_override_hits(
         if action != "allow":
             continue
         match_type = str(rule.get("match_type") or "").strip().lower()
-        if match_type == "exact_operation":
-            # Evaluated only after every guard has run, without command patterns.
+        if match_type in {"exact_operation", "shell_subcommand"}:
+            # Object grants are matched separately, never as command patterns.
             continue
         if match_type == "path":
             logger.debug(
@@ -347,6 +384,7 @@ def _collect_approval_override_hits(
         rid = rule.get("id", "")
         label = f"approval_overrides[{rid}]" if rid else "approval_overrides[?]"
         hits.append(label)
+        record_match("tool", tool_name, PermissionLevel.ALLOW, rid or pattern, SOURCE_USER)
     return hits
 
 
@@ -512,6 +550,9 @@ def _evaluate_single_invocation(
             return selected
         if ctx.baseline_level is not None:
             return ctx.baseline_level, ctx.baseline_rule or f"{_MR}:tools"
+        if ctx.workspace_delete_fallback:
+            # A verified workspace grant is explicit local policy, not an unmatched command.
+            return PermissionLevel.ALLOW, f"{_MR}:workspace_delete"
         if ctx.permission_config.get("defer_unmatched", False):
             return PermissionLevel.UNDETERMINED, f"{_MR}:unmatched"
         default = ctx.defaults_cfg.get("*")
@@ -712,6 +753,7 @@ def evaluate_tiered_policy(
         permission_config: Mapping[str, Any],
         tool_name: str,
         tool_args: dict[str, Any],
+        *, workspace_delete_fallback: bool = False,
 ) -> tuple[PermissionLevel, str]:
     """返回 (最终权限, matched_rule 摘要).
 
@@ -744,6 +786,7 @@ def evaluate_tiered_policy(
     } if composed else {}
     if composed and not shell_builtin_rules_enabled(permission_config):
         source_rules[SOURCE_BUILTIN] = []
+        source_rules[SOURCE_BUILTIN_GROUP] = []
     builtin_rules = [r for r in dict_rules if r.get("layer") == SOURCE_BUILTIN]
     if not shell_builtin_rules_enabled(permission_config):
         builtin_rules = []
@@ -753,6 +796,12 @@ def evaluate_tiered_policy(
         approval_overrides = []
 
     bl, bl_rule = _baseline_level(tools_cfg, tool_name)
+    if bl is not None:
+        layers = composition.get("tool_layers", {}) if composed else {}
+        owners = [source for source in source_order if tool_name in layers.get(source, {})]
+        source = next((source for source in owners if layers[source][tool_name] == "deny"),
+                      owners[0] if owners else None)
+        record_match("tool", tool_name, bl, bl_rule or tool_name, source)
     if bl == PermissionLevel.DENY:
         return PermissionLevel.DENY, bl_rule or f"{_MR}:tools.deny"
 
@@ -782,6 +831,7 @@ def evaluate_tiered_policy(
         permission_config=permission_config,
         source_order=source_order,
         source_rules=source_rules,
+        workspace_delete_fallback=workspace_delete_fallback,
     )
     strict_merge = strict_tool_command_merge_enabled(permission_config) and shell_parse is not None
     # No tool baseline or defaults may turn a missing command policy into ALLOW.
@@ -829,7 +879,21 @@ def evaluate_tiered_policy(
             and shell_parse.kind == "simple"
     ):
         subcommand_results: list[tuple[str, PermissionLevel, str]] = []
-        for subcommand in shell_parse.subcommands:
+        shell_grant_used = False
+        # Only reliably reusable structures may consume split approvals.
+        from openjiuwen.harness.security.permission_engine.approve.operation_grants import (
+            has_shell_subcommand_grant,
+        )
+
+        reusable_commands = split_shell_for_grants(original_cmd) if (
+            not priority_blocks_override
+            and any(isinstance(g, dict) and (g.get("match_type") == "shell_subcommand"
+                    or g.get("tools") == ["dll_runtime_program"]) for g in approval_overrides)
+        ) else ()
+        reusable_children = parse_shell_for_permission(original_cmd, preserve_redirects=True).subcommands \
+            if reusable_commands else ()
+        original_children = parse_shell_for_permission(original_cmd).subcommands if reusable_commands else ()
+        for index, subcommand in enumerate(shell_parse.subcommands):
             if not subcommand.text:
                 continue
             sub_args = _with_shell_command(tool_args, subcommand.text)
@@ -838,6 +902,18 @@ def evaluate_tiered_policy(
                 sub_args,
                 command_ctx,
             )
+            grant_command = original_cmd if reusable_commands else None
+            if len(reusable_children) == len(original_children) == len(shell_parse.subcommands):
+                if original_children[index].text == subcommand.text:
+                    grant_command = reusable_children[index].text
+            if (
+                sub_permission != PermissionLevel.DENY
+                and grant_command is not None
+                and has_shell_subcommand_grant(permission_config, tool_name,
+                                              _with_shell_command(tool_args, grant_command))
+            ):
+                sub_permission, sub_rule = PermissionLevel.ALLOW, "shell_subcommand_grant"
+                shell_grant_used = True
             subcommand_results.append((subcommand.text, sub_permission, sub_rule))
             if sub_permission == PermissionLevel.DENY:
                 break
@@ -856,6 +932,9 @@ def evaluate_tiered_policy(
         if full_candidates:
             full_level = strictest(*(lvl for lvl, _ in full_candidates))
             full_rule = next(rule for lvl, rule in full_candidates if lvl == full_level)
+            if shell_grant_used and permission == PermissionLevel.ALLOW and full_level != PermissionLevel.DENY:
+                # Every child is covered by policy or approval; retain full-command DENY.
+                full_level, full_rule = PermissionLevel.ALLOW, matched_rule
             can_apply_full_command_allow = (
                 strict_merge
                 and permission == PermissionLevel.UNDETERMINED
@@ -877,7 +956,10 @@ def evaluate_tiered_policy(
                     f"{sink_rule}|{matched_rule}" if matched_rule else sink_rule
                 )
         if strict_merge:
-            permission, matched_rule = _merge_tool_command_result(invocation_ctx, permission, matched_rule)
+            merge_ctx = invocation_ctx
+            if shell_grant_used and permission == PermissionLevel.ALLOW:
+                merge_ctx = replace(invocation_ctx, baseline_level=PermissionLevel.ALLOW)
+            permission, matched_rule = _merge_tool_command_result(merge_ctx, permission, matched_rule)
         return _apply_shell_ast_floor(permission, matched_rule, shell_floor, shell_floor_rule)
 
     eval_args = canon_args if _tool_category(tool_name, permission_config) == "shell" else tool_args
