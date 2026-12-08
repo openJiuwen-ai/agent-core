@@ -16,6 +16,8 @@ files:
   - openjiuwen/core/sys_operation/local/shell_operation.py
   - openjiuwen/harness/tools/shell/bash/_tool.py
   - openjiuwen/harness/prompts/tools/bash.py
+  - openjiuwen/harness/tools/shell/powershell/_tool.py
+  - openjiuwen/harness/prompts/tools/powershell.py
 designs: []
 design_note: 依据跨仓开发稿《后台工具执行与会话通知详细设计方案》v1.0；未登记正式 D 编号。
 ---
@@ -23,7 +25,7 @@ design_note: 依据跨仓开发稿《后台工具执行与会话通知详细设�
 # 后台工具执行实施记录
 
 - 日期：2026-12-08
-- 依据：工单 01–03；设计 §2.3、§3.2–3.3、§3.6、§4.1–4.2 与 ADR-0005。
+- 依据：工单 01–04；设计 §2.3、§3.2–3.3、§3.6、§4.1–4.2 与 ADR-0005。
 - 当前契约：[S_05 工具契约](../specs/harness/S_05_tools-contract.md)。
 
 ## 决策
@@ -44,3 +46,9 @@ design_note: 依据跨仓开发稿《后台工具执行与会话通知详细设�
 - 按 ADR-0005，显式 `true` 立即请求交接，`false` 和缺省同样服从已配置阈值。等待从本地进程及管道就绪起算，不把权限等待算入阈值；原硬截止时间在交接时不重置。
 - 只停止等待，不用 `wait_for` 取消原执行，也不重启进程。命令及管道已完成、硬截止已到、前台已取消时不交接；自动交接超限时只清理本次执行。未交接的结果使用原前台渲染，交接后只保留有界尾部。
 - Windows / Python 3.11：复用 `test_bash_background_runtime.py`，共 10 个场景验证正常前台输出、同一 PID 与前后输出、硬截止先到或重合、交接后硬超时、以及交接前后取消和容量。不新增测试文件。同批 114 项定向回归通过；既有 Windows 超时用例仍按工单 02 的基线结论排除。
+
+## 2026-12-08 工单 04：PowerShell 共用后台执行
+
+- PowerShell 仅将既有 `background` 参数映射给 Runtime；Bash 仍使用自己的 `run_in_background`。两者复用本地后端准入、进程所有权、硬截止时间、交接及完成通知。保持原权限和命令校验；未挂载 Runtime 或没有回调时兼容原路径。
+- 执行仍由 PowerShell 自己解释退出码。交接后使用同一有界输出摘录，不写完整输出文件；短命令保留原前台渲染。未实现真实会话通知，留在后续工单。
+- Windows PowerShell 5.1 / Python 3.11：在原测试文件补充 5 个实机用例，覆盖显式与自动交接、PID 及任务 ID、退出码与有界双路输出、硬超时／单任务取消／会话结束的子进程清理；同时验证权限和本地命令约束。定向回归共 151 项通过、5 项跳过，排除工单 02 已确认的 1 项 Windows 基线失败。未运行全量 CI。

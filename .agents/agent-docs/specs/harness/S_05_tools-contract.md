@@ -27,7 +27,7 @@ author_email: yangzequ1@huawei.com
 
 - `ToolCard.background` 是框架内部配置，不改变 `ToolInfo` 或模型的调用参数。旧卡片可省略此字段，默认值为 `allow_background=False`、`auto_background_after_ms=None`、`excerpt_max_chars=4000`。
 - `AbilityManager.tool_registry` 按工具名称记录注册时的策略，只保存已成功注册且启用后台能力的卡片策略。卸载工具或用关闭后台能力的卡片替换时，`get_policy(name)` 返回 `None`；拒绝同名注册不影响旧策略。
-- 仅登记策略不会启动后台任务。原权限检查通过后，已登记的本地 Bash 还需挂载 `ToolRuntime` 且存在完成回调，才支持显式后台或按正数 `auto_background_after_ms` 自动转后台。阈值缺省时不自动转后台；`run_in_background=false` 或不传均不会覆盖已启用的阈值。兼容回执仅返回 PID 时不承诺通知。
+- 仅登记策略不会启动后台任务。原权限检查通过后，已登记的本地 Bash / PowerShell 还需挂载 `ToolRuntime` 且存在完成回调，才支持显式后台或按正数 `auto_background_after_ms` 自动转后台。Bash 读取 `run_in_background`，PowerShell 读取 `background`；`true` 请求立即交接，`false` 或不传仍服从已启用的阈值。阈值缺省时不自动转后台。兼容回执仅返回 PID 时不承诺通知。
 - 显式请求在进程就绪后交接；自动路径从进程及管道就绪起等待。命令先完成时仍按原前台契约返回完整结果；到期仍在运行时在同一 `invoke()`、同一进程和原硬截止时间下交接，释放完整前台缓冲并保留已有输出尾部。回执关联原 `tool_call_id`，元数据包含 `background_task_id` 和 `background_pending=true`。受管进程始终不进入旧会话进程表。
 - 硬截止先到或与等待阈值重合时不交接，前台收到超时错误；交接后的超时则先清理进程再产生 `timed_out`。默认每会话最多 8 个后台任务，自动路径仅在交接时检查容量，超限只停止本次调用。交接前由当前 turn 的取消权回收；之后由 `cancel_task`、硬超时或 `terminate_session` 回收。回执和完成事件不附输出文件路径。
 - `mark_receipt_written(task_id)` 与执行终态、摘录收尾都发生后，完成回调只触发一次。`discard_receipt` 丢弃未写入回执的任务；取消与旧会话代次不通知。任务查询和控制只供框架调用。
@@ -117,18 +117,18 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
    - worktree：`WorktreeManager` / `WorktreeConfig` / `WorktreeLifecyclePolicy` +
      `EnterWorktreeTool` / `ExitWorktreeTool`（`tools/worktree/`）。
    - shell：`BashTool` / `PowerShellTool` / `CodeTool`（`tools/shell/` + `code.py`）。
-     Bash 前台命令的执行期限统一取输入 `timeout`，经既有校验后默认 300 秒，
-     上限由 `BASH_TOOL_MAX_TIMEOUT_SECONDS` 控制（默认 3600 秒）。本地 Shell 的普通与
+     Bash / PowerShell 前台命令的执行期限取输入 `timeout`，经校验后默认 300 秒，
+     上限分别由 `BASH_TOOL_MAX_TIMEOUT_SECONDS` / `POWER_SHELL_TOOL_MAX_TIMEOUT_SECONDS` 控制（默认 3600 秒）。本地 Shell 的普通与
      流式执行均直接使用调用方传入的期限，不再读取 `JW_EXECUTE_CMD_MAX_TIMEOUT` 截断。
      `Tool.get_call_timeout(inputs, default_timeout=...)` 是实例级调用预算扩展点：默认保留
-     AbilityManager 从卡片或默认值解析的预算；Bash 前台覆写为执行期限加 30 秒清理窗口，
+     AbilityManager 从卡片或默认值解析的预算；Bash 和 PowerShell 前台覆写为执行期限加 30 秒清理窗口，
      供杀进程、收集已有输出和回传结果使用，执行本身不会延长。注册与资源回退两条调用路径
      均使用该扩展点；启用调用追踪、资源返回代理对象时也必须保留该行为，不能因代理不是
      `Tool` 子类而退回默认预算。未提供可调用扩展点，或返回值不是非布尔 int/float 的工具，保持卡片预算；
      不能将动态代理生成的占位对象或字符串当作秒数传入超时控制。
-     后台启动继续使用原调用预算，不受命令 `timeout` 控制。
+     旧 PID 兼容路径的启动仍使用原调用预算；受管后台任务的硬截止时间受命令 `timeout`、框架硬上限和适用的显式工具预算约束。
      `SysOperation.work_config` 只读属性提供实际生效的本地配置，远程沙箱模式返回 `None`。
-     本地 `restrict_to_sandbox=True` 时，Bash / PowerShell 的超长输出保存到有效沙箱
+     本地 `restrict_to_sandbox=True` 时，Bash / PowerShell 的超长前台输出保存到有效沙箱
      范围内的 `.outputs/` 子目录。优先选当前 workspace、cwd、project root 中可访问的位置，
      显式 `sandbox_root` 是访问边界，也可作为保存位置的回退。输出目录按符号链接解析后
      校验范围。写入逐级拒绝符号链接和 Windows reparse point，POSIX 使用目录描述符，
