@@ -17,6 +17,10 @@ from openjiuwen.core.foundation.tool.runtime import ToolRuntime, ToolTaskComplet
 from openjiuwen.core.session.agent import create_agent_session
 from openjiuwen.core.single_agent.background_notices import BACKGROUND_NOTICE_ID, BackgroundNoticeArbiter
 from openjiuwen.core.sys_operation import OperationMode, SysOperation, SysOperationCard
+from openjiuwen.core.runner import Runner
+from openjiuwen.harness.deep_agent import DeepAgent
+from openjiuwen.harness.schema.config import DeepAgentConfig
+from openjiuwen.harness.schema.interaction import SendInputRequest
 from openjiuwen.harness.tools.shell.bash._tool import BashTool
 from tests.unit_tests.fixtures.mock_llm import MockLLMModel, create_text_response, create_tool_call_response
 from tests.unit_tests.fixtures.step_resume_agent import make_step_agent
@@ -123,3 +127,79 @@ async def test_reconcile_uncertain_notice_write_without_duplicate(write_then_fai
     assert message.metadata["origin_turn_ids"] == ["turn-A"]
     assert "&lt;/system-reminder&gt;" in message.content
     assert not arbiter.has_pending()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dedicated_reader", [False, True])
+async def test_idle_background_round_uses_shared_react_entry(monkeypatch, tmp_path, dedicated_reader):
+    await Runner.start()
+    react = make_step_agent("idle-background-test", enable_iteration_checkpoint=False)
+    agent = DeepAgent(react.card).configure(DeepAgentConfig(enable_task_loop=True, completion_timeout=8))
+    agent.set_react_agent(react, initialized=True)
+    session = create_agent_session(session_id="idle-background-session", card=react.card)
+    operation = SysOperation(SysOperationCard(id="idle-notice-operation", mode=OperationMode.LOCAL))
+    bash = BashTool(operation)
+    (tmp_path / "job.py").write_text(
+        "from pathlib import Path\nimport time\n"
+        "while not Path('release').exists(): time.sleep(0.01)\nprint('continuation result')\n",
+        encoding="utf-8",
+    )
+    command = [sys.executable, "job.py"]
+    llm = MockLLMModel()
+    llm.set_responses([
+        create_tool_call_response(bash.card.name, json.dumps({
+            "command": subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command),
+            "workdir": str(tmp_path), "shell_type": "cmd" if os.name == "nt" else "sh",
+            "run_in_background": True, "timeout": 10,
+        })),
+        create_text_response("Task launched."),
+        create_text_response("The task has finished."),
+    ])
+    monkeypatch.setattr(react, "_get_llm", lambda: llm)
+    woke = asyncio.Event()
+    if dedicated_reader:
+        agent.set_background_turn_wakeup_callback(lambda _sid: woke.set())
+    try:
+        await session.pre_run(inputs={})
+        await agent.start(session=session)
+        react.ability_manager.add_ability(bash.card, bash)
+        old_reader = await agent.attach_output()
+        assert old_reader is not None
+        await agent.send_input(SendInputRequest(request_id="turn-A", inputs={"query": "Run a local job."}))
+        chunks = []
+        async with asyncio.timeout(12):
+            iterator = aiter(old_reader)
+            while True:
+                chunk = await anext(iterator)
+                if getattr(chunk, "type", None) == "answer":
+                    assert "Task launched." in str(chunk)
+                    break
+            (tmp_path / "release").touch()
+            if dedicated_reader:
+                await asyncio.wait_for(woke.wait(), 3)
+                assert len(llm.call_history) == 2
+                assert await agent.attach_output(background_request_id="bg-system-a") is None
+                await anext(iterator, None)
+                await old_reader.close(abort_active_round=False)
+                reader = await agent.attach_output(background_request_id="bg-system-a")
+                assert reader is not None
+                chunks = [chunk async for chunk in reader]
+            else:
+                reader = old_reader
+                chunks = [chunk async for chunk in iterator]
+        await reader.close(abort_active_round=False)
+        assert any("has finished" in str(chunk) for chunk in chunks)
+        assert len(llm.call_history) == 3
+        request = llm.call_history[-1]
+        assert "continuation result" in str(request)
+        user_content = [
+            item.get("content") if isinstance(item, dict) else item.content
+            for item in request
+            if (item.get("role") if isinstance(item, dict) else item.role) == "user"
+        ]
+        assert len(user_content) == 2 and "<system-reminder>" in user_content[-1]
+        assert not agent.has_pending_background_notices()
+    finally:
+        await agent.stop()
+        react.ability_manager.remove_ability(bash.card.name)
+        await Runner.stop()
