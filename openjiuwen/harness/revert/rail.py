@@ -11,6 +11,8 @@ Hooks and where they run (see ``rails/AGENTS.md`` for the routing):
   the last round, in the context ReAct loaded for this round, just before the
   round's input. A note leaves the queue once it is saved there; a failure stops the
   round (``AbortError``) and the note stays queued.
+- ``AFTER_MODEL_CALL`` (inner ReAct): run the tools the model was just given that may
+  change something one at a time, such as an MCP server's tools listed for the first time.
 - ``BEFORE_TOOL_CALL`` (inner ReAct): scan and record the intent of a call that may
   change something. Runs last, after permission and interrupt rails decided
   whether the call runs.
@@ -141,6 +143,12 @@ class RevertRail(DeepAgentRail):
                 StatusCode.DEEPAGENT_RUNTIME_ERROR, cause=exc, error_msg=f"revert note failed: {exc}",
             )
             raise AbortError(reason=str(error), cause=error) from exc
+
+    async def after_model_call(self, ctx: AgentCallbackContext) -> None:
+        # An MCP server's tool cards appear when the model is first given the tools; serialize them
+        # before the calls the model just asked for run.
+        if self._deep_agent is not None:
+            self._manager.prepare_agent(self._deep_agent)
 
     async def before_tool_call(self, ctx: AgentCallbackContext) -> None:
         if ctx.session is not None:

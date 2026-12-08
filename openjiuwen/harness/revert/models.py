@@ -133,6 +133,8 @@ class OperationRecord(BaseModel):
     then, as when the directory is gone, the reverse command is not run."""
     generated_revert: list[str] = Field(default_factory=list)
     """Shell commands built from global package lists before and after the call."""
+    generated_managers: list[str] = Field(default_factory=list)
+    """The global package manager of each command in ``generated_revert``, in the same order."""
     generated_cannot: list[str] = Field(default_factory=list)
     packages_before: dict[str, dict[str, str] | None] = Field(default_factory=dict)
     """Full package list before the call of each environment the call changed; ``None``: it did not exist."""

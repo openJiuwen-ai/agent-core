@@ -18,11 +18,18 @@ INTERRUPTED = (
 )
 ACTS_OUTSIDE = "it acts outside the workspace in a way that cannot be reverted"
 NO_REVERT_COMMAND = "no revert command was given for its effect outside the workspace"
-NO_SIDE_EFFECT = "no side_effect was declared"
+NO_SIDE_EFFECT = ("it did not declare its effect outside the workspace (side_effect); only what it changed in the "
+                  "workspace and in its listed paths is reverted")
+FAILED_CALL_COMMAND = ("the call failed, so its reverse command was not kept; if it created something anyway, "
+                       "delete that by hand")
+REVERSE_NOT_ONE_LINE = "its reverse command was not one line, so it was not kept"
+STILL_RUNNING = "it is still running"
+NO_PROCESS_HANDLE = "the background process has no local ownership handle"
 MCP_NOT_READ_ONLY = "an MCP tool its server does not mark read-only"
 DECLARED_NONE = "declared without effect, but {reason}"
 OUTWARD_COMMAND = "`{program}` acts outside the workspace"
 GIT_PUSH = "`git push` publishes commits"
+PUBLISHES = "`{command}` publishes outside this machine"
 WRITING_REQUEST = "`{program}` sends a request that writes"
 CRON_UPDATED = "it changed a cron job whose earlier settings were not recorded"
 CRON_REMOVED = "it deleted a cron job, which cannot be brought back"
@@ -44,6 +51,8 @@ UNREADABLE = "cannot back up {path}: {error}"
 HOLDS_WORKSPACE = "it holds the workspace"
 IN_STORAGE = "it overlaps the revert storage"
 IN_SANDBOX = "the workspace runs in a sandbox, outside this machine"
+GLOBAL_IN_SANDBOX = ("the call ran in a sandbox, so what it installed, removed or changed there with {managers} "
+                     "is not recorded and is not reverted")
 
 _ZH = {
     PROCESS_UNAVAILABLE: "当前 worker 已没有原进程的所有权凭据",
@@ -52,7 +61,12 @@ _ZH = {
     INTERRUPTED: "执行中断，改动结果未知，无法安全撤销",
     ACTS_OUTSIDE: "工作区外的效果仍然有效",
     NO_REVERT_COMMAND: "工作区外的改动缺少反向命令",
-    NO_SIDE_EFFECT: "工具未声明外部效果",
+    NO_SIDE_EFFECT: "调用未声明工作区外的效果（side_effect），只撤销它在工作区和所列路径里的改动",
+    FAILED_CALL_COMMAND: "调用失败，没有保留它的反向命令；如果它仍新建了什么，请手动删除",
+    REVERSE_NOT_ONE_LINE: "反向命令不是单行命令，没有保留",
+    STILL_RUNNING: "仍在执行",
+    NO_PROCESS_HANDLE: "后台进程没有本机的所有权凭据",
+    PUBLISHES: "{command} 已发布到本机以外",
     MCP_NOT_READ_ONLY: "MCP 服务未将该工具标为只读",
     DECLARED_NONE: "声明为无外部效果，但{reason}",
     OUTWARD_COMMAND: "{program} 的效果发生在工作区外",
@@ -74,6 +88,7 @@ _ZH = {
     HOLDS_WORKSPACE: "路径包含工作区",
     IN_STORAGE: "路径与撤销存储目录重叠",
     IN_SANDBOX: "工作区位于沙箱内，无法在本机备份",
+    GLOBAL_IN_SANDBOX: "调用在沙箱内执行，它用 {managers} 在沙箱里安装、卸载或升级的包没有记录，不会撤销",
 }
 
 

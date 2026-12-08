@@ -56,6 +56,7 @@ from openjiuwen.harness.revert.dependencies import (
     resolve_global,
     restore_environment,
     restore_packages,
+    sudo_managers,
 )
 from openjiuwen.harness.revert.effects import (
     DEFAULT_OUTWARD_COMMANDS,
@@ -65,6 +66,7 @@ from openjiuwen.harness.revert.effects import (
     PER_CALL_TOOLS,
     REVERSE_COMMAND_ARG,
     SHELL_TOOL,
+    SHELL_TOOLS,
     SIDE_EFFECT_ARG,
     UNTRACKED_TOOLS,
     DeclarationTable,
@@ -75,6 +77,7 @@ from openjiuwen.harness.revert.effects import (
     is_failure,
     parse_args,
     result_data,
+    reverse_command_problem,
     revert_outcome,
 )
 from openjiuwen.harness.revert.external import back_up_paths, backup_changed, later_change, put_back, record_after, resolve_paths
@@ -106,7 +109,8 @@ from openjiuwen.harness.revert.presentation import FROM_LISTS, MODEL_GIVEN, acti
 from openjiuwen.core.sys_operation.shell_process_registry import SHELL_PROCESS_REGISTRY
 from openjiuwen.harness.tools.shell.background import BackgroundShellOutput
 from openjiuwen.harness.revert.reasons import (
-    IN_SANDBOX, LIST_UNREAD_AFTER, LIST_UNREAD_BEFORE, PROCESS_UNAVAILABLE, UNOBSERVED_SUBTREE, reason_text,
+    FAILED_CALL_COMMAND, GLOBAL_IN_SANDBOX, IN_SANDBOX, LIST_UNREAD_AFTER, LIST_UNREAD_BEFORE, NO_PROCESS_HANDLE,
+    PROCESS_UNAVAILABLE, STILL_RUNNING, UNOBSERVED_SUBTREE, reason_text,
 )
 from openjiuwen.harness.revert.rail import RevertRail
 from openjiuwen.harness.revert.store import RevertStore, owner_key
@@ -134,14 +138,18 @@ _DB_FILENAME = "revert.db"
 _RECORD_KEY = "_revert_record"
 _UNRECORDED = "this call was not run because revert could not record it; check the revert storage"
 _SUMMARY_LIMIT = 300
+_REVERT_TOOL_TIMEOUT_S = 300
+"""How long a revert tool other than a shell may take; a shell command has its own timeout."""
+_CALL_SETTINGS = ("shell_type", "timeout")
+"""Arguments of a shell call that its reverse command, run through the same shell, keeps."""
 
 EventListener = Callable[[RevertEvent], Any]
 
 
 def _summary(tool_name: str, args: dict) -> str:
     """The call in one line: the command for the shell, the file for file tools, else the arguments."""
-    if tool_name in PER_CALL_TOOLS and isinstance(args.get("command"), str):
-        text = args["command"]
+    if tool_name in PER_CALL_TOOLS and isinstance(args.get("command") or args.get("code"), str):
+        text = args.get("command") or args["code"]
     elif tool_name in FILE_WRITING_TOOLS and isinstance(args.get(FILE_WRITING_TOOLS[tool_name]), str):
         text = args[FILE_WRITING_TOOLS[tool_name]]
     else:
@@ -165,6 +173,10 @@ class _Before:
     envs: dict[str, _Env] = field(default_factory=dict)
     global_before: dict[str, dict[str, str] | None] = field(default_factory=dict)
     """Each global package manager the call's command uses, with its package list; ``None``: it could not be read."""
+    global_sudo: set[str] = field(default_factory=set)
+    """The managers of ``global_before`` that the command runs through ``sudo``."""
+    gaps: list[str] = field(default_factory=list)
+    """What the call may change that is known before it runs not to be recorded."""
 
 
 class _CommandNotDispatched(RuntimeError):
@@ -268,6 +280,11 @@ class RevertManager:
     @property
     def storage_dir(self) -> Path:
         return self._storage_dir
+
+    @property
+    def _sandboxed(self) -> bool:
+        """The bound workspace runs in a sandbox: its calls do not run on this machine."""
+        return self._workspace_key.startswith("sandbox:")
 
     @property
     def workspace_root(self) -> Path | None:
@@ -508,7 +525,7 @@ class RevertManager:
 
     def _blockers(self, session_id: str, record: OperationRecord) -> list[str]:
         if record.status == OpStatus.INTENDED and (session_id, record.op_id) in self._inflight:
-            return ["it is still running"]
+            return [STILL_RUNNING]
         owner = self._storage_owner or session_id
         objects = self._workspace.objects if self._workspace is not None else None
         if self._workspace_config and self._snapshot_owner != owner:
@@ -642,7 +659,7 @@ class RevertManager:
             add(ActionKind.STOP, str(record.pid))
         if record.revert_tool and record.revert_args is not None:
             command = record.revert_args.get("command")
-            by_shell = record.revert_tool == SHELL_TOOL
+            by_shell = record.revert_tool in SHELL_TOOLS
             if by_shell:
                 where = f"runs in {record.cwd}" if record.cwd else "the directory it ran in was not recorded"
                 detail = f"{MODEL_GIVEN}; {where}"
@@ -917,10 +934,14 @@ class RevertManager:
         check = None if generated else record.revert_check
         if record.revert_tool and not generated:
             tool_name, args = record.revert_tool, dict(record.revert_args or {})
-        else:
-            tool_name, args = SHELL_TOOL, {"command": action.target}
-        if tool_name == SHELL_TOOL:
-            blocked = await self._blocked_command(str(args.get("command") or ""))
+        else:  # Package commands run through the shell of the call that installed the packages.
+            tool_name = record.tool_name if record.tool_name in SHELL_TOOLS else SHELL_TOOL
+            args = {"command": action.target}
+            already = await asyncio.to_thread(self._packages_already_back, record, action.target)
+            if already:
+                return EffectOutcome.REVERTED, already
+        if tool_name in SHELL_TOOLS:
+            blocked = await self._blocked_command(str(args.get("command") or ""), tool_name)
             if blocked is not None:
                 return EffectOutcome.FAILED, blocked
             if not generated:
@@ -928,7 +949,7 @@ class RevertManager:
                     return EffectOutcome.FAILED, (
                         "the record does not say which directory the call ran in, so its reverse command was not "
                         "run; run it by hand in that directory")
-                if not await asyncio.to_thread(Path(record.cwd).is_dir):
+                if not self._sandboxed and not await asyncio.to_thread(Path(record.cwd).is_dir):
                     return EffectOutcome.FAILED, (
                         f"the directory the call ran in, {record.cwd}, no longer exists, so its reverse command "
                         "was not run")
@@ -936,24 +957,54 @@ class RevertManager:
             elif self._workspace is not None:
                 args.setdefault("workdir", str(self._workspace.root))
         try:
-            result = await self._invoke_tool(tool_name, args)
+            invocation = self._invoke_tool(tool_name, args)
+            result = await (invocation if tool_name in SHELL_TOOLS  # A shell command has its own timeout.
+                            else asyncio.wait_for(invocation, _REVERT_TOOL_TIMEOUT_S))
         except _CommandNotDispatched as exc:
             return EffectOutcome.FAILED, str(exc)
+        except asyncio.TimeoutError:
+            return EffectOutcome.UNKNOWN, (f"{tool_name} did not answer within {_REVERT_TOOL_TIMEOUT_S} seconds; "
+                                           "verify its effect manually")
         except Exception as exc:  # The tool may already have taken effect.
             return EffectOutcome.UNKNOWN, f"result unknown; verify manually: {tool_name} raised {type(exc).__name__}: {exc}"[:300]
         data = result_data(result)
-        if tool_name == SHELL_TOOL and is_failure(result) and isinstance(data, dict) and data.get("timed_out") is True:
+        if tool_name in SHELL_TOOLS and is_failure(result) and isinstance(data, dict) and data.get("timed_out") is True:
             return EffectOutcome.UNKNOWN, "the command timed out after starting; verify its effect manually"
         outcome, message = revert_outcome(tool_name, result, check)
         return {"done": EffectOutcome.REVERTED, "pending": EffectOutcome.PENDING}.get(
             outcome, EffectOutcome.FAILED), message
 
-    async def _blocked_command(self, command: str) -> str | None:
-        """Check a command again before it runs unattended."""
+    @staticmethod
+    def _packages_already_back(record: OperationRecord, command: str) -> str:
+        """For a command built from a global package list: why it need not run, or empty.
+
+        It need not run when every package the call changed with that manager already has its
+        version from before the call, such as when the model's own reverse command uninstalled it.
+        A conda environment goes back by revision, which every change moves on, so it always runs.
+        """
+        try:
+            manager = record.generated_managers[record.generated_revert.index(command)]
+        except (ValueError, IndexError):  # A record from before managers were kept.
+            return ""
+        if manager.startswith("conda:"):
+            return ""
+        prefix = f"{manager}::"
+        changed = {c.key[len(prefix):]: c.before for c in record.changes
+                   if c.kind == ChangeKind.GLOBAL and c.key.startswith(prefix)}
+        current = list_global(manager)
+        if not changed or current is None or any(current.get(name) != before for name, before in changed.items()):
+            return ""
+        return "not run: these packages already have their versions from before the call"
+
+    async def _blocked_command(self, command: str, tool_name: str = SHELL_TOOL) -> str | None:
+        """Check a command again before it runs unattended through ``tool_name``, a shell tool."""
         from agent_shield.tool_permission import PermissionLevel, get_permission_manager
         from openjiuwen.harness.rails.security.tool_security_rail import PermissionInterruptRail
-        from openjiuwen.harness.tools.shell.bash._security import check_injection
 
+        if tool_name == SHELL_TOOL:
+            from openjiuwen.harness.tools.shell.bash._security import check_injection
+        else:
+            from openjiuwen.harness.tools.shell.powershell._security import check_injection
         injection = check_injection(command)
         if injection.blocked:
             return f"the command was blocked: {injection.reason}"
@@ -964,15 +1015,18 @@ class RevertManager:
             for rail in deep_agent.configured_rails():
                 if isinstance(rail, PermissionInterruptRail):
                     level, rule = await get_permission_manager().evaluate_global_policy_directly(
-                        SHELL_TOOL, {"command": command}, rail.permission_key,
+                        tool_name, {"command": command}, rail.permission_key,
                     )
                     if level == PermissionLevel.DENY:
                         return f"the command is denied by the permission policy ({rule})"
-            if self._command_check is None:
-                return None
+        except Exception as exc:  # A check that cannot decide does not let the command run unattended.
+            return f"the permission policy could not check the command: {type(exc).__name__}: {exc}"
+        if self._command_check is None:
+            return None
+        try:
             result = self._command_check(deep_agent, command)
             return await result if inspect.isawaitable(result) else result
-        except Exception as exc:  # A check that cannot decide does not let the command run unattended.
+        except Exception as exc:
             return f"the host's command check failed: {type(exc).__name__}: {exc}"
 
     async def _invoke_tool(self, tool_name: str, args: dict) -> object:
@@ -1202,15 +1256,13 @@ class RevertManager:
             record.status = OpStatus.FAILED if failed else OpStatus.SUCCEEDED
             if failed:
                 record.error = str(exception or result_data(result))[:200]
-            declaration = self._declarations.for_call(record.tool_name, args, self._mcp_card(record.tool_name))
-            if declaration.declaration.category == EffectCategory.REVERSIBLE:
-                record.revert_tool = declaration.declaration.revert_tool
-                record.revert_args = build_revert_args(declaration.declaration, args, None if failed else result)
-                record.revert_check = declaration.declaration.revert_check
-                if record.revert_tool == SHELL_TOOL and not (record.revert_args or {}).get("command"):
-                    record.revert_args = None
+            call = self._declarations.for_call(record.tool_name, args, self._mcp_card(record.tool_name))
+            if call.gap:
+                record.generated_cannot.append(call.gap)
+            if call.declaration.category == EffectCategory.REVERSIBLE:
+                self._keep_revert(record, call.declaration, args, result, failed)
             data = result_data(result)
-            if (not failed and record.tool_name in (SHELL_TOOL, "powershell") and isinstance(data, dict)
+            if (not failed and record.tool_name in SHELL_TOOLS and isinstance(data, dict)
                     and data.get("status") == "started" and isinstance(data.get("pid"), int)):
                 receipt = getattr(result, "ownership_receipt", None)
                 if (self._workspace_config is not None and isinstance(receipt, str)
@@ -1218,7 +1270,7 @@ class RevertManager:
                     record.pid, record.ownership_receipt = data["pid"], receipt
                     record.changes.append(Change(kind=ChangeKind.PROCESS, key=str(record.pid), after="running"))
                 else:
-                    record.generated_cannot.append("the background process has no local ownership handle")
+                    record.generated_cannot.append(NO_PROCESS_HANDLE)
             record.completed_at = time.time()
             await store.put_op(record)
         except Exception:  # The intent stays and reads as "outcome unknown".
@@ -1226,38 +1278,74 @@ class RevertManager:
         finally:
             self._inflight.discard((session_id, record.op_id))
 
+    def _keep_revert(self, record: OperationRecord, declaration: EffectDeclaration, args: dict, result: Any,
+                     failed: bool) -> None:
+        """Keep how to revert a reversible call's effect outside the workspace.
+
+        A failed call keeps nothing: what it was meant to create may not exist, or may be
+        someone else's thing of the same name, which its reverse command would delete. Its
+        changes in the workspace stay revertible, and its plan says to check by hand.
+        """
+        if failed:
+            record.category = EffectCategory.NONE
+            record.generated_cannot.append(FAILED_CALL_COMMAND)
+            return
+        record.revert_tool = declaration.revert_tool
+        record.revert_check = declaration.revert_check
+        record.revert_args = build_revert_args(declaration, args, result)
+        if not self._declarations.declared_per_call(record.tool_name):
+            return
+        command = (record.revert_args or {}).get("command")
+        problem = reverse_command_problem(command)
+        if problem:
+            record.revert_args, record.detail = None, problem
+            return
+        record.revert_args["command"] = command.strip()
+        if record.revert_tool == record.tool_name:  # Run like the call: the same shell, the same time limit.
+            record.revert_args.update({key: args[key] for key in _CALL_SETTINGS if args.get(key) is not None})
+
     async def _observe_before(self, record: OperationRecord, *, args: dict | None = None) -> _Before:
         """Scan, list packages and back up outside paths before ``record`` changes anything."""
         manifest = await self._scan() if self._workspace is not None else None
         envs = await self._list_envs(manifest) if manifest is not None else {}
         global_before: dict[str, dict[str, str] | None] = {}
-        if args is not None and record.tool_name == SHELL_TOOL:
-            for manager in global_managers(str(args.get("command") or "")):
-                if manager.startswith("conda:"):  # Asks conda where the environment is.
-                    root = self._workspace.root if self._workspace is not None else None
-                    manager = await asyncio.to_thread(resolve_global, manager, root)
+        global_sudo: set[str] = set()
+        gaps: list[str] = []
+        if args is not None and record.tool_name in SHELL_TOOLS:
+            command = str(args.get("command") or "")
+            managers = global_managers(command)
+            if managers and self._sandboxed:  # The command installs in the sandbox, not on this machine.
+                gaps.append(GLOBAL_IN_SANDBOX.format(managers=", ".join(managers)))
+                managers = []
+            sudo = sudo_managers(command)
+            root = self._workspace.root if self._workspace is not None else None
+            for written in managers:  # Asks conda where the environment is, and the path where pip is.
+                manager = await asyncio.to_thread(resolve_global, written, root)
                 if manager is not None and manager not in global_before:
                     global_before[manager] = await asyncio.to_thread(list_global, manager)
+                    if written in sudo:
+                        global_sudo.add(manager)
         declared: list[str] = []
         if args is not None:
             per_call = self._declarations.declared_per_call(record.tool_name)
             paths = args.get(EXTERNAL_PATHS_ARG) if per_call else None
             declared = [p for p in paths if isinstance(p, str)] if isinstance(paths, list) else []
             declared += self._outside_file(record.tool_name, args)
-            call_dir = _call_cwd(args) if per_call else None
+            call_dir = _call_cwd(args, sandboxed=self._sandboxed) if per_call else None
             if per_call:  # Where the command runs: its reverse command runs there too.
                 record.cwd = str(call_dir) if call_dir is not None else None
             cwd = call_dir or (self._workspace.root if self._workspace is not None else Path.cwd())
         if declared:
             record.external_backups = await self._back_up(declared, cwd)
             await self._revert_store().put_op(record)
-        return _Before(record=record, manifest=manifest, envs=envs, global_before=global_before)
+        return _Before(record=record, manifest=manifest, envs=envs, global_before=global_before,
+                       global_sudo=global_sudo, gaps=gaps)
 
     async def _observe_after(self, before: _Before, args: dict | None, result: Any) -> OperationRecord:
         """Scan again and fill the record's changes."""
         record = before.record
         changes: list[Change] = []
-        record.generated_revert, record.generated_cannot = [], []
+        record.generated_revert, record.generated_managers, record.generated_cannot = [], [], list(before.gaps)
         if before.manifest is not None:
             after = await self._scan()
             for path, (old, new) in changed_paths(before.manifest, after).items():
@@ -1297,8 +1385,10 @@ class RevertManager:
                 unread = LIST_UNREAD_BEFORE if old_global is None else LIST_UNREAD_AFTER
                 record.generated_cannot.append(unread.format(manager=manager))
                 continue
-            command, cannot = global_revert(manager, old_global, new_global)
-            record.generated_revert.extend([command] if command else [])
+            command, cannot = global_revert(manager, old_global, new_global, sudo=manager in before.global_sudo)
+            if command:
+                record.generated_revert.append(command)
+                record.generated_managers.append(manager)
             # A conda reason already names its environment.
             record.generated_cannot.extend(reason if manager.startswith("conda:") else f"{manager}: {reason}"
                                            for reason in cannot)
@@ -1457,20 +1547,23 @@ class RevertManager:
             logger.exception("revert: event listener failed on %s", event.kind.value)
 
 
-def _call_cwd(args: dict) -> Path | None:
+def _call_cwd(args: dict, *, sandboxed: bool = False) -> Path | None:
     """The directory a shell or code call runs in, resolved as the shell does: its ``workdir``, relative
     to the agent's current directory, or without one that directory.
 
     ``None`` when that is unknown: a ``workdir`` that is not a directory as given. The bash tool
     refuses it on one path (it checks a relative one against the process's directory) and runs
     it against the agent's directory on the other, so the call may not have run there at all.
+    In a sandbox the directory is not on this machine: it is taken as given, without checks.
     """
     from openjiuwen.core.sys_operation.cwd import get_cwd
 
     base = Path(get_cwd()).expanduser()
     workdir = args.get("workdir")
     if not isinstance(workdir, str) or not workdir.strip():
-        return base.resolve()
+        return base if sandboxed else base.resolve()
+    if sandboxed:
+        return Path(os.path.normpath(base / Path(workdir).expanduser()))
     if not os.path.isdir(workdir):
         return None
     return (base / Path(workdir).expanduser()).resolve()

@@ -48,7 +48,7 @@ from dataclasses import dataclass, field
 from importlib import metadata
 from pathlib import Path
 
-from openjiuwen.harness.revert.effects import simple_commands, split_program
+from openjiuwen.harness.revert.effects import program_name, simple_commands, split_program
 
 _RUN_TIMEOUT_S = 600
 _LIST_TIMEOUT_S = 60
@@ -79,6 +79,9 @@ def _capture(argv: list[str], cwd: Path | None = None, timeout: int = _RUN_TIMEO
     Listings parse the standard output only: package managers print notices,
     such as a newer version being available, on the error output.
     """
+    # Windows runs npm, pnpm and yarn as .cmd scripts, which only a full path starts without a shell.
+    if argv and "/" not in argv[0] and "\\" not in argv[0]:
+        argv = [shutil.which(argv[0]) or argv[0], *argv[1:]]
     try:  # No input: a package manager that would ask a question fails instead of waiting.
         completed = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False,
                                    stdin=subprocess.DEVNULL)
@@ -437,15 +440,26 @@ def _conda_selector(args: list[str]) -> str | None:
 def global_managers(command: str) -> list[str]:
     """Every global package manager a shell command installs with, in the order they first appear:
     ``npm``, ``pnpm``, ``yarn``, ``brew``, ``pip:<program>`` or ``conda:<selector>`` (``resolve_global``
-    turns the selector into a prefix)."""
-    managers: list[str] = []
+    turns the program into its path and the selector into a prefix)."""
+    return list(_global_uses(command))
+
+
+def sudo_managers(command: str) -> set[str]:
+    """The managers of ``global_managers`` that the command runs through ``sudo`` or ``doas``."""
+    return {manager for manager, sudo in _global_uses(command).items() if sudo}
+
+
+def _global_uses(command: str) -> dict[str, bool]:
+    uses: dict[str, bool] = {}
     for argv in simple_commands(command):
         program, args = split_program(argv)
-        path = argv[len(argv) - len(args) - 1] if program else ""  # The program as written, e.g. .venv/bin/pip.
+        index = len(argv) - len(args) - 1
+        path = argv[index] if program else ""  # The program as written, e.g. .venv/bin/pip.
         manager = _global_manager_of(program, args, path)
-        if manager is not None and manager not in managers:
-            managers.append(manager)
-    return managers
+        if manager is not None:
+            sudo = any(program_name(word) in ("sudo", "doas") for word in argv[:max(index, 0)])
+            uses[manager] = uses.get(manager, False) or sudo
+    return uses
 
 
 def _global_manager_of(program: str, args: list[str], path: str) -> str | None:
@@ -464,11 +478,10 @@ def _global_manager_of(program: str, args: list[str], path: str) -> str | None:
         return "brew"
     pip_args = args[2:] if program.startswith("python") and args[:2] == ["-m", "pip"] else (
         args if program in ("pip", "pip3") else None)
-    if pip_args is not None and pip_args[:1] and pip_args[0] in ("install", "uninstall") \
-            and not os.environ.get("VIRTUAL_ENV"):
+    if pip_args is not None and pip_args[:1] and pip_args[0] in ("install", "uninstall"):
         shown = program
-        if "/" in path:  # Given by its path: a relative one or one in a virtual environment is not global.
-            if not os.path.isabs(path) or (Path(path).parent.parent / "pyvenv.cfg").exists():
+        if "/" in path or "\\" in path:  # Given by its path: a relative one depends on where the command runs.
+            if not os.path.isabs(path):
                 return None
             shown = path  # Listed and reverted with the same interpreter.
         return f"pip:{shown}" if program in ("pip", "pip3") else f"pip:{shown} -m pip"
@@ -497,12 +510,15 @@ def _yarn_global() -> Packages | None:
 
 
 def resolve_global(manager: str, workspace: Path | None) -> str | None:
-    """``conda:<prefix>`` for a conda command, other managers unchanged.
+    """``conda:<prefix>`` for a conda command, ``pip:<path>`` for pip, other managers unchanged.
 
-    ``None`` for an environment inside the workspace, which is restored as a
-    dependency environment, and when the environment cannot be told: a relative
-    ``-p`` depends on the command's directory, unknown here.
+    pip is the one the shell finds on the path, whether or not the agent itself runs in
+    a virtual environment. ``None`` for an environment inside the workspace, which is
+    restored as a dependency environment, and when the environment cannot be told: a
+    relative ``-p`` depends on the command's directory, unknown here.
     """
+    if manager.startswith("pip:"):
+        return _resolve_pip(manager, workspace)
     if not manager.startswith("conda:"):
         return manager
     selector = manager[len("conda:"):]
@@ -532,6 +548,18 @@ def resolve_global(manager: str, workspace: Path | None) -> str | None:
     if workspace is not None and prefix.resolve().is_relative_to(workspace.resolve()):
         return None
     return f"conda:{prefix}"
+
+
+def _resolve_pip(manager: str, workspace: Path | None) -> str | None:
+    program = shlex.split(manager[len("pip:"):])
+    found = shutil.which(program[0])
+    if found is None:
+        return manager  # Its listing fails and says so.
+    executable = Path(found)
+    venv = executable.parent.parent
+    if workspace is not None and (venv / "pyvenv.cfg").exists() and venv.resolve().is_relative_to(workspace.resolve()):
+        return None
+    return "pip:" + shlex.join([str(executable), *program[1:]])
 
 
 def list_global(manager: str) -> Packages | None:
@@ -595,8 +623,19 @@ def _conda_revert(prefix: str, before: Packages, after: Packages) -> tuple[str |
     return shlex.join([program, "install", "-p", prefix, "--revision", before[CONDA_REVISION], "-y"]), []
 
 
-def global_revert(manager: str, before: Packages, after: Packages) -> tuple[str | None, list[str]]:
-    """A shell command reversing what changed between ``before`` and ``after``, and what it cannot reverse."""
+def global_revert(manager: str, before: Packages, after: Packages, *, sudo: bool = False) -> tuple[str | None, list[str]]:
+    """A shell command reversing what changed between ``before`` and ``after``, and what it cannot reverse.
+
+    With ``sudo``, as when the call installed through ``sudo``, each step runs through ``sudo -n``: it fails
+    rather than waits when it needs a password.
+    """
+    command, cannot = _global_revert(manager, before, after)
+    if command and sudo:
+        command = " && ".join(f"sudo -n {step}" for step in command.split(" && "))
+    return command, cannot
+
+
+def _global_revert(manager: str, before: Packages, after: Packages) -> tuple[str | None, list[str]]:
     if manager.startswith("conda:"):
         return _conda_revert(manager[len("conda:"):], before, after)
     added = sorted(set(after) - set(before))

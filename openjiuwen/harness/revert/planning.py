@@ -47,7 +47,7 @@ def objects(record: OperationRecord) -> set[Obj]:
     keys = {(change.kind, change.key) for change in record.changes if change.kind != ChangeKind.PROCESS}
     if record.pid is not None:
         keys.add((ChangeKind.PROCESS, record.ownership_receipt or f"operation:{record.op_id}"))
-    if record.revert_tool:  # A reverse command touches something no scan sees; only this operation owns it.
+    if record.revert_tool and record.revert_args:  # A reverse command touches what no scan sees; only it owns that.
         keys.add((ChangeKind.PROCESS, f"command:{record.op_id}"))
     return keys
 
@@ -115,7 +115,7 @@ def blockers(record: OperationRecord, has_object: Callable[[str], bool] = lambda
     if record.category == EffectCategory.IRREVERSIBLE:
         reasons.append(record.detail or ACTS_OUTSIDE)
     elif record.category == EffectCategory.REVERSIBLE and not record.revert_args:
-        reasons.append(NO_REVERT_COMMAND)
+        reasons.append(record.detail or NO_REVERT_COMMAND)
     reasons.extend(record.generated_cannot)
     for change in record.changes:
         if change.kind == ChangeKind.ENVIRONMENT and change.before is not None and change.after is None:
@@ -194,8 +194,8 @@ def summary(record: OperationRecord, *, include_stop: bool = True) -> list[str]:
     lines: list[str] = []
     if include_stop and record.pid is not None:
         lines.append(f"stop background process {record.pid}")
-    if record.revert_tool:
-        command = (record.revert_args or {}).get("command")
+    if record.revert_tool and record.revert_args:
+        command = record.revert_args.get("command")
         lines.append(f"run {command}" if command else f"call {record.revert_tool}")
     lines.extend(f"run {command}" for command in record.generated_revert)
     for change in record.changes:
