@@ -11,6 +11,7 @@ import pytest
 from pydantic import ValidationError
 
 from openjiuwen.core.context_engine import (
+    CompressionRecallConfig,
     ContextEngine,
     ContextEngineConfig,
     PtlFallbackConfig,
@@ -64,9 +65,10 @@ def _marker_messages(context):
 class _FakeContext:
     """Minimal ModelContext surface used by the truncation/archive helpers."""
 
-    def __init__(self, messages, workspace_dir=""):
+    def __init__(self, messages, workspace_dir="", recall_config=None):
         self._messages = list(messages)
         self._workspace_dir = workspace_dir
+        self._recall_config = recall_config or CompressionRecallConfig()
 
     def get_messages(self, size=None, with_history=True):
         return list(self._messages)
@@ -88,6 +90,9 @@ class _FakeContext:
 
     def context_id(self):
         return "c1"
+
+    def compression_recall_config(self):
+        return self._recall_config
 
 
 @pytest.fixture
@@ -241,6 +246,7 @@ class TestOverflowTruncate:
         context = _FakeContext(
             _plain_round(1) + _plain_round(2),
             workspace_dir=str(tmp_path),
+            recall_config=CompressionRecallConfig(enabled=True),
         )
 
         result = truncate_overflowed_context(
@@ -255,6 +261,52 @@ class TestOverflowTruncate:
         recall_roots = list((tmp_path / "context").glob("*_context/compression_recall"))
         assert recall_roots, "archive root should exist"
         assert any(path.is_dir() for path in recall_roots[0].iterdir())
+
+    @pytest.mark.asyncio
+    async def test_dropped_messages_are_not_archived_when_recall_disabled(self, tmp_path):
+        context = _FakeContext(
+            _plain_round(1) + _plain_round(2),
+            workspace_dir=str(tmp_path),
+        )
+
+        result = truncate_overflowed_context(
+            context,
+            error_texts=["maximum context length is 3000 tokens"],
+            keep_last_rounds=1,
+            archive_dropped_rounds=True,
+        )
+
+        assert result.changed is True
+        assert result.archive_memory_id == ""
+        assert not list((tmp_path / "context").glob("*_context/compression_recall"))
+
+    @pytest.mark.asyncio
+    async def test_archive_uses_recall_chunk_configuration(self, tmp_path):
+        recall_config = CompressionRecallConfig(
+            enabled=True,
+            chunk_size_tokens=1234,
+            chunk_overlap_tokens=123,
+        )
+        context = _FakeContext(
+            _plain_round(1) + _plain_round(2),
+            workspace_dir=str(tmp_path),
+            recall_config=recall_config,
+        )
+
+        with patch(
+            "openjiuwen.core.context_engine.processor.forked.compressor.recall.archive.archive_compression_messages"
+        ) as archive_messages:
+            archive_messages.return_value = SimpleNamespace(memory_id="memory-1")
+            result = truncate_overflowed_context(
+                context,
+                error_texts=["maximum context length is 3000 tokens"],
+                keep_last_rounds=1,
+                archive_dropped_rounds=True,
+            )
+
+        assert result.archive_memory_id == "memory-1"
+        assert archive_messages.call_args.kwargs["chunk_size_tokens"] == 1234
+        assert archive_messages.call_args.kwargs["chunk_overlap_tokens"] == 123
 
     @pytest.mark.asyncio
     async def test_leading_system_message_is_preserved(self, engine, session):
@@ -450,6 +502,7 @@ class TestOverflowTruncate:
         context = _FakeContext(
             _plain_round(1) + _plain_round(2),
             workspace_dir=str(tmp_path),
+            recall_config=CompressionRecallConfig(enabled=True),
         )
         with patch(
             "openjiuwen.core.context_engine.processor.forked.compressor.recall.archive.archive_compression_messages",
@@ -880,7 +933,11 @@ class TestRecoverFromModelExceptionFallback:
 
     @pytest.mark.asyncio
     async def test_archive_runs_off_the_event_loop(self):
-        context = _FakeContext(_plain_round(1) + _plain_round(2), workspace_dir="unused")
+        context = _FakeContext(
+            _plain_round(1) + _plain_round(2),
+            workspace_dir="unused",
+            recall_config=CompressionRecallConfig(enabled=True),
+        )
         archive_threads = []
 
         def fake_archive(**_kwargs):

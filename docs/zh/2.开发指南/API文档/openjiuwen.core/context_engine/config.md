@@ -67,6 +67,8 @@ class openjiuwen.core.context_engine.PtlFallbackConfig(
   逐次收紧以保证每次都有进展。默认 `0.8`，取值范围 `(0, 1]`。
 - `keep_last_rounds`：永不丢弃的最新完整对话轮数。默认 `1`。
 - `archive_dropped_rounds`：丢弃前是否尽力归档被删除的消息（归档失败不阻塞截断）。
+  归档遵循 `compression_recall_config` 的约定：仅当 `enabled` 为 `True` 时写入，并使用其中
+  的 `chunk_size_tokens` / `chunk_overlap_tokens`；本开关可在此基础上额外关闭归档。
   默认 `True`。
 - `marker_template`：截断标记文本，仅支持 `{rounds}` 和 `{tokens}` 占位符。
 

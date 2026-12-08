@@ -68,7 +68,9 @@ class PtlFallbackConfig(BaseModel):
         Number of newest dialogue turns Phase B never drops.
     archive_dropped_rounds : bool, default True
         Best-effort archive of dropped messages before they are discarded.
-        Archiving never blocks the truncation.
+        Archiving never blocks the truncation, only runs when
+        :attr:`ContextEngineConfig.compression_recall_config` is enabled, and
+        uses its chunk sizes. This switch can additionally turn it off.
     marker_template : str
         Text of the marker injected where the dropped history used to be.
         Only ``{rounds}`` and ``{tokens}`` placeholders are supported.

@@ -85,7 +85,10 @@ history with no chance of fitting.
   repeated failures keep making progress. Default: `0.8`, range `(0, 1]`.
 - `keep_last_rounds`: Number of newest dialogue turns never dropped. Default: `1`.
 - `archive_dropped_rounds`: Best-effort archive of dropped messages before they
-  are discarded; archiving never blocks truncation. Default: `True`.
+  are discarded; archiving never blocks truncation. Archiving follows
+  `compression_recall_config`: it only writes when `enabled` is `True` and uses
+  its `chunk_size_tokens` / `chunk_overlap_tokens`; this switch can additionally
+  turn it off. Default: `True`.
 - `marker_template`: Marker text. Only `{rounds}` and `{tokens}` placeholders
   are supported.
 

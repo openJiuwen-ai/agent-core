@@ -30,6 +30,7 @@ from openjiuwen.core.common.logging import context_engine_logger as logger
 from openjiuwen.core.context_engine.context.dialogue_rounds import find_all_dialogue_round
 from openjiuwen.core.context_engine.schema.config import (
     DEFAULT_OVERFLOW_TRUNCATE_MARKER,
+    CompressionRecallConfig,
     PtlFallbackConfig,
 )
 from openjiuwen.core.foundation.llm import (
@@ -175,7 +176,9 @@ def truncate_overflowed_context(
             ``target_ratio ** attempt`` so repeated failures keep progressing.
         target_ratio: Fraction of the budget to target on the first attempt.
         keep_last_rounds: Newest complete rounds that are never dropped.
-        archive_dropped_rounds: Archive dropped messages best-effort.
+        archive_dropped_rounds: Archive dropped messages best-effort. Archiving
+            only happens when ``CompressionRecallConfig.enabled`` is true; this
+            switch can additionally disable it.
         marker_template: Marker text with ``{rounds}`` and ``{tokens}``.
         messages: Actual payload messages, when available.
         tools: Actual payload tools, when available.
@@ -781,8 +784,19 @@ def _archive_dropped(
     dropped: Sequence[BaseMessage],
     original_messages: Sequence[BaseMessage],
 ) -> str:
-    """Archive dropped messages without ever blocking the truncation."""
+    """Archive dropped messages without ever blocking the truncation.
+
+    Archiving writes conversation content to the workspace, so it follows the
+    same contract as the forked compressors: only when the engine-wide
+    ``CompressionRecallConfig`` is present and enabled, and with the configured
+    chunk sizes. ``archive_dropped_rounds`` is an additional off-switch, not a
+    way to bypass the recall setting.
+    """
     if not dropped:
+        return ""
+    get_recall_config = getattr(context, "compression_recall_config", None)
+    recall_config = get_recall_config() if callable(get_recall_config) else None
+    if not isinstance(recall_config, CompressionRecallConfig) or not recall_config.enabled:
         return ""
     try:
         # Imported lazily: the archive module pulls the forked compressor
@@ -797,6 +811,8 @@ def _archive_dropped(
             original_messages=list(original_messages),
             messages_to_compress=list(dropped),
             preceding_messages=list(prefix),
+            chunk_size_tokens=recall_config.chunk_size_tokens,
+            chunk_overlap_tokens=recall_config.chunk_overlap_tokens,
         )
         return str(archive.memory_id or "")
     except Exception as exc:  # noqa: BLE001 - archive is best-effort by design
