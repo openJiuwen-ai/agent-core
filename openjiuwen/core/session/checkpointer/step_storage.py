@@ -83,9 +83,12 @@ class AgentStepStorage:
 
     def __init__(self, kv_store, serializer: Union[str, Serializer] = "pickle"):
         self._kv_store = kv_store
-        self._serde: Serializer = (
-            serializer if isinstance(serializer, Serializer) else create_serializer(serializer)
-        )
+        if isinstance(serializer, Serializer):
+            self._serde: Serializer = serializer
+        elif isinstance(serializer, str):
+            self._serde = create_serializer(serializer)
+        else:
+            raise ValueError(f"Unsupported serializer configuration: {type(serializer).__name__}")
         self._tracks: dict[tuple[str, str], _StepTrack] = {}
 
     # --- public API ---

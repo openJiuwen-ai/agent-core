@@ -9,7 +9,11 @@ from unittest.mock import Mock
 import pytest
 
 from openjiuwen.core.common.exception.errors import BaseError
-from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, UserMessage
+from openjiuwen.core.foundation.llm.schema.message import (
+    AssistantMessage,
+    ToolMessage,
+    UserMessage,
+)
 from openjiuwen.core.graph.pregel.base import BarrierMessage, Message, TriggerMessage
 from openjiuwen.core.graph.store import (
     GraphState,
@@ -455,3 +459,79 @@ async def test_custom_serializer_instance_injection_across_agent_graph_and_step_
     with pytest.raises(ValueError, match="dump_type='custom-json'"):
         await raising_step_reader.recover(s_bad2)
     assert step_keys_before.issubset(set(kv_store._store.keys()))
+
+    # 4. Invalid non-str / non-Serializer argument raises ValueError consistently
+    with pytest.raises(ValueError, match="Unsupported serializer configuration"):
+        AgentStepStorage(kv_store, serializer=123)
+
+
+@pytest.mark.asyncio
+async def test_agent_storage_json_roundtrip_with_real_base_messages_and_sqlite(tmp_path):
+    """Real agent sessions carrying BaseMessage history in global_state.context must serialize cleanly in JSON mode."""
+    provider = PersistenceCheckpointerProvider()
+    db_file = tmp_path / "agent_messages_json.db"
+
+    cp_writer = await provider.create(
+        {"db_type": "sqlite", "db_path": str(db_file), "serializer": "json"}
+    )
+    try:
+        session = AgentSession(session_id="sess-msg-1", config=Config())
+        session.agent_id = Mock(return_value="agent-msg")
+        session.state().update({"stage": "confirm"})
+        session.state().update_global(
+            {
+                "context": {
+                    "ctx-main": {
+                        "messages": [
+                            UserMessage(content="请查询订单 ORD-9001"),
+                            AssistantMessage(content="正在查询订单状态"),
+                            ToolMessage(content='{"status":"paid"}', tool_call_id="call-1"),
+                        ],
+                        "offload_messages": {
+                            "h1": [UserMessage(content="归档上下文片段")],
+                        },
+                        "last_context_window_access_at": 123456.78,
+                    }
+                }
+            }
+        )
+        await cp_writer.post_agent_execute(session)
+        # Live session must remain untouched with real BaseMessage instances
+        live_msgs = session.state().get_global("context")["ctx-main"]["messages"]
+        assert isinstance(live_msgs[0], UserMessage)
+    finally:
+        await cp_writer._kv_store.engine.dispose()
+
+    # Verify plain readable JSON persisted in SQLite
+    conn = sqlite3.connect(str(db_file))
+    try:
+        rows = dict(conn.execute("SELECT key, value FROM kv_store").fetchall())
+    finally:
+        conn.close()
+    blob_key = next(k for k in rows if k.endswith("agent_state_blobs"))
+    assert not rows[blob_key].startswith("__BYTES__:")
+    parsed_blob = json.loads(rows[blob_key])
+    assert parsed_blob["agent_state"]["stage"] == "confirm"
+    assert parsed_blob["global_state"]["context"]["ctx-main"]["messages"][0]["content"] == "请查询订单 ORD-9001"
+
+    # Recover in a fresh checkpointer and verify concrete BaseMessage subclasses & metadata restored
+    cp_reader = await provider.create(
+        {"db_type": "sqlite", "db_path": str(db_file), "serializer": "json"}
+    )
+    try:
+        restored = AgentSession(session_id="sess-msg-1", config=Config())
+        restored.agent_id = Mock(return_value="agent-msg")
+        await cp_reader.pre_agent_execute(restored, inputs=None)
+        assert restored.state().get("stage") == "confirm"
+        ctx = restored.state().get_global("context")["ctx-main"]
+        assert ctx["last_context_window_access_at"] == 123456.78
+        assert isinstance(ctx["messages"][0], UserMessage)
+        assert ctx["messages"][0].content == "请查询订单 ORD-9001"
+        assert isinstance(ctx["messages"][1], AssistantMessage)
+        assert isinstance(ctx["messages"][2], ToolMessage)
+        assert ctx["messages"][2].tool_call_id == "call-1"
+        assert isinstance(ctx["offload_messages"]["h1"][0], UserMessage)
+        assert ctx["offload_messages"]["h1"][0].content == "归档上下文片段"
+    finally:
+        await cp_reader._kv_store.engine.dispose()
+

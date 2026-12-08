@@ -28,6 +28,7 @@ from openjiuwen.core.common.constants.constant import INTERACTIVE_INPUT
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import session_logger, LogEventType
+from openjiuwen.core.foundation.llm.schema.message import BaseMessage
 from openjiuwen.core.foundation.store import (
     BaseKVStore,
     DbBasedKVStore,
@@ -66,6 +67,9 @@ from openjiuwen.core.session.checkpointer.base import Checkpointer
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.session.internal.workflow import NodeSession
 from openjiuwen.core.session.session import BaseSession
+from openjiuwen.core.session.state.base import GLOBAL_STATE_KEY
+from openjiuwen.core.session.vcs.codec import decode_context_state, encode_context_state
+from openjiuwen.core.session.vcs.constants import CONTEXT_KEY
 
 
 def _resolve_serializer(serializer: str | Serializer = "pickle") -> Serializer:
@@ -207,6 +211,91 @@ def _decode_graph_state_dict(loaded: dict[str, Any]) -> GraphState:
     )
 
 
+_ENCODED_CONTEXT_FLAG = "__encoded_context__"
+
+
+def _encode_context_entry(entry: Any) -> Any:
+    """Encode BaseMessage entries inside a session context dict while preserving extra keys."""
+    if not isinstance(entry, dict):
+        return entry
+    messages = entry.get("messages")
+    has_messages = isinstance(messages, list) and any(isinstance(m, BaseMessage) for m in messages)
+    offload_raw = entry.get("offload_messages")
+    has_offload = isinstance(offload_raw, dict) and any(
+        isinstance(m, BaseMessage)
+        for msgs in offload_raw.values()
+        if isinstance(msgs, list)
+        for m in msgs
+    )
+    if not has_messages and not has_offload:
+        return entry
+    encoded = dict(entry)
+    encoded_core = encode_context_state(entry)
+    encoded["messages"] = encoded_core["messages"]
+    if "offload_messages" in entry:
+        encoded["offload_messages"] = encoded_core["offload_messages"]
+    encoded[_ENCODED_CONTEXT_FLAG] = True
+    return encoded
+
+
+def _decode_context_entry(entry: Any) -> Any:
+    """Decode an encoded session context dict back to concrete BaseMessage subclasses."""
+    if not isinstance(entry, dict) or not entry.get(_ENCODED_CONTEXT_FLAG):
+        return entry
+    decoded = {k: v for k, v in entry.items() if k != _ENCODED_CONTEXT_FLAG}
+    decoded_core = decode_context_state(decoded)
+    decoded["messages"] = decoded_core["messages"]
+    if "offload_messages" in decoded:
+        decoded["offload_messages"] = decoded_core["offload_messages"]
+    return decoded
+
+
+def _transform_context_map(contexts: Any, transform) -> Any:
+    if not isinstance(contexts, dict):
+        return contexts
+    return {cid: transform(cstate) for cid, cstate in contexts.items()}
+
+
+def _encode_state_for_structured(state: Any) -> Any:
+    """Non-destructively encode BaseMessage context entries for JSON/structured serializers."""
+    if not isinstance(state, dict):
+        return state
+    if CONTEXT_KEY in state and isinstance(state.get(CONTEXT_KEY), dict):
+        copied = dict(state)
+        copied[CONTEXT_KEY] = _transform_context_map(state[CONTEXT_KEY], _encode_context_entry)
+        return copied
+    global_state = state.get(GLOBAL_STATE_KEY)
+    if isinstance(global_state, dict) and isinstance(global_state.get(CONTEXT_KEY), dict):
+        copied = dict(state)
+        copied_global = dict(global_state)
+        copied_global[CONTEXT_KEY] = _transform_context_map(
+            global_state[CONTEXT_KEY], _encode_context_entry
+        )
+        copied[GLOBAL_STATE_KEY] = copied_global
+        return copied
+    return state
+
+
+def _decode_state_from_structured(state: Any) -> Any:
+    """Restore encoded BaseMessage context entries after JSON/structured deserialization."""
+    if not isinstance(state, dict):
+        return state
+    if CONTEXT_KEY in state and isinstance(state.get(CONTEXT_KEY), dict):
+        copied = dict(state)
+        copied[CONTEXT_KEY] = _transform_context_map(state[CONTEXT_KEY], _decode_context_entry)
+        return copied
+    global_state = state.get(GLOBAL_STATE_KEY)
+    if isinstance(global_state, dict) and isinstance(global_state.get(CONTEXT_KEY), dict):
+        copied = dict(state)
+        copied_global = dict(global_state)
+        copied_global[CONTEXT_KEY] = _transform_context_map(
+            global_state[CONTEXT_KEY], _decode_context_entry
+        )
+        copied[GLOBAL_STATE_KEY] = copied_global
+        return copied
+    return state
+
+
 class BaseStorage(Storage, ABC):
     """
     Base class for persistence-based storage implementations with common functionality.
@@ -228,7 +317,18 @@ class BaseStorage(Storage, ABC):
 
     def _serialize_state(self, state: Any) -> Optional[Tuple[str, bytes]]:
         """Serialize state and return (dump_type, blob) tuple."""
-        return self._serde.dumps_typed(state)
+        payload = state if isinstance(self._serde, PickleSerializer) else _encode_state_for_structured(state)
+        try:
+            return self._serde.dumps_typed(payload)
+        except TypeError as e:
+            session_logger.error(
+                "Failed to serialize state with %s; ensure all state values are compatible with the configured serializer",
+                type(self._serde).__name__,
+                event_type=LogEventType.CHECKPOINT_ERROR,
+                error_message=str(e),
+                metadata={"operation": "serialize", "serializer": type(self._serde).__name__},
+            )
+            raise
 
     def _decode_dump_type(self, dump_type: Any) -> str:
         """Decode dump_type from bytes to string if needed."""
@@ -245,7 +345,10 @@ class BaseStorage(Storage, ABC):
         try:
             blob_bytes = _decode_blob_bytes(dump_type_str, blob)
             serde = _serializer_for_dump_type(self._serde, dump_type_str)
-            return serde.loads_typed((dump_type_str, blob_bytes))
+            loaded = serde.loads_typed((dump_type_str, blob_bytes))
+            if dump_type_str != "pickle":
+                return _decode_state_from_structured(loaded)
+            return loaded
         except Exception as e:
             session_logger.error(
                 "Failed to deserialize state",
@@ -731,9 +834,19 @@ class GraphStore(Store):
 
     def _serialize_graph_state(self, graph_state: GraphState) -> Optional[Tuple[str, bytes]]:
         """Serialize graph state and return (dump_type, blob) tuple."""
-        if isinstance(self._serde, PickleSerializer):
-            return self._serde.dumps_typed(graph_state)
-        return self._serde.dumps_typed(_encode_graph_state_dict(graph_state))
+        try:
+            if isinstance(self._serde, PickleSerializer):
+                return self._serde.dumps_typed(graph_state)
+            return self._serde.dumps_typed(_encode_graph_state_dict(graph_state))
+        except TypeError as e:
+            session_logger.error(
+                "Failed to serialize graph state with %s; channel_values/payload must be JSON-serializable in JSON mode",
+                type(self._serde).__name__,
+                event_type=LogEventType.CHECKPOINT_ERROR,
+                error_message=str(e),
+                metadata={"operation": "serialize", "serializer": type(self._serde).__name__},
+            )
+            raise
 
     def _decode_dump_type(self, dump_type: Any) -> str:
         """Decode dump_type from bytes to string if needed."""
