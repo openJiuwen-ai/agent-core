@@ -607,6 +607,7 @@ def _assert_markdown_move_tree(source: Path) -> str:
 def _move_context_path(
     sandbox: Path,
     inputs: dict[str, Any],
+    relocations: dict[str, str] | None = None,
 ) -> ToolOutput:
     try:
         sandbox_root = sandbox.resolve(strict=True)
@@ -643,7 +644,19 @@ def _move_context_path(
         if source_kind == "file" and destination_parent == context_root:
             raise ValueError("ordinary Markdown pages cannot be placed directly under context/")
 
+        mapping = (
+            {source_relative: destination_relative}
+            if source_kind == "file" else {
+                page.relative_to(context_root).as_posix():
+                (destination / page.relative_to(source)).relative_to(context_root).as_posix()
+                for page in source.rglob("*.md")
+            }
+        )
         os.replace(_extended_path(source), _extended_path(destination))
+        if relocations is not None:
+            from .context_pipeline import _record_context_relocations
+
+            _record_context_relocations(relocations, mapping)
     except ValueError as exc:
         return ToolOutput(success=False, error=str(exc))
     except OSError:
@@ -669,12 +682,13 @@ def _render_move_path_output(output: ToolOutput) -> str:
     )
 
 
-def _make_move_path_tool(sandbox: Path) -> LocalFunction:
+def _make_move_path_tool(sandbox: Path, relocations: dict[str, str] | None = None) -> LocalFunction:
     async def move_path(**inputs: Any) -> ToolOutput:
         return await asyncio.to_thread(
             _move_context_path,
             sandbox,
             inputs,
+            relocations,
         )
 
     return LocalFunction(
@@ -846,6 +860,7 @@ def make_personal_context_file_tools(
     *,
     recluster_plan: _ReclusterPlan | None = None,
     recluster_apply: _ReclusterApply | None = None,
+    relocations: dict[str, str] | None = None,
 ) -> list[Tool | ToolCard]:
     """Return the exact model-visible file tool set for PersonalContext."""
 
@@ -856,7 +871,7 @@ def make_personal_context_file_tools(
         GlobTool(operation, "en"),
         ListDirTool(operation, "en"),
         _make_bounded_grep_tool(sandbox),
-        _make_move_path_tool(sandbox),
+        _make_move_path_tool(sandbox, relocations),
     ]
     if recluster_plan is not None and recluster_apply is not None:
         tools.append(_make_recluster_context_tool(recluster_plan, recluster_apply))

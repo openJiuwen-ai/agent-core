@@ -51,6 +51,9 @@ from openjiuwen.harness.personal_context.context_pipeline import ContextPipeline
 from openjiuwen.harness.personal_context.fetch.base import ContextFetchService
 from openjiuwen.harness.personal_context.fetch.browser_bookmarks import BrowserBookmarksFetchService
 from openjiuwen.harness.personal_context.fetch.cursor_selection import (
+    _failure_resource_prefix,
+    pending_candidate_resources,
+    record_pending_candidates,
     compact_cursor,
     quarantined_candidate_diagnostics,
     record_completed_candidates,
@@ -464,6 +467,7 @@ class PersonalContext:
         self._last_error: dict[str, object] | None = None
 
         self._pipeline_queue: asyncio.Queue[object] = asyncio.Queue(maxsize=_QUEUE_CAPACITY)
+        self._publication_plans: dict[tuple[str, str], dict[str, object]] = {}
         self._pipeline_service: ContextPipelineService | None = None
 
         self._fetch_lock = asyncio.Lock()
@@ -2360,7 +2364,20 @@ class PersonalContext:
     ) -> None:
         normal_started = asyncio.get_running_loop().time()
         config = self._service_config(service_id)
+        from .context_usage import context_update_lock
+
+        try:
+            journal = self._home / "state" / "context-publication"
+            if journal.exists() or journal.is_symlink():
+                async with context_update_lock(self._home):
+                    pass  # Recover an interrupted publication before selecting this run.
+        except asyncio.CancelledError:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await provider.abort_run(run_id=run_id)
+            raise
         old_cursor = self._read_cursor(service_id)
+        pending_resources = pending_candidate_resources(old_cursor)
+        force_logical_ids: set[str] = set()
         run_started_at = datetime.now(UTC)
         last_cursor = dict(old_cursor) if old_cursor is not None else None
         saw_batch = False
@@ -2372,6 +2389,12 @@ class PersonalContext:
         prepared_candidates: tuple[dict[str, object], ...] = ()
         completed_batches: list[FetchBatch] = []
         completed_candidates: list[dict[str, object]] = []
+        organization_candidates: dict[str, list[dict[str, object]]] = {}
+        organization_refs: dict[str, str] = {}
+        organization_pending: list[dict[str, object]] = []
+        organization_errors: list[dict[str, object]] = []
+        organization_accounted = False
+        auxiliary_error: str | None = None
         failed_candidates: list[dict[str, object]] = []
         failed_at = _utc_now()
         commit_completed = False
@@ -2399,6 +2422,9 @@ class PersonalContext:
                         await self._abort_pipeline_run(service_id, run_id)
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await provider.abort_run(run_id=run_id)
+            outcome = self._publication_plans.get((service_id, run_id), {}).get("outcome")
+            if isinstance(outcome, dict):
+                accept_organization_outcome(outcome)
 
         def build_committed_cursor(
             cursor: dict[str, object] | None,
@@ -2406,6 +2432,7 @@ class PersonalContext:
             failures: tuple[dict[str, object], ...],
         ) -> dict[str, object]:
             committed_cursor = record_completed_candidates(cursor, successful_or_skipped)
+            committed_cursor = record_pending_candidates(committed_cursor, tuple(organization_pending))
             if failures:
                 committed_cursor = record_failed_candidates(
                     committed_cursor,
@@ -2416,6 +2443,57 @@ class PersonalContext:
             if normalized_cursor is None:
                 raise _file_error("cursor payload must be an object")
             return normalized_cursor
+
+        def publication_cursor(completed_ids: set[str]) -> tuple[str, bytes]:
+            successful = list(completed_candidates)
+            pending = []
+            for logical_id, versions in organization_candidates.items():
+                (successful if logical_id in completed_ids else pending).extend(versions)
+            cursor = record_completed_candidates(last_cursor, tuple(successful))
+            cursor = record_pending_candidates(cursor, tuple(pending))
+            if failed_candidates:
+                cursor = record_failed_candidates(cursor, tuple(failed_candidates), failed_at=failed_at)
+            _normalized, encoded = self._serialize_cursor(service_id, cursor)
+            return f"state/cursors/{service_storage_segment(service_id)}.json", encoded
+
+        def recovery_cursor() -> tuple[str, bytes]:
+            pending = tuple(candidate for versions in organization_candidates.values() for candidate in versions)
+            cursor = record_pending_candidates(old_cursor, pending)
+            _normalized, encoded = self._serialize_cursor(service_id, cursor)
+            return f"state/cursors/{service_storage_segment(service_id)}.json", encoded
+
+        self._publication_plans[(service_id, run_id)] = {
+            "cursor_builder": publication_cursor, "force_logical_ids": force_logical_ids,
+            "recovery_cursor": recovery_cursor,
+        }
+
+        def accept_organization_outcome(outcome: dict[str, object] | None) -> None:
+            nonlocal completed_items, failed_items, auxiliary_error, organization_accounted
+            from ._organization import organization_diagnostic
+
+            if organization_accounted:
+                return
+            completed_ids = (
+                outcome.get("completed_ids", set()) if isinstance(outcome, dict) else set(organization_candidates)
+            )
+            errors = outcome.get("errors", {}) if isinstance(outcome, dict) else {}
+            for logical_id, versions in organization_candidates.items():
+                if logical_id in completed_ids:
+                    completed_candidates.extend(versions)
+                    completed_items += len(versions)
+                else:
+                    organization_pending.extend(versions)
+                    failed_items += len(versions)
+                    error = errors.get(logical_id, _fetch_error("organization did not publish the item"))
+                    organization_errors.extend(
+                        organization_diagnostic(error, item_ref=organization_refs[logical_id], failed_at=failed_at)
+                        for _ in versions
+                    )
+            if isinstance(outcome, dict) and outcome.get("auxiliary_errors"):
+                auxiliary_error = organization_diagnostic(
+                    outcome["auxiliary_errors"][0], item_ref="description.md", failed_at=failed_at,
+                )["message"]
+            organization_accounted = True
 
         async def commit_provider_and_cursor(committed_cursor: dict[str, object]) -> dict[str, object]:
             nonlocal commit_completed
@@ -2516,9 +2594,7 @@ class PersonalContext:
                 batch_candidates = prepared_candidates[batch_start:batch_end]
                 if len(batch_candidates) != batch.attempted_count:
                     raise _fetch_error("provider batch does not match its prepared candidates")
-                batch_completed_candidates = [
-                    batch_candidates[offset] for offset in (*batch.success_offsets, *batch.skipped_offsets)
-                ]
+                batch_completed_candidates = [batch_candidates[offset] for offset in batch.skipped_offsets]
                 batch_failed_candidates: list[dict[str, object]] = []
                 for failure in batch.failures:
                     offset = cast(int, failure["offset"])
@@ -2537,15 +2613,21 @@ class PersonalContext:
                     await self._submit_batch(service_id, run_id, batch, enqueued=pipeline_work_enqueued)
                     ensure_run_active()
                 attempted_items = batch_end
+                for raw_item, offset in zip(batch.items, batch.success_offsets, strict=True):
+                    organization_candidates.setdefault(raw_item.logical_id, []).append(batch_candidates[offset])
+                    organization_refs[raw_item.logical_id] = f"item-{batch_start + offset + 1}"
+                    if _failure_resource_prefix(batch_candidates[offset]) in pending_resources:
+                        force_logical_ids.add(raw_item.logical_id)
                 completed_candidates.extend(batch_completed_candidates)
                 failed_candidates.extend(batch_failed_candidates)
-                completed_items += len(batch.success_offsets) + len(batch.skipped_offsets)
+                completed_items += len(batch.skipped_offsets)
                 failed_items += len(batch.failures)
                 last_cursor = dict(batch.next_cursor) if batch.next_cursor is not None else None
                 completed_batches.append(batch)
                 self._fetch_run_progress[service_id] = _fetch_run_status(
                     service_id,
                     run_state="running",
+                    progress_percent=5 + min(15, attempted_items * 15 // max(1, total_items)),
                     total_items=total_items,
                     completed_items=completed_items,
                     failed_items=failed_items,
@@ -2557,11 +2639,8 @@ class PersonalContext:
                 raise _fetch_error("provider produced no batch")
             if attempted_items != total_items:
                 raise _fetch_error("provider did not yield every prepared candidate")
-            committed_cursor = build_committed_cursor(
-                last_cursor,
-                tuple(completed_candidates),
-                tuple(failed_candidates),
-            )
+            # Reject invalid provider cursors before model work or publication.
+            self._serialize_cursor(service_id, last_cursor)
             if pipeline_work_enqueued.is_set():
                 self._fetch_run_progress[service_id] = _fetch_run_status(
                     service_id,
@@ -2574,8 +2653,12 @@ class PersonalContext:
                     omitted_item_errors=quarantined_items - len(item_errors),
                     phase="organizing",
                 )
-                await self._finish_pipeline_run(service_id, run_id)
+                outcome = await self._finish_pipeline_run(service_id, run_id)
                 ensure_run_active()
+                accept_organization_outcome(outcome)
+            committed_cursor = build_committed_cursor(
+                last_cursor, tuple(completed_candidates), tuple(failed_candidates),
+            )
             self._fetch_run_progress[service_id] = _fetch_run_status(
                 service_id,
                 run_state="running",
@@ -2592,6 +2675,8 @@ class PersonalContext:
             if (service_id, run_id) in self._invalidated_fetch_runs:
                 return
             quarantined_items, item_errors = quarantined_candidate_diagnostics(committed_cursor)
+            diagnostic_count = quarantined_items + len(organization_errors)
+            item_errors = tuple((organization_errors + list(item_errors))[:20])
             if cancelled_at_commit:
                 self._fetch_run_progress[service_id] = _terminal_fetch_run_status(
                     service_id,
@@ -2602,7 +2687,7 @@ class PersonalContext:
                     failed_items=failed_items,
                     quarantined_items=quarantined_items,
                     item_errors=item_errors,
-                    omitted_item_errors=quarantined_items - len(item_errors),
+                    omitted_item_errors=diagnostic_count - len(item_errors),
                 )
                 if stop_event is not None and stop_event.is_set():
                     return
@@ -2618,7 +2703,8 @@ class PersonalContext:
                 failed_items=failed_items,
                 quarantined_items=quarantined_items,
                 item_errors=item_errors,
-                omitted_item_errors=quarantined_items - len(item_errors),
+                omitted_item_errors=diagnostic_count - len(item_errors),
+                last_error=auxiliary_error if terminal_state != "failed" else None,
             )
         except asyncio.CancelledError:
             if (service_id, run_id) in self._invalidated_fetch_runs:
@@ -2641,21 +2727,21 @@ class PersonalContext:
                     run_state="cancelled",
                     total_items=total_items,
                     completed_items=completed_items,
+                    failed_items=failed_items,
                 )
                 raise
             try:
                 if not completed_batches:
                     await abort_run(discard_new_source_metadata=True)
                 else:
-                    committed_cursor = build_committed_cursor(
-                        last_cursor,
-                        tuple(completed_candidates),
-                        tuple(failed_candidates),
-                    )
                     if pipeline_work_enqueued.is_set():
                         self._fetch_stop_phases[service_id] = "retain_pipeline"
-                        await self._retain_pipeline_run(service_id, run_id)
+                        outcome = await self._retain_pipeline_run(service_id, run_id)
+                        accept_organization_outcome(outcome)
                     ensure_run_active()
+                    committed_cursor = build_committed_cursor(
+                        last_cursor, tuple(completed_candidates), tuple(failed_candidates),
+                    )
                     self._fetch_stop_phases[service_id] = "commit_cursor"
                     _cancelled_during_commit, committed_cursor = await wait_for_commit_point(committed_cursor)
                     quarantined_items, item_errors = quarantined_candidate_diagnostics(committed_cursor)
@@ -2769,6 +2855,8 @@ class PersonalContext:
                 last_error=_describe_error(exc),
             )
             raise _fetch_error("fetch run failed", cause=exc) from exc
+        finally:
+            self._publication_plans.pop((service_id, run_id), None)
 
     async def _submit_batch(
         self,
@@ -2780,11 +2868,15 @@ class PersonalContext:
     ) -> None:
         await self._submit_pipeline_event("batch", service_id, run_id, batch, enqueued=enqueued)
 
-    async def _finish_pipeline_run(self, service_id: str, run_id: str) -> None:
-        await self._submit_pipeline_event("finish", service_id, run_id, None)
+    async def _finish_pipeline_run(self, service_id: str, run_id: str) -> dict[str, object] | None:
+        return await self._submit_pipeline_event(
+            "finish", service_id, run_id, self._publication_plans.get((service_id, run_id)),
+        )
 
-    async def _retain_pipeline_run(self, service_id: str, run_id: str) -> None:
-        await self._submit_pipeline_event("retain", service_id, run_id, None)
+    async def _retain_pipeline_run(self, service_id: str, run_id: str) -> dict[str, object] | None:
+        return await self._submit_pipeline_event(
+            "retain", service_id, run_id, self._publication_plans.get((service_id, run_id)),
+        )
 
     async def _cancel_pipeline_run(self, service_id: str, run_id: str) -> None:
         pipeline = self._pipeline_service
@@ -2802,17 +2894,17 @@ class PersonalContext:
         tag: str,
         service_id: str,
         run_id: str,
-        payload: FetchBatch | None,
+        payload: FetchBatch | dict[str, object] | None,
         *,
         enqueued: asyncio.Event | None = None,
-    ) -> None:
+    ) -> dict[str, object] | None:
         completion = asyncio.get_running_loop().create_future()
         item = (tag, service_id, run_id, payload, completion)
         try:
             await self._pipeline_queue.put(item)
             if enqueued is not None:
                 enqueued.set()
-            await asyncio.shield(completion)
+            return await asyncio.shield(completion)
         except asyncio.CancelledError:
             if not completion.done():
                 completion.cancel()

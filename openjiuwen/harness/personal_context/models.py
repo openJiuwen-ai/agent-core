@@ -207,8 +207,9 @@ class PersonalContextStatus(BaseModel):
                     raise ValueError("fetch run progress item_error failed_at must be RFC 3339") from exc
                 if parsed_failed_at.tzinfo is None:
                     raise ValueError("fetch run progress item_error failed_at must include a timezone")
-            if len(item_errors) + omitted != quarantined:
-                raise ValueError("fetch run progress quarantined diagnostics are inconsistent")
+            diagnostic_count = len(item_errors) + omitted
+            if not quarantined <= diagnostic_count <= quarantined + failed:
+                raise ValueError("fetch run progress item and quarantined diagnostics are inconsistent")
             if run_state == "succeeded":
                 if completed != total or failed != 0:
                     raise ValueError("succeeded fetch run progress requires all items completed")
@@ -232,7 +233,10 @@ class PersonalContextStatus(BaseModel):
                 elif not isinstance(last_error, str) or not last_error.strip() or len(last_error) > 512:
                     raise ValueError("system failure progress requires a bounded last_error")
             elif last_error is not None:
-                raise ValueError("only failed fetch run progress may contain last_error")
+                if run_state not in {"succeeded", "partial_succeeded"}:
+                    raise ValueError("only terminal fetch run progress may contain a bounded last_error")
+                if not isinstance(last_error, str) or not last_error.strip() or len(last_error) > 512:
+                    raise ValueError("only terminal fetch run progress may contain a bounded last_error")
             if percent == 100 and run_state not in {"succeeded", "partial_succeeded", "failed"}:
                 raise ValueError("only terminal fetch run progress may be 100 percent")
         return value

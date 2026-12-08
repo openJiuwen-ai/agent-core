@@ -100,24 +100,6 @@ _DEFAULT_RETRY_RAIL_FLAG = (
     else "enable_llm_retry_rail"
 )
 
-# Only model/Agent/tool execution failures may be handed back to a live
-# session as a bounded repair instruction.  Configuration, DeepAgent runtime,
-# context, filesystem and publication failures stay non-repairable.
-_REPAIRABLE_INVOKE_STATUSES = frozenset(
-    {
-        StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR,
-        StatusCode.MODEL_CALL_FAILED,
-        StatusCode.COMPONENT_LLM_INVOKE_CALL_FAILED,
-        StatusCode.COMPONENT_LLM_EXECUTION_PROCESS_ERROR,
-        StatusCode.COMPONENT_TOOL_EXECUTION_ERROR,
-        StatusCode.AGENT_TOOL_EXECUTION_ERROR,
-        StatusCode.TOOL_EXECUTION_ERROR,
-        StatusCode.AGENT_CONTROLLER_INVOKE_CALL_FAILED,
-        StatusCode.AGENT_CONTROLLER_EXECUTION_CALL_FAILED,
-        StatusCode.AGENT_CONTROLLER_TOOL_EXECUTION_PROCESS_ERROR,
-    }
-)
-
 _URL_USERINFO_REDACTION_PATTERN = re.compile(r"(?i)(\b(?:https?|ftp|file)://)[^@\s/?#]+@")
 _URL_QUERY_REDACTION_PATTERN = re.compile(r"(?i)(\b(?:https?|ftp|file)://[^\s/?#]+(?:/[^\s?#]*)?)[?#][^\s]*")
 _REDACTION_PATTERNS = (
@@ -146,11 +128,12 @@ def _agent_error(
     message: str = "PersonalContext agent execution failed",
     *,
     fallback_allowed: bool = True,
+    repair_exhausted: bool = False,
 ) -> BaseError:
     return build_error(
         StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR,
         error_msg=message[:512],
-        details={"fallback_allowed": fallback_allowed},
+        details={"fallback_allowed": fallback_allowed, **({"repair_exhausted": True} if repair_exhausted else {})},
     )
 
 
@@ -408,26 +391,6 @@ async def _after_react_iteration_context_compression(
     if result == "compressed" or (isinstance(result, Mapping) and result.get("result") == "compressed"):
         validate_personal_context_messages(context.get_messages())
         state["last_model_input_tokens"] = 0
-
-
-def _has_os_error_cause(error: BaseError) -> bool:
-    """Detect wrapped disk/permission failures before allowing a repair."""
-
-    current: BaseException | None = error.cause or error.__cause__
-    seen: set[int] = set()
-    while isinstance(current, BaseException) and id(current) not in seen:
-        seen.add(id(current))
-        if isinstance(current, OSError):
-            return True
-        current = getattr(current, "cause", None) or current.__cause__
-    return False
-
-
-def _is_repairable_invoke_error(error: BaseError) -> bool:
-    if error.status not in _REPAIRABLE_INVOKE_STATUSES or _has_os_error_cause(error):
-        return False
-    details = error.details
-    return not (isinstance(details, Mapping) and details.get("fallback_allowed") is False)
 
 
 def _tool_call_id(call: object) -> str:
@@ -739,6 +702,7 @@ def _make_agent(
     max_subdirectories_per_directory: int = DEFAULT_MAX_SUBDIRECTORIES_PER_DIRECTORY,
     recluster_plan: _ReclusterPlan | None = None,
     recluster_apply: _ReclusterApply | None = None,
+    relocations: dict[str, str] | None = None,
 ) -> tuple[object, list[AgentRail]]:
     sys_operation = _make_sys_operation(sandbox)
     file_tools = _make_personal_context_file_tools(
@@ -746,6 +710,7 @@ def _make_agent(
         sandbox,
         recluster_plan=recluster_plan,
         recluster_apply=recluster_apply,
+        relocations=relocations,
     )
     page_near_start = max(1, (max_pages_per_directory * 4 + 4) // 5)
     subdirectory_near_start = max(1, (max_subdirectories_per_directory * 4 + 4) // 5)
@@ -1176,22 +1141,17 @@ async def _invoke_and_validate(
             model_call_state=model_call_state,
         )
     except BaseError as exc:
-        if not _is_repairable_invoke_error(exc):
-            raise
-        return "", ["agent invocation failed"], True
+        raise model_request_error(exc) from exc
     except OSError as exc:
         # Actual filesystem/permission failures must never be handed back to
         # the model as repair instructions or hidden behind a profile fallback.
         raise _agent_error("agent execution failed", fallback_allowed=False) from exc
-    except RuntimeError:
-        # Some model/tool adapters still expose a plain RuntimeError instead
-        # of a framework BaseError.  Treat only this known execution shape as
-        # repairable; all other unclassified exceptions remain non-fallback.
-        return "", ["agent invocation failed"], True
+    except RuntimeError as exc:
+        raise _agent_error("agent invocation failed", fallback_allowed=False) from exc
     except Exception as exc:
         raise _agent_error("agent execution failed", fallback_allowed=False) from exc
     if length_error is not None:
-        return "", [length_error], True
+        raise _agent_error(length_error, fallback_allowed=False)
     try:
         text = _result_text(result)
     except BaseError as exc:
@@ -1227,12 +1187,14 @@ async def run_personal_context_agent(
     max_subdirectories_per_directory: int = DEFAULT_MAX_SUBDIRECTORIES_PER_DIRECTORY,
     recluster_plan: _ReclusterPlan | None = None,
     recluster_apply: _ReclusterApply | None = None,
+    relocations: dict[str, str] | None = None,
     progress_hook: Callable[[int], None] | None = None,
 ) -> str:
     """Run a real DeepAgent with one in-place repair and one clean redo."""
 
     sandbox = _ensure_sandbox(sandbox_path)
     original_messages = list(messages)
+    initial_relocations = dict(relocations or {})
     history_closed = True
     try:
         validate_personal_context_messages(messages)
@@ -1260,6 +1222,7 @@ async def run_personal_context_agent(
             max_subdirectories_per_directory=max_subdirectories_per_directory,
             recluster_plan=recluster_plan,
             recluster_apply=recluster_apply,
+            relocations=relocations,
         )
         return model, agent, rails
 
@@ -1346,6 +1309,9 @@ async def run_personal_context_agent(
         callback_state = None
         try:
             _restore_sandbox(sandbox, baseline)
+            if relocations is not None:
+                relocations.clear()
+                relocations.update(initial_relocations)
         except Exception as exc:
             raise _agent_error("agent sandbox restore failed", fallback_allowed=False) from exc
         messages[:] = original_messages
@@ -1394,7 +1360,7 @@ async def run_personal_context_agent(
         )
         if errors:
             detail = " ; ".join(_validation_details(errors).splitlines())
-            raise _agent_error(f"agent output failed validation: {detail}")
+            raise _agent_error(f"agent output failed validation: {detail}", repair_exhausted=True)
         return result
     except asyncio.CancelledError:
         raise
