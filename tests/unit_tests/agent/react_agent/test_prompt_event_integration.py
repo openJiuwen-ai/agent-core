@@ -226,6 +226,55 @@ async def test_prompt_compose_skips_an_ambiguous_empty_card_owner(tmp_path) -> N
 
 
 @pytest.mark.asyncio
+async def test_prompt_compose_skips_a_stale_duplicate_card_owner(tmp_path) -> None:
+    bus = await build_extension_bus()
+    observed_agent_ids: list[str | None] = []
+
+    async def observe_session_context(
+        event: Event,
+        ops: EventHandlerOps | None,
+        event_next: EventNext,
+    ) -> object:
+        assert ops is not None and ops.session_context is not None
+        observed_agent_ids.append(ops.session_context.agent_id)
+        return await event_next(event)
+
+    bus.register_event_handler(PROMPT_COMPOSE, observe_session_context, {}, HandlerLevel.USER)
+
+    async with harness_runner(bus=bus):
+        first_agent = create_deep_agent(
+            model=fake_model(),
+            card=AgentCard(id="duplicate", name="FirstAgent"),
+            system_prompt="first identity",
+            max_iterations=2,
+            **default_agent_options(tmp_path),
+        )
+        second_agent = create_deep_agent(
+            model=fake_model(),
+            card=AgentCard(id="duplicate", name="SecondAgent"),
+            system_prompt="second identity",
+            max_iterations=2,
+            **default_agent_options(tmp_path),
+        )
+        session_id = "duplicate-card-id"
+        session = Session(session_id=session_id, card=first_agent.card)
+        runtime = get_agent_runtime()
+        runtime.bind(session_id, first_agent)
+        runtime.bind(session_id, second_agent)
+        try:
+            assert first_agent.react_agent is not None
+            output = await first_agent.react_agent._compose_prompt_sections(
+                AgentCallbackContext(agent=first_agent.react_agent, session=session)
+            )
+        finally:
+            runtime.unbind(session_id, second_agent)
+            runtime.unbind(session_id, first_agent)
+
+    assert observed_agent_ids == []
+    assert output is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True], ids=["run_once", "streaming"])
 async def test_team_members_route_prompt_events_to_the_current_agent(tmp_path, streaming: bool) -> None:
     bus = ExtensionEventBus()

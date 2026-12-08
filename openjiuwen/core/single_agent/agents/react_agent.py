@@ -1510,9 +1510,10 @@ class ReActAgent(BaseAgent):
             # Standalone ReActAgent callers can publish the Bus for unrelated
             # events without having a DeepAgent composition owner.
             return None
-        if session_context.agent_id is None and getattr(bound_agent, "react_agent", None) is not self:
-            # Empty card IDs cannot distinguish concurrent members in the
-            # session-only runtime fallback; never compose with another owner.
+        if getattr(bound_agent, "react_agent", None) is not self:
+            # The resolved composition owner must be this very agent: an
+            # explicit id can still alias another member (duplicate card ids),
+            # while a session-only lookup can select another owner.
             return None
 
         prompt_mode = getattr(self.prompt_builder, "mode", None)
