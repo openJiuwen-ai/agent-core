@@ -150,8 +150,13 @@ class MqServerAdapter:
             logger.info(f"[{self.adapter_id}] Task {msg_id} successfully cancelled")
             pass
         finally:
-            self._running_tasks.pop(msg_id, None)
-            logger.info(f"[{self.adapter_id}] Removed task {msg_id} from running tasks")
+            # A duplicate message may have registered a newer task for this
+            # msg_id while we were awaiting the old one; only pop the
+            # registration when it still refers to the task we cancelled
+            # (same race as the _cleanup_task done-callback).
+            if self._running_tasks.get(msg_id) is msg_task:
+                self._running_tasks.pop(msg_id, None)
+                logger.info(f"[{self.adapter_id}] Removed task {msg_id} from running tasks")
             if inner_cancel:
                 logger.info(f"[{self.adapter_id}] Sending cancellation error response for task {msg_id}")
                 try:
@@ -164,7 +169,11 @@ class MqServerAdapter:
 
     def _cleanup_task(self, msg_id: str, task: asyncio.Task):
         """任务结束清理"""
-        self._running_tasks.pop(msg_id, None)
+        # A duplicate message may have replaced this task with a newer one; only
+        # pop the registration when it still refers to the finished task itself.
+        registered = self._running_tasks.get(msg_id)
+        if registered is not None and registered.task is task:
+            self._running_tasks.pop(msg_id, None)
         if task.cancelled():
             logger.info(f"[{self.adapter_id}] Task {msg_id} cancelled (cleanup)")
             # Task.exception() raises CancelledError for a cancelled task; the
