@@ -48,7 +48,7 @@ def register_vector_store(
     Use this in application init code when shipping a plugin via
     entry_points is not practical (e.g., private in-repo backend).
 
-    Built-in names (chroma, milvus, gaussvector) cannot be overridden — a
+    Built-in names (chroma, milvus, gaussvector, pgvector) cannot be overridden — a
     register call with a built-in name is kept in the registry but the
     built-in still wins in ``create_vector_store()`` resolution.
 

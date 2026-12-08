@@ -5,10 +5,19 @@
 Integrates `PGVectorField` (`vector_fields/pg_fields.py`) with `BaseVectorStore` over
 an async SQLAlchemy engine (`asyncpg`), enabling `LongTermMemory` and other
 `BaseVectorStore` consumers to use PostgreSQL / pgvector directly.
+
+Storage architecture:
+- One metadata registry table (`{schema}.{collections_table}`) tracks each collection's
+  schema, physical table name, and JSONB metadata.
+- Each collection owns a dedicated vector table (`{schema}.{col_table}`) with an exact
+  `{vector_type}({dim})` column derived from its `CollectionSchema` and its own
+  per-collection HNSW/IVFFlat ANN index, avoiding cross-collection post-filtering recall
+  degradation and supporting heterogeneous vector dimensions across collections.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import uuid
@@ -28,6 +37,8 @@ from openjiuwen.core.foundation.store.vector_fields.pg_fields import PGVectorFie
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SAFE_TYPE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?$")
+_SLUG_RE = re.compile(r"[^a-z0-9_]+")
+_PG_MAX_IDENT_LEN = 63
 _METRIC_OPS: dict[str, tuple[str, str]] = {
     "cosine": ("<=>", "vector_cosine_ops"),
     "l2": ("<->", "vector_l2_ops"),
@@ -37,8 +48,8 @@ _METRIC_OPS: dict[str, tuple[str, str]] = {
 }
 
 
-def _is_valid_positive_dim(dim: Any) -> bool:
-    return not isinstance(dim, bool) and isinstance(dim, int) and dim > 0
+def _is_valid_positive_int(val: Any) -> bool:
+    return not isinstance(val, bool) and isinstance(val, int) and val > 0
 
 
 def _validate_identifier(name: str, label: str) -> str:
@@ -71,6 +82,26 @@ def _extract_vector(doc: Dict[str, Any], preferred_field: str = "embedding") -> 
     return []
 
 
+def build_collection_table_name(prefix: str, collection_name: str) -> str:
+    """Derive a deterministic, SQL-safe, <=63-byte PostgreSQL table name per collection."""
+    _validate_identifier(prefix, "table_prefix")
+    if not isinstance(collection_name, str) or not collection_name.strip():
+        raise build_error(
+            StatusCode.STORE_VECTOR_SCHEMA_INVALID,
+            error_msg="collection_name must be a non-empty string",
+        )
+    digest = hashlib.sha256(collection_name.encode("utf-8")).hexdigest()[:10]
+    slug = _SLUG_RE.sub("_", collection_name.lower()).strip("_") or "col"
+    # Reserve space for index name prefix/suffix ("idx_" + table + "_emb_ivfflat_euclidean" <= 63)
+    max_table_len = 36
+    fixed_len = len(prefix) + 1 + len(digest) + 1
+    avail_slug = max(1, max_table_len - fixed_len)
+    candidate = f"{prefix}_{slug[:avail_slug]}_{digest}"
+    if len(candidate) > _PG_MAX_IDENT_LEN:
+        candidate = f"ojv_{digest}"
+    return _validate_identifier(candidate, "collection_table")
+
+
 def build_index_ddl(
     *,
     schema_name: str,
@@ -91,7 +122,12 @@ def build_index_ddl(
             error_msg=f"Unsupported distance_metric: {distance_metric!r}",
         )
     _, opclass = _METRIC_OPS[metric]
-    idx_name = f"idx_{table_name}_{vector_column}_{cfg.index_type}_{metric}"
+    idx_base = f"idx_{table_name}_{cfg.index_type}_{metric}"
+    if len(idx_base) > _PG_MAX_IDENT_LEN:
+        idx_hash = hashlib.sha256(f"{table_name}:{vector_column}:{cfg.index_type}:{metric}".encode()).hexdigest()[:12]
+        idx_name = f"idx_ojv_{cfg.index_type}_{metric[:3]}_{idx_hash}"
+    else:
+        idx_name = idx_base
     if cfg.index_type == "ivfflat":
         return (
             f"CREATE INDEX IF NOT EXISTS {idx_name} "
@@ -108,11 +144,10 @@ def build_index_ddl(
 class PGVectorStore(BaseVectorStore):
     """Async PostgreSQL + pgvector implementation of openJiuwen `BaseVectorStore`.
 
-    Supports `LongTermMemory.register_store(vector_store=...)` and
-    `create_vector_store("pgvector", ...)` with configurable schema/extension
-    namespaces (e.g., `vector` or `extensions.vector`), `PGVectorField` ANN index
-    DDL (HNSW / IVFFlat), cosine/L2/inner-product distance scoring, and JSONB
-    metadata filtering.
+    Each collection is isolated in its own physical PostgreSQL table with an exact
+    `{vector_type}({dim})` column and a dedicated HNSW/IVFFlat ANN index, matching
+    per-collection isolation semantics of `ChromaVectorStore`, `MilvusVectorStore`,
+    and `GaussVectorStore`.
 
     Callers who pass `dsn` (rather than an externally managed `engine`) should
     invoke `await store.close()` when shutting down.
@@ -125,7 +160,7 @@ class PGVectorStore(BaseVectorStore):
         dsn: Optional[str] = None,
         schema_name: str = "public",
         collections_table: str = "openjiuwen_vector_collections",
-        vectors_table: str = "openjiuwen_memory_vectors",
+        table_prefix: str = "ojv",
         vector_type: str = "vector",
         distance_metric: str = "cosine",
         field_config: Optional[PGVectorField] = None,
@@ -137,7 +172,7 @@ class PGVectorStore(BaseVectorStore):
             )
         self._schema = _validate_identifier(schema_name, "schema_name")
         self._collections_table = _validate_identifier(collections_table, "collections_table")
-        self._vectors_table = _validate_identifier(vectors_table, "vectors_table")
+        self._table_prefix = _validate_identifier(table_prefix, "table_prefix")
         self._vector_type = _validate_vector_type(vector_type)
         self._metric = distance_metric.lower()
         if self._metric not in _METRIC_OPS:
@@ -153,60 +188,13 @@ class PGVectorStore(BaseVectorStore):
     def fq_collections(self) -> str:
         return f"{self._schema}.{self._collections_table}"
 
-    @property
-    def fq_vectors(self) -> str:
-        return f"{self._schema}.{self._vectors_table}"
+    def _fq_collection_table(self, collection_name: str) -> tuple[str, str]:
+        table_name = build_collection_table_name(self._table_prefix, collection_name)
+        return table_name, f"{self._schema}.{table_name}"
 
     async def close(self) -> None:
         if self._owns_engine:
             await self._engine.dispose()
-
-    async def ensure_tables(self, *, dim: Optional[int] = None) -> None:
-        """Create metadata & vector tables (and ANN index when `dim` is given) idempotently."""
-        if dim is not None and not _is_valid_positive_dim(dim):
-            raise build_error(
-                StatusCode.STORE_VECTOR_SCHEMA_INVALID,
-                error_msg=f"Vector dimension must be a positive integer, got {dim!r}",
-            )
-        embedding_col = f"{self._vector_type}({dim})" if dim is not None else self._vector_type
-        async with self._engine.begin() as conn:
-            await conn.execute(
-                text(
-                    f"""
-                    CREATE TABLE IF NOT EXISTS {self.fq_collections} (
-                        collection_name TEXT PRIMARY KEY,
-                        schema_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
-                        metadata_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
-                        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-                    )
-                    """
-                )
-            )
-            await conn.execute(
-                text(
-                    f"""
-                    CREATE TABLE IF NOT EXISTS {self.fq_vectors} (
-                        collection_name TEXT NOT NULL,
-                        doc_id TEXT NOT NULL,
-                        scope_id TEXT NOT NULL DEFAULT '',
-                        user_id TEXT NOT NULL DEFAULT '',
-                        content TEXT NOT NULL DEFAULT '',
-                        embedding {embedding_col} NOT NULL,
-                        metadata JSONB NOT NULL DEFAULT '{{}}'::jsonb,
-                        updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                        PRIMARY KEY (collection_name, doc_id)
-                    )
-                    """
-                )
-            )
-            if dim is not None:
-                index_ddl = build_index_ddl(
-                    schema_name=self._schema,
-                    table_name=self._vectors_table,
-                    field_config=self._field_config,
-                    distance_metric=self._metric,
-                )
-                await conn.execute(text(index_ddl))
 
     @staticmethod
     def _extract_schema_dim(schema: CollectionSchema) -> Optional[int]:
@@ -216,6 +204,21 @@ class PGVectorStore(BaseVectorStore):
                     return int(field_def.dim)
         return None
 
+    async def _ensure_registry_table(self, conn: Any) -> None:
+        await conn.execute(
+            text(
+                f"""
+                CREATE TABLE IF NOT EXISTS {self.fq_collections} (
+                    collection_name TEXT PRIMARY KEY,
+                    table_name TEXT NOT NULL DEFAULT '',
+                    schema_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                    metadata_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+                """
+            )
+        )
+
     async def create_collection(
         self,
         collection_name: str,
@@ -224,31 +227,67 @@ class PGVectorStore(BaseVectorStore):
     ) -> None:
         parsed = schema if isinstance(schema, CollectionSchema) else CollectionSchema.from_dict(schema)
         schema_dim = self._extract_schema_dim(parsed)
-        if schema_dim is None:
+        if not _is_valid_positive_int(schema_dim):
             raise build_error(
                 StatusCode.STORE_VECTOR_SCHEMA_INVALID,
                 error_msg=f"Collection schema for {collection_name!r} must define a FLOAT_VECTOR field with dim",
             )
-        await self.ensure_tables(dim=schema_dim)
+        metric = str(kwargs.get("distance_metric", self._metric)).lower()
+        if metric not in _METRIC_OPS:
+            raise build_error(
+                StatusCode.STORE_VECTOR_SCHEMA_INVALID,
+                error_msg=f"Unsupported distance_metric: {metric!r}",
+            )
+        table_name, fq_table = self._fq_collection_table(collection_name)
+        index_ddl = build_index_ddl(
+            schema_name=self._schema,
+            table_name=table_name,
+            field_config=self._field_config,
+            distance_metric=metric,
+        )
         async with self._engine.begin() as conn:
+            await self._ensure_registry_table(conn)
             await conn.execute(
                 text(
                     f"""
-                    INSERT INTO {self.fq_collections} (collection_name, schema_json, updated_at)
-                    VALUES (:name, cast(:schema as jsonb), now())
+                    CREATE TABLE IF NOT EXISTS {fq_table} (
+                        doc_id TEXT PRIMARY KEY,
+                        scope_id TEXT NOT NULL DEFAULT '',
+                        user_id TEXT NOT NULL DEFAULT '',
+                        content TEXT NOT NULL DEFAULT '',
+                        embedding {self._vector_type}({schema_dim}) NOT NULL,
+                        metadata JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                    )
+                    """
+                )
+            )
+            await conn.execute(text(index_ddl))
+            await conn.execute(
+                text(
+                    f"""
+                    INSERT INTO {self.fq_collections}
+                      (collection_name, table_name, schema_json, updated_at)
+                    VALUES
+                      (:name, :tbl, cast(:schema as jsonb), now())
                     ON CONFLICT (collection_name) DO UPDATE
-                      SET schema_json = excluded.schema_json, updated_at = now()
+                      SET table_name = excluded.table_name,
+                          schema_json = excluded.schema_json,
+                          updated_at = now()
                     """
                 ),
-                {"name": collection_name, "schema": json.dumps(parsed.to_dict(), ensure_ascii=False)},
+                {
+                    "name": collection_name,
+                    "tbl": table_name,
+                    "schema": json.dumps(parsed.to_dict(), ensure_ascii=False),
+                },
             )
 
     async def delete_collection(self, collection_name: str, **kwargs: Any) -> None:
+        _, fq_table = self._fq_collection_table(collection_name)
         async with self._engine.begin() as conn:
-            await conn.execute(
-                text(f"DELETE FROM {self.fq_vectors} WHERE collection_name = :name"),
-                {"name": collection_name},
-            )
+            await conn.execute(text(f"DROP TABLE IF EXISTS {fq_table}"))
+            await self._ensure_registry_table(conn)
             await conn.execute(
                 text(f"DELETE FROM {self.fq_collections} WHERE collection_name = :name"),
                 {"name": collection_name},
@@ -288,76 +327,75 @@ class PGVectorStore(BaseVectorStore):
     ) -> None:
         if not docs:
             return
-        async with self._engine.begin() as conn:
-            for doc in docs:
-                doc_id = str(doc.get("id") or uuid.uuid4())
-                vec = _extract_vector(doc)
-                if not vec:
-                    raise build_error(
-                        StatusCode.STORE_VECTOR_DOC_INVALID,
-                        error_msg=f"Document '{doc_id}' must contain a non-empty vector field",
-                    )
-                content = str(doc.get("text") or doc.get("content") or "")
-                meta = dict(doc.get("metadata") or {}) if isinstance(doc.get("metadata"), dict) else {}
-                for k, v in doc.items():
-                    if k not in ("id", "embedding", "vector", "vec", "text", "content", "metadata"):
-                        meta[k] = v
-                scope_id = str(doc.get("scope_id") or meta.get("scope_id") or "")
-                user_id = str(doc.get("user_id") or meta.get("user_id") or "")
-                await conn.execute(
-                    text(
-                        f"""
-                        INSERT INTO {self.fq_vectors} (
-                          collection_name, doc_id, scope_id, user_id,
-                          content, embedding, metadata, updated_at
-                        )
-                        VALUES (
-                          :col, :doc_id, :scope_id, :user_id,
-                          :content, cast(:vec as {self._vector_type}),
-                          cast(:meta as jsonb), now()
-                        )
-                        ON CONFLICT (collection_name, doc_id) DO UPDATE SET
-                          scope_id = excluded.scope_id,
-                          user_id = excluded.user_id,
-                          content = excluded.content,
-                          embedding = excluded.embedding,
-                          metadata = excluded.metadata,
-                          updated_at = now()
-                        """
-                    ),
-                    {
-                        "col": collection_name,
-                        "doc_id": doc_id,
-                        "scope_id": scope_id,
-                        "user_id": user_id,
-                        "content": content,
-                        "vec": _format_vector_literal(vec),
-                        "meta": json.dumps(meta, ensure_ascii=False, default=str),
-                    },
+        _, fq_table = self._fq_collection_table(collection_name)
+        rows_payload: List[Dict[str, Any]] = []
+        for doc in docs:
+            doc_id = str(doc.get("id") or uuid.uuid4())
+            vec = _extract_vector(doc)
+            if not vec:
+                raise build_error(
+                    StatusCode.STORE_VECTOR_DOC_INVALID,
+                    error_msg=f"Document '{doc_id}' must contain a non-empty vector field",
                 )
+            content = str(doc.get("text") or doc.get("content") or "")
+            meta = dict(doc.get("metadata") or {}) if isinstance(doc.get("metadata"), dict) else {}
+            for k, v in doc.items():
+                if k not in ("id", "embedding", "vector", "vec", "text", "content", "metadata"):
+                    meta[k] = v
+            scope_id = str(doc.get("scope_id") or meta.get("scope_id") or "")
+            user_id = str(doc.get("user_id") or meta.get("user_id") or "")
+            rows_payload.append(
+                {
+                    "doc_id": doc_id,
+                    "scope_id": scope_id,
+                    "user_id": user_id,
+                    "content": content,
+                    "vec": _format_vector_literal(vec),
+                    "meta": json.dumps(meta, ensure_ascii=False, default=str),
+                }
+            )
+        upsert_sql = text(
+            f"""
+            INSERT INTO {fq_table} (
+              doc_id, scope_id, user_id, content, embedding, metadata, updated_at
+            )
+            VALUES (
+              :doc_id, :scope_id, :user_id, :content,
+              cast(:vec as {self._vector_type}), cast(:meta as jsonb), now()
+            )
+            ON CONFLICT (doc_id) DO UPDATE SET
+              scope_id = excluded.scope_id,
+              user_id = excluded.user_id,
+              content = excluded.content,
+              embedding = excluded.embedding,
+              metadata = excluded.metadata,
+              updated_at = now()
+            """
+        )
+        async with self._engine.begin() as conn:
+            for item in rows_payload:
+                await conn.execute(upsert_sql, item)
 
-    def _build_filter_clause(
-        self,
-        collection_name: str,
-        filters: Optional[Dict[str, Any]],
-    ) -> tuple[str, Dict[str, Any]]:
-        clauses = ["collection_name = :col"]
-        params: Dict[str, Any] = {"col": collection_name}
-        if filters:
-            extra_meta: Dict[str, Any] = {}
-            for k, v in filters.items():
-                if k == "scope_id":
-                    clauses.append("scope_id = :f_scope_id")
-                    params["f_scope_id"] = str(v)
-                elif k == "user_id":
-                    clauses.append("user_id = :f_user_id")
-                    params["f_user_id"] = str(v)
-                else:
-                    extra_meta[k] = v
-            if extra_meta:
-                clauses.append("metadata @> cast(:f_meta as jsonb)")
-                params["f_meta"] = json.dumps(extra_meta, ensure_ascii=False, default=str)
-        return " AND ".join(clauses), params
+    @staticmethod
+    def _build_filter_clause(filters: Optional[Dict[str, Any]]) -> tuple[str, Dict[str, Any]]:
+        if not filters:
+            return "TRUE", {}
+        clauses: List[str] = []
+        params: Dict[str, Any] = {}
+        extra_meta: Dict[str, Any] = {}
+        for k, v in filters.items():
+            if k == "scope_id":
+                clauses.append("scope_id = :f_scope_id")
+                params["f_scope_id"] = str(v)
+            elif k == "user_id":
+                clauses.append("user_id = :f_user_id")
+                params["f_user_id"] = str(v)
+            else:
+                extra_meta[k] = v
+        if extra_meta:
+            clauses.append("metadata @> cast(:f_meta as jsonb)")
+            params["f_meta"] = json.dumps(extra_meta, ensure_ascii=False, default=str)
+        return (" AND ".join(clauses) if clauses else "TRUE"), params
 
     async def search(
         self,
@@ -368,10 +406,16 @@ class PGVectorStore(BaseVectorStore):
         filters: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ) -> List[VectorSearchResult]:
+        if not _is_valid_positive_int(top_k):
+            raise build_error(
+                StatusCode.STORE_VECTOR_SCHEMA_INVALID,
+                error_msg=f"top_k must be a positive integer, got {top_k!r}",
+            )
+        _, fq_table = self._fq_collection_table(collection_name)
         op, _ = _METRIC_OPS[self._metric]
-        where_sql, params = self._build_filter_clause(collection_name, filters)
+        where_sql, params = self._build_filter_clause(filters)
         params["qvec"] = _format_vector_literal(query_vector)
-        params["top_k"] = int(top_k)
+        params["top_k"] = top_k
 
         if self._metric == "cosine":
             score_expr = f"1.0 - (embedding {op} cast(:qvec as {self._vector_type}))"
@@ -382,7 +426,7 @@ class PGVectorStore(BaseVectorStore):
 
         sql = (
             f"SELECT doc_id, scope_id, user_id, content, metadata, {score_expr} AS similarity "
-            f"FROM {self.fq_vectors} "
+            f"FROM {fq_table} "
             f"WHERE {where_sql} "
             f"ORDER BY embedding {op} cast(:qvec as {self._vector_type}) ASC "
             f"LIMIT :top_k"
@@ -414,10 +458,11 @@ class PGVectorStore(BaseVectorStore):
     ) -> None:
         if not ids:
             return
+        _, fq_table = self._fq_collection_table(collection_name)
         async with self._engine.begin() as conn:
             await conn.execute(
-                text(f"DELETE FROM {self.fq_vectors} WHERE collection_name = :col AND doc_id = ANY(:ids)"),
-                {"col": collection_name, "ids": [str(x) for x in ids]},
+                text(f"DELETE FROM {fq_table} WHERE doc_id = ANY(:ids)"),
+                {"ids": [str(x) for x in ids]},
             )
 
     async def delete_docs_by_filters(
@@ -425,14 +470,21 @@ class PGVectorStore(BaseVectorStore):
     ) -> None:
         if not filters:
             return
-        where_sql, params = self._build_filter_clause(collection_name, filters)
+        _, fq_table = self._fq_collection_table(collection_name)
+        where_sql, params = self._build_filter_clause(filters)
         async with self._engine.begin() as conn:
-            await conn.execute(text(f"DELETE FROM {self.fq_vectors} WHERE {where_sql}"), params)
+            await conn.execute(text(f"DELETE FROM {fq_table} WHERE {where_sql}"), params)
 
     async def list_collection_names(self) -> List[str]:
-        async with self._engine.connect() as conn:
-            rows = (await conn.execute(text(f"SELECT collection_name FROM {self.fq_collections}"))).fetchall()
-            return [str(r[0]) for r in rows]
+        try:
+            async with self._engine.connect() as conn:
+                rows = (await conn.execute(text(f"SELECT collection_name FROM {self.fq_collections}"))).fetchall()
+                return [str(r[0]) for r in rows]
+        except Exception as exc:  # noqa: BLE001 — fresh DB before first create_collection
+            msg = str(exc).lower()
+            if "does not exist" in msg or "undefinedtable" in msg:
+                return []
+            raise
 
     async def update_schema(self, collection_name: str, operations: List[Any]) -> None:
         if not operations:
@@ -448,19 +500,27 @@ class PGVectorStore(BaseVectorStore):
     async def update_collection_metadata(
         self, collection_name: str, metadata: Dict[str, Any]
     ) -> None:
+        table_name, _ = self._fq_collection_table(collection_name)
         async with self._engine.begin() as conn:
+            await self._ensure_registry_table(conn)
             await conn.execute(
                 text(
                     f"""
-                    INSERT INTO {self.fq_collections} (collection_name, metadata_json, updated_at)
-                    VALUES (:name, cast(:meta as jsonb), now())
+                    INSERT INTO {self.fq_collections}
+                      (collection_name, table_name, metadata_json, updated_at)
+                    VALUES
+                      (:name, :tbl, cast(:meta as jsonb), now())
                     ON CONFLICT (collection_name) DO UPDATE
                       SET metadata_json = COALESCE({self.fq_collections}.metadata_json, '{{}}'::jsonb)
                                           || excluded.metadata_json,
                           updated_at = now()
                     """
                 ),
-                {"name": collection_name, "meta": json.dumps(metadata, ensure_ascii=False)},
+                {
+                    "name": collection_name,
+                    "tbl": table_name,
+                    "meta": json.dumps(metadata, ensure_ascii=False),
+                },
             )
 
     async def get_collection_metadata(self, collection_name: str) -> Dict[str, Any]:
