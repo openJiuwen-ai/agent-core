@@ -1211,7 +1211,50 @@ class TeamTaskManager:
         return self._task_plan_dir(task_id) / "plans" / f"{safe_plan_id}.md"
 
     @staticmethod
-    def _resolve_submitted_plan_path(plan_path: str) -> Path:
+    def _plan_source_roots(plans_dir: Path) -> list[Path]:
+        """Roots a member-authored plan file may live under.
+
+        ``submit_plan`` copies the source into managed plan storage, so the
+        source must be a file the member could legitimately have written.
+        Accept the same roots the fs sandbox uses (agent workspace, project
+        root, cwd), the shared team workspace, and the managed plan storage
+        itself (a member may re-submit an existing snapshot).
+        """
+        try:
+            from openjiuwen.core.sys_operation.cwd import (
+                get_cwd,
+                get_project_root,
+                get_team_workspace,
+                get_workspace,
+            )
+
+            raw_roots = [
+                get_workspace(),
+                get_team_workspace(),
+                get_project_root(),
+                get_cwd(),
+            ]
+        except Exception:
+            raw_roots = [str(Path.cwd())]
+
+        roots: list[Path] = []
+        for root in raw_roots + [plans_dir, plans_dir.parent]:
+            if not root:
+                continue
+            resolved = Path(root).expanduser().resolve()
+            if resolved not in roots:
+                roots.append(resolved)
+        return roots
+
+    @staticmethod
+    def _is_within(path: Path, root: Path) -> bool:
+        try:
+            path.relative_to(root)
+            return True
+        except ValueError:
+            return False
+
+    def _resolve_submitted_plan_path(self, plan_path: str) -> Path:
         raw_path = str(plan_path or "").strip()
         if not raw_path:
             raise ValueError("submit_plan requires plan_path")
@@ -1228,6 +1271,10 @@ class TeamTaskManager:
         submitted_path = submitted_path.resolve()
         if not submitted_path.is_file():
             raise FileNotFoundError(f"submit_plan plan_path does not exist or is not a file: {submitted_path}")
+
+        roots = self._plan_source_roots(self.plans_dir)
+        if not any(self._is_within(submitted_path, root) for root in roots):
+            raise ValueError(f"submit_plan plan_path is outside the allowed plan roots: {submitted_path}")
         return submitted_path
 
     async def _resolve_leader_member_name(self) -> str:

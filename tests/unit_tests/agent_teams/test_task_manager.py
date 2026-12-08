@@ -1587,6 +1587,126 @@ async def test_plan_mode_submit_plan_claims_unassigned_pending_task(db, message_
 
 @pytest.mark.asyncio
 @pytest.mark.level0
+async def test_plan_mode_submit_plan_rejects_source_outside_allowed_roots(db, message_bus, tmp_path, tmp_path_factory):
+    """submit_plan must not snapshot host files the member could not write.
+
+    The plan source is restricted to the agent/team workspace, the project
+    root, cwd, and managed plan storage, mirroring the fs sandbox. A member
+    must not be able to use the tool as an arbitrary host-file read primitive.
+    """
+    await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
+    await db.member.create_member(
+        member_name="member1",
+        team_name="plan_team",
+        display_name="member1",
+        agent_card=AgentCard().model_dump_json(),
+        status="BUSY",
+        mode=MemberMode.PLAN_MODE.value,
+    )
+    manager = TeamTaskManager(
+        team_name="plan_team",
+        member_name="member1",
+        db=db,
+        messager=message_bus,
+        plans_dir=tmp_path / "plans",
+        team_plan_id="plan_1",
+    )
+    created = await manager.add_graph(
+        [TaskGraphSpec(title="Plan task", content="Do work", task_id="preassigned", assignee="member1")]
+    )
+    assert created.ok
+
+    outside_dir = tmp_path_factory.mktemp("outside")
+    outside_plan = outside_dir / "secret.md"
+    outside_plan.write_text("# host secret\n", encoding="utf-8")
+
+    result = await manager.submit_plan("preassigned", plan_path=str(outside_plan))
+
+    assert result["success"] is False
+    assert "outside the allowed plan roots" in result["message"]
+    task = await manager.get("preassigned")
+    assert task.status == TaskStatus.PENDING.value
+    assert not (tmp_path / "plans" / "index.json").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_plan_mode_submit_plan_rejects_dot_segment_escape(db, message_bus, tmp_path, tmp_path_factory):
+    """``..`` segments are resolved before the root check, not treated as text."""
+    await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
+    await db.member.create_member(
+        member_name="member1",
+        team_name="plan_team",
+        display_name="member1",
+        agent_card=AgentCard().model_dump_json(),
+        status="BUSY",
+        mode=MemberMode.PLAN_MODE.value,
+    )
+    manager = TeamTaskManager(
+        team_name="plan_team",
+        member_name="member1",
+        db=db,
+        messager=message_bus,
+        plans_dir=tmp_path / "plans",
+        team_plan_id="plan_1",
+    )
+    created = await manager.add_graph(
+        [TaskGraphSpec(title="Plan task", content="Do work", task_id="preassigned", assignee="member1")]
+    )
+    assert created.ok
+
+    outside_dir = tmp_path_factory.mktemp("outside_dot")
+    outside_plan = outside_dir / "secret.md"
+    outside_plan.write_text("# host secret\n", encoding="utf-8")
+    # Absolute path that only escapes via a dot segment.
+    dotted = tmp_path / ".." / outside_dir.name / "secret.md"
+
+    result = await manager.submit_plan("preassigned", plan_path=str(dotted))
+
+    assert result["success"] is False
+    assert "outside the allowed plan roots" in result["message"]
+    assert (await manager.get("preassigned")).status == TaskStatus.PENDING.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_plan_mode_submit_plan_accepts_managed_snapshot_path(db, message_bus, tmp_path):
+    """A previously managed snapshot can be re-submitted as the plan source."""
+    await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
+    await db.member.create_member(
+        member_name="member1",
+        team_name="plan_team",
+        display_name="member1",
+        agent_card=AgentCard().model_dump_json(),
+        status="BUSY",
+        mode=MemberMode.PLAN_MODE.value,
+    )
+    manager = TeamTaskManager(
+        team_name="plan_team",
+        member_name="member1",
+        db=db,
+        messager=message_bus,
+        plans_dir=tmp_path / "plans",
+        team_plan_id="plan_1",
+    )
+    created = await manager.add_graph(
+        [TaskGraphSpec(title="Plan task", content="Do work", task_id="preassigned", assignee="member1")]
+    )
+    assert created.ok
+
+    snapshot = tmp_path / "plans" / "plan_1" / "tasks" / "preassigned" / "plans" / "old.md"
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text("1. inspect\n", encoding="utf-8")
+
+    result = await manager.submit_plan("preassigned", plan_path=str(snapshot), plan_id="new-plan")
+
+    assert result["success"] is True
+    copied_text = await asyncio.to_thread(Path(result["member_plan_md"]).read_text, encoding="utf-8")
+    assert copied_text == "1. inspect\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
 async def test_in_progress_task_rejects_new_dependency(db, message_bus, tmp_path):
     """An IN_PROGRESS task is being executed, so it cannot gain a new prerequisite."""
     await db.team.create_team(team_name="dep_team", display_name="DT", leader_member_name="leader")
