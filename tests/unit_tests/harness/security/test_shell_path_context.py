@@ -1,6 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
+import sys
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -80,3 +81,31 @@ def test_unsupported_analysis_is_visible_only_in_scope(evidence):
         scope.bind(tool, args)
         assert current_shell_path_analysis("bash", args).coverage == "unsupported"
     assert current_shell_path_analysis("bash", args) is None
+
+
+@pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="Native POSIX path semantics")
+def test_registered_sandbox_validator_keeps_local_path_analysis(tmp_path, monkeypatch):
+    """A host validator must not make the shell operation look like a custom executor."""
+    from openjiuwen.core.sys_operation import LocalWorkConfig, SysOperation, SysOperationCard
+    from openjiuwen.core.sys_operation.local.shell_operation import ShellOperation
+    from openjiuwen.harness.tools.shell.bash._tool import BashTool
+
+    for name in ("CDPATH", "ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "PWD"):
+        monkeypatch.delenv(name, raising=False)
+    work = tmp_path / "work"
+    work.mkdir()
+    config = LocalWorkConfig(sandbox_root=[str(tmp_path)], restrict_to_sandbox=True)
+
+    def validator(command, actual_cwd, roots, environment):
+        return None
+
+    ShellOperation.register_sandbox_validator(validator)
+    try:
+        tool = BashTool(SysOperation(SysOperationCard(id="validator-path-analysis", work_config=config)))
+        analysis = tool.analyze_local_paths({"command": "cat file.txt", "workdir": str(work)})
+    finally:
+        ShellOperation.unregister_sandbox_validator(validator)
+
+    assert analysis is not None
+    assert analysis.coverage == "complete"
+    assert {(entry.path.name, entry.action) for entry in analysis.accesses} == {("file.txt", "read")}
