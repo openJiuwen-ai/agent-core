@@ -290,6 +290,31 @@ class TestTaskManager(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(success)
         self.assertNotIn("task1", self.task_manager.tasks)
 
+    async def test_update_task_stores_copy(self):
+        """update_task must not alias the caller's object: later external
+        mutation must not leak into internal state nor desync the priority
+        index (regression for update_task storing the passed object by
+        reference while add_task stores a copy)."""
+        await self.task_manager.add_task(self.sample_task)
+
+        self.sample_task.priority = 9
+        success = await self.task_manager.update_task(self.sample_task)
+        self.assertTrue(success)
+
+        stored = self.task_manager.tasks["task1"]
+        self.assertEqual(stored.priority, 9)
+
+        # External mutation after the update must not leak into the manager.
+        self.sample_task.priority = 1
+        self.sample_task.status = TaskStatus.WORKING
+        self.assertEqual(self.task_manager.tasks["task1"].priority, 9)
+
+        # The priority index must track the updated priority.
+        by_new = await self.task_manager.get_task(TaskFilter(priority=9))
+        self.assertEqual([t.task_id for t in by_new], ["task1"])
+        by_old = await self.task_manager.get_task(TaskFilter(priority=1))
+        self.assertEqual([t.task_id for t in by_old], [])
+
     # ==================== Remove Task Tests ====================
     async def test_remove_task_by_id(self):
         """Test removing a task by ID"""

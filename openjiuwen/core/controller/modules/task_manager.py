@@ -745,8 +745,10 @@ class TaskManager:
 
                 old_task = self.tasks[t.task_id]
 
-                # Update task
-                self.tasks[t.task_id] = t
+                # Update task. Store a copy so later mutation of the caller's
+                # object cannot bypass the lock and corrupt internal state or
+                # the priority index (consistent with add_task).
+                self.tasks[t.task_id] = t.model_copy()
 
                 # Update priority index
                 # Always remove from old priority index first
