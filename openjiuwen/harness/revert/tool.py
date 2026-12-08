@@ -164,7 +164,7 @@ class RevertOperationsTool(Tool):
             plan_id=plan_id,
             cancelled_actions=[str(a) for a in inputs.get("_cancelled_actions") or []],
         )
-        result = await self._manager.apply_revert(approval)
+        result = await self._manager.apply_revert(approval, initiator=Initiator.MODEL, session_id=_session_id(kwargs))
         return {"success": result.status.value == "completed", "content": result.note, "status": result.status.value}
 
     async def stream(self, inputs: dict, **kwargs: Any):
@@ -172,10 +172,22 @@ class RevertOperationsTool(Tool):
 
 
 class RevertConfirmPayload(ConfirmPayload):
-    """Human answer to a model's revert request, including excluded commands."""
+    """Human answer to a model's revert request, including excluded commands.
+
+    ``auto_confirm`` and ``persist_allow`` are accepted for hosts that send them
+    with every answer, and ignored: every revert is asked.
+    """
 
     model_config = ConfigDict(extra="forbid")
     cancelled_actions: list[str] = Field(default_factory=list)
+
+
+def _answer_schema() -> dict:
+    """The answer schema hosts are shown: without the fields that remember an answer."""
+    schema = RevertConfirmPayload.model_json_schema()
+    for name in ("auto_confirm", "persist_allow"):
+        schema["properties"].pop(name, None)
+    return schema
 
 
 class RevertConfirmRail(ConfirmInterruptRail):
@@ -188,10 +200,8 @@ class RevertConfirmRail(ConfirmInterruptRail):
 
     def __init__(self, manager: "RevertManager"):
         super().__init__(tool_names=[REVERT_TOOL])
-        self.request.payload_schema = RevertConfirmPayload.model_json_schema()
+        self.request.payload_schema = _answer_schema()
         self._manager = manager
-        self._plans: dict[str, str] = {}
-        """Plan shown for each paused call, by tool call id."""
 
     def _options(self, language: str) -> list[dict[str, str]]:
         """Approve once or reject: a host must not offer to remember the answer, every revert is asked."""
@@ -216,22 +226,27 @@ class RevertConfirmRail(ConfirmInterruptRail):
                                                      reason=str(args.get("reason") or ""))
             except Exception as exc:  # Bad numbers or a greyed operation: tell the model, ask nobody.
                 return self.reject(tool_result=f"Revert was not planned: {exc}")
-            self._plans[call_id] = plan.plan_id
             language = self._manager.display_language()  # The person's, which may differ from the agent's.
             return self.interrupt(InterruptRequest(
                 message=render_plan(plan, language), payload_schema=self.request.payload_schema,
                 ui_options=self._options(language), metadata={"revert_plan": plan.model_dump(mode="json")},
             ))
-        plan_id = self._plans.pop(call_id, None)
-        if plan_id is None:
+        # The plan shown travels in the answered request, so it survives a restart between pause and resume.
+        own = self.find_own_answer(ctx.extra, call_id)
+        plan_id = ((own.request.metadata or {}).get("revert_plan") or {}).get("plan_id") if own else None
+        if not plan_id:
             return self.reject(tool_result="Revert was not run: the confirmation was lost; ask again.")
+        # Another rail may pause the same call after this answer; it comes back then and was acted on already.
+        answered_before = self.is_carried_answer(ctx.extra, call_id)
         try:
             answer = RevertConfirmPayload.model_validate(user_input)
         except ValidationError:
-            await self._manager.decline_revert(plan_id)
+            if not answered_before:
+                await self._manager.decline_revert(plan_id)
             return self.reject(tool_result="Invalid revert confirmation; use the advertised revert answer schema.")
         if not answer.approved:
-            await self._manager.decline_revert(plan_id)
+            if not answered_before:
+                await self._manager.decline_revert(plan_id)
             return self.reject(tool_result=f"The user declined the revert. {answer.feedback}".strip())
         args = parse_args(getattr(tool_call, "arguments", None))
         args.update({PLAN_ARG: plan_id, "_cancelled_actions": answer.cancelled_actions})

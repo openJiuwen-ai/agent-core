@@ -25,6 +25,7 @@ import inspect
 import json
 import os
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
@@ -269,7 +270,8 @@ class RevertManager:
         self._scan_lock = asyncio.Lock()
         self._envs: dict[str, _Env] = {}
         self._session_locks: dict[str, asyncio.Lock] = {}
-        self._running: set[str] = set()
+        self._running: Counter[str] = Counter()
+        """Rounds in progress per session, recording or not: a person reverts only while it has none."""
         self._inflight: set[tuple[str, int]] = set()
         self._unavailable: dict[str, str] = {}
         self._card_overrides = {}
@@ -455,7 +457,7 @@ class RevertManager:
         """Permanently purge this owner's revert records and private file copies after its round stops."""
         self.block_session(session_id)
         async with self._session_lock(session_id):
-            if (self._storage_owner and self._running) or session_id in self._running:
+            if (self._storage_owner and self._running) or self._running[session_id]:
                 raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR, error_msg="the agent is running")
             if self._snapshot_owner == session_id and self._baseline_task is not None:
                 await asyncio.shield(self._baseline_task)
@@ -548,7 +550,7 @@ class RevertManager:
 
     def _check_revert_admission(self, session_id: str, initiator: Initiator) -> None:
         self._require_live(session_id)
-        running = bool(self._running) if self._storage_owner else session_id in self._running
+        running = bool(self._running) if self._storage_owner else bool(self._running[session_id])
         if initiator == Initiator.HUMAN and running:
             raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR,
                               error_msg="the agent is running; revert after the round ends")
@@ -579,6 +581,8 @@ class RevertManager:
         known = {r.op_id: r for r in records}
         for op_id in selected:
             record = known.get(op_id)
+            if record is None and (session_id, op_id) in self._inflight:
+                raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR, error_msg=f"#{op_id} {STILL_RUNNING}")
             if record is None or not planning.listed(record):
                 raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR, error_msg=f"there is no operation #{op_id}")
             if record.reverted_by is not None:
@@ -603,18 +607,18 @@ class RevertManager:
                     if shared:
                         pulled_by = earlier.op_id
                         break
+            blockers = self._blockers(session_id, record)
+            completed = set(record.completed_actions)
+            # What an earlier, partial revert already did is not done again, and is not where later changes are marked.
+            actions = [a for a in self._actions(record, planned_files) if a.action_id not in completed
+                       and not (a.kind == ActionKind.STOP and PROCESS_UNAVAILABLE in blockers)]
             operations.append(PlannedOperation(
                 op_id=record.op_id, round=record.round, tool_name=record.tool_name,
                 args_summary=record.args_summary, pulled_in=record.op_id not in selected,
-                pulled_by=pulled_by, shared=shared,
-                actions=self._actions(record, planned_files), blockers=self._blockers(session_id, record),
+                pulled_by=pulled_by, shared=shared, actions=actions, blockers=blockers,
                 irreversible=planning.irreversible(record),
             ))
         await self._mark_later_changes(list(zip(ordered, operations)))
-        for record, operation in zip(ordered, operations):
-            completed = set(record.completed_actions)
-            operation.actions = [a for a in operation.actions if a.action_id not in completed
-                                 and not (a.kind == ActionKind.STOP and PROCESS_UNAVAILABLE in operation.blockers)]
         changed_after = {key for op in operations for action in op.actions for key in action.overwrites}
         plan = RevertPlan(
             plan_id=self._revert_store().new_plan_id(session_id), session_id=session_id, workspace_key=self._workspace_key, initiator=initiator,
@@ -637,11 +641,11 @@ class RevertManager:
             for backup in record.external_backups:
                 if backup.path in seen:
                     continue
-                seen.add(backup.path)
                 action = next((a for a in planned.actions
                                if a.kind == ActionKind.EXTERNAL and a.target == backup.path), None)
-                if action is None:
+                if action is None:  # Not backed up, or already put back: an older call's action compares.
                     continue
+                seen.add(backup.path)
                 if backup.after_error is not None:  # Nothing recorded after the call to compare with.
                     action.unchecked = backup.after_error
                     continue
@@ -718,18 +722,25 @@ class RevertManager:
 
     # ---------------------------------------------------------------- applying
 
-    async def apply_revert(self, approval: RevertApproval, *, round_number: int | None = None) -> RevertResult:
+    async def apply_revert(self, approval: RevertApproval, *, round_number: int | None = None,
+                           initiator: Initiator | None = None, session_id: str | None = None) -> RevertResult:
         """Run a confirmed plan; the revert becomes an operation of its own.
 
         The plan is recomputed first; when anything it would do changed since it
-        was shown, the plan is refused and must be confirmed again.
+        was shown, the plan is refused and must be confirmed again. ``initiator``
+        and ``session_id``, when given, must match the plan: the model's tool
+        passes them so it can run only plans it asked for in its own session.
         """
         store = self._revert_store()
         plan = await store.get_plan(approval.plan_id)
+        if plan is not None and (initiator not in (None, plan.initiator)
+                                 or session_id not in (None, plan.session_id)):
+            plan = None
         if plan is None or plan.status != RevertStatus.PLANNED:
             raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR,
                               error_msg=f"revert {approval.plan_id} is not waiting for confirmation")
         session_id = plan.session_id
+        cancelled = False
         async with self._session_lock(session_id):
             self._check_revert_admission(session_id, plan.initiator)
             plan = await store.get_plan(approval.plan_id)
@@ -751,17 +762,24 @@ class RevertManager:
                     if newly_claimed:
                         lock.release(session_id)
                     raise
+                # Once confirmed, a revert runs to its end: stopping half way would leave its plan applying,
+                # its record without an outcome and the model without a note. A cancellation waits for it.
                 execution = asyncio.create_task(self._apply_confirmed(plan, approval, round_number))
-                try:
-                    result, applied_round = await asyncio.shield(execution)
-                except asyncio.CancelledError:
-                    await execution
-                    raise
+                while True:
+                    try:
+                        result, applied_round = await asyncio.shield(execution)
+                        break
+                    except asyncio.CancelledError:
+                        if execution.cancelled():
+                            raise
+                        cancelled = True
             finally:
                 self._applying.discard(session_id)
         kind = (RevertEventKind.REVERT_APPLIED if result.status == RevertStatus.COMPLETED
                 else RevertEventKind.REVERT_PARTIAL)
         await self._emit(RevertEvent(kind=kind, session_id=session_id, round=applied_round, result=result))
+        if cancelled:
+            raise asyncio.CancelledError()
         return result
 
     async def _validate_approval(self, plan: RevertPlan, approval: RevertApproval) -> None:
@@ -795,20 +813,43 @@ class RevertManager:
         await store.put_op(revert_record)
         plan.status, plan.revert_op_id = RevertStatus.APPLYING, revert_record.op_id
         await store.put_plan(plan)
+        running = (session_id, revert_record.op_id)
+        self._inflight.add(running)  # Listed as running, not as interrupted, until it ends.
+        try:
+            await self._apply_operations(plan, records, approval, revert_record)
+        finally:
+            self._inflight.discard(running)
+        done = all(op.reverted and not op.partial for op in plan.operations)
+        plan.status = RevertStatus.COMPLETED if done else RevertStatus.PARTIAL
+        await store.put_plan(plan)
+        result = RevertResult(plan_id=plan.plan_id, session_id=session_id, status=plan.status,
+                            revert_op_id=revert_record.op_id, operations=plan.operations,
+                            note=self._note(plan, records))
+        if plan.initiator == Initiator.HUMAN:
+            await store.add_note(session_id, result.note, note_id=plan.plan_id)
+        return result, revert_record.round
+
+    async def _apply_operations(
+        self, plan: RevertPlan, records: dict[int, OperationRecord], approval: RevertApproval,
+        revert_record: OperationRecord,
+    ) -> None:
+        store = self._revert_store()
         # Scanned like a call, so the files it puts back are not taken for someone's later edits.
         before = await self._observe_before(revert_record)
         failed_objects: set[planning.Obj] = set()
         for planned in plan.operations:
             record = records[planned.op_id]
-            if any(planning.related(a, b) for a in planning.objects(record) for b in failed_objects):
-                failed_objects.update(planning.objects(record))
+            failed = planning.ObjectIndex(failed_objects)
+            if any(failed.touches(obj) for obj in planning.objects(record)):
+                failed_objects.update(planning.objects(record))  # Nothing of it ran: older ones wait for all of it.
                 for action in planned.actions:
                     action.outcome, action.message = EffectOutcome.SKIPPED, "a revert on the same object failed"
                 continue
             await self._revert_operation(record, planned, approval)
-            outcomes = [a.outcome for a in planned.actions]
-            if any(o in (EffectOutcome.FAILED, EffectOutcome.UNKNOWN, EffectOutcome.PENDING, EffectOutcome.CANCELLED) for o in outcomes):
-                failed_objects |= planning.objects(record)
+            unfinished = [a for a in planned.actions if a.outcome in (
+                EffectOutcome.FAILED, EffectOutcome.UNKNOWN, EffectOutcome.PENDING, EffectOutcome.CANCELLED)]
+            if unfinished:  # Only what those actions should have put back holds older operations back.
+                failed_objects |= {obj for action in unfinished for obj in _action_objects(record, action)}
             else:
                 # A submitted but unconfirmed revert leaves it revertible: it can be tried again.
                 planned.reverted = True
@@ -819,15 +860,6 @@ class RevertManager:
         revert_record = await self._observe_after(before, None, None)
         revert_record.status, revert_record.completed_at = OpStatus.SUCCEEDED, time.time()
         await store.put_op(revert_record)
-        done = all(op.reverted and not op.partial for op in plan.operations)
-        plan.status = RevertStatus.COMPLETED if done else RevertStatus.PARTIAL
-        await store.put_plan(plan)
-        result = RevertResult(plan_id=plan.plan_id, session_id=session_id, status=plan.status,
-                            revert_op_id=revert_record.op_id, operations=plan.operations,
-                            note=self._note(plan, records))
-        if plan.initiator == Initiator.HUMAN:
-            await store.add_note(session_id, result.note, note_id=plan.plan_id)
-        return result, revert_record.round
 
     async def _revert_operation(
         self, record: OperationRecord, planned: PlannedOperation, approval: RevertApproval,
@@ -1135,49 +1167,90 @@ class RevertManager:
         return True
 
     async def begin_round(self, session: "Session", deep_agent: "DeepAgent", query: Any = None) -> None:
-        """Hold the workspace, number the round, prepare the first scan."""
+        """Hold the workspace, number the round, prepare the first scan.
+
+        A resumed round (the answer to an interrupt) goes on with the round it paused.
+        """
         session_id = session.get_session_id()
         async with self._session_lock(session_id):
-            await self._begin_round(session_id, query)
+            events = await self._begin_round(session_id, query)
+        for event in events:  # Outside the lock: a listener may call back, such as to plan a revert.
+            await self._emit(event)
 
-    async def _begin_round(self, session_id: str, query: Any) -> None:
+    async def _begin_round(self, session_id: str, query: Any) -> list[RevertEvent]:
+        from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
+
         self._require_live(session_id)
+        self._running[session_id] += 1  # Even unrecorded: a person may not revert while it runs.
         if self._workspace_lock is not None:
             refusal = self._workspace_lock.claim(session_id)
             if refusal is not None:
-                if session_id not in self._unavailable:
-                    self._unavailable[session_id] = refusal
-                    logger.warning("revert: off for session %s: %s", session_id, refusal)
-                    await self._emit(RevertEvent(
-                        kind=RevertEventKind.UNAVAILABLE, session_id=session_id, detail=refusal,
-                    ))
-                return
+                if session_id in self._unavailable:
+                    return []
+                self._unavailable[session_id] = refusal
+                logger.warning("revert: off for session %s: %s", session_id, refusal)
+                return [RevertEvent(kind=RevertEventKind.UNAVAILABLE, session_id=session_id, detail=refusal)]
         self._select_snapshot(session_id)
-        self._running.add(session_id)
+        events = []
         if self._unavailable.pop(session_id, None):
-            await self._emit(RevertEvent(kind=RevertEventKind.AVAILABLE, session_id=session_id))
+            events.append(RevertEvent(kind=RevertEventKind.AVAILABLE, session_id=session_id))
         store = self._revert_store()
         try:
             if self._storage_owner:
                 await store.bind_records(session_id)
-            number = await store.next_round(session_id)
-            await store.put_round(RoundRecord(session_id=session_id, round=number, query=_query_text(query)))
+            number = await store.current_round(session_id)
+            paused = await store.get_round(session_id, number) if isinstance(query, InteractiveInput) else None
+            if paused is not None:
+                paused.ended_at = None
+                await store.put_round(paused)
+            else:
+                number = await store.next_round(session_id)
+                await store.put_round(RoundRecord(session_id=session_id, round=number, query=_query_text(query)))
+            await self._note_interrupted_reverts(session_id)
             if self._workspace is not None and self._baseline is None and self._baseline_task is None:
                 self._baseline_task = asyncio.create_task(self._first_scan(session_id), name="revert-first-scan")
         except BaseException:
-            self._running.discard(session_id)
+            self._leave_round(session_id)
             self.release_session(session_id)
             raise
+        return events
+
+    def _leave_round(self, session_id: str) -> None:
+        self._running[session_id] -= 1
+        if self._running[session_id] <= 0:
+            del self._running[session_id]
+
+    async def _note_interrupted_reverts(self, session_id: str) -> None:
+        """Tell the model about a revert that stopped half way, as when its process ended; once."""
+        store = self._revert_store()
+        for record in await store.ops(session_id):
+            if not record.revert_of or record.status != OpStatus.INTENDED or (session_id, record.op_id) in self._inflight:
+                continue
+            record.status, record.completed_at = OpStatus.FAILED, time.time()
+            await store.put_op(record)
+            for plan in await store.plans(session_id):
+                if (plan.session_id, plan.revert_op_id, plan.status) == (session_id, record.op_id, RevertStatus.APPLYING):
+                    plan.status = RevertStatus.PARTIAL
+                    await store.put_plan(plan)
+            ops = ", ".join(f"#{n}" for n in record.revert_of)
+            text = (f"撤销 {ops}（#{record.op_id}）没有执行完就中断了，可能只做了一部分；用到相关文件前先检查。"
+                    if self._language == "cn" else
+                    f"The revert of {ops} (#{record.op_id}) stopped before it finished, so part of it may have run; "
+                    "check the files it covers before relying on them.")
+            await store.add_note(session_id, text, note_id=f"interrupted-revert-{record.op_id}")
 
     async def end_round(self, session: "Session") -> None:
         """Mark the session idle, keep the latest scan, and publish the round's revert list."""
         session_id = session.get_session_id()
-        if session_id not in self._running:
+        if not self._running[session_id]:
+            return
+        if session_id in self._unavailable:  # It recorded nothing.
+            self._leave_round(session_id)
             return
         try:  # The first scan may still run; deleting the session waits for it.
             event = await self._finish_round(session_id)
         finally:
-            self._running.discard(session_id)
+            self._leave_round(session_id)
 
         await self._emit(event)
 
@@ -1204,7 +1277,7 @@ class RevertManager:
         a change nobody recorded could never be reverted.
         """
         session_id = session.get_session_id()
-        if session_id in self._unavailable or session_id not in self._running:
+        if session_id in self._unavailable or not self._running[session_id]:
             return
         inputs = ctx.inputs
         call_id = str(getattr(getattr(inputs, "tool_call", None), "id", "") or "")
@@ -1570,6 +1643,23 @@ class RevertManager:
                 await outcome
         except Exception:  # A listener must not break recording or revert.
             logger.exception("revert: event listener failed on %s", event.kind.value)
+
+
+def _action_objects(record: OperationRecord, action: RevertAction) -> set[planning.Obj]:
+    """The objects of ``record`` that ``action`` puts back."""
+    if action.kind in (ActionKind.WRITE, ActionKind.DELETE, ActionKind.MODE):
+        return {(ChangeKind.PATH, action.target)}
+    if action.kind in (ActionKind.REMOVE_ENV, ActionKind.RESTORE_ENV):
+        return {(ChangeKind.ENVIRONMENT, action.target)}
+    if action.kind == ActionKind.EXTERNAL:
+        return {(ChangeKind.EXTERNAL, action.target)}
+    if action.kind == ActionKind.COMMAND and action.detail == FROM_LISTS:
+        index = record.generated_revert.index(action.target) if action.target in record.generated_revert else -1
+        manager = record.generated_managers[index] if 0 <= index < len(record.generated_managers) else None
+        return {(c.kind, c.key) for c in record.changes if c.kind == ChangeKind.GLOBAL
+                and (manager is None or c.key.startswith(f"{manager}::"))}
+    # The model's command or the declared revert tool, or stopping a process: what no scan sees.
+    return {obj for obj in planning.objects(record) if obj[0] == ChangeKind.PROCESS}
 
 
 def _call_cwd(args: dict, *, sandboxed: bool = False) -> Path | None:

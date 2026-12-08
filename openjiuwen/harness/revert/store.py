@@ -137,6 +137,11 @@ class RevertStore:
         owner = owner_key(self._owner or plan.session_id)
         await self._kv.set(f"{_PREFIX}:{owner}:plan:{plan.plan_id}", plan.model_dump_json())
 
+    async def plans(self, session_id: str) -> list[RevertPlan]:
+        """Every plan kept for the session's owner."""
+        raw = await self._kv.get_by_prefix(f"{_PREFIX}:{owner_key(self._owner or session_id)}:plan:")
+        return [plan for value in raw.values() if (plan := _load(RevertPlan, value)) is not None]
+
     async def get_plan(self, plan_id: str) -> RevertPlan | None:
         owner, _, token = plan_id.partition(".")
         if len(owner) != 64 or len(token) != 32 or (self._owner and owner != owner_key(self._owner)):

@@ -72,6 +72,51 @@ def related(left: Obj, right: Obj) -> bool:
     return False
 
 
+def _within(key: str) -> list[str]:
+    """``key`` and every directory above it, as ``_below`` compares them: ``a/b/c`` → ``a/b/c``, ``a/b``, ``a``.
+
+    A trailing ``/`` does not count, so ``/`` is ``""``, which is above every absolute path.
+    """
+    key = key.rstrip("/")
+    parts = key.split("/")
+    return [key] + ["/".join(parts[:n]) for n in range(len(parts) - 1, 0, -1)]
+
+
+class ObjectIndex:
+    """Answers :func:`related` against a set of objects without comparing every pair.
+
+    A plan over many paths compares each later operation's objects with an operation's
+    objects; pair by pair that grows with the product of their sizes.
+    """
+
+    def __init__(self, objs: set[Obj]):
+        self._exact = set(objs)
+        self._paths = {kind: {key.rstrip("/") for k, key in objs if k == kind}
+                       for kind in (ChangeKind.PATH, ChangeKind.EXTERNAL)}
+        self._above = {kind: {above for key in keys for above in _within(key)} for kind, keys in self._paths.items()}
+        self._envs = {key for kind, key in objs if kind == ChangeKind.ENVIRONMENT}
+        self._package_envs = {key.split("::", 1)[0] for kind, key in objs if kind == ChangeKind.PACKAGE}
+        self._env_places = {key.split("::", 1)[0] for kind, key in objs
+                            if kind in (ChangeKind.ENVIRONMENT, ChangeKind.PACKAGE)}
+        self._env_places_above = {above for key in self._env_places for above in _within(key)}
+
+    def touches(self, obj: Obj) -> bool:
+        kind, key = obj
+        if kind in (ChangeKind.PATH, ChangeKind.EXTERNAL):
+            if key.rstrip("/") in self._above[kind] or any(above in self._paths[kind] for above in _within(key)):
+                return True
+            return kind == ChangeKind.PATH and key.rstrip("/") in self._env_places_above  # An environment below it.
+        if obj in self._exact:
+            return True
+        if kind == ChangeKind.ENVIRONMENT and key in self._package_envs:
+            return True
+        if kind == ChangeKind.PACKAGE and key.split("::", 1)[0] in self._envs:
+            return True
+        if kind in (ChangeKind.ENVIRONMENT, ChangeKind.PACKAGE):
+            return any(above in self._paths[ChangeKind.PATH] for above in _within(key.split("::", 1)[0]))
+        return False
+
+
 def listed(record: OperationRecord) -> bool:
     """Whether the operation appears in the revert list.
 
@@ -96,9 +141,9 @@ def irreversible(record: OperationRecord) -> bool:
 
 def shared(earlier: OperationRecord, later: OperationRecord) -> list[str]:
     """The objects of ``later`` that are the same as one of ``earlier``'s, as change keys."""
-    mine = objects(earlier)
+    mine = ObjectIndex(objects(earlier))
     return sorted({str(later.pid) if kind == ChangeKind.PROCESS and key == later.ownership_receipt else key
-                   for kind, key in objects(later) if any(related((kind, key), obj) for obj in mine)})
+                   for kind, key in objects(later) if mine.touches((kind, key))})
 
 
 def blockers(record: OperationRecord, has_object: Callable[[str], bool] = lambda _digest: True,
@@ -151,15 +196,16 @@ def closure(records: list[OperationRecord], selected: set[int]) -> list[Operatio
     A revert between them put its objects back to what the operations before it left, so it stays as it is.
     """
     chosen = {record.op_id: record for record in records if record.op_id in selected}
+    candidates = {record.op_id: objects(record) for record in records
+                  if record.reverted_by is None and not record.revert_of}
     pending = list(chosen.values())
     while pending:
         current = pending.pop()
-        mine = objects(current)
+        mine = ObjectIndex(objects(current))
         for later in records:
-            done = later.reverted_by is not None or bool(later.revert_of)
-            if later.op_id <= current.op_id or later.op_id in chosen or done:
+            if later.op_id <= current.op_id or later.op_id in chosen or later.op_id not in candidates:
                 continue
-            if any(related(a, b) for a in mine for b in objects(later)):
+            if any(mine.touches(obj) for obj in candidates[later.op_id]):
                 chosen[later.op_id] = later
                 pending.append(later)
     return sorted(chosen.values(), key=lambda record: record.op_id, reverse=True)
@@ -311,7 +357,8 @@ def _mark_envs(
     touching: dict[str, list[tuple[OperationRecord, PlannedOperation]]] = {}
     for record, planned in plan:
         for env in record.packages_before:
-            touching.setdefault(env, []).append((record, planned))
+            if _env_action(planned, env) is not None:  # Not already put back by an earlier, partial revert.
+                touching.setdefault(env, []).append((record, planned))
     created = set()
     for env, pairs in touching.items():
         oldest_record, oldest = pairs[-1]
@@ -342,6 +389,6 @@ def _mark_envs(
     return created
 
 
-def _env_action(planned: PlannedOperation, env: str) -> RevertAction:
-    return next(a for a in planned.actions
-                if a.target == env and a.kind in (ActionKind.REMOVE_ENV, ActionKind.RESTORE_ENV))
+def _env_action(planned: PlannedOperation, env: str) -> RevertAction | None:
+    return next((a for a in planned.actions
+                 if a.target == env and a.kind in (ActionKind.REMOVE_ENV, ActionKind.RESTORE_ENV)), None)
