@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import fnmatch
+import ipaddress
 import json
 import logging
 import os
@@ -13,10 +14,15 @@ import shlex
 import subprocess
 import threading
 import time
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any, AsyncIterator, Awaitable, Callable, ClassVar, Dict, List, Optional, Sequence, Tuple, TypeVar
+from weakref import WeakValueDictionary
 
 import httpx
+from openjiuwen.core.common.exception.errors import BaseError
+from openjiuwen.core.sys_operation.sandbox.fallback_audit import emit_fallback_audit
+from openjiuwen.core.sys_operation.sandbox.fallback_audit import set_fallback_audit_hook as set_fallback_audit_hook
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +59,7 @@ from openjiuwen.core.sys_operation.result import (
     WriteFileResult,
 )
 from openjiuwen.core.sys_operation.result.base_result import build_operation_error_result
-from openjiuwen.core.sys_operation.sandbox.gateway.gateway import SandboxEndpoint
+from openjiuwen.core.sys_operation.sandbox.gateway.gateway import SandboxEndpoint, SandboxGateway
 from openjiuwen.core.sys_operation.sandbox.providers.base_provider import (
     BaseCodeProvider,
     BaseFSProvider,
@@ -229,6 +235,47 @@ def _raise_for_status(response: httpx.Response) -> None:
     raise httpx.HTTPStatusError(message, request=response.request, response=response)
 
 
+def _authentication_failure(error: BaseException) -> bool:
+    if not isinstance(error, httpx.HTTPStatusError):
+        return False
+    if error.response.status_code in (401, 403):
+        return True
+    if error.response.status_code == 503:
+        try:
+            payload = error.response.json()
+        except ValueError:
+            return False
+        return isinstance(payload, dict) and payload.get("code") == "API_TOKEN_REQUIRED"
+    return False
+
+
+def _acl_cleanup_receipt(error: BaseException) -> dict | None:
+    if (not isinstance(error, httpx.HTTPStatusError) or error.response is None
+            or error.response.status_code not in (409, 503)):
+        return None
+    try:
+        payload = error.response.json()
+    except ValueError:
+        return None
+    if isinstance(payload, dict) and payload.get("code") == "SANDBOX_ACL_CLEANUP_FAILED":
+        return payload
+    return None
+
+
+def _deferred_acl_cleanup(error: BaseException, receipt: dict | None) -> tuple[str | None, str | None]:
+    if not isinstance(error, httpx.HTTPStatusError) or receipt is None:
+        return None, None
+    if error.response.status_code != 503 or receipt.get("execution_stopped") is not True:
+        return None, None
+    cleanup = receipt.get("cleanup")
+    sandbox_id = cleanup.get("sandbox_id") if isinstance(cleanup, dict) else None
+    epoch = error.response.headers.get("X-JiuwenBox-ACL-Epoch", "")
+    if (isinstance(sandbox_id, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", sandbox_id)
+            and re.fullmatch(r"[0-9a-f]{32}", epoch)):
+        return sandbox_id, epoch
+    return None, None
+
+
 # Match jiuwenbox "Sandbox '<id>' not found" 404 only; not file/dir 404s.
 _SANDBOX_NOT_FOUND_RE = re.compile(r"^\s*Sandbox\b.*\bnot found\b", re.IGNORECASE)
 
@@ -289,6 +336,39 @@ def _is_sandbox_exec_delivered(
 
 _ENV_API_TOKEN = "JIUWENBOX_API_TOKEN"
 _CREATE_SANDBOX_MIN_TIMEOUT_SECONDS = 180.0
+_service_token_resolver: Callable[[str, str | None], str | None] | None = None
+
+
+def set_jiuwenbox_service_token_resolver(resolver: Callable[[str, str | None], str | None]) -> None:
+    """Install the embedding host's in-memory, endpoint-scoped credential source."""
+    global _service_token_resolver
+    _service_token_resolver = resolver
+
+
+class JiuwenBoxAuthenticationError(PermissionError):
+    """Credential unavailable for a retired or unauthorised service."""
+
+
+class _EndpointAuth(httpx.Auth):
+    def __init__(self, base_url: str, explicit: str | None):
+        self.endpoint = httpx.URL(base_url)
+        self.explicit = explicit
+
+    def auth_flow(self, request: httpx.Request):
+        same_origin = (request.url.scheme, request.url.host, request.url.port) == (
+            self.endpoint.scheme, self.endpoint.host, self.endpoint.port,
+        )
+        if same_origin:
+            resolver = _service_token_resolver
+            token = (
+                resolver(str(self.endpoint).rstrip("/"), self.explicit)
+                if resolver else _resolve_api_token(self.explicit)
+            )
+            if token:
+                request.headers["Authorization"] = f"Bearer {token}"
+        else:
+            request.headers.pop("Authorization", None)
+        yield request
 
 
 def _resolve_api_token(api_token: str | None) -> str | None:
@@ -306,13 +386,29 @@ def build_jiuwenbox_http_client(
     api_token: str | None = None,
 ) -> httpx.Client:
     """Build an httpx client for the jiuwenbox HTTP API with optional Bearer auth."""
-    token = _resolve_api_token(api_token)
-    headers = {"Authorization": f"Bearer {token}"} if token else None
     return httpx.Client(
         base_url=base_url.rstrip("/"),
         timeout=timeout_seconds,
-        headers=headers,
+        auth=_EndpointAuth(base_url, api_token),
+        trust_env=_allow_proxy(base_url),
     )
+
+
+class JiuwenBoxUnavailableError(RuntimeError):
+    """Instance startup failed before tool dispatch, with verified remote cleanup."""
+
+
+def _allow_proxy(base_url: str | httpx.URL) -> bool:
+    host = httpx.URL(base_url).host
+    if host.lower() == "localhost":
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return not address.is_loopback
 
 
 class _JiuwenBoxClient:
@@ -346,8 +442,50 @@ class _JiuwenBoxClient:
             json=body,
             timeout=max(self._client.timeout.read or 0, _CREATE_SANDBOX_MIN_TIMEOUT_SECONDS),
         )
+        if response.status_code == 500:
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict) and payload.get("code") == "SANDBOX_ACL_APPLY_FAILED":
+                sandbox_id = payload.get("sandbox_id")
+                if isinstance(sandbox_id, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", sandbox_id):
+                    startup_error = str(payload.get("error") or "ACL initialization failed")
+                    self._cleanup_after_failed_create(sandbox_id, startup_error)
         _raise_for_status(response)
-        return response.json()["id"]
+        data = response.json()
+        sandbox_id = data["id"]
+        if data.get("phase") == "error":
+            error = data.get("error_message") or "sandbox startup failed"
+            self._cleanup_after_failed_create(sandbox_id, error)
+            if data.get("failure_kind") == "runtime_start":
+                raise JiuwenBoxUnavailableError(error)
+            raise RuntimeError(error)
+        return sandbox_id
+
+    def _cleanup_after_failed_create(self, sandbox_id: str, startup_error: str) -> None:
+        # Preserve the cleanup failure as the state barrier, with the original
+        # initialization failure included in the diagnostic.
+        try:
+            self.delete_sandbox(sandbox_id)
+        except httpx.HTTPStatusError as error:
+            if _acl_cleanup_receipt(error) is None:
+                raise
+            raise httpx.HTTPStatusError(
+                f"{startup_error}; {error}", request=error.request, response=error.response,
+            ) from error
+
+    def acl_cleanup_completed(self, sandbox_id: str, epoch: str) -> bool:
+        response = self._client.get(f"/api/v1/sandboxes/{sandbox_id}", timeout=2.0)
+        if response.headers.get("X-JiuwenBox-ACL-Epoch") != epoch:
+            return False
+        try:
+            _raise_for_status(response)
+        except httpx.HTTPStatusError as error:
+            if _is_sandbox_not_found_error(error):
+                return True
+            raise
+        return False
 
     def set_idle_timeout(
         self,
@@ -365,6 +503,62 @@ class _JiuwenBoxClient:
             return
         response = self._client.put("/api/v1/timeout", json=body)
         _raise_for_status(response)
+
+    def sandbox_ready(self, sandbox_id: str) -> bool:
+        """Probe before dispatch; only a missing/stopped runner permits recreation."""
+        deadline = time.monotonic() + (self._client.timeout.read or 30.0)
+        while True:
+            response = self._client.get(
+                f"/api/v1/sandboxes/{sandbox_id}", timeout=max(deadline - time.monotonic(), 0.001),
+            )
+            if response.status_code == 404:
+                return False
+            _raise_for_status(response)
+            data = response.json()
+            if data.get("phase") == "ready":
+                return True
+            if data.get("phase") == "provisioning":
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    # The creator may still own ACL work: neither delete nor
+                    # host fallback is safe until creation has completed.
+                    raise RuntimeError(f"sandbox readiness timed out while provisioning: {sandbox_id}")
+                time.sleep(min(0.1, remaining))
+                continue
+            if data.get("phase") == "stopped" or (
+                data.get("phase") == "error" and data.get("failure_kind") == "runtime_start"
+            ):
+                return False
+            raise RuntimeError(data.get("error_message") or f"sandbox is not ready: {data.get('phase')}")
+
+    def live_sandbox_ids(self) -> set[str]:
+        """List live or unknown-phase instances without touching activity timestamps.
+
+        Only known inactive phases are excluded. Invalid inventory rows reject
+        the snapshot so live_scopes can conservatively retain known owners.
+        """
+        response = self._client.get("/api/v1/sandboxes")
+        _raise_for_status(response)
+        rows = response.json()
+        if not isinstance(rows, list):
+            raise ValueError("invalid JiuwenBox sandbox inventory")
+        live_ids = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("invalid JiuwenBox sandbox inventory row")
+            sandbox_id = row.get("id")
+            if not isinstance(sandbox_id, str) or not sandbox_id.strip():
+                raise ValueError("invalid JiuwenBox sandbox inventory ID")
+            phase = row.get("phase")
+            if phase in ("stopped", "error", "deleting"):
+                continue
+            if phase not in ("ready", "provisioning"):
+                logger.warning(
+                    "[jiuwenbox] sandbox %s has unknown inventory phase %r; retaining as live",
+                    sandbox_id, phase,
+                )
+            live_ids.add(sandbox_id)
+        return live_ids
 
     def delete_sandbox(self, sandbox_id: str) -> None:
         """DELETE /api/v1/sandboxes/{id}; treat 204 and 404 as success."""
@@ -415,6 +609,7 @@ class _JiuwenBoxClient:
         }
         async with httpx.AsyncClient(
             base_url=self._client.base_url, headers=self._client.headers,
+            auth=self._client.auth, trust_env=_allow_proxy(self._client.base_url),
             timeout=max(timeout_seconds or 30, 30),
         ) as client:
             response = await client.post(
@@ -535,6 +730,9 @@ class _JiuwenBoxClient:
 # JIUWENBOX_SANDBOX_RECREATE_RETRIES overrides default; 0 disables retries.
 _DEFAULT_SANDBOX_RECREATE_RETRIES = 3
 _SANDBOX_RECREATE_RETRY_SLEEP_SECONDS = 1.0
+_SANDBOX_DELETE_MAX_ATTEMPTS = 3
+_SANDBOX_DELETE_RETRY_SLEEP_SECONDS = 1.0
+_SCOPE_RELEASE_TIMEOUT_SECONDS = 30.0
 
 
 def _resolve_recreate_retries() -> int:
@@ -560,12 +758,23 @@ class _DeleteTransportError(Exception):
     """Distinguish remote cleanup failures from strict lifecycle hook failures."""
 
 
+class _SandboxLifecyclePendingError(RuntimeError):
+    """An intentional lifecycle barrier must never trigger host fallback."""
+
+
+class _SandboxDeletionError(BaseError, _SandboxLifecyclePendingError):
+    """Deletion barrier with a framework status and legacy RuntimeError compatibility."""
+
+
 class _JiuwenBoxProviderMixin:
     _shared_lock = threading.Lock()
     _shared_sandbox_ids: Dict[str, str] = {}
     # Acquired only by worker threads; never hold the cache lock across HTTP.
     _creation_locks: ClassVar[Dict[str, threading.Lock]] = {}
-    _creation_failures: ClassVar[Dict[str, Tuple[float, str]]] = {}
+    # Survives cache invalidation while a creator/rebuilder still owns or waits
+    # for the scope. Weak entries disappear once the last caller releases them.
+    _scope_lifecycle_locks: ClassVar[WeakValueDictionary[str, threading.Lock]] = WeakValueDictionary()
+    _creation_failures: ClassVar[Dict[str, Tuple[float, Exception]]] = {}
     # Cache shared_scope_key -> lifecycle_hook captured at create time, so teardown
     # (delete_jiuwenbox_sandbox) can fire delete hooks without being passed them.
     _lifecycle_hooks: ClassVar[Dict[str, Callable[[str, dict], None]]] = {}
@@ -573,6 +782,14 @@ class _JiuwenBoxProviderMixin:
     # so retries never pick up a hook registered later under the same key.
     _pending_deletions: ClassVar[Dict[tuple[str, str], tuple[bool, Optional[Callable[[str, dict], None]]]]] = {}
     _delete_tasks: ClassVar[Dict[tuple[str, str], asyncio.Task[None]]] = {}
+    # Diagnostic, process epoch, and next allowed completion probe.
+    # An absent epoch means only explicit lifecycle cleanup may retire this entry.
+    _acl_cleanup_details: ClassVar[Dict[tuple[str, str], tuple[str, str | None, float]]] = {}
+    # A bulk cleanup must also drain creates that have not published an ID yet.
+    _bulk_deletions: ClassVar[int] = 0
+    _inflight_recreations: ClassVar[set[asyncio.Task[str]]] = set()
+    _scope_releases: ClassVar[Dict[str, asyncio.Task[list[str]]]] = {}
+    _policy_updates: ClassVar[int] = 0
     # Lazy class-level asyncio.Lock serializes sandbox recreate under concurrent ops.
     _recreate_lock: ClassVar[Optional[asyncio.Lock]] = None
     _recreate_lock_init: ClassVar[threading.Lock] = threading.Lock()
@@ -642,11 +859,8 @@ class _JiuwenBoxProviderMixin:
         # Share sandbox across fs/shell/code for the same isolation, not across
         # different agents that share the same base_url. isolation_key is the
         # resolved key from SysOperation (via gateway SandboxEndpoint).
-        parts = [str(base_url).rstrip("/")]
         isolation_key = getattr(self.endpoint, "isolation_key", None)
-        if isinstance(isolation_key, str) and isolation_key:
-            parts.append(isolation_key)
-        return "|".join(parts)
+        return build_jiuwenbox_shared_scope_key(str(base_url), isolation_key)
 
     def _sandbox_id_from_launcher_extra_params(self) -> Optional[str]:
         extra_params = self._launcher_extra_params()
@@ -817,7 +1031,68 @@ class _JiuwenBoxProviderMixin:
             cls._creation_locks.clear()
         return entries
 
+    @classmethod
+    def scope_lifecycle_lock(cls, shared_key: str) -> threading.Lock:
+        """Serialize lazy creation and explicit recreation of the same scope."""
+        with cls._shared_lock:
+            lock = cls._scope_lifecycle_locks.get(shared_key)
+            if lock is None:
+                lock = threading.Lock()
+                cls._scope_lifecycle_locks[shared_key] = lock
+            return lock
+
+    @classmethod
+    async def acquire_scope_lifecycle_lock(cls, shared_key: str) -> threading.Lock:
+        """Wait without occupying workers needed by the current lock holder."""
+        lock = cls.scope_lifecycle_lock(shared_key)
+        while not lock.acquire(blocking=False):
+            await asyncio.sleep(0.01)
+        return lock
+
+    @classmethod
+    def cached_sandbox_ids(cls, base_url: str, shared_key: Optional[str]) -> list[str]:
+        """Snapshot IDs before recreation without dropping deletion ownership."""
+        with cls._shared_lock:
+            return list(dict.fromkeys(
+                sid for key, sid in cls._shared_sandbox_ids.items()
+                if key == shared_key or (shared_key is None and key.split("|", 1)[0] == base_url.rstrip("/"))
+            ))
+
     def _get_sandbox_id(self) -> str:
+        shared_key = self._shared_scope_key()
+        with self.scope_lifecycle_lock(shared_key):
+            return self._get_sandbox_id_locked()
+
+    async def _acquire_sandbox_id(self) -> str:
+        await self.reconcile_deferred_acl_cleanup()
+
+        async def resolve() -> str:
+            lock = await self.acquire_scope_lifecycle_lock(self._shared_scope_key())
+            try:
+                return await asyncio.to_thread(self._get_sandbox_id_locked)
+            finally:
+                lock.release()
+
+        task = asyncio.create_task(resolve())
+        # Do not release the scope while a cancelled caller's worker still
+        # creates or publishes a remote sandbox. Consume abandoned failures.
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        return await asyncio.shield(task)
+
+    def _get_sandbox_id_locked(self) -> str:
+        # A retained provider may have waited through a rebuild. Prefer its
+        # replacement over a derived local/launcher ID, but retain explicit
+        # launcher changes and the environment override.
+        with self._shared_lock:
+            cached = self._shared_sandbox_ids.get(self._shared_scope_key())
+        extra_id = self._sandbox_id_from_launcher_extra_params()
+        if cached and not os.environ.get("JIUWENBOX_SANDBOX_ID") and extra_id in (None, self._sandbox_id):
+            self._sandbox_id = cached
+            self._launcher_extra_params(create=True)["sandbox_id"] = cached
+        return self._get_or_create_sandbox_id()
+
+    def _get_or_create_sandbox_id(self) -> str:
+        self._assert_policy_ready()
         self._assert_not_deleting(self._shared_scope_key())
         env_sandbox_id = os.environ.get("JIUWENBOX_SANDBOX_ID")
         if env_sandbox_id and self._sandbox_id != env_sandbox_id:
@@ -842,6 +1117,8 @@ class _JiuwenBoxProviderMixin:
                     self._sandbox_id = self._shared_sandbox_ids.get(shared_key)
                     failure = self._creation_failures.get(shared_key)
                 if self._sandbox_id is None and failure and time.monotonic() < failure[0]:
+                    if isinstance(failure[1], (JiuwenBoxUnavailableError, httpx.ConnectError, httpx.ConnectTimeout)):
+                        raise failure[1]
                     raise RuntimeError(f"jiuwenbox sandbox creation temporarily unavailable: {failure[1]}")
                 if self._sandbox_id is None:
                     sandbox_id = None
@@ -869,9 +1146,10 @@ class _JiuwenBoxProviderMixin:
                                     "[jiuwenbox] cleanup after failed create hook/upload failed",
                                     exc_info=True,
                                 )
+                        self.remember_deferred_create_failure(shared_key, lifecycle_hook, exc)
                         with self._shared_lock:
                             if self._creation_locks.get(shared_key) is create_lock:
-                                self._creation_failures[shared_key] = (time.monotonic() + 30.0, str(exc))
+                                self._creation_failures[shared_key] = (time.monotonic() + 30.0, exc)
                         raise
                     with self._shared_lock:
                         valid = (
@@ -889,16 +1167,127 @@ class _JiuwenBoxProviderMixin:
         else:
             shared_key = self._shared_scope_key()
             with self._shared_lock:
+                self._assert_not_deleting_locked(shared_key)
                 self._shared_sandbox_ids[shared_key] = self._sandbox_id
                 self._launcher_extra_params(create=True)["sandbox_id"] = self._sandbox_id
         return self._sandbox_id
 
     @classmethod
+    def remember_deferred_create_failure(
+        cls, shared_key: str, lifecycle_hook: Optional[Callable[[str, dict], None]], error: Exception,
+    ) -> bool:
+        """Register pending ACL cleanup if failed creation left a stopped sandbox."""
+        sandbox_id, epoch = _deferred_acl_cleanup(error, _acl_cleanup_receipt(error))
+        if sandbox_id is None:
+            return False
+        identity = (shared_key, sandbox_id)
+        with cls._shared_lock:
+            cls._pending_deletions.setdefault(identity, (False, lifecycle_hook))
+            cls._acl_cleanup_details[identity] = (str(error), epoch, time.monotonic() + 1.0)
+        return True
+
+    async def reconcile_deferred_acl_cleanup(self) -> None:
+        """Release a stopped identity only after Box confirms background revocation."""
+        key = self._shared_scope_key()
+        with self._shared_lock:
+            now = time.monotonic()
+            entries = []
+            for identity, (detail, epoch, check_after) in self._acl_cleanup_details.items():
+                if identity[0] != key or identity not in self._pending_deletions:
+                    continue
+                if epoch is not None and check_after <= now:
+                    entries.append((identity, epoch))
+                    self._acl_cleanup_details[identity] = (detail, epoch, now + 1.0)
+        if not entries:
+            return
+        lock = await self.acquire_scope_lifecycle_lock(key)
+        try:
+            for identity, epoch in entries:
+                with self._shared_lock:
+                    entry = self._acl_cleanup_details.get(identity)
+                    if identity not in self._pending_deletions or entry is None or entry[1] != epoch:
+                        continue
+                    if self._bulk_deletions or self._policy_updates or self._scope_releases.get(key):
+                        continue
+                _, sandbox_id = identity
+                try:
+                    completed = await asyncio.to_thread(self._get_client().acl_cleanup_completed, sandbox_id, epoch)
+                except httpx.HTTPError:
+                    continue
+                if not completed:
+                    continue
+                await self.delete_cached_sandboxes(
+                    shared_key=key, sandbox_id=sandbox_id, service_stopped=True,
+                    reason="background_acl_cleanup_completed", raise_on_error=True,
+                )
+                base_url, _, isolation_key = key.partition("|")
+                if isolation_key:
+                    providers = await SandboxGateway.get_instance().invalidate_sandbox_cache(
+                        "jiuwenbox", base_url, isolation_key=isolation_key,
+                    )
+                    for provider in providers:
+                        provider.invalidate_cached_sandbox()
+                self.invalidate_cached_sandbox()
+        finally:
+            lock.release()
+
+    async def prepare_for_execution(self) -> None:
+        """Prepare an instance without dispatching a tool; retry only known startup failures."""
+        self._assert_policy_ready()
+        with self._shared_lock:
+            key = self._shared_scope_key()
+            failure = self._creation_failures.get(key)
+            if failure and isinstance(
+                failure[1], (JiuwenBoxUnavailableError, httpx.ConnectError, httpx.ConnectTimeout),
+            ):
+                self._creation_failures.pop(key, None)
+        sandbox_id = await self._acquire_sandbox_id()
+        if not await asyncio.to_thread(self._get_client().sandbox_ready, sandbox_id):
+            await self._recreate_sandbox_after_loss(stale_sandbox_id=sandbox_id)
+
+    def _assert_policy_ready(self) -> None:
+        with self._shared_lock:
+            # A failed policy apply can retain both barriers. Report the actionable
+            # deletion state instead of hiding it behind a generic policy wait.
+            self._assert_not_deleting_locked(self._shared_scope_key())
+            if self._policy_updates or self._launcher_extra_params().get("_policy_apply_pending"):
+                raise _SandboxLifecyclePendingError("jiuwenbox policy update is pending")
+            if self._scope_releases.get(self._shared_scope_key()):
+                raise _SandboxLifecyclePendingError("jiuwenbox scope release is pending")
+
+    @classmethod
     def _assert_not_deleting(cls, shared_key: str) -> None:
         with cls._shared_lock:
-            pending = [sid for key, sid in cls._pending_deletions if key == shared_key]
+            cls._assert_not_deleting_locked(shared_key)
+
+    @classmethod
+    def _assert_not_deleting_locked(cls, shared_key: str) -> None:
+        if cls._scope_releases.get(shared_key):
+            raise _SandboxLifecyclePendingError("jiuwenbox scope release is pending")
+        if cls._bulk_deletions:
+            raise _SandboxDeletionError(
+                StatusCode.SYS_OPERATION_SANDBOX_PROVIDER_ERROR, operation="acquire",
+                error_msg="[SANDBOX_DELETION_PENDING] jiuwenbox sandbox bulk deletion is pending; "
+                "operation was not executed; wait for cleanup to finish",
+            )
+        pending = [sid for key, sid in cls._pending_deletions if key == shared_key]
         if pending:
-            raise RuntimeError(f"jiuwenbox sandbox deletion is pending: {', '.join(pending)}")
+            failed = False
+            for sid in pending:
+                task = cls._delete_tasks.get((shared_key, sid))
+                if task is None or task.done():
+                    failed = True
+                    break
+            code = "SANDBOX_DELETION_FAILED" if failed else "SANDBOX_DELETION_PENDING"
+            recovery = "retry sandbox.restart" if failed else "wait for cleanup to finish"
+            diagnostics = next((cls._acl_cleanup_details[(shared_key, sid)][0] for sid in pending
+                                if (shared_key, sid) in cls._acl_cleanup_details), None)
+            raise _SandboxDeletionError(
+                StatusCode.SYS_OPERATION_SANDBOX_PROVIDER_ERROR, operation="acquire",
+                error_msg=f"[{code}] jiuwenbox sandbox deletion is pending: {', '.join(pending)}; "
+                f"operation was not executed; {recovery}" + (f"; {diagnostics}" if diagnostics else ""),
+                details={"shared_key": shared_key, "sandbox_ids": pending, "deletion_code": code},
+            )
 
     @classmethod
     def ensure_not_deleting(cls, shared_key: str) -> None:
@@ -913,6 +1302,207 @@ class _JiuwenBoxProviderMixin:
             return any(key.split("|", 1)[0] == prefix for key, _ in cls._pending_deletions)
 
     @classmethod
+    async def retire_service(cls, base_url: str) -> list[str]:
+        """Converge cached state after the host confirms the owned service exited."""
+        base_url = base_url.rstrip("/")
+        if not base_url:
+            raise ValueError("retired service base_url must be non-empty")
+        await cls._invalidate_gateway_cache(base_url)
+        while True:
+            with cls._shared_lock:
+                tasks = [task for (key, _), task in cls._delete_tasks.items() if key.split("|", 1)[0] == base_url]
+            if not tasks:
+                break
+            # A DELETE already in flight may fail when its service exits. Let its
+            # worker finish before completing the same identity locally. Resnapshot
+            # after each join to include teardowns registered while we were awaiting.
+            await asyncio.gather(*(asyncio.shield(task) for task in tasks), return_exceptions=True)
+        deleted = await cls.delete_cached_sandboxes(
+            base_url=base_url, service_stopped=True, reason="service_stopped", raise_on_error=True,
+        )
+        # Invalidate in-flight creation tickets and failures, including scopes that
+        # never published a sandbox ID. Pending deletion hooks have completed above.
+        cls.clear_shared_sandbox(base_url)
+        with cls._shared_lock:
+            for key in list(cls._lifecycle_hooks):
+                if key.split("|", 1)[0] == base_url:
+                    cls._lifecycle_hooks.pop(key, None)
+        with cls._idle_timeout_cache_lock:
+            cls._idle_timeout_cache.pop(base_url, None)
+        # Old tool requests can resolve a provider while deletion hooks await.
+        await cls._invalidate_gateway_cache(base_url)
+        return deleted
+
+    @staticmethod
+    async def _invalidate_gateway_cache(base_url: Optional[str] = None) -> None:
+        providers = await SandboxGateway.get_instance().invalidate_sandbox_cache("jiuwenbox", base_url)
+        for provider in providers:
+            # These IDs were derived from the shared lifecycle, not new explicit
+            # bindings. Retained cards must not resurrect them after eviction.
+            provider.invalidate_cached_sandbox()
+
+    def invalidate_cached_sandbox(self) -> None:
+        """Forget the sandbox ID derived from this provider's shared lifecycle."""
+        self._sandbox_id = None
+        self._launcher_extra_params().pop("sandbox_id", None)
+
+    @classmethod
+    async def recreate_sandbox(
+        cls, base_url: str, *, shared_key: Optional[str], policy: dict | None, policy_mode: str | None,
+        timeout_seconds: float, preserve_files_upload: Any, extra_stale_sandbox_ids: Sequence[str] | None,
+        lifecycle_hook: Optional[Callable[[str, dict], None]], reason: str,
+    ) -> str:
+        """Track recreation until its worker finishes, even if the caller cancels."""
+        base_key = build_jiuwenbox_shared_scope_key(base_url)
+        if not isinstance(shared_key, str) or not shared_key:
+            raise ValueError("shared_key is required for recreation; use build_jiuwenbox_shared_scope_key")
+        if shared_key != base_key and (
+            not shared_key.startswith(base_key + "|") or shared_key == base_key + "|"
+        ):
+            raise ValueError("shared_key must match the recreation base_url")
+        with cls._shared_lock:
+            if cls._policy_updates and reason != "policy_changed":
+                raise _SandboxLifecyclePendingError("jiuwenbox policy update is pending")
+            cls._assert_not_deleting_locked(shared_key)
+            task = asyncio.create_task(cls._recreate_serialized(
+                base_url, shared_key=shared_key, policy=policy, policy_mode=policy_mode,
+                timeout_seconds=timeout_seconds, preserve_files_upload=preserve_files_upload,
+                extra_stale_sandbox_ids=extra_stale_sandbox_ids, lifecycle_hook=lifecycle_hook, reason=reason,
+            ))
+            cls._inflight_recreations.add(task)
+
+        def finished(done: asyncio.Task[str]) -> None:
+            with cls._shared_lock:
+                cls._inflight_recreations.discard(done)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(finished)
+        # Cancelling the caller cannot cancel a worker thread already creating a
+        # remote sandbox. Keep its full publication/cleanup visible to bulk delete.
+        return await asyncio.shield(task)
+
+    @classmethod
+    async def _recreate_serialized(
+        cls, base_url: str, *, shared_key: str, policy: dict | None, policy_mode: str | None,
+        timeout_seconds: float, preserve_files_upload: Any, extra_stale_sandbox_ids: Sequence[str] | None,
+        lifecycle_hook: Optional[Callable[[str, dict], None]], reason: str,
+    ) -> str:
+        lock = await cls.acquire_scope_lifecycle_lock(shared_key)
+        # The caller shields this whole task, including lock acquisition, so a
+        # cancelled caller cannot abandon an acquired scope lock.
+        try:
+            return await _force_recreate_jiuwenbox_sandbox(
+                base_url, shared_key=shared_key, policy=policy, policy_mode=policy_mode,
+                timeout_seconds=timeout_seconds, preserve_files_upload=preserve_files_upload,
+                extra_stale_sandbox_ids=extra_stale_sandbox_ids, lifecycle_hook=lifecycle_hook, reason=reason,
+            )
+        finally:
+            lock.release()
+
+    @classmethod
+    async def delete_all_sandboxes(cls, **kwargs) -> list[str]:
+        """Gate new acquisitions, drain lazy creation, then delete its results."""
+        with cls._shared_lock:
+            cls._bulk_deletions += 1
+            creation_locks = list(cls._creation_locks.values())
+            recreations = list(cls._inflight_recreations)
+
+        def drain_creations() -> None:
+            for lock in creation_locks:
+                with lock:
+                    pass
+
+        try:
+            # Existing creators publish their ID while holding these locks.
+            # Queued/new creators observe the gate before sending HTTP.
+            await asyncio.gather(*(asyncio.shield(task) for task in recreations), return_exceptions=True)
+            await asyncio.to_thread(drain_creations)
+            return await cls.delete_cached_sandboxes(delete_all=True, **kwargs)
+        finally:
+            try:
+                await cls._invalidate_gateway_cache()
+            finally:
+                with cls._shared_lock:
+                    cls._bulk_deletions -= 1
+
+    @classmethod
+    @asynccontextmanager
+    async def policy_update(cls) -> AsyncIterator[None]:
+        """Block tool-side creation while the host replaces policy and ACLs."""
+        with cls._shared_lock:
+            cls._policy_updates += 1
+            recreations = list(cls._inflight_recreations)
+            locks = list(cls._scope_lifecycle_locks.values())
+        try:
+            await asyncio.gather(*(asyncio.shield(task) for task in recreations), return_exceptions=True)
+            for lock in locks:
+                while not lock.acquire(blocking=False):
+                    await asyncio.sleep(0.01)
+                lock.release()
+            yield
+        finally:
+            with cls._shared_lock:
+                cls._policy_updates -= 1
+
+    @classmethod
+    async def live_scopes(cls) -> set[str]:
+        """Intersect process-owned IDs with remote inventory; keep failed deletes retryable.
+
+        Call inside policy_update so a creator cannot escape the snapshot.
+        An unavailable inventory conservatively retains known scopes, allowing
+        the host to recover a stopped owned service instead of losing its owners.
+        """
+        with cls._shared_lock:
+            cached = dict(cls._shared_sandbox_ids)
+            live = {key for key, _ in cls._pending_deletions}
+        for base_url in {key.split("|", 1)[0] for key in cached}:
+            def inventory(url=base_url) -> set[str]:
+                with _JiuwenBoxClient(base_url=url, timeout_seconds=5.0) as client:
+                    return client.live_sandbox_ids()
+            try:
+                ids = await asyncio.to_thread(inventory)
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.warning("[jiuwenbox] inventory unavailable; retaining known scopes: %s: %s", base_url, exc)
+                ids = set(cached.values())
+            live.update(key for key, sid in cached.items() if key.split("|", 1)[0] == base_url and sid in ids)
+        return live
+
+    @classmethod
+    async def release_scope(cls, base_url: str, isolation_key: str) -> list[str]:
+        """Drain creation and strictly delete the final holder's scope."""
+        shared_key = build_jiuwenbox_shared_scope_key(base_url, isolation_key)
+        with cls._shared_lock:
+            task = cls._scope_releases.get(shared_key)
+            if task is None:
+                task = asyncio.create_task(cls._finish_scope_release(base_url, isolation_key, shared_key))
+                cls._scope_releases[shared_key] = task
+                task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        return await asyncio.shield(task)
+
+    @classmethod
+    async def _finish_scope_release(cls, base_url: str, isolation_key: str, shared_key: str) -> list[str]:
+        try:
+            # Drain already admitted creators. The registered release task
+            # blocks fresh acquisitions without holding this lock over DELETE.
+            lock = await cls.acquire_scope_lifecycle_lock(shared_key)
+            lock.release()
+            deleted = await cls.delete_cached_sandboxes(
+                shared_key=shared_key, reason="session_released", raise_on_error=True,
+            )
+            providers = await SandboxGateway.get_instance().invalidate_sandbox_cache(
+                "jiuwenbox", base_url, isolation_key=isolation_key,
+            )
+            for provider in providers:
+                provider.invalidate_cached_sandbox()
+            cls.clear_shared_sandbox_for_key(shared_key)
+            cls.pop_lifecycle_hook(shared_key)
+            return deleted
+        finally:
+            with cls._shared_lock:
+                cls._scope_releases.pop(shared_key, None)
+
+    @classmethod
     async def delete_cached_sandboxes(
         cls,
         *,
@@ -922,6 +1512,8 @@ class _JiuwenBoxProviderMixin:
         reason: str = "teardown",
         timeout_seconds: float = 30.0,
         raise_on_error: bool = False,
+        base_url: Optional[str] = None,
+        service_stopped: bool = False,
     ) -> list[str]:
         """Delete cached sandboxes. See ``delete_jiuwenbox_sandbox`` for the public contract."""
         with cls._shared_lock:
@@ -931,7 +1523,7 @@ class _JiuwenBoxProviderMixin:
                 candidates[(shared_key, sandbox_id)] = None
             entries = []
             for key, sid in candidates:
-                matches = delete_all or (
+                matches = delete_all or (base_url and key.split("|", 1)[0] == base_url.rstrip("/")) or (
                     shared_key and key == shared_key and (not sandbox_id or sid == sandbox_id)
                 ) or (not shared_key and sandbox_id and sid == sandbox_id)
                 if not matches:
@@ -945,27 +1537,62 @@ class _JiuwenBoxProviderMixin:
                 entries.append((key, sid, hook))
 
         deleted: list[str] = []
+        failures: list[tuple[Exception, Optional[BaseException]]] = []
         for entry_key, entry_id, hook in entries:
             identity = (entry_key, entry_id)
+            if service_stopped:
+                # Other scopes may enqueue teardown while this batch awaits an
+                # earlier entry. Drain this identity, then use the stopped-service
+                # semantics instead of reusing a task that still performs HTTP.
+                while True:
+                    with cls._shared_lock:
+                        task = cls._delete_tasks.get(identity)
+                    if task is None:
+                        break
+                    await asyncio.gather(asyncio.shield(task), return_exceptions=True)
             with cls._shared_lock:
+                if service_stopped:
+                    pending = cls._pending_deletions.get(identity)
+                    if pending is None and cls._shared_sandbox_ids.get(entry_key) != entry_id:
+                        # The joined teardown already completed this identity;
+                        # do not repeat its hooks or remove a newer cached ID.
+                        deleted.append(entry_id)
+                        continue
+                    if pending is not None:
+                        hook = pending[1]
                 task = cls._delete_tasks.get(identity)
                 if task is None:
                     cls._pending_deletions.setdefault(identity, (False, hook))
                     task = asyncio.create_task(cls._finish_cached_delete(
-                        entry_key, entry_id, hook, reason, timeout_seconds,
+                        entry_key, entry_id, hook, reason, timeout_seconds, service_stopped,
                     ))
                     cls._delete_tasks[identity] = task
                     task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
             try:
                 await asyncio.shield(task)
             except _DeleteTransportError as exc:
-                logger.warning("[jiuwenbox] sandbox %s cleanup failed: %s", entry_id, exc)
+                logger.warning(
+                    "[jiuwenbox] cleanup failed shared_key=%s sandbox_id=%s reason=%s: %s",
+                    entry_key, entry_id, reason, exc,
+                )
                 if raise_on_error:
-                    raise RuntimeError(
-                        f"could not delete sandbox {entry_id}: {exc}"
-                    ) from exc.__cause__
+                    failures.append((
+                        RuntimeError(f"could not delete sandbox {entry_id}: {exc}"), exc.__cause__,
+                    ))
+                continue
+            except Exception as exc:
+                # Hooks remain strict, but one failed scope must not prevent
+                # cleanup of the other entries in an explicit bulk operation.
+                failures.append((exc, exc.__cause__))
                 continue
             deleted.append(entry_id)
+        if failures:
+            error, cause = failures[0]
+            if len(failures) > 1:
+                error.add_note(
+                    f"Sandbox cleanup failed for {len(failures)} entries; all matching entries were attempted."
+                )
+            raise error from cause
         return deleted
 
     @classmethod
@@ -976,8 +1603,13 @@ class _JiuwenBoxProviderMixin:
         hook: Optional[Callable[[str, dict], None]],
         reason: str,
         timeout_seconds: float,
+        service_stopped: bool = False,
     ) -> None:
         identity = (shared_key, sandbox_id)
+        logger.info(
+            "[jiuwenbox] cleanup started shared_key=%s sandbox_id=%s reason=%s service_stopped=%s",
+            shared_key, sandbox_id, reason, service_stopped,
+        )
         try:
             with cls._shared_lock:
                 before_called, _ = cls._pending_deletions[identity]
@@ -991,16 +1623,45 @@ class _JiuwenBoxProviderMixin:
                     raise
                 with cls._shared_lock:
                     cls._pending_deletions[identity] = (True, hook)
-            try:
-                with _JiuwenBoxClient(
-                    base_url=shared_key.split("|", 1)[0], timeout_seconds=timeout_seconds,
-                ) as client:
-                    await asyncio.to_thread(client.delete_sandbox, sandbox_id)
-            except Exception as exc:
-                raise _DeleteTransportError(f"{type(exc).__name__}: {exc}") from exc
+            if not service_stopped:
+                # Keep ownership and pending state across all attempts. Concurrent
+                # callers join this task; no replacement can bypass revocation.
+                for attempt in range(1, _SANDBOX_DELETE_MAX_ATTEMPTS + 1):
+                    try:
+                        with _JiuwenBoxClient(
+                            base_url=shared_key.split("|", 1)[0], timeout_seconds=timeout_seconds,
+                        ) as client:
+                            await asyncio.to_thread(client.delete_sandbox, sandbox_id)
+                        break
+                    except Exception as exc:
+                        receipt = _acl_cleanup_receipt(exc)
+                        deferred_id, epoch = _deferred_acl_cleanup(exc, receipt)
+                        if receipt is not None:
+                            with cls._shared_lock:
+                                cls._acl_cleanup_details[identity] = (
+                                    str(exc), epoch if deferred_id == sandbox_id else None, time.monotonic() + 1.0,
+                                )
+                                if deferred_id == sandbox_id and cls._shared_sandbox_ids.get(shared_key) == sandbox_id:
+                                    cls._shared_sandbox_ids.pop(shared_key, None)
+                        retry_denied = receipt is not None and receipt.get("retryable") is False
+                        if attempt == _SANDBOX_DELETE_MAX_ATTEMPTS or deferred_id == sandbox_id or retry_denied:
+                            raise _DeleteTransportError(
+                                f"cleanup failed after {attempt} attempts; replacement creation blocked; "
+                                f"last error: {type(exc).__name__}: {exc}"
+                            ) from exc
+                        logger.warning(
+                            "[jiuwenbox] cleanup shared_key=%s sandbox_id=%s reason=%s "
+                            "attempt=%d/%d failed; retrying in %.1fs: %s: %s",
+                            shared_key, sandbox_id, reason, attempt,
+                            _SANDBOX_DELETE_MAX_ATTEMPTS,
+                            _SANDBOX_DELETE_RETRY_SLEEP_SECONDS, type(exc).__name__, exc,
+                        )
+                        await asyncio.sleep(_SANDBOX_DELETE_RETRY_SLEEP_SECONDS)
             with cls._shared_lock:
                 cls._pending_deletions.pop(identity, None)
-                if cls._shared_sandbox_ids.get(shared_key) == sandbox_id:
+                acl_failure = cls._acl_cleanup_details.pop(identity, None)
+                current = cls._shared_sandbox_ids.get(shared_key)
+                if current == sandbox_id or (current is None and acl_failure is not None):
                     cls._shared_sandbox_ids.pop(shared_key, None)
                     cls._lifecycle_hooks.pop(shared_key, None)
                     cls._creation_failures.pop(shared_key, None)
@@ -1024,7 +1685,7 @@ class _JiuwenBoxProviderMixin:
         """Run op with auto sandbox recreate on sandbox-not-found 404."""
         max_retries = _resolve_recreate_retries()
         last_exc: Optional[httpx.HTTPStatusError] = None
-        stale_sandbox_id = await asyncio.to_thread(self._get_sandbox_id)
+        stale_sandbox_id = await self._acquire_sandbox_id()
         for attempt in range(max_retries + 1):
             if attempt == 0:
                 sandbox_id = stale_sandbox_id
@@ -1038,6 +1699,8 @@ class _JiuwenBoxProviderMixin:
                     sandbox_id = await self._recreate_sandbox_after_loss(
                         stale_sandbox_id=stale_sandbox_id,
                     )
+                except _SandboxLifecyclePendingError:
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     # Recreate failed; retry after sleep.
                     logger.warning(
@@ -1071,6 +1734,7 @@ class _JiuwenBoxProviderMixin:
         )
 
         async with self._get_recreate_lock():
+            self._assert_policy_ready()
             # Double-check launcher.extra_params
             current = self._sandbox_id_from_launcher_extra_params()
             shared_key = self._shared_scope_key()
@@ -1111,7 +1775,7 @@ class _JiuwenBoxProviderMixin:
         when the pipeline failed and local fallback was not used.
         """
         max_retries = _resolve_recreate_retries()
-        stale_sandbox_id = await asyncio.to_thread(self._get_sandbox_id)
+        stale_sandbox_id = await self._acquire_sandbox_id()
         last_error: Optional[str] = None
 
         for attempt in range(max_retries + 1):
@@ -1129,7 +1793,11 @@ class _JiuwenBoxProviderMixin:
                     sandbox_id = await self._recreate_sandbox_after_loss(
                         stale_sandbox_id=stale_sandbox_id,
                     )
+                except (_SandboxLifecyclePendingError, JiuwenBoxAuthenticationError):
+                    raise
                 except Exception as exc:
+                    if _authentication_failure(exc):
+                        raise
                     last_error = str(exc)
                     logger.warning(
                         "[jiuwenbox] sandbox recreate failed (attempt %d/%d): %s",
@@ -1155,6 +1823,8 @@ class _JiuwenBoxProviderMixin:
                 )
                 break
             except httpx.HTTPStatusError as exc:
+                if _authentication_failure(exc):
+                    raise
                 if _is_sandbox_not_found_error(exc):
                     last_error = str(exc)
                     stale_sandbox_id = sandbox_id
@@ -1167,11 +1837,16 @@ class _JiuwenBoxProviderMixin:
                     continue
                 last_error = str(exc)
                 break
+            except JiuwenBoxAuthenticationError:
+                raise
             except Exception as exc:
                 last_error = str(exc)
                 break
 
         if fallback_on_failure:
+            # Policy replacement may have started while the request was in flight.
+            # A captured fallback setting must not bypass the lifecycle barrier.
+            self._assert_policy_ready()
             logger.info(
                 "[jiuwenbox] sandbox pipeline failed (%s), falling back to local exec",
                 last_error,
@@ -1190,9 +1865,51 @@ def clear_jiuwenbox_shared_sandbox(base_url: str) -> list[str]:
     return _JiuwenBoxProviderMixin.clear_shared_sandbox(base_url)
 
 
-def build_jiuwenbox_shared_scope_key(base_url: str, isolation_key: str) -> str:
-    """Build the provider shared-cache key for a base_url + isolation_key pair."""
-    return f"{base_url.rstrip('/')}|{isolation_key}"
+def build_jiuwenbox_shared_scope_key(base_url: str, isolation_key: Optional[str] = None) -> str:
+    """Build the provider key; omit the suffix for a provider without isolation."""
+    base_key = base_url.rstrip("/")
+    return f"{base_key}|{isolation_key}" if isinstance(isolation_key, str) and isolation_key else base_key
+
+
+def jiuwenbox_policy_update() -> AbstractAsyncContextManager[None]:
+    """Host policy-update barrier; ordinary tool acquisitions fail closed until exit."""
+    return _JiuwenBoxProviderMixin.policy_update()
+
+
+async def get_live_jiuwenbox_scopes() -> set[str]:
+    """Return owned live/retry scopes, inside ``jiuwenbox_policy_update``."""
+    return await _JiuwenBoxProviderMixin.live_scopes()
+
+
+async def release_jiuwenbox_scope(base_url: str, isolation_key: str) -> list[str]:
+    """Bound the caller's wait while the scope release completes in the background."""
+    if not base_url or not isolation_key:
+        raise ValueError("base_url and isolation_key are required for scope release")
+
+    deadline = asyncio.timeout(_SCOPE_RELEASE_TIMEOUT_SECONDS)
+    try:
+        async with deadline:
+            return await _JiuwenBoxProviderMixin.release_scope(base_url, isolation_key)
+    except TimeoutError as exc:
+        if not deadline.expired():
+            raise
+        raise TimeoutError(
+            f"JiuwenBox scope {isolation_key} release timed out after {_SCOPE_RELEASE_TIMEOUT_SECONDS:g}s"
+        ) from exc
+
+
+async def retire_jiuwenbox_service(base_url: str) -> list[str]:
+    """Converge local state after the host confirms its owned service has exited.
+
+    The host must also finish child-process teardown before calling this function,
+    and must await it before starting replacement sandboxes. Connection failures
+    or a changed URL alone are not evidence of service exit. No DELETE is sent to
+    the retired endpoint; captured delete hooks still run with their usual strict
+    semantics. Other service URLs are untouched.
+
+    Call on the event loop that owns the provider's in-flight deletion tasks.
+    """
+    return await _JiuwenBoxProviderMixin.retire_service(base_url)
 
 
 def _iter_host_files_for_upload(
@@ -1360,34 +2077,39 @@ async def force_recreate_jiuwenbox_sandbox(
 
     Args:
         base_url: jiuwenbox service base URL.
-        shared_key: Scoped cache key (base_url|isolation). When set, only that
-            entry is cleared; other agents' sandboxes are untouched.
+        shared_key: Required explicit provider cache key (base_url|isolation,
+            or base_url for a provider without isolation). None/empty keys are
+            rejected before any deletion or creation; only this entry is rebuilt.
         policy / policy_mode: Security policy for the new sandbox.
         timeout_seconds: HTTP client timeout.
         preserve_files_upload: Files/dirs to re-upload in copy mode.
-        extra_stale_sandbox_ids: Additional stale IDs to delete after create.
+        extra_stale_sandbox_ids: Additional stale IDs to delete before replacement creation.
         lifecycle_hook: Strict lifecycle hook for before/after_recreate events.
         reason: Recreate reason in hook context ("sandbox_lost" or "policy_changed").
 
     Returns:
         New sandbox_id to write back to launcher_config.extra_params["sandbox_id"].
     """
+    return await _JiuwenBoxProviderMixin.recreate_sandbox(
+        base_url, shared_key=shared_key, policy=policy, policy_mode=policy_mode,
+        timeout_seconds=timeout_seconds, preserve_files_upload=preserve_files_upload,
+        extra_stale_sandbox_ids=extra_stale_sandbox_ids, lifecycle_hook=lifecycle_hook, reason=reason,
+    )
+
+
+async def _force_recreate_jiuwenbox_sandbox(
+    base_url: str, *, shared_key: str, policy: dict | None, policy_mode: str | None,
+    timeout_seconds: float, preserve_files_upload: Any, extra_stale_sandbox_ids: Sequence[str] | None,
+    lifecycle_hook: Optional[Callable[[str, dict], None]], reason: str,
+) -> str:
     create_options: dict[str, Any] = {}
     if policy is not None:
         create_options["policy"] = policy
     if policy_mode is not None:
         create_options["policy_mode"] = policy_mode
 
-    if shared_key is None:
-        if _JiuwenBoxProviderMixin.deletion_pending_for_base_url(base_url):
-            raise RuntimeError("jiuwenbox sandbox deletion is pending; retry deletion before recreation")
-        # Legacy single-tenant path: clear every cached sandbox under base_url.
-        stale_sandbox_ids = clear_jiuwenbox_shared_sandbox(base_url)
-        shared_key = base_url.rstrip("/")
-    else:
-        _JiuwenBoxProviderMixin.ensure_not_deleting(shared_key)
-        stale_id = _JiuwenBoxProviderMixin.clear_shared_sandbox_for_key(shared_key)
-        stale_sandbox_ids = [stale_id] if stale_id else []
+    _JiuwenBoxProviderMixin.ensure_not_deleting(shared_key)
+    stale_sandbox_ids = _JiuwenBoxProviderMixin.cached_sandbox_ids(base_url, shared_key)
 
     if extra_stale_sandbox_ids:
         seen = set(stale_sandbox_ids)
@@ -1403,10 +2125,28 @@ async def force_recreate_jiuwenbox_sandbox(
             {"reason": reason, "old_sandbox_id": old_id},
         )
 
+    # Windows instances share account ACLs. Complete old revocation before any
+    # replacement grant; create-before-delete can revoke the replacement's ACLs.
+    # Failed deletions stay pending and prevent a replacement from being created.
+    deleted = await _JiuwenBoxProviderMixin.delete_cached_sandboxes(
+        shared_key=shared_key,
+        timeout_seconds=timeout_seconds, reason=reason, raise_on_error=True,
+    )
+    for old_id in stale_sandbox_ids:
+        if old_id not in deleted:
+            await delete_jiuwenbox_sandbox(
+                sandbox_id=old_id, shared_key=shared_key,
+                timeout_seconds=timeout_seconds, reason=reason, raise_on_error=True,
+            )
     with _JiuwenBoxClient(base_url=base_url, timeout_seconds=timeout_seconds) as client:
-        sandbox_id = await asyncio.to_thread(
-            client.create_sandbox, policy=policy, policy_mode=policy_mode,
-        )
+        try:
+            sandbox_id = await asyncio.to_thread(
+                client.create_sandbox, policy=policy, policy_mode=policy_mode,
+            )
+        except Exception as error:
+            if _JiuwenBoxProviderMixin.remember_deferred_create_failure(shared_key, lifecycle_hook, error):
+                raise _SandboxLifecyclePendingError(str(error)) from error
+            raise
         if preserve_files_upload:
             await _upload_preserve_files(client, sandbox_id, preserve_files_upload)
 
@@ -1418,23 +2158,6 @@ async def force_recreate_jiuwenbox_sandbox(
                 "after_recreate",
                 {"reason": reason, "sandbox_id": sandbox_id, "old_sandbox_id": old_id},
             )
-
-        # Create before delete so a failed create leaves the stale sandbox in place.
-        for old_id in stale_sandbox_ids:
-            if old_id == sandbox_id:
-                # Skip delete if stale id equals the new sandbox id.
-                continue
-            try:
-                await asyncio.to_thread(client.delete_sandbox, old_id)
-                logger.info(
-                    "[jiuwenbox] force_recreate_jiuwenbox_sandbox: "
-                    "deleted stale sandbox %s", old_id,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "[jiuwenbox] force_recreate_jiuwenbox_sandbox: "
-                    "stale sandbox %s cleanup failed: %s", old_id, exc,
-                )
 
     logger.info(
         "[jiuwenbox] force_recreate_jiuwenbox_sandbox: new sandbox_id=%s for %s",
@@ -1462,18 +2185,22 @@ async def delete_jiuwenbox_sandbox(
     Args:
         sandbox_id: Explicit remote id to delete; otherwise resolve from the cache.
         shared_key: Scoped cache key (``base_url|isolation_key``).
-        delete_all: When True, delete every cached sandbox in this process.
+        delete_all: Drain in-flight creations and delete all cached/pending
+            sandboxes in this process, invalidating their Gateway caches.
         reason: Passed to delete hook context; default "teardown".
         timeout_seconds: HTTP client timeout.
-        raise_on_error: Propagate remote deletion failures for explicit restart.
+        raise_on_error: Attempt all matching entries, then propagate the first
+            remote deletion failure for explicit restart. Hook failures remain
+            strict regardless of this flag and are also raised after traversal.
 
     Returns:
         sandbox_ids successfully deleted, in order.
     """
-    return await _JiuwenBoxProviderMixin.delete_cached_sandboxes(
+    delete = (_JiuwenBoxProviderMixin.delete_all_sandboxes if delete_all
+              else _JiuwenBoxProviderMixin.delete_cached_sandboxes)
+    return await delete(
         sandbox_id=sandbox_id,
         shared_key=shared_key,
-        delete_all=delete_all,
         reason=reason,
         timeout_seconds=timeout_seconds,
         raise_on_error=raise_on_error,
@@ -1574,23 +2301,9 @@ def _command_matches_exclude(command: str, patterns: list[str] | None) -> bool:
 
 _FALLBACK_POLICIES = {"never", "inline_only", "always"}
 
-_FALLBACK_AUDIT_HOOK: Callable[..., Any] | None = None
-
-
-def set_fallback_audit_hook(hook: Callable[..., Any] | None) -> None:
-    """注册沙箱兜底审计回调（由宿主应用接入；best-effort，异常仅告警）。"""
-    global _FALLBACK_AUDIT_HOOK
-    _FALLBACK_AUDIT_HOOK = hook
-
 
 def _emit_fallback_audit(**fields: Any) -> None:
-    hook = _FALLBACK_AUDIT_HOOK
-    if hook is None:
-        return
-    try:
-        hook(**fields)
-    except Exception:  # noqa: BLE001
-        logger.warning("[jiuwenbox] fallback audit hook failed", exc_info=True)
+    emit_fallback_audit(**fields)
 
 
 def _read_fallback_policy(extra: Any) -> str:

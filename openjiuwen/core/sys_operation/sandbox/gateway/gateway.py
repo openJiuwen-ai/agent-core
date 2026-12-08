@@ -3,7 +3,7 @@
 import time
 from typing import Any, AsyncIterator, Dict, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from openjiuwen.core.sys_operation.sandbox.gateway.sandbox_store import (
     InMemorySandboxStore,
@@ -114,6 +114,12 @@ class SandboxGateway:
             raise AttributeError(f"Method '{request.method}' not found on provider")
         return handler(**request.params)
 
+    async def get_or_create_provider(
+            self, config: SandboxGatewayConfig, isolation_key: Optional[str], op_type: str,
+    ) -> Any:
+        """Resolve a provider for host readiness checks without dispatching an operation."""
+        return await self._get_or_create_provider(config=config, isolation_key=isolation_key, op_type=op_type)
+
     async def _get_or_create_provider(
             self,
             config: SandboxGatewayConfig,
@@ -140,6 +146,37 @@ class SandboxGateway:
         keys_to_remove = [k for k in self._provider_cache if k.startswith(f"{isolation_key}:")]
         for k in keys_to_remove:
             del self._provider_cache[k]
+
+    async def invalidate_sandbox_cache(
+        self, sandbox_type: str, base_url: Optional[str] = None, *, isolation_key: Optional[str] = None,
+    ) -> list[Any]:
+        """Forget matching endpoints/providers without sending remote lifecycle requests.
+
+        Return evicted providers so the lifecycle owner can invalidate their
+        derived state too. Other sandbox types, service URLs and (when supplied)
+        isolation keys are untouched.
+        """
+        base_url = base_url.rstrip("/") if base_url is not None else None
+        for key, record in self._store.items():
+            if isolation_key is not None and key != isolation_key:
+                continue
+            if record.sandbox_type != sandbox_type:
+                continue
+            if base_url is not None and record.base_url.rstrip("/") != base_url:
+                continue
+            await self._store.hdel(key)
+        removed = []
+        for key, provider in list(self._provider_cache.items()):
+            launcher = getattr(getattr(provider, "config", None), "launcher_config", None)
+            endpoint = getattr(provider, "endpoint", None)
+            if isolation_key is not None and key.rsplit(":", 1)[0] != isolation_key:
+                continue
+            if getattr(launcher, "sandbox_type", None) != sandbox_type:
+                continue
+            if base_url is not None and str(getattr(endpoint, "base_url", "")).rstrip("/") != base_url:
+                continue
+            removed.append(self._provider_cache.pop(key))
+        return removed
 
     # ── Legacy endpoint-only API (kept for backward compatibility) ──
 

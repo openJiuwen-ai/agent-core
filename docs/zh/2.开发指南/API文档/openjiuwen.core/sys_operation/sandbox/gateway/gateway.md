@@ -97,6 +97,14 @@ async handle_stream_request(
 
 **AsyncIterator**，流式调用结果。
 
+### async get_or_create_provider
+
+```python
+async get_or_create_provider(config: SandboxGatewayConfig, isolation_key: Optional[str], op_type: str) -> Any
+```
+
+获取缓存的 provider，或解析端点后创建 provider，供客户端执行发送前准备检查；不调用工具操作。
+
 ### async get_sandbox
 
 ```python
@@ -132,6 +140,14 @@ async release_sandbox(isolation_key: str, on_stop: str = "delete") -> GatewayRes
 **返回**：
 
 **[GatewayResponse](#class-gatewayresponse)**，操作结果。
+
+### async invalidate_sandbox_cache
+
+```python
+async invalidate_sandbox_cache(sandbox_type: str, base_url: str | None = None) -> list[Any]
+```
+
+释放指定沙箱类型的 endpoint / provider 缓存；可通过 `base_url` 限定精确匹配的服务 URL（忽略末尾斜杠）。不发送远端删除或暂停请求，保留其他沙箱类型和 URL。返回被移除的 provider，供生命周期管理方清理派生状态。此接口仅释放缓存，不能替代严格远端清理。
 
 ### async pause_sandbox
 
