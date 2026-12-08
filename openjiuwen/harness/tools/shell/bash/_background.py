@@ -30,4 +30,20 @@ def is_pure_sleep_command(command: str) -> bool:
     return _SLEEP_RE.fullmatch(cmd) is not None
 
 
-__all__ = ["is_pure_sleep_command"]
+_PS_SLEEP_RE = re.compile(
+    r"^(?:start-)?sleep(?:\s+-seconds\s+|\s+)(\d+(?:\.\d+)?)$",
+    re.IGNORECASE,
+)
+
+
+def is_pure_sleep_command_powershell(command: str) -> bool:
+    """Return True only for a PowerShell command whose sole effect is waiting."""
+    cmd = (command or "").strip()
+    if not cmd or "\n" in cmd or "\r" in cmd:
+        return False
+    if cmd.endswith(";"):
+        cmd = cmd[:-1].rstrip()
+    return _PS_SLEEP_RE.fullmatch(cmd) is not None
+
+
+__all__ = ["is_pure_sleep_command", "is_pure_sleep_command_powershell"]
