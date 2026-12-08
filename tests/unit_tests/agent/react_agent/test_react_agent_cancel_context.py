@@ -13,7 +13,12 @@ from openjiuwen.core.runner import Runner
 from openjiuwen.core.runner.callback.errors import AbortError
 from openjiuwen.core.session.agent import create_agent_session
 from openjiuwen.core.session.interaction.base import AgentInterrupt
-from openjiuwen.core.single_agent.agents.react_agent import ReActAgent, ReActAgentConfig
+from openjiuwen.core.single_agent.agents.react_agent import (
+    _filter_synthetic_abort_messages,
+    ReActAgent,
+    ReActAgentConfig,
+    SYNTHETIC_ABORT_MESSAGE_METADATA_KEY,
+)
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 
 from tests.unit_tests.fixtures.mock_llm import MockLLMModel, create_text_response
@@ -435,3 +440,84 @@ async def test_shielded_context_save_continues_after_repeated_cancel():
 
     allow_save_to_finish.set()
     await asyncio.wait_for(save_finished.wait(), timeout=1)
+
+
+# ── synthetic abort marker must never re-enter a prompt ──
+
+
+def test_sanitize_tags_appended_marker_with_synthetic_metadata():
+    messages = [UserMessage(content="帮我查询热搜前50")]
+    kept = ReActAgent._sanitize_cancelled_turn_messages(messages)
+
+    assert len(kept) == 2
+    assert isinstance(kept[1], AssistantMessage)
+    assert kept[1].metadata.get(SYNTHETIC_ABORT_MESSAGE_METADATA_KEY) is True
+
+
+def test_filter_synthetic_abort_messages_drops_tagged_and_legacy():
+    tagged = AssistantMessage(
+        content="[Request failed with unexpected error]",
+        metadata={SYNTHETIC_ABORT_MESSAGE_METADATA_KEY: True},
+    )
+    legacy = AssistantMessage(content="[Request cancelled by user]")
+    legacy_whitespace = AssistantMessage(content="  [Request failed with unexpected error]  ")
+    real = AssistantMessage(content='错误是 "[Request failed with unexpected error]"（转述）')
+    with_tools = AssistantMessage(
+        content="[Request failed with unexpected error]",
+        tool_calls=[_tool_call("tc1")],
+    )
+    user = UserMessage(content="继续")
+
+    messages = [user, tagged, legacy, legacy_whitespace, real, with_tools]
+    filtered = _filter_synthetic_abort_messages(messages)
+
+    # 命中 → 新列表；仅剩用户消息、转述正文、带 tool_calls 的真实轮次
+    assert filtered is not messages
+    assert filtered == [user, real, with_tools]
+
+    # 未命中 → 原对象原样返回（热路径零开销）
+    untouched = [user, real]
+    assert _filter_synthetic_abort_messages(untouched) is untouched
+
+    assert _filter_synthetic_abort_messages([]) == []
+
+
+@pytest.mark.asyncio
+async def test_next_turn_prompt_excludes_synthetic_abort_marker():
+    """A failed turn's abort placeholder must never re-enter the next prompt.
+
+    Otherwise the model can echo it and the echo is persisted as a fake success.
+    """
+    await Runner.start()
+    try:
+        card = AgentCard(name="marker_filter_agent", description="marker filter")
+        agent = ReActAgent(card=card)
+        agent.configure(ReActAgentConfig().configure_model("gpt-4").configure_max_iterations(3))
+        session = create_agent_session(session_id="marker_filter_session", card=card)
+        await session.pre_run(inputs={"query": "查一下热搜"})
+        llm = MockLLMModel()
+
+        with patch.object(llm, "invoke", AsyncMock(side_effect=RuntimeError("insufficient_quota"))):
+            with patch.object(agent, "_get_llm", return_value=llm):
+                with pytest.raises(RuntimeError, match="insufficient_quota"):
+                    await agent.invoke({"query": "查一下热搜"}, session=session)
+
+        # 失败轮收尾确实持久化了 abort 占位符（复现污染源头）
+        saved = session.get_state("context")
+        assert "unexpected error" in str(saved)
+
+        # 恢复轮走真实 MockLLMModel.invoke（记录 call_history）
+        llm.set_responses([create_text_response("已恢复")])
+        with patch.object(agent, "_get_llm", return_value=llm):
+            result = await agent.invoke({"query": "继续"}, session=session)
+        assert result["result_type"] == "answer"
+
+        last_call_messages = llm.call_history[-1]
+        assert last_call_messages, "model must be called for the recovery turn"
+        for message in last_call_messages:
+            content = getattr(message, "content", "")
+            assert "[Request failed with unexpected error]" not in str(content)
+            metadata = getattr(message, "metadata", None) or {}
+            assert not metadata.get(SYNTHETIC_ABORT_MESSAGE_METADATA_KEY)
+    finally:
+        await Runner.stop()

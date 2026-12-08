@@ -256,6 +256,54 @@ EMPTY_RESPONSE_MAX_RETRIES = 1
 # those to bound worst-case cost.
 TRUNCATION_MAX_PERSISTS = 2
 
+# When a model stream aborts, the turn-closing sanitize path appends one of
+# these placeholders as an AssistantMessage so the session stays
+# "assistant-terminated". They are tagged on creation (legacy untagged ones are
+# matched by exact content) and filtered from every prompt, so the model can
+# never read and echo them back into an answer.
+SYNTHETIC_ABORT_MESSAGE_METADATA_KEY = "openjiuwen_synthetic_abort_message"
+SYNTHETIC_ABORT_MARKERS: tuple[str, ...] = (
+    "[Request failed with unexpected error]",
+    "[Request cancelled by user]",
+    "[Request interrupted by an unexpected error]",
+)
+_SYNTHETIC_ABORT_MARKER_CONTENTS = frozenset(
+    marker.strip() for marker in SYNTHETIC_ABORT_MARKERS
+)
+
+
+def _is_synthetic_abort_message(message: Any) -> bool:
+    """Whether a message is the synthesized abort placeholder.
+
+    Matches the metadata tag applied at creation plus legacy untagged messages
+    (exact whole-content match). Replies that merely mention a marker inside
+    longer content, and messages carrying tool_calls, never match.
+    """
+    if not isinstance(message, AssistantMessage):
+        return False
+    if message.tool_calls:
+        return False
+    metadata = getattr(message, "metadata", None) or {}
+    if metadata.get(SYNTHETIC_ABORT_MESSAGE_METADATA_KEY):
+        return True
+    content = getattr(message, "content", None)
+    return isinstance(content, str) and content.strip() in _SYNTHETIC_ABORT_MARKER_CONTENTS
+
+
+def _filter_synthetic_abort_messages(messages: Any) -> Any:
+    """Drop synthesized abort placeholder messages from a prompt message list.
+
+    Returns the original list object untouched when nothing matches (zero
+    overhead on the hot path). Dropping a trailing assistant message can leave
+    consecutive user messages, which is already a tolerated deployment shape.
+    """
+    if not messages:
+        return messages
+    filtered = [msg for msg in messages if not _is_synthetic_abort_message(msg)]
+    if len(filtered) == len(messages):
+        return messages
+    return filtered
+
 
 def _truncation_gives_up(persist_count: int, finish_reason_detail: object) -> bool:
     """Whether to stop persist-continuations for a truncated turn.
@@ -1717,6 +1765,9 @@ class ReActAgent(BaseAgent):
         # what was actually sent. (LLM call uses them too, but could
         # equally pass context_window.get_*() directly.)
         ctx.inputs.messages = context_window.get_messages()
+        # Single prompt chokepoint: drop tagged and legacy exact-match
+        # placeholders before every model call.
+        ctx.inputs.messages = _filter_synthetic_abort_messages(ctx.inputs.messages)
         ctx.inputs.tools = context_window.get_tools()
         ctx.inputs.messages = self._apply_image_input_policy(ctx.inputs.messages)
         self._last_model_tools = list(ctx.inputs.tools or [])
@@ -4117,7 +4168,12 @@ class ReActAgent(BaseAgent):
 
         if kept and isinstance(kept[-1], UserMessage):
             kept.append(
-                AssistantMessage(content=marker)
+                AssistantMessage(
+                    content=marker,
+                    # Tag it so prompt assembly excludes it; the model must
+                    # never see this string.
+                    metadata={SYNTHETIC_ABORT_MESSAGE_METADATA_KEY: True},
+                )
             )
         return kept
 
