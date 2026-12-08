@@ -152,6 +152,102 @@ async def test_finished_member_is_not_restarted_by_other_members_tools(browser_f
     assert registrations.count("ownership-A") == removals.count("ownership-A") == 3
 
 
+@pytest.mark.asyncio
+async def test_reused_agent_hands_tools_to_next_task_after_cleanup(browser_factory, monkeypatch):
+    create, registrations, removals = browser_factory
+    agent, runtime = create("shared")
+    waiting, admitted, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    draining, drained = asyncio.Event(), asyncio.Event()
+    release_binding = runtime._service.release_task_binding
+
+    async def slow_release():
+        draining.set()
+        await drained.wait()
+        return await release_binding()
+
+    async def next_task():
+        waiting.set()
+        try:
+            await prepare_subagent_task_resources(agent)
+            admitted.set()
+            await finish.wait()
+            assert await dispatch(agent, "browser_probe_cards") == "ownership-shared"
+            assert await dispatch(agent, "browser_batch_interact") == "ownership-shared"
+        finally:
+            await cleanup_subagent_task_resources(agent)
+
+    monkeypatch.setattr(runtime._service, "release_task_binding", slow_release)
+    await prepare_subagent_task_resources(agent)
+    assert await dispatch(agent, "browser_probe_cards") == "ownership-shared"
+    waiter = asyncio.create_task(next_task())
+    try:
+        await asyncio.wait_for(waiting.wait(), 3)
+        assert not admitted.is_set()
+        # SubagentInstance finalizes in a separate task with the invocation's context.
+        finalizer = asyncio.create_task(cleanup_subagent_task_resources(agent))
+        try:
+            await asyncio.wait_for(draining.wait(), 3)
+            assert not admitted.is_set()
+        finally:
+            drained.set()
+            await finalizer
+        await asyncio.wait_for(admitted.wait(), 3)
+        # An old cleanup cannot release the new turn, even on the same agent.
+        await cleanup_subagent_task_resources(agent)
+        finish.set()
+        await asyncio.wait_for(waiter, 3)
+    finally:
+        drained.set()
+        finish.set()
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+        await cleanup_subagent_task_resources(agent)
+    assert registrations == removals == ["ownership-shared", "ownership-shared"]
+    assert runtime._service._heartbeat_task is None
+    assert Runner.resource_mgr.get_tool(agent.ability_manager.get("browser_probe_cards").id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reuse_instance", [True, False])
+async def test_cancelled_waiter_does_not_release_active_browser_resources(browser_factory, monkeypatch, reuse_instance):
+    create, registrations, removals = browser_factory
+    agent, runtime = create("shared")
+    queued = agent if reuse_instance else create("shared")[0]
+    waiting = asyncio.Event()
+    close_policy = AsyncMock(wraps=runtime.decision_policy.release_task_resources)
+    monkeypatch.setattr(runtime.decision_policy, "release_task_resources", close_policy)
+
+    async def wait_for_turn():
+        waiting.set()
+        try:
+            await prepare_subagent_task_resources(queued)
+            pytest.fail("a queued browser task entered the active turn")
+        finally:
+            await cleanup_subagent_task_resources(queued)
+
+    await prepare_subagent_task_resources(agent)
+    try:
+        assert await dispatch(agent, "browser_probe_cards") == "ownership-shared"
+        heartbeat = runtime._service._heartbeat_task
+        waiter = asyncio.create_task(wait_for_turn())
+        await asyncio.wait_for(waiting.wait(), 3)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        close_policy.assert_not_awaited()
+        assert heartbeat is not None and runtime._service._heartbeat_task is heartbeat
+        assert not removals
+        if not reuse_instance:
+            assert Runner.resource_mgr.get_tool(queued.ability_manager.get("browser_probe_cards").id) is None
+        assert await dispatch(agent, "browser_batch_interact") == "ownership-shared"
+    finally:
+        await cleanup_subagent_task_resources(agent)
+    close_policy.assert_awaited_once_with()
+    assert registrations == removals == ["ownership-shared"]
+    assert runtime._service._heartbeat_task is None
+    assert Runner.resource_mgr.get_tool(agent.ability_manager.get("browser_probe_cards").id) is None
+
+
 def test_explicit_tool_owner_is_preserved(browser_factory):
     create, _registrations, _removals = browser_factory
     agent, _runtime = create("explicit", tool_owner_id="host-owned-browser")
