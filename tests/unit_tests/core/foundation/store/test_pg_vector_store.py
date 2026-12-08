@@ -116,7 +116,11 @@ async def test_pg_vector_store_crud_and_filtered_search() -> None:
     engine = _FakeAsyncEngine(
         rows=[("doc-1", "personal", "alice", "weekly running habit", {"memory_type": "habit"}, 0.94)]
     )
-    store = PGVectorStore(engine=engine, schema_name="private", vector_type="extensions.vector")  # type: ignore[arg-type]
+    store = PGVectorStore(
+        engine=engine,  # type: ignore[arg-type]
+        schema_name="private",
+        vector_type="extensions.vector",
+    )
     assert isinstance(store, BaseVectorStore)
 
     schema = CollectionSchema()

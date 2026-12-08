@@ -37,6 +37,10 @@ _METRIC_OPS: dict[str, tuple[str, str]] = {
 }
 
 
+def _is_valid_positive_dim(dim: Any) -> bool:
+    return not isinstance(dim, bool) and isinstance(dim, int) and dim > 0
+
+
 def _validate_identifier(name: str, label: str) -> str:
     if not isinstance(name, str) or not _SAFE_IDENT_RE.fullmatch(name):
         raise build_error(
@@ -159,7 +163,7 @@ class PGVectorStore(BaseVectorStore):
 
     async def ensure_tables(self, *, dim: Optional[int] = None) -> None:
         """Create metadata & vector tables (and ANN index when `dim` is given) idempotently."""
-        if dim is not None and (isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0):
+        if dim is not None and not _is_valid_positive_dim(dim):
             raise build_error(
                 StatusCode.STORE_VECTOR_SCHEMA_INVALID,
                 error_msg=f"Vector dimension must be a positive integer, got {dim!r}",
@@ -303,10 +307,15 @@ class PGVectorStore(BaseVectorStore):
                 await conn.execute(
                     text(
                         f"""
-                        INSERT INTO {self.fq_vectors}
-                          (collection_name, doc_id, scope_id, user_id, content, embedding, metadata, updated_at)
-                        VALUES
-                          (:col, :doc_id, :scope_id, :user_id, :content, cast(:vec as {self._vector_type}), cast(:meta as jsonb), now())
+                        INSERT INTO {self.fq_vectors} (
+                          collection_name, doc_id, scope_id, user_id,
+                          content, embedding, metadata, updated_at
+                        )
+                        VALUES (
+                          :col, :doc_id, :scope_id, :user_id,
+                          :content, cast(:vec as {self._vector_type}),
+                          cast(:meta as jsonb), now()
+                        )
                         ON CONFLICT (collection_name, doc_id) DO UPDATE SET
                           scope_id = excluded.scope_id,
                           user_id = excluded.user_id,
