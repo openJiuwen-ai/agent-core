@@ -266,6 +266,33 @@ def _normalize_windows_paths_for_bash(command: str) -> str:
     return _UNQUOTED_WINDOWS_PATH_PATTERN.sub(replace_path, normalized)
 
 
+async def _reap_despite_cancellation(process: asyncio.subprocess.Process) -> None:
+    """Wait for *process* to exit without letting cancellation abandon the reap.
+
+    A cancelled task raises CancelledError at every await until the cancellation
+    is handled, so a plain ``await process.wait()`` in a cleanup path can be cut
+    short by a second cancel. Shield the wait and keep retrying until it finishes
+    or the 5s reap budget elapses; the caller re-raises the original error afterwards.
+    """
+    reap = asyncio.ensure_future(process.wait())
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5.0
+    while not reap.done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        try:
+            await asyncio.wait_for(asyncio.shield(reap), timeout=remaining)
+        except asyncio.CancelledError:
+            continue
+        except Exception:  # noqa: BLE001 - cleanup must not mask the original spawn error
+            break
+    if not reap.done():
+        reap.cancel()
+    elif not reap.cancelled():
+        reap.exception()  # Retrieve a failed wait so it is not reported as unhandled.
+
+
 @operation(name="shell", mode=OperationMode.LOCAL, description="local shell operation")
 class ShellOperation(BaseShellOperation):
     """Shell operation"""
@@ -487,7 +514,10 @@ class ShellOperation(BaseShellOperation):
                 # Job alone cannot stop it after an assignment failure.
                 if process is not None:
                     terminate_shell_process(process)
-                    await asyncio.wait_for(process.wait(), timeout=5)
+                    # Reap even under repeated cancellation, so a child spawned
+                    # before ownership (e.g. during the uvloop group handoff)
+                    # is fully cleaned up before the error propagates.
+                    await _reap_despite_cancellation(process)
             raise
         finally:
             finish_shell_spawn(ticket)
