@@ -20,7 +20,7 @@ from openjiuwen.harness.persistent_agent.schema.execution import ExecutionContex
 from openjiuwen.harness.persistent_agent.schema.spec import PersistentAgentSpec
 from openjiuwen.harness.persistent_agent.tools.effect_policy import is_read_only_tool_name
 from openjiuwen.harness.persistent_agent.workspace.access import WorkspaceReadScope
-from openjiuwen.harness.security.permission_engine.fileguard.file_tool_specs import (
+from agent_shield.tool_permission.fileguard.file_tool_specs import (
     FileToolSpec,
     lookup_file_tool_specs,
 )

@@ -29,11 +29,11 @@ from openjiuwen.agent_teams.rails.confirm_payload import (
 )
 from openjiuwen.agent_teams.tools.message_manager import TeamMessageManager
 from openjiuwen.core.common.logging import team_logger
-from openjiuwen.harness.security.permission_engine.host import (
+from openjiuwen.harness.security.host import (
     PermissionConfirmationRequest,
     PermissionConfirmationResult,
 )
-from openjiuwen.harness.security.permission_engine.models import (
+from openjiuwen.harness.security.models import (
     PermissionConfirmResponse,
 )
 from openjiuwen.harness.rails.interrupt.confirm_rail import ConfirmPayload
@@ -121,6 +121,9 @@ class TeamPermissionRail(PermissionInterruptRail):
         self,
         normalized_name: str,
         tool_args: dict,
+        ask_accesses: list[tuple[str, str]] | None = None,
+        *,
+        session_id: str | None = None,
     ) -> bool:
         """Leader approvals are session-scoped; never persist to disk."""
         return False

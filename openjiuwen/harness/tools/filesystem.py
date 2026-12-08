@@ -30,7 +30,7 @@ from openjiuwen.core.sys_operation import SysOperation, OperationMode
 from openjiuwen.core.sys_operation.cwd import get_agent_history_root, get_cwd
 from openjiuwen.harness.prompts.tools import ToolCardBuildOptions, build_tool_card
 from openjiuwen.harness.tools.base_tool import ToolOutput
-from openjiuwen.harness.tools.rg_binary import resolve_rg_binary
+from openjiuwen.harness.tools.rg_binary import resolve_rg_binary, resolve_rg_binary_candidates
 
 
 _FILE_EDIT_LOCKS: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
@@ -2518,6 +2518,7 @@ class GrepTool(Tool):
     DEFAULT_HEAD_LIMIT: int = 250
     MAX_COLUMNS: int = 500
     VCS_DIRECTORIES_TO_EXCLUDE: Tuple[str, ...] = (".git", ".svn", ".hg", ".bzr", ".jj", ".sl")
+    _POWERSHELL_RG_NO_MATCH = 3
 
     def __init__(self, operation: SysOperation, language: str = "cn", agent_id: Optional[str] = None):
         super().__init__(
@@ -2532,11 +2533,14 @@ class GrepTool(Tool):
         self.operation = operation
 
     @staticmethod
-    def _shell_quote(value: Any) -> str:
-        text = str(value)
+    def _powershell_quote(value: Any) -> str:
+        return "'" + str(value).replace("'", "''") + "'"
+
+    @classmethod
+    def _shell_quote(cls, value: Any) -> str:
         if os.name == "nt":
-            return "'" + text.replace("'", "''") + "'"
-        return shlex.quote(text)
+            return cls._powershell_quote(value)
+        return shlex.quote(str(value))
 
     @staticmethod
     def _as_bool(value: Any, default: bool = False) -> bool:
@@ -2673,11 +2677,17 @@ class GrepTool(Tool):
             case_insensitive: bool,
             file_type: Optional[str],
             multiline: bool,
-            rg_path: str = "rg",
+            rg_path: str | None = "rg",
+            null_path_separator: bool = False,
     ) -> str:
+        quote = self._powershell_quote if rg_path is None else self._shell_quote
+        executable = "& $rgExecutable" if rg_path is None else quote(rg_path)
+        if rg_path is not None and os.name == "nt":
+            executable = f"& {executable}"
         parts: List[str] = [
-            self._shell_quote(rg_path),
+            executable,
             "--hidden",
+            "--with-filename",
             "--color=never",
             "--max-columns",
             str(self.MAX_COLUMNS),
@@ -2687,12 +2697,14 @@ class GrepTool(Tool):
             parts.extend(["-U", "--multiline-dotall"])
         if case_insensitive:
             parts.append("-i")
+        if null_path_separator:
+            parts.append("--null")
 
         if output_mode == "files_with_matches":
             parts.append("-l")
         elif output_mode == "count":
             parts.append("-c")
-        elif show_line_numbers:
+        elif show_line_numbers or null_path_separator:
             parts.append("-n")
 
         if output_mode == "content":
@@ -2707,20 +2719,20 @@ class GrepTool(Tool):
                     parts.extend(["-A", str(context_after)])
 
         for directory in self.VCS_DIRECTORIES_TO_EXCLUDE:
-            parts.extend(["--glob", self._shell_quote(f"!{directory}")])
+            parts.extend(["--glob", quote(f"!{directory}")])
 
         if file_type:
-            parts.extend(["--type", self._shell_quote(file_type)])
+            parts.extend(["--type", quote(file_type)])
 
         for glob_pattern in self._split_glob_patterns(glob):
-            parts.extend(["--glob", self._shell_quote(glob_pattern)])
+            parts.extend(["--glob", quote(glob_pattern)])
 
         if pattern.startswith("-"):
-            parts.extend(["-e", self._shell_quote(pattern)])
+            parts.extend(["-e", quote(pattern)])
         else:
-            parts.append(self._shell_quote(pattern))
+            parts.append(quote(pattern))
 
-        parts.append(self._shell_quote(path))
+        parts.append(quote(path))
         return " ".join(parts)
 
     def _build_select_string_command(
@@ -2737,7 +2749,7 @@ class GrepTool(Tool):
             case_insensitive: bool,
     ) -> str:
         """Build a PowerShell Select-String command as fallback when rg is unavailable on Windows."""
-        sq = self._shell_quote
+        sq = self._powershell_quote
 
         # Expand {ts,tsx} brace syntax — PS -like doesn't support it
         glob_patterns = self._split_glob_patterns(glob)
@@ -2801,6 +2813,32 @@ class GrepTool(Tool):
 
         return "$ErrorActionPreference='SilentlyContinue'; " + " | ".join(pipeline)
 
+    def _with_sandbox_rg(self, command: str, fallback: str) -> str:
+        # Core's paths are only candidates. Probe them under the sandbox identity
+        # and include machine-wide installs even when the runner has a minimal PATH.
+        candidates = ", ".join((
+            "$env:OPENJIUWEN_RG",
+            "$env:ICODE_RG",
+            *(self._powershell_quote(path) for path in resolve_rg_binary_candidates()),
+            "'rg.exe'",
+        ))
+        return (
+            "$machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine'); "
+            "if ($machinePath) { "
+            "$env:Path += ';' + [Environment]::ExpandEnvironmentVariables($machinePath) }; "
+            f"foreach ($candidate in @({candidates})) {{ "
+            "if (-not $candidate) { continue }; "
+            "try { "
+            "$rgExecutable = (Get-Command -Name $candidate -CommandType Application -ErrorAction Stop).Source; "
+            "$LASTEXITCODE = $null; "
+            "& $rgExecutable --version 2>$null | Out-Null; "
+            "if ($LASTEXITCODE -ne 0) { continue } "
+            "} catch { continue }; "
+            f"{command}; exit $LASTEXITCODE "
+            "}; "
+            f"{fallback}"
+        )
+
     def _build_grep_command(
             self,
             *,
@@ -2815,6 +2853,7 @@ class GrepTool(Tool):
             show_line_numbers: bool,
             case_insensitive: bool,
             multiline: bool,
+            null_path_separator: bool = False,
     ) -> Optional[str]:
         if multiline:
             return None
@@ -2822,19 +2861,21 @@ class GrepTool(Tool):
         # Use POSIX ERE (-E) so patterns with (, |, etc. match rg semantics
         # better than basic regex. Always pass the pattern via -e and end
         # options with -- so values like "--config" are never treated as flags.
-        parts: List[str] = ["grep", "-R", "-E", "--binary-files=without-match"]
+        parts: List[str] = ["grep", "-R", "-E", "-H", "--binary-files=without-match"]
 
         for directory in self.VCS_DIRECTORIES_TO_EXCLUDE:
             parts.append(f"--exclude-dir={self._shell_quote(directory)}")
 
         if case_insensitive:
             parts.append("-i")
+        if null_path_separator:
+            parts.append("--null")
 
         if output_mode == "files_with_matches":
             parts.append("-l")
         elif output_mode == "count":
             parts.append("-c")
-        elif show_line_numbers:
+        elif show_line_numbers or null_path_separator:
             parts.append("-n")
 
         if output_mode == "content":
@@ -2876,7 +2917,34 @@ class GrepTool(Tool):
         return line.split(":", 1)[0] if ":" in line else None
 
     @staticmethod
-    def _relativize_line(line: str, base_path: str, mode: str) -> str:
+    def _relativize_line(
+        line: str,
+        base_path: str,
+        mode: str,
+        single_file: str | None,
+        *,
+        null_path_separator: bool,
+        show_line_numbers: bool,
+    ) -> str:
+        if null_path_separator:
+            path, boundary, remainder = line.partition("\0")
+            location = re.fullmatch(r"(\d+)([:-])(.*)", remainder) if boundary else None
+            if location:
+                number, separator, content = location.groups()
+                try:
+                    path = os.path.relpath(path, base_path)
+                except ValueError:
+                    pass
+                line_prefix = f"{number}{separator}" if show_line_numbers else ""
+                return f"{path}{separator}{line_prefix}{content}"
+
+        if mode == "content" and single_file is not None:
+            # Match the known path before reading separators in the file content.
+            prefix = line[:len(single_file)]
+            suffix = line[len(single_file):]
+            if suffix.startswith((":", "-")) and os.path.normcase(prefix) == os.path.normcase(single_file):
+                return os.path.basename(single_file) + suffix
+
         file_path = GrepTool._extract_file_path_from_line(line, mode)
         if not file_path:
             return line
@@ -2903,11 +2971,21 @@ class GrepTool(Tool):
             output_mode: str,
             head_limit: Optional[int],
             offset: int,
-            base_path: str,
+            search_path: str,
+            null_path_separator: bool,
+            show_line_numbers: bool,
     ) -> Dict[str, Any]:
         raw_lines = [line for line in stdout.splitlines() if line.strip()]
         limited_lines, applied_limit = self._apply_head_limit(raw_lines, head_limit, offset)
-        final_lines = [self._relativize_line(line, base_path, output_mode) for line in limited_lines]
+        single_file = None if os.path.isdir(search_path) else search_path
+        base_path = (os.path.dirname(search_path) or ".") if single_file is not None else search_path
+        final_lines = [
+            self._relativize_line(
+                line, base_path, output_mode, single_file,
+                null_path_separator=null_path_separator, show_line_numbers=show_line_numbers,
+            )
+            for line in limited_lines
+        ]
         content = "\n".join(final_lines)
 
         data: Dict[str, Any] = {
@@ -2992,8 +3070,24 @@ class GrepTool(Tool):
             context_c = None
             context = None
 
-        rg_bin = resolve_rg_binary()
-        if rg_bin:
+        config = getattr(self.operation, "sandbox_gateway_config", None)
+        launcher = config.launcher_config if config is not None else None
+        windows_jiuwenbox = (
+            launcher is not None
+            and launcher.sandbox_type == "jiuwenbox"
+            and (launcher.extra_params or {}).get("api_sandbox_runtime") == "windows"
+        )
+        rg_bin = None if windows_jiuwenbox else resolve_rg_binary()
+        local_windows_rg = os.name == "nt" and rg_bin is not None
+        rg_output_available = bool(rg_bin) or windows_jiuwenbox or os.name != "nt"
+        # NUL separates the filename even when it contains a sequence like "-2026-".
+        # Keep line numbers in the subprocess output to preserve the match/context separator.
+        null_path_separator = (
+            output_mode == "content"
+            and has_context_controls
+            and rg_output_available
+        )
+        if rg_bin or windows_jiuwenbox:
             cmd = self._build_rg_command(
                 pattern=str(pattern),
                 path=path,
@@ -3008,7 +3102,32 @@ class GrepTool(Tool):
                 file_type=file_type,
                 multiline=multiline,
                 rg_path=rg_bin,
+                null_path_separator=null_path_separator,
             )
+            if windows_jiuwenbox:
+                if file_type or multiline:
+                    fallback = "[Console]::Error.WriteLine('This filter requires ripgrep (rg) in the sandbox'); exit 2"
+                else:
+                    fallback = self._build_select_string_command(
+                        pattern=str(pattern),
+                        path=path,
+                        glob=glob,
+                        output_mode=output_mode,
+                        context_before=context_before,
+                        context_after=context_after,
+                        context_c=context_c,
+                        context=context,
+                        case_insensitive=ignore_case,
+                    )
+                cmd = self._with_sandbox_rg(cmd, fallback)
+            elif local_windows_rg:
+                # PowerShell itself exits 1 on parse errors. Reserve a separate
+                # status for an actual ripgrep exit of 1, even if it wrote warnings.
+                cmd = (
+                    f"{cmd}; "
+                    f"if ($LASTEXITCODE -eq 1) {{ exit {self._POWERSHELL_RG_NO_MATCH} }}; "
+                    "if ($LASTEXITCODE -eq 0) { exit 0 }; exit 2"
+                )
         elif os.name == "nt":
             if file_type:
                 return ToolOutput(success=False, error="type filter requires ripgrep (rg) to be installed")
@@ -3040,11 +3159,12 @@ class GrepTool(Tool):
                 show_line_numbers=show_line_numbers,
                 case_insensitive=ignore_case,
                 multiline=multiline,
+                null_path_separator=null_path_separator,
             )
             if cmd is None:
                 return ToolOutput(success=False, error="multiline search requires ripgrep (rg) to be installed")
 
-        shell_type = "powershell" if os.name == "nt" else "auto"
+        shell_type = "powershell" if os.name == "nt" or windows_jiuwenbox else "auto"
         res = await self.operation.shell().execute_cmd(cmd, timeout=30, shell_type=shell_type)
 
         if res.code != StatusCode.SUCCESS.code:
@@ -3053,7 +3173,10 @@ class GrepTool(Tool):
         stdout = res.data.stdout if res.data else ""
         stderr = res.data.stderr if res.data else ""
         exit_code = res.data.exit_code if res.data else -1
-        success = (exit_code in [0, 1])
+        no_match_code = self._POWERSHELL_RG_NO_MATCH if local_windows_rg else 1
+        success = exit_code in (0, no_match_code)
+        if local_windows_rg and exit_code == no_match_code:
+            exit_code = 1
 
         return ToolOutput(
             success=success,
@@ -3064,9 +3187,11 @@ class GrepTool(Tool):
                 output_mode=output_mode,
                 head_limit=head_limit,
                 offset=offset,
-                base_path=path if os.path.isdir(path) else os.path.dirname(path) or ".",
+                search_path=path,
+                null_path_separator=null_path_separator,
+                show_line_numbers=show_line_numbers,
             ),
-            error=stderr if not success else None
+            error=(stderr or (stdout.strip() if windows_jiuwenbox else "")) if not success else None,
         )
 
     def render_for_llm(self, output: ToolOutput) -> str:
