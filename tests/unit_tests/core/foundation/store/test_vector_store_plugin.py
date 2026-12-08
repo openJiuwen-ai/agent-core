@@ -28,6 +28,7 @@ _BACKEND_STUBS = {
     "openjiuwen.core.foundation.store.vector.chroma_vector_store": "ChromaVectorStore",
     "openjiuwen.core.foundation.store.vector.milvus_vector_store": "MilvusVectorStore",
     "openjiuwen.core.foundation.store.vector.gauss_vector_store": "GaussVectorStore",
+    "openjiuwen.core.foundation.store.vector.pg_vector_store": "PGVectorStore",
 }
 
 @pytest.fixture(autouse=True, scope="module")
@@ -101,6 +102,13 @@ class TestBuiltinRegression:
         ) as MockGauss:
             create_vector_store("gaussvector", host="h", port=5432)
             MockGauss.assert_called_once_with(host="h", port=5432)
+
+    def test_pgvector_dispatches_to_pgvector_class(self):
+        with patch(
+            "openjiuwen.core.foundation.store.vector.pg_vector_store.PGVectorStore"
+        ) as MockPG:
+            create_vector_store("pgvector", dsn="postgresql+asyncpg://localhost/db")
+            MockPG.assert_called_once_with(dsn="postgresql+asyncpg://localhost/db")
 
 
 class TestExplicitRegistration:
