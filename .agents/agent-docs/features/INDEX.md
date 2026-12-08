@@ -24,6 +24,7 @@ generated: true
 | [agent_teams/security](#module-agent_teams-security) |
 | [core.runner.resources_manager](#module-core-runner-resources_manager) |
 | [core.session.tracer](#module-core-session-tracer) |
+| [core/common/logging](#module-core-common-logging) |
 | [core/context_engine](#module-core-context_engine) |
 | [core/events](#module-core-events) |
 | [core/foundation/llm](#module-core-foundation-llm) |
@@ -303,6 +304,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261105_1405_otel-decorator-llm-telemetry](F_20261105_1405_otel-decorator-llm-telemetry.md) | F | 装饰器 llm span 遥测纯新增（弃外保内） | yidaaichixia | 无独立 D：方案在遥测重构评审讨论与 GitCode PR 线程（!3570/!3571 撤回后重做为纯新增线）中确认，无独立 D 文档。 |
+
+<a id="module-core-common-logging"></a>
+
+## core/common/logging
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261208_0105_log-category-file-and-multi-process-rotation](F_20261208_0105_log-category-file-and-multi-process-rotation.md) | F | 日志类别独立文件、多进程安全写入与统一行格式 | hh0205 | 无独立 D：按 JiuwenSwarm 仓库的《日志整改方案-第一二步》实施（用户已确认的方案，未在本仓登记设计文档），无独立设计。 |
 
 <a id="module-core-context_engine"></a>
 
