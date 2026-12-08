@@ -3,6 +3,7 @@
 
 """Team shared workspace — per-team lifecycle artifact management."""
 
+from openjiuwen.agent_teams.team_workspace.access import team_workspace_access_path
 from openjiuwen.agent_teams.team_workspace.models import (
     ConflictStrategy,
     TeamWorkspaceConfig,
@@ -21,6 +22,7 @@ __all__ = [
     "WorkspaceMode",
     # Manager
     "TeamWorkspaceManager",
+    "team_workspace_access_path",
     # Tools
     "WorkspaceMetaTool",
     # Rails

@@ -242,7 +242,7 @@ mutate the session directly; checkpoint lifecycle writes stay behind the
     一处覆盖两个形态与全部三条投递路径（unicast / multicast / broadcast），也覆盖不校验
     schema 的 MCP 客户端（`mcp/server.py` 直接 `invoke`）。**这是通道纪律的执法，不是防
     DoS**——提示词说"成型产物落盘、消息只传路径"，但只有拒绝才真正阻止 LLM 把整份报告塞进
-    消息；错误文案必须给出可执行的下一步（`write_file` → `.team/` → 重发路径 + 摘要），
+    消息；错误文案必须给出可执行的下一步（`write_file` → 团队共享工作区 → 重发路径 + 摘要），
     只说"太长"会让 LLM 原地重试或把正文拆成多条消息。
     **没有收件人豁免**——规则约束的是内容形态，不是收件人，`user` 也一样受限（用户经自己的
     助手 agent 读交接文件）。校验因此不看 `to`，是一条纯粹的长度判断。

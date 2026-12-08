@@ -384,7 +384,7 @@ STRINGS: dict[str, str] = {
     "send_message.error_content_too_long": (
         "'content' is too long ({actual} chars, limit {limit}): a body this size is an "
         "artifact, not a message. Write it to a file under the shared team workspace "
-        ".team/ with write_file, then resend this message carrying only the file path "
+        "given in the team info with write_file, then resend the absolute file path "
         "plus a one- or two-sentence summary. Do not split the body across several "
         "messages to get around this limit."
     ),
@@ -415,7 +415,7 @@ STRINGS: dict[str, str] = {
         "locks (list all active locks), "
         "history (view file version history)"
     ),
-    "workspace_meta.path": "Relative path of the target file (required for lock/unlock/history)",
+    "workspace_meta.path": "Path relative to the shared workspace root (required for lock/unlock/history)",
     # ===== swarmflow / structured_output ======================================
     # swarmflow._desc lives in descs/en/swarmflow.md
     # structured_output._desc lives in descs/en/structured_output.md (dynamic schema, no fixed params)

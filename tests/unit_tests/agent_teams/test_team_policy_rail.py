@@ -743,7 +743,7 @@ class TestTeamPolicyRailTeamContext:
         assert second.count("<team-context>") == 1 if isinstance(second, str) else True
         assert second.content.count("<team-context>") == 1
         assert "# 团队信息" in second.content
-        assert "`.team/beta/`" in second.content
+        assert "团队共享工作空间: `/abs/team-workspace`" in second.content
         assert _team_texts(ctx).count("# 团队信息") == 1
 
     @pytest.mark.asyncio
@@ -915,14 +915,14 @@ class TestTeamPolicyRailTeamContext:
 
         ctx = _StubContext()
         first = await _admit(rail, ctx, "go")
-        assert "`.team/beta/`" in first.content
-        assert "/abs/team-workspace" in first.content
+        assert "`.team/beta/`" not in first.content
+        assert "团队共享工作空间: `/abs/team-workspace`" in first.content
 
         # A renamed team is announced again rather than rewritten in place.
         backend.set_team(_StubTeam("Beta-renamed", "Test"), mtime=99)
         second = await _admit(rail, ctx, "next")
         assert "Beta-renamed" in second.content
-        assert "`.team/beta/`" in second.content
+        assert "团队共享工作空间: `/abs/team-workspace`" in second.content
 
     @pytest.mark.asyncio
     @pytest.mark.level1
