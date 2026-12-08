@@ -17,6 +17,8 @@ import pytest
 
 from openjiuwen.harness.revert import ActionKind, EffectOutcome, RevertApproval, RevertStatus
 from openjiuwen.harness.revert.dependencies import list_packages, restore_packages
+import openjiuwen.harness.revert.manager as manager_module
+from openjiuwen.harness.revert.reasons import NO_PROCESS_HANDLE
 from tests.unit_tests.fixtures.deep_agent_interrupts import run, scripted
 from tests.unit_tests.harness.revert.support import (  # noqa: F401
     agent,
@@ -197,6 +199,18 @@ async def test_a_background_process_is_stopped(tmp_path, runner):
     assert result.operations[0].actions[0].message == "stopped"
     with pytest.raises(ProcessLookupError):
         os.kill(record.pid, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_background_process_without_a_usable_handle_stays_and_says_why(tmp_path, runner, monkeypatch):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    um = manager(tmp_path)
+    monkeypatch.setattr(manager_module.SHELL_PROCESS_REGISTRY, "receipt_available", lambda _receipt: False)
+    with scripted(model(bash("sleep 2", "c1", run_in_background=True))):
+        await run(agent(ws, um), "serve", "s1")
+    [record] = await um._revert_store().ops("s1")
+    assert record.pid is None and NO_PROCESS_HANDLE in record.generated_cannot
 
 
 @pytest.mark.asyncio

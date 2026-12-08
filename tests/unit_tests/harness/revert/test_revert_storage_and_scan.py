@@ -195,3 +195,13 @@ def test_a_declared_path_under_a_directory_without_search_permission_is_reported
         assert resolve_paths([str(locked / "config")], tmp_path) == [locked / "config"]
     finally:
         locked.chmod(0o700)
+
+
+def test_a_directory_replaced_by_a_link_keeps_the_target_permissions(tmp_path):
+    root, target = tmp_path / "project", tmp_path / "elsewhere"
+    root.mkdir()
+    target.mkdir(mode=0o755)
+    (root / "private").symlink_to(target, target_is_directory=True)  # Was a directory when the call ran.
+    snapshot = WorkspaceSnapshot(root, ObjectStore(tmp_path / "objects", size_cap=None))
+    assert snapshot.set_mode("private", 0o700) == "it is no longer a directory"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755

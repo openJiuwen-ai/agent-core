@@ -115,6 +115,8 @@ async def test_the_revert_tools_stay_visible_when_tools_load_progressively(tmp_p
     exposure = {name: deep.ability_manager.get(name).exposure for name in ("other_tool", LIST_TOOL, REVERT_TOOL)}
     assert exposure == {"other_tool": ToolExposure.DEFERRED, LIST_TOOL: ToolExposure.DIRECT,
                         REVERT_TOOL: ToolExposure.DIRECT}, "the model can ask for a revert without tool_search"
+    assert deep.ability_manager.get(REVERT_TOOL).parallel_safe is False, \
+        "a revert scans like a call: another call of the same step must not run meanwhile"
 
 
 @pytest.mark.asyncio
