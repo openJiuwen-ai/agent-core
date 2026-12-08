@@ -4,12 +4,12 @@
 
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import MagicMock
 
-import psutil
 import pytest
 import pytest_asyncio
 
@@ -295,13 +295,23 @@ async def test_timeout_detaches_and_returns_partial_output(sys_op) -> None:
     assert res.data["task_id"]
     assert res.data["pid"] > 0
 
+    # Best-effort teardown without psutil (not in the CI UT environment):
+    # the detached process runs with start_new_session, so killing the
+    # process group takes the whole tree down on POSIX.
     try:
-        proc = psutil.Process(res.data["pid"])
-        for child in reversed(proc.children(recursive=True)):
-            child.kill()
-        proc.kill()
-    except psutil.Error:
-        pass
+        os.killpg(os.getpgid(res.data["pid"]), signal.SIGKILL)
+    except AttributeError:
+        # Windows: no killpg — taskkill the tree, or leave the short-lived
+        # sleep to finish on its own if that also fails.
+        subprocess.run(
+            ["taskkill", "/T", "/F", "/PID", str(res.data["pid"])],
+            capture_output=True,
+        )
+    except OSError:
+        try:
+            os.kill(res.data["pid"], signal.SIGKILL)
+        except OSError:
+            pass
 
 
 # ── empty command ─────────────────────────────────────────────
