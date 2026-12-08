@@ -104,6 +104,8 @@ from openjiuwen.harness.schema.config import (
     DeepAgentConfig,
     resolve_inner_react_max_iterations,
 )
+from openjiuwen.core.foundation.tool.runtime import ToolRuntime, ToolTaskCompleted
+from openjiuwen.core.single_agent.background_notices import BackgroundNoticeArbiter
 from openjiuwen.harness.schema.interaction import (
     ActiveInteractionRound,
     InputDispatchMode,
@@ -381,6 +383,7 @@ class DeepAgent(BaseAgent):
             event_bus=extension_bus,
         )
         self._interaction_session: Optional[Session] = None
+        self._background_notices: BackgroundNoticeArbiter | None = None
         self._interaction_phase = InteractionPhase.IDLE
         self._active_interaction_round: Optional[ActiveInteractionRound] = None
         self._event_manager = EventManager()
@@ -4703,6 +4706,13 @@ class DeepAgent(BaseAgent):
                     language=goal_language,
                 )
                 self._interaction_started = True
+                if isinstance(self._react_agent, ReActAgent):
+                    manager = self._react_agent.ability_manager
+                    background_runtime = ToolRuntime(manager.tool_registry)
+                    self._background_notices = BackgroundNoticeArbiter(sid, background_runtime)
+                    background_runtime.set_task_completed_callback(self.deliver_background_notification)
+                    manager.attach_tool_runtime(background_runtime)
+                    self._react_agent.background_notices = self._background_notices
                 self._interaction_forwarder_task = asyncio.create_task(
                     self._forward_session_stream(), name=f"interaction_forwarder[{sid}]"
                 )
@@ -4723,6 +4733,12 @@ class DeepAgent(BaseAgent):
             except BaseException:
                 get_agent_runtime().unbind(sid, self)
                 raise
+
+    def deliver_background_notification(self, event: ToolTaskCompleted) -> None:
+        """Publish a framework completion to this interaction's session queue."""
+        notices = self._background_notices
+        if notices is not None and self._is_interaction_running() and notices.publish(event):
+            self._notify_work()
 
     async def aclose(self) -> None:
         """Extend :meth:`BaseAgent.aclose` to session-scoped tasks, the wrapped
@@ -4792,10 +4808,19 @@ class DeepAgent(BaseAgent):
         if not self._interaction_started:
             return
         interaction_session = self._interaction_session
+        notices = self._background_notices
+        self._background_notices = None
+        if notices is not None:
+            notices.close()
+            notices.runtime.set_task_completed_callback(None)
+            self._react_agent.background_notices = None
+            self._react_agent.ability_manager.attach_tool_runtime(None)
         try:
             self._event_manager.discard_all_work()
             await self._interaction_output.shutdown()
             await self._cancel_active_round(reason="stop")
+            if notices is not None:
+                await notices.runtime.terminate_session(notices.session_id)
 
             for task in (self._interaction_supervisor_task, self._interaction_forwarder_task):
                 if task is not None and not task.done():
@@ -5339,9 +5364,13 @@ class DeepAgent(BaseAgent):
         self._event_manager.mark_started(work)
         continuation_enqueued = False
         round_succeeded = False
+        notices = self._background_notices
+        background_turn = None
         try:
             if session is None or not self._interaction_output.has_consumer():
                 return
+            if notices is not None:
+                background_turn = notices.begin_turn(work.request_id or task_id)
             if work.kind == "goal":
                 if self.goal_manager is None:
                     return
@@ -5380,6 +5409,8 @@ class DeepAgent(BaseAgent):
                 )
             )
         finally:
+            if background_turn is not None:
+                notices.end_turn(background_turn)
             owner = self._moa_scope_owner
             if owner is not None:
                 suspended = session is not None and owner.is_suspended(work, session.get_session_id())

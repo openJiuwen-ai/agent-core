@@ -355,6 +355,14 @@ class ToolRuntime:
             return run.completion
         return self._terminal.get(task_id)
 
+    def unwritten_receipts(self, session_id: str, turn_id: str) -> list[ToolTask]:
+        """Find detached calls whose receipts this turn still has to settle."""
+        return [
+            run.task for run in self._runs.values()
+            if run.detached and not run.receipt_written and not run.discarded
+            and run.task.session_id == session_id and run.task.origin_turn_id == turn_id
+        ]
+
     def mark_receipt_written(self, task_id: str) -> None:
         """Acknowledge success from the actual context writer, not from invoke."""
         run = self._runs.get(task_id)

@@ -80,6 +80,7 @@ from openjiuwen.core.session.checkpointer.step_storage import StepResume
 from openjiuwen.core.session.interaction.base import AgentInterrupt
 from openjiuwen.core.session.stream import OutputSchema
 from openjiuwen.core.session.stream.base import StreamMode
+from openjiuwen.core.single_agent.background_notices import BackgroundNoticeArbiter
 from openjiuwen.core.single_agent.base import BaseAgent
 from openjiuwen.core.single_agent.interrupt.exception import ToolInterruptException
 from openjiuwen.core.single_agent.interrupt.handler import ResumeContext, ToolInterruptHandler
@@ -123,6 +124,7 @@ from openjiuwen.core.single_agent.rail.base import (
 )
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.core.single_agent.tool_call_events import react_tool_call_scope
+from openjiuwen.core.sys_operation.managed_shell import wait_for_cleanup
 
 
 def _is_model_error(err: BaseError) -> bool:
@@ -666,6 +668,7 @@ class ReActAgent(BaseAgent):
         # Per-session results of the running tool batch, kept until they are written to the context
         # (retain_tool_facts_on_abort only).
         self._tool_fact_journals: Dict[str, Dict[str, ToolMessage]] = {}
+        self.background_notices: BackgroundNoticeArbiter | None = None
         # Optional per-instance check of each final model request; off unless installed.
         self._final_request_check: Optional[FinalRequestCheck] = None
 
@@ -2814,6 +2817,10 @@ class ReActAgent(BaseAgent):
                     observation["name"] = observation.get("name") or tool_names.get(tool_message.tool_call_id)
                     ctx.extra.setdefault("_iteration_observations", []).append(observation)
 
+        notices = self.background_notices
+        turn = ctx.extra.get("_background_turn")
+        if notices is not None and turn is not None:
+            await notices.settle_receipts(turn, context)
         await self._add_tool_result_images(ctx, results, context, journal_key=journal_key)
         return results
 
@@ -3385,6 +3392,13 @@ class ReActAgent(BaseAgent):
         ctx.context_usage_attribution = context_usage_attribution
         attribution_token = bind_usage_attribution(ctx.context_usage_attribution)
         ctx.extra["_streaming"] = kwargs.get("_streaming", False)
+        notices = self.background_notices
+        background_turn = None
+        if notices is not None and session is not None and session.get_session_id() == notices.session_id:
+            background_turn = notices.turn
+            if background_turn is not None:
+                ctx.extra["_background_turn"] = background_turn
+                ctx.extra["origin_turn_id"] = background_turn.turn_id
         if isinstance(inputs, dict):
             turn_state = inputs.get("_turn_state")
             if turn_state is not None:
@@ -3569,6 +3583,9 @@ class ReActAgent(BaseAgent):
                             tools = await self.ability_manager.list_tool_info()
                             tools_revision = self.ability_manager.registry_revision
 
+                        if background_turn is not None:
+                            await notices.inject(context, background_turn)
+
                         try:
                             ai_message = await self._call_model(
                                 ctx,
@@ -3666,6 +3683,10 @@ class ReActAgent(BaseAgent):
                                 # No usable final answer from the model.
                                 ctx.finish(AgentTerminationReason.MODEL_ERROR)
                                 break
+                            if background_turn is not None and notices.continue_or_seal(
+                                background_turn, budget_available=iteration + 1 < iteration_limit,
+                            ):
+                                continue
                             await self.context_engine.save_contexts(session)
                             result = {"output": ai_message.content, "result_type": "answer"}
                             # The final answer is a completed step too.
@@ -3780,6 +3801,14 @@ class ReActAgent(BaseAgent):
             steps_closed = abort_result.steps_closed
             raise  # Preserve the original ReAct failure for the caller
         finally:
+            if background_turn is not None:
+                notices.end_turn(background_turn)
+                try:
+                    await wait_for_cleanup(
+                        notices.settle_receipts(background_turn, ctx.context, discard_missing=True),
+                    )
+                except Exception:
+                    logger.exception("Unable to reconcile background launch receipts")
             # Close this run's step records before any commit, so
             # post_agent_execute sees an idle or interrupted agent. An invoke
             # rejected before the loop began keeps its resume point. The abort
