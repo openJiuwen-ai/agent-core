@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/subagents/`（9 文件）、`openjiuwen/harness/tools/cua/`、`openjiuwen/harness/subagent_lifecycle.py`、`openjiuwen/harness/manifest/harness_elements.py`（subagent 构建器） |
-| 最近一次修订日期 | 2026-11-02 |
+| 最近一次修订日期 | 2026-12-08 |
 | 关联 feature | F_05_browser-task-integrity、F_07_browser-jev-policy、F_08_browser-jev-handover、F_09_browser-runtime-phase-contract、F_10_browser-runtime-simplification、F_11_browser-p0-closure、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_14_browser-model-usage-summary、F_20_react-iteration-limit、F_21_cua-desktop-subagent |
 
 ## 范围 / 边界
@@ -74,6 +74,14 @@ Browser 的完整工具、Rails、运行时与宿主接入统一见
 6. **browser agent 约束**：`build_browser_agent_config` 经
    `_resolve_runtime_settings` 解析浏览器运行时；`_browser_model_with_temperature(model, temp)`
    设置浏览器模型温度；`_coerce_browser_instance` 归一实例形态。
+   `create_browser_agent` 保持稳定 `AgentCard.id` 用于 checkpoint，但默认给每个存活实例分配独立
+   `tool_owner_id`。固定 reader、batch、phase 和 recall 等有状态工具通过已有 AbilityManager 注册到该 owner，
+   不得被另一个成员或同会话重建的实例覆盖。调用方显式提供 owner 时保留其值，由调用方保证并发唯一性。
+   MCP 的 browser key/page binding 与工具 owner 各自保持原有职责；任务 prepare/cleanup 仍作用于本实例 Runtime。
+   固定工具沿用任务 prepare/cleanup 钩子恢复/释放；先停止 Runtime，再移除仍属于本实例的工具注册。
+   prepare 只恢复已由装配/事件流程加入本实例 AbilityManager、且全局注册已释放的原工具；
+   不提前注册待处理的 event 工具，不刷新仍存在的注册，也不重新启用已移除的能力。
+   同一代理再次 prepare 可恢复原工具，不删除其他实例的注册，也不改变 checkpoint 和浏览器 profile。
 7. **同步创建路径**：`create_*_agent(config, ...)` 是同步（复用 `create_deep_agent` 的
    同步构造，`S_01` 不变量 3）；`enable_subagent_runtime` 时才进 `S_10` 的异步控制面。
 8. **manifest 侧预设与 `subagents/` 预设同源**：`S_12` 的 `build_*_subagent` 是

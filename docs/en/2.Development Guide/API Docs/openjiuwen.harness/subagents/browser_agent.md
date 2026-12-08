@@ -346,6 +346,13 @@ class BrowserAgentRuntime(
 
 Runtime kernel shared by all browser helper tools. Owns the underlying `BrowserService` (browser lifecycle, heartbeat, cancellation, guardrail enforcement) and the `ActionController` (custom actions), and exposes the operations the helper tools call.
 
+`create_browser_agent` keeps the AgentCard/checkpoint identity stable, while assigning a distinct
+`tool_owner_id` to each live instance by default. Helper tools capture that instance's runtime and must
+not overwrite another concurrent member's global tool registrations. Hosts supplying an explicit
+owner must ensure uniqueness across concurrent instances. Existing task prepare hooks restore these
+helpers; cleanup releases the runtime before removing registrations still owned by this instance.
+The same instance can prepare another task, and reconstructed instances receive separate ownership.
+
 **Key methods**:
 
 - **`ensure_runtime_ready()`** — Start the browser driver, register the Playwright MCP server, and bind the direct code executor. Requires `npx` on `PATH`.
@@ -355,7 +362,7 @@ Runtime kernel shared by all browser helper tools. Owns the underlying `BrowserS
 - **`run_browser_task(task, ...)`** — Delegate a whole task to the nested browser worker with guardrails, retries, and progress tracking (used by the `browser_task` action and the standalone MCP server, not by the direct sub-agent path).
 - **`cancel_run(...)` / `clear_cancel(...)`** — Cancellation control.
 - **`runtime_health()`** — Connection health, heartbeat timestamp, provider/model info. The service pings the CDP endpoint and MCP subprocess every 30 s; a failed heartbeat marks the connection unhealthy but defers the restart until the next task, so an idle manually-closed browser is not revived.
-- **`shutdown()`** — Stop the heartbeat, the runner, and any managed browser the runtime owns.
+- **`shutdown()`** — Release this runtime's heartbeat, MCP bindings and managed resources; do not stop the shared Runner or other agents' browsers.
 
 ---
 
