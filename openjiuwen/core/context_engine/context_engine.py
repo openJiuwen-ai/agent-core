@@ -746,7 +746,20 @@ class ContextEngine:
             return
         session_id = session.get_session_id()
         states = dict()
-        if context_ids is None:
+        explicit_ids = context_ids is not None
+        if explicit_ids:
+            # Partial save: keep the persisted states of contexts outside this
+            # batch so saving one context does not erase the others' history.
+            if hasattr(session, "get_state"):
+                existing_states = session.get_state("context")
+            elif hasattr(session, "_inner"):
+                existing_states = getattr(session, "_inner").get_state("context") if session else None
+            else:
+                existing_states = None
+            if isinstance(existing_states, dict):
+                keep_ids = {self._process_context_id(cid) for cid in context_ids}
+                states.update({k: v for k, v in existing_states.items() if k not in keep_ids})
+        else:
             context_ids = [
                 context.context_id()
                 for context_id, context in self._context_pool.items()

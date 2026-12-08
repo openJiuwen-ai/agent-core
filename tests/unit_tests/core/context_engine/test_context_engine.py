@@ -150,6 +150,22 @@ class TestContextEngine:
         assert ctx1 is ctx2
 
     @pytest.mark.asyncio
+    async def test_save_contexts_partial_save_keeps_other_contexts(self, engine, session):
+        await engine.create_context(
+            context_id="ctx_a", session=session, history_messages=[UserMessage(content="a")]
+        )
+        await engine.create_context(
+            context_id="ctx_b", session=session, history_messages=[UserMessage(content="b")]
+        )
+        await engine.save_contexts(session)
+
+        await engine.save_contexts(session, context_ids=["ctx_a"])
+
+        states = session.get_state("context")
+        assert "ctx_a" in states
+        assert "ctx_b" in states
+
+    @pytest.mark.asyncio
     async def test_create_context_uses_string_counter_when_tiktoken_is_disabled(self, session):
         engine = ContextEngine(ContextEngineConfig(enable_tiktoken_counter=False))
 
