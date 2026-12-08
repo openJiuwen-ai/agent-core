@@ -28,7 +28,7 @@ files:
 | 关联模块 | `openjiuwen/harness/revert/`（`manager.py` / `rail.py` / `tool.py` / `presentation.py` / `reasons.py` / `planning.py` / `models.py` / `store.py` / `workspace.py` / `manifest.py` / `objects.py` / `effects.py` / `dependencies.py` / `external.py` / `lock.py`） |
 | 关联设计 | `D-20261129-1937-tool-undo` |
 | 关联 feature | `F_20261130_0350_tool-undo` |
-| 最近一次修订日期 | 2026-12-08 |
+| 最近一次修订日期 | 2026-12-09 |
 
 ## 范围 / 边界
 
@@ -51,10 +51,11 @@ files:
    写入点不在外层 `BEFORE_INVOKE`：宿主可能在 `BEFORE_INVOKE` 之后、ReAct 加载上下文之前写回更早的上下文状态（WorkSwarm 上一轮的检查点提交晚到时就是这样），先写的说明会被冲掉。
    任一步失败都以 `AbortError` 中止本轮，说明留在队列里，下一轮重试；按 id 去重，已在上下文里的说明不再追加。
    本模块从不改写或删除已有消息。
-2. **只记录可能有改动的调用**：`effects.UNTRACKED_TOOLS`（读、搜索、计划、记忆写入）和声明为 `CallDeclaration.tracked=False`
+2. **只记录可能有改动的调用**：`effects.UNTRACKED_TOOLS`（读、搜索、计划与待办（含 `todo_write`）、记忆写入、`lsp`、`skill_tool` 等）和声明为 `CallDeclaration.tracked=False`
    的只读调用（统一 `cron` 工具的 `status`、`list`、`runs`，见不变量 19）不扫描也不进清单；其余调用在
    `BEFORE_TOOL_CALL` 与 `AFTER_TOOL_CALL`/`ON_TOOL_EXCEPTION` 各扫描一次工作区，两次清单之差即该调用的路径改动。
    `prepare_agent` 把这些工具卡片设为 `parallel_safe=False`，使同一步内可能写入的调用逐个执行，改动归属准确。
+   每次模型调用后（内层 `AFTER_MODEL_CALL`）再执行一次：MCP 工具的卡片在列工具给模型时才生成，第一轮也要在执行前设好。
    分发工具（`effects.DISPATCH_TOOLS`，即框架的 `tool_call`）本身不记录：它运行的工具回到同一条 rail 链路，用自己的调用编号
    （`<外层编号>:target`）记录。分发工具仍按上一句设为串行，否则它运行的工具前后两次扫描会混入同一步里别的调用的改动。
    经分发创建定时任务只占一个操作编号，只读查询不占编号。
@@ -64,7 +65,8 @@ files:
 5. **同一对象从新到旧连带**：两个对象相同指 kind 与 key 相同；`PATH`/`EXTERNAL` 还包括互为上下级的路径；
    `ENVIRONMENT` 与其中的 `PACKAGE`（键 `<env>::<name>`）相同；`PATH` 与其下的 `ENVIRONMENT`、`PACKAGE` 相同（删除目录会删掉其中的环境）。选中操作之后、未撤销、本身不是撤销、改过相同对象的操作递归加入，按 `op_id` 降序执行。
 6. **灰显的操作不能被直接选中**：有 `planning.blockers` 的操作直接选中时被拒绝；被连带进来时执行其可撤部分，其余列在 `PlannedOperation.blockers`。
-   例外（`planning.refusals`）：blockers 全部来自观测或反向操作的缺口（例如读不到包列表、目录内的修改无法核对、worker 已失去后台进程句柄），
+   例外（`planning.refusals`）：blockers 全部来自观测或反向操作的缺口（例如读不到包列表、目录内的修改无法核对、worker 已失去后台进程句柄、
+   调用没有声明 `side_effect`、失败的调用没留反向命令，见不变量 28），
    而操作还有能撤的部分时，它照常可选（`revertible=true`，`reason` 写留下的部分）；撤销单把这些原因列在 `blockers`，执行后记部分撤销（不变量 15）。
    被连带的操作在撤销单上写明原因：`pulled_by` 是撤销单里比它早、和它改过相同对象的第一项，`shared` 是两者都改过的对象；
    `irreversible` 标出它在工作区外有撤不回的效果（`IRREVERSIBLE`，或 `REVERSIBLE` 却没有撤销命令）。
@@ -136,15 +138,21 @@ files:
     | `run` | 不可撤：已启动的运行无法收回 |
     | `wake` | 不可撤：已发进会话的消息无法收回 |
     | 其他 | 不可撤，原因写出该 action |
-20. **模型给的撤销命令在原调用的目录执行**：bash/code 调用记录时把它的执行目录存进 `OperationRecord.cwd`，按 shell 的解析方式：
+20. **模型给的撤销命令在原调用的目录执行**：shell（bash、PowerShell）/code 调用记录时把它的执行目录存进 `OperationRecord.cwd`，按 shell 的解析方式：
     绝对 `workdir`；相对 `workdir` 相对 agent 当前目录（`get_cwd()`）；没有 `workdir` 时就是 agent 当前目录。`workdir` 按给出的样子不是目录时
     记 `None`：bash 工具的 `invoke` 会拒绝它（相对路径按进程目录检查），流式执行却按 agent 当前目录解析，这次调用可能在别处运行，也可能根本没有运行。
+    沙箱中的调用目录不在本机，按给出的样子记录和使用，不检查是否存在。
     撤销时模型给的 shell 撤销命令带 `workdir=<cwd>` 执行；`cwd` 为 `None`或该目录已不存在时不执行，动作记 `FAILED` 并写原因。
     撤销单上该动作的 `detail` 为 `given by the model; runs in <目录>`，目录未知时为 `given by the model; the directory it ran in was not recorded`。
 21. **全局包按管理器分别记录**：一条 shell 命令里出现的每个全局包管理器（`dependencies.global_managers`，按出现顺序去重）都在调用前后各列一次，
-    分别生成反向命令（`detail` 为 `built from the package lists`，在工作区根目录执行）。任一侧列表读不了时，该管理器不生成命令，
+    分别生成反向命令（`detail` 为 `built from the package lists`，经原调用的 shell 在工作区根目录执行），`OperationRecord.generated_managers` 按同一顺序记下每条命令的管理器。
+    执行前重读该管理器的列表：调用改过的包都已是调用前版本（例如模型给的反向命令已经卸载）时不执行，动作记 `REVERTED`，
+    说明 `not run: these packages already have their versions from before the call`；conda 按修订号恢复，照常执行。
+    命令里包管理器前有 `sudo`/`doas` 时，生成的每一步前加 `sudo -n `。任一侧列表读不了时，该管理器不生成命令，
     `generated_cannot` 记 `the <管理器> global package list could not be read <before|after> the call, …`，操作照常列出（不变量 6 的例外适用）。
-    以路径给出的 pip/python 只有绝对路径且不在虚拟环境（上两级没有 `pyvenv.cfg`）时才算全局，并用同一路径列表和撤销；设置了 `VIRTUAL_ENV` 时不算全局。
+    pip 按命令实际会找到的程序判断（`shutil.which`，以绝对路径给出的按该路径；相对路径不算全局）：它在工作区内的虚拟环境（上两级有 `pyvenv.cfg`）里时不算全局，
+    否则用找到的完整路径列表和撤销。不看 agent 进程的 `VIRTUAL_ENV`。列包时没有路径的程序名先用 `shutil.which` 解析（Windows 上是 `npm.cmd` 这类文件）。
+    沙箱中的调用不读本机的列表，`generated_cannot` 记 `GLOBAL_IN_SANDBOX`（`the call ran in a sandbox, so what it installed, removed or changed there with <管理器> is not recorded and is not reverted`）。
 
 22. 人工确认与新一轮进入同一会话锁。人工撤销执行期间，新消息和定时轮次等到恢复完成再开始。模型可在自己的轮次内发起撤销。
 23. 确认成功的动作编号保存在原操作的 `completed_actions`。重新制定撤销单只列剩余动作。命令发送前登记 `inflight_commands`，回执与完成标记一起落库。工具分派后抛错、本地 Bash 已启动后超时（`ExecuteCmdData.timed_out`），或进程在回执落库前中断，动作记为 `UNKNOWN`。重试只显示待核实的命令，禁止自动重发。
@@ -153,6 +161,29 @@ files:
 25. 本地 shell 返回的宿主所有权凭据与 SDK 登记的进程对象匹配才生成 STOP。使用保留的进程组或 Windows Job 句柄终止并确认退出。同一 worker 内已经回收的进程视为结束。worker 重启且凭据失效时显示不可停止及原因。连带依据所有权凭据；同号 PID 可以属于不同进程。混合操作仍可恢复文件，结论为部分完成；只有停止进程的操作灰显。沙箱和其他工具返回的 PID 不用于本机进程操作。
 26. 操作记录与撤销单持久化 `workspace_key`。历史清单和连带规划只取当前工作区。确认时先校验工作区，再取得工作区锁，重新比较动作及其标注、阻塞原因和环境管理器。选择 Node 管理器时预演本单在环境动作前恢复的清单和锁文件。单外变化导致恢复策略改变时旧单失效。SDK 执行中重新绑定同一配置是幂等操作，更换目录、保留目录配置或本地/沙箱模式会被拒绝，原锁保持到执行结束。
 27. 扫描无法读取目录时，保留能观察到的目录权限，不把不可见子项推断成删除。已有目录在调用前后跨越可读边界时，将无法核对的内容列为阻塞；例如写文件后将目录改为 0000，撤销可以恢复目录权限，结果为部分完成。恢复需要写入的子项前临时开放计划内父目录的所有者权限，结束时从深到浅恢复权限。备份声明的外部目录时在固定的父目录下逐层读取条目和文件内容。确认恢复时可先还原备份中目录的可访问权限，然后核对并恢复子文件；持续无权限或内容校验失败会记为失败。外部路径依据对象类型、内容及权限判定变化。备份和写回优先使用同盘克隆，失败时复制。轮末只保存一份完整基线供下轮复用。
+28. **shell 与 code 调用按调用声明**（`effects.PER_CALL_TOOLS`：`bash`、`powershell`、`code`；宿主为它们登记的声明优先）：
+
+    | `side_effect` | 声明 |
+    |---|---|
+    | `reversible` | 可撤：撤销时执行 `reverse_command`（bash/PowerShell 经自己的 shell，code 经 bash） |
+    | `irreversible` | 不可撤 |
+    | `none`，shell 命令里没有对外命令 | 没有工作区外的效果 |
+    | `none`，有对外命令 | 不可撤，原因 `declared without effect, but …`（`DECLARED_NONE`） |
+    | 没有声明，有对外命令 | 不可撤，原因写出对外命令 |
+    | 没有声明，没有对外命令 | 照常记录和撤销工作区与 `external_paths`，`generated_cannot` 记缺口 `NO_SIDE_EFFECT`；有可撤部分时可直接选中（不变量 6） |
+
+    对外命令（`effects.outward_reason`）按实际执行的程序判断：跳过变量赋值和包装命令（`sudo`、`env`、`timeout` 等）及其选项，
+    展开 `bash -c`、`eval`、`pwsh -Command` 里的脚本（最多 3 层）；程序在 `outward_commands` 中、`git` 的子命令是 `push`/`send-email`、
+    包管理器的发布子命令（`npm publish` 等）、`gh` 的非只读命令（`gh api` 只算写数据的）、写数据的 `curl`/`wget`/`Invoke-WebRequest`/`Invoke-RestMethod`、
+    目标为远程路径的 `rsync`，都算对外。例：`sudo -u deploy git push` 是对外命令，`git commit -m push` 不是。
+    工具参数按运行工具时的解析方式读取（`AbilityManager._parse_tool_arguments_with_repair`，缺右括号的参数修好再读）。
+29. **反向命令只在能确定它撤的是这次调用时保存**：调用失败时不保存，操作的类别降为 `NONE`，`generated_cannot` 记 `FAILED_CALL_COMMAND`
+    （它要创建的东西可能不存在，也可能是别人的同名东西）；工作区改动照常可撤。反向命令不是一行文本时不保存，`detail` 记原因
+    （空或不是字符串为 `NO_REVERT_COMMAND`，含换行为 `REVERSE_NOT_ONE_LINE`）。保存时去掉首尾空白；经原调用的 shell 执行时沿用原调用的 `shell_type` 和 `timeout`。
+    例：`docker run --name demo …` 因名字已被占用而失败，`reverse_command` 为 `docker rm -f demo`，撤销不会执行它。
+30. **代为执行的命令与工具有界**：shell 以外的撤销工具 300 秒没有返回时动作记 `UNKNOWN`（可能已生效，不自动重发，不变量 23）；shell 命令用自己的超时。
+    shell 命令执行前的检查（见「撤销动作的顺序与执行」）出错时不执行：权限策略检查出错写 `the permission policy could not check the command: …`，
+    宿主 `command_check` 出错写 `the host's command check failed: …`。
 
 ## 接口契约
 
@@ -179,6 +210,7 @@ files:
 |---|---|---|
 | `BEFORE_INVOKE`（外层） | 10000 | 认领工作区、轮号 +1、后台建立首次扫描；失败以 `AbortError` 中止本轮 |
 | `ON_USER_MESSAGE`（内层） | 1 | 把待写说明写进本轮上下文并保存，保存后出队（不变量 1）；失败以 `AbortError` 中止本轮 |
+| `AFTER_MODEL_CALL`（内层） | 1 | 再执行一次 `prepare_agent`，把刚给模型的、可能有改动的工具设为串行（不变量 2） |
 | `BEFORE_TOOL_CALL`（内层） | 1 | 在其他 rail 决定调用会运行之后记录意图并扫描 |
 | `AFTER_TOOL_CALL` / `ON_TOOL_EXCEPTION`（内层） | 1000000 | 在其他 rail 改写结果之前扫描并完成记录 |
 | `AFTER_INVOKE`（外层） | 1 | 清掉本会话的执行中标记（不变量 13）、保存最新扫描为基线、发 `ROUND_READY`（附本轮 `RoundView`） |
@@ -210,7 +242,7 @@ files:
 ### 撤销动作的顺序与执行
 
 单个操作内依次执行：`STOP`（使用本地 shell 登记的所有权句柄，见不变量 25）→ `COMMAND`（声明的撤销命令或撤销工具、
-由全局包列表生成的命令；模型给的 shell 撤销命令在原调用目录执行（不变量 20），生成的命令在工作区根目录执行；撤销工具的结果按回执判断（不变量 18）；shell 命令先过 `check_injection`，再用已挂载 `PermissionInterruptRail` 的 `permission_key` 调用 agent_shield 的 `evaluate_global_policy_directly` 复查全局策略，`DENY` 则不执行；宿主传了 `command_check(deep_agent, command)` 时再由它检查，支持同步或可等待的返回值，返回原因则不执行，它抛异常也不执行。例：WorkSwarm 自动权限模式把权限 rail 包在自己的 rail 里，内置复查找不到，由 `command_check` 按被包住的 rail 的 deny 规则检查）→
+由全局包列表生成的命令；模型给的 shell 撤销命令在原调用目录执行（不变量 20、29），生成的命令经原调用的 shell 在工作区根目录执行，包已回到调用前版本时不执行（不变量 21）；撤销工具的结果按回执判断（不变量 18）；shell 命令先过该 shell 的 `check_injection`（bash 或 PowerShell），再用已挂载 `PermissionInterruptRail` 的 `permission_key` 按该 shell 的工具名调用 agent_shield 的 `evaluate_global_policy_directly` 复查全局策略，`DENY` 或检查出错则不执行（不变量 30）；宿主传了 `command_check(deep_agent, command)` 时再由它检查，支持同步或可等待的返回值，返回原因则不执行，它抛异常也不执行。例：WorkSwarm 自动权限模式把权限 rail 包在自己的 rail 里，内置复查找不到，由 `command_check` 按被包住的 rail 的 deny 规则检查）→
 `WRITE`/`DELETE`（写回改前内容或删除，目录连同里面的东西一起删除，见不变量 15）→ `MODE`（恢复目录自身的权限，见不变量 17）→
 `REMOVE_ENV`/`RESTORE_ENV`（见不变量 14）→ `EXTERNAL`（按调用前备份写回外部路径，不管它现在是什么，见不变量 16）。
 人为改动不改变这些动作（不变量 7）。
@@ -221,9 +253,9 @@ files:
 
 | 数据 | 键 / 位置 | 说明 |
 |---|---|---|
-| `OperationRecord` | `revert:<所属会话键>:session:<Core 会话键>:op:<12 位号>`，序号 `revert:<所属会话键>:session:<Core 会话键>:op_seq` | `changes`、`revert_tool`/`revert_args`/`revert_check`（不变量 18）、`cwd`（不变量 20）、`generated_revert`/`generated_cannot`、`packages_before`/`packages_after`（不变量 14、7）、`external_backups`、`workspace_key`、`pid`/`ownership_receipt`、`revert_of`、`initiator`、`reverted_by`；`status` 为 `INTENDED` 且不在本进程执行中时视为已中断、结果未知（不变量 13） |
+| `OperationRecord` | `revert:<所属会话键>:session:<Core 会话键>:op:<12 位号>`，序号 `revert:<所属会话键>:session:<Core 会话键>:op_seq` | `changes`、`revert_tool`/`revert_args`/`revert_check`（不变量 18）、`cwd`（不变量 20）、`generated_revert`/`generated_managers`/`generated_cannot`（不变量 21、28、29）、`packages_before`/`packages_after`（不变量 14、7）、`external_backups`、`workspace_key`、`pid`/`ownership_receipt`、`revert_of`、`initiator`、`reverted_by`；`status` 为 `INTENDED` 且不在本进程执行中时视为已中断、结果未知（不变量 13） |
 | `Change` | 内嵌 | `PATH`（值为清单条目列表）、`PACKAGE`、`ENVIRONMENT`（`"present"`/`None`）、`GLOBAL`（`<manager>::<name>`）、`EXTERNAL`、`PROCESS` |
-| 声明（`effects.py`） | `DeclarationTable.for_call` 计算，不存储 | `CallDeclaration(declaration, reason, tracked)`；`EffectDeclaration` 含 `category`、`revert_tool`/`revert_args`/`revert_constants`、`revert_check` |
+| 声明（`effects.py`） | `DeclarationTable.for_call` 计算，不存储 | `CallDeclaration(declaration, detail, tracked, gap)`：`detail` 是选这条声明的原因，`gap` 是可选但撤不全的缺口（不变量 28）；`EffectDeclaration` 含 `category`、`revert_tool`/`revert_args`/`revert_constants`、`revert_check` |
 | `PathBackup` | 内嵌于 `OperationRecord.external_backups` | `path`；`before`（调用前的条目，`None` 为不存在）与 `error`（调用前没备份的原因）；`after`/`after_taken`（调用后的条目）与 `after_error`（调用后没读回的原因，不变量 16） |
 | `RoundRecord` | `revert:<所属会话键>:session:<Core 会话键>:round:<6 位号>`，`revert:<所属会话键>:session:<Core 会话键>:round_seq` | 轮号、用户输入前 200 字、起止时间 |
 | `RoundView` / `OperationView` | `list_rounds` 计算，不存储 | 每个操作：`status`、`revertible`、`reason`、`interrupted`、`reverted_by`、`reverted_partly`、`revert_of`、`files`、`revert`；宿主按 `interrupted` 区分已中断与仍在运行 |
@@ -241,7 +273,7 @@ files:
 ## 与其它 spec 的关系
 
 - `S_04`（rails）：事件路由与优先级规则；本模块只用已有事件。
-- `S_05`（工具契约）：依赖 `ToolCard.parallel_safe` 与 bash/code 卡片的 `input_params`；开启时给二者追加 `side_effect`、`reverse_command`、`external_paths`。
+- `S_05`（工具契约）：依赖 `ToolCard.parallel_safe` 与 bash/PowerShell/code 卡片的 `input_params`；开启时给三者追加 `side_effect`、`reverse_command`、`external_paths`。
 - `S_08`（安全引擎）：撤销命令复用 `check_injection` 与 权限管理器中按 `PermissionInterruptRail.permission_key` 注册的策略。
 - MCP：`McpToolCard.annotations`（`core/foundation/tool/mcp/base.py`，由 stdio / sse / playwright / streamable-http 客户端填写）。声明表未登记的 MCP 工具：服务器标 `readOnlyHint=True` 时不记录，否则记录并视为不可撤销；宿主声明优先。
 - `S_09`（工作空间）：扫描目录取 `workspace_root` 或 agent 工作区，`memory`、`coding_memory` 节点排除在扫描外。

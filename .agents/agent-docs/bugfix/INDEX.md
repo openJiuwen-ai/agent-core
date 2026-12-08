@@ -329,6 +329,7 @@ generated: true
 | [B_20261208_1020_global-list-failure-and-second-manager](harness/B_20261208_1020_global-list-failure-and-second-manager.md) | B | 全局包清单读取失败时安装记录消失；一条命令用两个包管理器时只覆盖第一个 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 | [B_20261208_1611_reverse-command-skips-wrapped-permission-rules](harness/B_20261208_1611_reverse-command-skips-wrapped-permission-rules.md) | B | 权限 rail 被宿主包装时，撤销命令不经 deny 规则复查 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 | [B_20261208_1745_confirmed-revert-execution](harness/B_20261208_1745_confirmed-revert-execution.md) | B | 修复撤销执行的路径边界、并发和动作回执 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261209_0208_call-declarations-and-reverse-commands](harness/B_20261209_0208_call-declarations-and-reverse-commands.md) | B | 调用声明与反向命令：失败调用的反向命令、漏判对外命令、未声明的调用整条不可撤 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 
 <a id="module-harness-moa"></a>
 

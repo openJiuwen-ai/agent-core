@@ -8,7 +8,7 @@ author: Song Haoran
 
 reviewers: [需求方]
 created: 2026-11-29
-updated: 2026-12-08
+updated: 2026-12-09
 approved-date: 2026-11-30
 domain: harness
 modules: [harness]
@@ -155,18 +155,18 @@ flowchart LR
   | 全局包（npm/pnpm/yarn -g、pip 全局、brew、工作区外 conda 环境） | 卸载新增、装回删掉的或改版本的；一条命令用了几个管理器就分别处理；某个管理器的列表读不了时它不生成命令，写明哪个管理器、调用前还是调用后读不了 | 每个管理器的前后包列表 |
   | 已声明的工作区外路径 | 写回调用前备份；调用前没备份成的灰显并写明原因；调用后读不回（超过大小上限、读不了）的照样写回，标不出之后的人为改动，改为提示无法确认 | `external_paths` 或文件工具的绝对路径 |
   | 调用启动的后台进程 | 使用 SDK 持有的进程组或 Job 句柄停止并核实退出 | 本地 shell 的进程所有权凭据 |
-  | 其他 shell 效果 | 在原调用的执行目录执行模型给的 `reverse_command`；目录不明或已不存在时不执行 | 模型在调用时提供；目录按 shell 的解析方式记录 |
+  | 其他 shell 效果 | 在原调用的执行目录、经原调用的 shell 执行模型给的 `reverse_command`；目录不明或已不存在时不执行；调用失败或命令不是一行时不保存 | 模型在调用时提供；目录按 shell 的解析方式记录 |
   | 声明了撤销工具的调用（如创建定时任务） | 调用声明的撤销工具；声明了回执检查的，只有回执确认生效才算撤掉，"已提交、未确认"单独报告且可再撤 | 声明表；统一入口的工具按参数（如 cron 的 `action`）逐项声明 |
 
-  属于对外命令名单（`git push`、`ssh`、`curl -X POST` 等）、被声明为不可逆、没有撤销方式的调用，
-  进清单但灰显并写明原因。
+  属于对外命令名单（`git push`、`ssh`、`curl -X POST` 等，按实际执行的程序判断，`sudo`、`bash -c` 包一层也算）、被声明为不可逆、没有撤销方式的调用，
+  进清单但灰显并写明原因。没有声明 `side_effect` 的调用只撤工作区和所列路径，确认单写明可能还有别的效果。
 - 代价与成立条件：包是重装而非还原，需要联网或镜像，被下架的版本装不回，brew 装回最新版（§9.2）。
 - 实现体现：§5.7.1、§5.11。
 
 #### D-05 开启撤销时，会写的调用逐个执行
 
 - 选择与依据：新 core 默认并行执行同一步的工具调用，`write_file`/`edit_file` 已标 `parallel_safe=False`，`bash` 未标。
-  并行时扫描分不清改动属于哪条命令。开启撤销后把 bash、代码执行、非只读 MCP 工具、子智能体调用的卡片标为
+  并行时扫描分不清改动属于哪条命令。开启撤销后把 bash、PowerShell、代码执行、非只读 MCP 工具、子智能体调用的卡片标为
   `parallel_safe=False`，只读工具照常并行。
 - 代价与成立条件：同一步多条 bash 不再并行，变慢。
 - 实现体现：§5.9。
@@ -317,7 +317,7 @@ Core 提供 SDK 和独立演示页。WorkSwarm 接入同一套清单、确认和
 
 | 回调 | 行为 |
 | --- | --- |
-| `init(agent)` | 给 bash、代码执行工具卡片加声明参数（`side_effect`、`reverse_command`、`external_paths`）；把会写的工具卡片标为 `parallel_safe=False`（D-05）；开启模型工具时注册 `list_revertible_operations`、`revert_operations` 两个工具（`exposure=DIRECT`）。`RevertConfirmRail` 不由它注册，随 `rails()` 交给宿主 |
+| `init(agent)` | 给 bash、PowerShell、代码执行工具卡片加声明参数（`side_effect`、`reverse_command`、`external_paths`）；把会写的工具卡片标为 `parallel_safe=False`（D-05）；开启模型工具时注册 `list_revertible_operations`、`revert_operations` 两个工具（`exposure=DIRECT`）。`RevertConfirmRail` 不由它注册，随 `rails()` 交给宿主 |
 | `before_invoke` | 认领工作区锁；轮号 +1；重新给工具加声明参数（工具可能被重载）；首轮在后台建立基线 |
 | `on_user_message` | 把上下文里还没有的待写说明（按 id 判断）追加进本轮上下文，保存后出队（D-10）；失败则中止本轮，说明留在队列 |
 | `before_tool_call` | 判定是否会写（§5.11 判定）；会写则：写意图记录 → 获取调用前的工作区状态、相关包清单及外部备份 |
@@ -580,6 +580,7 @@ Core 由宿主显式挂载撤销 rail。挂载后，可能写入的调用串行�
 | 2026-12-08 | 需求方（会话讨论） | 撤销放在 core 还是 swarm；自动权限模式下撤销命令不经 deny 规则复查 | 撤销留在 core（D-14）；新增 `attach`，热重载与重建 agent 由 core 处理；同一进程内的管理器共用工作区锁（D-12）；新增 `command_check`，宿主可补充撤销命令的检查，WorkSwarm 用它检查自动权限模式包住的 deny 规则 | D-12、D-14、§5.2.1；`B_20261208_1611_reverse-command-skips-wrapped-permission-rules` |
 | 2026-12-08 | 需求方（会话讨论） | 统一撤销逻辑：人的改动只标注，撤销就是回到调用前 | 确认：人为改动只标注不另存；外部路径同样处理；保留取消单个命令；调用新建的目录和环境整个删除 | D-04、D-07、R-07、G-03、§2.2、§2.4、§5.2.2、§5.3、§5.7.2、§5.8、§5.11、V-05、§9.2；`RevertApproval.include_changed` 删除，`RevertAction.overwrites` 新增 |
 | 2026-12-08 | 需求方（会话讨论） | 调用后读不回的外部路径照样撤销，但确认框什么都不提示 | 照样撤销，加一行提示：调用后的状态没有记下、无法确认之后有没有人改动，并写原因 | §5.8、S_20 不变量 16；`RevertAction.unchecked` |
+| 2026-12-09 | 需求方（审阅后要求修复） | 失败调用仍保留反向命令；对外命令包一层就漏判；未声明 `side_effect` 的调用整条不可撤；PowerShell 不按调用声明；sudo 装的全局包撤不掉、已撤好的包命令又执行一次 | 失败调用不留反向命令；对外命令按实际执行的程序判断；未声明的调用照常撤工作区并写明缺口；PowerShell 按调用声明、经自己的 shell 撤销；生成的包命令带 sudo、包已回到原版本时不执行 | D-04、D-05、§5.2.1；S_20 不变量 28–30；`B_20261209_0208_call-declarations-and-reverse-commands` |
 
 ## 11. 参考与交接
 
