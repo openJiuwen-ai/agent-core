@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 from collections.abc import AsyncIterator, Awaitable, Callable
 from threading import Thread
 from typing import Any
@@ -77,11 +78,7 @@ class A2AServerAdapter:
         # CWE-306 fail closed：解析出的监听地址为非回环（如 0.0.0.0/::/公网地址）
         # 且未配置认证 token 时拒绝启动，避免服务匿名暴露到非回环网络。
         # 默认（未显式配置 bind_host）解析结果恒为回环地址，行为保持不变。
-        if (
-            self._serve_host is not None
-            and not self._is_loopback_host(self._serve_host)
-            and not (auth_token or "").strip()
-        ):
+        if not self._is_loopback_host(self._serve_host) and not (auth_token or "").strip():
             raise ValueError(
                 f"A2A bind host {self._serve_host!r} is not a loopback address and no "
                 "auth token is configured; refusing to start (fail closed). Either "
@@ -122,13 +119,14 @@ class A2AServerAdapter:
     @staticmethod
     def _resolve_bind_address(
         interface_url: str | None, bind_host: str | None
-    ) -> tuple[str | None, int | None]:
+    ) -> tuple[str, int | None]:
         """Resolve the listen address; never inherit a non-loopback host from the
         published ``interface_url`` (CWE-306 hardening).
 
         Only an explicitly configured ``bind_host`` or a loopback host derived
         from ``interface_url`` may be bound; anything else falls back to the
-        loopback address so the server is never exposed implicitly.
+        loopback address so the server is never exposed implicitly. An explicit
+        ``bind_host`` without a resolvable port defaults to 8000.
         """
         port: int | None = None
         derived_host: str | None = None
@@ -138,14 +136,31 @@ class A2AServerAdapter:
                 derived_host = parsed.hostname
                 port = parsed.port or 8000
         if bind_host:
-            return bind_host, port
+            return bind_host, (port if port is not None else 8000)
         if derived_host and A2AServerAdapter._is_loopback_host(derived_host):
             return derived_host, port
         return "127.0.0.1", port
 
     @staticmethod
     def _is_loopback_host(host: str) -> bool:
-        return host in ("localhost", "::1") or host.startswith("127.")
+        """Whether ``host`` is a loopback address: ``localhost`` (case-insensitive)
+        or an IPv4/IPv6 loopback literal such as ``127.0.0.1``, ``::1`` or ``[::1]``.
+
+        Fail closed: anything else — in particular hostnames that merely start
+        with ``127.`` (e.g. ``127.example.com``) — is treated as non-loopback,
+        so lookalike names cannot bypass the CWE-306 bind guard.
+        """
+        candidate = host.strip()
+        if candidate.lower() == "localhost":
+            return True
+        if candidate.startswith("[") and candidate.endswith("]"):
+            # Bracketed IPv6 literal, e.g. "[::1]".
+            candidate = candidate[1:-1]
+        try:
+            return ipaddress.ip_address(candidate).is_loopback
+        except ValueError:
+            # Not an IP literal and not "localhost" -> treat as non-loopback.
+            return False
 
     @staticmethod
     def _infer_protocol_binding(interface_url: str | None) -> str:

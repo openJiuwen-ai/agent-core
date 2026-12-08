@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
@@ -52,7 +53,26 @@ def _normalize_jsonrpc_interface_url(interface_url: str | None) -> str | None:
 
 
 def _is_loopback_host(host: str | None) -> bool:
-    return bool(host) and (host in ("localhost", "::1") or host.startswith("127."))
+    """Whether ``host`` is a loopback address: ``localhost`` (case-insensitive)
+    or an IPv4/IPv6 loopback literal such as ``127.0.0.1``, ``::1`` or ``[::1]``.
+
+    Fail closed: anything else — in particular hostnames that merely start with
+    ``127.`` (e.g. ``127.example.com``) — is treated as non-loopback, so
+    lookalike names cannot bypass the CWE-306 bind guard.
+    """
+    if not host:
+        return False
+    candidate = host.strip()
+    if candidate.lower() == "localhost":
+        return True
+    if candidate.startswith("[") and candidate.endswith("]"):
+        # Bracketed IPv6 literal, e.g. "[::1]".
+        candidate = candidate[1:-1]
+    try:
+        return ipaddress.ip_address(candidate).is_loopback
+    except ValueError:
+        # Not an IP literal and not "localhost" -> treat as non-loopback.
+        return False
 
 
 class A2AServer:

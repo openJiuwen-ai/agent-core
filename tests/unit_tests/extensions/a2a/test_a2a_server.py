@@ -22,7 +22,8 @@ from fastapi import FastAPI
 from openjiuwen.core.controller.schema.task import TaskStatus
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.core.single_agent.schema.agent_result import AgentResult, Artifact, Part
-from openjiuwen.extensions.a2a.a2a_server import A2AAgentExecutor, A2AServer
+from openjiuwen.extensions.a2a.a2a_server import A2AAgentExecutor, A2AServer, _is_loopback_host
+from openjiuwen.extensions.a2a.a2a_server_adapter import A2AServerAdapter
 
 
 class TestA2AServer:
@@ -176,3 +177,110 @@ class TestA2AServer:
                 protocol_binding="GRPC",
                 interface_url="https://grpc.example.com/a2a",
             )
+
+    @pytest.mark.parametrize(
+        ("host", "expected"),
+        [
+            ("127.0.0.1", True),
+            ("127.8.8.8", True),
+            ("::1", True),
+            ("localhost", True),
+            ("LOCALHOST", True),
+            ("127.example.com", False),
+            ("example.com", False),
+            ("8.8.8.8", False),
+            ("::", False),
+            ("", False),
+            (None, False),
+        ],
+    )
+    def test_is_loopback_host_should_fail_closed_for_non_ip_literals(self, host, expected):
+        assert _is_loopback_host(host) is expected
+
+    @pytest.mark.asyncio
+    async def test_serve_should_refuse_non_loopback_host_without_token(self):
+        server = A2AServer(
+            agent_card=AgentCard(id="demo-a2a-agent", name="Demo A2A Agent", description="demo"),
+        )
+
+        with pytest.raises(ValueError, match="not a loopback address"):
+            await server._serve(host="0.0.0.0", port=8000)
+
+
+class TestA2AServerAdapter:
+    @pytest.mark.parametrize(
+        ("host", "expected"),
+        [
+            ("localhost", True),
+            ("LOCALHOST", True),
+            ("127.0.0.1", True),
+            ("127.8.8.8", True),
+            ("::1", True),
+            ("[::1]", True),
+            ("127.example.com", False),
+            ("example.com", False),
+            ("8.8.8.8", False),
+            ("::", False),
+            ("", False),
+        ],
+    )
+    def test_is_loopback_host_should_fail_closed_for_non_ip_literals(self, host, expected):
+        assert A2AServerAdapter._is_loopback_host(host) is expected
+
+    def test_resolve_bind_address_should_default_explicit_bind_host_port_to_8000(self):
+        assert A2AServerAdapter._resolve_bind_address(None, "0.0.0.0") == ("0.0.0.0", 8000)
+        assert A2AServerAdapter._resolve_bind_address(None, "127.0.0.1") == ("127.0.0.1", 8000)
+
+    def test_resolve_bind_address_should_keep_interface_url_port_when_bind_host_set(self):
+        assert (
+            A2AServerAdapter._resolve_bind_address("http://example.com:9000/a2a/jsonrpc", "0.0.0.0")
+            == ("0.0.0.0", 9000)
+        )
+
+    def test_resolve_bind_address_should_derive_loopback_host_from_interface_url(self):
+        assert (
+            A2AServerAdapter._resolve_bind_address("http://127.0.0.1:9000/a2a/jsonrpc", None)
+            == ("127.0.0.1", 9000)
+        )
+        assert (
+            A2AServerAdapter._resolve_bind_address("http://[::1]:9000/a2a/jsonrpc", None)
+            == ("::1", 9000)
+        )
+
+    def test_resolve_bind_address_should_fall_back_to_loopback_for_public_interface_url(self):
+        assert (
+            A2AServerAdapter._resolve_bind_address("http://example.com:9000/a2a/jsonrpc", None)
+            == ("127.0.0.1", 9000)
+        )
+
+    def test_resolve_bind_address_should_default_to_loopback_without_port(self):
+        assert A2AServerAdapter._resolve_bind_address(None, None) == ("127.0.0.1", None)
+
+    def test_adapter_should_allow_loopback_bind_host_without_token(self):
+        adapter = A2AServerAdapter(
+            adapter_id="agent-loopback",
+            agent_card=AgentCard(id="agent-loopback"),
+            bind_host="127.0.0.1",
+        )
+
+        assert adapter._serve_host == "127.0.0.1"
+        assert adapter._serve_port == 8000
+
+    def test_adapter_should_refuse_non_loopback_bind_host_without_token(self):
+        with pytest.raises(ValueError, match="not a loopback address"):
+            A2AServerAdapter(
+                adapter_id="agent-public",
+                agent_card=AgentCard(id="agent-public"),
+                bind_host="0.0.0.0",
+            )
+
+    def test_adapter_should_allow_non_loopback_bind_host_with_token(self):
+        adapter = A2AServerAdapter(
+            adapter_id="agent-public",
+            agent_card=AgentCard(id="agent-public"),
+            bind_host="0.0.0.0",
+            auth_token="secret-token",
+        )
+
+        assert adapter._serve_host == "0.0.0.0"
+        assert adapter._serve_port == 8000
