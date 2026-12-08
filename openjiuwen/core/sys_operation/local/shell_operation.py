@@ -12,9 +12,13 @@ import shutil
 from typing import Optional, Dict, Any, AsyncIterator, Callable, List, Literal, Tuple
 
 import pathlib
+
+import anyio
+
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import LogEventType, sys_operation_logger
-from openjiuwen.core.sys_operation.local.utils import OperationUtils, StreamEvent, StreamEventType
+from openjiuwen.core.sys_operation.local.utils import InvokeData, OperationUtils, StreamEvent, StreamEventType
+from openjiuwen.core.sys_operation.managed_shell import current_managed_shell, wait_for_cleanup
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.sys_operation.result.base_result import build_operation_error_result
 from openjiuwen.core.sys_operation.shell import BaseShellOperation, ShellType
@@ -399,12 +403,15 @@ class ShellOperation(BaseShellOperation):
             stderr = asyncio.subprocess.PIPE
             stdin = asyncio.subprocess.DEVNULL
 
-        ticket = reserve_shell_spawn()
+        managed = current_managed_shell(self) if not background and not stream else None
+        ticket = None if managed is not None else reserve_shell_spawn()
         owner = None
         creation = None
         process = None
         try:
             owner = create_process_owner()
+            if managed is not None and owner is None:
+                raise RuntimeError("Background execution requires local process-tree ownership")
             subprocess_kw = owner.spawn_options() if owner is not None else {}
             if use_shell:
                 args = self._wrap_command_with_buffering(args) if (stream and not background) else args
@@ -426,31 +433,36 @@ class ShellOperation(BaseShellOperation):
             process = await asyncio.shield(creation)
             if owner is not None:
                 owner.attach(process.pid)
-            adopt_shell_process(ticket, process, owner)
+            if ticket is not None:
+                adopt_shell_process(ticket, process, owner)
+            else:
+                owner.start()
+                managed.owner = owner
             return process
         except BaseException:
-            if creation is not None and process is None:
-                while not creation.done():
-                    try:
-                        await asyncio.shield(creation)
-                    except asyncio.CancelledError:
-                        continue  # Complete ownership cleanup even after repeated cancellation.
-                    except Exception:
-                        break  # The original spawn error is re-raised below.
-                if not creation.cancelled() and creation.exception() is None:
-                    process = creation.result()
-            try:
-                if owner is not None:
-                    owner.close()
-            finally:
-                # An unassigned Windows child is suspended, so closing an empty
-                # Job alone cannot stop it after an assignment failure.
-                if process is not None:
-                    terminate_shell_process(process)
-                    await asyncio.wait_for(process.wait(), timeout=5)
+            with anyio.CancelScope(shield=True):
+                if creation is not None and process is None:
+                    while not creation.done():
+                        try:
+                            await asyncio.shield(creation)
+                        except asyncio.CancelledError:
+                            continue  # Wait until the child is known and can be reaped.
+                        except Exception:
+                            break  # The original spawn error is re-raised below.
+                    if not creation.cancelled() and creation.exception() is None:
+                        process = creation.result()
+                try:
+                    if owner is not None:
+                        owner.close()
+                finally:
+                    # Closing an empty Job cannot stop an unassigned suspended child.
+                    if process is not None:
+                        terminate_shell_process(process)
+                        await asyncio.wait_for(process.wait(), timeout=5)
             raise
         finally:
-            finish_shell_spawn(ticket)
+            if ticket is not None:
+                finish_shell_spawn(ticket)
 
     async def execute_cmd(
             self,
@@ -546,18 +558,31 @@ class ShellOperation(BaseShellOperation):
                 if system_encoding and system_encoding.lower() not in ("utf-8", "utf8"):
                     lang_encoding = self._get_lang_encoding(system_encoding)
                     exec_env["LANG"] = f"C.{lang_encoding}"
+            managed = current_managed_shell(self)
             proc = await self._create_subprocess(command, actual_cwd, exec_env, shell_type=shell_type_enum)
-            track_sid = _track_shell_process(proc)
-
-            encoding = (options or {}).get("encoding", self._detect_shell_encoding())
-            process_handler = OperationUtils.create_handler(process=proc, encoding=encoding, timeout=timeout)
-            try:
-                invoke_data = await process_handler.invoke()
-            except BaseException:
-                terminate_shell_process(proc)
-                raise
-            finally:
-                _untrack_shell_process(track_sid, proc)
+            if managed is not None:
+                try:
+                    encoding = (options or {}).get("encoding", self._detect_shell_encoding())
+                    await managed.collect(proc, encoding)
+                finally:
+                    if managed.owner is not None:
+                        await wait_for_cleanup(managed.close(proc))
+                invoke_data = InvokeData(
+                    stdout=managed.stdout,
+                    stderr=managed.stderr,
+                    exit_code=managed.exit_code if managed.exit_code is not None else -1,
+                )
+            else:
+                track_sid = _track_shell_process(proc)
+                try:
+                    encoding = (options or {}).get("encoding", self._detect_shell_encoding())
+                    process_handler = OperationUtils.create_handler(process=proc, encoding=encoding, timeout=timeout)
+                    invoke_data = await process_handler.invoke()
+                except BaseException:
+                    terminate_shell_process(proc)
+                    raise
+                finally:
+                    _untrack_shell_process(track_sid, proc)
             invoke_exception = getattr(invoke_data, "exception", None)
             if isinstance(invoke_exception, asyncio.TimeoutError):
                 return _create_exec_cmd_err(f"execution timeout after {timeout} seconds",

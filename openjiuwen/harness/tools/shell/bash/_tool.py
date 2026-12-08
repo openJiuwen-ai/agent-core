@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
@@ -20,8 +21,10 @@ from typing import (
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import sys_operation_logger
-from openjiuwen.core.foundation.tool.base import Tool
-from openjiuwen.core.sys_operation import SysOperation
+from openjiuwen.core.foundation.tool.base import Tool, ToolBackgroundConfig
+from openjiuwen.core.foundation.tool.runtime import current_tool_execution
+from openjiuwen.core.sys_operation import OperationMode, SysOperation
+from openjiuwen.core.sys_operation.managed_shell import managed_shell_scope
 from openjiuwen.harness.prompts.tools import build_tool_card
 from openjiuwen.harness.tools.base_tool import ToolOutput
 from openjiuwen.harness.tools.shell.bash._output import (
@@ -93,8 +96,11 @@ class BashTool(Tool):
             agent_id: Optional[str] = None,
             **_kwargs: Any,
     ) -> None:
-        super().__init__(build_tool_card("bash", "BashTool", language, agent_id=agent_id))
         self._operation = operation
+        card = build_tool_card("bash", "BashTool", language, agent_id=agent_id)
+        if self._supports_managed_background():
+            card.background = ToolBackgroundConfig(allow_background=True)
+        super().__init__(card)
         self._permission = PermissionConfig(
             mode=PermissionMode(permission_mode),
             deny_patterns=PermissionConfig.compile_patterns(deny_patterns),
@@ -219,6 +225,20 @@ class BashTool(Tool):
             return default_timeout
         return float(p.timeout + _CALL_TIMEOUT_GRACE_SECONDS)
 
+    def _supports_managed_background(self) -> bool:
+        from openjiuwen.core.sys_operation.local.shell_operation import ShellOperation
+
+        return (
+            getattr(self._operation, "mode", None) == OperationMode.LOCAL
+            and type(self._operation.shell()) is ShellOperation
+        )
+
+    def get_background_timeout(self, inputs: dict[str, Any]) -> float | None:
+        """Opt in only explicit background calls to the owned local backend."""
+        if inputs.get("run_in_background") is True and self._supports_managed_background():
+            return self._resolve_timeout(inputs.get("timeout", 300))
+        return None
+
     def _build_history_path(self, session: Any) -> str:
         from openjiuwen.core.sys_operation.cwd import get_agent_history_root
         base_dir = get_agent_history_root()
@@ -245,8 +265,11 @@ class BashTool(Tool):
             if guard is not None:
                 return guard
 
-        current_cwd = get_cwd()
+        execution = current_tool_execution(self.card) if p.run_in_background else None
+        current_cwd = execution.cwd if execution is not None else get_cwd()
         resolved_cwd = p.workdir or current_cwd
+        if execution is not None and p.workdir and not Path(p.workdir).is_absolute():
+            resolved_cwd = str(Path(current_cwd) / Path(p.workdir).expanduser())
 
         if p.workdir and not os.path.isdir(resolved_cwd):
             return ToolOutput(success=False, error=f"workdir does not exist: {resolved_cwd}")
@@ -256,8 +279,8 @@ class BashTool(Tool):
         if p.description:
             sys_operation_logger.debug("BashTool: %s — %s", p.description, p.command)
 
-        # ── background execution ──────────────────────────────
-        if p.run_in_background:
+        # Legacy callers with no runtime/receiver keep the PID-only contract.
+        if p.run_in_background and execution is None:
             res = await self._operation.shell().execute_cmd_background(
                 p.command, cwd=resolved_cwd, shell_type=p.shell_type,
             )
@@ -275,10 +298,15 @@ class BashTool(Tool):
                 await _record_rm_targets_before_deletion(_history_path, rm_targets, self._operation)
 
         # ── normal execution ──────────────────────────────────
-        res = await self._operation.shell().execute_cmd(
-            p.command, cwd=resolved_cwd, timeout=p.timeout, shell_type=p.shell_type,
-        )
+        shell = self._operation.shell()
+        scope = managed_shell_scope(shell, execution.shell) if execution is not None else nullcontext()
+        with scope:
+            res = await shell.execute_cmd(
+                p.command, cwd=resolved_cwd, timeout=p.timeout, shell_type=p.shell_type,
+            )
         if res.code != StatusCode.SUCCESS.code:
+            if execution is not None:
+                return ToolOutput(success=False, error=res.message)
             # A post-launch failure (e.g. timeout) still carries output collected
             # before the kill in res.data; surface it instead of dropping it.
             partial = None
@@ -308,6 +336,15 @@ class BashTool(Tool):
         # ── post-execution: cross-reference history for missed deletions ──
         if _history_path is not None and not meaning.is_error:
             await _detect_and_record_deletions(_history_path)
+
+        if execution is not None:
+            # Do not persist full output through the legacy foreground renderer.
+            excerpt, _ = execution.shell.excerpt()
+            return ToolOutput(
+                success=not meaning.is_error,
+                data={"content": excerpt},
+                error=(meaning.message or f"Command exited with code {exit_code}") if meaning.is_error else None,
+            )
 
         content, is_error = render_tool_content(
             CommandOutput(

@@ -27,6 +27,7 @@ from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.foundation.tool import Tool
 from openjiuwen.core.foundation.tool import ToolCard, ToolExposure, ToolRegistry
 from openjiuwen.core.foundation.tool.base import render_tool_output
+from openjiuwen.core.foundation.tool.runtime import BackgroundLaunch, ToolExecutionContext, ToolRuntime
 from openjiuwen.core.foundation.tool.schema import ToolOutput
 from openjiuwen.core.foundation.llm.utils.request_sanitizer import EMPTY_TOOL_RESULT_TEXT
 from openjiuwen.core.foundation.tool.timeout import DEFAULT_TOOL_CALL_TIMEOUT, ToolCallTimeouts
@@ -304,6 +305,7 @@ class AbilityManager:
         self.execution_environment_resolver: Callable[[], Awaitable[ExecutionEnvironment]] | None = None
         self._tools: Dict[str, ToolCard] = {}
         self._tool_registry = ToolRegistry()
+        self._tool_runtime: ToolRuntime | None = None
         self._workflows: Dict[str, WorkflowCard] = {}
         self._agents: Dict[str, AgentCard] = {}
         self._hidden_agent_names: set[str] = set()
@@ -329,6 +331,12 @@ class AbilityManager:
     def tool_registry(self) -> ToolRegistry:
         """Return this manager's background policy registry."""
         return self._tool_registry
+
+    def attach_tool_runtime(self, runtime: ToolRuntime | None) -> None:
+        """Attach a host-managed runtime using this manager's policy registry."""
+        if runtime is not None and runtime.registry is not self._tool_registry:
+            raise ValueError("ToolRuntime must use this AbilityManager's ToolRegistry")
+        self._tool_runtime = runtime
 
     def set_tool_call_timeouts(self, config: ToolCallTimeouts | dict | None) -> None:
         """Update timeout cards without replacing registered cards or their owners."""
@@ -2152,6 +2160,45 @@ class AbilityManager:
                 tool_call, session, tag, callback_context,
             )
 
+    async def _try_background_call(
+        self, tool: Tool, inputs: Any, tool_card: ToolCard, tool_call: ToolCall,
+        session: Session, callback_context: AgentCallbackContext | None,
+    ) -> Tuple[Any, ToolMessage] | None:
+        runtime = self._tool_runtime
+        if runtime is None or session is None or callback_context is None or not isinstance(inputs, dict):
+            return None
+        requested = runtime.background_timeout(tool, inputs)
+        if requested is None:
+            return None
+
+        from openjiuwen.core.sys_operation.cwd import get_cwd
+        from openjiuwen.core.sys_operation.execution_environment import current_execution_environment
+
+        limit = min(requested, MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT)
+        resilience = tool_card.properties.get("resilience")
+        if "call_timeout" in tool_card.model_fields_set or (isinstance(resilience, dict) and "timeout_s" in resilience):
+            configured = self._resolve_call_timeout(tool_card)
+            if configured is not None:
+                limit = min(limit, configured)
+        origin_turn_id = callback_context.extra.get("origin_turn_id") or ""
+        result = await runtime.execute(
+            tool,
+            inputs,
+            ToolExecutionContext(session, get_cwd(), limit, current_execution_environment(), callback_context),
+            origin_turn_id=origin_turn_id,
+            tool_call_id=tool_call.id,
+        )
+        if isinstance(result, BackgroundLaunch):
+            return result, ToolMessage(
+                content=f"started background job {result.task_id}",
+                tool_call_id=tool_call.id,
+                metadata={"background_task_id": result.task_id, "background_pending": True},
+            )
+        return result, ToolMessage(
+            content=self._render_tool_result(tool, tool_call, result),
+            tool_call_id=tool_call.id,
+        )
+
     async def _execute_single_tool_call_bound(
             self,
             tool_call: ToolCall,
@@ -2199,6 +2246,11 @@ class AbilityManager:
             if call_timeout is None:
                 call_timeout = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
             try:
+                background_result = await self._try_background_call(
+                    tool, tool_args, tool_card, tool_call, session, callback_context,
+                )
+                if background_result is not None:
+                    return background_result
                 call_timeout = self._resolve_configured_invocation_timeout(
                     tool, tool_card, tool_args, call_timeout, budget_is_hard_limit=budget_is_hard_limit,
                 )
