@@ -535,10 +535,12 @@ class TaskManager:
                         if task.task_id in self._parent_to_children:
                             self._collect_all_children(task.task_id, children_ids)
 
-                    # Add child tasks
+                    # Add child tasks that were not matched by the primary filter
+                    existing_ids = {t.task_id for t in result_tasks}
                     for cid in children_ids:
-                        if cid in self.tasks:
+                        if cid in self.tasks and cid not in existing_ids:
                             result_tasks.append(self.tasks[cid])
+                            existing_ids.add(cid)
 
             if not deep_copy:
                 return result_tasks
@@ -705,10 +707,12 @@ class TaskManager:
                     if task.task_id in self._parent_to_children:
                         self._collect_all_children(task.task_id, children_ids)
 
-                # Add child tasks
+                # Add child tasks that were not matched by the primary filter
+                existing_ids = {t.task_id for t in result_tasks}
                 for cid in children_ids:
-                    if cid in self.tasks:
+                    if cid in self.tasks and cid not in existing_ids:
                         result_tasks.append(self.tasks[cid])
+                        existing_ids.add(cid)
 
             tasks = result_tasks
 
