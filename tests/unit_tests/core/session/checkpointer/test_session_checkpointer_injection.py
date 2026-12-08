@@ -171,3 +171,30 @@ async def test_agent_step_api_follows_a_delegating_wrapper():
         ("end", True),
         "settle",
     ]
+
+
+@pytest.mark.asyncio
+async def test_agent_step_api_follows_nested_delegating_wrappers():
+    """The delegate chain must be followed to its end, not one level only.
+
+    Regression for hosts stacking two wrappers (e.g. metrics around context
+    snapshots): the second layer left the step calls on the outer wrapper's
+    inherited no-ops, silently dropping crash-resume checkpoints again.
+    """
+    delegate = StepSpyCheckpointer()
+    session = Session(
+        session_id="s-wrapped-2",
+        checkpointer=DelegatingWrapper(DelegatingWrapper(delegate)),
+    )
+
+    await session.save_agent_step(1, "q", final=True)
+    assert session.begin_agent_steps() == StepResume(iteration=2, query="q")
+    await session.end_agent_steps(interrupted=False)
+    session.settle_agent_steps()
+
+    assert delegate.calls == [
+        ("save", 1, "q", True),
+        "begin",
+        ("end", False),
+        "settle",
+    ]
