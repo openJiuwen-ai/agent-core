@@ -302,6 +302,87 @@ async def test_stored_replies_keep_what_the_model_returned(
     assert [reply.metadata.get("responses_items", {}).get("items") for reply in replies] == saved_items
 
 
+_LOOKUP_PARAMS = {"type": "object", "properties": {"company": {"type": "string"}}, "required": ["company"]}
+_PRICE_PARAMS = {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["invoke", "stream"])
+async def test_tool_added_mid_task_is_announced_in_place(fake_model_server, runner, streaming):
+    """A tool the task adds after round 1 is announced in the input; each request starts as the one before.
+
+    On OpenAI's own host, where the item is documented: the top-level tools and the instructions stay
+    the same, each request's input starts with the whole input of the one before, the announcement sits
+    just before the reply it came with, and the model can call the new tool.
+    """
+    suffix = "stream" if streaming else "invoke"
+    agent = ReActAgent(card=AgentCard(id=f"stock_agent_{suffix}"))
+    agent.configure(ReActAgentConfig(
+        model_name="gpt-test", max_iterations=4, prompt_template=[{"role": "system", "content": "You trade."}]
+    ))
+    agent.set_llm(Model(
+        ModelClientConfig(
+            client_provider="OpenAI", api_key="mock-api-key", api_base="https://api.openai.com/v1",
+            verify_ssl=False, api_mode="responses",
+        ),
+        ModelRequestConfig(model="gpt-test"),
+    ))
+    prices: list[str] = []
+    price_card = ToolCard(
+        id=f"get_price_{suffix}", name="get_price", description="Latest price of a stock code.",
+        input_params=_PRICE_PARAMS,
+    )
+
+    def get_price(code: str) -> str:
+        prices.append(code)
+        return "12.5"
+
+    def lookup_code(company: str) -> str:
+        # The task finds it needs another tool and adds it while it runs.
+        Runner.resource_mgr.add_tool(LocalFunction(card=price_card, func=get_price), tag=agent.card.id)
+        agent.ability_manager.add(price_card)
+        return f"{company}-7731"
+
+    lookup_card = ToolCard(
+        id=f"lookup_code_{suffix}", name="lookup_code", description="Stock code of a company.",
+        input_params=_LOOKUP_PARAMS,
+    )
+    Runner.resource_mgr.add_tool(LocalFunction(card=lookup_card, func=lookup_code), tag=agent.card.id)
+    agent.ability_manager.add(lookup_card)
+    fake_model_server.add_reply(tool_calls=[FakeToolCall(name="lookup_code", arguments={"company": "ACME"})])
+    fake_model_server.add_reply(
+        tool_calls=[FakeToolCall(name="get_price", arguments={"code": "ACME-7731"}, call_id="call_2")]
+    )
+    fake_model_server.add_reply(text="ACME-7731 trades at 12.5.")
+    try:
+        answer = await _answer(
+            agent, "Find the stock code of ACME, then its price.",
+            streaming=streaming, conversation_id=f"stock_{suffix}",
+        )
+    finally:
+        Runner.resource_mgr.remove_tool([lookup_card.id, price_card.id])
+
+    first, second, third = [request.body for request in fake_model_server.requests]
+    assert (answer, prices) == ("ACME-7731 trades at 12.5.", ["ACME-7731"])
+    assert [tool["name"] for tool in first["tools"]] == ["lookup_code"]
+    assert second["tools"] == third["tools"] == first["tools"]
+    assert second["instructions"] == third["instructions"] == first["instructions"]
+    assert second["input"][:len(first["input"])] == first["input"]
+    assert third["input"][:len(second["input"])] == second["input"]
+    announcement = {
+        "type": "additional_tools",
+        "role": "developer",
+        "tools": [{"type": "function", "name": "get_price", "description": "Latest price of a stock code.",
+                   "parameters": _PRICE_PARAMS}],
+    }
+    assert second["input"][-1] == announcement
+    # In the third request it stays where it was, just before reply 2's call to the new tool.
+    position = len(second["input"]) - 1
+    assert third["input"][position] == announcement
+    reply_call = third["input"][position + 1]
+    assert (reply_call["type"], reply_call["name"]) == ("function_call", "get_price")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True], ids=["invoke", "stream"])
 async def test_camera_task_puts_the_picture_inside_its_call_output_on_openai(
