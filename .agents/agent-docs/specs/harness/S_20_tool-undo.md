@@ -60,8 +60,9 @@ files:
    （`<外层编号>:target`）记录。分发工具仍按上一句设为串行，否则它运行的工具前后两次扫描会混入同一步里别的调用的改动。
    经分发创建定时任务只占一个操作编号，只读查询不占编号。
 3. **记录先于执行**：意图记录写不进存储时，该调用被跳过（`_skip_tool_calls`），返回错误结果给模型。
-4. **不经确认不执行**：`plan_revert` 只计算并保存撤销单；`apply_revert` 才执行。`initiator=HUMAN` 时会话须没有正在运行的轮。
+4. **不经确认不执行**：`plan_revert` 只计算并保存撤销单；`apply_revert` 才执行。`initiator=HUMAN` 时会话须没有正在运行的轮（按计数，见不变量 22）。
    `apply_revert` 先用相同选择重算撤销单，`signature` 与确认时不同则拒绝且不做任何改动。
+   确认后的撤销执行到底：调用方被取消（一次或多次）时撤销照常做完、记下结果、发出事件，然后向调用方抛出取消。
 5. **同一对象从新到旧连带**：两个对象相同指 kind 与 key 相同；`PATH`/`EXTERNAL` 还包括互为上下级的路径；
    `ENVIRONMENT` 与其中的 `PACKAGE`（键 `<env>::<name>`）相同；`PATH` 与其下的 `ENVIRONMENT`、`PACKAGE` 相同（删除目录会删掉其中的环境）。选中操作之后、未撤销、本身不是撤销、改过相同对象的操作递归加入，按 `op_id` 降序执行。
 6. **灰显的操作不能被直接选中**：有 `planning.blockers` 的操作直接选中时被拒绝；被连带进来时执行其可撤部分，其余列在 `PlannedOperation.blockers`。
@@ -79,9 +80,16 @@ files:
      按包恢复时只列撤销单改过的包；环境已不在而撤销要恢复它时键为环境本身。只有成功读取调用后包清单的环境才能进行这项比较。
    - 外部路径与调用后读回的状态比较；调用后没读回（`after_taken=False`）的不比较。
    标注不影响执行：动作照常运行，人的改动被覆盖或删除，不另存。`signature` 含每个动作的 `overwrites`，确认后又出现新的人为改动时拒绝执行（不变量 4）。
+   部分撤销已完成的动作（不变量 23）先从撤销单去掉，再标注：某对象最新那个操作的动作已完成时，用仍要执行的次新操作调用后的状态比较。
+   例：#1 `printf v1 > a.txt`、#2 `printf v2 > a.txt && printf x > b.txt`，撤销 #1 时 #2 写回 `a.txt` 成功、删除 `b.txt` 失败，#1 写回失败；
+   重试时 `a.txt` 与 #1 调用后的 `v1` 比较，人改成别的内容时标 `changed`，没人改时不标。
    例：`mkdir -p out && printf 'v1' > out/report.md` 之后，人改了 `out/report.md`、新建了 `out/drafts/a.md`，撤销单上删除 `out/report.md`
    的动作标 `{"out/report.md": "changed"}`，删除 `out` 的动作标 `{"out/drafts": "added"}`；执行后 `out/` 整个删除，结果 `COMPLETED`。
-8. **失败不扩散**：某操作含失败、结果未知、待回执或已取消的动作时，撤销单中更早的、与它共享对象的操作全部记 `SKIPPED`；被跳过的操作将它涉及的所有对象继续向更早的操作传递；无关操作照常执行；撤销单结果为 `PARTIAL`。
+8. **失败不扩散**：某操作有动作失败、结果未知、待回执或已取消时，只有这些动作要放回的对象向更早的操作传递（`manager._action_objects`）：
+   写回、删除、权限动作是它的路径，环境动作是该环境，外部路径动作是该路径，由包列表生成的命令是该管理器的全局包，
+   模型给的撤销命令、撤销工具和停止进程只是它们自己的进程对象。撤销单中更早的、与这些对象相关（不变量 5）的操作全部记 `SKIPPED`；
+   被跳过的操作将它涉及的所有对象继续向更早的操作传递；其余操作照常执行；撤销单结果为 `PARTIAL`。
+   例：上例 #2 只有删除 `b.txt` 失败，只改过 `a.txt` 的 #1 照常撤销；#1 的写回也失败时，再早改过 `a.txt` 的操作被跳过。
    一个操作只有在没有 `FAILED`、`UNKNOWN`、`SKIPPED`、`CANCELLED`、`PENDING` 的动作时才算撤销（填 `reverted_by`）；有 `PENDING` 的操作仍可再撤（不变量 18）。
 9. **撤销是终态**：每次执行产生一条 `tool_name="revert"`、`revert_of=[…]` 的操作记录，执行前后同样扫描工作区和依赖环境（清单列出它改回的路径，基线随之更新），
    不列全局包、不备份外部路径。它本身不能撤销（`planning.blockers` 只返回 `FINAL_REVERT`），也不会被连带（见 5）。
@@ -96,11 +104,18 @@ files:
 12. **模型的撤销必经人确认**：`revert_operations` 每次调用都由 `RevertConfirmRail` 先 `plan_revert(initiator=MODEL)`，以撤销单发起确认中断
     （`InterruptRequest.metadata["revert_plan"]`；`ui_options` 只给 `allow_once`、`reject` 两项，宿主不提供"记住"），不适用自动确认；人批准后 rail 把撤销单号写进调用参数，工具才 `apply_revert`；人拒绝时作废撤销单、不执行工具。
     编号不存在或灰显时直接拒绝调用，不打扰人。模型发起的撤销说明只作为工具结果返回，不进待写说明。
+    rail 不在内存里保存撤销单号：恢复时从回答对应的中断请求取（`find_own_answer(...).request.metadata["revert_plan"]["plan_id"]`），
+    进程在暂停与恢复之间重启也不丢。同一调用之后又被别的 rail 暂停时，这次回答在下一次恢复里带回（`is_carried_answer`）：带回的同意照样批准，带回的拒绝不再作废撤销单。
+    `revert_operations` 以 `initiator=MODEL` 和本会话 ID 调用 `apply_revert`，人工单或别的会话的撤销单按"不在等待确认"拒绝。
+    发布的 `payload_schema` 不含 `auto_confirm`、`persist_allow`；宿主仍发来时接受并忽略。
 13. **没有结果的调用照样列出、不可撤销**：`status=INTENDED` 的记录不论 `changes` 是否为空都在清单中（`planning.listed`），因为它可能改了东西却没来得及记录。
     记录它的管理器正在执行它（`_inflight`）时视为仍在运行：`OperationView.interrupted=False`，理由 `it is still running`；
     否则视为已中断：`interrupted=True`，理由 `planning.INTERRUPTED`。被取消的调用不会触发调用后回调，所以外层 `AFTER_INVOKE` 结束本轮时清掉本会话的执行中标记；
     进程退出后新管理器没有这些标记，读到的同一条记录即为已中断。已中断的调用不推断改动（`files`、`revert` 为空），直接选中时被拒绝，也不会被连带（它没有对象）。
     "仍在运行"只有记录它的管理器知道：另一个管理器在调用进行中读同一份存储会把它看成已中断。工作区锁保证同一目录同时只有一个管理器记录（见 10）。
+    模型选中仍在运行的操作时拒绝，原因 `#n it is still running`。撤销自己的记录（`revert_of` 非空）在执行期间同样算仍在运行。
+    撤销执行到一半进程退出时，下一轮开始（`begin_round`）把这条记录改为 `FAILED`、对应撤销单从 `APPLYING` 改为 `PARTIAL`，
+    并给模型留一条说明（id `interrupted-revert-<号>`，只留一次），如 `The revert of #2, #1 (#3) stopped before it finished, so part of it may have run; …`。
 14. **依赖包只撤销本次调用改过的**：调用新建的环境（`packages_before[env] is None`）撤销时整个删除。
     调用改变已有环境时，记录每个变化的包（`PACKAGE` 改动，键 `<env>::<name>`，值为调用前后的版本）。两种情况都把调用后的完整包列表记在 `packages_after`（不变量 7）。
     虚拟环境和 npm 项目（`environment_manager` 为 `python` 或 `npm`）撤销时只处理这些包：有调用前版本的装回该版本，调用前没有的卸载，已经是调用前状态的跳过，
@@ -158,6 +173,9 @@ files:
     沙箱中的调用不读本机的列表，`generated_cannot` 记 `GLOBAL_IN_SANDBOX`（`the call ran in a sandbox, so what it installed, removed or changed there with <管理器> is not recorded and is not reverted`）。
 
 22. 人工确认与新一轮进入同一会话锁。人工撤销执行期间，新消息和定时轮次等到恢复完成再开始。模型可在自己的轮次内发起撤销。
+    管理器按会话数正在进行的轮（`_running` 计数，`begin_round` 加 1、`end_round` 减 1）：同一会话同时有几轮时全部结束才算空闲；
+    因工作区被占而不记录的轮也计数（不变量 10）。回答中断的恢复（查询是 `InteractiveInput`）沿用暂停的那一轮，不另起轮号。
+    `UNAVAILABLE`、`AVAILABLE` 在释放会话锁之后发出，监听者可在回调里再调用管理器（如重新列清单、制定撤销单）。
 23. 确认成功的动作编号保存在原操作的 `completed_actions`。重新制定撤销单只列剩余动作。命令发送前登记 `inflight_commands`，回执与完成标记一起落库。工具分派后抛错、本地 Bash 已启动后超时（`ExecuteCmdData.timed_out`），或进程在回执落库前中断，动作记为 `UNKNOWN`。重试只显示待核实的命令，禁止自动重发。
     人工单允许用 `verified_actions` 将已核实生效的命令记入完成记录。模型只能请求撤销，不能代替人作此认定。
 24. 工作区路径及声明的外部路径执行文件恢复时逐级固定真实父目录。目录被同名文件或链接替换时，恢复目录对象，再写入子项。重建的目录先给所有者读写权限，子文件写完后从深到浅恢复并核对原权限。删除环境后核对目录项确已消失。
@@ -202,7 +220,7 @@ files:
 | `rail() -> RevertRail` | 只取记录 rail |
 | `async list_rounds(session_id, *, limit=None) -> list[RoundView]` | 新轮在前；每轮只含 `planning.listed` 为真的操作：改过东西、作用于工作区外，或还没有结果（见不变量 13） |
 | `async plan_revert(session_id, op_ids, *, initiator=HUMAN, reason="") -> RevertPlan` | 见不变量 4–7；所选操作不存在、已撤销或按不变量 6 不可直接选择时抛 `BaseError` |
-| `async apply_revert(approval, *, round_number=None) -> RevertResult` | 见不变量 4、7–9；返回含每个动作结果与给模型的 `note`。`RevertApproval(plan_id, cancelled_actions=[], verified_actions=[])` 拒绝未知字段 |
+| `async apply_revert(approval, *, round_number=None, initiator=None, session_id=None) -> RevertResult` | 见不变量 4、7–9；返回含每个动作结果与给模型的 `note`。`RevertApproval(plan_id, cancelled_actions=[], verified_actions=[])` 拒绝未知字段。`initiator`、`session_id` 给出时须与撤销单一致，否则按"不在等待确认"拒绝（不变量 12） |
 | `async decline_revert(plan_id) -> RevertPlan` | 撤销单作废 |
 | `bind_workspace(root, *, sandboxed, kept_dirs=frozenset())` / `check_workspace(root)` | 由 rail 调用；沙箱中不扫描文件 |
 | `async stored_session_id(owner) -> str \| None` | 从持久化数据取回宿主所有者对应的 Core 会话 ID |
@@ -213,7 +231,7 @@ files:
 
 | 事件 | 优先级 | 行为 |
 |---|---|---|
-| `BEFORE_INVOKE`（外层） | 10000 | 认领工作区、轮号 +1、后台建立首次扫描；失败以 `AbortError` 中止本轮 |
+| `BEFORE_INVOKE`（外层） | 10000 | 认领工作区、轮号 +1（回答中断的恢复沿用暂停的轮，不变量 22）、给中途退出的撤销留说明（不变量 13）、后台建立首次扫描；失败以 `AbortError` 中止本轮 |
 | `ON_USER_MESSAGE`（内层） | 1 | 把待写说明写进本轮上下文并保存，保存后出队（不变量 1）；失败以 `AbortError` 中止本轮 |
 | `AFTER_MODEL_CALL`（内层） | 1 | 再执行一次 `prepare_agent`，把刚给模型的、可能有改动的工具设为串行（不变量 2） |
 | `BEFORE_TOOL_CALL`（内层） | 1 | 在其他 rail 决定调用会运行之后记录意图并扫描 |
@@ -242,7 +260,7 @@ files:
 | `revert_operations` | `op_ids`（必填）、`reason`（必填） | 经确认后执行，返回撤销说明；未经确认的调用返回错误 |
 
 两个工具的卡片显式声明 `exposure=ToolExposure.DIRECT`：开启渐进式工具加载（`progressive_tool_enabled`）时也直接给模型，不藏在 `tool_search` 后面。
-两个工具都在 `UNTRACKED_TOOLS` 中：列清单不是操作，撤销由 `apply_revert` 自己记录。中断通过 `payload_schema` 发布 `RevertConfirmPayload`。宿主可传该类型或同结构的字典，例如 `{"approved": true, "cancelled_actions": ["7:1"]}`。未知字段被拒绝，只有人工单支持 `verified_actions`。
+两个工具都在 `UNTRACKED_TOOLS` 中：列清单不是操作，撤销由 `apply_revert` 自己记录。中断通过 `payload_schema` 发布 `RevertConfirmPayload` 的格式（不含 `auto_confirm`、`persist_allow`，见不变量 12）。宿主可传该类型或同结构的字典，例如 `{"approved": true, "cancelled_actions": ["7:1"]}`。未知字段被拒绝，只有人工单支持 `verified_actions`。
 
 ### 撤销动作的顺序与执行
 
