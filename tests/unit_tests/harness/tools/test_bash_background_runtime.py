@@ -45,14 +45,24 @@ async def background_call(monkeypatch, tmp_path):
     manager.add_ability(tool.card, tool)
     agent = SimpleNamespace(agent_callback_manager=AgentCallbackManager(sid))
 
-    async def call(script, *, timeout=10):
-        (tmp_path / "job.py").write_text(script, encoding="utf-8")
-        args = [sys.executable, "job.py"]
+    call_count = 0
+
+    async def call(script, *, timeout=10, background=True, auto_after_ms=None):
+        nonlocal call_count
+        call_count += 1
+        tool.card.background.auto_background_after_ms = auto_after_ms
+        manager.add(tool.card)
+        source = tmp_path / f"job_{call_count}.py"
+        source.write_text(script, encoding="utf-8")
+        args = [sys.executable, source.name]
         command = subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
-        request = ToolCall(id="call-1", type="function", name=tool.card.name, arguments=json.dumps({
-            "command": command, "workdir": str(tmp_path), "run_in_background": True,
+        inputs = {
+            "command": command, "workdir": str(tmp_path),
             "shell_type": "cmd" if os.name == "nt" else "sh", "timeout": timeout,
-        }))
+        }
+        if background is not None:
+            inputs["run_in_background"] = background
+        request = ToolCall(id="call-1", type="function", name=tool.card.name, arguments=json.dumps(inputs))
         ctx = AgentCallbackContext(agent=agent, extra={"origin_turn_id": "turn-1"})
         [result] = await manager.execute(ctx, request, session, parallel_tool_calls=False)
         return result
@@ -122,6 +132,16 @@ async def test_denial_capacity_and_silent_cancellation(background_call, tmp_path
     saturated, message = await call(script)
     assert not saturated.success and "Too many background tasks" in message.content
     assert not message.metadata
+
+    # Capacity limits handoff, not fast foreground calls.
+    fast, message = await call("print('before-tail-' + 'x' * 5000)", background=None, auto_after_ms=4000)
+    assert fast.success and not message.metadata
+    assert "before-tail-" + "x" * 5000 in message.content
+    saturated, message = await call(script, background=False, auto_after_ms=200)
+    assert not saturated.success and "Too many background tasks" in message.content
+    assert not message.metadata
+    assert [task.task_id for task in runtime.list_running_tasks(sid)] == [task_id]
+
     assert await runtime.cancel_task(task_id) == "cancelled"
     assert await runtime.cancel_task(task_id) == "already_terminal"
     runtime.mark_receipt_written(task_id)
@@ -137,17 +157,21 @@ async def test_denial_capacity_and_silent_cancellation(background_call, tmp_path
 
 
 @pytest.mark.asyncio
-async def test_abort_before_handoff_reaps_process(background_call, monkeypatch, tmp_path):
+@pytest.mark.parametrize("explicit", [True, False])
+async def test_abort_before_handoff_reaps_process(background_call, monkeypatch, tmp_path, explicit):
     runtime, call, sid, _ = background_call
     completed = asyncio.Queue()
     runtime.set_task_completed_callback(completed.put_nowait)
     spawned = asyncio.Queue()
+    collect = ManagedShellRun.collect
 
-    async def pause_before_ready(self, process, encoding):
+    async def observe_spawn(self, process, encoding):
         spawned.put_nowait(process)
-        await asyncio.Event().wait()
+        if explicit:
+            await asyncio.Event().wait()  # Abort while explicit handoff is still preparing.
+        await collect(self, process, encoding)
 
-    monkeypatch.setattr(ManagedShellRun, "collect", pause_before_ready)
+    monkeypatch.setattr(ManagedShellRun, "collect", observe_spawn)
     calling = asyncio.create_task(call("""
 from pathlib import Path
 import subprocess
@@ -157,7 +181,7 @@ child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
 Path('child.tmp').write_text(str(child.pid))
 Path('child.tmp').rename('child.pid')
 time.sleep(30)
-"""))
+""", background=explicit, auto_after_ms=None if explicit else 5000))
     process = await asyncio.wait_for(spawned.get(), 5)
     marker = tmp_path / "child.pid"
     async with asyncio.timeout(5):
@@ -181,11 +205,64 @@ time.sleep(30)
 
 
 @pytest.mark.asyncio
-async def test_hard_timeout_reports_after_output_and_cleanup(background_call):
+async def test_automatic_handoff_preserves_pid_and_output(background_call, tmp_path):
     runtime, call, sid, _ = background_call
     completed = asyncio.Queue()
     runtime.set_task_completed_callback(completed.put_nowait)
-    result, _ = await call("import time; print('before-timeout', flush=True); time.sleep(30)", timeout=2)
+    result, receipt = await call("""
+from pathlib import Path
+import os
+import time
+with Path('pids').open('a') as log:
+    log.write(str(os.getpid()) + '\\n')
+print('before-handoff', flush=True)
+while not Path('release').exists():
+    time.sleep(0.01)
+print(f'after-handoff:{os.getpid()}', flush=True)
+""", background=False, auto_after_ms=400)
+    task_id = result.data["background_task_id"]
+    assert receipt.metadata == {"background_task_id": task_id, "background_pending": True}
+    await runtime.abort_turn(sid, "turn-1")
+    assert runtime.list_running_tasks(sid)
+    runtime.mark_receipt_written(task_id)
+    (tmp_path / "release").touch()
+    event = await asyncio.wait_for(completed.get(), 8)
+    [pid] = (tmp_path / "pids").read_text().splitlines()
+    assert event.status == "completed"
+    assert "before-handoff" in event.output_excerpt and f"after-handoff:{pid}" in event.output_excerpt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auto_after_ms", [2000, 2500])
+async def test_hard_deadline_precedes_or_ties_handoff(background_call, monkeypatch, auto_after_ms):
+    runtime, call, sid, _ = background_call
+    completed = asyncio.Queue()
+    runtime.set_task_completed_callback(completed.put_nowait)
+    spawned = []
+    collect = ManagedShellRun.collect
+
+    async def observe_spawn(self, process, encoding):
+        spawned.append(process)
+        await collect(self, process, encoding)
+
+    monkeypatch.setattr(ManagedShellRun, "collect", observe_spawn)
+    result, message = await call("import time; time.sleep(30)", timeout=2,
+                                 background=False, auto_after_ms=auto_after_ms)
+    assert not result.success and "execution timeout" in message.content and not message.metadata
+    [process] = spawned
+    assert process.returncode is not None and completed.empty() and not runtime.list_running_tasks(sid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auto_after_ms", [None, 400])
+async def test_hard_timeout_reports_after_output_and_cleanup(background_call, auto_after_ms):
+    runtime, call, sid, _ = background_call
+    completed = asyncio.Queue()
+    runtime.set_task_completed_callback(completed.put_nowait)
+    result, _ = await call(
+        "import time; print('before-timeout', flush=True); time.sleep(30)",
+        timeout=2, background=auto_after_ms is None, auto_after_ms=auto_after_ms,
+    )
     runtime.mark_receipt_written(result.data["background_task_id"])
     event = await asyncio.wait_for(completed.get(), 8)
     assert event.status == "timed_out" and event.exit_code is not None
