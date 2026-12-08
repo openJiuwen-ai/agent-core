@@ -539,7 +539,9 @@ async def test_published_baseline_cleanup_failure_releases_lease_and_keeps_succe
     await service._process_batch_event("local", "active", _batch())
     completion = asyncio.get_running_loop().create_future()
     await service._process_queue_item(("finish", "local", "active", None, completion))
-    assert completion.result() is None
+    assert completion.result() == {
+        "completed_ids": {"notes/one"}, "errors": {}, "auxiliary_errors": [],
+    }
     assert len(results) == 1
     assert pipeline._context_ordinary_pages(tmp_path / "workspace/context")
     assert active_sandbox_ids(tmp_path) == ()
@@ -691,16 +693,18 @@ async def test_agent_fallback_uses_same_snapshot_after_concurrent_retirement(
 
     async def failed_agent(**kwargs):
         assert (kwargs["sandbox_path"] / "context" / old).is_file()
+        errors = kwargs["validate_result"]("done", kwargs["sandbox_path"])
+        assert errors
         async with context_update_lock(tmp_path):
             retire_page(tmp_path, old)
             pipeline._render_context_navigation(live)
         attempted.append("agent")
-        raise pipeline._pipeline_error("model output requires fallback")
+        raise pipeline.quality_error("no_body_change", errors[0], exhausted=True)
 
     async def failed_balanced(**kwargs):
         assert (kwargs["sandbox"] / "context" / old).is_file()
         attempted.append("balanced")
-        raise pipeline._pipeline_error("model output requires fallback")
+        raise pipeline.quality_error("balanced_response", "complete response stayed invalid", exhausted=True)
 
     monkeypatch.setattr(pipeline, "run_personal_context_agent", failed_agent)
     monkeypatch.setattr(service, "_filesystem_balanced_model_attempt", failed_balanced)

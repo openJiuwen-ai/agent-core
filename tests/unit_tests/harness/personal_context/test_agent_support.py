@@ -2084,18 +2084,17 @@ async def test_length_continuation_exhausts_after_three_automatic_attempts(
     sandbox.mkdir()
     validation_calls: list[str] = []
 
-    result, errors, invocation_failed = await agent_support._invoke_and_validate(
-        agent,
-        session,
-        [UserMessage(content="build context")],
-        sandbox,
-        lambda text, _path: validation_calls.append(text) or [],
-        query="build context",
-    )
+    with pytest.raises(BaseError, match="agent length continuation exhausted") as captured:
+        await agent_support._invoke_and_validate(
+            agent,
+            session,
+            [UserMessage(content="build context")],
+            sandbox,
+            lambda text, _path: validation_calls.append(text) or [],
+            query="build context",
+        )
 
-    assert result == ""
-    assert errors == ["agent length continuation exhausted"]
-    assert invocation_failed is True
+    assert captured.value.details["fallback_allowed"] is False
     assert len(agent.invocations) == 4
     assert validation_calls == []
     assert all(not isinstance(message, AssistantMessage) for message in agent.context_history)
@@ -2120,18 +2119,17 @@ async def test_length_continuation_rejects_unsafe_history_without_appending_turn
         lambda *_args, **_kwargs: False,
     )
 
-    result, errors, invocation_failed = await agent_support._invoke_and_validate(
-        agent,
-        session,
-        [UserMessage(content="build context")],
-        sandbox,
-        lambda text, _path: validation_calls.append(text) or [],
-        query="build context",
-    )
+    with pytest.raises(BaseError, match="agent length continuation history is unsafe") as captured:
+        await agent_support._invoke_and_validate(
+            agent,
+            session,
+            [UserMessage(content="build context")],
+            sandbox,
+            lambda text, _path: validation_calls.append(text) or [],
+            query="build context",
+        )
 
-    assert result == ""
-    assert errors == ["agent length continuation history is unsafe"]
-    assert invocation_failed is True
+    assert captured.value.details["fallback_allowed"] is False
     assert len(agent.invocations) == 1
     assert validation_calls == []
     assert agent.context_history == [UserMessage(content="build context"), truncated]
@@ -2300,7 +2298,7 @@ async def test_agent_authored_pending_does_not_trigger_repair_and_keeps_multi_to
 
 
 @pytest.mark.asyncio
-async def test_run_personal_context_agent_repairs_in_same_session_after_invoke_error_with_closed_history(
+async def test_run_personal_context_agent_rejects_invoke_error_with_closed_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     events: list[tuple[str, Any]] = []
@@ -2326,25 +2324,21 @@ async def test_run_personal_context_agent_repairs_in_same_session_after_invoke_e
     sandbox.mkdir()
     messages = [UserMessage(content="summarize logical-1")]
 
-    output = await agent_support.run_personal_context_agent(
-        model_client=cast(Any, object()),
-        model_request=cast(Any, object()),
-        sandbox_path=sandbox,
-        messages=messages,
-        validate_result=lambda _text, _path: [],
-    )
+    with pytest.raises(BaseError, match="agent invocation failed") as captured:
+        await agent_support.run_personal_context_agent(
+            model_client=cast(Any, object()),
+            model_request=cast(Any, object()),
+            sandbox_path=sandbox,
+            messages=messages,
+            validate_result=lambda _text, _path: pytest.fail("incomplete request cannot be validated"),
+        )
 
-    assert output == "fixed"
+    assert captured.value.details["fallback_allowed"] is False
+    assert "secret-token" not in str(captured.value)
+    assert isinstance(captured.value.__cause__, RuntimeError)
     assert len(created["agents"]) == 1
-    agent = created["agents"][0]
-    assert len(agent.invocations) == 2
-    assert agent.invocations[0][1] is agent.invocations[1][1]
-    repair_query = cast(dict[str, str], agent.invocations[1][0])["query"]
-    assert "修正" in repair_query
-    assert "model failed" not in repair_query
-    assert "secret-token" not in repair_query
-    assert len(messages) == 2
-    assert isinstance(messages[-1], UserMessage)
+    assert len(created["agents"][0].invocations) == 1
+    assert messages == [UserMessage(content="summarize logical-1")]
 
 
 @pytest.mark.asyncio
@@ -2363,7 +2357,7 @@ async def test_run_personal_context_agent_repairs_in_same_session_after_invoke_e
         StatusCode.AGENT_CONTROLLER_TOOL_EXECUTION_PROCESS_ERROR,
     ],
 )
-async def test_run_personal_context_agent_repairs_for_allowlisted_invoke_status_with_closed_history(
+async def test_run_personal_context_agent_rejects_runtime_status_with_closed_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: StatusCode
 ) -> None:
     events: list[tuple[str, Any]] = []
@@ -2386,22 +2380,24 @@ async def test_run_personal_context_agent_repairs_for_allowlisted_invoke_status_
     sandbox = tmp_path / "sandbox"
     sandbox.mkdir()
 
-    output = await agent_support.run_personal_context_agent(
-        model_client=cast(Any, object()),
-        model_request=cast(Any, object()),
-        sandbox_path=sandbox,
-        messages=[UserMessage(content="summarize logical-1")],
-        validate_result=lambda _text, _path: [],
-    )
+    with pytest.raises(BaseError, match="execution failed") as captured:
+        await agent_support.run_personal_context_agent(
+            model_client=cast(Any, object()),
+            model_request=cast(Any, object()),
+            sandbox_path=sandbox,
+            messages=[UserMessage(content="summarize logical-1")],
+            validate_result=lambda _text, _path: pytest.fail("incomplete request cannot be validated"),
+        )
 
-    assert output == "fixed"
+    assert captured.value.status == status
+    assert captured.value.details["fallback_allowed"] is False
+    assert isinstance(captured.value.__cause__, BaseError)
     assert len(created["agents"]) == 1
-    assert len(created["agents"][0].invocations) == 2
-    assert created["agents"][0].invocations[0][1] is created["agents"][0].invocations[1][1]
+    assert len(created["agents"][0].invocations) == 1
 
 
 @pytest.mark.asyncio
-async def test_run_personal_context_agent_clean_redo_after_invoke_error_without_context(
+async def test_run_personal_context_agent_does_not_redo_invoke_error_without_context(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     events: list[tuple[str, Any]] = []
@@ -2414,20 +2410,19 @@ async def test_run_personal_context_agent_clean_redo_after_invoke_error_without_
     sandbox.mkdir()
     messages = [UserMessage(content="summarize logical-1")]
 
-    output = await agent_support.run_personal_context_agent(
-        model_client=cast(Any, object()),
-        model_request=cast(Any, object()),
-        sandbox_path=sandbox,
-        messages=messages,
-        validate_result=lambda _text, _path: [],
-    )
+    with pytest.raises(BaseError, match="agent invocation failed") as captured:
+        await agent_support.run_personal_context_agent(
+            model_client=cast(Any, object()),
+            model_request=cast(Any, object()),
+            sandbox_path=sandbox,
+            messages=messages,
+            validate_result=lambda _text, _path: pytest.fail("incomplete request cannot be validated"),
+        )
 
-    assert output == "clean"
-    assert len(created["agents"]) == 2
+    assert captured.value.details["fallback_allowed"] is False
+    assert len(created["agents"]) == 1
     assert len(created["agents"][0].invocations) == 1
-    assert len(created["agents"][1].invocations) == 1
     assert created["agents"][0].invocations[0][1] is created["sessions"][0]
-    assert created["agents"][1].invocations[0][1] is created["sessions"][1]
     assert messages == [UserMessage(content="summarize logical-1")]
 
 
