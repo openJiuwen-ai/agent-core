@@ -2167,6 +2167,12 @@ class AbilityManager:
         runtime = self._tool_runtime
         if runtime is None or session is None or callback_context is None or not isinstance(inputs, dict):
             return None
+        if callback_context.extra.get("_allow_background_launch") is False:
+            parameter = getattr(tool, "background_request_parameter", None)
+            if isinstance(parameter, str) and inputs.get(parameter):
+                error = "Background execution is paused until a user message or interaction reply arrives."
+                return ToolOutput(success=False, error=error), ToolMessage(content=error, tool_call_id=tool_call.id)
+            return None  # Automatic handoff is disabled; a foreground command is still allowed.
         requested = runtime.background_timeout(tool, inputs)
         if requested is None:
             return None

@@ -89,6 +89,7 @@ class BackgroundNoticeArbiter:
         self._pending: dict[str, ToolTaskCompleted] = {}
         self._seen: set[tuple[str, int, str]] = set()
         self._claim: NoticeClaim | None = None
+        self._writing_claim = False
 
     def publish(self, event: ToolTaskCompleted) -> bool:
         key = (event.session_id, event.run_generation, event.task_id)
@@ -141,11 +142,14 @@ class BackgroundNoticeArbiter:
 
     async def inject(self, context: "ModelContext", turn: BackgroundTurn) -> bool:
         """Write one internal message, then acknowledge by its stable identity."""
+        if self._writing_claim:
+            return False
         if self._claim is not None:
             self._resolve_claim(context, self._claim)
         claim = self.claim(turn)
         if claim is None:
             return False
+        self._writing_claim = True
         try:
             await context.add_messages(claim.message())
         except BaseException:
@@ -156,6 +160,8 @@ class BackgroundNoticeArbiter:
             except Exception:
                 pass
             raise
+        finally:
+            self._writing_claim = False
         return self._resolve_claim(context, claim)
 
     async def settle_receipts(

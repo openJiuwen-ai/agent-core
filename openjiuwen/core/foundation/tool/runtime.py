@@ -355,6 +355,11 @@ class ToolRuntime:
             return run.completion
         return self._terminal.get(task_id)
 
+    def has_detached_work(self, session_id: str) -> bool:
+        """A compatible reader can stay open while a completion is outstanding."""
+        return any(run.detached and not run.discarded and run.task.session_id == session_id
+                   for run in self._runs.values())
+
     def unwritten_receipts(self, session_id: str, turn_id: str) -> list[ToolTask]:
         """Find detached calls whose receipts this turn still has to settle."""
         return [

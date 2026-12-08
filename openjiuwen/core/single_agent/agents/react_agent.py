@@ -3399,6 +3399,7 @@ class ReActAgent(BaseAgent):
             if background_turn is not None:
                 ctx.extra["_background_turn"] = background_turn
                 ctx.extra["origin_turn_id"] = background_turn.turn_id
+                ctx.extra["_allow_background_launch"] = background_turn.allow_background
         if isinstance(inputs, dict):
             turn_state = inputs.get("_turn_state")
             if turn_state is not None:
@@ -3426,7 +3427,8 @@ class ReActAgent(BaseAgent):
                 user_input = ctx.inputs.query
                 # A continuation round carries no new query: it picks the
                 # preserved context of a paused round back up in place.
-                resume_continuation = bool(ctx.extra.get("_resume_continuation"))
+                system_turn = background_turn is not None and background_turn.system
+                resume_continuation = system_turn or bool(ctx.extra.get("_resume_continuation"))
                 if not user_input and not resume_continuation:
                     raise ValueError("Input must contain 'query'")
 
@@ -3584,7 +3586,10 @@ class ReActAgent(BaseAgent):
                             tools_revision = self.ability_manager.registry_revision
 
                         if background_turn is not None:
-                            await notices.inject(context, background_turn)
+                            written = await notices.inject(context, background_turn)
+                            if system_turn and iteration == start_iteration and not written:
+                                invoke_inputs.result = {"output": "", "result_type": "answer"}
+                                break
 
                         try:
                             ai_message = await self._call_model(
