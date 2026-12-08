@@ -87,6 +87,11 @@ class PrefixCompactProcessorConfig(BaseModel):
     # ContextProcessorRail derives this from the owning ReActAgent config.
     # Direct processor users remain affinity-off unless they opt in explicitly.
     enable_kv_cache_affinity: bool = Field(default=False)
+    # Opt-in: use the streaming model API for the internal compression call.
+    # The chunk stream is aggregated into a single message so the compression
+    # result stays identical to the non-streaming path. Disabled by default so
+    # the existing non-streaming behavior is unchanged.
+    use_streaming: bool = Field(default=False)
 
     @model_validator(mode="before")
     @classmethod
@@ -161,6 +166,7 @@ class PrefixCompactProcessor(ContextProcessor):
         super().__init__(config)
         self._model: Model | None = None
         self._compression_executor: CompressionExecutor | None = None
+        self._use_streaming = getattr(config, "use_streaming", False)
         model_client = getattr(config, "model_client", None)
         model = getattr(config, "model", None)
         if model_client is not None and model is not None:
@@ -501,10 +507,28 @@ class PrefixCompactProcessor(ContextProcessor):
 
         invoke_kwargs, identity = self._build_compressor_affinity(context)
         try:
-            return await self._compression_executor.invoke(
-                request,
-                **invoke_kwargs,
+            if self._use_streaming:
+                result = await self._compression_executor.invoke_stream(
+                    request,
+                    **invoke_kwargs,
+                )
+            else:
+                result = await self._compression_executor.invoke(
+                    request,
+                    **invoke_kwargs,
+                )
+            usage = getattr(result, "usage", None)
+            logger.info(
+                "[CompressionUsage] processor=%s streaming=%s model=%s "
+                "input_tokens=%s output_tokens=%s total_tokens=%s",
+                self.processor_type(),
+                self._use_streaming,
+                getattr(usage, "model_name", None),
+                getattr(usage, "input_tokens", None),
+                getattr(usage, "output_tokens", None),
+                getattr(usage, "total_tokens", None),
             )
+            return result
         finally:
             if identity is not None:
                 await self._cleanup_compressor_cache(identity)
