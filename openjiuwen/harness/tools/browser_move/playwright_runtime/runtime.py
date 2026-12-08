@@ -3778,7 +3778,9 @@ class BrowserRuntimeRail(AgentRail):
         }
         stored = state.setdefault("structured_evidence", [])
         signature = cls._evidence_signature(record)
-        stored[:] = [item for item in stored if not isinstance(item, dict) or cls._evidence_signature(item) != signature]
+        stored[:] = [
+            item for item in stored if not isinstance(item, dict) or cls._evidence_signature(item) != signature
+        ]
         stored.append(record)
         stored[:] = bounded_source_records(stored, 20)
         save_phase(session, state)
