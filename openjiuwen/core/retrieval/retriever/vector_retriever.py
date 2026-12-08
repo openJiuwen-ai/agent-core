@@ -6,7 +6,7 @@ Vector Retriever Implementation
 Retriever implementation based on vector store.
 """
 
-from typing import List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
@@ -41,6 +41,7 @@ class VectorRetriever(Retriever):
         top_k: int = 5,
         score_threshold: Optional[float] = None,
         mode: Literal["vector", "sparse", "hybrid"] = "vector",
+        filters: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> List[RetrievalResult]:
         """
@@ -51,6 +52,7 @@ class VectorRetriever(Retriever):
             top_k: Number of results to return
             score_threshold: Score threshold
             mode: Retrieval mode (only supports vector=vector retrieval)
+            filters: Metadata filter conditions passed through to the vector store
             **kwargs: Additional parameters
 
         Returns:
@@ -79,13 +81,14 @@ class VectorRetriever(Retriever):
         search_results = await self.vector_store.search(
             query_vector=query_vector,
             top_k=top_k,
+            filters=filters,
         )
         # If vector retrieval returns no results, fallback to BM25
         if not search_results:
             search_results = await self.vector_store.sparse_search(
                 query_text=query,
                 top_k=top_k,
-                filters=None,
+                filters=filters,
             )
 
         # Convert to RetrievalResult
@@ -124,6 +127,7 @@ class VectorRetriever(Retriever):
         query: str,
         top_k: int = 5,
         mode: Literal["vector", "sparse", "hybrid"] = "vector",
+        filters: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> List[SearchResult]:
         """
@@ -133,6 +137,7 @@ class VectorRetriever(Retriever):
             query: Query string
             top_k: Number of results to return
             mode: Retrieval mode (only supports vector=vector retrieval)
+            filters: Metadata filter conditions passed through to the vector store
             **kwargs: Additional parameters
 
         Returns:
@@ -149,13 +154,14 @@ class VectorRetriever(Retriever):
         search_results = await self.vector_store.search(
             query_vector=query_vector,
             top_k=top_k,
+            filters=filters,
         )
         # If vector retrieval returns no results, fallback to BM25
         if not search_results:
             search_results = await self.vector_store.sparse_search(
                 query_text=query,
                 top_k=top_k,
-                filters=None,
+                filters=filters,
             )
 
         return search_results
