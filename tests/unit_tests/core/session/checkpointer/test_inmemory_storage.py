@@ -20,6 +20,28 @@ from openjiuwen.core.session.internal.workflow import WorkflowSession
 from openjiuwen.core.session.state.agent_state import StateCollection
 
 
+class _NotJSONSerializable:
+    """测试用本地自定义类（非 openjiuwen.* 模块）：JSON 序列化器对其抛
+    TypeError（见 openjiuwen.core.graph.store.serde._json_prepare）。"""
+
+    def __init__(self):
+        self.value = "x"
+
+
+# 序列化器相关环境变量：用例统一在 json 序列化器下运行，用 monkeypatch 隔离。
+_SERIALIZER_ENV_VARS = (
+    "OPENJIWEN_CHECKPOINT_SERIALIZER",
+    "OPENJIWEN_CHECKPOINT_HMAC_KEY",
+    "OPENJIWEN_CHECKPOINT_ALLOW_PLAIN_PICKLE",
+)
+
+
+@pytest.fixture
+def json_serializer_env(monkeypatch):
+    for var in _SERIALIZER_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+
 @pytest.mark.asyncio
 async def test_inmemory_agent_storage_save_recover_exists_and_clear():
     storage = AgentStorage()
@@ -120,3 +142,36 @@ async def test_inmemory_interactive_resume_with_resumable_graph_recovers():
     await checkpointer.pre_workflow_execute(session, InteractiveInput())
 
     assert session.state().get("k") == "v"
+
+
+@pytest.mark.asyncio
+async def test_inmemory_agent_storage_save_unserializable_state_does_not_raise(
+    json_serializer_env,
+):
+    """save 遇不可序列化状态：不抛异常、不落盘（按契约不向上冒泡）。"""
+    storage = AgentStorage()
+    session = AgentSession(session_id="session-bad", config=Config())
+    session.agent_id = Mock(return_value="agent-bad")
+    session.state().update({"obj": _NotJSONSerializable()})
+
+    await storage.save(session)
+
+    assert await storage.exists(session) is False
+
+
+@pytest.mark.asyncio
+async def test_inmemory_workflow_storage_save_unserializable_state_does_not_raise(
+    json_serializer_env,
+):
+    """WorkflowStorage.save 遇不可序列化状态不冒泡异常，state 不落盘。"""
+    storage = WorkflowStorage()
+    parent = AgentSession(session_id="session-wf-bad", config=Config())
+    session = WorkflowSession(
+        workflow_id="wf-bad", parent=parent, session_id="session-wf-bad"
+    )
+    session.state().update({"obj": _NotJSONSerializable()})
+    session.state().commit()
+
+    await storage.save(session)
+
+    assert await storage.exists(session) is False

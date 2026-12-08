@@ -422,7 +422,19 @@ class BaseSingleStateStorage(Storage, ABC):
     async def save(self, session: BaseSession):
         entity_id = self._get_entity_id(session)
         state = self._get_state_to_save(session)
-        state_blob = self.serde.dumps_typed(state)
+        try:
+            state_blob = self.serde.dumps_typed(state)
+        except TypeError as e:
+            # JSON 序列化器对不可安全往返的对象抛 TypeError（见 serde._json_prepare），
+            # save 写路径按契约不向上冒泡：记 warning 并跳过落盘。
+            session_logger.warning(
+                "Failed to serialize state",
+                event_type=LogEventType.CHECKPOINT_ERROR,
+                session_id=session.session_id(),
+                exception=e,
+                metadata={"operation": "serialize", "storage_type": "inmemory"},
+            )
+            return
         if state_blob:
             self.state_blobs[entity_id] = state_blob
 
@@ -468,12 +480,35 @@ class WorkflowStorage(Storage):
     async def save(self, session: BaseSession):
         workflow_id = session.workflow_id()
         state = session.state().get_state(copied=False)
-        state_blob = self.serde.dumps_typed(state)
+        try:
+            state_blob = self.serde.dumps_typed(state)
+        except TypeError as e:
+            # 序列化失败按 save 契约不冒泡：记 warning 并跳过该部分落盘。
+            session_logger.warning(
+                "Failed to serialize workflow state",
+                event_type=LogEventType.CHECKPOINT_ERROR,
+                session_id=session.session_id(),
+                workflow_id=workflow_id,
+                exception=e,
+                metadata={"operation": "serialize", "storage_type": "inmemory"},
+            )
+            state_blob = None
         if state_blob:
             self.state_blobs[workflow_id] = state_blob
 
         updates = session.state().get_updates()
-        updates_blob = self.serde.dumps_typed(updates)
+        try:
+            updates_blob = self.serde.dumps_typed(updates)
+        except TypeError as e:
+            session_logger.warning(
+                "Failed to serialize workflow updates",
+                event_type=LogEventType.CHECKPOINT_ERROR,
+                session_id=session.session_id(),
+                workflow_id=workflow_id,
+                exception=e,
+                metadata={"operation": "serialize", "storage_type": "inmemory"},
+            )
+            updates_blob = None
         if updates_blob:
             self.state_updates_blobs[workflow_id] = updates_blob
 

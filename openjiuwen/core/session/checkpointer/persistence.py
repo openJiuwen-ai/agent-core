@@ -82,8 +82,26 @@ class BaseStorage(Storage, ABC):
         self._serde: Serializer = create_checkpoint_serializer()
 
     def _serialize_state(self, state: Any) -> Optional[Tuple[str, bytes]]:
-        """Serialize state and return (dump_type, blob) tuple."""
-        return self._serde.dumps_typed(state)
+        """Serialize state and return (dump_type, blob) tuple.
+
+        Returns None when the state cannot be serialized (e.g. the JSON
+        serializer raises TypeError for objects that cannot round-trip), so
+        save callers treat it like any other serialize failure per their
+        contract instead of an exception bubbling out of ``save``.
+        """
+        try:
+            return self._serde.dumps_typed(state)
+        except TypeError as e:
+            # JSON 序列化器对不可安全往返的对象抛 TypeError（见 serde._json_prepare）。
+            # save 写路径按契约不向上冒泡：此处统一记 warning 并返回 None，
+            # 由调用方按各自返回契约处理（返回 False / 跳过该部分落盘）。
+            session_logger.warning(
+                "Failed to serialize state",
+                event_type=LogEventType.CHECKPOINT_ERROR,
+                error_message=str(e),
+                metadata={"operation": "serialize", "storage_type": "persistence"},
+            )
+            return None
 
     def _decode_dump_type(self, dump_type: Any) -> str:
         """Decode dump_type from bytes to string if needed."""
@@ -585,7 +603,18 @@ class GraphStore(Store):
 
     def _serialize_graph_state(self, graph_state: GraphState) -> Optional[Tuple[str, bytes]]:
         """Serialize graph state and return (dump_type, blob) tuple."""
-        return self._serde.dumps_typed(graph_state)
+        try:
+            return self._serde.dumps_typed(graph_state)
+        except TypeError as e:
+            # 与 BaseStorage._serialize_state 同口径：序列化失败不冒泡出 save，
+            # 记 warning 并返回 None，由 GraphStore.save 按其契约跳过落盘。
+            session_logger.warning(
+                "Failed to serialize graph state",
+                event_type=LogEventType.CHECKPOINT_ERROR,
+                error_message=str(e),
+                metadata={"operation": "serialize", "storage_type": "graph"},
+            )
+            return None
 
     def _decode_dump_type(self, dump_type: Any) -> str:
         """Decode dump_type from bytes to string if needed."""

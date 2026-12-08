@@ -153,8 +153,9 @@ class AgentStepStorage:
         """Rebuild the session state from the step records on disk.
 
         A writer process restores from its in-memory baseline without touching
-        the store at all. Any other process replays keys in order and truncates
-        from the first record that fails to deserialize.
+        the store at all. Any other process replays keys in order and skips
+        records that fail to deserialize; unreadable records are kept on disk
+        and never deleted, so no recoverable history is lost.
         """
         ids = self._ids(session)
         if ids is None:
@@ -172,22 +173,23 @@ class AgentStepStorage:
         )
 
         records: list[tuple[int, StepRecord]] = []
-        for index, key in enumerate(exact):
+        for key in exact:
             try:
                 records.append((self._seq_of(key, prefix), self._deserialize(raw[key])))
             except Exception as exc:
-                doomed = exact[index:]
-                await self._kv_store.batch_delete(doomed)
+                # 解析失败：跳过该条并告警，历史记录一律保留在盘上，严禁删除
+                # （评审要求 recover 不得清账）。HMAC fail-closed 等安全语义
+                # 不变——校验失败仍走本分支，记录不会被静默接受。
                 session_logger.warning(
-                    "Agent step record unreadable, truncating from %s",
+                    "Agent step record unreadable, skipping %s",
                     key,
                     event_type=LogEventType.CHECKPOINT_ERROR,
                     session_id=sid,
                     agent_id=aid,
                     error_message=str(exc),
-                    metadata={"storage_type": "persistence", "deleted_keys": len(doomed)},
+                    metadata={"storage_type": "persistence"},
                 )
-                break
+                continue
 
         context: dict = {}
         state: dict = {}
@@ -375,10 +377,15 @@ class AgentStepStorage:
         return "idle"
 
     def _serialize(self, record: StepRecord) -> bytes:
-        _, blob = self._serde.dumps_typed(record)
-        return blob
+        dump_type, blob = self._serde.dumps_typed(record)
+        # dump_type 与 blob 一起持久化（形如 b"json:<blob>"），读回时以记录
+        # 自带的前缀为准，不再依赖当前进程的序列化器环境配置；dump_type
+        # 不含 ':'，首个 ':' 即分隔符，其后是完整的原始 blob。
+        return dump_type.encode("utf-8") + b":" + blob
 
     def _deserialize(self, blob: Any) -> StepRecord:
-        # dump_type 与写入端一致：序列化器统一由
-        # OPENJIWEN_CHECKPOINT_SERIALIZER 选择，读写两端同源。
+        if isinstance(blob, bytes) and blob.startswith((b"json:", b"pickle:")):
+            dump_type, _, payload = blob.partition(b":")
+            return self._serde.loads_typed((dump_type.decode("utf-8"), payload))
+        # 旧格式记录无前缀：回退按当前序列化器的 dump_type 读取（向后兼容）。
         return self._serde.loads_typed((self._serde.dump_type, blob))

@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from openjiuwen.core.foundation.llm.schema.message import UserMessage
 from openjiuwen.core.foundation.store import DbBasedKVStore
 from openjiuwen.core.graph.store import create_checkpoint_serializer
+from openjiuwen.core.session.checkpointer.step_delta import StepRecord
 from openjiuwen.core.session.checkpointer.step_storage import (
     SESSION_NAMESPACE_AGENT_STEP,
     AgentStepStorage,
@@ -19,6 +20,19 @@ from openjiuwen.core.session.internal.agent import AgentSession
 from tests.unit_tests.core.session.checkpointer.test_persistence_storage import MockKVStore
 
 _SERDE = create_checkpoint_serializer()
+
+# 序列化器相关环境变量：用例统一在 json 序列化器下运行，用 monkeypatch 隔离。
+_SERIALIZER_ENV_VARS = (
+    "OPENJIWEN_CHECKPOINT_SERIALIZER",
+    "OPENJIWEN_CHECKPOINT_HMAC_KEY",
+    "OPENJIWEN_CHECKPOINT_ALLOW_PLAIN_PICKLE",
+)
+
+
+@pytest.fixture
+def json_serializer_env(monkeypatch):
+    for var in _SERIALIZER_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
 
 
 def make_session(sid: str, aid: str) -> AgentSession:
@@ -53,7 +67,11 @@ def keys(kv: MockKVStore, sid: str = "s1", aid: str = "agent-1") -> list[str]:
 
 
 def load(kv: MockKVStore, key: str):
-    return _SERDE.loads_typed((_SERDE.dump_type, kv._store[key]))
+    blob = kv._store[key]
+    if isinstance(blob, bytes) and blob.startswith((b"json:", b"pickle:")):
+        # 记录 blob 自带 dump_type 前缀，剥掉后按 json 解码
+        _, _, blob = blob.partition(b":")
+    return _SERDE.loads_typed((_SERDE.dump_type, blob))
 
 
 class _FlakyKVStore(MockKVStore):
@@ -164,7 +182,10 @@ async def test_recover_in_fresh_process_replays_and_continues_seq():
 
 
 @pytest.mark.asyncio
-async def test_recover_truncates_from_first_corrupt_record():
+async def test_recover_skips_unreadable_record_and_keeps_history(monkeypatch):
+    """解析失败记录：跳过该条并告警，历史记录一律保留在盘上、严禁删除。"""
+    import openjiuwen.core.session.checkpointer.step_storage as step_storage_module
+
     kv = MockKVStore()
     writer = AgentStepStorage(kv)
     session_a = make_session("s1", "agent-1")
@@ -176,14 +197,72 @@ async def test_recover_truncates_from_first_corrupt_record():
     assert len(ks) == 3
     kv._store[ks[1]] = b"garbage"
 
+    warnings = []
+    monkeypatch.setattr(
+        step_storage_module.session_logger,
+        "warning",
+        lambda *args, **kwargs: warnings.append((args, kwargs)),
+    )
+
     storage_b = AgentStepStorage(kv)
     session_b = make_session("s1", "agent-1")
     await storage_b.recover(session_b)
 
-    assert contents(session_b) == ["q"]
-    assert keys(kv) == [prefix() + "0" * 20]
-    await storage_b.append(session_b, kind="step", iteration=0, query="q")
-    assert keys(kv)[-1] == prefix() + "0" * 19 + "1"
+    # 坏记录被跳过：可读记录（含坏记录之后的 seq=2）仍被恢复
+    assert contents(session_b) == ["q", "a2"]
+    assert storage_b.status(session_b) == "resume_pending"
+    # 历史记录未被删除：三条 key 全部保留
+    assert keys(kv) == ks
+    assert any("unreadable" in str(args[0]) for args, _ in warnings)
+
+    # seq 连续性：跳过后新记录从最后一条已恢复记录的下一个 seq 追加
+    set_msgs(session_b, ["q", "a2", "a3"])
+    await storage_b.append(session_b, kind="step", iteration=2, query="q")
+    assert keys(kv)[-1] == prefix() + "0" * 19 + "3"
+
+
+@pytest.mark.asyncio
+async def test_legacy_unprefixed_record_still_recovered(json_serializer_env):
+    """旧格式记录（blob 无 dump_type 前缀）回退按当前序列化器读取。"""
+    kv = MockKVStore()
+    writer = AgentStepStorage(kv)
+    session_a = make_session("s1", "agent-1")
+    set_msgs(session_a, ["q", "a1"])
+    await writer.append(session_a, kind="step", iteration=0, query="q")
+
+    ks = keys(kv)
+    # 模拟旧版本写入的无前缀记录
+    kv._store[ks[0]] = kv._store[ks[0]].partition(b":")[2]
+
+    storage_b = AgentStepStorage(kv)
+    session_b = make_session("s1", "agent-1")
+    await storage_b.recover(session_b)
+
+    assert contents(session_b) == ["q", "a1"]
+
+
+def test_record_carries_dump_type_prefix_and_prefix_beats_ambient_config(json_serializer_env):
+    """序列化时把 dump_type 写入 blob 前缀；读取以记录自带前缀为准，
+    不依赖当前进程的序列化器配置。"""
+    storage = AgentStepStorage(MockKVStore())
+    record = StepRecord(
+        seq=0, iteration=0, kind="step", query="q", context=[], state=[], state_full=None
+    )
+    blob = storage._serialize(record)
+    assert blob.startswith(b"json:")
+    assert storage._deserialize(blob) == record
+
+    # 模拟读进程误配 pickle 序列化器：凭记录自带前缀仍按 json 正确读回
+    reader = AgentStepStorage(MockKVStore())
+    reader._serde = Mock()
+    reader._serde.dump_type = "pickle"
+    reader._serde.loads_typed = Mock(side_effect=lambda data: _SERDE.loads_typed(data))
+
+    parsed = reader._deserialize(blob)
+
+    assert parsed == record
+    reader._serde.loads_typed.assert_called_once()
+    assert reader._serde.loads_typed.call_args[0][0][0] == "json"
 
 
 @pytest.mark.asyncio
