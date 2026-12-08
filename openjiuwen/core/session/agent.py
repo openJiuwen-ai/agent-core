@@ -319,13 +319,15 @@ class Session:
         snapshots) and rely on ``__getattr__`` for passthrough. The base
         ``Checkpointer`` defines the step methods as no-ops, so such a wrapper
         silently drops them instead of reaching the delegate. Follow the
-        ``delegate`` chain down to its end so wrappers may nest arbitrarily.
+        ``delegate`` chain down to its end (delegates need not subclass
+        ``Checkpointer``; duck-typed implementations are followed too) with a
+        cycle guard.
         """
         checkpointer = self._inner.checkpointer()
         seen = {id(checkpointer)}
         while True:
             delegate = getattr(checkpointer, "delegate", None)
-            if delegate is None or not isinstance(delegate, Checkpointer) or id(delegate) in seen:
+            if delegate is None or delegate is checkpointer or id(delegate) in seen:
                 return checkpointer
             checkpointer = delegate
             seen.add(id(checkpointer))
