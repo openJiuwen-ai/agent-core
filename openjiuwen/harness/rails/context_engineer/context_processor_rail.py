@@ -72,6 +72,24 @@ _LOOP_BAILOUT_SPECS: Tuple[Tuple[str, str, str, str], ...] = (
 _SESSION_MEMORY_PROCESSOR_KEY = "SessionMemoryCompressor"
 
 
+def _safe_context_field(context: Any, name: str) -> str:
+    """Best-effort read of an identifier off a live context, for log fields only.
+
+    The checkpoint hooks log ``session_id`` / ``context_id`` to make a skipped
+    checkpoint diagnosable, but they must never let a diagnostic lookup raise:
+    these paths run inside a ``try`` that would otherwise turn the warning we
+    just added back into a silent failure. Handles both method
+    (``context.session_id()``) and plain attribute forms.
+    """
+    try:
+        value = getattr(context, name, None)
+        if callable(value):
+            value = value()
+        return str(value) if value is not None else "<unknown>"
+    except Exception:  # noqa: BLE001 - diagnostics must never break the hook
+        return "<unknown>"
+
+
 class ContextProcessorRail(DeepAgentRail):
     """Rail that configures context engine processors for the agent.
 
@@ -453,7 +471,30 @@ class ContextProcessorRail(DeepAgentRail):
             return
         try:
             flush_history = getattr(ctx.context, "history_flush", None) or self.history_flush
-            if not callable(flush_history) or not await flush_history():
+            if not callable(flush_history):
+                # No durability callback is wired on either the live context or
+                # this rail, so the iteration checkpoint cannot be written. This
+                # used to return silently, making a mis-assembled rail (one built
+                # without ``history_flush``) indistinguishable from a healthy one.
+                # The compressed window then survives only in memory until the
+                # round-end save_contexts + commit, and any cancel / error /
+                # restart in between falls back to the pre-compression baseline.
+                logger.warning(
+                    "[ContextProcessorRail] iteration checkpoint skipped: "
+                    "history_flush callback is not configured "
+                    "(session_id=%s context_id=%s) — check the rail assembly "
+                    "that built this ContextProcessorRail",
+                    _safe_context_field(ctx.context, "session_id"),
+                    _safe_context_field(ctx.context, "context_id"),
+                )
+                return
+            if not await flush_history():
+                logger.warning(
+                    "[ContextProcessorRail] iteration checkpoint skipped: "
+                    "history_flush returned False (session_id=%s context_id=%s)",
+                    _safe_context_field(ctx.context, "session_id"),
+                    _safe_context_field(ctx.context, "context_id"),
+                )
                 return
             await ctx.agent.context_engine.save_contexts(ctx.session)
             ctx.session.update_state({"_last_committed_history_timestamp": time.time()})
