@@ -87,7 +87,7 @@ def build_index_ddl(
             error_msg=f"Unsupported distance_metric: {distance_metric!r}",
         )
     _, opclass = _METRIC_OPS[metric]
-    idx_name = f"idx_{table_name}_{vector_column}_{cfg.index_type}"
+    idx_name = f"idx_{table_name}_{vector_column}_{cfg.index_type}_{metric}"
     if cfg.index_type == "ivfflat":
         return (
             f"CREATE INDEX IF NOT EXISTS {idx_name} "
@@ -157,19 +157,14 @@ class PGVectorStore(BaseVectorStore):
         if self._owns_engine:
             await self._engine.dispose()
 
-    async def ensure_tables(self, *, dim: int = 1024) -> None:
-        """Create metadata & vector tables and ANN index idempotently."""
-        if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+    async def ensure_tables(self, *, dim: Optional[int] = None) -> None:
+        """Create metadata & vector tables (and ANN index when `dim` is given) idempotently."""
+        if dim is not None and (isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0):
             raise build_error(
                 StatusCode.STORE_VECTOR_SCHEMA_INVALID,
                 error_msg=f"Vector dimension must be a positive integer, got {dim!r}",
             )
-        index_ddl = build_index_ddl(
-            schema_name=self._schema,
-            table_name=self._vectors_table,
-            field_config=self._field_config,
-            distance_metric=self._metric,
-        )
+        embedding_col = f"{self._vector_type}({dim})" if dim is not None else self._vector_type
         async with self._engine.begin() as conn:
             await conn.execute(
                 text(
@@ -192,7 +187,7 @@ class PGVectorStore(BaseVectorStore):
                         scope_id TEXT NOT NULL DEFAULT '',
                         user_id TEXT NOT NULL DEFAULT '',
                         content TEXT NOT NULL DEFAULT '',
-                        embedding {self._vector_type}({dim}) NOT NULL,
+                        embedding {embedding_col} NOT NULL,
                         metadata JSONB NOT NULL DEFAULT '{{}}'::jsonb,
                         updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                         PRIMARY KEY (collection_name, doc_id)
@@ -200,7 +195,22 @@ class PGVectorStore(BaseVectorStore):
                     """
                 )
             )
-            await conn.execute(text(index_ddl))
+            if dim is not None:
+                index_ddl = build_index_ddl(
+                    schema_name=self._schema,
+                    table_name=self._vectors_table,
+                    field_config=self._field_config,
+                    distance_metric=self._metric,
+                )
+                await conn.execute(text(index_ddl))
+
+    @staticmethod
+    def _extract_schema_dim(schema: CollectionSchema) -> Optional[int]:
+        for field_def in schema.fields:
+            if getattr(field_def.dtype, "value", str(field_def.dtype)) == "FLOAT_VECTOR":
+                if field_def.dim is not None:
+                    return int(field_def.dim)
+        return None
 
     async def create_collection(
         self,
@@ -209,6 +219,13 @@ class PGVectorStore(BaseVectorStore):
         **kwargs: Any,
     ) -> None:
         parsed = schema if isinstance(schema, CollectionSchema) else CollectionSchema.from_dict(schema)
+        schema_dim = self._extract_schema_dim(parsed)
+        if schema_dim is None:
+            raise build_error(
+                StatusCode.STORE_VECTOR_SCHEMA_INVALID,
+                error_msg=f"Collection schema for {collection_name!r} must define a FLOAT_VECTOR field with dim",
+            )
+        await self.ensure_tables(dim=schema_dim)
         async with self._engine.begin() as conn:
             await conn.execute(
                 text(
@@ -234,12 +251,18 @@ class PGVectorStore(BaseVectorStore):
             )
 
     async def collection_exists(self, collection_name: str, **kwargs: Any) -> bool:
-        async with self._engine.connect() as conn:
-            row = await conn.execute(
-                text(f"SELECT 1 FROM {self.fq_collections} WHERE collection_name = :name"),
-                {"name": collection_name},
-            )
-            return row.first() is not None
+        try:
+            async with self._engine.connect() as conn:
+                row = await conn.execute(
+                    text(f"SELECT 1 FROM {self.fq_collections} WHERE collection_name = :name"),
+                    {"name": collection_name},
+                )
+                return row.first() is not None
+        except Exception as exc:  # noqa: BLE001 — fresh DB before first create_collection
+            msg = str(exc).lower()
+            if "does not exist" in msg or "undefinedtable" in msg:
+                return False
+            raise
 
     async def get_schema(self, collection_name: str, **kwargs: Any) -> CollectionSchema:
         async with self._engine.connect() as conn:
@@ -266,7 +289,10 @@ class PGVectorStore(BaseVectorStore):
                 doc_id = str(doc.get("id") or uuid.uuid4())
                 vec = _extract_vector(doc)
                 if not vec:
-                    continue
+                    raise build_error(
+                        StatusCode.STORE_VECTOR_DOC_INVALID,
+                        error_msg=f"Document '{doc_id}' must contain a non-empty vector field",
+                    )
                 content = str(doc.get("text") or doc.get("content") or "")
                 meta = dict(doc.get("metadata") or {}) if isinstance(doc.get("metadata"), dict) else {}
                 for k, v in doc.items():
@@ -400,7 +426,15 @@ class PGVectorStore(BaseVectorStore):
             return [str(r[0]) for r in rows]
 
     async def update_schema(self, collection_name: str, operations: List[Any]) -> None:
-        return None
+        if not operations:
+            return None
+        raise build_error(
+            StatusCode.STORE_VECTOR_SCHEMA_INVALID,
+            error_msg=(
+                f"PGVectorStore.update_schema does not support live schema migrations "
+                f"for collection={collection_name!r} ({len(operations)} pending operation(s))"
+            ),
+        )
 
     async def update_collection_metadata(
         self, collection_name: str, metadata: Dict[str, Any]
@@ -412,7 +446,9 @@ class PGVectorStore(BaseVectorStore):
                     INSERT INTO {self.fq_collections} (collection_name, metadata_json, updated_at)
                     VALUES (:name, cast(:meta as jsonb), now())
                     ON CONFLICT (collection_name) DO UPDATE
-                      SET metadata_json = excluded.metadata_json, updated_at = now()
+                      SET metadata_json = COALESCE({self.fq_collections}.metadata_json, '{{}}'::jsonb)
+                                          || excluded.metadata_json,
+                          updated_at = now()
                     """
                 ),
                 {"name": collection_name, "meta": json.dumps(metadata, ensure_ascii=False)},

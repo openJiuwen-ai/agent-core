@@ -68,6 +68,7 @@ def test_build_index_ddl_supports_hnsw_and_ivfflat() -> None:
         field_config=PGVectorField(index_type="hnsw", m=24, ef_construction=128),
         distance_metric="cosine",
     )
+    assert "idx_openjiuwen_memory_vectors_embedding_hnsw_cosine" in hnsw
     assert "USING hnsw (embedding vector_cosine_ops) WITH (m = 24, ef_construction = 128)" in hnsw
 
     ivf = build_index_ddl(
@@ -76,6 +77,7 @@ def test_build_index_ddl_supports_hnsw_and_ivfflat() -> None:
         field_config=PGVectorField(index_type="ivfflat", lists=200),
         distance_metric="l2",
     )
+    assert "idx_mem_vecs_embedding_ivfflat_l2" in ivf
     assert "USING ivfflat (embedding vector_l2_ops) WITH (lists = 200)" in ivf
 
 
@@ -153,6 +155,38 @@ async def test_pg_vector_store_crud_and_filtered_search() -> None:
     await store.delete_docs_by_ids("user_memories", ["doc-1"])
     await store.delete_docs_by_filters("user_memories", {"user_id": "alice", "memory_type": "habit"})
     await store.update_collection_metadata("user_memories", {"version": 1})
+    assert any("|| excluded.metadata_json" in sql for sql, _ in engine.executed)
+    assert any("embedding extensions.vector(4)" in sql for sql, _ in engine.executed)
     await store.delete_collection("user_memories")
     assert any("DELETE FROM private.openjiuwen_memory_vectors" in sql for sql, _ in engine.executed)
     assert any("DELETE FROM private.openjiuwen_vector_collections" in sql for sql, _ in engine.executed)
+
+
+@pytest.mark.asyncio
+async def test_pg_vector_store_rejects_missing_vector_and_nonempty_update_schema() -> None:
+    engine = _FakeAsyncEngine()
+    store = PGVectorStore(engine=engine)  # type: ignore[arg-type]
+
+    # Missing vector in add_docs must raise STORE_VECTOR_DOC_INVALID instead of silently dropping
+    with pytest.raises(Exception):
+        await store.add_docs("user_memories", [{"id": "doc-no-vec", "text": "missing embedding"}])
+
+    # Empty update_schema is a no-op; non-empty operations must raise so migrator never advances schema_version
+    assert await store.update_schema("user_memories", []) is None
+    with pytest.raises(Exception):
+        await store.update_schema("user_memories", [object()])
+
+
+@pytest.mark.asyncio
+async def test_pg_vector_store_collection_exists_returns_false_on_fresh_database() -> None:
+    class _MissingTableConn:
+        async def execute(self, stmt, params=None):
+            raise RuntimeError('relation "public.openjiuwen_vector_collections" does not exist')
+
+    class _FreshEngine:
+        @asynccontextmanager
+        async def connect(self):
+            yield _MissingTableConn()
+
+    store = PGVectorStore(engine=_FreshEngine())  # type: ignore[arg-type]
+    assert await store.collection_exists("brand_new") is False
