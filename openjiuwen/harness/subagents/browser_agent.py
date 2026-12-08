@@ -8,6 +8,7 @@ import copy
 import dataclasses
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from uuid import uuid4
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.context_engine import ToolResultWindowProcessorConfig
@@ -561,6 +562,10 @@ def create_browser_agent(
     final_mcps = list(mcps or [])
     final_rails = list(rails or []) + injected_rails
 
+    # Checkpoint identity stays stable, but tools hold this live runtime instance.
+    # A concurrent browser subagent must never replace its helpers in Runner.
+    if not config_kwargs.get("tool_owner_id"):
+        config_kwargs["tool_owner_id"] = f"{final_card.id}:{uuid4().hex}"
     config_kwargs["parallel_tool_calls"] = False
     agent = create_deep_agent(
         model=browser_model,
@@ -580,6 +585,27 @@ def create_browser_agent(
         prompt_mode=prompt_mode,
         **config_kwargs,
     )
+
+    async def prepare_browser_tools() -> None:
+        from openjiuwen.core.runner import Runner
+
+        for tool in injected_tools:
+            # Restore released helpers, without bypassing pending event registration
+            # or reinstating an ability explicitly removed by the host.
+            if (agent.ability_manager.get(tool.card.name) is tool.card
+                    and Runner.resource_mgr.get_tool(tool.card.id) is None):
+                agent.ability_manager.add_ability(tool.card, tool)
+
+    async def release_browser_tools() -> None:
+        from openjiuwen.core.runner import Runner
+
+        for tool in injected_tools:
+            if Runner.resource_mgr.get_tool(tool.card.id) is tool:
+                Runner.resource_mgr.remove_tool(tool.card.id)
+
+    # Cleanup runs in reverse order: stop runtime activity before dropping helpers.
+    # Keep cards and concrete instances so the same agent can prepare another task.
+    agent.register_task_resource_cleanup(release_browser_tools, prepare=prepare_browser_tools)
     agent.register_task_resource_cleanup(
         browser_backend.release_task_resources,
         prepare=browser_backend.acquire_task_resources,
