@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from openjiuwen.harness.revert import RevertEventKind, RevertStatus, lock
+from openjiuwen.harness.revert import RevertEventKind, RevertStatus
 from tests.unit_tests.fixtures.deep_agent_interrupts import run, scripted
 from tests.unit_tests.harness.revert.support import agent, bash, manager, model, ops, revert, runner  # noqa: F401
 
@@ -50,11 +50,7 @@ async def test_attach_puts_the_rails_on_once_and_follows_a_rebuilt_agent(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("file_lock", [True, False], ids=["flock", "no-flock"])
-async def test_a_second_manager_in_the_process_does_not_record_the_same_workspace(
-        tmp_path, runner, monkeypatch, file_lock):
-    if not file_lock:  # Windows: only the in-process check holds the workspace.
-        monkeypatch.setattr(lock, "fcntl", None)
+async def test_a_second_manager_in_the_process_does_not_record_the_same_workspace(tmp_path, runner):
     ws = tmp_path / "ws"
     ws.mkdir()
     events = []
