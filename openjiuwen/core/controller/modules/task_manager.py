@@ -427,7 +427,7 @@ class TaskManager:
                         StatusCode.AGENT_CONTROLLER_TASK_PARAM_ERROR,
                         error_msg=f"{t.task_id} already exists!"
                     )
-                self.tasks[t.task_id] = t.model_copy()
+                self.tasks[t.task_id] = t.model_copy(deep=True)
 
                 # Update priority index
                 self._priority_index[t.priority].append(t.task_id)
@@ -745,10 +745,11 @@ class TaskManager:
 
                 old_task = self.tasks[t.task_id]
 
-                # Update task. Store a copy so later mutation of the caller's
-                # object cannot bypass the lock and corrupt internal state or
-                # the priority index (consistent with add_task).
-                self.tasks[t.task_id] = t.model_copy()
+                # Update task. Store a deep copy so later mutation of the
+                # caller's object cannot bypass the lock and corrupt internal
+                # state or the priority index (consistent with get_task and
+                # the other copy sites).
+                self.tasks[t.task_id] = t.model_copy(deep=True)
 
                 # Update priority index
                 # Always remove from old priority index first

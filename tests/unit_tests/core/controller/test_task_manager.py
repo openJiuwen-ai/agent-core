@@ -295,6 +295,7 @@ class TestTaskManager(unittest.IsolatedAsyncioTestCase):
         mutation must not leak into internal state nor desync the priority
         index (regression for update_task storing the passed object by
         reference while add_task stores a copy)."""
+        self.sample_task.metadata = {}
         await self.task_manager.add_task(self.sample_task)
 
         self.sample_task.priority = 9
@@ -303,6 +304,10 @@ class TestTaskManager(unittest.IsolatedAsyncioTestCase):
 
         stored = self.task_manager.tasks["task1"]
         self.assertEqual(stored.priority, 9)
+
+        # Container fields must be isolated as well, not only scalars.
+        self.sample_task.metadata["x"] = 1
+        self.assertNotIn("x", stored.metadata)
 
         # External mutation after the update must not leak into the manager.
         self.sample_task.priority = 1
