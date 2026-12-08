@@ -313,3 +313,18 @@ def test_recursive_delete_without_target_is_unresolvable(workspace: Path) -> Non
 
 def test_single_line_if_comparison_delete_is_detected(workspace: Path) -> None:
     assert _dangerous('if 1==1 rmdir /s /q "D:\\"', workspace) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'cmd /c rmdir /s /q "D:\\"',
+        'powershell -Command "Remove-Item -Recurse -Force D:\\\\x"',
+    ],
+)
+def test_nested_launcher_delete_is_detected(text: str, workspace: Path) -> None:
+    assert _dangerous(text, workspace) is True
+
+
+def test_echoed_nested_launcher_is_not_a_delete(workspace: Path) -> None:
+    assert _dangerous('echo cmd /c rmdir /s /q "D:\\"', workspace) is False

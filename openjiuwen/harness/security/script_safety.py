@@ -27,6 +27,8 @@ _SCRIPT_SAFETY_PREFIX = "[SCRIPT_SAFETY] blocked: "
 _DELETE_CMD_RE = re.compile(
     r"(?i)(?:^|[&|(;{]\s*"
     r"|\b(?:do|then|else)\b\s*\(?\s*"
+    r"|(?:^|[&|(;{]\s*)@?(?:cmd(?:\.exe)?\s+(?://c|/c)|"
+    r"(?:powershell|pwsh)(?:\.exe)?\b[^\r\n;|&]*?(?:-command|-c))\s+[\"']?"
     r"|\bif\s+(?:not\s+)?exist\s+(?:\"[^\"]*\"|'[^']*'|[^\s&|;)]+)\s+"
     r"|\bif\s+\S+\s*==\s*\S+\s+"
     r"|\bif\s+\S+\s+(?:equ|neq|lss|leq|gtr|geq)\s+\S+\s+"
