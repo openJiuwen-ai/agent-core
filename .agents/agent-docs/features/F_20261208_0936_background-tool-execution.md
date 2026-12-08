@@ -12,6 +12,9 @@ files:
   - openjiuwen/core/foundation/tool/registry.py
   - openjiuwen/core/foundation/tool/runtime.py
   - openjiuwen/core/single_agent/ability_manager.py
+  - openjiuwen/core/single_agent/background_notices.py
+  - openjiuwen/core/single_agent/agents/react_agent.py
+  - openjiuwen/harness/deep_agent.py
   - openjiuwen/core/sys_operation/managed_shell.py
   - openjiuwen/core/sys_operation/local/shell_operation.py
   - openjiuwen/harness/tools/shell/bash/_tool.py
@@ -25,7 +28,7 @@ design_note: 依据跨仓开发稿《后台工具执行与会话通知详细设�
 # 后台工具执行实施记录
 
 - 日期：2026-12-08
-- 依据：工单 01–04；设计 §2.3、§3.2–3.3、§3.6、§4.1–4.2 与 ADR-0005。
+- 依据：工单 01–05；设计 §2.3、§3.2–3.3、§3.6、§4.1–4.2 与 ADR-0005。
 - 当前契约：[S_05 工具契约](../specs/harness/S_05_tools-contract.md)。
 
 ## 决策
@@ -52,3 +55,9 @@ design_note: 依据跨仓开发稿《后台工具执行与会话通知详细设�
 - PowerShell 仅将既有 `background` 参数映射给 Runtime；Bash 仍使用自己的 `run_in_background`。两者复用本地后端准入、进程所有权、硬截止时间、交接及完成通知。保持原权限和命令校验；未挂载 Runtime 或没有回调时兼容原路径。
 - 执行仍由 PowerShell 自己解释退出码。交接后使用同一有界输出摘录，不写完整输出文件；短命令保留原前台渲染。未实现真实会话通知，留在后续工单。
 - Windows PowerShell 5.1 / Python 3.11：在原测试文件补充 5 个实机用例，覆盖显式与自动交接、PID 及任务 ID、退出码与有界双路输出、硬超时／单任务取消／会话结束的子进程清理；同时验证权限和本地命令约束。定向回归共 151 项通过、5 项跳过，排除工单 02 已确认的 1 项 Windows 基线失败。未运行全量 CI。
+
+## 2026-12-08 工单 05：轮内后台通知
+
+- 原回执写入后，完成回调将结果放进独立会话队列；ReAct 在已有 steer 后领取，不插入工具调用和对应结果之间。按照固定通知 ID 验证上下文写入，失败前未写入才释放。
+- 在本轮仍有模型预算时，纯文本模型请求中到达的完成通知可促成一次新模型请求；已收尾或暂停时在原队列等待。结束交互时丢弃本代通知并清理进程。
+- Windows / Python 3.11：3 个定向测试覆盖真实短任务回执、steer 与完成通知顺序，并模拟上下文写入前/后的异常；38 个 DeepAgent 交互回归通过。空闲唤醒留待工单 06。
