@@ -8,6 +8,17 @@ class openjiuwen.core.common.logging.manager.LogManager
 
 The `LogManager` class centrally manages all loggers and provides functionality for registering and retrieving loggers.
 
+The default backend limits each fully formatted UTF-8 record, including context, traceback and line terminator,
+to 1 MiB. Oversized records keep their prefix and end with `[TRUNCATED original_bytes=…]`. The original byte
+count includes platform newline translation but excludes the final line terminator. This applies to the default
+console, regular file and dated file outputs; normal records are unchanged. The limit bounds output size,
+not peak memory during formatting.
+
+LLM and tool diagnostic summaries do not retain message or argument bodies. Strings are represented
+only by their lengths and other payload objects by their types; legacy field names containing
+`preview` remain for protocol compatibility but do not contain a character prefix. Pattern-based
+PII masking is still applied to other diagnostic text that genuinely needs to remain readable.
+
 ### register_logger
 
 ```python

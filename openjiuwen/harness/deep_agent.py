@@ -3413,6 +3413,33 @@ class DeepAgent(BaseAgent):
         async with self._interaction_send_lock:
             await self._send_user(request)
 
+    async def send_interrupt_input(self, request: SendInputRequest) -> Optional[InteractionOutputStream]:
+        """Queue a resume and assign its output reader in one operation.
+
+        A live reader continues receiving output. If it already drained the
+        end marker, return a new stream owned by the resume request.
+        """
+        if not isinstance(request.inputs, dict) or not isinstance(request.inputs.get("query"), InteractiveInput):
+            raise ValueError("send_interrupt_input requires InteractiveInput")
+        async with self._interaction_send_lock, self._interaction_control_lock:
+            if not self._interaction_started or self._interaction_phase is InteractionPhase.TERMINATED:
+                raise RuntimeError("interaction_terminated")
+            stream = None
+            if not await self._interaction_output.keep_current_for_resume():
+                stream = await self._attach_output_locked()
+                if stream is None:
+                    raise RuntimeError("interaction_terminated")
+            self._queue_interrupt_input_locked(request)
+            return stream
+
+    def _queue_interrupt_input_locked(self, request: SendInputRequest) -> None:
+        self._event_manager.push_user(RoundWorkItem.user(
+            request_id=request.request_id,
+            inputs=request.inputs,
+            reset_loop=False,
+        ))
+        self._notify_work()
+
     async def _send_user(self, request: SendInputRequest) -> None:
         inputs = request.inputs
         if not isinstance(inputs, dict):
@@ -3432,14 +3459,7 @@ class DeepAgent(BaseAgent):
 
         async with self._interaction_control_lock:
             if is_resume_input:
-                self._event_manager.push_user(
-                    RoundWorkItem.user(
-                        request_id=request.request_id,
-                        inputs=inputs,
-                        reset_loop=False,
-                    )
-                )
-                self._notify_work()
+                self._queue_interrupt_input_locked(request)
                 return
 
             loop = self.loop_controller

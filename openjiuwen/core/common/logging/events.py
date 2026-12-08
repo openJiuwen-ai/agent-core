@@ -391,6 +391,15 @@ class LLMEvent(BaseLogEvent):
     timeout: Optional[float] = None  # timeout parameter
     stop: Optional[str] = None  # stop parameter
     max_retries: Optional[int] = None  # max_retries parameter
+    # 日志治理（不打印优先）：messages/tools 全量字段的摘要替代。
+    # 兼容字段名保留 preview，但值只含长度或类型，不含正文。
+    messages_count: Optional[int] = None  # len(messages)
+    messages_chars: Optional[int] = None  # 全部消息 content 字符数合计
+    last_user_preview: Optional[str] = None  # 当前轮最后一条 user 消息长度
+    tools_count: Optional[int] = None  # len(tools)
+    content_chars: Optional[int] = None  # response_content 的字符数替代
+    content_preview: Optional[str] = None  # response_content 的长度或类型替代
+    line_chars: Optional[int] = None  # SSE 原始行长度（替代 line 内容片段）
 
     def __post_init__(self):
         super().__post_init__()
