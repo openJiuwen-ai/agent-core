@@ -115,7 +115,6 @@ class ChromaIndexer(Indexer):
             chunks: Records to index (text and metadata; embeddings filled when needed).
             config: Index name, index type (vector / hybrid / etc.).
             embed_model: Required when ``config.index_type`` is ``vector`` or ``hybrid``.
-            **kwargs: Supported: ``database_name`` for the Chroma database name.
 
         Returns:
             ``True`` when the batch is written successfully.
@@ -125,8 +124,14 @@ class ChromaIndexer(Indexer):
         """
         try:
             collection_name = config.index_name
+            # Always index into the constructor database: build_index and
+            # delete_index must resolve the same database, and an explicit
+            # override here would leave delete (self._client) looking at the
+            # construction-time database while data lands elsewhere.
             vector_store_config = VectorStoreConfig(
-                store_provider="chroma", collection_name=collection_name, database_name=kwargs.pop("database_name", "")
+                store_provider="chroma",
+                collection_name=collection_name,
+                database_name=self.database_name,
             )
             vector_store = ChromaVectorStore(
                 config=vector_store_config,
