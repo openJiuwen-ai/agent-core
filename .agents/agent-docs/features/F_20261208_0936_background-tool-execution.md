@@ -15,6 +15,8 @@ files:
   - openjiuwen/core/single_agent/background_notices.py
   - openjiuwen/core/single_agent/agents/react_agent.py
   - openjiuwen/harness/deep_agent.py
+  - openjiuwen/harness/schema/config.py
+  - openjiuwen/harness/schema/interaction.py
   - openjiuwen/core/sys_operation/managed_shell.py
   - openjiuwen/core/sys_operation/local/shell_operation.py
   - openjiuwen/harness/tools/shell/bash/_tool.py
@@ -28,7 +30,7 @@ design_note: 依据跨仓开发稿《后台工具执行与会话通知详细设�
 # 后台工具执行实施记录
 
 - 日期：2026-12-08
-- 依据：工单 01–05；设计 §2.3、§3.2–3.3、§3.6、§4.1–4.2 与 ADR-0005。
+- 依据：工单 01–06；设计 §2.3、§3.2–3.3、§3.6、§4.1–4.2 与 ADR-0005。
 - 当前契约：[S_05 工具契约](../specs/harness/S_05_tools-contract.md)。
 
 ## 决策
@@ -61,3 +63,10 @@ design_note: 依据跨仓开发稿《后台工具执行与会话通知详细设�
 - 原回执写入后，完成回调将结果放进独立会话队列；ReAct 在已有 steer 后领取，不插入工具调用和对应结果之间。按照固定通知 ID 验证上下文写入，失败前未写入才释放。
 - 在本轮仍有模型预算时，纯文本模型请求中到达的完成通知可促成一次新模型请求；已收尾或暂停时在原队列等待。结束交互时丢弃本代通知并清理进程。
 - Windows / Python 3.11：3 个定向测试覆盖真实短任务回执、steer 与完成通知顺序，并模拟上下文写入前/后的异常；38 个 DeepAgent 交互回归通过。空闲唤醒留待工单 06。
+
+## 2026-12-08 工单 06：空闲轮唤醒
+
+- 完成回调唤醒已有 supervisor。普通待办和普通 follow-up 优先；后台系统工作只引用会话队列，由运行中的 ReAct 写入通知，不添加普通用户输入。审批／交互等待期间不主动开轮。
+- 可跨轮读端直接承载；登记宿主回调的单请求读端结束原请求后，由宿主传稳定请求 ID 重新 attach。专用读端不承载普通排队工作，结束标记仍走原转发确认。
+- 连续系统轮达到 `max_background_system_turns`（默认 8）后，本轮仍可通知但不再允许后台启动。用户输入或交互回复重置计数；停止会话清除通知、工作项及进程。
+- Windows / Python 3.11：用真实本地 Bash 命令和测试模型验证 Core 复用读端及独立接流两条链路；58 个定向测试通过。未运行真实浏览器或外部模型。

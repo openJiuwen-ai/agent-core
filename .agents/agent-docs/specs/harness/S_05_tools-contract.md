@@ -33,6 +33,7 @@ author_email: yangzequ1@huawei.com
 - `mark_receipt_written(task_id)` 与执行终态、摘录收尾都发生后，完成回调只触发一次。`discard_receipt` 丢弃未写入回执的任务；取消与旧会话代次不通知。任务查询和控制只供框架调用。
 - ReAct 在原工具回执进入模型上下文后才确认该任务；收尾时核对未确认的回执，确认不存在时丢弃任务。完成通知进入会话独立队列，由当前可接收的轮次在原 steer 之后、模型请求之前认领，不复用用户输入队列。
 - 通知为框架内部 `UserMessage`，带稳定通知 ID、发起轮与任务 ID。上下文写入成功才出队；写入结果不明时先核对消息 ID。最终文本输出完成后，仍有模型预算且轮次尚未收尾才允许追加一步。
+- 空闲系统轮由同一 supervisor 在普通待办和普通 follow-up 后选取，遇到交互等待时不选取。无合适读端时唤醒宿主，以单独请求 ID 接入输出；系统轮没有普通用户输入。连续系统轮达到 `max_background_system_turns`（默认 8）时继续汇报已完成任务，但不启动后台任务。
 - 实施与验证见 [F_20261208_0936_background-tool-execution](../../features/F_20261208_0936_background-tool-execution.md)。
 
 ### 单工具调用超时
