@@ -5,6 +5,7 @@
 import base64
 import dataclasses
 import datetime
+import decimal
 import enum
 import hashlib
 import hmac
@@ -14,6 +15,7 @@ import io
 import json
 import os
 import pickle
+import uuid
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -54,15 +56,16 @@ _HMAC_BLOB_PREFIX = b"ojw-checkpoint-hmac-sha256:"
 # 黑名单绕过链（operator.methodcaller + find_class('sys','modules') 取得
 # 真实 os 模块、types.FunctionType 动态构造函数等）。HMAC 校验是主防线，
 # 本黑名单作为持钥读取与旧数据迁移路径上的纵深防御。
-# 注意：builtins 整体拉黑对常规 checkpoint 状态（纯数据结构）无影响，
-# 但会拒绝 payload 中直接引用 builtins 全局（如 range/bytearray）的 blob。
+# 注意：builtins 不做整体拉黑——旧 pickle blob 中的纯数据结构（set/
+# frozenset/bytearray/range 等）引用合法 builtins 全局，整体拉黑会误杀
+# 迁移读取；改为在 :meth:`_RestrictedUnpickler.find_class` 中对 builtins
+# 按名拦截危险内建（见 ``_BLOCKED_BUILTINS``，eval/exec/open/getattr 等）。
 _BLOCKED_MODULES = frozenset({
     "os",
     "posix",
     "nt",
     "sys",
     "platform",
-    "builtins",
     "types",
     "operator",
     "signal",
@@ -150,6 +153,8 @@ _JSON_SIMPLE_KINDS = {
     "frozenset": frozenset,
     "tuple": tuple,
     "dict": dict,
+    "uuid": uuid.UUID,
+    "decimal": decimal.Decimal,
 }
 
 
@@ -198,13 +203,21 @@ def _json_prepare(obj: Any) -> Any:
         return obj
     cls = type(obj)
     if isinstance(obj, BaseModel):
-        try:
-            payload = obj.model_dump(mode="json")
-        except Exception as exc:
-            raise TypeError(f"{cls.__module__}.{cls.__qualname__} {_JSON_UNSUPPORTED_MSG}") from exc
+        if not _is_reconstructable_module(cls.__module__):
+            raise TypeError(f"{cls.__module__}.{cls.__qualname__} {_JSON_UNSUPPORTED_MSG}")
+        # 不用 model_dump(mode="json")：它会把嵌套的 openjiuwen 对象拍平成
+        # 普通 dict，恢复时按字段声明类型重建，嵌套子类实例与子类独有字段
+        # 全部丢失（如 ClientToolRequest 退化为 InterruptRequest，ToolCall
+        # 等 Any 字段下的对象退化为 dict）。逐字段递归打标签保真；load 端
+        # model_validate 对模型实例默认不重校验（revalidate_instances 默认
+        # "never"），嵌套子类实例原样通过校验。
+        data = {k: _json_prepare(v) for k, v in obj.__dict__.items()}
+        for k, v in (getattr(obj, "__pydantic_extra__", None) or {}).items():
+            if k not in data:
+                data[k] = _json_prepare(v)
         return {
             _JSON_TAG_KEY: {"kind": "pydantic", "module": cls.__module__, "name": cls.__qualname__},
-            _JSON_DATA_KEY: payload,
+            _JSON_DATA_KEY: data,
         }
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         if not _is_reconstructable_module(cls.__module__):
@@ -227,6 +240,10 @@ def _json_prepare(obj: Any) -> Any:
         return {_JSON_TAG_KEY: {"kind": "bytes"}, _JSON_DATA_KEY: base64.b64encode(obj).decode("ascii")}
     if isinstance(obj, (datetime.datetime, datetime.date, datetime.time)):
         return {_JSON_TAG_KEY: {"kind": cls.__name__}, _JSON_DATA_KEY: obj.isoformat()}
+    if isinstance(obj, uuid.UUID):
+        return {_JSON_TAG_KEY: {"kind": "uuid"}, _JSON_DATA_KEY: str(obj)}
+    if isinstance(obj, decimal.Decimal):
+        return {_JSON_TAG_KEY: {"kind": "decimal"}, _JSON_DATA_KEY: str(obj)}
     if isinstance(obj, dict):
         if all(isinstance(k, str) for k in obj):
             return {k: _json_prepare(v) for k, v in obj.items()}
