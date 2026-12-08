@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from openjiuwen.harness.revert import EffectOutcome, RevertApproval, RevertStatus
+from openjiuwen.harness.revert import ActionKind, EffectOutcome, RevertApproval, RevertStatus
 from openjiuwen.harness.revert.dependencies import list_packages, restore_packages
 from tests.unit_tests.fixtures.deep_agent_interrupts import run, scripted
 from tests.unit_tests.harness.revert.support import (  # noqa: F401
@@ -122,10 +122,10 @@ async def test_a_reverse_command_the_shell_checks_refuse_is_not_run(tmp_path, ru
 async def test_a_failed_revert_skips_older_operations_on_the_same_object_and_continues(tmp_path, runner):
     ws = tmp_path / "ws"
     ws.mkdir()
-    um = manager(tmp_path)
+    um = manager(tmp_path, file_size_cap=4, use_clones=False)
     llm = model(
-        bash("printf one > f.txt", "c1"),
-        bash("printf two > f.txt", "c2", side_effect="reversible", reverse="exit 3"),
+        bash("printf one-too-long > f.txt", "c1"),  # Over the cap: #2 cannot write it back.
+        bash("printf two > f.txt", "c2"),
         bash("printf x > g.txt", "c3"),
     )
     with scripted(llm):
@@ -137,9 +137,30 @@ async def test_a_failed_revert_skips_older_operations_on_the_same_object_and_con
     assert by_id[3].reverted and not (ws / "g.txt").exists(), "an operation on another object is still reverted"
     assert not by_id[2].reverted and any(a.outcome == EffectOutcome.FAILED for a in by_id[2].actions)
     assert all(a.outcome == EffectOutcome.SKIPPED for a in by_id[1].actions)
-    assert (ws / "f.txt").read_text() == "one", "#1 was skipped, so f.txt stays as #2 found it"
+    assert (ws / "f.txt").read_text() == "two", "#1 was skipped, so f.txt stays as #2 found it"
     assert result.status == RevertStatus.PARTIAL
     assert "#1" in result.note and "#2" in result.note
+
+
+@pytest.mark.asyncio
+async def test_a_failed_command_holds_back_only_what_it_should_have_put_back(tmp_path, runner):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    um = manager(tmp_path)
+    with scripted(model(
+        bash("printf one > f.txt", "c1"),
+        bash("printf two > f.txt", "c2", side_effect="reversible", reverse="exit 3"),
+    )):
+        await run(agent(ws, um), "go", "s1")
+
+    _, result = await revert(um, [1])
+    first, second = sorted(result.operations, key=lambda op: op.op_id)
+    assert [a.outcome for a in second.actions] == [EffectOutcome.FAILED, EffectOutcome.REVERTED]
+    assert first.reverted and not (ws / "f.txt").exists(), "#2 put f.txt back, so #1 is reverted too"
+    assert not second.reverted and result.status == RevertStatus.PARTIAL
+
+    plan, _ = await revert(um, [2])
+    assert [a.kind for a in plan.operations[0].actions] == [ActionKind.COMMAND], "only its command is left"
 
 
 @pytest.mark.asyncio
