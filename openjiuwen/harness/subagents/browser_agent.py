@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import copy
 import dataclasses
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from collections.abc import Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager
+from threading import Lock
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
 from openjiuwen.core.common.logging import logger
@@ -418,6 +420,37 @@ def build_browser_agent_config(
     )
 
 
+def _browser_tool_scope(agent: DeepAgent, tools: list[Tool]) -> Callable[[], AbstractContextManager[None]]:
+    """Keep the instance's helper registrations while a task is active or waiting."""
+    from openjiuwen.core.runner import Runner
+
+    users = 0
+    lock = Lock()
+
+    @contextmanager
+    def registered() -> Iterator[None]:
+        nonlocal users
+        try:
+            with lock:
+                users += 1
+                if users == 1:
+                    for tool in tools:
+                        # Respect event registration and abilities explicitly removed by the host.
+                        if (agent.ability_manager.get(tool.card.name) is tool.card
+                                and Runner.resource_mgr.get_tool(tool.card.id) is None):
+                            agent.ability_manager.add_ability(tool.card, tool)
+            yield
+        finally:
+            with lock:
+                users -= 1
+                if users == 0:
+                    for tool in tools:
+                        if Runner.resource_mgr.get_tool(tool.card.id) is tool:
+                            Runner.resource_mgr.remove_tool(tool.card.id)
+
+    return registered
+
+
 def create_browser_agent(
     model: Model,
     *,
@@ -586,32 +619,11 @@ def create_browser_agent(
         **config_kwargs,
     )
 
-    async def prepare_browser_tools() -> None:
-        from openjiuwen.core.runner import Runner
-
-        for tool in injected_tools:
-            # Restore released helpers, without bypassing pending event registration
-            # or reinstating an ability explicitly removed by the host.
-            if (agent.ability_manager.get(tool.card.name) is tool.card
-                    and Runner.resource_mgr.get_tool(tool.card.id) is None):
-                agent.ability_manager.add_ability(tool.card, tool)
-
-    async def release_browser_tools() -> None:
-        from openjiuwen.core.runner import Runner
-
-        for tool in injected_tools:
-            if Runner.resource_mgr.get_tool(tool.card.id) is tool:
-                Runner.resource_mgr.remove_tool(tool.card.id)
-
-    # Cleanup runs in reverse order: stop runtime activity before dropping helpers.
-    # Keep cards and concrete instances so the same agent can prepare another task.
-    agent.register_task_resource_cleanup(release_browser_tools, prepare=prepare_browser_tools)
+    browser_backend.task_tool_scope = _browser_tool_scope(agent, injected_tools)
     agent.register_task_resource_cleanup(
-        browser_backend.release_task_resources,
-        prepare=browser_backend.acquire_task_resources,
+        browser_backend.cleanup_task_resources,
+        prepare=browser_backend.prepare_task_resources,
     )
-    if decision_policy is not None:
-        agent.register_task_resource_cleanup(decision_policy.release_task_resources)
     return agent
 
 

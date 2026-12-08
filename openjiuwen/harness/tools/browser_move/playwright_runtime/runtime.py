@@ -13,7 +13,10 @@ import json
 import re
 import time
 from collections import deque
-from typing import Any, Dict, Iterable, Optional
+from collections.abc import Collection
+from contextlib import AbstractContextManager, AsyncExitStack
+from contextvars import ContextVar
+from typing import Any, Callable, Dict, Iterable, Optional
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urljoin, urlsplit
 from weakref import WeakSet
 
@@ -131,6 +134,8 @@ _BROWSER_RUNTIME_TOOL_NAMES = frozenset(
     }
 )
 _ACTIVE_BROWSER_RUNTIMES: WeakSet[Any] = WeakSet()
+# Child stream/finalizer tasks inherit their owner's turn without retaining finished runtimes.
+_BROWSER_TASK_TURNS: ContextVar[Collection[AsyncExitStack]] = ContextVar("browser_task_turns", default=())
 _BROWSER_PROGRESS_TAG_RE = re.compile(
     r"<browser_progress>\s*(\{.*?\})\s*</browser_progress>",
     re.DOTALL | re.IGNORECASE,
@@ -429,6 +434,8 @@ def _copy_non_none_values(
 
 class BrowserAgentRuntime:
     """Runtime kernel for browser lifecycle and deterministic helper actions."""
+
+    task_tool_scope: Callable[[], AbstractContextManager[None]] | None = None
 
     def __init__(
         self,
@@ -1576,27 +1583,43 @@ class BrowserAgentRuntime:
             # stays conservative; cancellation still propagates.
             logger.debug("Browser capability enrichment unavailable: %s", type(exc).__name__)
 
-    async def acquire_task_resources(self) -> None:
-        """Acquire one task reference before invoking a reusable subagent."""
-        if getattr(self, "_task_turn", None) is not None:
-            return
+    async def prepare_task_resources(self) -> None:
+        """Claim a fresh browser turn for one outer task, including when the agent is reused."""
         from .service_registry import BROWSER_SERVICE_REGISTRY
 
-        turn = BROWSER_SERVICE_REGISTRY.task_turn(self._service.lifecycle_identity)
-        await turn.__aenter__()
-        self._task_turn = turn
-        _ACTIVE_BROWSER_RUNTIMES.add(self)
-        try:
+        # A new task may inherit its parent's context. Its finally must not release
+        # that parent's turn if it is cancelled while waiting for the same browser.
+        previous = getattr(self, "_task_turn", None)
+        owned = WeakSet(turn for turn in _BROWSER_TASK_TURNS.get() if turn is not previous)
+        _BROWSER_TASK_TURNS.set(owned)
+        async with AsyncExitStack() as resources:
+            if self.task_tool_scope is not None:
+                resources.enter_context(self.task_tool_scope())
+            await resources.enter_async_context(BROWSER_SERVICE_REGISTRY.task_turn(self._service.lifecycle_identity))
             self._service.acquire_task_binding()
-        except BaseException:
-            self._task_turn = None
-            await turn.__aexit__(None, None, None)
-            raise
+            resources.push_async_callback(self._release_task_binding)
+            policy = getattr(self, "decision_policy", None)
+            if policy is not None:
+                resources.push_async_callback(policy.release_task_resources)
+            _ACTIVE_BROWSER_RUNTIMES.add(self)
+            self._task_turn = resources.pop_all()
+            owned.add(self._task_turn)
+
+    async def acquire_task_resources(self) -> None:
+        """Reuse an enclosing preparation when the invoke rail runs in its context."""
+        if not self.task_resources_acquired:
+            await self.prepare_task_resources()
 
     @property
     def task_resources_acquired(self) -> bool:
-        """Whether this task owns the shared browser's execution turn."""
-        return getattr(self, "_task_turn", None) is not None
+        """Whether the current invocation owns this runtime's active browser turn."""
+        turn = getattr(self, "_task_turn", None)
+        return turn is not None and turn in _BROWSER_TASK_TURNS.get()
+
+    async def cleanup_task_resources(self) -> None:
+        """Release only a turn that this task successfully prepared."""
+        if self.task_resources_acquired:
+            await self.release_task_resources()
 
     async def ensure_started(self) -> None:
         await self.ensure_runtime_ready()
@@ -2661,18 +2684,19 @@ class BrowserAgentRuntime:
             _ACTIVE_BROWSER_RUNTIMES.discard(self)
 
     async def release_task_resources(self) -> None:
-        """Release task bindings while preserving Chrome and its profile."""
-        try:
-            fully_released = await self._service.release_task_binding()
-            if fully_released:
-                self._advance_page_generation()
-                self._last_observed_url = ""
-                self._ensure_semantic_state_tracker().reset()
-        finally:
-            turn = getattr(self, "_task_turn", None)
-            self._task_turn = None
-            if turn is not None:
-                await turn.__aexit__(None, None, None)
+        """Release an acquired turn or a standalone runtime's implicit service binding."""
+        turn = getattr(self, "_task_turn", None)
+        if turn is None:
+            await self._release_task_binding()
+            return
+        self._task_turn = None
+        await turn.aclose()
+
+    async def _release_task_binding(self) -> None:
+        if await self._service.release_task_binding():
+            self._advance_page_generation()
+            self._last_observed_url = ""
+            self._ensure_semantic_state_tracker().reset()
 
     async def reset(self) -> None:
         """Release the current browser and restart lazily on the next task."""
