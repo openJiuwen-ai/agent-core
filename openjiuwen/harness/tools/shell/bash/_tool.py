@@ -20,6 +20,7 @@ from openjiuwen.core.common.logging import sys_operation_logger
 from openjiuwen.core.foundation.tool.base import Tool
 from openjiuwen.core.sys_operation import SysOperation
 from openjiuwen.harness.prompts.tools import build_tool_card
+from openjiuwen.harness.security.script_safety import check_script_invocation
 from openjiuwen.harness.tools.base_tool import ToolOutput
 from openjiuwen.harness.tools.shell.bash._output import (
     CommandOutput,
@@ -186,6 +187,10 @@ class BashTool(Tool):
         if p.workdir and not os.path.isdir(resolved_cwd):
             return ToolOutput(success=False, error=f"workdir does not exist: {resolved_cwd}")
 
+        script_error = check_script_invocation(p.command, resolved_cwd)
+        if script_error:
+            return ToolOutput(success=False, error=script_error)
+
         warning = get_destructive_warning(p.command)
 
         if p.description:
@@ -273,6 +278,11 @@ class BashTool(Tool):
 
         current_cwd = get_cwd()
         resolved_cwd = p.workdir or current_cwd
+
+        script_error = check_script_invocation(p.command, resolved_cwd)
+        if script_error:
+            yield ToolOutput(success=False, error=script_error)
+            return
 
         if os.getenv("OPENJIUWEN_BASH_STRICT") == "1":
             guard = self._guard(p)
