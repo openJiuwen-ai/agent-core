@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -16,6 +17,7 @@ from openjiuwen.agent_teams.schema.build_context import BuildContext
 from openjiuwen.agent_teams.schema.status import MemberMode
 from openjiuwen.agent_teams.schema.team import TeamLifecycle, TeamRole, TeamRuntimeContext, TeamSpec
 from openjiuwen.agent_teams.spawn import external_cli_spawn as spawn_mod
+from openjiuwen.agent_teams.team_workspace import access
 from openjiuwen.core.runner.runner import Runner
 
 
@@ -79,13 +81,16 @@ async def _empty_outputs() -> Any:
 
 
 @pytest.mark.level0
-def test_external_cli_team_context_uses_only_absolute_workspace_path(tmp_path):
-    """External members must not receive the in-process-only mount path."""
+def test_external_cli_team_context_uses_only_absolute_workspace_path(tmp_path, monkeypatch):
+    """External members get the same usable absolute root as local members."""
+    physical = tmp_path / "long storage directory" / "team-workspace"
+    physical.mkdir(parents=True)
+    monkeypatch.setattr(access, "_alias_root", lambda: tmp_path / "links")
     team_name = "oc_team_preset-research-insight_officeclaw_1a03cd0f2a9_26b2ec1a2e78"
     spec = TeamAgentSpec(
         agents={"leader": DeepAgentSpec()},
         team_name=team_name,
-        workspace={"enabled": True, "root_path": str(tmp_path)},
+        workspace={"enabled": True, "root_path": str(physical)},
     )
     ctx = TeamRuntimeContext(
         role=TeamRole.TEAMMATE,
@@ -102,7 +107,11 @@ def test_external_cli_team_context_uses_only_absolute_workspace_path(tmp_path):
     )
 
     assert tracker._team_workspace_mount is None
-    assert tracker._team_workspace_path == str(tmp_path)
+    alias = Path(tracker._team_workspace_path)
+    assert alias.is_absolute() and alias.resolve() == physical.resolve()
+    assert alias != physical
+    _, extra_dirs = spawn_mod._resolve_external_paths(spec, ctx, configured_cwd=str(tmp_path), team_name=team_name)
+    assert str(alias) in extra_dirs
 
 
 @pytest.mark.asyncio

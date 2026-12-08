@@ -160,7 +160,7 @@ def test_team_info_empty_returns_none():
 
 
 @pytest.mark.level0
-def test_team_info_keeps_workspace_mount_and_absolute_path():
+def test_team_info_prefers_absolute_path_to_legacy_mount():
     body = build_team_info_text(
         team_info={"team_name": "demo", "display_name": "Demo", "desc": "Ship it"},
         team_workspace_mount=".team/demo/",
@@ -168,8 +168,8 @@ def test_team_info_keeps_workspace_mount_and_absolute_path():
         language="en",
     )
     assert body is not None
-    assert "`.team/demo/`" in body
-    assert "Absolute path: `/tmp/demo-workspace`" in body
+    assert "`.team/demo/`" not in body
+    assert "Team Shared Workspace: `/tmp/demo-workspace`" in body
 
 
 @pytest.mark.level0
