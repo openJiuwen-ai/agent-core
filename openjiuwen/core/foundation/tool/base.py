@@ -57,6 +57,14 @@ def render_payload_text(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, default=_json_default)
 
 
+def _is_image_item(item: Any) -> bool:
+    """Whether a multimodal item is an image with a ``data:image/`` URL."""
+    if not isinstance(item, dict) or item.get("type") != "image":
+        return False
+    data_url = item.get("data_url")
+    return isinstance(data_url, str) and data_url.startswith("data:image/")
+
+
 def tool_result_image_items(tool_result: Any) -> list[dict[str, Any]]:
     """Return the image items of a tool result that the model is shown.
 
@@ -74,11 +82,7 @@ def tool_result_image_items(tool_result: Any) -> list[dict[str, Any]]:
     data = tool_result if isinstance(tool_result, dict) else getattr(tool_result, "data", None)
     if not isinstance(data, dict) or not isinstance(data.get("multimodal"), list):
         return []
-    return [
-        item for item in data["multimodal"]
-        if isinstance(item, dict) and item.get("type") == "image"
-        and isinstance(item.get("data_url"), str) and item["data_url"].startswith("data:image/")
-    ]
+    return [item for item in data["multimodal"] if _is_image_item(item)]
 
 
 def render_tool_output(output: ToolOutput) -> str:
