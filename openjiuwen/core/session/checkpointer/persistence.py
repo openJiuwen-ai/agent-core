@@ -322,7 +322,7 @@ class BaseStorage(Storage, ABC):
             return self._serde.dumps_typed(payload)
         except TypeError as e:
             session_logger.error(
-                "Failed to serialize state with %s; ensure all state values are compatible with the configured serializer",
+                "Failed to serialize state with %s; ensure all values are compatible with configured serializer",
                 type(self._serde).__name__,
                 event_type=LogEventType.CHECKPOINT_ERROR,
                 error_message=str(e),
@@ -840,7 +840,7 @@ class GraphStore(Store):
             return self._serde.dumps_typed(_encode_graph_state_dict(graph_state))
         except TypeError as e:
             session_logger.error(
-                "Failed to serialize graph state with %s; channel_values/payload must be JSON-serializable in JSON mode",
+                "Failed to serialize graph state with %s; channel_values/payload must be JSON-serializable",
                 type(self._serde).__name__,
                 event_type=LogEventType.CHECKPOINT_ERROR,
                 error_message=str(e),
