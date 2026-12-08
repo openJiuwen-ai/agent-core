@@ -3,6 +3,7 @@
 """Enhanced BashTool with command semantics, smart truncation, and security."""
 from __future__ import annotations
 
+import inspect
 import os
 import pathlib
 import re
@@ -211,12 +212,15 @@ class BashTool(Tool):
             if res.code != StatusCode.SUCCESS.code:
                 return ToolOutput(success=False, error=res.message)
             data = {"pid": res.data.pid, "status": "started"}
-            if res.data.task_id is not None:
-                data["task_id"] = res.data.task_id
-            if res.data.stdout_path is not None:
-                data["stdout_path"] = res.data.stdout_path
-            if res.data.stderr_path is not None:
-                data["stderr_path"] = res.data.stderr_path
+            task_id = getattr(res.data, "task_id", None)
+            if task_id is not None:
+                data["task_id"] = task_id
+            stdout_path = getattr(res.data, "stdout_path", None)
+            if stdout_path is not None:
+                data["stdout_path"] = stdout_path
+            stderr_path = getattr(res.data, "stderr_path", None)
+            if stderr_path is not None:
+                data["stderr_path"] = stderr_path
             return ToolOutput(success=True, data=data)
 
         # ── pre-execution: record explicit rm targets ─────────
@@ -234,6 +238,10 @@ class BashTool(Tool):
         fallback = None if sleep_excluded else getattr(
             shell, "execute_cmd_with_background_fallback", None
         )
+        if fallback is not None and not inspect.iscoroutinefunction(fallback):
+            # Duck-typed stubs (e.g. MagicMock) auto-create any attribute;
+            # only a real coroutine implementation may be awaited.
+            fallback = None
         if fallback is not None:
             res = await fallback(
                 p.command,
@@ -260,7 +268,11 @@ class BashTool(Tool):
                     "moved to background."
                 ),
             )
-        if res.code == StatusCode.SUCCESS.code and res.data is not None and res.data.detached:
+        if (
+            res.code == StatusCode.SUCCESS.code
+            and res.data is not None
+            and getattr(res.data, "detached", False)
+        ):
             data = {
                 "status": "running",
                 "timed_out": True,
@@ -268,12 +280,15 @@ class BashTool(Tool):
                 "partial_stdout": res.data.stdout or "",
                 "partial_stderr": res.data.stderr or "",
             }
-            if res.data.task_id is not None:
-                data["task_id"] = res.data.task_id
-            if res.data.stdout_path is not None:
-                data["stdout_path"] = res.data.stdout_path
-            if res.data.stderr_path is not None:
-                data["stderr_path"] = res.data.stderr_path
+            task_id = getattr(res.data, "task_id", None)
+            if task_id is not None:
+                data["task_id"] = task_id
+            stdout_path = getattr(res.data, "stdout_path", None)
+            if stdout_path is not None:
+                data["stdout_path"] = stdout_path
+            stderr_path = getattr(res.data, "stderr_path", None)
+            if stderr_path is not None:
+                data["stderr_path"] = stderr_path
             return ToolOutput(success=True, data=data)
         if res.code != StatusCode.SUCCESS.code:
             # A post-launch failure (e.g. timeout) still carries output collected
