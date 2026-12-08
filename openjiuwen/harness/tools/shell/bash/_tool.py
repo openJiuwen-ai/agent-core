@@ -23,8 +23,8 @@ from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import sys_operation_logger
 from openjiuwen.core.foundation.tool.base import Tool, ToolBackgroundConfig
 from openjiuwen.core.foundation.tool.runtime import current_tool_execution
-from openjiuwen.core.sys_operation import OperationMode, SysOperation
-from openjiuwen.core.sys_operation.managed_shell import managed_shell_scope
+from openjiuwen.core.sys_operation import SysOperation
+from openjiuwen.core.sys_operation.managed_shell import managed_shell_scope, supports_managed_shell
 from openjiuwen.harness.prompts.tools import build_tool_card
 from openjiuwen.harness.tools.base_tool import ToolOutput
 from openjiuwen.harness.tools.shell.bash._output import (
@@ -86,6 +86,8 @@ class BashTool(Tool):
         smart output truncation, and injection detection.
     """
 
+    background_request_parameter = "run_in_background"
+
     def __init__(
             self,
             operation: SysOperation,
@@ -98,7 +100,7 @@ class BashTool(Tool):
     ) -> None:
         self._operation = operation
         card = build_tool_card("bash", "BashTool", language, agent_id=agent_id)
-        if self._supports_managed_background():
+        if supports_managed_shell(operation):
             card.background = ToolBackgroundConfig(allow_background=True)
         super().__init__(card)
         self._permission = PermissionConfig(
@@ -225,17 +227,9 @@ class BashTool(Tool):
             return default_timeout
         return float(p.timeout + _CALL_TIMEOUT_GRACE_SECONDS)
 
-    def _supports_managed_background(self) -> bool:
-        from openjiuwen.core.sys_operation.local.shell_operation import ShellOperation
-
-        return (
-            getattr(self._operation, "mode", None) == OperationMode.LOCAL
-            and type(self._operation.shell()) is ShellOperation
-        )
-
     def get_background_timeout(self, inputs: dict[str, Any]) -> float | None:
         """Return the command budget only for the owned local backend."""
-        if self._supports_managed_background():
+        if supports_managed_shell(self._operation):
             return self._resolve_timeout(inputs.get("timeout", 300))
         return None
 

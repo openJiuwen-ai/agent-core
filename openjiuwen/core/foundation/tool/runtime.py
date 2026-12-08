@@ -146,8 +146,9 @@ class ToolRuntime:
         self._callback = callback
 
     @staticmethod
-    def _foreground_wait(policy: ToolBackgroundConfig, inputs: dict[str, Any]) -> float | None:
-        if inputs.get("run_in_background") is True:
+    def _foreground_wait(tool: Tool, policy: ToolBackgroundConfig, inputs: dict[str, Any]) -> float | None:
+        parameter = getattr(tool, "background_request_parameter", None)
+        if isinstance(parameter, str) and inputs.get(parameter) is True:
             return 0.0
         threshold = policy.auto_background_after_ms
         return threshold / 1000 if threshold is not None and threshold > 0 else None
@@ -158,7 +159,7 @@ class ToolRuntime:
         if self._callback is None or not card.background.allow_background:
             return None
         policy = self.registry.get_policy(card.name)
-        if policy is None or self._foreground_wait(policy, inputs) is None:
+        if policy is None or self._foreground_wait(tool, policy, inputs) is None:
             return None
         resolve_timeout = getattr(tool, "get_background_timeout", None)
         return resolve_timeout(inputs) if callable(resolve_timeout) else None
@@ -231,7 +232,7 @@ class ToolRuntime:
         policy = self.registry.get_policy(tool.card.name)
         if callback is None or policy is None or self.background_timeout(tool, inputs) is None:
             return ToolOutput(success=False, error="Background execution is unavailable.")
-        foreground_wait = self._foreground_wait(policy, inputs)
+        foreground_wait = self._foreground_wait(tool, policy, inputs)
         if foreground_wait is None:
             return ToolOutput(success=False, error="Background execution is unavailable.")
         session_id = exec_ctx.session.get_session_id()

@@ -8,13 +8,24 @@ import codecs
 from collections.abc import Awaitable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 import anyio
 
 from openjiuwen.core.sys_operation._process_owner import ProcessOwner
 
+if TYPE_CHECKING:
+    from openjiuwen.core.sys_operation.sys_operation import SysOperation
+
 _T = TypeVar("_T")
+
+
+def supports_managed_shell(operation: "SysOperation | None") -> bool:
+    """Opt in only the local backend whose process tree the runtime can own."""
+    from openjiuwen.core.sys_operation.base import OperationMode
+    from openjiuwen.core.sys_operation.local.shell_operation import ShellOperation
+
+    return getattr(operation, "mode", None) == OperationMode.LOCAL and type(operation.shell()) is ShellOperation
 
 
 async def wait_for_cleanup(cleanup: Awaitable[_T]) -> _T:
