@@ -2,16 +2,34 @@
 
 """PermissionInterruptRail - tool permission guardrail using ConfirmInterruptRail.
 
-Implements permission checks via PermissionEngine and triggers HITL interrupts
-for ASK decisions using the built-in interrupt rail flow.
+P2-2 dev-stable 接法：判定经 ``agent_shield`` 的 ``PermissionManager``（唯一的
+allow/ask/deny 决定者）。护栏持有发布 key，构造 / ``update_config`` 时把配置发布到
+``get_permission_manager().update_config(cfg, key)``，``before_tool_call`` 经
+``permission_checks.check_tool_permission(tool, args, key)`` 判定，``uninit`` 时
+释放登记（``default`` key 为全体未指定 key 的 Agent 共享，保留发布配置不清理；
+其余 key 移除）。
+
+develop 独有能力保留：
+- 会话内记住（``persist_session_allow_rule``）与 ``persist_allow=None`` 的旧宿主
+  「永久记住」语义（模型契约见 ``openjiuwen.harness.security.models``）；
+- shell 路径作用域：证据仍由宿主经 ``shell_path_call`` 绑定
+  （``openjiuwen.harness.security.shell_path_context``，模型已换 agent_shield），
+  用于 auto-confirm key 回避、blocks_remember 与「仅放行本次」提示；
+- ASK 展示沿用 ask_presentation；interrupt metadata 供宿主 UI。
 """
 from __future__ import annotations
 
 import inspect
 import json
+import weakref
 from copy import deepcopy
-
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Optional, cast
+
+from agent_shield.tool_permission import get_permission_manager
+from agent_shield.tool_permission.toolguard.shell_ast import parse_shell_for_permission
+
+from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.single_agent.interrupt.response import InterruptKind, InterruptRequest
 from openjiuwen.core.single_agent.interrupt.state import INTERRUPT_AUTO_CONFIRM_KEY
@@ -21,32 +39,34 @@ from openjiuwen.harness.rails.interrupt.confirm_rail import (
     ConfirmPayload,
 )
 
-from openjiuwen.core.common.logging import logger
-from openjiuwen.harness.security.core import PermissionEngine
-from openjiuwen.harness.security.permission_engine.host import (
+from openjiuwen.harness.security.host import (
     PermissionConfirmationRequest,
     PermissionSceneHookInput,
     ToolPermissionHost,
 )
-from openjiuwen.harness.security.permission_engine.models import (
+from openjiuwen.harness.security.models import (
     PermissionConfirmResponse,
     PermissionLevel,
     PermissionResult,
+    PermissionsSection,
 )
-from openjiuwen.harness.security.permission_engine.models import PermissionsSection
 from openjiuwen.harness.security.patterns import (
     merge_permission_allow_rule_into_permissions,
     write_permissions_section_to_agent_config_yaml,
 )
-from openjiuwen.harness.security.shell_ast import parse_shell_for_permission
-from openjiuwen.harness.security.permission_engine.toolguard.tool_categories import (
-    is_shell_tool,
-    shell_tools_from_config,
+from openjiuwen.harness.security.permission_checks import (
+    check_tool_permission,
+    fail_closed_permission_callback,
 )
+from openjiuwen.harness.security.permission_key import DEFAULT_KEY
+from openjiuwen.harness.security.shell_path_context import current_shell_path_analysis
 
 if TYPE_CHECKING:
     from openjiuwen.core.events.builtins.event_types.tool_check import ToolCheckOutput
 
+
+_MISSING = object()
+_PERMISSION_WARNINGS_PREFIX = "_permission_warnings:"
 
 TOOL_NAME_ALIASES = {
     "free_search": "mcp_free_search",
@@ -55,6 +75,49 @@ TOOL_NAME_ALIASES = {
     "web_fetch_webpage": "mcp_fetch_webpage",
     "exec_command": "mcp_exec_command",
 }
+
+
+def _compute_auto_confirm_key(
+    tool_call: Optional[ToolCall],
+    static_config: dict[str, Any] | None = None,
+) -> str:
+    """Module-level implementation of the auto-confirm key computation.
+
+    Lives outside the rail so the shared entry point below does not reach
+    into ``PermissionInterruptRail`` protected members.
+    """
+    if tool_call is None:
+        return ""
+
+    from agent_shield.tool_permission.fileguard.tool_categories import (
+        is_shell_tool,
+        shell_tools_from_config,
+    )
+
+    tool_name = tool_call.name or ""
+    normalized_name = TOOL_NAME_ALIASES.get(tool_name, tool_name)
+    tool_args = PermissionInterruptRail.parse_tool_args(tool_call)
+
+    if current_shell_path_analysis(normalized_name, tool_args) is not None:
+        # The old command-only key cannot identify the analyzed cwd.
+        return ""
+
+    if is_shell_tool(normalized_name, shell_tools_from_config(static_config or {})):
+        cmd = tool_args.get("command", tool_args.get("cmd", ""))
+        return PermissionInterruptRail.build_shell_auto_confirm_key(normalized_name, str(cmd or ""))
+
+    return tool_name
+
+
+def compute_auto_confirm_key(tool_call: Optional[ToolCall]) -> str:
+    """Module-level auto-confirm key computation, shared by the rail and the
+    tool-interrupt handlers.
+
+    Key semantics: bare tool name; shell-like tools use ``tool:leaf`` when the
+    AST split is ``ok`` with exactly one leaf, else ``""`` (not rememberable).
+    Shell tools resolved from ``categories.shell`` follow the same rule.
+    """
+    return _compute_auto_confirm_key(tool_call)
 
 
 class PermissionInterruptRail(ConfirmInterruptRail):
@@ -69,53 +132,327 @@ class PermissionInterruptRail(ConfirmInterruptRail):
 
     Auto-confirm is stored in session state (INTERRUPT_AUTO_CONFIRM_KEY).
     Supports fine-grained auto-confirm keys for bash commands (e.g., bash_dir, bash_rm).
+
+    Lifecycle is Agent-scoped on this rail instance: construct (or
+    :meth:`update_config`) publishes to the permission manager.  The first
+    :meth:`init` records the owning Agent (parent runs before inherited
+    subagents); :meth:`uninit` releases only when that owner drops the rail.
     """
 
     priority: int = 90
     interrupt_kind: str = InterruptKind.PERMISSION
+    inherit_to_subagents = True
 
     def __init__(
         self,
         config: Optional[PermissionsSection | dict[str, Any]] = None,
-        engine: Optional[PermissionEngine] = None,
+        engine: Any = None,
         tool_names: Optional[Iterable[str]] = None,
         llm: Any = None,
         model_name: str | None = None,
         host: ToolPermissionHost | None = None,
+        permission_key: str | None = None,
     ) -> None:
+        """Create the rail and register ``config`` under ``permission_key``.
+
+        ``engine`` / ``llm`` / ``model_name`` are accepted for call-site
+        compatibility and ignored: the deciding engine lives behind
+        ``get_permission_manager()`` and is addressed by ``permission_key``.
+        """
         super().__init__(tool_names=tool_names)
-        self._static_config = cast(dict[str, Any], config or {})
-        self._host = host or ToolPermissionHost()
+        if permission_key is not None and (not isinstance(permission_key, str) or not permission_key.strip()):
+            raise ValueError("permission_key must be a non-empty string")
         if engine is not None:
-            self._engine = engine
-        else:
-            workspace_root = None
-            if self._host.resolve_workspace_dir is not None:
-                try:
-                    workspace_root = self._host.resolve_workspace_dir()
-                except Exception:
-                    logger.debug(
-                        "[PermissionEngine] permission.rail.workspace_resolve_failed",
-                        exc_info=True,
-                    )
-            trusted_dirs = []
-            self._engine = PermissionEngine(
-                config=self._static_config,
-                llm=llm,
-                model_name=model_name,
-                workspace_root=workspace_root,
-                trusted_dirs=trusted_dirs,
+            # 过渡期，P4 删除：develop 调用点（jiuwenclaw）仍可能注入引擎实例；
+            # 判定已改走 manager，注入值不消费。
+            logger.warning(
+                "[PermissionEngine] permission.rail.engine_ignored "
+                "reason=manager_decision path=agent_shield"
             )
-        if self._host.tool_permission_checks_active is not None:
-            self._engine.set_permission_checks_active(self._host.tool_permission_checks_active)
+        self._host = host or ToolPermissionHost()
+        self._key = permission_key if permission_key is not None else DEFAULT_KEY
+        self._registration_released = False
+        self._owner_ref: weakref.ref[Any] | None = None
+        # Local mirror of the last published policy (incl. ``runtime``); hosts
+        # fingerprint / suspend paths still read ``_static_config``.
+        self._static_config: dict[str, Any] = {}
+        if config is not None:
+            self.update_config(config)
         logger.info(
             "[PermissionEngine] permission.rail.init intercept=all_tools optional_tool_tags=%s "
-            "tools_keys=%s llm_enabled=%s model_name=%s",
+            "tools_keys=%s key=%s registered=%s",
             sorted(self._tool_names),
             list((self._static_config.get("tools") or {}).keys()),
-            self._engine._llm is not None,
-            self._engine._model_name,
+            self._key,
+            config is not None,
         )
+
+    @property
+    def permission_key(self) -> str:
+        """The key of the permission config this rail decides with."""
+        return self._key
+
+    @property
+    def enabled(self) -> bool:
+        """Whether the published policy currently enables permission checks."""
+        return bool(self._static_config.get("enabled", False))
+
+    def update_config(
+        self,
+        config: PermissionsSection | dict[str, Any],
+        tool_names: Optional[Iterable[str]] = None,
+    ) -> None:
+        """Publish ``config`` under this rail's key (create or replace).
+
+        Preserves a previously published ``runtime`` section when the incoming
+        dict omits it (HITL persist / yaml snapshots often lack runtime fields).
+        """
+        if not isinstance(config, dict):
+            raise TypeError("config must be a dict")
+        merged = dict(config)
+        if "runtime" not in merged:
+            existing_runtime = self._static_config.get("runtime")
+            if existing_runtime is None:
+                try:
+                    existing_runtime = get_permission_manager().get_config(self._key).get(
+                        "runtime"
+                    )
+                except KeyError:
+                    existing_runtime = None
+            if existing_runtime is not None:
+                merged["runtime"] = deepcopy(existing_runtime)
+        # Hot patches (trusted_dirs / workspace_root) and sparse YAML snapshots
+        # often omit these keys. Missing shell_allowlist re-enables default-30;
+        # dropping host_guard / always_on_components silently removes guard
+        # floors. Preserve from publish.
+        for keep_key in (
+            "shell_allowlist",
+            "host_guard",
+            "package_builtin_rules",
+            "always_on_components",
+        ):
+            if keep_key in merged:
+                continue
+            existing_val = self._static_config.get(keep_key, _MISSING)
+            if existing_val is _MISSING:
+                try:
+                    existing_val = get_permission_manager().get_config(self._key).get(
+                        keep_key, _MISSING
+                    )
+                except KeyError:
+                    existing_val = _MISSING
+            if existing_val is not _MISSING:
+                merged[keep_key] = deepcopy(existing_val)
+        # Direct construction skips the factory, whose setdefault used to be the
+        # only place filling this default. A fresh publish without
+        # ``shell_allowlist`` re-enables the shield's built-in default-30 list
+        # with DENY outside it. Fill the develop-era default (``None`` =
+        # component off) on this single publish path so factory and direct
+        # construction stay equivalent; idempotent after the preserve loop.
+        merged.setdefault("shell_allowlist", None)
+        get_permission_manager().update_config(merged, self._key)
+        self._static_config = deepcopy(merged)
+        self._registration_released = False
+        if tool_names is not None:
+            self._tool_names = {str(x).strip() for x in tool_names if str(x).strip()}
+        logger.info(
+            "[PermissionEngine] permission.rail.config_updated intercept=all_tools "
+            "optional_tool_tags=%s key=%s",
+            sorted(self._tool_names),
+            self._key,
+        )
+
+    def set_trusted_dirs(self, trusted_dirs: Optional[Iterable[Any]]) -> None:
+        """Per-request hot update of trusted directories via ``runtime.trusted_dirs``.
+
+        Hosts (e.g. JiuWenSwarm adapter) call this when ``trusted_dirs`` arrives
+        with each request so file_guard treats these subtrees as trusted.
+        ``None``/empty clears the list.
+        """
+        from pathlib import Path as _Path
+
+        normalized: list[str] = []
+        if trusted_dirs:
+            for d in trusted_dirs:
+                if not d:
+                    continue
+                try:
+                    normalized.append(
+                        str(_Path(str(d)).expanduser().resolve(strict=False))
+                    )
+                except (OSError, RuntimeError):
+                    continue
+        cfg = self._config_for_runtime_patch()
+        runtime = dict(cfg.get("runtime") or {})
+        runtime["trusted_dirs"] = normalized
+        cfg["runtime"] = runtime
+        self.update_config(cfg)
+        logger.info(
+            "[PermissionEngine] permission.rail.trusted_dirs_updated count=%d key=%s",
+            len(normalized),
+            self._key,
+        )
+
+    def set_workspace_root(self, workspace: Any | None) -> None:
+        """Bind ``runtime.workspace_root`` for file_guard (Agent workspace sync)."""
+        cfg = self._config_for_runtime_patch()
+        runtime = dict(cfg.get("runtime") or {})
+        if workspace is None:
+            runtime.pop("workspace_root", None)
+        else:
+            from pathlib import Path as _Path
+
+            runtime["workspace_root"] = str(_Path(workspace))
+        cfg["runtime"] = runtime
+        self.update_config(cfg)
+
+    def set_skill_read_roots(self, skill_roots: Optional[Iterable[Any]]) -> None:
+        """Per-key hot update of skill folders via ``runtime.skill_read_roots``.
+
+        Hosts (e.g. JiuWenSwarm) call this with a provider's current listing so
+        file_guard skips only the ``file_guard.defaults`` ask for reads that
+        resolve under these folders. ``None``/empty clears the list.
+        """
+        normalized: list[str] = []
+        if skill_roots:
+            for root in skill_roots:
+                if not root:
+                    continue
+                try:
+                    normalized.append(
+                        str(Path(str(root)).expanduser().resolve(strict=False))
+                    )
+                except (OSError, RuntimeError, ValueError):
+                    continue
+        cfg = self._config_for_runtime_patch()
+        runtime = dict(cfg.get("runtime") or {})
+        runtime["skill_read_roots"] = normalized
+        cfg["runtime"] = runtime
+        self.update_config(cfg)
+        logger.info(
+            "[PermissionEngine] permission.rail.skill_read_roots_updated count=%d key=%s",
+            len(normalized),
+            self._key,
+        )
+
+    def _config_for_runtime_patch(self) -> dict[str, Any]:
+        """Baseline dict for runtime-only patches (trusted_dirs / workspace_root)."""
+        if self._static_config:
+            return deepcopy(self._static_config)
+        try:
+            return self._registered_config()
+        except KeyError:
+            return {}
+
+    def init(self, agent: Any) -> None:
+        """Bind the owning Agent on first call; later shared inits are ignored."""
+        if self._owner_ref is not None or getattr(self, "_owner_fallback", None) is not None:
+            return
+        if agent is None:
+            return
+        try:
+            self._owner_ref = weakref.ref(agent)
+        except TypeError:
+            # Non-weakrefable owner: strong ref so identity checks still work.
+            self._owner_fallback = agent
+        logger.debug(
+            "[PermissionEngine] permission.rail.owner_bound key=%s owner=%s",
+            self._key,
+            type(agent).__name__,
+        )
+
+    def uninit(self, agent: Any) -> None:
+        """Release only when the owning Agent drops this rail."""
+        owner = self._owner()
+        if owner is not None and agent is not owner:
+            logger.debug(
+                "[PermissionEngine] permission.rail.uninit_ignored key=%s reason=not_owner",
+                self._key,
+            )
+            return
+        self._release_registration()
+
+    def _owner(self) -> Any | None:
+        fallback = getattr(self, "_owner_fallback", None)
+        if fallback is not None:
+            return fallback
+        if self._owner_ref is None:
+            return None
+        return self._owner_ref()
+
+    def _release_registration(self) -> None:
+        if self._registration_released:
+            return
+        self._registration_released = True
+        manager = get_permission_manager()
+        if self._key == DEFAULT_KEY:
+            # ``default`` cannot be removed and is shared by every Agent that
+            # did not pass a key: blanking it here would flip the still-running
+            # Agents to "not enabled" (= ALLOW). Leave the shared config in
+            # place; the process-wide default outlives individual rails.
+            logger.info(
+                "[PermissionEngine] permission.rail.released key=%s mode=keep_default",
+                self._key,
+            )
+            return
+        removed = manager.remove_config(self._key)
+        logger.info(
+            "[PermissionEngine] permission.rail.released key=%s removed=%s",
+            self._key,
+            removed,
+        )
+
+    def _native_access_binding(self, normalized_name: str, tool_args: dict):
+        """Bind host-collected shell path evidence around one manager decision.
+
+        Evidence is bound by the host through the ``shell_path_call`` scope
+        (``openjiuwen.harness.security.shell_path_context``). When it matches
+        the current invocation, file_guard judges those native accesses
+        instead of statically extracting paths from the command text; without
+        matching evidence the manager keeps static extraction.
+        """
+        from contextlib import nullcontext
+
+        analysis = current_shell_path_analysis(normalized_name, tool_args)
+        if analysis is None or not analysis.accesses:
+            return nullcontext()
+        from agent_shield.tool_permission.fileguard.native_context import bind_native_accesses
+
+        return bind_native_accesses(
+            [(entry.path, entry.action) for entry in analysis.accesses]
+        )
+
+    async def _check_tool_permission(
+        self,
+        tool_name: str,
+        tool_args: dict[str, Any],
+        ctx: AgentCallbackContext,
+    ) -> PermissionResult:
+        """Decide via the manager using only the selected published key."""
+        with self._native_access_binding(self._normalize_tool_name(tool_name), tool_args):
+            return await check_tool_permission(tool_name, tool_args, self.permission_key_for(ctx))
+
+    def permission_key_for(self, ctx: AgentCallbackContext) -> str:
+        """Select a published key; hosts may override routing without reading configs."""
+        return self._key
+
+    def permission_baseline_key_for(self, ctx: AgentCallbackContext) -> str:
+        """Default host selector when a rail has no derived session policies."""
+        return self._key
+
+    def projection_config_for(self, ctx: AgentCallbackContext) -> dict[str, Any]:
+        """Return the published local mirror for host routing/projection metadata."""
+        return deepcopy(self._static_config)
+
+    def permission_persist_context(self, ctx: AgentCallbackContext):
+        """Hosts may bind trusted write identity without changing decision calls."""
+        from contextlib import nullcontext
+
+        return nullcontext()
+
+    def outbound_checks_enabled(self, ctx: AgentCallbackContext) -> bool:
+        """Host outbound HTTP gate; decision always goes through the manager."""
+        return self.enabled and bool(self._static_config.get("net_guard", {}).get("enabled", False))
 
     def _normalize_tool_name(self, tool_name: str) -> str:
         """Normalize tool name using aliases.
@@ -126,36 +463,30 @@ class PermissionInterruptRail(ConfirmInterruptRail):
 
     def _get_auto_confirm_key(self, tool_call: ToolCall) -> str:
         """Generate a conservative session auto-confirm key for the tool call."""
-        if tool_call is None:
-            return ""
+        return self._get_auto_confirm_key_static(tool_call, static_config=self._static_config)
 
-        tool_name = tool_call.name or ""
-        tool_args = self.parse_tool_args(tool_call)
-        from openjiuwen.harness.security.permission_engine.shell_path_context import current_shell_path_analysis
-
-        if current_shell_path_analysis(self._normalize_tool_name(tool_name), tool_args) is not None:
-            # The old command-only key cannot identify the analyzed cwd.
-            return ""
-
-        if is_shell_tool(
-            self._normalize_tool_name(tool_name),
-            shell_tools_from_config(self._engine.config),
-        ):
-            cmd = tool_args.get("command", tool_args.get("cmd", ""))
-            return self._build_shell_auto_confirm_key(tool_name, str(cmd or ""))
-
-        return tool_name
+    @classmethod
+    def _get_auto_confirm_key_static(
+        cls,
+        tool_call: Optional[ToolCall],
+        static_config: dict[str, Any] | None = None,
+    ) -> str:
+        """Backward-compatible classmethod hook over the module-level helper."""
+        return _compute_auto_confirm_key(tool_call, static_config)
 
     @staticmethod
-    def _build_shell_auto_confirm_key(tool_name: str, command: str) -> str:
+    def build_shell_auto_confirm_key(tool_name: str, command: str) -> str:
+        """Session auto-confirm key for shell tools: single leaf only.
+
+        Uses the shield AST split; remember only when the split is ``ok`` and
+        there is exactly one non-empty leaf.
+        """
         text = (command or "").strip()
         if not text:
             return ""
 
         shell_ast_result = parse_shell_for_permission(text)
-        if shell_ast_result.kind != "simple":
-            return ""
-        if shell_ast_result.flags.has_risky_structure():
+        if shell_ast_result.kind != "ok":
             return ""
         if len(shell_ast_result.subcommands) != 1:
             return ""
@@ -186,7 +517,9 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         ``first_check`` reloads the disk snapshot and would otherwise drop
         in-memory session rules.
         """
-        if not (approved and auto_confirm and session is not None and auto_confirm_key):
+        wants_remember = approved and auto_confirm
+        has_session_key = session is not None and bool(auto_confirm_key)
+        if not (wants_remember and has_session_key):
             return False
         if permanent and persisted:
             return False
@@ -218,6 +551,51 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             return "allow_always_session"
         return "allow_once"
 
+    @staticmethod
+    def _warnings_key(tool_call: Optional[ToolCall]) -> str:
+        """Per-call key; tool callback contexts may share ``extra`` with siblings."""
+        call_id = getattr(tool_call, "id", "") or ""
+        return f"{_PERMISSION_WARNINGS_PREFIX}{call_id}"
+
+    @classmethod
+    def _remember_warnings(
+        cls,
+        ctx: AgentCallbackContext,
+        tool_call: Optional[ToolCall],
+        warnings: Iterable[str] | None,
+    ) -> None:
+        """Keep informational warnings for ``after_tool_call``; never gate a call."""
+        items = tuple(str(warning) for warning in (warnings or ()) if warning)
+        extra = getattr(ctx, "extra", None)
+        if items and isinstance(extra, dict):
+            extra[cls._warnings_key(tool_call)] = items
+
+    async def after_tool_call(self, ctx: AgentCallbackContext) -> None:
+        """Prepend permission warnings (e.g. destructive command) to tool output."""
+        try:
+            extra = getattr(ctx, "extra", None)
+            inputs = getattr(ctx, "inputs", None)
+            if not isinstance(extra, dict) or inputs is None:
+                return
+            warnings = extra.pop(
+                self._warnings_key(getattr(inputs, "tool_call", None)), None
+            )
+            text = "\n".join(str(warning) for warning in (warnings or ()) if warning)
+            if not text:
+                return
+            message = getattr(inputs, "tool_msg", None)
+            content = getattr(message, "content", None)
+            if isinstance(content, str):
+                message.content = f"{text}\n{content}" if content else text
+            data = getattr(getattr(inputs, "tool_result", None), "data", None)
+            if isinstance(data, dict) and isinstance(data.get("content"), str):
+                data["content"] = f"{text}\n{data['content']}" if data["content"] else text
+        except Exception:  # noqa: BLE001 — warnings are advisory; never fail a tool call
+            logger.debug(
+                "[PermissionEngine] permission.warnings.apply_failed", exc_info=True
+            )
+
+    @fail_closed_permission_callback
     async def before_tool_call(self, ctx: AgentCallbackContext) -> None:
         tool_name = ctx.inputs.tool_name
         tool_call = ctx.inputs.tool_call
@@ -247,50 +625,23 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         ctx.extra["_interrupt_decision"] = decision
         self._apply_decision(ctx, tool_call, tool_name, decision)
 
-    def set_trusted_dirs(self, trusted_dirs: Optional[Iterable[Any]]) -> None:
-        """Per-request hot update of trusted directories.
+    def _registered_config(self) -> dict[str, Any]:
+        """Deep copy of the config registered under this rail's key."""
+        return deepcopy(dict(get_permission_manager().get_config(self._key)))
 
-        Hosts (e.g. JiuWenSwarm adapter) call this when ``trusted_dirs`` arrives
-        with each request so that the external_directory check treats these
-        subtrees as internal and skips ask/deny for them.
-
-        Accepts raw strings (resolved to absolute ``Path``); ``None``/empty
-        clears the list. ``Path`` objects are passed through as-is.
-        """
-        from pathlib import Path as _Path
-
-        normalized: list[_Path] = []
-        if trusted_dirs:
-            for d in trusted_dirs:
-                if not d:
-                    continue
-                try:
-                    normalized.append(_Path(str(d)).expanduser().resolve(strict=False))
-                except (OSError, RuntimeError):
-                    continue
-        self._engine.update_trusted_dirs(normalized)
-        logger.info(
-            "[PermissionEngine] permission.rail.trusted_dirs_updated count=%d",
-            len(normalized),
-        )
-
-    def update_config(
+    def _collect_persist_accesses(
         self,
-        config: PermissionsSection | dict[str, Any],
-        tool_names: Optional[Iterable[str]] = None,
-    ) -> None:
-        """Hot-update static permission config；可选 ``tool_names`` 仅更新基类标签集合。"""
-        cfg_dict = cast(dict[str, Any], config)
-        self._static_config = cfg_dict
-        self._engine.update_config(cfg_dict)
-        if self._host.tool_permission_checks_active is not None:
-            self._engine.set_permission_checks_active(self._host.tool_permission_checks_active)
-        if tool_names is not None:
-            self._tool_names = {str(x).strip() for x in tool_names if str(x).strip()}
-        logger.info(
-            "[PermissionEngine] permission.rail.config_updated intercept=all_tools optional_tool_tags=%s",
-            sorted(self._tool_names),
-        )
+        ask_accesses: list[tuple[str, str]] | None,
+    ) -> list[tuple[str, str]]:
+        """Path ASK details from the deciding manager result (no second checker)."""
+        return [tuple(item) for item in (ask_accesses or ())]
+
+    def _runtime_trusted_dirs(self) -> list[Any]:
+        """Per-request trusted_dirs mirror (published via ``runtime.trusted_dirs``)."""
+        runtime = self._static_config.get("runtime")
+        if isinstance(runtime, dict):
+            return list(runtime.get("trusted_dirs") or [])
+        return []
 
     def _collect_file_guard_persist_accesses(
         self,
@@ -298,8 +649,13 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         tool_args: dict,
         permissions_cfg: dict[str, Any] | PermissionsSection,
     ) -> list[tuple[str, str]]:
-        """若本次调用路径层为 ASK，返回 ``(path, action)`` 供按轴写入 file_guard。"""
-        from openjiuwen.harness.security.file_guard import build_file_guard_checker
+        """Path ASK details for persist-time file_guard merges.
+
+        The deciding manager result carries ``ask_accesses`` only on the native
+        projection channel; the standard-extraction path re-derives them here
+        with the shield checker (same semantics as develop's persist collection).
+        """
+        from agent_shield.tool_permission.fileguard.file_guard import build_file_guard_checker
 
         if self._host.resolve_workspace_dir is None:
             return []
@@ -311,18 +667,15 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                 exc_info=True,
             )
             return []
-        # Use the engine's per-request trusted_dirs (set via set_trusted_dirs)
-        # so persist-time external-path detection matches the runtime check.
-        trusted_dirs = list(self._engine.trusted_dirs)
         try:
             checker = build_file_guard_checker(
                 permissions_cfg,
                 workspace_root=workspace,
-                trusted_dirs=trusted_dirs,
+                trusted_dirs=[Path(item) for item in self._runtime_trusted_dirs()],
             )
             if checker is None:
                 return []
-            return list(checker.collect_ask_accesses(normalized_name, tool_args))
+            return [tuple(item) for item in checker.collect_ask_accesses(normalized_name, tool_args)]
         except Exception:
             logger.warning(
                 "[PermissionEngine] permission.persist.external.check_failed",
@@ -330,10 +683,25 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             )
             return []
 
+    def _merge_persist_accesses(
+        self,
+        checker_accesses: list[tuple[str, str]],
+        result_accesses: list[tuple[str, str]] | None,
+    ) -> list[tuple[str, str]]:
+        merged: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for item in [*checker_accesses, *(result_accesses or [])]:
+            entry = (str(item[0]), str(item[1]))
+            if entry not in seen:
+                seen.add(entry)
+                merged.append(entry)
+        return merged
+
     def _persist_allow_always(
         self,
         normalized_name: str,
         tool_args: dict,
+        ask_accesses: list[tuple[str, str]] | None = None,
         *,
         session_id: str | None = None,
     ) -> bool:
@@ -341,6 +709,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         return self._persist_merged_allow(
             normalized_name,
             tool_args,
+            ask_accesses=ask_accesses,
             persist_hook=self._host.persist_allow_rule,
             write_yaml_fallback=True,
             session_id=session_id,
@@ -350,6 +719,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         self,
         normalized_name: str,
         tool_args: dict,
+        ask_accesses: list[tuple[str, str]] | None = None,
         *,
         session_id: str | None = None,
     ) -> bool:
@@ -357,6 +727,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         return self._persist_merged_allow(
             normalized_name,
             tool_args,
+            ask_accesses=ask_accesses,
             persist_hook=self._host.persist_session_allow_rule,
             write_yaml_fallback=False,
             session_id=session_id,
@@ -367,11 +738,18 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         normalized_name: str,
         tool_args: dict,
         *,
+        ask_accesses: list[tuple[str, str]] | None = None,
         persist_hook: Any,
         write_yaml_fallback: bool,
         session_id: str | None = None,
     ) -> bool:
-        """工具级记住与 file_guard 路径白名单：先合并快照，再写盘。"""
+        """工具级记住与 file_guard 路径白名单：先合并快照，再写盘并发布。
+
+        引擎删除前的二次 tiered 预检（仅当前判定为 ASK 才落规则）随引擎退场：
+        agent_shield 的判定入口全部为 async，本同步路径无法原地复用。persist
+        仅在 :meth:`resolve_interrupt` 的 ASK 恢复分支被触发，DENY 命令没有
+        「记住」入口，判定层单层保障覆盖同一风险（F_20261204_1005 续篇登记）。
+        """
         from openjiuwen.harness.security.patterns import merge_file_guard_access_allows
 
         base_cfg: PermissionsSection | None = None
@@ -389,16 +767,15 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                     exc_info=True,
                 )
         if base_cfg is None:
-            base_cfg = cast(PermissionsSection, deepcopy(self._engine.config))
+            base_cfg = cast(PermissionsSection, self._registered_config())
 
         cfg, ok_tool = merge_permission_allow_rule_into_permissions(
             base_cfg, normalized_name, tool_args
         )
-        accesses = self._collect_file_guard_persist_accesses(
-            normalized_name, tool_args, cfg
+        accesses = self._merge_persist_accesses(
+            self._collect_file_guard_persist_accesses(normalized_name, tool_args, cfg),
+            ask_accesses,
         )
-        from openjiuwen.harness.security.permission_engine.shell_path_context import current_shell_path_analysis
-
         analysis = current_shell_path_analysis(normalized_name, tool_args)
         if analysis is not None and analysis.blocks_remember(set(accesses)):
             return False
@@ -408,7 +785,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         if not ok_tool and not ok_ext:
             return False
 
-        prev_cfg = deepcopy(self._engine.config)
+        prev_cfg = self._registered_config()
         self.update_config(cfg)
 
         if persist_hook is not None:
@@ -471,7 +848,8 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                         user_input=user_input,
                         normalized_tool_name=normalized_name,
                         tool_args=tool_args,
-                        engine=self._engine,
+                        permission_key=self.permission_key_for(ctx),
+                        engine=None,
                         answer_carried=answer_carried,
                     ),
                 )
@@ -480,7 +858,9 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                     "[PermissionEngine] permission.scene_hook.failed",
                     exc_info=True,
                 )
-                scene_out = None
+                from openjiuwen.core.runner.callback.errors import AbortError
+
+                raise AbortError("Permission scene validation failed; tool execution stopped") from None
             if scene_out is not None:
                 if scene_out[0] == "approve":
                     return self.approve()
@@ -495,19 +875,28 @@ class PermissionInterruptRail(ConfirmInterruptRail):
 
             if result.permission == PermissionLevel.ALLOW:
                 logger.info(
-                    "[PermissionEngine] permission.rail.result tool=%s decision=allow matched_rule=%s",
+                    "[PermissionEngine] permission.rail.result tool=%s decision=allow matched_rule=%s key=%s",
                     tool_name,
                     result.matched_rule,
+                    self._key,
                 )
                 return self.approve()
 
             if result.permission == PermissionLevel.DENY:
                 logger.warning(
-                    "[PermissionEngine] permission.rail.result tool=%s decision=deny matched_rule=%s",
+                    "[PermissionEngine] permission.rail.result tool=%s decision=deny matched_rule=%s key=%s",
                     tool_name,
                     result.matched_rule,
+                    self._key,
                 )
                 return self.reject(tool_result=f"[PERMISSION_DENIED] {result.reason or 'Operation not allowed'}")
+
+            logger.info(
+                "[PermissionEngine] permission.rail.result tool=%s decision=ask matched_rule=%s key=%s",
+                tool_name,
+                result.matched_rule,
+                self._key,
+            )
 
             if self._is_auto_confirmed(auto_confirm_config, auto_confirm_key):
                 logger.info(
@@ -549,11 +938,15 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                     persisted = False
                     if confirm_payload.wants_permanent_persist():
                         persisted = self._persist_allow_always(
-                            normalized_name, tool_args, session_id=session_id
+                            normalized_name, tool_args,
+                            ask_accesses=self._collect_persist_accesses(result.ask_accesses),
+                            session_id=session_id,
                         )
                     elif confirm_payload.wants_session_persist():
                         persisted = self._persist_session_allow(
-                            normalized_name, tool_args, session_id=session_id
+                            normalized_name, tool_args,
+                            ask_accesses=self._collect_persist_accesses(result.ask_accesses),
+                            session_id=session_id,
                         )
                     logger.info(
                         "[PermissionEngine] permission.persist.result tool=%s "
@@ -613,9 +1006,11 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                 metadata=self._build_interrupt_metadata(tool_call, invalid),
             ))
 
+        rechecked: PermissionResult | None = None
         if payload.approved:
             # A deny rule added while the call waited for this approval wins.
             current = await self._first_permission_check(tool_name, normalized_name, tool_args, session_id)
+            rechecked = current
             if current.permission == PermissionLevel.DENY:
                 logger.warning(
                     "[PermissionEngine] permission.rail.result tool=%s decision=deny_after_approval matched_rule=%s",
@@ -635,7 +1030,11 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         persisted = False
         if payload.wants_permanent_persist():
             persisted = self._persist_allow_always(
-                normalized_name, tool_args, session_id=session_id
+                normalized_name, tool_args,
+                ask_accesses=self._collect_persist_accesses(
+                    rechecked.ask_accesses if rechecked is not None else None
+                ),
+                session_id=session_id,
             )
             logger.info(
                 "[PermissionEngine] permission.persist.result tool=%s confirm_path=%s persisted=%s persist_allow=%s",
@@ -646,7 +1045,11 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             )
         elif payload.wants_session_persist():
             persisted = self._persist_session_allow(
-                normalized_name, tool_args, session_id=session_id
+                normalized_name, tool_args,
+                ask_accesses=self._collect_persist_accesses(
+                    rechecked.ask_accesses if rechecked is not None else None
+                ),
+                session_id=session_id,
             )
             logger.info(
                 "[PermissionEngine] permission.session_persist.result tool=%s "
@@ -682,11 +1085,19 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         tool_args: dict,
         session_id: str | None,
     ) -> PermissionResult:
-        """Run the original config refresh and PermissionEngine check."""
+        """Refresh the published config from the host snapshot, then decide via the manager."""
         logger.info(
             "[PermissionEngine] permission.rail.first_check tool=%s normalized=%s",
             tool_name, normalized_name
         )
+        checks_active = self._host.tool_permission_checks_active
+        if checks_active is not None and not checks_active():
+            # Host-declared bypass (e.g. entry-level switch): equivalent allow.
+            return PermissionResult(
+                PermissionLevel.ALLOW,
+                None,
+                "permission_checks_inactive",
+            )
         # 与磁盘上的 permissions 对齐：若仅写盘未先/未后刷新内存，此处用旧 _static_config
         # 会抹掉 approval_overrides 等；应提供 get_permissions_snapshot 或在落盘后已 update_config。
         fresh: dict | None = None
@@ -704,25 +1115,24 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                 )
         if isinstance(fresh, dict):
             self.update_config(fresh)
-        else:
-            self._engine.update_config(self._static_config)
         try:
-            return await self._engine.check_permission(
-                tool_name=normalized_name,
-                tool_args=tool_args,
-            )
+            with self._native_access_binding(normalized_name, tool_args):
+                return await check_tool_permission(
+                    normalized_name, tool_args, self._key
+                )
         except Exception:
             logger.error(
-                "[PermissionEngine] permission.rail.check_failed tool=%s normalized=%s",
+                "[PermissionEngine] permission.rail.check_failed tool=%s normalized=%s key=%s",
                 tool_name,
                 normalized_name,
+                self._key,
             )
             raise
 
     async def execute_tool_check(
         self,
         ctx: AgentCallbackContext,
-    ) -> tuple[PermissionResult, ToolCheckOutput]:
+    ) -> tuple[PermissionResult, "ToolCheckOutput"]:
         """Execute the side-effect-free first check for an event CORE handler."""
         from openjiuwen.core.events.builtins.event_types.tool_check import ToolCheckOutput
 
@@ -742,7 +1152,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
     @staticmethod
     def apply_tool_check_output(
         result: PermissionResult | None,
-        output: ToolCheckOutput,
+        output: "ToolCheckOutput",
     ) -> PermissionResult:
         """Apply public fields locally while preserving the host's private result fields."""
         permission = PermissionLevel(output.decision)
@@ -890,7 +1300,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         tool_call: Optional[ToolCall],
         result: PermissionResult,
     ) -> str:
-        from openjiuwen.harness.security.permission_engine.approve.ask_presentation import (
+        from openjiuwen.harness.security.ask_presentation import (
             build_permission_ask_presentation,
             render_ask_presentation_message,
         )
@@ -898,9 +1308,14 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         tool_name = tool_call.name if tool_call else ""
         tool_args = self.parse_tool_args(tool_call)
         presentation = build_permission_ask_presentation(
-            tool_name, tool_args, result, permission_config=self._engine.config,
+            tool_name, tool_args, result, permission_config=self._static_config,
         )
-        hint = self._build_always_allow_hint(tool_call)
+        hint = self._build_always_allow_hint(
+            tool_call,
+            ask_accesses=self._collect_file_guard_persist_accesses(
+                self._normalize_tool_name(tool_call.name or ""), tool_args, self._static_config,
+            ),
+        )
         return render_ask_presentation_message(presentation, always_allow_hint=hint)
 
     def _build_interrupt_metadata(
@@ -908,14 +1323,12 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         tool_call: Optional[ToolCall],
         result: PermissionResult,
     ) -> dict:
-        from openjiuwen.harness.security.permission_engine.approve.ask_presentation import (
-            build_permission_ask_presentation,
-        )
+        from openjiuwen.harness.security.ask_presentation import build_permission_ask_presentation
 
         tool_name = tool_call.name if tool_call else ""
         tool_args = self.parse_tool_args(tool_call)
         presentation = build_permission_ask_presentation(
-            tool_name, tool_args, result, permission_config=self._engine.config,
+            tool_name, tool_args, result, permission_config=self._static_config,
         )
         return {
             "ask_category": presentation.category,
@@ -924,28 +1337,33 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             "matched_rule": result.matched_rule or "",
         }
 
-    def _build_always_allow_hint(self, tool_call: Optional[ToolCall]) -> str:
+    def _build_always_allow_hint(
+        self,
+        tool_call: Optional[ToolCall],
+        ask_accesses: list[tuple[str, str]] | None = None,
+    ) -> str:
         if tool_call is None:
             return ""
+
+        from agent_shield.tool_permission.fileguard.tool_categories import (
+            is_shell_tool,
+            shell_tools_from_config,
+        )
 
         tool_name = tool_call.name or ""
         normalized_name = self._normalize_tool_name(tool_name)
         tool_args = self.parse_tool_args(tool_call)
         auto_confirm_key = self._get_auto_confirm_key(tool_call)
 
-        if is_shell_tool(normalized_name, shell_tools_from_config(self._engine.config)):
+        if is_shell_tool(normalized_name, shell_tools_from_config(self._static_config)):
             if auto_confirm_key:
                 return (
                     f'\n\n> 选择「会话内记住」可在本会话内自动放行 ``{auto_confirm_key}`` 类调用；'
                     f'选择「永久记住」可将此规则写回磁盘，所有会话均自动放行。'
                 )
 
-            from openjiuwen.harness.security.permission_engine.shell_path_context import current_shell_path_analysis
-
             analysis = current_shell_path_analysis(normalized_name, tool_args)
-            if analysis is not None and analysis.blocks_remember(set(
-                self._collect_file_guard_persist_accesses(normalized_name, tool_args, self._engine.config)
-            )):
+            if analysis is not None and analysis.blocks_remember(set(ask_accesses or ())):
                 return '\n\n> 当前 Shell 路径证据不支持记住规则，确认后仅放行本次。'
             return ""
 

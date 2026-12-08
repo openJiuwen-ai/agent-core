@@ -11,14 +11,6 @@ import pytest
 from openjiuwen.agent_teams.security.narrowing import narrow_permissions
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError
-from openjiuwen.harness.security.permission_engine.models import PermissionLevel
-
-
-def test_tiered_policy_shim_exports_parse_level() -> None:
-    from openjiuwen.harness.security.tiered_policy import _parse_level, strictest
-
-    assert _parse_level(" ASK ") is PermissionLevel.ASK
-    assert strictest(PermissionLevel.ALLOW, PermissionLevel.ASK) is PermissionLevel.ASK
 
 
 def test_narrow_permissions_import_and_tighten() -> None:
@@ -91,3 +83,20 @@ def test_no_override_preserves_legacy_base_unchanged():
     base = {"tools": {"write_file": {"*": "ask"}}, "defaults": {"*": "allow"}}
     result = narrow_permissions(base, {})
     assert result == base and result is not base
+
+
+def test_strictest_handles_undetermined_without_key_error():
+    """排序表补 UNDETERMINED（与 agent_shield tiered _STRICTNESS 对齐），配置
+    出现 ``undetermined`` 基线时不再 KeyError。"""
+    from agent_shield.tool_permission import PermissionLevel
+
+    from openjiuwen.agent_teams.security.narrowing import strictest
+
+    assert strictest(PermissionLevel.UNDETERMINED, PermissionLevel.ALLOW) == PermissionLevel.UNDETERMINED
+    assert strictest(PermissionLevel.DENY, PermissionLevel.UNDETERMINED) == PermissionLevel.DENY
+
+    result = narrow_permissions(
+        {"tools": {"write_file": "undetermined"}, "defaults": {"*": "allow"}},
+        {"write_file": "allow"},
+    )
+    assert result["tools"]["write_file"] == "undetermined"

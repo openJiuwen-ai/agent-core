@@ -202,6 +202,13 @@ class SysOperation:
         return None
 
     @property
+    def sandbox_gateway_config(self) -> SandboxGatewayConfig | None:
+        """Return the effective sandbox gateway configuration, or None in local mode."""
+        if self.mode == OperationMode.SANDBOX:
+            return self._run_config.config
+        return None
+
+    @property
     def isolation_key_template(self) -> Optional[str]:
         """Return the sandbox isolation key template, or None for local mode."""
         if self.mode == OperationMode.SANDBOX:

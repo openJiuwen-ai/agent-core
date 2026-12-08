@@ -6,11 +6,12 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from openjiuwen.harness.tools import GrepTool
+from openjiuwen.harness.tools import GrepTool, filesystem
 from openjiuwen.harness.tools import rg_binary as rg_mod
 
 
@@ -32,6 +33,22 @@ def test_resolve_rg_binary_prefers_env(tmp_path: Path, monkeypatch: pytest.Monke
     assert rg_mod.resolve_rg_binary() == str(fake.resolve())
 
 
+def test_sandbox_rg_candidates_preserve_secondary_paths(tmp_path, monkeypatch) -> None:
+    first = tmp_path / "rg-a"
+    second = tmp_path / "rg-b"
+    for path in (first, second):
+        path.write_text("rg", encoding="utf-8")
+        path.chmod(0o755)
+    monkeypatch.setenv("OPENJIUWEN_RG", str(first))
+    monkeypatch.setenv("ICODE_RG", str(second))
+    monkeypatch.setattr(rg_mod, "_from_icode_vendor", lambda: str(first.resolve()))
+    monkeypatch.setattr(rg_mod.shutil, "which", lambda _: "path-rg")
+
+    assert rg_mod.resolve_rg_binary_candidates() == (
+        str(first.resolve()), str(second.resolve()), "path-rg",
+    )
+
+
 def test_build_grep_command_uses_dash_e_and_end_of_options() -> None:
     tool = GrepTool(MagicMock())
     cmd = tool._build_grep_command(
@@ -48,6 +65,7 @@ def test_build_grep_command_uses_dash_e_and_end_of_options() -> None:
         multiline=False,
     )
     assert cmd is not None
+    assert " -H " in cmd
     assert " -e " in cmd
     assert " -- " in cmd
     assert "grep: unrecognized option" not in cmd
@@ -75,7 +93,38 @@ def test_build_rg_command_quotes_custom_binary_path(tmp_path: Path) -> None:
         rg_path=str(rg),
     )
     assert str(rg) in cmd or "my rg" in cmd
-    assert cmd.startswith("'") or cmd.startswith('"') or cmd.startswith(str(tmp_path))
+    if os.name == "nt":
+        assert cmd.startswith(f"& '{rg}' --hidden ")
+    else:
+        assert cmd.startswith("'") or cmd.startswith('"') or cmd.startswith(str(tmp_path))
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell invocation")
+@pytest.mark.parametrize("exit_code, stderr, expected_success, expected_exit_code", [
+    (GrepTool._POWERSHELL_RG_NO_MATCH, "", True, 1),
+    (GrepTool._POWERSHELL_RG_NO_MATCH, "rg: warning", True, 1),
+    (1, "PowerShell ParserError: UnexpectedToken", False, 1),
+    (1, "", False, 1),
+    (2, "rg: regex parse error", False, 2),
+])
+async def test_powershell_rg_distinguishes_no_matches_from_errors(
+    tmp_path, monkeypatch, exit_code, stderr, expected_success, expected_exit_code,
+) -> None:
+    operation = MagicMock(sandbox_gateway_config=None)
+    operation.shell.return_value.execute_cmd = AsyncMock(return_value=SimpleNamespace(
+        code=0, data=SimpleNamespace(stdout="", stderr=stderr, exit_code=exit_code),
+    ))
+    monkeypatch.setattr(filesystem, "resolve_rg_binary", lambda: "rg")
+    tool = GrepTool(operation)
+
+    result = await tool.invoke({"pattern": "hello", "path": str(tmp_path)})
+
+    assert result.success is expected_success
+    assert result.data["exit_code"] == expected_exit_code
+    assert result.data["stderr"] == stderr
+    expected_text = "No matches found." if expected_success else stderr or f"Search failed with exit code {exit_code}."
+    assert tool.render_for_llm(result) == expected_text
 
 
 @pytest.mark.parametrize(
