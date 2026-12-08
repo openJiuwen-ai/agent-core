@@ -3,19 +3,21 @@
 """Prefetch must not put remote latency back on every model round."""
 
 import asyncio
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from openjiuwen.core.single_agent import AgentCard
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, AgentCallbackEvent, InvokeInputs
 from openjiuwen.harness.deep_agent import DeepAgent
-from openjiuwen.harness.rails.memory.external_memory_rail import ExternalMemoryRail
+from openjiuwen.harness.prompts.sections import SectionName
+from openjiuwen.harness.rails.memory.external_memory_rail import ExternalMemoryRail, _PrefetchState
 from tests.unit_tests.harness.rails.test_external_memory_rail import (
     MockAgent,
     MockCallbackContext,
     MockInputs,
     MockMemoryProvider,
+    MockPromptBuilder,
     MockSession,
 )
 from tests.unit_tests.harness.rails.test_external_memory_rail import (
@@ -235,3 +237,68 @@ async def test_deepagent_outer_lifecycle_cleans_up_inner_prefetch(ending, stream
     finally:
         await outer_agent.agent_callback_manager.unregister_rail(rail, outer_agent)
         await inner_agent.agent_callback_manager.unregister_rail(rail, inner_agent)
+
+
+@pytest.mark.parametrize("closed_loop", [False, True])
+def test_uninit_cleans_all_resources_even_if_prefetch_loop_is_closed(closed_loop):
+    """Real Task.cancel() can raise after its owning loop has been closed."""
+    rail, provider = make_rail()
+    provider.shutdown = AsyncMock()
+    agent = MockAgent()
+    agent.ability_manager = MagicMock()
+    card = object()
+    agent.ability_manager.get.return_value = card
+    rail._owned_tool_cards["memory_search"] = card
+    builder = MockPromptBuilder()
+    rail.system_prompt_builder = builder
+    rail.attachment_manager = agent.prompt_attachment_manager
+
+    loops = [asyncio.new_event_loop(), asyncio.new_event_loop()]
+    tasks = []
+    closed_loop_diagnostics = []
+    try:
+        for loop in loops:
+            task = loop.create_task(asyncio.sleep(3600))
+            task.add_done_callback(rail._pending_prefetch_tasks.discard)
+            loop.run_until_complete(asyncio.sleep(0))
+            tasks.append(task)
+            rail._pending_prefetch_tasks.add(task)
+        rail._prefetch_state.set(_PrefetchState(task=tasks[0]))
+        if closed_loop:
+            # A closed loop cannot drain its task. Capture the expected pending
+            # task diagnostic from this intentionally broken teardown fixture.
+            loops[0].set_exception_handler(lambda loop, context: closed_loop_diagnostics.append(context["message"]))
+            loops[0].close()
+
+        with patch("openjiuwen.harness.rails.memory.external_memory_rail.logger.warning") as warning:
+            rail.uninit(agent)
+
+        assert not rail._pending_prefetch_tasks
+        assert rail._prefetch_state.get() is None
+        assert rail._owned_tool_cards == {}
+        agent.ability_manager.remove_ability.assert_called_once_with("memory_search")
+        assert builder.removed_sections == [SectionName.EXTERNAL_MEMORY, "external_memory_prefetch"]
+        assert rail.system_prompt_builder is None
+        assert rail.attachment_manager is None
+        provider.shutdown.assert_awaited_once()
+        assert rail._initialized is False
+        if closed_loop:
+            warning.assert_called_once()
+            assert isinstance(warning.call_args.args[1], RuntimeError)
+            assert "Event loop is closed" in str(warning.call_args.args[1])
+        else:
+            warning.assert_not_called()
+        for loop, task in zip(loops, tasks):
+            if not loop.is_closed():
+                loop.run_until_complete(asyncio.gather(task, return_exceptions=True))
+                assert task.cancelled()
+    finally:
+        rail._pending_prefetch_tasks.clear()
+        rail._prefetch_state.set(None)
+        for loop, task in zip(loops, tasks):
+            if loop.is_closed():
+                task.get_coro().close()
+            else:
+                task.cancel()
+                loop.run_until_complete(asyncio.gather(task, return_exceptions=True))
+                loop.close()

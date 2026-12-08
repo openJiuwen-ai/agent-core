@@ -109,7 +109,13 @@ class ExternalMemoryRail(DeepAgentRail):
 
     def uninit(self, agent) -> None:
         for task in tuple(self._pending_prefetch_tasks):
-            task.cancel()
+            try:
+                task.cancel()
+            except Exception as exc:
+                # The owning loop may already be closed during synchronous
+                # teardown. Still release every other resource below.
+                logger.warning("[ExternalMemoryRail] cancel prefetch task failed: %s", exc)
+        self._pending_prefetch_tasks.clear()
         self._prefetch_state.set(None)
         # Unregister tools owned by this rail from the agent
         if hasattr(agent, "ability_manager"):
