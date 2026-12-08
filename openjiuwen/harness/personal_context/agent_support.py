@@ -66,6 +66,7 @@ from openjiuwen.harness.personal_context.file_tools import (
 )
 from openjiuwen.harness.personal_context.path_safety import _extended_path
 from openjiuwen.harness.personal_context._run_token_usage import model_usage_phase
+from openjiuwen.harness.personal_context._model_retry import ModelRetryFactory, model_request_error
 from openjiuwen.harness.personal_context.status_codes import StatusCode, build_error
 from openjiuwen.harness.rails import SecurityRail
 from openjiuwen.harness.rails.context_engineer import ContextProcessorRail
@@ -867,6 +868,7 @@ async def _register_agent_callbacks(
     sandbox: Path,
     *,
     compression_model: Model | None = None,
+    model_retry_factory: ModelRetryFactory | None = None,
     max_pages_per_directory: int = DEFAULT_MAX_PAGES_PER_DIRECTORY,
     max_subdirectories_per_directory: int = DEFAULT_MAX_SUBDIRECTORIES_PER_DIRECTORY,
     progress_hook: Callable[[int], None] | None = None,
@@ -882,6 +884,7 @@ async def _register_agent_callbacks(
     }
 
     async def personal_context_before_model_call_callback(ctx: AgentCallbackContext) -> None:
+        state.pop("model_request_error", None)
         await _before_model_call_context_compression(ctx, state=state)
 
     async def personal_context_after_model_call_callback(ctx: AgentCallbackContext) -> None:
@@ -928,6 +931,22 @@ async def _register_agent_callbacks(
 
         # The context and its processors exist before the first user message is added.
         callbacks.append((AgentCallbackEvent.ON_USER_MESSAGE, bind_compression_model))
+    if model_retry_factory is not None:
+        retry_rail = model_retry_factory()
+        state["model_retry_rail"] = retry_rail
+
+        async def personal_context_model_exception_callback(ctx: AgentCallbackContext) -> None:
+            # Only reuse request-error handling; output/tool-loop inspection
+            # remains outside this PCS integration.
+            if retry_rail is not None:
+                await retry_rail.on_model_exception(ctx)
+            retry = ctx.consume_retry_request()
+            if retry is not None:
+                ctx.request_retry(retry.delay_seconds)
+            else:
+                state["model_request_error"] = ctx.exception
+
+        callbacks.append((AgentCallbackEvent.ON_MODEL_EXCEPTION, personal_context_model_exception_callback))
     registered: list[tuple[AgentCallbackEvent, object]] = []
     try:
         for event, callback in callbacks:
@@ -1108,12 +1127,24 @@ async def _invoke_with_length_recovery(
     *,
     session_id: str,
     query: str,
+    model_call_state: dict[str, Any] | None = None,
 ) -> tuple[object, str | None]:
     effective_query = query
     continuations_used = 0
     while True:
-        with model_usage_phase("agent"):
-            result = await _maybe_await(cast(Any, agent).invoke({"query": effective_query}, session=session))
+        retry_rail = model_call_state.get("model_retry_rail") if model_call_state is not None else None
+        if retry_rail is not None:
+            await retry_rail.before_invoke(AgentCallbackContext(agent=cast(Any, agent), session=session))
+        try:
+            with model_usage_phase("agent"):
+                result = await _maybe_await(cast(Any, agent).invoke({"query": effective_query}, session=session))
+        except Exception as error:
+            request_error = model_call_state.get("model_request_error") if model_call_state is not None else None
+            # Context recovery may have handled a prior model error. Only
+            # classify the exception that actually escaped this invocation.
+            if request_error is error:
+                raise model_request_error(request_error) from error
+            raise
         if not _is_length_limited_result(result):
             return result, None
         if not _discard_length_limited_tail(agent, session_id, result):
@@ -1132,6 +1163,7 @@ async def _invoke_and_validate(
     validate_result: Callable[[str, Path], list[str]],
     *,
     query: str | None = None,
+    model_call_state: dict[str, Any] | None = None,
 ) -> tuple[str, list[str], bool]:
     effective_query = query if query is not None else _query_from_messages(messages)
     try:
@@ -1141,6 +1173,7 @@ async def _invoke_and_validate(
             session,
             session_id=session_id,
             query=effective_query,
+            model_call_state=model_call_state,
         )
     except BaseError as exc:
         if not _is_repairable_invoke_error(exc):
@@ -1186,6 +1219,7 @@ async def run_personal_context_agent(
     model_client: ModelClientConfig,
     model_request: ModelRequestConfig,
     model_factory: Callable[..., Model] | None = None,
+    model_retry_factory: ModelRetryFactory | None = None,
     sandbox_path: Path,
     messages: list[BaseMessage],
     validate_result: Callable[[str, Path], list[str]],
@@ -1235,6 +1269,7 @@ async def run_personal_context_agent(
             agent,
             sandbox,
             compression_model=model if model_factory is not None else None,
+            model_retry_factory=model_retry_factory,
             max_pages_per_directory=max_pages_per_directory,
             max_subdirectories_per_directory=max_subdirectories_per_directory,
             progress_hook=progress_hook,
@@ -1269,6 +1304,7 @@ async def run_personal_context_agent(
             sandbox,
             validate_result,
             query=initial_query,
+            model_call_state=callback_state,
         )
         if not errors:
             return result
@@ -1294,6 +1330,7 @@ async def run_personal_context_agent(
                 sandbox,
                 validate_result,
                 query=cast(str, repair_message.content),
+                model_call_state=callback_state,
             )
             if not errors:
                 return result
@@ -1318,6 +1355,7 @@ async def run_personal_context_agent(
             agent,
             sandbox,
             compression_model=model if model_factory is not None else None,
+            model_retry_factory=model_retry_factory,
             max_pages_per_directory=max_pages_per_directory,
             max_subdirectories_per_directory=max_subdirectories_per_directory,
             progress_hook=progress_hook,
@@ -1352,6 +1390,7 @@ async def run_personal_context_agent(
             sandbox,
             validate_result,
             query=redo_query,
+            model_call_state=callback_state,
         )
         if errors:
             detail = " ; ".join(_validation_details(errors).splitlines())

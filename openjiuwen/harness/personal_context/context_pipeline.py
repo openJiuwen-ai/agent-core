@@ -37,6 +37,7 @@ from openjiuwen.core.foundation.llm import AssistantMessage, BaseMessage, Model,
 from openjiuwen.core.foundation.store.base_embedding import EmbeddingConfig
 from openjiuwen.core.retrieval.embedding.api_embedding import APIEmbedding
 from openjiuwen.harness.personal_context.agent_support import run_personal_context_agent
+from openjiuwen.harness.personal_context._model_retry import ModelRetryFactory, gather_model_requests, invoke_model
 from openjiuwen.harness.personal_context._run_token_usage import (
     RunUsage,
     model_usage_phase,
@@ -7817,6 +7818,7 @@ class ContextPipelineService:
         config: PersonalContextConfig,
         input_queue: asyncio.Queue[object],
         model_factory: Callable[..., Model] | None = None,
+        model_retry_factory: ModelRetryFactory | None = None,
         embedding_config: EmbeddingConfig | None = None,
         progress_callback: Callable[[str, str, str, int], None] | None = None,
         profile_callback: Callable[[str, str, str], None] | None = None,
@@ -7827,6 +7829,7 @@ class ContextPipelineService:
         self._config = config
         self._input_queue = input_queue
         self._model_factory = model_factory
+        self._model_retry_factory = model_retry_factory
         self._context_root = self._home / "workspace" / "context"
         self._source_meta_root = self._home / "workspace" / "source-meta"
         self._sandboxes_root = self._home / "workspace" / "sandboxes"
@@ -9425,6 +9428,7 @@ class ContextPipelineService:
 
                     output = await run_personal_context_agent(
                         model_factory=self._model_factory,
+                        model_retry_factory=self._model_retry_factory,
                         model_client=self._config.model_client,
                         model_request=self._config.model_request,
                         sandbox_path=sandbox,
@@ -9659,12 +9663,16 @@ class ContextPipelineService:
                 try:
                     async with semaphore:
                         with model_usage_phase("semantic_enrichment"):
-                            result = await model.invoke(cast(list[BaseMessage], [message]))
+                            result = await invoke_model(
+                                model, cast(list[BaseMessage], [message]), self._model_retry_factory,
+                            )
                     accepted = _parse_balanced_page_semantics(
                         _model_result_text(result),
                         allowed_indices=set(range(start, start + len(items))),
                     )
-                except Exception:
+                except Exception as error:
+                    if self._model_retry_factory is not None and not _profile_fallback_allowed(error):
+                        raise
                     accepted = {}
                 completed_page_groups += 1
                 if progress_hook is not None and total_page_groups > 0:
@@ -9672,7 +9680,7 @@ class ContextPipelineService:
                     progress_hook(30 + completed_page_groups * 40 // total_page_groups)
                 return start, items, accepted
 
-            page_results = await asyncio.gather(*(invoke_page_group(request) for request in page_requests))
+            page_results = await gather_model_requests(invoke_page_group(request) for request in page_requests)
             for start, items, accepted in page_results:
                 for index, enrichment in accepted.items():
                     source_labels = {
@@ -9727,7 +9735,9 @@ class ContextPipelineService:
             try:
                 async with semaphore:
                     with model_usage_phase("directory_description"):
-                        result = await model.invoke(cast(list[BaseMessage], [message]))
+                        result = await invoke_model(
+                            model, cast(list[BaseMessage], [message]), self._model_retry_factory,
+                        )
                 result_text = _model_result_text(result)
                 parsed = _parse_balanced_directory_presentations(
                     result_text,
@@ -9741,7 +9751,9 @@ class ContextPipelineService:
                     directory_id=directory_id,
                 )
                 return {directory_id: single} if single is not None else {}
-            except Exception:
+            except Exception as error:
+                if self._model_retry_factory is not None and not _profile_fallback_allowed(error):
+                    raise
                 return {}
 
         depths = sorted(
@@ -9802,8 +9814,8 @@ class ContextPipelineService:
                 )
                 for group in grouped_requests
             ]
-            group_presentations = await asyncio.gather(
-                *(
+            group_presentations = await gather_model_requests(
+                (
                     invoke_directory_presentations(
                         message,
                         directory_ids_in_group={directory_ids[request[0]] for request in group},
