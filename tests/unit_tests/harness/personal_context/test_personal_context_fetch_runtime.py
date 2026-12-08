@@ -2667,6 +2667,99 @@ async def test_retry_replaces_failed_same_revision_context_without_persistent_so
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("profile,exhausted", [("agent", True), ("balanced", True), ("balanced", False)])
+async def test_public_fetch_model_retry_reports_failure_or_commits_recovered_result(
+    tmp_path: Path, profile: str, exhausted: bool,
+) -> None:
+    from openjiuwen.core.foundation.llm import (
+        AssistantMessage, AssistantMessageChunk, Model, ModelClientConfig, ModelRequestConfig,
+    )
+    from openjiuwen.harness.personal_context.status_codes import StatusCode, build_error
+    from openjiuwen.harness.rails.model_anomaly_detection_rail import ModelAnomalyDetectionRail
+
+    source_root = tmp_path / "notes"
+    source_root.mkdir()
+    (source_root / "note.md").write_text("# 材料\n\n这份材料记录了项目的进展。\n", encoding="utf-8")
+    home = tmp_path / "personal-context"
+    config = _manual_config(tmp_path).model_copy(update={
+        "strategy_profile": profile,
+        "model_client": ModelClientConfig(
+            client_provider="OpenAI", api_key="mock", api_base="https://example.invalid/v1",
+        ),
+        "model_request": ModelRequestConfig(model="personal-context-unknown-model"),
+    })
+    calls = 0
+    constructed = 0
+
+    def response(messages):
+        nonlocal calls
+        calls += 1
+        if exhausted or calls == 1:
+            raise build_error(StatusCode.MODEL_CALL_FAILED, error_msg="request timed out")
+        payload = json.loads(messages[0].content.split("\n", 1)[1])
+        if "items" in payload:
+            items = [
+                {"item_index": item["item_index"], "summary": "材料记录了项目进展。",
+                 "keywords": ["项目"], "page_title": "项目记录"}
+                for item in payload["items"]
+            ]
+        else:
+            items = [
+                {"directory_id": item["directory_id"], "directory_title": "项目",
+                 "directory_description": "本目录收录项目记录。"}
+                for item in payload.get("directories", [payload])
+            ]
+        return AssistantMessage(content=json.dumps({"items": items}, ensure_ascii=False))
+
+    def model_factory(**kwargs):
+        nonlocal constructed
+        constructed += 1
+        model = Model(**kwargs)
+
+        async def invoke(messages, **_kwargs):
+            return response(messages)
+
+        async def stream(messages, **_kwargs):
+            yield AssistantMessageChunk(content=response(messages).content)
+
+        model.invoke = invoke
+        model.stream = stream
+        return model
+
+    personal_context = PersonalContext(
+        home=home, model_factory=model_factory,
+        model_retry_factory=lambda: ModelAnomalyDetectionRail(transient_base_delay_seconds=0),
+    )
+    await personal_context.set_configuration(config)
+    await personal_context.activate_runtime()
+    try:
+        accepted = await personal_context.run_fetch(service_id="notes")
+        await asyncio.wait_for(personal_context._manual_fetch_tasks["notes"], timeout=30)
+        result = await personal_context.get_fetch_run_status("notes", run_id=accepted["runs"][0]["run_id"])
+        pages = [path for path in (home / "workspace" / "context").rglob("*.md")
+                 if path.name != "description.md"]
+        assert constructed == 1
+        if exhausted:
+            assert result["run_state"] == "failed"
+            assert "request timed out" in result["last_error"]
+            assert calls == 4
+            assert pages == []
+            assert personal_context._read_cursor("notes") is None
+        else:
+            assert result["run_state"] == "succeeded"
+            assert result["last_error"] is None
+            assert len(pages) == 1
+            assert "材料记录了项目进展。" in pages[0].read_text(encoding="utf-8")
+            assert personal_context._read_cursor("notes")["_selection"]["completed"]
+            previous_calls = calls
+            await personal_context.run_fetch(service_id="notes")
+            await asyncio.wait_for(personal_context._manual_fetch_tasks["notes"], timeout=30)
+            assert calls == previous_calls
+    finally:
+        await personal_context.deactivate_runtime(timeout_seconds=5)
+
+
+@pytest.mark.asyncio
 async def test_public_lifecycle_publishes_deduplicated_atomic_sources_without_source_content(
     tmp_path: Path,
 ) -> None:

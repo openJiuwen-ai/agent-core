@@ -4925,8 +4925,10 @@ async def test_agent_success_validates_pages_and_does_not_serialize_raw_snapshot
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     queue: asyncio.Queue[object] = asyncio.Queue(maxsize=4)
+    retry_factory = lambda: None
     service = ContextPipelineService(
         home=tmp_path, config=_config("agent"), input_queue=queue, model_factory=_FakeDirectModel,
+        model_retry_factory=retry_factory,
     )
     calls: list[tuple[str, str]] = []
     route_projections: list[tuple[bool, bool]] = []
@@ -4934,6 +4936,7 @@ async def test_agent_success_validates_pages_and_does_not_serialize_raw_snapshot
     async def successful_agent(*, messages: list[object], **kwargs: object) -> str:
         content = str(getattr(messages[0], "content", ""))
         assert kwargs.pop("model_factory") is _FakeDirectModel
+        assert kwargs.pop("model_retry_factory") is retry_factory
         assert set(kwargs) == {
             "model_client",
             "model_request",
@@ -6357,6 +6360,69 @@ async def test_balanced_model_error_publishes_rules_candidate(tmp_path: Path, mo
     assert len(_page_model_calls()) == 1
     source_page = next(iter(context_pipeline._managed_pages_by_source(sandbox / "context").values()))
     assert "Processed text." in source_page.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_stage", ["page", "directory"])
+@pytest.mark.parametrize("failures", [1, 4])
+async def test_balanced_host_retry_recovers_or_reports_request_failure(
+    tmp_path: Path, failed_stage: str, failures: int,
+) -> None:
+    from openjiuwen.harness.rails.model_anomaly_detection_rail import ModelAnomalyDetectionRail
+
+    attempts: dict[str, int] = {}
+
+    class TransientModel:
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+        async def invoke(self, messages: list[object]) -> str:
+            payload = json.loads(str(getattr(messages[0], "content")).split("\n", 1)[1])
+            stage = "page" if "items" in payload else "directory"
+            key = json.dumps(payload, sort_keys=True)
+            attempts[key] = attempts.get(key, 0) + 1
+            if stage == failed_stage and attempts[key] <= failures:
+                raise build_error(StatusCode.MODEL_CALL_FAILED, error_msg="request timed out")
+            if stage == "page":
+                items = [
+                    {"item_index": item["item_index"], "summary": "整理后的材料内容。",
+                     "keywords": ["材料"], "page_title": "材料记录"}
+                    for item in payload["items"]
+                ]
+            else:
+                items = [
+                    {"directory_id": item["directory_id"], "directory_title": "材料",
+                     "directory_description": "本目录收录材料记录。"}
+                    for item in payload.get("directories", [payload])
+                ]
+            return json.dumps({"items": items}, ensure_ascii=False)
+
+    service = ContextPipelineService(
+        home=tmp_path, config=_config("balanced"), input_queue=asyncio.Queue(),
+        model_factory=TransientModel,
+    )
+    # Assign the injected policy separately so the pre-fix pipeline can also run
+    # this regression and demonstrate the missing retry/terminal-error wiring.
+    service._model_retry_factory = lambda: ModelAnomalyDetectionRail(transient_base_delay_seconds=0)
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    processed = {
+        "documents": [{"logical_id": "notes/one", "revision_id": "rev-1",
+                       "title": "One", "markdown": "Processed text.\n"}],
+        "blocks": [], "deleted_ids": [], "actual_profile": "balanced",
+    }
+    call = service._filesystem_with_fallback(
+        run_id="run-retry", processed=processed, sandbox=sandbox, batch=_batch(),
+    )
+    if failures == 4:
+        with pytest.raises(BaseError, match="request timed out") as raised:
+            await call
+        assert _profile_fallback_allowed(raised.value) is False
+        assert max(attempts.values()) == 4
+        assert "_filesystem_candidate_profile" not in processed
+    else:
+        assert await call == "balanced"
+        assert max(attempts.values()) == 2
 
 
 @pytest.mark.asyncio

@@ -43,6 +43,144 @@ from openjiuwen.harness.rails.tool_call_resilience_rail import ToolCallResilienc
 from openjiuwen.harness.tools.base_tool import ToolOutput
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_timeout,retry_limit", [(True, 2), (False, 3)])
+@pytest.mark.parametrize("exhausted", [False, True])
+async def test_real_pcs_agent_reuses_host_retry_without_repeating_tools_or_redo(
+    tmp_path: Path, stream_timeout: bool, retry_limit: int, exhausted: bool,
+) -> None:
+    from openjiuwen.core.foundation.llm import AssistantMessageChunk
+    from openjiuwen.harness.rails.model_anomaly_detection_rail import ModelAnomalyDetectionRail
+
+    sandbox = tmp_path / "sandbox"
+    (sandbox / "context" / "topic").mkdir(parents=True)
+    page = sandbox / "context" / "topic" / "note.md"
+    calls: list[list[object]] = []
+    constructed: list[Model] = []
+    model_client = ModelClientConfig(client_provider="OpenAI", api_key="mock", api_base="https://example.invalid/v1")
+    model_request = ModelRequestConfig(model="personal-context-unknown-model")
+
+    def response(messages: list[object]) -> AssistantMessage:
+        calls.append(list(messages))
+        if len(calls) == 1:
+            return AssistantMessage(content="", tool_calls=[ToolCall(
+                id="write-note", type="function", name="write_file",
+                arguments=json.dumps({"file_path": "context/topic/note.md", "content": "# Notes\n\nKept.\n"}),
+            )])
+        if exhausted or len(calls) == 2:
+            detail = "LLM stream timeout: stream frame timeout" if stream_timeout else "request timed out"
+            raise agent_support.build_error(StatusCode.MODEL_CALL_FAILED, error_msg=detail)
+        return AssistantMessage(content="Done")
+
+    def model_factory(**kwargs: Any) -> Model:
+        model = Model(**kwargs)
+        constructed.append(model)
+
+        async def invoke(**inputs: Any) -> AssistantMessage:
+            return response(inputs["messages"])
+
+        async def stream(**inputs: Any):
+            result = response(inputs["messages"])
+            yield AssistantMessageChunk(content=result.content, tool_calls=result.tool_calls)
+
+        model.invoke = invoke
+        model.stream = stream
+        return model
+
+    task = agent_support.run_personal_context_agent(
+        model_client=model_client, model_request=model_request, model_factory=model_factory,
+        model_retry_factory=lambda: ModelAnomalyDetectionRail(backoff_seconds=[], transient_base_delay_seconds=0),
+        sandbox_path=sandbox, messages=[UserMessage(content="Write the note then finish.")],
+        validate_result=lambda _text, _sandbox: [] if page.exists() else ["missing note"],
+    )
+    if exhausted:
+        with pytest.raises(BaseError, match="timed out|stream timeout") as raised:
+            await task
+        assert context_pipeline._profile_fallback_allowed(raised.value) is False
+        assert len(calls) == 2 + retry_limit
+    else:
+        assert await task == "Done"
+        assert len(calls) == 3
+    assert len(constructed) == 1
+    assert page.read_text(encoding="utf-8") == "# Notes\n\nKept.\n"
+    # The write is complete before the failed model step. Every subsequent
+    # attempt retains that one call/result pair without replaying the tool.
+    for messages in calls[1:]:
+        assert sum(isinstance(item, ToolMessage) and item.tool_call_id == "write-note" for item in messages) == 1
+        agent_support.validate_personal_context_messages(messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save_fails", [False, True])
+async def test_recovered_model_error_does_not_mask_later_context_save_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, save_fails: bool,
+) -> None:
+    from openjiuwen.core.foundation.llm import AssistantMessageChunk
+    from openjiuwen.harness.rails.model_anomaly_detection_rail import ModelAnomalyDetectionRail
+
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    overflow = agent_support.build_error(StatusCode.MODEL_CALL_FAILED, error_msg="maximum context length exceeded")
+    save_error = OSError("controlled context persistence failure")
+    original_save = ContextEngine.save_contexts
+    calls = 0
+    saved_failure = False
+    constructed: list[Model] = []
+
+    def response() -> AssistantMessage:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise overflow
+        return AssistantMessage(content="Done")
+
+    def factory(**kwargs: Any) -> Model:
+        model = Model(**kwargs)
+        constructed.append(model)
+
+        async def invoke(**_inputs: Any) -> AssistantMessage:
+            return response()
+
+        async def stream(**_inputs: Any):
+            yield AssistantMessageChunk(content=response().content)
+
+        model.invoke = invoke
+        model.stream = stream
+        return model
+
+    async def recover(_engine, **kwargs):
+        assert kwargs["exception"] is overflow
+        return True
+
+    async def save(engine, *args, **kwargs):
+        nonlocal saved_failure
+        if save_fails and calls == 2 and not saved_failure:
+            saved_failure = True
+            raise save_error
+        return await original_save(engine, *args, **kwargs)
+
+    monkeypatch.setattr(ContextEngine, "recover_from_model_exception", recover)
+    monkeypatch.setattr(ContextEngine, "save_contexts", save)
+    task = agent_support.run_personal_context_agent(
+        model_client=ModelClientConfig(client_provider="OpenAI", api_key="mock", api_base="https://example.invalid/v1"),
+        model_request=ModelRequestConfig(model="personal-context-unknown-model"),
+        model_factory=factory, model_retry_factory=ModelAnomalyDetectionRail,
+        sandbox_path=sandbox, messages=[UserMessage(content="Finish the request.")],
+        validate_result=lambda *_: [],
+    )
+    if save_fails:
+        with pytest.raises(BaseError) as raised:
+            await task
+        assert raised.value.__cause__ is save_error
+        assert raised.value.cause is not overflow
+        assert "maximum context length" not in str(raised.value)
+        assert context_pipeline._profile_fallback_allowed(raised.value) is False
+    else:
+        assert await task == "Done"
+    assert calls == 2
+    assert len(constructed) == 1
+
+
 def test_personal_context_file_tools_are_exactly_the_seven_bounded_tools(
     tmp_path: Path,
 ) -> None:
