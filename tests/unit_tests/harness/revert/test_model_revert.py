@@ -9,6 +9,7 @@ import pytest
 
 from openjiuwen.core.foundation.tool import Tool, ToolCard, ToolExposure
 from openjiuwen.harness.revert.models import ActionKind, LaterChange, PlannedOperation, RevertAction, RevertPlan
+from openjiuwen.harness.revert.reasons import NO_SIDE_EFFECT
 from openjiuwen.harness.revert.tool import LIST_TOOL, REVERT_TOOL, render_plan
 from tests.unit_tests.fixtures.deep_agent_interrupts import APPROVE, by_call_id, pending, run, scripted, tool_results_seen
 from tests.unit_tests.fixtures.mock_llm import create_tool_call_response
@@ -163,12 +164,12 @@ def test_model_confirmation_names_the_job_and_uses_the_selected_language(tool_na
     write = RevertAction(action_id="2:2", op_id=2, kind=ActionKind.WRITE, target="库存.csv",
                          overwrites={"库存.csv": LaterChange.CHANGED})
     operation = PlannedOperation(op_id=2, round=1, tool_name="cron", args_summary="inventory",
-                                 actions=[action, write], blockers=["no side_effect was declared"])
+                                 actions=[action, write], blockers=[NO_SIDE_EFFECT])
     plan = RevertPlan(plan_id="p", session_id="s", selected=[2], operations=[operation],
                       reason="盘点", changed_after=["库存.csv"])
     cn = render_plan(plan, "cn")
     en = render_plan(plan, "en")
     assert "模型申请撤销：盘点" in cn and "删除定时任务 inventory-control" in cn
-    assert "无法撤销：工具未声明外部效果" in cn and "撤销会覆盖或删除之后的人为改动：库存.csv（改过）" in cn
+    assert "无法撤销：调用未声明工作区外的效果（side_effect）" in cn and "撤销会覆盖或删除之后的人为改动：库存.csv（改过）" in cn
     assert "Revert requested by the model: 盘点" in en and "Delete scheduled job inventory-control" in en
-    assert "cannot revert: no side_effect was declared" in en and "库存.csv (changed)" in en
+    assert f"cannot revert: {NO_SIDE_EFFECT}" in en and "库存.csv (changed)" in en

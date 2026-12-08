@@ -19,7 +19,9 @@ from pathlib import Path
 
 import pytest
 
+from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.harness.revert import ActionKind, EffectOutcome, RevertStatus
+from openjiuwen.harness.revert.reasons import FAILED_CALL_COMMAND
 from openjiuwen.harness.revert.manager import _call_cwd
 from tests.unit_tests.fixtures.deep_agent_interrupts import run, scripted
 from tests.unit_tests.harness.revert.support import (  # noqa: F401
@@ -159,10 +161,10 @@ async def test_a_reverse_command_of_a_call_whose_relative_workdir_was_refused_is
         await run(agent(ws, um, cwd=str(ws / "work")), "make a cache", "s1")
     assert cache.trace() == [], "the bash tool refused the workdir"
 
-    plan, result = await revert(um, [1])
-    assert plan.operations[0].actions[0].detail == "given by the model; the directory it ran in was not recorded"
-    [action] = result.operations[0].actions
-    assert action.outcome == EffectOutcome.FAILED and "does not say which directory" in action.message
+    [view] = (await um.list_rounds("s1"))[0].operations
+    assert not view.revertible and FAILED_CALL_COMMAND in view.reason, "a failed call keeps no reverse command"
+    with pytest.raises(BaseError, match="cannot be reverted"):
+        await um.plan_revert("s1", [1])
     assert cache.trace() == [], "not run in inventory/, where the call never ran"
     assert cache.file(inventory).read_bytes() == b"made by someone else\n"
     assert cache.file(ws).read_bytes() == ROOT_MARKER

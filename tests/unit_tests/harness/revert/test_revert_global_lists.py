@@ -18,7 +18,7 @@ import pytest
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.harness.revert import ActionKind, RevertStatus
 from openjiuwen.harness.revert import manager as manager_module
-from openjiuwen.harness.revert.dependencies import global_managers
+from openjiuwen.harness.revert.dependencies import global_managers, resolve_global
 from openjiuwen.harness.revert.tool import render_plan, render_rounds
 from tests.unit_tests.fixtures.deep_agent_interrupts import run, scripted
 from tests.unit_tests.harness.revert.support import (  # noqa: F401
@@ -161,8 +161,11 @@ def test_each_global_manager_of_a_command_is_found_once_in_order(tmp_path, monke
     venv = tmp_path / "venv"
     (venv / "bin").mkdir(parents=True)
     (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (venv / "bin" / "pip").write_text("#!/bin/sh\n")
+    (venv / "bin" / "pip").chmod(0o755)
     assert global_managers(BREW_FIRST + " && npm i -g left-pad && pip install six") == ["brew", "npm", "pip:pip"]
     assert global_managers("npm install -g a; npm uninstall -g b") == ["npm"]
     assert global_managers(".venv/bin/python -m pip install six") == [], "a relative interpreter is not global"
-    assert global_managers(f"{venv}/bin/pip install six") == [], "a virtual environment's pip is not global"
+    assert global_managers(f"{venv}/bin/pip install six") == [f"pip:{venv}/bin/pip"]
+    assert resolve_global(f"pip:{venv}/bin/pip", tmp_path) is None, "a virtual environment in the workspace is scanned"
     assert global_managers("/usr/bin/python3 -m pip install six") == ["pip:/usr/bin/python3 -m pip"]
