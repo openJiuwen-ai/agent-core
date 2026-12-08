@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-12-07 |
+| 最近一次修订日期 | 2026-12-08 |
 | 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
 
 ## 范围 / 边界
@@ -27,7 +27,11 @@ author_email: yangzequ1@huawei.com
 
 - `ToolCard.background` 是框架内部配置，不改变 `ToolInfo` 或模型的调用参数。旧卡片可省略此字段，默认值为 `allow_background=False`、`auto_background_after_ms=None`、`excerpt_max_chars=4000`。
 - `AbilityManager.tool_registry` 按工具名称记录注册时的策略，只保存已成功注册且启用后台能力的卡片策略。卸载工具或用关闭后台能力的卡片替换时，`get_policy(name)` 返回 `None`；拒绝同名注册不影响旧策略。
-- 仅登记策略不会启动后台任务。在接入 `ToolRuntime` 前，注册与未注册后台策略的工具均沿用现有权限、参数校验、超时和结果处理路径。
+- 仅登记策略不会启动后台任务。原权限检查通过后，仅已登记的本地 Bash 在 `run_in_background=true`、已挂载 `ToolRuntime` 且存在完成回调时进入受管路径。其余调用沿用兼容契约；仅返回 PID 时不承诺通知。
+- 受管调用在同一 `invoke()` 和本地进程内完成。进程就绪后返回一条带原 `tool_call_id` 的回执，元数据包含 `background_task_id` 和 `background_pending=true`；受管进程从启动到清理均不进入旧会话进程表。
+- 交接前由当前 turn 的取消权回收；交接后由 `cancel_task`、硬超时或 `terminate_session` 回收。默认每会话最多 8 个在途受管执行。硬超时先清理进程，再产生 `timed_out`；回执和完成事件不附输出文件路径。
+- `mark_receipt_written(task_id)` 与执行终态、摘录收尾都发生后，完成回调只触发一次。`discard_receipt` 丢弃未写入回执的任务；取消与旧会话代次不通知。任务查询和控制只供框架调用。
+- 实施与验证见 [F_20261208_0936_background-tool-execution](../../features/F_20261208_0936_background-tool-execution.md)。
 
 ### 单工具调用超时
 

@@ -1,0 +1,40 @@
+---
+id: F_20261208_0936_background-tool-execution
+title: 后台工具执行实施记录
+type: F
+author: dingchi
+modules:
+  - openjiuwen/core/foundation/tool
+  - openjiuwen/core/single_agent
+  - openjiuwen/core/sys_operation
+  - openjiuwen/harness/tools/shell
+files:
+  - openjiuwen/core/foundation/tool/registry.py
+  - openjiuwen/core/foundation/tool/runtime.py
+  - openjiuwen/core/single_agent/ability_manager.py
+  - openjiuwen/core/sys_operation/managed_shell.py
+  - openjiuwen/core/sys_operation/local/shell_operation.py
+  - openjiuwen/harness/tools/shell/bash/_tool.py
+  - openjiuwen/harness/prompts/tools/bash.py
+designs: []
+design_note: 依据跨仓开发稿《后台工具执行与会话通知详细设计方案》v1.0；未登记正式 D 编号。
+---
+
+# 后台工具执行实施记录
+
+- 日期：2026-12-08
+- 依据：工单 01、02；设计 §2.3、§3.2–3.3、§3.6、§4.1–4.2。
+- 当前契约：[S_05 工具契约](../specs/harness/S_05_tools-contract.md)。
+
+## 决策
+
+- 01 用仅框架可见的 `ToolCard.background` 声明策略，由 `AbilityManager` 在注册、替换和卸载时维护。
+- 02 只接已通过原权限检查的本地 Bash 显式请求。用一个 `ToolExecutionHandle` 持有一次 `invoke()`；进程和管道就绪是交接点。按会话计并发，并在取消、丢弃回执或会话结束时等待清理。没有可接收回调的 host 保持旧 PID-only 路径。
+- 复用 Windows Job / POSIX 进程组及 `execute_cmd` 的校验与启动逻辑；不先启动旧后台进程再迁移，不把同一进程同时放进两套进程表。两路管道持续排空，只保留有界尾部，不复用可能写出大文件的前台渲染器。
+- 完成事件的两个条件互相独立：工具已完成并收好摘录，且宿主已确认回执写入。任务结束在先时暂存；取消、回执确认失败或会话代次失效时静默清理。
+
+## 验证
+
+- Windows / Python 3.11，按当前锁定依赖安装 `observability` extra 后运行定向 pytest。新回归通过真实本地命令验证只启动一次、双管道尾部、回执的两种先后顺序、容量、权限拒绝、交接前后的取消边界、会话结束和硬超时。
+- 新增 1 个行为测试文件，5 个场景（包含真实子进程回收）。注册、旧 Bash 和 Shell 所有权定向回归合计 59 项通过；工具描述及输入参数测试另有 50 项通过。另一个旧用例 `test_timeout_returns_collected_output` 的 POSIX 语法在 Windows 自动模式下按 CMD 解释；在工单 01 基线复现，未夹带修改。
+- 未运行全量 CI、其他操作系统的实际进程或真实会话通知。02 的测试回调模拟确认；自动转后台、PowerShell 和真实会话接线分别留在后续工单。
