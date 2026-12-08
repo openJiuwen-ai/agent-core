@@ -10,39 +10,42 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_shield.tool_permission.fileguard.shell_paths import (
-    ShellPathAnalysis,
-    analyze_posix_shell_paths,
-)
-
-from openjiuwen.harness.security.ask_presentation import (
+from openjiuwen.harness.security.permission_engine.approve.ask_presentation import (
     build_permission_ask_presentation,
     render_ask_presentation_message,
 )
-from openjiuwen.harness.security.models import PermissionLevel, PermissionResult
-from openjiuwen.harness.security.shell_path_context import shell_path_call
+from openjiuwen.harness.security.permission_engine.models import PermissionLevel, PermissionResult
+from openjiuwen.harness.security.permission_engine.fileguard.file_guard import build_file_guard_checker
+from openjiuwen.harness.security.permission_engine.fileguard.shell_paths import (
+    ShellPathAnalysis,
+    analyze_posix_shell_paths,
+)
+from openjiuwen.harness.security.permission_engine.shell_path_context import shell_path_call
 
 
 @pytest.mark.parametrize("coverage", ["partial", "unsupported", None])
 def test_shell_path_summary_keeps_file_guard_compatibility_candidates(tmp_path, coverage):
-    # shield 版 checker 的 native 判定不消费宿主 ContextVar 桥接，这里静态构造
-    # 与 file_guard:paths 等价的 ASK result，只锁定文案对兼容候选的挑选路径。
     workspace = tmp_path.resolve()
     target = workspace / "external"
     command = "echo ok > ./local.txt; head ./external"
     args = {"command": command, "workdir": str(workspace)}
+    checker = build_file_guard_checker({
+        "file_guard": {
+            "enabled": True,
+            "defaults": {"read": "allow", "write": "allow"},
+            "paths": [{"path": str(target), "read": "ask"}],
+        },
+    }, workspace_root=workspace)
     analysis = analyze_posix_shell_paths(command, str(workspace), "auto", workspace)
     assert analysis.coverage == "partial"
     if coverage == "unsupported":
         analysis = ShellPathAnalysis(command, str(workspace), "auto", workspace, "unsupported")
-    result = PermissionResult(
-        permission=PermissionLevel.ASK,
-        matched_rule="file_guard:paths",
-        external_paths=[target.as_posix()],
-    )
     with shell_path_call() as scope:
         if coverage is not None:
             scope.bind(SimpleNamespace(analyze_local_paths=lambda _: analysis), args)
+        result = checker.evaluate("bash", args)
+        assert result.permission == PermissionLevel.ASK
+        assert result.external_paths == [target.as_posix()]
         presentation = build_permission_ask_presentation("bash", args, result)
     assert presentation.summary == f"read {target}"
 
@@ -312,15 +315,14 @@ def test_powershell_command_ask_summary_is_command() -> None:
 
 
 def test_finding_ask_preferred_over_defaults_when_medium_finding() -> None:
-    # agent_shield PermissionResult 是 slots dataclass（无 findings 字段）；
-    # 用鸭子类型构造验证 findings 存在时的 finding 优先路径（getattr 防御分支）。
     cmd = "echo hi > C:/tmp/ask-present-out.txt"
-    result = SimpleNamespace(
+    result = PermissionResult(
         permission=PermissionLevel.ASK,
         matched_rule="tiered_policy:defaults.*",
-        external_paths=[],
-        findings=[SimpleNamespace(severity="MEDIUM", reason="shell_risky_structure")],
     )
+    result.findings = [  # type: ignore[attr-defined]
+        SimpleNamespace(severity="MEDIUM", reason="shell_risky_structure"),
+    ]
     pres = build_permission_ask_presentation("bash", {"command": cmd}, result)
     assert pres.category == "finding"
     assert pres.title == "检测到含重定向或命令替换等结构，需要确认后才能执行"

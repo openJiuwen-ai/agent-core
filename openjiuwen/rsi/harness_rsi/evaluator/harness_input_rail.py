@@ -4,13 +4,11 @@
 import json
 from pathlib import Path
 
-from agent_shield.tool_permission.fileguard.file_guard import (
+from openjiuwen.harness.rails.interrupt.interrupt_base import BaseInterruptRail
+from openjiuwen.harness.security.permission_engine.fileguard.file_guard import (
     FileGuardChecker,
     normalize_path_guard_config,
 )
-
-from openjiuwen.harness.rails.interrupt.interrupt_base import BaseInterruptRail
-from openjiuwen.harness.security.models import PermissionLevel
 
 
 class HarnessInputRail(BaseInterruptRail):
@@ -41,8 +39,7 @@ class HarnessInputRail(BaseInterruptRail):
         if not isinstance(args, dict):
             return
         result = self._checker.evaluate(ctx.inputs.tool_name, args)
-        # shield 判定结果无 is_denied property，按 permission 枚举比较（develop 兼容）。
-        if result is not None and result.permission == PermissionLevel.DENY:
+        if result is not None and result.is_denied:
             self._skip_tool(
                 ctx, ctx.inputs.tool_call,
                 "[HARNESS_INPUT_READ_ONLY] The loaded plugin is an evaluation input, "

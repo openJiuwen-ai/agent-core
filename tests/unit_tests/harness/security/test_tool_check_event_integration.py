@@ -1,21 +1,14 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Permission rails keep their checks; natural tool.check belongs to AbilityManager.
-
-P2 判定面迁移：rail 的判定入口是 ``permission_checks.check_tool_permission``（经
-manager 的已发布 key），stub 点从 develop 的 ``rail._engine.check_permission`` 换成
-rail 模块命名空间内的 ``check_tool_permission``，其余交互协议断言不变。
-"""
+"""Permission rails keep their checks; natural tool.check belongs to AbilityManager."""
 
 from __future__ import annotations
 
-from contextlib import ExitStack
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
-import openjiuwen.harness.rails.security.tool_security_rail as tool_security_rail
 from openjiuwen.core.events.builtins.event_types.tool_check import TOOL_CHECK, ToolCheckOutput
 from openjiuwen.core.events.bus import ExtensionEventBus
 from openjiuwen.core.events.event_next import EventNext
@@ -27,16 +20,11 @@ from openjiuwen.core.single_agent import create_agent_session
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
 from openjiuwen.harness.rails.interrupt.interrupt_base import ApproveResult, RejectResult
 from openjiuwen.harness.rails.security.tool_security_rail import PermissionInterruptRail
-from openjiuwen.harness.security.host import ToolPermissionHost
-from openjiuwen.harness.security.models import PermissionLevel, PermissionResult
+from openjiuwen.harness.security.permission_engine.host import ToolPermissionHost
+from openjiuwen.harness.security.permission_engine.models import PermissionLevel, PermissionResult
 
 
-def _rail(
-    stack: ExitStack,
-    scene_out=None,
-    engine_result: PermissionResult | None = None,
-    seen: list | None = None,
-) -> tuple[PermissionInterruptRail, AsyncMock]:
+def _rail(scene_out=None, engine_result: PermissionResult | None = None, seen: list | None = None):
     async def scene_hook(hook_input):
         if seen is not None:
             hook_input.tool_args["scene"] = True
@@ -47,13 +35,10 @@ def _rail(
         config={"enabled": True, "tools": {"bash": "ask"}},
         host=ToolPermissionHost(permission_scene_hook=scene_hook),
     )
-    check_mock = AsyncMock(
+    rail._engine.check_permission = AsyncMock(
         return_value=engine_result or PermissionResult(permission=PermissionLevel.ALLOW)
     )
-    stack.enter_context(
-        patch.object(tool_security_rail, "check_tool_permission", check_mock)
-    )
-    return rail, check_mock
+    return rail
 
 
 def _ctx() -> tuple[AgentCallbackContext, ToolCall]:
@@ -74,26 +59,24 @@ def _ctx() -> tuple[AgentCallbackContext, ToolCall]:
 )
 @pytest.mark.parametrize("user_input", [None, {"approved": True}], ids=["first-check", "resume"])
 async def test_scene_hook_decision_short_circuits_engine(scene_out, expected, user_input) -> None:
-    with ExitStack() as stack:
-        rail, check_mock = _rail(stack, scene_out=scene_out)
-        ctx, tool_call = _ctx()
+    rail = _rail(scene_out=scene_out)
+    ctx, tool_call = _ctx()
 
-        decision = await rail.resolve_interrupt(ctx=ctx, tool_call=tool_call, user_input=user_input)
+    decision = await rail.resolve_interrupt(ctx=ctx, tool_call=tool_call, user_input=user_input)
 
     assert decision == expected
-    assert check_mock.await_count == 0
+    assert rail._engine.check_permission.await_count == 0
 
 
 @pytest.mark.asyncio
 async def test_engine_receives_tool_args_mutated_by_scene_hook() -> None:
-    with ExitStack() as stack:
-        seen: list[dict] = []
-        rail, check_mock = _rail(stack, seen=seen)
-        ctx, tool_call = _ctx()
+    seen: list[dict] = []
+    rail = _rail(seen=seen)
+    ctx, tool_call = _ctx()
 
-        await rail.resolve_interrupt(ctx=ctx, tool_call=tool_call, user_input=None)
+    await rail.resolve_interrupt(ctx=ctx, tool_call=tool_call, user_input=None)
 
-    engine_args = check_mock.await_args.args[1]
+    engine_args = rail._engine.check_permission.await_args.kwargs["tool_args"]
     assert engine_args is seen[0]
     assert engine_args == {"command": "ls", "scene": True}
 
@@ -118,21 +101,20 @@ async def _published_bus() -> ExtensionEventBus:
 )
 async def test_permission_rail_does_not_emit_natural_tool_check(scene_out, engine_result) -> None:
     ctx, tool_call = _ctx()
-    with ExitStack() as stack:
-        direct_rail, direct_mock = _rail(stack, scene_out=scene_out, engine_result=engine_result)
-        direct = await direct_rail.resolve_interrupt(ctx=ctx, tool_call=tool_call, user_input=None)
+    direct_rail = _rail(scene_out=scene_out, engine_result=engine_result)
+    direct = await direct_rail.resolve_interrupt(ctx=ctx, tool_call=tool_call, user_input=None)
 
-        bus_rail, bus_mock = _rail(stack, scene_out=scene_out, engine_result=engine_result)
-        try:
-            bus = await _published_bus()
-            with patch.object(bus, "trigger", wraps=bus.trigger) as trigger:
-                via_bus = await bus_rail.resolve_interrupt(ctx=ctx, tool_call=tool_call, user_input=None)
-        finally:
-            Runner.set_extension_bus(None)
+    bus_rail = _rail(scene_out=scene_out, engine_result=engine_result)
+    try:
+        bus = await _published_bus()
+        with patch.object(bus, "trigger", wraps=bus.trigger) as trigger:
+            via_bus = await bus_rail.resolve_interrupt(ctx=ctx, tool_call=tool_call, user_input=None)
+    finally:
+        Runner.set_extension_bus(None)
 
     assert via_bus == direct
     assert trigger.await_count == 0
-    assert bus_mock.await_count == direct_mock.await_count
+    assert bus_rail._engine.check_permission.await_count == direct_rail._engine.check_permission.await_count
 
 
 @pytest.mark.asyncio
@@ -149,24 +131,17 @@ async def test_empty_extension_chain_preserves_engine_result_for_confirmation() 
         captured.append(request.result)
         return None
 
-    with ExitStack() as stack:
-        rail = PermissionInterruptRail(
-            config={"enabled": True, "tools": {"bash": "ask"}},
-            host=ToolPermissionHost(request_permission_confirmation=request_confirmation),
-        )
-        stack.enter_context(
-            patch.object(
-                tool_security_rail,
-                "check_tool_permission",
-                AsyncMock(return_value=engine_result),
-            )
-        )
-        ctx, tool_call = _ctx()
-        try:
-            await _published_bus()
-            await rail.resolve_interrupt(ctx=ctx, tool_call=tool_call, user_input=None)
-        finally:
-            Runner.set_extension_bus(None)
+    rail = PermissionInterruptRail(
+        config={"enabled": True, "tools": {"bash": "ask"}},
+        host=ToolPermissionHost(request_permission_confirmation=request_confirmation),
+    )
+    rail._engine.check_permission = AsyncMock(return_value=engine_result)
+    ctx, tool_call = _ctx()
+    try:
+        await _published_bus()
+        await rail.resolve_interrupt(ctx=ctx, tool_call=tool_call, user_input=None)
+    finally:
+        Runner.set_extension_bus(None)
 
     assert captured == [engine_result]
     assert captured[0] is engine_result
@@ -191,25 +166,18 @@ async def test_direct_rail_check_keeps_its_native_result() -> None:
         captured.append(request.result)
         return None
 
-    with ExitStack() as stack:
-        rail = PermissionInterruptRail(
-            config={"enabled": True, "tools": {"bash": "ask"}},
-            host=ToolPermissionHost(request_permission_confirmation=request_confirmation),
-        )
-        stack.enter_context(
-            patch.object(
-                tool_security_rail,
-                "check_tool_permission",
-                AsyncMock(return_value=engine_result),
-            )
-        )
-        ctx, tool_call = _ctx()
-        try:
-            bus = await _published_bus()
-            bus.register_event_handler(TOOL_CHECK, rewrite_reason, {}, HandlerLevel.USER)
-            await rail.resolve_interrupt(ctx=ctx, tool_call=tool_call, user_input=None)
-        finally:
-            Runner.set_extension_bus(None)
+    rail = PermissionInterruptRail(
+        config={"enabled": True, "tools": {"bash": "ask"}},
+        host=ToolPermissionHost(request_permission_confirmation=request_confirmation),
+    )
+    rail._engine.check_permission = AsyncMock(return_value=engine_result)
+    ctx, tool_call = _ctx()
+    try:
+        bus = await _published_bus()
+        bus.register_event_handler(TOOL_CHECK, rewrite_reason, {}, HandlerLevel.USER)
+        await rail.resolve_interrupt(ctx=ctx, tool_call=tool_call, user_input=None)
+    finally:
+        Runner.set_extension_bus(None)
 
     assert len(captured) == 1
     assert captured[0] is engine_result
@@ -221,15 +189,14 @@ async def test_direct_rail_check_keeps_its_native_result() -> None:
 
 @pytest.mark.asyncio
 async def test_resume_path_does_not_trigger_tool_check() -> None:
-    with ExitStack() as stack:
-        rail, _check_mock = _rail(stack)
-        ctx, tool_call = _ctx()
-        try:
-            bus = await _published_bus()
-            with patch.object(bus, "trigger", wraps=bus.trigger) as trigger:
-                decision = await rail.resolve_interrupt(ctx=ctx, tool_call=tool_call, user_input={"approved": True})
-        finally:
-            Runner.set_extension_bus(None)
+    rail = _rail()
+    ctx, tool_call = _ctx()
+    try:
+        bus = await _published_bus()
+        with patch.object(bus, "trigger", wraps=bus.trigger) as trigger:
+            decision = await rail.resolve_interrupt(ctx=ctx, tool_call=tool_call, user_input={"approved": True})
+    finally:
+        Runner.set_extension_bus(None)
 
     assert isinstance(decision, ApproveResult)
     assert trigger.await_count == 0
@@ -241,15 +208,14 @@ async def test_direct_rail_check_does_not_reenter_extension_handlers() -> None:
         del event, ops, event_next
         return ToolCheckOutput(decision="deny", reason="blocked by extension")
 
-    with ExitStack() as stack:
-        rail, check_mock = _rail(stack)
-        ctx, tool_call = _ctx()
-        try:
-            bus = await _published_bus()
-            bus.register_event_handler(TOOL_CHECK, deny, {"tool_name": "bash"}, HandlerLevel.USER)
-            decision = await rail.resolve_interrupt(ctx=ctx, tool_call=tool_call, user_input=None)
-        finally:
-            Runner.set_extension_bus(None)
+    rail = _rail()
+    ctx, tool_call = _ctx()
+    try:
+        bus = await _published_bus()
+        bus.register_event_handler(TOOL_CHECK, deny, {"tool_name": "bash"}, HandlerLevel.USER)
+        decision = await rail.resolve_interrupt(ctx=ctx, tool_call=tool_call, user_input=None)
+    finally:
+        Runner.set_extension_bus(None)
 
     assert decision == ApproveResult()
-    assert check_mock.await_count == 1
+    assert rail._engine.check_permission.await_count == 1

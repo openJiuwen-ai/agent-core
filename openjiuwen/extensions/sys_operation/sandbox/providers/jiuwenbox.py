@@ -2561,43 +2561,6 @@ class JiuwenBoxShellProvider(_JiuwenBoxProviderMixin, BaseShellProvider):
         exclude_patterns = _read_excluded_commands(extra)
         fallback_on_failure = bool(extra.get("fallback_on_failure", False)) if isinstance(extra, dict) else False
 
-        # Exclusion routing parses Bash syntax. Keep explicit Windows PowerShell
-        # on the native-script path instead of applying Bash rules to it; the
-        # shell-agnostic whole-command exclude match still applies first, so an
-        # excluded command is pre-routed to the host with the same powershell
-        # argv and only the remaining commands reach the sandbox.
-        if (
-            kwargs.get("shell_type") == "powershell"
-            and self._sandbox_create_options_from_launcher_extra_params().get("sandbox_runtime") == "windows"
-        ):
-            script = "$ProgressPreference = 'SilentlyContinue'; " + command
-            encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-            powershell_argv = [
-                "powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded,
-            ]
-            if exclude_patterns and _command_matches_exclude(command, exclude_patterns):
-                logger.info(
-                    "[jiuwenbox] powershell pre-routed to local (exclude pattern hit): %s",
-                    command,
-                )
-                local_result = await _run_local_subprocess(
-                    powershell_argv,
-                    cwd=workdir,
-                    env=environment,
-                    timeout=exec_timeout,
-                )
-                return self._wrap_shell_local_result(command, cwd, timeout, local_result)
-            return await self._execute_cmd_remote_pipeline(
-                command,
-                cwd=cwd,
-                workdir=workdir,
-                exec_timeout=exec_timeout,
-                timeout=timeout,
-                environment=environment,
-                fallback_on_failure=fallback_on_failure,
-                argv=powershell_argv,
-            )
-
         if exclude_patterns:
             routed = await self._execute_cmd_with_exclude_routing(
                 command,
@@ -2647,19 +2610,17 @@ class JiuwenBoxShellProvider(_JiuwenBoxProviderMixin, BaseShellProvider):
         timeout: Optional[int],
         environment: Optional[Dict[str, str]],
         fallback_on_failure: bool,
-        argv: list[str] | None = None,
     ) -> ExecuteCmdResult:
-        argv = argv if argv is not None else ["bash", "-lc", command]
         result, pipeline_error = await self._run_exec_pipeline(
             sandbox_op=lambda sid: self._get_client().exec(
                 sid,
-                argv,
+                ["bash", "-lc", command],
                 cwd=workdir,
                 timeout=exec_timeout,
                 environment=environment,
             ),
             local_op=lambda: _run_local_subprocess(
-                argv,
+                ["bash", "-lc", command],
                 cwd=workdir,
                 env=environment,
                 timeout=exec_timeout,

@@ -19,6 +19,8 @@ from openjiuwen.harness.factory import create_deep_agent
 from openjiuwen.harness.rails.context_engineer import ContextProcessorRail
 from openjiuwen.harness.rails.multimodal_context_summarizer_rail import MultimodalContextSummarizerRail
 from openjiuwen.harness.schema.config import SubAgentConfig
+from openjiuwen.harness.security.models import PermissionLevel
+from openjiuwen.harness.security.permission_engine import PermissionEngine
 from openjiuwen.harness.subagents.cua_agent import (
     CUA_AGENT_FACTORY_NAME,
     CUA_KILL_APP_PROMPT_SUFFIX,
@@ -332,6 +334,10 @@ def _caller_permissions() -> dict:
     }
 
 
+def _engine_for(agent) -> PermissionEngine:
+    return PermissionEngine(agent.deep_config.permissions)
+
+
 def test_cua_permission_rules_merge_into_caller_permissions_without_replacing_them() -> None:
     caller = _caller_permissions()
     agent = create_cua_agent(_create_dummy_model(), language="en", permissions=caller)
@@ -342,6 +348,31 @@ def test_cua_permission_rules_merge_into_caller_permissions_without_replacing_th
     assert agent.deep_config.permissions["defaults"] == {"*": "allow"}
     # The caller's dict is theirs: merging must not edit it in place.
     assert [r["id"] for r in caller["rules"]] == ["caller_no_secret_typing"]
+
+
+def test_kill_app_deny_survives_a_permissive_caller_config() -> None:
+    """Force-killing loses unsaved work; no caller allow, default or approval
+    override may lift that floor."""
+    agent = create_cua_agent(_create_dummy_model(), language="en", permissions=_caller_permissions())
+
+    level, matched = _engine_for(agent).check_tool_permission_directly("kill_app", {"pid": 844})
+
+    assert level == PermissionLevel.DENY
+    assert "cua_desktop_force_terminate_app" in str(matched)
+
+
+def test_desktop_typing_and_launching_ask_while_caller_rules_still_apply() -> None:
+    engine = _engine_for(create_cua_agent(_create_dummy_model(), language="en", permissions=_caller_permissions()))
+
+    typed, typed_rule = engine.check_tool_permission_directly("type_text", {"text": "hello", "pid": 5})
+    launched, _ = engine.check_tool_permission_directly("launch_app", {"name": "notepad"})
+    secret, secret_rule = engine.check_tool_permission_directly("type_text", {"text": "my password"})
+    clicked, _ = engine.check_tool_permission_directly("click", {"pid": 5, "x": 1, "y": 2})
+
+    assert typed == PermissionLevel.ASK and "cua_desktop_type_text" in str(typed_rule)
+    assert launched == PermissionLevel.ASK
+    assert secret == PermissionLevel.DENY and "caller_no_secret_typing" in str(secret_rule)
+    assert clicked == PermissionLevel.ALLOW  # no desktop rule: the caller's defaults govern
 
 
 def test_no_permissions_means_no_engine() -> None:

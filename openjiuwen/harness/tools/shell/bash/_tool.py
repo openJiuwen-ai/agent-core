@@ -47,7 +47,7 @@ from openjiuwen.harness.tools.filesystem import (
 )
 
 if TYPE_CHECKING:
-    from agent_shield.tool_permission.fileguard.shell_paths import ShellPathAnalysis
+    from openjiuwen.harness.security.permission_engine.fileguard.shell_paths import ShellPathAnalysis
 
 
 # Matches sudo not already followed by -n / -En / --non-interactive
@@ -181,7 +181,7 @@ class BashTool(Tool):
     def _analyze_posix_context(
         command: str, workdir: str, shell_type: str, cwd: Path, env: Mapping[str, str],
     ) -> ShellPathAnalysis:
-        from agent_shield.tool_permission.fileguard.shell_paths import (
+        from openjiuwen.harness.security.permission_engine.fileguard.shell_paths import (
             ShellPathAnalysis,
             analyze_posix_shell_paths,
         )

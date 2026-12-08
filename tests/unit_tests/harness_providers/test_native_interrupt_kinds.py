@@ -28,8 +28,7 @@ from openjiuwen.harness.rails.interrupt.interrupt_base import BaseInterruptRail
 from openjiuwen.harness.rails.security.tool_security_rail import PermissionInterruptRail
 from openjiuwen.harness.rails.skills.skill_authorization_rail import SkillAuthorizationRail
 from openjiuwen.harness.rails.skills.skill_use_rail import SkillUseRail
-from agent_shield.tool_permission.engine import PermissionEngine
-from agent_shield.tool_permission.models import PermissionLevel
+from openjiuwen.harness.security.core import PermissionEngine
 from openjiuwen.harness.security.skill_authorization import (
     SkillGrantStore,
     compose_skill_permissions,
@@ -135,23 +134,6 @@ async def _turn(tmp_path, host: Host, capabilities, *, tools=(), rails=(), permi
     return terminal.result, llm
 
 
-class _SyncGateEngine:
-    """SkillAuthorizationRail engine 注入路径的 async 适配。
-
-    rail 的 engine 注入路径契约与 ``PermissionManager`` 一致：async
-    ``evaluate_global_policy_directly``（shield 引擎判定为 async，rail 在
-    ``before_tool_call`` 内 await）。本测试关注审批生命周期而非 deny 预判，
-    stub 按该 policy 语义返回 skill_tool 的判定（无匹配规则 → 非 DENY，
-    门禁不拦截）。
-    """
-
-    def __init__(self, policy: dict) -> None:
-        self.config = policy
-
-    async def evaluate_global_policy_directly(self, tool_name, tool_args):
-        return (None, None)
-
-
 def test_card_declares_the_optional_host_capabilities_it_uses():
     assert {HostCapability.USER_INPUT, HostCapability.TOOL_APPROVAL, HostCapability.DYNAMIC_TOOL_CALL} <= (
         DeepAgentHarness.card.optional_host_capabilities
@@ -195,7 +177,7 @@ async def test_skill_authorization_host_approval_lifecycle(tmp_path, runner, app
             grant = store.get_active(scope.session_id, scope.agent_scope_id)
             config = compose_skill_permissions(policy, grant.overlay_snapshot) if grant else policy
             result = await PermissionEngine(config).check_permission("bash", {"command": "cat ./probe.txt"})
-            observed.append((grant is not None, result.permission == PermissionLevel.ALLOW))
+            observed.append((grant is not None, result.is_allowed))
             return await super().invoke(inputs, **kwargs)
 
     def decide(request):
@@ -207,7 +189,7 @@ async def test_skill_authorization_host_approval_lifecycle(tmp_path, runner, app
         tmp_path, host, ALL_CAPS,
         tools=[CountingTool("skill_complete"), PermissionProbe("permission_probe")],
         rails=[SkillUseRail(str(tmp_path)), SkillAuthorizationRail(
-            engine=_SyncGateEngine(policy), grant_store=store, config_provider=lambda: policy,
+            engine=PermissionEngine(policy), grant_store=store, config_provider=lambda: policy,
             skill_resolver=lambda _: (skill, "test", "1"),
         )],
         first_call=create_tool_call_response("skill_tool", '{"skill_name":"probe"}', tool_call_id="load"),
