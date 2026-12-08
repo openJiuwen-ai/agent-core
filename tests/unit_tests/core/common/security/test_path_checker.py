@@ -258,11 +258,25 @@ class TestFailClosed:
         folded = _fold_local_admin_share("\\\\localhost\\ADMIN$\\" + "System32\\x")
         assert folded == os.path.join("D:\\WinNT", "System32", "x")
 
-    def test_remote_admin_share_not_folded(self, checker):
-        # 远端主机的 C$ 是远端的盘，不能折叠成本地盘符误判
-        assert not checker.is_sensitive_path("\\\\remote-host\\C$\\Windows\\System32\\x")
-        # 远端 ADMIN$ 同样不折叠
-        assert not checker.is_sensitive_path("\\\\remote-host\\ADMIN$\\System32\\x")
+    def test_remote_admin_share_folds_fail_closed(self, checker):
+        # 不再区分主机是否本机：任意主机的管理共享都按对应本地根折叠。
+        # 远端管理共享被判敏感只是误拦，对敏感路径 deny 检查可接受；
+        # 好处是地址变化/枚举缺口不会再把 \\<本机新地址>\C$\... 放行。
+        assert checker.is_sensitive_path("\\\\remote-host\\C$\\Windows\\System32\\x")
+        assert checker.is_sensitive_path("\\\\remote-host\\ADMIN$\\System32\\x")
+
+    def test_loopback_aliases_and_other_hosts_fold(self, checker):
+        # 旧实现依赖本机地址枚举，127.0.0.2 / 新 DHCP 地址 / VPN 地址都可能漏掉；
+        # 现在任意主机的 C$ 都折叠，不再依赖地址集合。
+        for host in ("127.0.0.2", "10.99.99.99", "192.0.2.10"):
+            assert checker.is_sensitive_path("\\\\" + host + "\\C$\\Windows\\System32\\drivers\\etc\\hosts"), host
+
+    def test_remote_ordinary_share_is_not_folded(self, checker):
+        # 普通共享不是盘符/系统根别名，不得折叠
+        from openjiuwen.core.common.security.path_checker import _fold_local_admin_share
+
+        remote = "\\\\remote-host\\share\\Windows\\System32"
+        assert _fold_local_admin_share(remote) == remote
 
     def test_initializing_singleton_fails_closed(self):
         # 初始化未完成时（并发窗口）不得拿空集合放行，必须 fail-closed

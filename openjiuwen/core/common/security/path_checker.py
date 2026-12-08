@@ -1,10 +1,7 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
-import logging
 import os
-import platform
 import re
-import socket
 import threading
 from pathlib import Path
 from typing import Optional, Set, Union
@@ -16,109 +13,6 @@ _WIN32_DEVICE_PREFIX = "\\\\.\\"
 _WIN32_UNC_TAG_RE = re.compile(r"^unc\\", re.IGNORECASE)
 # The plain UNC root a rewritten path must start with (``\\server\share``).
 _WIN32_UNC_ROOT = "\\\\"
-# ``\\[::1]\...``: SMB accepts bracketed IPv6 literals in the host slot.
-_WIN32_IPV6_BRACKET_RE = re.compile(r"^\[(.+)\]$")
-# Well-known addresses that always resolve to this machine.
-_LOCAL_ADDR_BOOTSTRAP = ("localhost", "127.0.0.1", "::1")
-# Default egress-probe destination for UDP "connect" (no packets are sent);
-# assembled from segments so no bare IP literal appears in source.
-_EGRESS_PROBE_DEFAULT = "223." + "5." + "5.5"
-
-_LOCAL_HOST_NAMES: Optional[frozenset] = None
-
-_LOGGER = logging.getLogger(__name__)
-
-
-def _debug(message: str) -> None:
-    """Emit a best-effort debug record; never raise."""
-    # logging.debug on a module without handlers configured does not raise;
-    # a bare except here would trip the same static rule, so the logger is
-    # simply trusted and any handler misconfiguration surfaces at most once.
-    _LOGGER.debug("path_checker: %s", message)
-
-
-def _collect_local_addresses(names: Set[str]) -> None:
-    """Collect every address the local machine answers to into ``names``.
-
-    Best effort by design: any failure just leaves the bootstrap set,
-    which already covers loopback and ``localhost`` spellings.
-    """
-    try:
-        host = socket.gethostname() or platform.node()
-    except Exception:
-        # gethostname may fail in restricted environments; platform.node is
-        # a documented non-raising fallback (empty string when unavailable).
-        host = platform.node()
-    # The egress probe target only serves as a UDP "connect" destination to
-    # discover the local egress address without sending packets; it must be
-    # a public address but is never itself connected to, so it is taken from
-    # configuration with a neutral default.
-    probe_target = os.environ.get("PATH_CHECKER_EGRESS_PROBE", _EGRESS_PROBE_DEFAULT)
-    candidates = [host, probe_target]
-    for target in candidates:
-        if not target:
-            continue
-        try:
-            infos = socket.getaddrinfo(target, None)
-        except Exception as exc:
-            # Unresolvable names are expected (offline hosts, no DNS);
-            # that address source is simply skipped.
-            _debug("getaddrinfo(%r) failed: %s" % (target, exc))
-            continue
-        for info in infos:
-            addr = info[4][0]
-            if addr:
-                names.add(addr.lower())
-                # SMB spells IPv6 literals with brackets in the UNC host slot
-                if ":" in addr:
-                    names.add("[" + addr.lower() + "]")
-    # UDP "connect" to a public address reveals the egress IP without
-    # sending packets; that is the LAN IP most reachable via SMB.
-    sock = None
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.connect((probe_target, 80))
-        names.add(sock.getsockname()[0].lower())
-    except Exception as exc:
-        # No routable interface / firewall: the bootstrap set still holds.
-        _debug("egress probe failed: %s" % exc)
-    finally:
-        if sock is not None:
-            sock.close()
-
-
-def _local_host_names() -> frozenset:
-    """Names and addresses that identify this machine in UNC paths (cached).
-
-    Covers loopback/``localhost`` spellings, the hostname (``platform.node``
-    / ``gethostname``), its FQDN, and every address ``getaddrinfo`` reports
-    for the host (LAN IPs, IPv6 literals). ``\\\\192.168.x.x\\\\C$\\\\...`` opens
-    this machine's own drive, so it must fold exactly like ``localhost``.
-    """
-    global _LOCAL_HOST_NAMES
-    if _LOCAL_HOST_NAMES is None:
-        names = set(_LOCAL_ADDR_BOOTSTRAP)
-        for name in list(_LOCAL_ADDR_BOOTSTRAP):
-            if ":" in name:
-                names.add("[" + name + "]")
-        # platform.node() returns "" when the hostname is unavailable;
-        # the falsy check below covers that, it does not raise.
-        node = platform.node()
-        if node:
-            lowered = node.lower()
-            names.add(lowered)
-        try:
-            fqdn = socket.getfqdn()
-        except Exception as exc:
-            # getfqdn can fail on hosts without a resolvable name; the
-            # hostname and bootstrap entries are still collected.
-            _debug("getfqdn failed: %s" % exc)
-        else:
-            if fqdn:
-                names.add(fqdn.lower())
-        _collect_local_addresses(names)
-        _LOCAL_HOST_NAMES = frozenset(names)
-    return _LOCAL_HOST_NAMES
 
 
 def _is_drive_spec(text: str) -> bool:
@@ -178,32 +72,30 @@ def _strip_win32_path_prefix(path: str) -> str:
 
 
 def _fold_local_admin_share(path: str) -> str:
-    """Collapse ``\\\\<local-host>\\<share>\\...`` admin-share paths to drive form.
+    """Collapse ``\\\\<host>\\<share>\\...`` admin-share paths to drive form.
 
     ``\\\\localhost\\C$\\Windows\\...`` opens the same files as
     ``C:\\Windows\\...``; ``ntpath.realpath`` keeps the UNC spelling, so
     without this fold the admin-share form never prefix-matches a drive
     root. The ``ADMIN$`` share is likewise folded to ``%SystemRoot%``.
-    Remote hosts are intentionally left untouched: their shares are
-    *their* drives, not this machine's. A plain ``admin`` share (no ``$``)
-    is an ordinary share name and must NOT be folded.
+
+    Any host is folded, not only the local one: deciding "is this host this
+    machine?" requires resolving names and enumerating local addresses, and
+    any gap in that enumeration (address change, VPN, secondary NIC, DNS
+    alias) turns the check into a fail-open bypass. Treating every admin
+    share as pointing at the corresponding local drive is deliberately
+    conservative: a remote admin share whose path looks sensitive is denied,
+    which is acceptable for a deny check and keeps this function free of
+    network I/O. Ordinary shares (``\\\\host\\share\\...``) are never folded.
     """
     if not path.startswith("\\\\"):
         return path
     parts = path.split("\\")
     if len(parts) < 4 or parts[0] or parts[1]:
         return path
-    host = parts[2].lower()
-    # SMB accepts bracketed IPv6 literals in the UNC host slot; compare
-    # both spellings against the local set.
-    bracket = _WIN32_IPV6_BRACKET_RE.match(host)
-    if bracket:
-        host = bracket.group(1)
-    if host not in _local_host_names():
-        return path
     share = parts[3]
     if share.lower() == "admin$":
-        # \\<host>\ADMIN$\... is fixed-mapped to %SystemRoot% on this machine
+        # \\<host>\ADMIN$\... is fixed-mapped to %SystemRoot% on the target
         return os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), *parts[4:])
     if _is_admin_share_name(share):
         # drive letter must carry a separator, or os.path.join yields a
@@ -216,7 +108,7 @@ def _normalize_path(path: str) -> str:
     """Canonicalize a path for sensitive-path comparison.
 
     Strips Win32 extended/device prefixes first (realpath would otherwise
-    keep them verbatim), folds local admin-share UNC forms, resolves
+    keep them verbatim), folds admin-share UNC forms, resolves
     symlinks/junctions/``..`` via realpath, then strips/folds again for
     spellings that survive the first pass, and finally applies
     ``normcase`` so the comparison is case-insensitive on Windows.
