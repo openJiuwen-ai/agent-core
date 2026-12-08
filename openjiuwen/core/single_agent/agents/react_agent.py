@@ -72,6 +72,7 @@ from openjiuwen.core.foundation.llm.schema.config import (
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.foundation.prompt import PromptTemplate
 from openjiuwen.core.foundation.tool import ToolInfo
+from openjiuwen.core.foundation.tool.base import tool_result_image_items
 from openjiuwen.core.kv_cache.kv_cache_config import KVCacheAffinityConfig
 from openjiuwen.core.kv_cache.kv_cache_metadata import (
     KV_CACHE_AFFINITY_PARENT_SESSION_ID_ENV,
@@ -2924,28 +2925,7 @@ class ReActAgent(BaseAgent):
 
     @staticmethod
     def _iter_multimodal_image_items(tool_result: Any) -> List[dict[str, Any]]:
-        # Images sit in ``ToolOutput.data`` / ``McpToolResult.data``, or directly in a
-        # plain dict result (rails such as BrowserRuntimeRail unwrap results to dicts).
-        data = tool_result if isinstance(tool_result, dict) else getattr(tool_result, "data", None)
-        if not isinstance(data, dict):
-            return []
-
-        multimodal_items = data.get("multimodal")
-        if not isinstance(multimodal_items, list):
-            return []
-
-        image_items: List[dict[str, Any]] = []
-        for item in multimodal_items:
-            if not isinstance(item, dict) or item.get("type") != "image":
-                continue
-
-            data_url = item.get("data_url")
-            if not isinstance(data_url, str) or not data_url.startswith("data:image/"):
-                continue
-
-            image_items.append(item)
-
-        return image_items
+        return tool_result_image_items(tool_result)
 
     def _is_interrupted(self, tool_result: Any) -> bool:
         """Detect whether a tool result signals workflow interruption."""

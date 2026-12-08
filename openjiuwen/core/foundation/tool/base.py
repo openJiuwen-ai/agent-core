@@ -57,6 +57,30 @@ def render_payload_text(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, default=_json_default)
 
 
+def tool_result_image_items(tool_result: Any) -> list[dict[str, Any]]:
+    """Return the image items of a tool result that the model is shown.
+
+    Images sit in ``data["multimodal"]`` of a ``ToolOutput`` or ``McpToolResult``,
+    or in the ``multimodal`` list of a plain dict result (rails such as
+    ``BrowserRuntimeRail`` unwrap results to dicts). Only items with
+    ``type == "image"`` and a ``data:image/`` URL count.
+
+    Args:
+        tool_result: The tool result.
+
+    Returns:
+        The valid image items, in order; empty when there are none.
+    """
+    data = tool_result if isinstance(tool_result, dict) else getattr(tool_result, "data", None)
+    if not isinstance(data, dict) or not isinstance(data.get("multimodal"), list):
+        return []
+    return [
+        item for item in data["multimodal"]
+        if isinstance(item, dict) and item.get("type") == "image"
+        and isinstance(item.get("data_url"), str) and item["data_url"].startswith("data:image/")
+    ]
+
+
 def render_tool_output(output: ToolOutput) -> str:
     """Render a ``ToolOutput`` with the default model-facing rules.
 
