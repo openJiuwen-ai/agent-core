@@ -16,6 +16,12 @@ files:
 - openjiuwen/harness/revert/dependencies.py
 - openjiuwen/harness/revert/workspace.py
 - openjiuwen/harness/revert/external.py
+- openjiuwen/harness/revert/manifest.py
+- openjiuwen/harness/revert/objects.py
+- openjiuwen/harness/revert/effects.py
+- openjiuwen/harness/revert/lock.py
+- openjiuwen/harness/revert/presentation.py
+- openjiuwen/harness/revert/reasons.py
 ---
 
 # S_20 工具操作撤销（记录、撤销单与确认后执行）
@@ -42,6 +48,11 @@ files:
 本规约覆盖：记录（工作区文件、工作区依赖环境、全局包、已声明的工作区外路径、后台进程、声明的撤销命令或撤销工具）、
 按轮清单、撤销单计算、确认后执行、撤销说明写入上下文。不覆盖：远程或对外效果的撤销、子智能体内部的全局安装、
 未声明的工作区外写入、沙箱中的工作区文件。
+
+扫描范围：`dependency_dirs`（缺省 `node_modules`、`.venv`、`venv`、`.tox`）在任何深度都不逐个文件扫描，能识别为环境的
+（有 `pyvenv.cfg` 的虚拟环境、conda 环境、旁边有 `package.json` 的 `node_modules`）改为记录包列表（不变量 14）；`.tox` 本身不是环境，里面的环境（`.tox/py311` 等）不记录也不撤销。
+`build_output_dirs`（缺省 `dist`、`build`、`target`、`.next`）被 git 忽略时不扫描。不处理硬链接关系和扩展属性（xattr、ACL）：
+写回的文件是新文件，原来与它共享内容的硬链接不跟着变，扩展属性不恢复。
 
 ## 不变量
 
@@ -200,6 +211,8 @@ files:
     包管理器的发布子命令（`npm publish` 等）、`gh` 的非只读命令（`gh api` 只算写数据的）、写数据的 `curl`/`wget`/`Invoke-WebRequest`/`Invoke-RestMethod`、
     目标为远程路径的 `rsync`，都算对外。例：`sudo -u deploy git push` 是对外命令，`git commit -m push` 不是。
     工具参数按运行工具时的解析方式读取（`AbilityManager._parse_tool_arguments_with_repair`，缺右括号的参数修好再读）。
+    开启时 `side_effect` 是这三个工具的必填参数（加进卡片的 `required`），模型仍漏填时按上表"没有声明"处理。
+    参数说明要求只改工作区、`external_paths` 或全局包（`npm -g`、`pip` 等）的调用声明 `none`：全局包由前后的包列表撤销（不变量 21），不需要 `reverse_command`。
 29. **反向命令只在能确定它撤的是这次调用时保存**：调用失败时不保存，操作的类别降为 `NONE`，`generated_cannot` 记 `FAILED_CALL_COMMAND`
     （它要创建的东西可能不存在，也可能是别人的同名东西）；工作区改动照常可撤。反向命令不是一行文本时不保存，`detail` 记原因
     （空或不是字符串为 `NO_REVERT_COMMAND`，含换行为 `REVERSE_NOT_ONE_LINE`）。保存时去掉首尾空白；经原调用的 shell 执行时沿用原调用的 `shell_type` 和 `timeout`。
@@ -214,7 +227,7 @@ files:
 
 | 方法 | 语义 |
 |---|---|
-| `RevertManager(*, kv_store=None, storage_dir=None, workspace_root=None, storage_owner=None, dependency_dirs=..., build_output_dirs=..., file_size_cap=1<<30, use_clones=True, declarations=None, outward_commands=..., on_event=None, model_tool=True, display_language=None, command_check=None)` | 缺省 kv 为 `storage_dir/revert.db`（SQLite），`storage_dir` 缺省 `~/.openjiuwen/revert`。`workspace_root` 指定扫描目录，缺省为 agent 工作区。`display_language` 见「模型工具」，`command_check` 见「撤销动作的顺序与执行」 |
+| `RevertManager(*, kv_store=None, storage_dir=None, workspace_root=None, storage_owner=None, dependency_dirs=..., build_output_dirs=..., file_size_cap=1<<30, use_clones=True, declarations=None, outward_commands=..., on_event=None, model_tool=True, display_language=None, command_check=None)` | 缺省 kv 为 `storage_dir/revert.db`（SQLite），`storage_dir` 缺省 `~/.openjiuwen/revert`。`workspace_root` 指定扫描目录，缺省为 agent 工作区。`file_size_cap` 是不能克隆时存副本的单个文件上限：能克隆的文件不受限，超过上限的文件不存副本（条目为 `SKIPPED`），撤销写不回它，操作列出原因；工作区顶层的 `.git` 不受限，子目录里的 `.git`（嵌套仓库、子模块）照常受限；声明的外部路径按一次调用的合计计算，超过时不备份（不变量 16）。`display_language` 见「模型工具」，`command_check` 见「撤销动作的顺序与执行」 |
 | `rails() -> list` | 要注册到 DeepAgent 的全部 rail：`RevertRail`，`model_tool` 为真时再加 `RevertConfirmRail` |
 | `async attach(deep_agent)` | 宿主每轮开始前调用，代替自己注册 `rails()`：已在 agent 上的不重复注册，被热重载丢掉的重新注册；宿主重建了 agent 时先从旧 agent 卸下再挂到新 agent，同一个管理器继续记录该会话 |
 | `rail() -> RevertRail` | 只取记录 rail |
@@ -260,6 +273,7 @@ files:
 | `revert_operations` | `op_ids`（必填）、`reason`（必填） | 经确认后执行，返回撤销说明；未经确认的调用返回错误 |
 
 两个工具的卡片显式声明 `exposure=ToolExposure.DIRECT`：开启渐进式工具加载（`progressive_tool_enabled`）时也直接给模型，不藏在 `tool_search` 后面。
+`revert_operations` 的卡片 `parallel_safe=False`：撤销像一次调用那样前后扫描，同一步的其他调用不能同时运行。
 两个工具都在 `UNTRACKED_TOOLS` 中：列清单不是操作，撤销由 `apply_revert` 自己记录。中断通过 `payload_schema` 发布 `RevertConfirmPayload` 的格式（不含 `auto_confirm`、`persist_allow`，见不变量 12）。宿主可传该类型或同结构的字典，例如 `{"approved": true, "cancelled_actions": ["7:1"]}`。未知字段被拒绝，只有人工单支持 `verified_actions`。
 
 ### 撤销动作的顺序与执行
@@ -285,7 +299,7 @@ files:
 | `RevertPlan` | `revert:<所属会话键>:plan:<id>` | `workspace_key`、`selected`、`operations`（降序）、`changed_after`（不变量 7）、`signature`、`status`、`revert_op_id`。每个操作（`PlannedOperation`）：`pulled_in`、`pulled_by`、`shared`、`irreversible`、`actions`（环境动作带 `environment_manager`，待核实命令带 `requires_verification`，每个 `RevertAction` 带 `overwrites`；调用后读不回的外部路径带 `unchecked`，不变量 16）、`blockers`，执行后 `reverted`、`partial` |
 | 待写说明 | `revert:<所属会话键>:session:<Core 会话键>:notes` | `[{"id", "text"}]`，id 为撤销单号；写进上下文并保存后移除（不变量 1） |
 | 基线清单 | `revert:<所属会话键>:session:<Core 会话键>:workspace:<工作区键>:baseline` | 每轮结束保存，下次进程复用其 stat 缓存 |
-| 文件内容 | `storage_dir/objects/<所属会话键>/<sha256 前两位>/<sha256>` | 按内容寻址，0400；能克隆时克隆，文件系统不支持克隆时停用，单个文件克隆失败（如跨卷）只复制这一个 |
+| 文件内容 | `storage_dir/objects/<所属会话键>/<sha256 前两位>/<sha256 其余 62 位>`（工作区文件与外部路径的副本共用） | 按内容寻址，0400；能克隆时克隆，文件系统不支持克隆时停用，单个文件克隆失败（如跨卷）只复制这一个 |
 
 宿主指定的 `storage_owner` 是撤销数据的所有者，省略时使用 Core 会话 ID。上表中的会话键是对应 ID 的完整 SHA-256；锁仍以工作区为单位。
 宿主和 Core 的 ID 可能不同，每轮开始在 `revert:<所属会话键>:records_id` 登记实际 Core ID。

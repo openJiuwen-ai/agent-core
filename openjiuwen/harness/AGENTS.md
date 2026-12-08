@@ -45,7 +45,7 @@ harness/
 ├── prompts/               # 提示词构建：builder / sections/ / tools/ / l10n（S_06）
 ├── rails/                 # 行为约束层：三层基类 + 事件路由 + priority（见 rails/AGENTS.md，S_04）
 ├── resources/             # 扩展包：extension_loader / extension_resolver / template_card（展示卡片）（S_13）
-├── revert/                # 工具操作撤销：manager / rail / planning / models / store / workspace / manifest / objects / effects / dependencies / external / lock（S_20）
+├── revert/                # 工具操作撤销：manager / rail / tool / planning / models / store / workspace / manifest / objects / effects / dependencies / external / lock / presentation / reasons（S_20）
 ├── schema/                # 数据模型：config / state / task / stop_condition / interaction（S_07）
 ├── security/              # 权限宿主契约层（models / host / factory / permission_checks / approval_rules / skill_authorization）；判定引擎在 agent_shield（openjiuwen-security 包）（S_08）
 ├── skills/                # skill 库状态（library_state）（S_16）

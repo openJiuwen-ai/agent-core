@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-12-07 |
+| 最近一次修订日期 | 2026-12-09 |
 | 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
 
 ## 范围 / 边界
@@ -904,3 +904,18 @@ See F_27 for replay boundaries and validation results.
 2. 选中正文同时受 256 KiB 与既有 token 上限约束，显式 limit 不豁免字节检查。失败不附加全文；继续提示仅由 render_for_llm 加入模型文本，不写入结构化 data.content，不计入 line_count 或读覆盖区间。依赖正文的 RSI 等消费者继续取得带原始行号的正文。
 3. 图片输入上限 50 MiB、6400 万像素、单边 65535；必须成功解码。按 EXIF 修正方向、等比规范化到长边 1536，仍超过输出预算才使用既有 800/400 档。原始编码更小不能绕过几何限制。
 4. 透明图片压缩保留透明度；重编码前将目标格式不支持的图像模式转换为 RGB/RGBA，兼容 CMYK、浮点等 TIFF。缺少 Pillow、损坏或超限输入返回工具失败，不发送未经检查的原始图；解码失败与编码失败分别报告。数据通过现有 ToolOutput 多模态通道交给支持图片的宿主。
+
+## 工具撤销对工具的要求（S_20）
+
+开启工具撤销（`RevertManager.attach` 或注册 `rails()`）后，撤销会在运行时改动以下工具卡片，卸载时还原：
+
+- `bash`、`powershell`、`code` 的 `input_params` 加 `side_effect`（必填）、`reverse_command`、`external_paths` 三个参数，模型按调用声明效果（S_20 不变量 28）。
+- 可能有改动的工具卡片设为 `parallel_safe=False`，同一步的这些调用逐个执行；只读工具和服务器标了 `readOnlyHint` 的 MCP 工具照常并行。
+
+以下行为不受撤销开关影响，宿主读工具结果时适用：
+
+- bash、PowerShell 的后台启动返回 `BackgroundShellOutput`（`ToolOutput` 子类）。模型看到的仍只有 `{"pid", "status": "started"}`；
+  `ownership_receipt` 不序列化，只在进程内交给撤销，用于之后停止这个进程。
+- 前台命令启动后超时：`ExecuteCmdData.timed_out=True`，bash 结果的 `data` 带 `timed_out: true`。命令可能已经生效。
+- `cron_delete_job` 返回 `{"job_id", "status", "deleted", "message"}`，`status` 为 `deleted`（确认已删）、`pending`（已提交未确认）或
+  `not_deleted`；后端 `delete_job` 可以返回 `bool` 或这样的回执。

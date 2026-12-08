@@ -51,6 +51,7 @@ design_note: null
   原因是 `chmod failed: <系统给的原因>` 或 `its permissions read 0700 after chmod, not 0755`。
   `MODE` 排在同一操作的写回和删除之后，免得先把目录改回只读、再往里写文件时失败。
 - 之后又被人改过权限的目录，按 S_20 不变量 7 默认保留，确认时勾选才覆盖。
+  （已被 2026-12-08 的统一撤销逻辑取代：人为改动只标注，撤销照样恢复调用前的权限，`include_changed` 已删除；见 S_20 不变量 7。）
 - 给模型的说明写"已恢复 work/archive/ 权限：0700 → 0755"；失败时写"没有完成：恢复 work/archive/ 权限：0700 → 0755（chmod failed: Operation not permitted）"。
 - swarm 看板（jiuwenswarm-undo de5f25594）：确认单和结果弹窗用同样的句式，失败时写"…，失败 (原因)"。
 
@@ -71,6 +72,7 @@ design_note: null
   动作记 `FAILED`，原因分别是 `chmod failed: Operation not permitted` 和 `its permissions read 0700 after chmod, not 0755`；
   操作没有标成已撤销，整单 `PARTIAL`，发 `REVERT_PARTIAL`；说明写"没有完成：恢复 archive/ 权限：0700 → 0755（原因）"；操作之后仍可再撤。
 - `test_permissions_the_person_changed_again_are_kept_unless_included`：人之后改成 0750，默认 `KEPT`；勾选覆盖后改回 0755。
+  （这项测试已随统一撤销逻辑删除，由 `test_revert_later_changes.py` 的 `test_a_file_and_permissions_someone_changed_are_put_back_and_named` 取代：标注 `changed` 并恢复为 0755；`KEPT` 结果已删除。）
 - 修复前的代码上这 4 条都失败。变异检查新增 5 项（不生成动作、不读回核对、失败算完成、之后改过的照样覆盖、清单不写），全部被发现；连同问题一，总计 41 项全部被发现。
   revert 测试 57 个、DeepAgent rail 事件路由 3 个，共 60 个通过。
 - swarm：`npm run test:tool-revert` 16 个通过，新增 4 个（确认单、成功结果、失败结果、问题一的禁选行），它们在修复前的前端上都失败；

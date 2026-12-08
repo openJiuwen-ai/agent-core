@@ -332,6 +332,7 @@ generated: true
 | [B_20261209_0208_call-declarations-and-reverse-commands](harness/B_20261209_0208_call-declarations-and-reverse-commands.md) | B | 调用声明与反向命令：失败调用的反向命令、漏判对外命令、未声明的调用整条不可撤 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 | [B_20261209_0222_revert-storage-and-unreadable-scans](harness/B_20261209_0222_revert-storage-and-unreadable-scans.md) | B | 撤销存储与扫描：备份副本他人可读、一个不可进入的目录让之后所有调用被跳过 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 | [B_20261209_0241_revert-plan-execution-and-rounds](harness/B_20261209_0241_revert-plan-execution-and-rounds.md) | B | 撤销的规划、执行与轮次：重试标错人为改动、失败挡住无关操作、取消后撤销单卡住、模型确认丢失 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261209_0251_revert-cleanup-and-serial-tool](harness/B_20261209_0251_revert-cleanup-and-serial-tool.md) | B | 撤销工具可与同一步其他调用并行；撤销模块的死代码与文档遗漏 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 
 <a id="module-harness-moa"></a>
 
