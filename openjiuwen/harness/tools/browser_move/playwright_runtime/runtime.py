@@ -3744,34 +3744,41 @@ class BrowserRuntimeRail(AgentRail):
             if images:
                 self._put_back_tool_result_images(inputs, images)
         if images:
-            self._record_screenshot_observation(ctx)
+            await self._record_screenshot_observation(ctx)
 
-    def _record_screenshot_observation(self, ctx: AgentCallbackContext) -> None:
+    async def _record_screenshot_observation(self, ctx: AgentCallbackContext) -> None:
         """Count a page screenshot the model is shown as an observation of the page.
 
         Every image still goes to the model, diagnostic ones included. Only a
-        successful capture by this browser's own screenshot tool, with at least
-        one image the model receives, counts. A screenshot that Playwright only
-        saved to a file (``filename`` given) returns no image and records nothing.
+        successful capture by this browser's own screenshot tool, whose receipt
+        says it ran, with at least one image the model receives, counts. A
+        screenshot that Playwright only saved to a file (``filename`` given)
+        returns no image and records nothing.
+
+        The screenshot result names no page, so the source is the tab that is
+        current right after the capture, asked once. When that lookup fails,
+        nothing is recorded: the last page seen before may not be the one shown.
         """
-        session = getattr(ctx, "session", None)
-        state = session.get_state(_BROWSER_PHASE_STATE_KEY) if session is not None else None
-        if not isinstance(state, dict):
-            return
-        if str(state.get("status") or "").strip().lower() in _BROWSER_TERMINAL_STATUSES:
-            return
         inputs = getattr(ctx, "inputs", None)
         if not self._is_browser_capture_tool(getattr(inputs, "tool_name", "")):
             return
         result = getattr(inputs, "tool_result", None)
         result = result if isinstance(result, dict) else {}
         images = tool_result_image_items(result)
-        if not images or not BrowserAgentRuntime.classify_tool_result(result)["success"]:
+        if not images or result.get("executed") is not True:
             return
-        variant, source = self._evidence_variant_and_url(state, result, self._coerce_tool_args(
-            getattr(inputs, "tool_args", None)))
-        if not source:
+        if not BrowserAgentRuntime.classify_tool_result(result)["success"]:
             return
+        page = await self._current_tab_page()
+        if not page.get("url"):
+            return
+        session = getattr(ctx, "session", None)
+        state = session.get_state(_BROWSER_PHASE_STATE_KEY) if session is not None else None
+        if not isinstance(state, dict):
+            return
+        if str(state.get("status") or "").strip().lower() in _BROWSER_TERMINAL_STATUSES:
+            return
+        variant, source = self._evidence_variant_and_url(state, {"page_state": page}, {})
         image_data = "".join(str(item["data_url"]) for item in images)
         record = {
             "kind": "screenshot_observation",
@@ -3791,6 +3798,16 @@ class BrowserRuntimeRail(AgentRail):
         stored.append(record)
         stored[:] = bounded_source_records(stored, 20)
         save_phase(session, state)
+
+    async def _current_tab_page(self) -> Dict[str, str]:
+        """The tab Playwright reports as current, from one ``browser_tabs`` list call; empty when unknown."""
+        try:
+            tabs = await self._runtime.call_playwright_tool("browser_tabs", {"action": "list"})
+        except Exception as exc:
+            # The screenshot already reached the model; only its evidence is skipped.
+            logger.warning("Browser screenshot page lookup failed: %s", exc)
+            return {}
+        return BrowserAgentRuntime.extract_result_page(tabs)
 
     def _is_browser_capture_tool(self, tool_name: Any) -> bool:
         """Whether the call is a screenshot tool of this browser's own Playwright MCP server."""

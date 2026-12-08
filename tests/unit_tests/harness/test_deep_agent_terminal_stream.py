@@ -351,6 +351,7 @@ async def test_real_browser_rail_stream_reaches_tasktool(monkeypatch, outcome, e
 
 
 _PAGE_URL = "http://127.0.0.1:8766/index.html"
+_REDIRECTED_URL = "http://127.0.0.1:8766/redirected.html"
 _PNG = "iVBORw0KGgo="
 _PLAYWRIGHT_SCREENSHOT = "mcp_playwright-official_browser_take_screenshot"
 
@@ -370,8 +371,12 @@ def _local_tool(tool_name, data):
     return LocalFunction(card=card, func=lambda: ToolOutput(success=True, data=data))
 
 
-async def _run_browser_tool_then_answer(monkeypatch, tool, *, calls):
-    """Run the real browser rail under TaskTool: ``calls`` tool calls, then the answer K7Q-42M."""
+async def _run_browser_tool_then_answer(monkeypatch, tool, *, calls, current_tab=_PAGE_URL, last_page=_PAGE_URL):
+    """Run the real browser rail under TaskTool: ``calls`` tool calls, then the answer K7Q-42M.
+
+    ``current_tab`` is the URL Playwright's ``browser_tabs`` lists as current, or the error
+    that lookup raises. ``last_page`` is the page the rail saw last before the first call.
+    """
     browser = DeepAgent(AgentCard(id="openjiuwen.browser_agent", name="browser_agent")).configure(
         DeepAgentConfig(model=_create_dummy_model(), enable_task_loop=False, tools=[], mcps=[], skills=[])
     )
@@ -383,6 +388,10 @@ async def _run_browser_tool_then_answer(monkeypatch, tool, *, calls):
     runtime.service.mcp_cfg = build_playwright_mcp_config()
     runtime.export_page_state.return_value = {"url": _PAGE_URL}
     runtime.decision_policy = None
+    if isinstance(current_tab, Exception):
+        runtime.call_playwright_tool = AsyncMock(side_effect=current_tab)
+    else:
+        runtime.call_playwright_tool = AsyncMock(return_value=f"### Result\n- 0: (current) [Page]({current_tab})")
     rail = BrowserRuntimeRail(runtime)
     monkeypatch.setattr(rail, "_ensure_browser_mcp_ability", AsyncMock())
     turns = []
@@ -392,8 +401,8 @@ async def _run_browser_tool_then_answer(monkeypatch, tool, *, calls):
         # The real rail picks the task from the model input; record what it kept.
         await rail_before_model_call(ctx)
         state = ctx.session.get_state("__browser_phase_budget_state__")
-        if not turns:
-            state["last_page"] = {"url": _PAGE_URL}
+        if not turns and last_page:
+            state["last_page"] = {"url": last_page}
             ctx.session.update_state({"__browser_phase_budget_state__": state})
         turns.append({"task_id": state["task_id"], "task": state["task"],
                       "evidence": [item["kind"] for item in state.get("structured_evidence") or []]})
@@ -457,15 +466,41 @@ async def test_screenshot_answer_reaches_tasktool_as_completed(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("last_page", [_PAGE_URL, None], ids=["redirected_in_same_tab", "first_action"])
+async def test_screenshot_evidence_names_the_tab_open_at_capture(monkeypatch, last_page):
+    # The screenshot result names no page. The evidence takes the tab that is current at the
+    # capture, not the last page seen: the tab may have redirected, or no page was seen yet.
+    tool = _mcp_tool(_PLAYWRIGHT_SCREENSHOT, build_playwright_mcp_config(), _screenshot())
+
+    _, _, authority = await _run_browser_tool_then_answer(
+        monkeypatch, tool, calls=1, current_tab=_REDIRECTED_URL, last_page=last_page)
+
+    assert authority["status"] == "completed"
+    screenshots = [item for item in authority["observations"] if item.get("kind") == "screenshot_observation"]
+    assert [item["source"] for item in screenshots] == [_REDIRECTED_URL]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("case", "model_sees_image"),
-    [("failed_capture", True), ("other_tool_image", True), ("no_valid_image", False), ("file_only", False)],
+    [
+        ("failed_capture", True), ("not_executed", True), ("tab_lookup_failed", True),
+        ("other_tool_image", True), ("no_valid_image", False), ("file_only", False),
+    ],
 )
 async def test_image_that_is_not_a_page_screenshot_is_no_task_evidence(monkeypatch, case, model_sees_image):
-    # The model still gets every valid image, diagnostic ones included, but only a
-    # successful capture by the browser's own screenshot tool counts as page evidence.
+    # The model still gets every valid image, diagnostic ones included, but only a successful
+    # capture that ran, by the browser's own screenshot tool, of a tab it can name, counts.
+    current_tab = _PAGE_URL
     if case == "failed_capture":
         tool = _mcp_tool(_PLAYWRIGHT_SCREENSHOT, build_playwright_mcp_config(), _screenshot(is_error=True))
+    elif case == "not_executed":  # The receipt says the capture did not run, with no MCP isError.
+        tool = _local_tool(_PLAYWRIGHT_SCREENSHOT, {
+            "content": "### Result", "executed": False,
+            "multimodal": [{"type": "image", "data_url": f"data:image/png;base64,{_PNG}"}]})
+    elif case == "tab_lookup_failed":  # A good capture, but the page it shows cannot be named.
+        tool = _mcp_tool(_PLAYWRIGHT_SCREENSHOT, build_playwright_mcp_config(), _screenshot())
+        current_tab = RuntimeError("browser_tabs failed")
     elif case == "other_tool_image":
         other = McpServerConfig(server_id="image-tools", server_name="image-tools", server_path="stdio://image-tools",
                                 client_type="stdio", include_image_content=True)
@@ -476,7 +511,8 @@ async def test_image_that_is_not_a_page_screenshot_is_no_task_evidence(monkeypat
     else:  # Playwright saved the screenshot to a file and returned no image.
         tool = _mcp_tool(_PLAYWRIGHT_SCREENSHOT, build_playwright_mcp_config(), _screenshot(with_image=False))
 
-    turns, image_parts, authority = await _run_browser_tool_then_answer(monkeypatch, tool, calls=1)
+    turns, image_parts, authority = await _run_browser_tool_then_answer(
+        monkeypatch, tool, calls=1, current_tab=current_tab)
 
     assert (image_parts[-1] >= 1) is model_sees_image
     assert "screenshot_observation" not in turns[-1]["evidence"]
