@@ -349,9 +349,11 @@ Runtime kernel shared by all browser helper tools. Owns the underlying `BrowserS
 `create_browser_agent` keeps the AgentCard/checkpoint identity stable, while assigning a distinct
 `tool_owner_id` to each live instance by default. Helper tools capture that instance's runtime and must
 not overwrite another concurrent member's global tool registrations. Hosts supplying an explicit
-owner must ensure uniqueness across concurrent instances. Existing task prepare hooks restore these
-helpers; cleanup releases the runtime before removing registrations still owned by this instance.
-The same instance can prepare another task, and reconstructed instances receive separate ownership.
+owner must ensure uniqueness across concurrent instances. Tasks sharing a browser key take turns,
+including when they reuse the same agent. The active task releases its MCP binding before the
+next task begins. Cancelling a waiter leaves the active task's tools and connection available.
+The instance keeps its helper registrations until the last active or waiting task exits.
+A later task can restore the helpers that the instance still owns.
 
 **Key methods**:
 

@@ -820,6 +820,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261127_1458_jiuwen-memory-uninit-event-loop](bugfix/harness/B_20261127_1458_jiuwen-memory-uninit-event-loop.md) | B | JiuwenMemoryRail 卸载阻塞事件循环修复 | Wang Tao | 无独立 D：按已确认的最小方案修复卸载实现，补充 Work Rail 的等待收尾入口，不改变通用生命周期机制。 |
+
 <a id="module-harness-rails-security"></a>
 
 ## harness/rails/security
@@ -865,6 +866,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261201_1222_steer-settle-race](bugfix/agent_teams/B_20261201_1222_steer-settle-race.md) | B | steer 晚到撞上回合收尾被滞留共享队列，报数团队永久静止（#7296） | zhanglongmin | 无独立 D：方案在缺陷分析对话中与用户逐点确认（交接复用 follow-up 准入、pause 不动、PAUSING 一律排队、abort 对称丢弃），无独立 D。队列语义依据见 openjiuwen/agent_teams/harness/AGENTS.md「输入队列」段与 S_18。关联 issue：jiuwenswarm#7296（<https://gitcode.com/openJiuwen/jiuwenswarm/issues/7296>），分析归档于 D:\issues\jiiuwenswarm\7296\analysis.md。 |
+
 <a id="module-harness-tools"></a>
 
 ## harness/tools
@@ -895,6 +897,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [F_20261208_1357_browser-tool-ownership](features/F_20261208_1357_browser-tool-ownership.md) | F | 并发浏览器子代理工具所有权隔离 | ShowHsiang | 无独立 D：按用户确认的 jiuwenswarm issue 14233 现场分析修复现有所有权与任务清理契约，无独立设计。 |
 | [B_20261130_2336_probe-cards-outside-viewport](bugfix/harness/B_20261130_2336_probe-cards-outside-viewport.md) | B | browser_probe_cards hides result cards outside the viewport | Kanwal Mehreen | 无独立 D：Local correction to the coverage fields of an existing tool reply; one additive field, no new architecture. |
 
 <a id="module-harness-tools-shell-bash"></a>
