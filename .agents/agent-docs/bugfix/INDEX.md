@@ -46,6 +46,7 @@ generated: true
 | [harness/security](#module-harness-security) |
 | [harness/subagents](#module-harness-subagents) |
 | [harness/task_loop](#module-harness-task_loop) |
+| [harness/tools](#module-harness-tools) |
 | [harness/tools/browser_move/decision](#module-harness-tools-browser_move-decision) |
 | [harness/tools/browser_move/playwright_runtime](#module-harness-tools-browser_move-playwright_runtime) |
 | [harness/tools/subagent](#module-harness-tools-subagent) |
@@ -316,6 +317,18 @@ generated: true
 | [B_20261126_2055_lsp-client-crash-reporting](harness/B_20261126_2055_lsp-client-crash-reporting.md) | B | LSP 客户端 EOF 崩溃不上报、超时请求条目泄漏与 Windows 文件 URI 未编码 | linghb | 无独立 D：对 LSP 客户端通信层的三处确定性缺陷修复，不改变对外契约，无需独立设计。 |
 | [B_20261201_1844_team-memory-background-close](harness/B_20261201_1844_team-memory-background-close.md) | B | 团队收尾与记忆后台写入解耦 | Wang Tao | 无独立 D：按已确认的缺陷修复方案调整 Team 清理，不新增持久化队列或抽取接口。 |
 | [B_20261203_1800_bilingual-persona](harness/B_20261203_1800_bilingual-persona.md) | B | persona / instruction / AGENT 假双语导致英文会话仍注入中文人设 | cursor-agent | 无独立 D：无独立 D；契约修订见 S_13_resources-packages；关联 GitCode |
+| [B_20261208_0104_interrupted-call-unlisted](harness/B_20261208_0104_interrupted-call-unlisted.md) | B | 返回前中断的工具调用从撤销清单中消失 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261208_0123_package-revert-removes-later-install](harness/B_20261208_0123_package-revert-removes-later-install.md) | B | 撤销一次包升级，卸载了之后独立安装的包 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261208_0220_revert-result-counts-kept-parts-done](harness/B_20261208_0220_revert-result-counts-kept-parts-done.md) | B | 撤销结果把留下的部分算作完成 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261208_0221_revert-note-lost-before-delivery](harness/B_20261208_0221_revert-note-lost-before-delivery.md) | B | 撤销说明在送达模型前出队，下一轮出错时丢失 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261208_0910_outside-file-unread-after-call-unlisted](harness/B_20261208_0910_outside-file-unread-after-call-unlisted.md) | B | 工作区外新建的文件调用后读不回，操作从撤销清单消失 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261208_0911_directory-permission-revert-does-nothing](harness/B_20261208_0911_directory-permission-revert-does-nothing.md) | B | 只改了已有目录的权限，撤销报告成功但权限没有恢复 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261208_1017_cron-delete-unconfirmed-reported-done](harness/B_20261208_1017_cron-delete-unconfirmed-reported-done.md) | B | 定时任务删除未成功或未确认，撤销仍报告全部完成 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261208_1018_unified-cron-add-not-revertible](harness/B_20261208_1018_unified-cron-add-not-revertible.md) | B | 相同的定时任务，可否撤销取决于模型用了哪个工具入口 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261208_1019_reverse-command-loses-directory](harness/B_20261208_1019_reverse-command-loses-directory.md) | B | 模型给的反向命令丢失原工作目录，可能清错项目 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261208_1020_global-list-failure-and-second-manager](harness/B_20261208_1020_global-list-failure-and-second-manager.md) | B | 全局包清单读取失败时安装记录消失；一条命令用两个包管理器时只覆盖第一个 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261208_1611_reverse-command-skips-wrapped-permission-rules](harness/B_20261208_1611_reverse-command-skips-wrapped-permission-rules.md) | B | 权限 rail 被宿主包装时，撤销命令不经 deny 规则复查 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261208_1745_confirmed-revert-execution](harness/B_20261208_1745_confirmed-revert-execution.md) | B | 修复撤销执行的路径边界、并发和动作回执 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 
 <a id="module-harness-moa"></a>
 
@@ -364,6 +377,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261201_1222_steer-settle-race](agent_teams/B_20261201_1222_steer-settle-race.md) | B | steer 晚到撞上回合收尾被滞留共享队列，报数团队永久静止（#7296） | zhanglongmin | 无独立 D：方案在缺陷分析对话中与用户逐点确认（交接复用 follow-up 准入、pause 不动、PAUSING 一律排队、abort 对称丢弃），无独立 D。队列语义依据见 openjiuwen/agent_teams/harness/AGENTS.md「输入队列」段与 S_18。关联 issue：jiuwenswarm#7296（<https://gitcode.com/openJiuwen/jiuwenswarm/issues/7296>），分析归档于 D:\issues\jiiuwenswarm\7296\analysis.md。 |
+
+<a id="module-harness-tools"></a>
+
+## harness/tools
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261207_1419_windows-rg-invocation](harness/B_20261207_1419_windows-rg-invocation.md) | B | Windows 本地 grep 的 PowerShell 调用和错误识别 | NickFuryXXX | 无独立 D：修复现有 GrepTool 本地 Windows 路径和错误呈现。 |
 
 <a id="module-harness-tools-browser_move-decision"></a>
 
