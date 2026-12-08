@@ -83,11 +83,21 @@ def test_extended_prefix_non_drive_payload_fails_closed(checker):
         _normalize_path("\\\\?\\" + r"Volume{01234567-89ab-cdef-0123-456789abcdef}\Windows\System32")
 
 
-def test_strips_device_prefix_only_for_drive_paths():
+def test_strips_device_prefix_for_drive_and_unc():
     assert _strip_win32_path_prefix("\\\\.\\C:\\dir") == "C:\\dir"
-    # 设备对象不是文件系统路径，必须保持原样
-    assert _strip_win32_path_prefix("\\\\.\\PhysicalDrive0") == "\\\\.\\PhysicalDrive0"
-    assert _strip_win32_path_prefix("\\\\.\\MailSlot\\x") == "\\\\.\\MailSlot\\x"
+    # 设备前缀的 UNC 载荷与 \\?\UNC\ 走同一还原逻辑
+    assert _strip_win32_path_prefix("\\\\.\\UNC\\server\\share") == "\\\\server\\share"
+    assert _strip_win32_path_prefix("\\\\.\\unc\\server\\share") == "\\\\server\\share"
+
+
+def test_unknown_device_payload_fails_closed():
+    # GLOBALROOT / PhysicalDrive0 / MailSlot 无法可靠归一化为文件系统路径，
+    # 返回 None 让调用方 fail-closed，避免设备命名空间路径跳过管理共享折叠
+    assert _strip_win32_path_prefix("\\\\.\\PhysicalDrive0") is None
+    assert _strip_win32_path_prefix("\\\\.\\MailSlot\\x") is None
+    assert _strip_win32_path_prefix("\\\\.\\GLOBALROOT\\Device\\HarddiskVolume3") is None
+    with pytest.raises(ValueError):
+        _normalize_path("\\\\.\\PhysicalDrive0")
 
 
 def test_prefix_stripping_is_case_insensitive():
@@ -151,9 +161,30 @@ class TestWin32PrefixBypass:
         # \\?\UNC\ 不适用，但 \\?\C:\ 直写形式必须覆盖
         assert checker.is_sensitive_path("\\\\?\\" + WIN_SENSITIVE_ROOT)
 
-    def test_device_object_is_not_sensitive(self, checker):
-        # \\.\PhysicalDrive0 不是文件系统路径，剥离会把非路径字符串相对化
-        assert not checker.is_sensitive_path("\\\\.\\PhysicalDrive0")
+    def test_unknown_device_payload_is_sensitive(self, checker):
+        # 无法可靠归一化的设备对象按敏感处理（fail-closed）
+        assert checker.is_sensitive_path("\\\\.\\PhysicalDrive0")
+        assert checker.is_sensitive_path("\\\\.\\MailSlot\\x")
+
+    def test_device_unc_local_admin_share_is_sensitive(self, checker):
+        # \\.\UNC\... 与 \\?\UNC\... 一样先还原为普通 UNC 再折叠
+        if not os.path.isfile(_win_child("drivers\\etc\\hosts")):
+            pytest.skip("hosts/admin share not available")
+        assert checker.is_sensitive_path("\\\\.\\UNC\\localhost\\C$\\" + "Windows\\System32\\drivers\\etc\\hosts")
+        assert checker.is_sensitive_path("\\\\.\\UNC\\localhost\\ADMIN$\\System32\\drivers\\etc\\hosts")
+
+    def test_device_globalroot_is_sensitive(self, checker):
+        # GLOBALROOT 是设备命名空间，不能原样放行
+        assert checker.is_sensitive_path(
+            "\\\\.\\GLOBALROOT\\Device\\HarddiskVolume3\\Windows\\System32\\drivers\\etc\\hosts"
+        )
+
+    def test_device_and_extended_unc_deny_identically(self, checker):
+        # 不可达主机：设备形式过去依赖 realpath 兜底，realpath 保留原前缀时
+        # 会被放行；现在两种前缀都在第一遍显式还原并折叠，结果必须一致
+        for prefix in ("\\\\?\\UNC\\", "\\\\.\\UNC\\"):
+            assert checker.is_sensitive_path(prefix + "remote-host\\C$\\Windows\\System32\\x")
+            assert checker.is_sensitive_path(prefix + "remote-host\\ADMIN$\\System32\\x")
 
     def test_normal_path_still_sensitive(self, checker):
         if not os.path.isfile(_win_child("drivers\\etc\\hosts")):

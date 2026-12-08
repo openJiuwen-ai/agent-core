@@ -26,6 +26,15 @@ def _is_admin_share_name(share: str) -> bool:
     return lowered == "admin$" or (len(share) == 2 and share[0].isascii() and share[0].isalpha() and share[1] == "$")
 
 
+def _rewrite_unc_tag(payload: str) -> str:
+    """Rewrite a ``UNC\\server\\share`` payload to the plain UNC root form.
+
+    Shared by the ``\\\\?\\`` and ``\\\\.\\`` branches so both prefixes
+    normalize an admin-share UNC path to exactly the same string.
+    """
+    return _WIN32_UNC_ROOT + _WIN32_UNC_TAG_RE.sub("", payload, count=1)
+
+
 def _strip_win32_path_prefix(path: str) -> str:
     """Strip Win32 extended-length / device prefixes from a path string.
 
@@ -43,11 +52,16 @@ def _strip_win32_path_prefix(path: str) -> str:
     would let those spellings bypass the check, so ``None`` is returned to
     signal "unrecognized payload" and callers fail closed.
 
-    The ``\\\\.\\`` device prefix is stripped only when it is followed by a
-    drive specification (``\\\\.\\C:\\dir``); device objects such as
-    ``\\\\.\\PhysicalDrive0`` are not file-system paths and must stay intact.
-    The prefix comparison is case-insensitive: the Win32 APIs accept any
-    casing of the prefix.
+    The ``\\\\.\\`` device prefix follows the same whitelist:
+
+    - ``\\\\.\\UNC\\server\\share`` -> ``\\\\server\\share``
+    - ``\\\\.\\C:\\dir`` -> ``C:\\dir``
+
+    Any other device payload (``\\\\.\\PhysicalDrive0``, ``\\\\.\\MailSlot\\x``,
+    ``\\\\.\\GLOBALROOT\\...``) cannot be reliably mapped to a file-system
+    path and also returns ``None`` so the caller fails closed. The prefix
+    comparison is case-insensitive: the Win32 APIs accept any casing of the
+    prefix.
     """
     lowered = path.lower()
     extended_len = len(_WIN32_EXTENDED_PREFIX)
@@ -55,9 +69,8 @@ def _strip_win32_path_prefix(path: str) -> str:
     if lowered.startswith(_WIN32_EXTENDED_PREFIX):
         rest = path[extended_len:]
         if _WIN32_UNC_TAG_RE.match(rest):
-            # \\?\UNC\server\share -> \\server\share: rewrite the UNC tag
-            # back to the two leading separators the prefix consumed
-            return _WIN32_UNC_ROOT + _WIN32_UNC_TAG_RE.sub("", rest, count=1)
+            # \\?\UNC\server\share -> \\server\share
+            return _rewrite_unc_tag(rest)
         if _is_drive_spec(rest):
             return rest
         # Volume{...} / GLOBALROOT / PIPE / other device namespaces:
@@ -66,8 +79,15 @@ def _strip_win32_path_prefix(path: str) -> str:
         return None
     if lowered.startswith(_WIN32_DEVICE_PREFIX):
         rest = path[device_len:]
+        if _WIN32_UNC_TAG_RE.match(rest):
+            # \\.\UNC\server\share -> \\server\share (same as \\?\UNC\...)
+            return _rewrite_unc_tag(rest)
         if _is_drive_spec(rest):
             return rest
+        # GLOBALROOT / PhysicalDrive0 / MailSlot / other device payloads
+        # cannot be reliably normalized; fail closed instead of returning
+        # them intact (which would skip the admin-share fold).
+        return None
     return path
 
 
@@ -120,12 +140,12 @@ def _normalize_path(path: str) -> str:
     normalized = os.path.expanduser(path)
     normalized = _strip_win32_path_prefix(normalized)
     if normalized is None:
-        raise ValueError("unrecognized \\\\?\\ device namespace payload")
+        raise ValueError("unrecognized Win32 device namespace payload")
     normalized = _fold_local_admin_share(normalized)
     normalized = os.path.realpath(normalized)
     normalized = _strip_win32_path_prefix(normalized)
     if normalized is None:
-        raise ValueError("unrecognized \\\\?\\ device namespace payload")
+        raise ValueError("unrecognized Win32 device namespace payload")
     normalized = _fold_local_admin_share(normalized)
     return os.path.normcase(normalized)
 
