@@ -78,8 +78,6 @@ class Manifest:
     entries: dict[str, Entry] = field(default_factory=dict)
     scan_ns: int = 0
     """When the scan that produced this manifest started."""
-    build_outputs: list[str] = field(default_factory=list)
-    """Build output directories seen by the scan; they are not in ``entries``."""
     dependency_dirs: list[str] = field(default_factory=list)
     """Dependency directories seen by the scan; their package lists are kept instead."""
 
@@ -105,13 +103,6 @@ class Manifest:
             return None
         return entry
 
-    def same_content(self, other: "Manifest") -> bool:
-        if self.entries.keys() != other.entries.keys():
-            return False
-        return all(entry.same_content(other.entries[path]) for path, entry in self.entries.items())
-
-    def skipped(self) -> list[str]:
-        return sorted(path for path, entry in self.entries.items() if entry.kind == EntryKind.SKIPPED)
 
 
 @dataclass(frozen=True)

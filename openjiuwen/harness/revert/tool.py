@@ -149,6 +149,7 @@ class RevertOperationsTool(Tool):
         super().__init__(ToolCard(
             id=f"{REVERT_TOOL}_{uuid.uuid4().hex[:8]}", name=REVERT_TOOL, description=self._texts[REVERT_TOOL],
             exposure=ToolExposure.DIRECT,
+            parallel_safe=False,  # A revert scans like a call; another call at the same time would mix into it.
             input_params={"type": "object", "properties": {
                 "op_ids": {"type": "array", "items": {"type": "integer"}, "description": self._texts["op_ids"]},
                 "reason": {"type": "string", "description": self._texts["reason"]},

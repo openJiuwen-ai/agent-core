@@ -60,10 +60,6 @@ class EffectOutcome(str, Enum):
     UNKNOWN = "unknown"
     PENDING = "pending"
     """The revert was submitted, but its tool did not confirm it took effect; the effect may still be there."""
-    KEPT = "kept"
-    """Older results only: left as it was because someone changed it after the agent. No longer produced."""
-    NOT_EMPTY = "not_empty"
-    """Older results only: a created directory left because something else was in it. No longer produced."""
     CANCELLED = "cancelled"
     """The person unchecked it in the confirmation."""
     SKIPPED = "skipped"
@@ -253,7 +249,8 @@ class PlannedOperation(BaseModel):
     irreversible: bool = False
     """It acted outside the workspace in a way no revert undoes, such as sending a message."""
     reverted: bool = False
-    """Its revert ran: no action failed or was cancelled, and the operation is marked reverted."""
+    """Its revert ran to the end: no action failed, is unknown, waits for a receipt or was cancelled,
+    and the operation is marked reverted."""
     partial: bool = False
     """Reverted, but part of it is still in place: an effect outside the workspace that cannot be reverted."""
 

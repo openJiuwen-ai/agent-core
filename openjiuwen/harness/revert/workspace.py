@@ -65,6 +65,15 @@ class ApplyReport:
     errors: dict[str, str] = field(default_factory=dict)
 
 
+def _kind(entry: os.stat_result) -> EntryKind:
+    """A link (or a Windows reparse point, such as a junction), a directory, or a file."""
+    if stat.S_ISLNK(entry.st_mode) or getattr(entry, "st_file_attributes", 0) & getattr(
+        stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0
+    ):
+        return EntryKind.LINK
+    return EntryKind.DIR if stat.S_ISDIR(entry.st_mode) else EntryKind.FILE
+
+
 def _depth(path: str) -> int:
     return path.count("/")
 
@@ -129,7 +138,6 @@ class WorkspaceSnapshot:
                 dirnames[:] = []
                 continue
             manifest.entries.update(found.entries)
-            manifest.build_outputs.extend(found.build_outputs)
             manifest.dependency_dirs.extend(found.dependency_dirs)
             manifest.unreadable_dirs |= found.unreadable_dirs
         return manifest
@@ -146,7 +154,6 @@ class WorkspaceSnapshot:
             if name in self._build_output_dirs and not (base / name).is_symlink()
         ]
         ignored = self._git_ignored(candidates) if candidates else set()
-        found.build_outputs.extend(sorted(ignored))
         descend = []
         for name in dirnames:
             full = base / name
@@ -297,11 +304,7 @@ class WorkspaceSnapshot:
             entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
         except FileNotFoundError:
             return None
-        if stat.S_ISLNK(entry.st_mode) or getattr(entry, "st_file_attributes", 0) & getattr(
-            stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0
-        ):
-            return EntryKind.LINK
-        return EntryKind.DIR if stat.S_ISDIR(entry.st_mode) else EntryKind.FILE
+        return _kind(entry)
 
     def set_mode(self, path: str, mode: int) -> str | None:
         """Change and verify the same directory without following a substituted link."""
@@ -316,7 +319,7 @@ class WorkspaceSnapshot:
         """Set the mode of a real directory beneath the caller's anchored parent."""
         try:
             original = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-            if not stat.S_ISDIR(original.st_mode) or WorkspaceSnapshot._type(name, parent_fd) != EntryKind.DIR:
+            if _kind(original) != EntryKind.DIR:
                 return "it is no longer a directory"
             if parent_fd is None:
                 with anchored_directory(full):

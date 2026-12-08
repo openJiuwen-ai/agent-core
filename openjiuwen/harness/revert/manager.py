@@ -203,7 +203,7 @@ class RevertManager:
             package lists are kept instead.
         build_output_dirs: Directory names left out of the scans when git ignores them.
         file_size_cap: Largest file stored when the file system cannot clone;
-            ``None`` for no cap. ``.git`` is never capped.
+            ``None`` for no cap. The workspace's top-level ``.git`` is never capped.
         use_clones: Try file clones before copying.
         declarations: Side-effect declarations of the host's tools, by tool name.
         outward_commands: Programs whose shell calls cannot be reverted.
@@ -262,7 +262,6 @@ class RevertManager:
         self._rail = RevertRail(self)
         self._confirm_rail = RevertConfirmRail(self)
         self._workspace: WorkspaceSnapshot | None = None
-        self._outside_objects: ObjectStore | None = None
         self._workspace_key = "unbound"
         self._workspace_lock: WorkspaceLock | None = None
         self._baseline: Manifest | None = None
@@ -358,7 +357,7 @@ class RevertManager:
                 self._workspace_lock.release()
             self._workspace_key = key
             self._workspace_config = self._snapshot_owner = None
-            self._workspace, self._outside_objects, self._workspace_lock = None, None, None
+            self._workspace, self._workspace_lock = None, None
             logger.warning("revert: the workspace is in a sandbox; its files cannot be reverted")
             return
         key = key[:16]
@@ -370,7 +369,7 @@ class RevertManager:
             self._workspace_lock = WorkspaceLock(lock_path)
         self._workspace_config = (root, kept_dirs)
         self._snapshot_owner = None
-        self._workspace = self._outside_objects = None
+        self._workspace = None
         if self._storage_owner:
             self._select_snapshot(self._storage_owner)
 
@@ -383,7 +382,6 @@ class RevertManager:
         directory = self._storage_dir / "objects" / owner_key(owner)
         self._private_storage()
         objects = ObjectStore(directory, size_cap=self._file_size_cap, use_clones=self._use_clones)
-        self._outside_objects = ObjectStore(directory, size_cap=None, use_clones=self._use_clones)
         self._workspace = WorkspaceSnapshot(root, objects, dependency_dirs=self._dependency_dirs,
                                             build_output_dirs=self._build_output_dirs, kept_dirs=kept_dirs)
         self._baseline, self._baseline_task, self._envs = None, None, {}
@@ -475,7 +473,7 @@ class RevertManager:
                     raise
             await self._revert_store().delete_session(session_id)
             if self._snapshot_owner == session_id:
-                self._workspace = self._outside_objects = self._baseline = self._baseline_task = None
+                self._workspace = self._baseline = self._baseline_task = None
                 self._snapshot_owner = None
                 self._envs.clear()
             if self._storage_owner and self._workspace_lock is not None:
@@ -929,7 +927,7 @@ class RevertManager:
                 )
             elif action.kind == ActionKind.EXTERNAL:
                 backup = next(b for b in record.external_backups if b.path == action.target)
-                action.outcome, action.message = await asyncio.to_thread(put_back, backup, self._outside_objects)
+                action.outcome, action.message = await asyncio.to_thread(put_back, backup, self._workspace.objects)
             await self._checkpoint(record, action)
 
     async def _checkpoint(self, record: OperationRecord, action: RevertAction) -> None:
@@ -1035,6 +1033,7 @@ class RevertManager:
         from agent_shield.tool_permission import PermissionLevel, get_permission_manager
         from openjiuwen.harness.rails.security.tool_security_rail import PermissionInterruptRail
 
+        # The shell tools check injection themselves only in strict mode; a command run unattended always is.
         if tool_name == SHELL_TOOL:
             from openjiuwen.harness.tools.shell.bash._security import check_injection
         else:
@@ -1337,11 +1336,10 @@ class RevertManager:
             if call.declaration.category == EffectCategory.REVERSIBLE:
                 self._keep_revert(record, call.declaration, args, result, failed)
             data = result_data(result)
-            if (not failed and record.tool_name in SHELL_TOOLS and isinstance(data, dict)
-                    and data.get("status") == "started" and isinstance(data.get("pid"), int)):
-                receipt = getattr(result, "ownership_receipt", None)
-                if (self._workspace_config is not None and isinstance(receipt, str)
-                        and isinstance(result, BackgroundShellOutput) and SHELL_PROCESS_REGISTRY.receipt_available(receipt)):
+            if not failed and record.tool_name in SHELL_TOOLS and isinstance(data, dict) and data.get("status") == "started":
+                # Only the local shell's own output carries a handle that can stop the process.
+                receipt = result.ownership_receipt if isinstance(result, BackgroundShellOutput) else None
+                if self._workspace_config is not None and SHELL_PROCESS_REGISTRY.receipt_available(receipt):
                     record.pid, record.ownership_receipt = data["pid"], receipt
                     record.changes.append(Change(kind=ChangeKind.PROCESS, key=str(record.pid), after="running"))
                 else:
@@ -1491,10 +1489,11 @@ class RevertManager:
         return [target] if any(p != root and root not in p.parents for p in resolved) else []
 
     async def _back_up(self, declared: list[str], cwd: Path) -> list[PathBackup]:
-        if self._workspace is None or self._outside_objects is None:
+        if self._workspace is None:
             return [PathBackup(path=path, error=IN_SANDBOX) for path in declared]
+        # Outside copies share the workspace's store; they are stored whatever their size.
         return await self._save_files(back_up_paths, declared, cwd, self._workspace.root, self._storage_dir,
-                                      self._outside_objects, self._file_size_cap)
+                                      self._workspace.objects, self._file_size_cap)
 
     def _mcp_card(self, tool_name: str) -> McpToolCard | None:
         """The card an MCP server listed for a model-facing tool name; else ``None``."""
