@@ -24,6 +24,7 @@ from pydantic import (
 )
 
 from openjiuwen.core.common.logging import sys_operation_logger, LogEventType
+from openjiuwen.core.sys_operation.shell_process_registry import terminate_windows_process_tree
 
 # After the direct child has exited, wait at most this long for stdout/stderr EOF.
 # A descendant that inherited the pipes (Start-Process -NoNewWindow) never closes
@@ -125,12 +126,12 @@ class AsyncProcessHandler:
                 sys_operation_logger.warning("Failed to decode output with GB18030 encoding")
                 return data.decode("latin-1", errors="replace")
 
-    def _kill_process_tree(self) -> None:
+    async def _kill_process_tree(self) -> None:
         """Kill the subprocess and all its children using process group.
 
         Requires ``start_new_session=True`` when creating the subprocess
         for full process-tree coverage.  Falls back to ``process.kill()``
-        when the process group is not available (e.g. Windows).
+        when the owned process group or Windows tree helper is unavailable.
         """
         pid = self._process.pid
         if pid is None:
@@ -138,7 +139,7 @@ class AsyncProcessHandler:
         try:
             if os.name != "nt":
                 os.killpg(pid, signal.SIGKILL)
-            else:
+            elif not await asyncio.to_thread(terminate_windows_process_tree, pid):
                 self._process.kill()
         except OSError:
             try:
@@ -165,8 +166,13 @@ class AsyncProcessHandler:
         # communicate()'s internally buffered data is lost when its wait_for is
         # cancelled (timeout or user cancel), so output written before the kill
         # would vanish. Reading into our own buffers keeps it recoverable.
-        stdout_buf = bytearray()
-        stderr_buf = bytearray()
+        from openjiuwen.core.foundation.tool.background_output import current_execution
+        execution = current_execution.get()
+        if execution is not None:
+            execution.has_shell_output = True
+            execution.encoding = self._encoding
+        stdout_buf = execution.stdout if execution is not None else bytearray()
+        stderr_buf = execution.stderr if execution is not None else bytearray()
 
         async def _drain(stream, buf: bytearray) -> None:
             if stream is None:
@@ -175,7 +181,10 @@ class AsyncProcessHandler:
                 chunk = await stream.read(65536)
                 if not chunk:
                     break
-                buf.extend(chunk)
+                if execution is None:
+                    buf.extend(chunk)
+                else:
+                    execution.append("stdout" if buf is stdout_buf else "stderr", chunk)
 
         readers = [
             asyncio.create_task(_drain(self._process.stdout, stdout_buf)),
@@ -194,6 +203,10 @@ class AsyncProcessHandler:
                         reader.cancel()
 
         try:
+            if execution is not None and execution.started is not None:
+                execution.started.set()
+                if execution.ownership_decided is not None:
+                    await execution.ownership_decided.wait()
             await asyncio.wait_for(self._process.wait(), timeout=self._overall_timeout)
         except asyncio.CancelledError:
             # WARNING: Do NOT swallow CancelledError here.
@@ -205,16 +218,21 @@ class AsyncProcessHandler:
                 event_type=LogEventType.SYS_OP_ERROR,
                 metadata={"pid": self._process.pid},
             )
-            self._kill_process_tree()
+            await self._kill_process_tree()
             await _finish_readers(5)
+            if execution is not None:
+                await self._process.wait()
+                execution.exit_code = self._process.returncode
             raise
         except asyncio.TimeoutError as ori_ex:
+            if execution is not None:
+                execution.timed_out = True
             sys_operation_logger.error("Get process result time out",
                                        event_type=LogEventType.SYS_OP_ERROR,
                                        error_message=f"Process timed out after {self._overall_timeout} seconds",
                                        exception=ori_ex,
                                        metadata={"timeout": self._overall_timeout})
-            self._kill_process_tree()
+            await self._kill_process_tree()
             # Killing closes the pipes; collect whatever was written before the kill.
             await _finish_readers(30)
             return InvokeData(
@@ -293,7 +311,7 @@ class AsyncProcessHandler:
                 event_type=LogEventType.SYS_OP_ERROR,
                 metadata={"pid": self._process.pid},
             )
-            self._kill_process_tree()
+            await self._kill_process_tree()
             for task in tasks:
                 if not task.done():
                     task.cancel()
@@ -303,7 +321,7 @@ class AsyncProcessHandler:
             )
             return
         except asyncio.TimeoutError:
-            self._kill_process_tree()
+            await self._kill_process_tree()
             await self._process.wait()
             yield StreamEvent(
                 type=StreamEventType.ERROR,

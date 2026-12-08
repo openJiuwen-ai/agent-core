@@ -62,6 +62,7 @@ from openjiuwen.core.foundation.llm import (
 from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ModelRequestConfig
 from openjiuwen.core.foundation.prompt import PromptTemplate
 from openjiuwen.core.foundation.tool import ToolInfo
+from openjiuwen.core.foundation.tool.tool_runtime import BackgroundReceipt
 from openjiuwen.core.session import with_session
 from openjiuwen.core.session.agent import Session, create_agent_session
 from openjiuwen.core.session.checkpointer.step_storage import StepResume
@@ -2540,20 +2541,68 @@ class ReActAgent(BaseAgent):
             "system_messages": ctx.extra.get("_active_system_messages") or [],
             "tools": ctx.extra.get("_active_tools") or [],
         }
-        for tool_result, tool_message in results:
-            if tool_message is not None:
+        runtime = self.ability_manager.runtime_for_session(session)
+        receipts = []
+        eligible = False
+        try:
+            for tool_result, tool_message in results:
+                if tool_message is None:
+                    continue
+                is_receipt = runtime is not None and isinstance(tool_result, BackgroundReceipt)
+                if is_receipt:
+                    runtime.begin_receipt_write(tool_result.data["background_task_id"], context)
                 await context.add_messages(tool_message, **add_kwargs)
-
-        if skip_list:
-            await self._commit_sanitized_tool_messages(ctx, skip_list, context)
-
-        multimodal_message = self._build_multimodal_tool_results_message(
-            tool_result for tool_result, _ in results
-        )
-        if multimodal_message is not None:
-            await context.add_messages(multimodal_message, **add_kwargs)
+                if is_receipt:
+                    receipts.append(tool_result.data["background_task_id"])
+                elif (runtime is not None and tool_result is not None and isinstance(tool_message.content, str)
+                      and not tool_message.metadata.get("tool_skipped")
+                      and not tool_message.metadata.get("background_pending")):
+                    eligible = True
+            if skip_list:
+                await self._commit_sanitized_tool_messages(ctx, skip_list, context)
+            multimodal_message = self._build_multimodal_tool_results_message(
+                tool_result for tool_result, _ in results
+            )
+            if multimodal_message is not None:
+                await context.add_messages(multimodal_message, **add_kwargs)
+            if runtime is not None and eligible and all(msg is not None for _, msg in results):
+                await self._deliver_background(ctx, context, runtime, runtime.claim(runtime.steering),
+                                               runtime.steering, **add_kwargs)
+        finally:
+            if runtime is not None:
+                # A context processor may raise after appending the receipt. Reconcile
+                # only this batch; an uncommitted handoff is cancelled by end_turn.
+                for tool_result, _ in results:
+                    if isinstance(tool_result, BackgroundReceipt):
+                        task_id = tool_result.data["background_task_id"]
+                        if task_id in receipts:
+                            runtime.mark_receipt_written(task_id)
+                        else:
+                            await runtime.reconcile_receipt(task_id)
 
         return results
+
+    @staticmethod
+    async def _deliver_background(ctx, context, runtime, notices, queue, **kwargs):
+        request_id = runtime.turn_id
+        try:
+            message = await runtime.deliver(notices, queue, context, **kwargs)
+        except Exception:
+            if queue is not runtime.steering:
+                raise
+            logger.exception("Background notification context write failed during a foreground step")
+            return
+        if (message is not None and ctx.extra.get("_streaming") and runtime.turn_id == request_id
+                and runtime.owns_current_execution()):
+            try:
+                await ctx.session.write_stream(OutputSchema(
+                    type="background_tool_notification", index=0,
+                    payload={**message.metadata, "content": message.content, "request_id": request_id},
+                ))
+            except AbortError:
+                raise
+            except Exception:  # noqa: BLE001 - display is best effort once model context is committed
+                logger.exception("Failed to emit committed background notification on the output stream")
 
     async def _commit_sanitized_tool_messages(
             self,
@@ -3145,7 +3194,16 @@ class ReActAgent(BaseAgent):
                     )
 
                 start_iteration = 0
-                if interruption_state is not None:
+                background = self.ability_manager.runtime_for_session(session)
+                if background is not None and background.system_claim:
+                    if interruption_state is not None:
+                        raise RuntimeError("Cannot deliver a background notification into a pending interaction.")
+                    await self._deliver_background(
+                        ctx, context, background, background.system_claim, background.follow_up,
+                        system_messages=ctx.extra["_active_system_messages"], tools=ctx.extra["_active_tools"],
+                    )
+                    background.system_claim = ()
+                elif interruption_state is not None:
                     is_tool_interruption = isinstance(interruption_state, ToolInterruptionState)
 
                     # Protocol-level resume signal (P2): emit an explicit marker

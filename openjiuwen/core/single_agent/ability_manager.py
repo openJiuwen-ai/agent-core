@@ -24,6 +24,7 @@ from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm import ToolMessage, ToolCall
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.foundation.tool.execution_context import invoke_with_context
+from openjiuwen.core.foundation.tool.tool_runtime import BackgroundReceipt, ToolRegistry, ToolRuntime
 from openjiuwen.core.foundation.tool import Tool
 from openjiuwen.core.foundation.tool import ToolCard
 from openjiuwen.core.foundation.tool import McpServerConfig
@@ -248,6 +249,8 @@ class AbilityManager:
 
     def __init__(self, owner_id: Optional[str] = None):
         self._tools: Dict[str, ToolCard] = {}
+        self.tool_registry = ToolRegistry(lambda name: self._tools.get(name))
+        self.tool_runtime: ToolRuntime | None = None
         self._workflows: Dict[str, WorkflowCard] = {}
         self._agents: Dict[str, AgentCard] = {}
         self._mcp_servers: Dict[str, McpServerConfig] = {}
@@ -263,6 +266,16 @@ class AbilityManager:
         # Owner agent id used to qualify stateful tool ids on registration so
         # each agent owns an exclusive resource-manager entry.
         self._owner_id: Optional[str] = owner_id
+
+    def attach_tool_runtime(self, runtime: ToolRuntime | None) -> None:
+        self.tool_runtime = runtime
+
+    def runtime_for_session(self, session) -> ToolRuntime | None:
+        runtime = self.tool_runtime
+        if (runtime is not None and runtime.turn_id is not None
+                and runtime.session_id == self._session_label(session) and runtime.owns_current_execution()):
+            return runtime
+        return None
 
     def set_owner_id(self, owner_id: Optional[str]) -> None:
         """Set the owner agent id used to qualify stateful tool ids."""
@@ -1709,6 +1722,8 @@ class AbilityManager:
                         content=_clip_tool_message_text(error_msg),
                         tool_call_id=tool_calls[i].id
                     )
+                if self.tool_runtime is not None:
+                    tool_message.metadata["tool_skipped"] = True
 
                 final_results.append((tool_result, tool_message))
                 continue
@@ -1983,7 +1998,10 @@ class AbilityManager:
             # empty turn and the UI as a blank tool result, which is
             # indistinguishable from a real no-output run and invites the model
             # to retry the same call. Always leave a readable reason behind.
-            return AbilityManager._answer_skipped_tool_call(ctx, tool_call)
+            result, message = AbilityManager._answer_skipped_tool_call(ctx, tool_call)
+            if self.tool_runtime is not None:
+                message.metadata["tool_skipped"] = True
+            return result, message
 
         if isinstance(ctx.inputs, ToolCallInputs):
             if ctx.inputs.tool_name:
@@ -2103,13 +2121,24 @@ class AbilityManager:
                 invoke_kwargs = self._build_tool_invoke_kwargs(
                     tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit
                 )
-                with anyio.fail_after(
-                    self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
-                ):
-                    result = await invoke_with_context(
-                        tool, tool_args, session=session,
-                        tool_call_id=tool_call.id, tool_name=tool_name, **invoke_kwargs,
-                    )
+                async def invoke(arguments):
+                    return await invoke_with_context(tool, arguments, session=session, tool_call_id=tool_call.id,
+                                                     tool_name=tool_name, **invoke_kwargs)
+
+                runtime = self.runtime_for_session(session)
+                policy = self.tool_registry.get_policy(tool_name) if runtime is not None else None
+                if policy is not None and (policy.auto_background_after_ms is not None
+                                           or tool_args.get("run_in_background") or tool_args.get("background")):
+                    explicit_timeout = self._timeout_seconds_from_args(tool_args)
+                    resolve_timeout = getattr(tool, "get_call_timeout", None)
+                    tool_timeout = resolve_timeout(tool_args) if callable(resolve_timeout) else explicit_timeout
+                    hard_timeout = min(call_timeout, tool_timeout or call_timeout, MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT)
+                    result = await runtime.execute(tool, tool_args, tool_call_id=tool_call.id, invoke=invoke,
+                                                   hard_timeout=hard_timeout, explicit_timeout=explicit_timeout)
+                else:
+                    with anyio.fail_after(self._resolve_outer_timeout(
+                            tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)):
+                        result = await invoke(tool_args)
             except TimeoutError as e:
                 error_msg = self._describe_timeout_layer(tool_name, call_timeout, tool_args)
                 logger.warning(error_msg)
@@ -2262,6 +2291,9 @@ class AbilityManager:
             content=content,
             tool_call_id=tool_call.id
         )
+        if isinstance(result, BackgroundReceipt):
+            tool_message.metadata.update(background_task_id=result.data["background_task_id"],
+                                         background_pending=True, output_file=result.data["output_file"])
 
         return result, tool_message
 

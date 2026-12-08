@@ -16,7 +16,8 @@ from typing import (
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import sys_operation_logger
-from openjiuwen.core.foundation.tool.base import Tool
+from openjiuwen.core.foundation.tool.base import Tool, ToolBackgroundConfig
+from openjiuwen.core.foundation.tool.background_output import current_execution
 from openjiuwen.core.session import get_current_session
 from openjiuwen.core.sys_operation import OperationMode, SysOperation
 from openjiuwen.harness.prompts.tools import build_tool_card
@@ -28,10 +29,8 @@ from openjiuwen.harness.tools.filesystem import (
 )
 from openjiuwen.harness.tools.shell.bash._output import (
     CommandOutput,
-    persist_large_output,
     render_partial_on_failure,
     render_tool_content,
-    truncate_output,
 )
 from openjiuwen.harness.tools.shell.bash._permission import (
     PermissionConfig,
@@ -103,6 +102,8 @@ class BashTool(Tool):
         smart output truncation, and injection detection.
     """
 
+    requires_shell_start = True
+
     def __init__(
             self,
             operation: SysOperation,
@@ -115,6 +116,8 @@ class BashTool(Tool):
     ) -> None:
         super().__init__(build_tool_card("bash", "BashTool", language, agent_id=agent_id))
         self._operation = operation
+        self.card.background = ToolBackgroundConfig(allow_background=self.supports_background_execution(),
+                                                   excerpt_mode="tail")
         self._language = language
         # Tool-local guard for call-site policy (team worktree deny patterns etc.).
         # Agent-level adjudication still lives in PermissionInterruptRail.
@@ -125,6 +128,12 @@ class BashTool(Tool):
         )
 
     # ── input parsing ─────────────────────────────────────────
+
+    def get_call_timeout(self, inputs: dict) -> int:
+        return self._resolve_timeout(inputs.get("timeout", 300))
+
+    def supports_background_execution(self) -> bool:
+        return self._operation.mode == OperationMode.LOCAL
 
     @staticmethod
     def _resolve_timeout(raw_value: Any, default: int = 300) -> int:
@@ -248,47 +257,8 @@ class BashTool(Tool):
         if p.description:
             sys_operation_logger.debug("BashTool: %s — %s", p.description, p.command)
 
-        # ── background execution ──────────────────────────────
         if p.run_in_background:
-            res = await self._operation.shell().execute_cmd_background(
-                p.command,
-                cwd=resolved_cwd,
-                environment=p.environment,
-                shell_type=p.shell_type,
-            )
-            data = res.data
-            # Keep a fallback for non-local/older shell operations that may not populate data.status.
-            if data and data.status:
-                status = data.status
-            elif res.code == StatusCode.SUCCESS.code:
-                status = "started"
-            else:
-                status = "exited"
-            if res.code != StatusCode.SUCCESS.code:
-                stdout = (data.stdout or "") if data else ""
-                stderr = (data.stderr or "") if data else ""
-                persisted_path: str | None = None
-                persisted_size: int | None = None
-                if len(stdout) + len(stderr) > p.max_output_chars:
-                    persisted_path, persisted_size = persist_large_output(stdout, stderr)
-                payload = {
-                    "pid": data.pid if data else None,
-                    "status": status,
-                    "exit_code": data.exit_code if data else None,
-                    "stdout": truncate_output(stdout, p.max_output_chars),
-                    "stderr": truncate_output(stderr, p.max_output_chars),
-                    "persisted_output_path": persisted_path,
-                    "persisted_output_size": persisted_size,
-                }
-                err_text = payload["stderr"] or res.message
-                return ToolOutput(success=False, data=payload, error=err_text)
-            return ToolOutput(
-                success=True,
-                data={
-                    "pid": data.pid if data else None,
-                    "status": status,
-                },
-            )
+            return ToolOutput(success=False, error="Background execution requires a managed session.")
 
         # ── pre-execution: record explicit rm targets ─────────
         _session = get_current_session()
@@ -307,6 +277,9 @@ class BashTool(Tool):
             environment=p.environment,
             shell_type=p.shell_type,
         )
+        execution = current_execution.get()
+        if execution is not None and res.data is not None:
+            execution.exit_code = res.data.exit_code
         if res.code != StatusCode.SUCCESS.code:
             # A post-launch failure (e.g. timeout) still carries output collected
             # before the kill in res.data; surface it instead of dropping it.
@@ -364,6 +337,10 @@ class BashTool(Tool):
         from openjiuwen.core.sys_operation.cwd import get_cwd
 
         p = self._parse_inputs(inputs)
+
+        if p.run_in_background:
+            yield ToolOutput(success=False, error="Background execution requires a managed session.")
+            return
 
         if not p.command:
             yield ToolOutput(success=False, error="command cannot be empty")

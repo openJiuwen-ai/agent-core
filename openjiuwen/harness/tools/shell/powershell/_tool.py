@@ -15,9 +15,10 @@ from typing import (
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import sys_operation_logger
-from openjiuwen.core.foundation.tool.base import Tool
+from openjiuwen.core.foundation.tool.base import Tool, ToolBackgroundConfig
+from openjiuwen.core.foundation.tool.background_output import current_execution
 from openjiuwen.core.session import get_current_session
-from openjiuwen.core.sys_operation import SysOperation
+from openjiuwen.core.sys_operation import OperationMode, SysOperation
 from openjiuwen.harness.prompts.tools import build_tool_card
 from openjiuwen.harness.tools.base_tool import ToolOutput
 from openjiuwen.harness.tools.filesystem import (
@@ -53,6 +54,8 @@ class _PowerShellInputs:
 class PowerShellTool(Tool):
     """PowerShell command executor with truncation, permissions, and security checks."""
 
+    requires_shell_start = True
+
     def __init__(
             self,
             operation: SysOperation,
@@ -65,6 +68,8 @@ class PowerShellTool(Tool):
     ) -> None:
         super().__init__(build_tool_card("powershell", "PowerShellTool", language, agent_id=agent_id))
         self._operation = operation
+        self.card.background = ToolBackgroundConfig(allow_background=self.supports_background_execution(),
+                                                   excerpt_mode="tail")
         # Tool-local guard for call-site policy (team worktree deny patterns etc.).
         # Agent-level adjudication still lives in PermissionInterruptRail.
         self._permission = PermissionConfig(
@@ -73,6 +78,12 @@ class PowerShellTool(Tool):
             allow_patterns=PermissionConfig.compile_patterns(allow_patterns),
         )
         self._agent_id = agent_id or "default"
+
+    def get_call_timeout(self, inputs: dict) -> int:
+        return self._resolve_timeout(inputs.get("timeout", 300))
+
+    def supports_background_execution(self) -> bool:
+        return self._operation.mode == OperationMode.LOCAL
 
     @staticmethod
     def _resolve_timeout(raw_value: Any, default: int = 300) -> int:
@@ -148,14 +159,7 @@ class PowerShellTool(Tool):
             sys_operation_logger.debug("PowerShellTool: %s - %s", p.description, p.command)
 
         if p.background:
-            res = await self._operation.shell().execute_cmd_background(
-                p.command,
-                cwd=resolved_cwd,
-                shell_type="powershell",
-            )
-            if res.code != StatusCode.SUCCESS.code:
-                return ToolOutput(success=False, error=res.message)
-            return ToolOutput(success=True, data={"pid": res.data.pid, "status": "started"})
+            return ToolOutput(success=False, error="Background execution requires a managed session.")
 
         # ── pre-execution: record explicit Remove-Item targets ────
         _session = get_current_session()
@@ -172,6 +176,9 @@ class PowerShellTool(Tool):
             timeout=p.timeout,
             shell_type="powershell",
         )
+        execution = current_execution.get()
+        if execution is not None and res.data is not None:
+            execution.exit_code = res.data.exit_code
         if res.code != StatusCode.SUCCESS.code:
             # A post-launch failure (e.g. timeout) still carries output collected
             # before the kill in res.data; surface it instead of dropping it.
@@ -219,6 +226,10 @@ class PowerShellTool(Tool):
         from openjiuwen.core.sys_operation.cwd import get_cwd
 
         p = self._parse_inputs(inputs)
+
+        if p.background:
+            yield ToolOutput(success=False, error="Background execution requires a managed session.")
+            return
 
         if not p.command:
             yield ToolOutput(success=False, error="command cannot be empty")

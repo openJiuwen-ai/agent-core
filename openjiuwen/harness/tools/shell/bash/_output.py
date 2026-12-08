@@ -169,6 +169,14 @@ def render_tool_content(
     Returns:
         The ``(content, is_error)`` pair for the Anthropic tool_result shape.
     """
+    from openjiuwen.core.foundation.tool.background_output import current_execution
+    execution = current_execution.get()
+    if execution is not None and execution.detached:
+        # ToolRuntime writes the bounded raw output under the session workspace.
+        content = execution.shell_text(tail=True)
+        if is_error:
+            content = f"Exit code {output.exit_code}\n{content}"
+        return content, is_error
     if is_error:
         # Error path: stderr leads so the failure detail comes first. Oversized
         # error output must be bounded exactly like the success path: a failing

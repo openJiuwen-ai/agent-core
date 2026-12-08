@@ -222,8 +222,9 @@ POWERSHELL_PARAMS: Dict[str, Dict[str, str]] = {
         ),
     },
     "background": {
-        "cn": "是否后台运行，默认 false；设为 true 时立即返回 PID",
-        "en": "Run in background (default false); returns PID immediately when true",
+        "cn": "会话启用后台执行时，true 返回任务 ID 并在完成时通知。false 仍受前台等待阈值约束。",
+        "en": "In a background-enabled session, true returns a task ID and completion notice. "
+              "False still observes the configured foreground wait limit.",
     },
     "max_output_chars": {
         "cn": "最大输出字符数，默认 20000：超出部分会被截断并写入临时文件（结果中会给出文件路径，可按需读取），防止超大输出撑爆上下文；显式传 0 表示不限制（谨慎使用）",

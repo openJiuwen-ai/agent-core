@@ -235,16 +235,12 @@ async def test_default_workdir_prefers_current_cwd_over_workspace(sys_op, tmp_wo
 
 
 @pytest.mark.asyncio
-async def test_background_fast_fail_detected(sys_op):
+async def test_unmanaged_background_returns_no_pid(sys_op):
     bash_tool = BashTool(sys_op)
-    # exit 1 terminates immediately with non-zero, should be caught within grace period
     res = await bash_tool.invoke({"command": "exit 1", "run_in_background": True})
     assert res.success is False
-    assert res.error is not None
-    assert res.data is not None
-    assert res.data["status"] == "exited"
-    assert res.data["exit_code"] == 1
-    assert isinstance(res.data["pid"], int)
+    assert "managed session" in res.error
+    assert res.data is None
 
 
 # ────────────────────────────────────────────────────────────

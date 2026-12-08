@@ -127,6 +127,16 @@ Request the agent to abort the current task loop gracefully.
 
 - **session** (Session): The current session.
 
+### Background tools in an interaction session
+
+Before `start(session=...)`, register a host with `set_background_turn_wakeup_callback(callback)`. The callback receives the session ID. When pending user input and approval allow it, attach the sole output reader with `attach_output()`. Callbacks may be synchronous or asynchronous. Use `set_background_task_state_callback(callback)` for running and terminal snapshots. Use `set_background_output_dir_resolver(resolver)` to supply a workspace private to this session. If no directory is available or writing fails, the notification carries a bounded excerpt.
+
+Configure `allow_background` and optional `auto_background_after_ms` on the tool card's `background` policy. LOCAL Bash accepts `run_in_background=true` and PowerShell accepts `background=true` for immediate handoff. False or omission still observes the configured foreground window. Explicit background requests without a managed runtime return a recoverable error. The receipt keeps the original tool call ID and carries a `background_task_id` and an optional `output_file`. Completion arrives as a framework-originated `UserMessage` at a legal tool-result boundary or in an independent system turn.
+
+Call `list_background_tasks()` for running tasks and `await cancel_background_task(task_id)` to cancel one task. Cancellation returns `cancelled`, `already_terminal`, or `not_found`. Jobs with committed receipts survive `cancel_round`. Stopping the interaction terminates its remaining jobs. Tasks are process-local.
+
+---
+
 ### method add_rail
 
 ```python

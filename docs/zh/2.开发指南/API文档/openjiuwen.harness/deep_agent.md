@@ -155,6 +155,16 @@ async def abort(
 
 ---
 
+### 长会话中的后台工具
+
+宿主在 `start(session=...)` 前注册 `set_background_turn_wakeup_callback(callback)`。回调收到会话 ID，宿主在用户输入和待答交互处理完毕后用 `attach_output()` 接流。回调可为同步或异步函数。使用 `set_background_task_state_callback(callback)` 接收进入运行和终态时的快照，使用 `set_background_output_dir_resolver(resolver)` 提供该会话可读的专属工作区。缺少目录或写盘失败时，完成通知仍携带受限摘录。
+
+在工具卡的 `background` 上设置 `allow_background` 和可选的 `auto_background_after_ms`。LOCAL Bash 的 `run_in_background=true` 和 PowerShell 的 `background=true` 请求立即交接。省略或传 false 仍服从已配置的前台窗口。未挂载运行时时，显式后台请求返回可恢复错误。启动回执关联原工具调用，包含 `background_task_id` 和可用的 `output_file`。完成结果通过框架来源的 `UserMessage` 投递，空闲时另开系统轮。
+
+宿主调用 `list_background_tasks()` 获取运行中任务，或 `await cancel_background_task(task_id)` 单独取消，返回 `cancelled`、`already_terminal` 或 `not_found`。聊天 `cancel_round` 后已提交回执的后台任务仍可继续，`stop()` 清理该会话的存活执行。进程重启不恢复这些任务。
+
+---
+
 ### add_rail
 
 ```python

@@ -69,16 +69,21 @@ class ShellProcessRegistry:
             self._processes.setdefault(sid, set()).add(proc)
 
     def unregister(self, session_id: str, proc: ProcessHandle) -> None:
+        self.detach(session_id, proc)
+
+    def detach(self, session_id: str, proc: ProcessHandle) -> bool:
+        """Claim process ownership unless a concurrent foreground abort already took it."""
         sid = (session_id or "").strip()
         if not sid:
-            return
+            return False
         with self._lock:
             bucket = self._processes.get(sid)
-            if bucket is None:
-                return
-            bucket.discard(proc)
+            if not bucket or proc not in bucket:
+                return False
+            bucket.remove(proc)
             if not bucket:
                 self._processes.pop(sid, None)
+            return True
 
     def kill_session(self, session_id: str) -> int:
         sid = (session_id or "").strip()
@@ -104,15 +109,12 @@ class ShellProcessRegistry:
                 key for key in list(self._processes)
                 if key == sid or key.startswith(prefix)
             ]
-            for key in matching_keys:
-                self._cancelled_sessions.add(key)
+            self._cancelled_sessions.update(matching_keys)
+            procs = [proc for key in matching_keys for proc in self._processes.pop(key)]
         killed = 0
-        for key in matching_keys:
-            with self._lock:
-                procs = list(self._processes.pop(key, set()))
-            for proc in procs:
-                if terminate_shell_process(proc):
-                    killed += 1
+        for proc in procs:
+            if terminate_shell_process(proc):
+                killed += 1
         return killed
 
     def consume_cancelled(self, session_id: str) -> bool:
@@ -151,6 +153,18 @@ def consume_shell_session_cancelled(session_id: str) -> bool:
     return SHELL_PROCESS_REGISTRY.consume_cancelled(session_id)
 
 
+def terminate_windows_process_tree(pid: int) -> bool:
+    """Terminate a local Windows shell and its children while it still owns its PID."""
+    program = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
+    try:
+        result = subprocess.run([program, "/PID", str(pid), "/T", "/F"], check=False, timeout=5,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def terminate_shell_process(proc: ProcessHandle) -> bool:
     if isinstance(proc, asyncio.subprocess.Process):
         if proc.returncode is not None:
@@ -161,7 +175,7 @@ def terminate_shell_process(proc: ProcessHandle) -> bool:
         try:
             if os.name != "nt":
                 os.killpg(pid, signal.SIGKILL)
-            else:
+            elif not terminate_windows_process_tree(pid):
                 proc.kill()
         except OSError:
             try:
