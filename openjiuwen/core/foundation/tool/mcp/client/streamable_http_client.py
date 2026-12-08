@@ -9,7 +9,7 @@ import httpx
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.tool import McpServerConfig, McpToolCard
 from openjiuwen.core.foundation.tool.auth.auth import ToolAuthConfig, ToolAuthResult
-from openjiuwen.core.foundation.tool.mcp.base import NO_TIMEOUT, extract_mcp_tool_result_content
+from openjiuwen.core.foundation.tool.mcp.base import NO_TIMEOUT, extract_mcp_tool_result_content, mcp_tool_annotations
 from openjiuwen.core.foundation.tool.mcp.client.mcp_client import McpClient
 from openjiuwen.core.foundation.tool.mcp.client.reconnect import (
     mark_reconnect_applied,
@@ -515,6 +515,7 @@ class StreamableHttpClient(McpClient):
                     server_name=self._name,
                     description=getattr(tool, "description", ""),
                     input_params=getattr(tool, "inputSchema", {}),
+                    annotations=mcp_tool_annotations(tool),
                 )
                 for tool in tools_response.tools
             ]
