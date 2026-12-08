@@ -3759,6 +3759,9 @@ class BrowserRuntimeRail(AgentRail):
         current right after the capture, asked once. When that lookup fails,
         nothing is recorded: the last page seen before may not be the one shown.
         """
+        session = getattr(ctx, "session", None)
+        if self._open_phase_state(session) is None:
+            return
         inputs = getattr(ctx, "inputs", None)
         if not self._is_browser_capture_tool(getattr(inputs, "tool_name", "")):
             return
@@ -3772,11 +3775,9 @@ class BrowserRuntimeRail(AgentRail):
         page = await self._current_tab_page()
         if not page.get("url"):
             return
-        session = getattr(ctx, "session", None)
-        state = session.get_state(_BROWSER_PHASE_STATE_KEY) if session is not None else None
-        if not isinstance(state, dict):
-            return
-        if str(state.get("status") or "").strip().lower() in _BROWSER_TERMINAL_STATUSES:
+        # Read the state again: a parallel tool call may have saved it during the lookup.
+        state = self._open_phase_state(session)
+        if state is None:
             return
         variant, source = self._evidence_variant_and_url(state, {"page_state": page}, {})
         image_data = "".join(str(item["data_url"]) for item in images)
@@ -3798,6 +3799,16 @@ class BrowserRuntimeRail(AgentRail):
         stored.append(record)
         stored[:] = bounded_source_records(stored, 20)
         save_phase(session, state)
+
+    @staticmethod
+    def _open_phase_state(session: Any) -> Optional[Dict[str, Any]]:
+        """The browser phase state while its task is still open; None otherwise."""
+        state = session.get_state(_BROWSER_PHASE_STATE_KEY) if session is not None else None
+        if not isinstance(state, dict):
+            return None
+        if str(state.get("status") or "").strip().lower() in _BROWSER_TERMINAL_STATUSES:
+            return None
+        return state
 
     async def _current_tab_page(self) -> Dict[str, str]:
         """The tab Playwright reports as current, from one ``browser_tabs`` list call; empty when unknown."""
