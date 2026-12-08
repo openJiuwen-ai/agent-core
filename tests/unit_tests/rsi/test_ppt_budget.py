@@ -1,6 +1,7 @@
 """Accounting invariants across callers, retries and worker processes."""
 
 import asyncio
+import json
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -213,6 +214,27 @@ def test_stage_analysis_separates_preparation_and_worker_usage(tmp_path, monkeyp
     assert stages["modify"]["output_artifact_id"] == "ppt-v2"
     assert report["total_tokens"] == 15
     assert report["unassigned_tokens"] == 0
+
+
+def test_stage_analysis_selects_the_round_using_the_review_offset(tmp_path):
+    from openjiuwen.rsi.artifact_rsi.ppt_opt import budget as accounting
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.analysis import read_analysis
+
+    directory = tmp_path / "budget"
+    budget = accounting.Budget(directory)
+    budget.initialize(None, 3600, analyze=True)
+    budget.start()
+    with accounting.budget_scope(directory):
+        with accounting.analysis_stage("evaluate", iteration=1, artifact_id="ppt-v1"):
+            pass
+    budget.pause()
+    (tmp_path / "task.json").write_text(json.dumps({"review_offset": 2}), encoding="utf-8")
+    selection = tmp_path / "rounds" / "4" / "selection.json"
+    selection.parent.mkdir(parents=True)
+    selection.write_text(json.dumps({"artifact": {"artifact_id": "ppt-v1"}}), encoding="utf-8")
+
+    report = read_analysis(directory)
+    assert report["stages"][0]["selection_status"] == "accepted"
 
 
 def test_existing_ppt_budget_has_no_stage_analysis(tmp_path):

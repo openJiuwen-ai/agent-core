@@ -306,6 +306,27 @@ def test_swarm_resume_finishes_publication_after_process_exit(tmp_path):
     assert index["next_version"] == 1
 
 
+def test_unreconcilable_publication_clears_marker_and_stops(tmp_path):
+    options, seen = callbacks(0)
+    waiting = run(tmp_path, options, recover_interrupted=True)
+    confirm_brief(tmp_path, waiting.brief_revision)
+    task = load_task(tmp_path)
+    task.update(status="GENERATE", inflight="generate", inflight_index_size=0)
+    write_json(tmp_path / "task.json", task)
+    write_json(tmp_path / "pending_publication.json", {
+        "attempt": "b" * 32, "request_id": "flow-generate", "operation": "generate",
+        "plan_id": "", "artifact_id": "ppt-v0", "version": "V0", "file_uri": "artifact://ppt-v0",
+    })
+
+    result = run(tmp_path, options, recover_interrupted=True)
+    assert result.status == "STOPPED"
+    assert "Cannot reconcile PPT publication" in result.stop_reason
+    assert not (tmp_path / "pending_publication.json").exists()
+    # The abandoned marker must not fail every later resume on the same record.
+    assert run(tmp_path, options, recover_interrupted=True).status == "STOPPED"
+    assert seen == ["align"]
+
+
 def test_resume_reuses_an_earlier_review_when_the_current_deck_is_missing(tmp_path):
     options, seen = callbacks(0)
     waiting = run(tmp_path, options, recover_interrupted=True)
@@ -328,6 +349,26 @@ def test_resume_reuses_an_earlier_review_when_the_current_deck_is_missing(tmp_pa
     assert result.status == "COMPLETED"
     assert result.artifact.artifact.artifact_id == "ppt-v0"
     assert seen == ["align"]
+
+
+def test_resume_regenerates_when_the_task_has_no_versions_map(tmp_path):
+    options, seen = callbacks(0)
+    waiting = run(tmp_path, options, recover_interrupted=True)
+    confirm_brief(tmp_path, waiting.brief_revision)
+    task = load_task(tmp_path)
+    task.update(status="RENDER", current_iteration=1, current_artifact=artifact(1).artifact.model_dump())
+    task.pop("versions", None)
+    write_json(tmp_path / "task.json", task)
+    deck = tmp_path / "artifacts" / "ppt-v0.pptx"
+    deck.parent.mkdir()
+    with ZipFile(deck, "w") as archive:
+        archive.writestr("ppt/presentation.xml", "<presentation/>")
+    report = report_from_review({"status": "passed", "issues": []}, "ppt-v0", "existing-review")
+    write_json(tmp_path / "rounds" / "1" / "evaluation_report.json", report.model_dump())
+
+    result = run(tmp_path, options, recover_interrupted=True)
+    assert result.status == "COMPLETED"
+    assert seen == ["align", "generate", "evaluate:ppt-v0"]
 
 
 def test_stop_interrupts_probe_subprocess(tmp_path):

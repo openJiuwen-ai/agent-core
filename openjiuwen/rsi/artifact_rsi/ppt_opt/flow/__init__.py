@@ -185,7 +185,6 @@ async def run_rounds(
         )
         if task["status"] in TERMINAL:
             return _result(task, brief)
-        _finish_publication(root)
         budget = Budget(root / "budget")
         budget.initialize(None, settings.max_runtime_seconds, analyze=task.get("stage_analysis") is True)
         budget.recover(discard_uncheckpointed_time=recover_interrupted)
@@ -194,6 +193,7 @@ async def run_rounds(
         recoverable_error = False
         with budget_scope(budget.directory, stop_event=Event() if recover_interrupted else None):
             try:
+                _finish_publication(root)
                 budget.check()
                 if task["status"] == "INIT":
                     transition(root, task, "BRIEF_ALIGN")
@@ -731,7 +731,7 @@ def _restore_missing_deck(root: Path, task: dict) -> None:
             report = _read_round_report(directory / "evaluation_report.json")
             if report is None:
                 continue
-            candidate = task["versions"].get(report.artifact_id, {}).get("artifact")
+            candidate = (task.get("versions") or {}).get(report.artifact_id, {}).get("artifact")
             if candidate and _readable_deck(root, candidate):
                 previous = {"artifact": candidate, "iteration": iteration}
                 artifact = candidate
@@ -969,7 +969,8 @@ def _passed(report, settings):
 
 
 def _record_review(task, record, report, settings):
-    existing = task["versions"].get(report.artifact_id)
+    versions = task.setdefault("versions", {})
+    existing = versions.get(report.artifact_id)
     scoring_sha256 = report.scoring_identity
     tracking_matches = existing and (
         report.tracking_version is None or existing.get("tracking_version") == report.tracking_version
@@ -1023,17 +1024,17 @@ def _record_review(task, record, report, settings):
         )
         task["low_gain_rounds"] = 0 if gain else task["low_gain_rounds"] + 1
     task["last_review"] = entry
-    task["versions"][report.artifact_id] = entry
+    versions[report.artifact_id] = entry
     best = task.get("best_artifact_id")
     if (
         report.visual_coverage_complete is not None
         and best
-        and not task["versions"][best].get("visual_coverage_complete")
+        and not versions[best].get("visual_coverage_complete")
     ):
         best = None
         task.update(best_artifact_id=None, best_artifact=None)
     same_or_missing_best = best is None or best == report.artifact_id
-    if report.coverage_complete and (same_or_missing_best or _better_review(entry, task["versions"][best])):
+    if report.coverage_complete and (same_or_missing_best or _better_review(entry, versions[best])):
         task.update(best_artifact_id=report.artifact_id, best_artifact=record)
         log_event(
             "artifact.best_updated",
@@ -1510,21 +1511,32 @@ def _finish_publication(root: Path) -> None:
     marker = root / "pending_publication.json"
     if not marker.is_file():
         return
-    record = load_json(root, marker.name)
-    attempt_id = record.pop("attempt")
-    if not re.fullmatch(r"[0-9a-f]{32}", attempt_id):
-        raise ValueError("Invalid PPT publication attempt")
-    index = root / "artifact_index.json"
-    runs = load_json(root, index.name).get("runs", []) if index.is_file() else []
-    if not any(run["artifact_id"] == record["artifact_id"] and run["status"] == "success" for run in runs):
-        output = resolve_artifact(root, record["file_uri"])
-        output.parent.mkdir(parents=True, exist_ok=True)
-        attempt = root / "attempts" / attempt_id
-        for source, target in ((attempt / "source", output.with_suffix("")), (attempt / "deck.pptx", output)):
-            if source.exists() and not target.exists():
-                source.rename(target)
-            elif source.exists() or not target.exists():
-                raise ValueError(f"Cannot reconcile PPT publication: {target.name}")
+    try:
+        record = load_json(root, marker.name)
+        attempt_id = record.pop("attempt", "")
+        index = root / "artifact_index.json"
+        runs = load_json(root, index.name).get("runs", []) if index.is_file() else []
+        published = any(
+            run["artifact_id"] == record["artifact_id"] and run["status"] == "success" for run in runs
+        )
+        if not published:
+            if not re.fullmatch(r"[0-9a-f]{32}", attempt_id):
+                raise ValueError("Invalid PPT publication attempt")
+            output = resolve_artifact(root, record["file_uri"])
+            output.parent.mkdir(parents=True, exist_ok=True)
+            attempt = root / "attempts" / attempt_id
+            for source, target in ((attempt / "source", output.with_suffix("")), (attempt / "deck.pptx", output)):
+                if source.exists() and not target.exists():
+                    source.rename(target)
+                elif source.exists() or not target.exists():
+                    raise ValueError(f"Cannot reconcile PPT publication: {target.name}")
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        # The attempt files are gone or the marker is unusable, so this publication can
+        # never be reconciled. Clear it, or every later resume fails on the same record.
+        marker.unlink(missing_ok=True)
+        log_event("publication.abandoned", "挂起的发布无法对账，已清除标记", level="ERROR", error=str(error))
+        raise
+    if not published:
         commit_run(root, status="success", **record)
     marker.unlink()
 

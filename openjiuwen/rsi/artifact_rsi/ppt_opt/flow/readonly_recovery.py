@@ -117,9 +117,18 @@ def _failure_marker(root, task, failure_reason):
         return marker
     separator = chr(92)
     reason = failure_reason.replace(separator * 2, separator).casefold()
-    target = str(root / "task.json").casefold()
-    if "[winerror 5]" in reason and reason.endswith((f"'{target}'", f'"{target}"')) and _readonly(root / "task.json"):
-        return marker
+    if "[winerror 5]" not in reason:
+        raise ValueError("No matching read-only failure for the saved edit")
+    # ``readonly_edit_error`` accepts any workspace file, so accept the same set here.
+    for name in _WORKSPACE_FILES:
+        target = str(root / name).casefold()
+        if not reason.endswith((f"'{target}'", f'"{target}"')):
+            continue
+        try:
+            if _readonly(root / name):
+                return marker
+        except (OSError, ValueError):
+            continue
     raise ValueError("No matching read-only failure for the saved edit")
 
 

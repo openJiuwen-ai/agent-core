@@ -47,11 +47,12 @@ def read_analysis(directory: Path) -> dict | None:
         call.get("status") == "done" for call in data.get("calls", {}).values()
     )
     rendered = []
+    offset = _review_offset(directory.parent)
     for row in rows.values():
         row["duration_seconds"] = _duration([attempt["duration_seconds"] for attempt in row["attempts"]])
         row.update(_usage(row.pop("calls")))
         if row["kind"] in {"evaluate", "evaluation_preparation"} and row["iteration"] is not None:
-            selected = _selected_artifact(directory.parent, row["iteration"] + 1)
+            selected = _selected_artifact(directory.parent, offset + row["iteration"] + 1)
             if selected:
                 row["selection_status"] = "accepted" if selected == row["artifact_id"] else "not_accepted"
         rendered.append(row)
@@ -63,6 +64,15 @@ def read_analysis(directory: Path) -> dict | None:
         "unassigned_tokens": max(0, total - sum(row["tokens"] or 0 for row in rendered)),
         "stages": rendered,
     }
+
+
+def _review_offset(root: Path) -> int:
+    """Resumed tasks restart iteration numbers while ``rounds`` keeps counting."""
+    try:
+        offset = json.loads((root / "task.json").read_text(encoding="utf-8")).get("review_offset", 0)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return 0
+    return offset if isinstance(offset, int) and offset >= 0 else 0
 
 
 def _selected_artifact(root: Path, round_number: int) -> str | None:

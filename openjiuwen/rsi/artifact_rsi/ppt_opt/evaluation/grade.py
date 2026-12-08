@@ -576,7 +576,8 @@ def _part_credit(part: ProbeJudgment) -> float:
 
 def _probe_credit(probe: ScoredProbe) -> float:
     if not probe.parts:
-        return _INCOMPLETE_CREDIT
+        # ``_aggregate`` records a probe without any judgment as passed, so it earns full credit.
+        return 1.0
     return sum(_part_credit(part) for part in probe.parts) / len(probe.parts)
 
 

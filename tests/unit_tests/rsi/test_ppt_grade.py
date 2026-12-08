@@ -255,6 +255,7 @@ def test_part_credit_uses_the_worst_issue_and_keeps_incomplete_in_the_average():
         ProbeJudgment(status="failed", reason="bad", severities=["major"]),
     ])
     assert grade._probe_credit(probe) == pytest.approx((1 + 0.5 + 0.3) / 3)
+    assert grade._probe_credit(grade._aggregate("B07", "fixed_probes", [])) == 1
 
 
 def test_incomplete_parts_contribute_scores_but_leave_coverage_incomplete(tmp_path, monkeypatch):
@@ -271,7 +272,7 @@ def test_incomplete_parts_contribute_scores_but_leave_coverage_incomplete(tmp_pa
     assert not flow._passed(_report(result), FlowConfig(quality_target=0))
 
 
-def test_empty_parts_contribute_scores_but_leave_coverage_incomplete(tmp_path, monkeypatch):
+def test_empty_parts_are_counted_as_passed_but_leave_coverage_incomplete(tmp_path, monkeypatch):
     judge = GradeJudge(monkeypatch)
 
     def slide_only(model, prompt, content, **kwargs):
@@ -282,7 +283,7 @@ def test_empty_parts_contribute_scores_but_leave_coverage_incomplete(tmp_path, m
 
     monkeypatch.setattr(grade, "_judge", slide_only)
     result = grade.grade_deck(tmp_path, 1, {}, [], ([], {}), "model", fixed_records=fixed_records(slides=[]))
-    assert result.total_score == pytest.approx(100 * 19.5 / 23) and result.report.status == "incomplete"
+    assert result.total_score == 100 and result.report.status == "incomplete"
     dynamic = [probe for probe in result.report.probes if probe.dimension != grade.FIXED_DIMENSION]
     assert dynamic and all(probe.status == "passed" and not probe.parts for probe in dynamic)
 

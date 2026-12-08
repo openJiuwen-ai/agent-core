@@ -434,6 +434,8 @@ def test_readonly_edit_recovery_uses_checkpoint(tmp_path, committed):
         if committed:
             subprocess.run(["attrib.exe", "+R"], cwd=tmp_path, check=True)
             assert not can_resume_readonly_edit(tmp_path, f"access denied: {tmp_path / 'task.json'}")
+            # Without the bookkeeping marker, any workspace file rejected by the edit is accepted.
+            assert can_resume_readonly_edit(tmp_path, f"[WinError 5] access denied: '{thought}'")
             recovery_reason = legacy_reason
         else:
             # Fail inside the edit rather than before the controller takes the lock.
