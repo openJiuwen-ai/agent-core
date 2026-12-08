@@ -12,11 +12,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from mcp.types import CallToolResult, ImageContent, TextContent
 
 from openjiuwen.core.common.constants.constant import INTERACTION
 from openjiuwen.core.events.builtins.event_types.turn import TURN_START, TurnStartOutput
 from openjiuwen.core.foundation.llm import AssistantMessage, AssistantMessageChunk, ToolCall, UserMessage
-from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
+from openjiuwen.core.foundation.tool import LocalFunction, McpServerConfig, McpToolCard, ToolCard
+from openjiuwen.core.foundation.tool.mcp.base import MCPTool
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.session.stream.base import BaseStreamMode, OutputSchema
@@ -25,6 +27,8 @@ from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.harness.deep_agent import DeepAgent
 from openjiuwen.harness.schema.config import DeepAgentConfig
 from openjiuwen.harness.tools.base_tool import ToolOutput
+from openjiuwen.harness.tools.browser_move.clients.stdio_client import BrowserMoveStdioClient
+from openjiuwen.harness.tools.browser_move.playwright_runtime.config import build_playwright_mcp_config
 from openjiuwen.harness.tools.browser_move.playwright_runtime.runtime import (
     BrowserAgentRuntime,
     BrowserRuntimeRail,
@@ -346,27 +350,38 @@ async def test_real_browser_rail_stream_reaches_tasktool(monkeypatch, outcome, e
         assert authority["observations"][0]["generation_id"] == "g1"
 
 
-@pytest.mark.asyncio
-async def test_screenshot_answer_reaches_tasktool_as_completed(monkeypatch):
-    # The page shows its code only in an image, so the screenshot is the only source.
-    page_url = "http://127.0.0.1:8766/index.html"
-    image = {"type": "image", "source": "mcp", "source_path": "browser_take_screenshot",
-             "data_url": "data:image/png;base64,iVBORw0KGgo="}
-    screenshot_tool = LocalFunction(
-        card=ToolCard(id="terminal-browser-screenshot", name="browser_take_screenshot",
-                      description="Take a screenshot.", input_params={"type": "object", "properties": {}}),
-        func=lambda: ToolOutput(success=True, data={
-            "content": "### Result\n- [Screenshot of viewport](page.png)", "multimodal": [image]}),
-    )
+_PAGE_URL = "http://127.0.0.1:8766/index.html"
+_PNG = "iVBORw0KGgo="
+_PLAYWRIGHT_SCREENSHOT = "mcp_playwright-official_browser_take_screenshot"
+
+
+def _mcp_tool(tool_name, config, result):
+    """A real MCP tool and browser client; only the MCP session is stubbed."""
+    client = BrowserMoveStdioClient(config)
+    client._session = SimpleNamespace(call_tool=AsyncMock(return_value=result))
+    card = McpToolCard(id=f"terminal-{tool_name}", name=tool_name, server_name=config.server_name,
+                       description="Test tool.", input_params={"type": "object", "properties": {}})
+    return MCPTool(client, card)
+
+
+def _local_tool(tool_name, data):
+    card = ToolCard(id=f"terminal-{tool_name}", name=tool_name, description="Test tool.",
+                    input_params={"type": "object", "properties": {}})
+    return LocalFunction(card=card, func=lambda: ToolOutput(success=True, data=data))
+
+
+async def _run_browser_tool_then_answer(monkeypatch, tool, *, calls):
+    """Run the real browser rail under TaskTool: ``calls`` tool calls, then the answer K7Q-42M."""
     browser = DeepAgent(AgentCard(id="openjiuwen.browser_agent", name="browser_agent")).configure(
         DeepAgentConfig(model=_create_dummy_model(), enable_task_loop=False, tools=[], mcps=[], skills=[])
     )
-    Runner.resource_mgr.add_tool(screenshot_tool, tag=browser.card.id)
-    browser.react_agent.ability_manager.add(screenshot_tool.card)
+    Runner.resource_mgr.add_tool(tool, tag=browser.card.id)
+    browser.react_agent.ability_manager.add(tool.card)
     runtime = MagicMock(spec=BrowserAgentRuntime)
     runtime.ensure_runtime_ready = AsyncMock()
     runtime.service.guardrails.timeout_s = 600
-    runtime.export_page_state.return_value = {"url": page_url}
+    runtime.service.mcp_cfg = build_playwright_mcp_config()
+    runtime.export_page_state.return_value = {"url": _PAGE_URL}
     runtime.decision_policy = None
     rail = BrowserRuntimeRail(runtime)
     monkeypatch.setattr(rail, "_ensure_browser_mcp_ability", AsyncMock())
@@ -378,49 +393,95 @@ async def test_screenshot_answer_reaches_tasktool_as_completed(monkeypatch):
         await rail_before_model_call(ctx)
         state = ctx.session.get_state("__browser_phase_budget_state__")
         if not turns:
-            state["last_page"] = {"url": page_url}
+            state["last_page"] = {"url": _PAGE_URL}
             ctx.session.update_state({"__browser_phase_budget_state__": state})
-        image_messages = [message for message in ctx.inputs.messages if isinstance(message, UserMessage)
-                          and any(isinstance(part, dict) and part.get("type") == "image_url"
-                                  for part in message.content or [])]
-        turns.append({"task_id": state["task_id"], "task": state["task"], "image_messages": len(image_messages),
+        turns.append({"task_id": state["task_id"], "task": state["task"],
                       "evidence": [item["kind"] for item in state.get("structured_evidence") or []]})
 
     monkeypatch.setattr(rail, "before_model_call", before_model_call)
     browser.add_rail(rail)
+    image_parts = []
 
-    async def model_stream(*_args, **_kwargs):
-        # Two screenshots, then the answer. The rail reads the model input of the
-        # previous turn, so it first meets the screenshot's image message on turn 3.
-        if len(turns) < 3:
+    async def model_stream(*_args, **kwargs):
+        # Count the image parts the model is actually sent on each turn.
+        image_parts.append(sum(
+            isinstance(part, dict) and part.get("type") == "image_url"
+            for message in kwargs.get("messages") or [] if isinstance(message.content, list)
+            for part in message.content
+        ))
+        if len(turns) <= calls:
             yield AssistantMessageChunk(content="", finish_reason="tool_calls", tool_calls=[
-                ToolCall(id=f"shot-{len(turns)}", type="function", name="browser_take_screenshot", arguments="{}")])
+                ToolCall(id=f"call-{len(turns)}", type="function", name=tool.card.name, arguments="{}")])
         else:
             yield AssistantMessageChunk(content="K7Q-42M", finish_reason="stop")
 
     # TaskTool runs the subagent as a stream.
     monkeypatch.setattr(browser.react_agent._get_llm(), "stream", model_stream)
     parent = SimpleNamespace(create_subagent=lambda *_args, **_kwargs: browser)
-    tool = TaskTool(card=ToolCard(id="screenshot-task", name="task_tool"), parent_agent=parent)
+    task_tool = TaskTool(card=ToolCard(id="screenshot-task", name="task_tool"), parent_agent=parent)
     try:
-        result = await tool.invoke(
+        result = await task_tool.invoke(
             {"subagent_type": "browser_agent", "task_description": "Read the code shown in the image"},
             session=Session(session_id="parent"),
         )
     finally:
-        Runner.resource_mgr.remove_tool(screenshot_tool.card.id)
+        Runner.resource_mgr.remove_tool(tool.card.id)
+    return turns, image_parts, result.data["browser_result"]
 
-    # Later model turns: the screenshot's image message is in the model input, but the task
-    # stays and the screenshot the model saw is kept as evidence.
+
+def _screenshot(*, is_error=False, with_image=True):
+    content = [TextContent(type="text", text="### Result\n- [Screenshot of viewport](page.png)")]
+    if with_image:
+        content.append(ImageContent(type="image", data=_PNG, mimeType="image/png"))
+    return CallToolResult(content=content, isError=is_error)
+
+
+@pytest.mark.asyncio
+async def test_screenshot_answer_reaches_tasktool_as_completed(monkeypatch):
+    # The page shows its code only in an image, so the browser's own screenshot is the only source.
+    tool = _mcp_tool(_PLAYWRIGHT_SCREENSHOT, build_playwright_mcp_config(), _screenshot())
+
+    turns, image_parts, authority = await _run_browser_tool_then_answer(monkeypatch, tool, calls=2)
+
+    # Two screenshots, then the answer. The rail reads the model input of the previous
+    # turn, so it first meets the screenshot's image message on turn 3: the task and the
+    # screenshot evidence must survive it.
     first, _, third = turns
-    assert third["image_messages"] >= 1
+    assert image_parts[-1] >= 1
     assert (third["task_id"], third["task"]) == (first["task_id"], first["task"])
     assert third["evidence"] == ["screenshot_observation"]
     # What the parent receives: the answer, completed.
-    authority = result.data["browser_result"]
     assert authority["status"] == "completed"
     assert authority["summary"] == "K7Q-42M"
-    assert authority["observations"][0]["source"] == page_url
+    assert authority["observations"][0]["source"] == _PAGE_URL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "model_sees_image"),
+    [("failed_capture", True), ("other_tool_image", True), ("no_valid_image", False), ("file_only", False)],
+)
+async def test_image_that_is_not_a_page_screenshot_is_no_task_evidence(monkeypatch, case, model_sees_image):
+    # The model still gets every valid image, diagnostic ones included, but only a
+    # successful capture by the browser's own screenshot tool counts as page evidence.
+    if case == "failed_capture":
+        tool = _mcp_tool(_PLAYWRIGHT_SCREENSHOT, build_playwright_mcp_config(), _screenshot(is_error=True))
+    elif case == "other_tool_image":
+        other = McpServerConfig(server_id="image-tools", server_name="image-tools", server_path="stdio://image-tools",
+                                client_type="stdio", include_image_content=True)
+        tool = _mcp_tool("mcp_image-tools_generate_image", other, _screenshot())
+    elif case == "no_valid_image":
+        tool = _local_tool(_PLAYWRIGHT_SCREENSHOT, {
+            "content": "### Result", "multimodal": [{"type": "text", "text": "not an image"}]})
+    else:  # Playwright saved the screenshot to a file and returned no image.
+        tool = _mcp_tool(_PLAYWRIGHT_SCREENSHOT, build_playwright_mcp_config(), _screenshot(with_image=False))
+
+    turns, image_parts, authority = await _run_browser_tool_then_answer(monkeypatch, tool, calls=1)
+
+    assert (image_parts[-1] >= 1) is model_sees_image
+    assert "screenshot_observation" not in turns[-1]["evidence"]
+    assert authority["status"] == "partial"
+    assert authority["terminal_reason"] == "no_task_observation"
 
 
 @pytest.mark.asyncio

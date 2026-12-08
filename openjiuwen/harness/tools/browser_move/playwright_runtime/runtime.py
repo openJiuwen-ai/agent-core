@@ -32,6 +32,7 @@ from openjiuwen.core.common.logging.browser_context import (
 from openjiuwen.core.common.utils.schema_utils import SchemaUtils
 from openjiuwen.core.foundation.llm import SystemMessage, ToolMessage
 from openjiuwen.core.foundation.tool import McpServerConfig
+from openjiuwen.core.foundation.tool.base import tool_result_image_items
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent.prompts.builder import PromptSection
 from openjiuwen.core.single_agent.rail.base import (
@@ -3743,13 +3744,14 @@ class BrowserRuntimeRail(AgentRail):
             if images:
                 self._put_back_tool_result_images(inputs, images)
         if images:
-            self._record_screenshot_observation(ctx, images)
+            self._record_screenshot_observation(ctx)
 
-    @classmethod
-    def _record_screenshot_observation(cls, ctx: AgentCallbackContext, images: list[Any]) -> None:
-        """Count a screenshot the model is shown as an observation of the page.
+    def _record_screenshot_observation(self, ctx: AgentCallbackContext) -> None:
+        """Count a page screenshot the model is shown as an observation of the page.
 
-        Only images handed to the model count. A screenshot that Playwright only
+        Every image still goes to the model, diagnostic ones included. Only a
+        successful capture by this browser's own screenshot tool, with at least
+        one image the model receives, counts. A screenshot that Playwright only
         saved to a file (``filename`` given) returns no image and records nothing.
         """
         session = getattr(ctx, "session", None)
@@ -3759,13 +3761,18 @@ class BrowserRuntimeRail(AgentRail):
         if str(state.get("status") or "").strip().lower() in _BROWSER_TERMINAL_STATUSES:
             return
         inputs = getattr(ctx, "inputs", None)
+        if not self._is_browser_capture_tool(getattr(inputs, "tool_name", "")):
+            return
         result = getattr(inputs, "tool_result", None)
         result = result if isinstance(result, dict) else {}
-        variant, source = cls._evidence_variant_and_url(state, result, cls._coerce_tool_args(
+        images = tool_result_image_items(result)
+        if not images or not BrowserAgentRuntime.classify_tool_result(result)["success"]:
+            return
+        variant, source = self._evidence_variant_and_url(state, result, self._coerce_tool_args(
             getattr(inputs, "tool_args", None)))
         if not source:
             return
-        image_data = "".join(str(item.get("data_url") or "") for item in images if isinstance(item, dict))
+        image_data = "".join(str(item["data_url"]) for item in images)
         record = {
             "kind": "screenshot_observation",
             "source": source,
@@ -3777,13 +3784,20 @@ class BrowserRuntimeRail(AgentRail):
             "observed_at_ms": int(time.time() * 1000),
         }
         stored = state.setdefault("structured_evidence", [])
-        signature = cls._evidence_signature(record)
+        signature = self._evidence_signature(record)
         stored[:] = [
-            item for item in stored if not isinstance(item, dict) or cls._evidence_signature(item) != signature
+            item for item in stored if not isinstance(item, dict) or self._evidence_signature(item) != signature
         ]
         stored.append(record)
         stored[:] = bounded_source_records(stored, 20)
         save_phase(session, state)
+
+    def _is_browser_capture_tool(self, tool_name: Any) -> bool:
+        """Whether the call is a screenshot tool of this browser's own Playwright MCP server."""
+        server_name = str(getattr(self._runtime.service.mcp_cfg, "server_name", "") or "").strip().lower()
+        prefix = f"mcp_{server_name}_"
+        name = str(tool_name or "").strip().lower()
+        return bool(server_name) and name.startswith(prefix) and name[len(prefix):] in _BROWSER_SCREENSHOT_TOOL_NAMES
 
     @staticmethod
     def _take_tool_result_images(inputs: Any) -> list[Any]:
@@ -7505,4 +7519,4 @@ class BrowserRuntimeRail(AgentRail):
         )
         if allowed_tool_names is not None:
             ability_manager.set_mcp_tool_allowlist(mcp_cfg, allowed_tool_names)
-        self._screenshot_tool_offered = "browser_take_screenshot" in (allowed_tool_names or ())
+        self._screenshot_tool_offered = any(name in _BROWSER_SCREENSHOT_TOOL_NAMES for name in allowed_tool_names or ())
