@@ -93,7 +93,7 @@ async def test_skill_tool(sys_op, temp_dir):
 
     skill_res = await skill_tool.invoke({"skill_name": "test_skill_1", "relative_file_path": ""})
     assert skill_res.success is True
-    assert _data_contains_str(skill_res.data, str(skill.directory))
+    assert _data_contains_str(skill_res.data, skill.directory.as_posix())
     assert _data_contains_str(skill_res.data, "skill body 1")
 
 @pytest.mark.asyncio

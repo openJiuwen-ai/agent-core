@@ -387,11 +387,10 @@ class SkillUseRail(DeepAgentRail):
             disabled_skills: Optional deny-list of skill names. Supports str or List[str].
             evolution_store: Optional EvolutionStore for progressive disclosure experience text.
             multimodal_skill_mode: ``hint`` (default), ``attach``, or ``branch``.
-            skill_meta_provider: Optional callable returning metadata of remote skills,
-                i.e. skills whose SKILL.md lives only in the sandbox. Entries are
-                merged into ``skills`` on every refresh (always as ``remote=True``),
-                local skills win on a name clash, and a failing provider is treated
-                as an empty list.
+            skill_meta_provider: Optional callable returning metadata of skills whose
+                SKILL.md lives only in the sandbox. Entries are merged into
+                ``skills`` on every refresh, local skills win on a name clash,
+                and a failing provider is treated as an empty list.
         """
         super().__init__()
 
@@ -474,7 +473,7 @@ class SkillUseRail(DeepAgentRail):
 
         Directory names are filtered by enabled/disabled lists before any
         SKILL.md read; ``_filter_skills`` remains a safety net on the result.
-        Remote entries from ``skill_meta_provider`` are merged *before* that
+        Provider entries from ``skill_meta_provider`` are merged *before* that
         final filter so the enable/disable lists apply to them as well.
         """
         if not self.enable_cache:
@@ -484,23 +483,23 @@ class SkillUseRail(DeepAgentRail):
 
         await self._refresh_skills_incrementally()
         self.skills = self._filter_skills(
-            self._merge_remote_skills(self._collect_skills_in_order())
+            self._merge_provider_skills(self._collect_skills_in_order())
         )
 
-    def _merge_remote_skills(self, local_skills: List[Skill]) -> List[Skill]:
-        """Append remote skills from ``skill_meta_provider`` to the local scan result.
+    def _merge_provider_skills(self, local_skills: List[Skill]) -> List[Skill]:
+        """Append provider skills from ``skill_meta_provider`` to the scan result.
 
-        Provider entries are always treated as remote. Names already taken by a
-        local skill (or by an earlier remote entry) are skipped with a warning.
-        Remote entries never enter the local scan caches; they live only in the
-        returned list (and therefore in ``self.skills``).
+        Names already taken by a local skill (or by an earlier provider entry)
+        are skipped with a warning. Provider entries never enter the local scan
+        caches; they live only in the returned list (and therefore in
+        ``self.skills``).
         """
         provider = self.skill_meta_provider
         if provider is None:
             return local_skills
 
         try:
-            remote_entries = provider() or []
+            provider_entries = provider() or []
         except Exception as exc:
             logger.warning(
                 f"[SkillUseRail] skill_meta_provider failed, treat as empty: {exc}"
@@ -509,22 +508,22 @@ class SkillUseRail(DeepAgentRail):
 
         merged = list(local_skills)
         seen_names = {skill.name for skill in merged}
-        for entry in remote_entries:
+        for entry in provider_entries:
             if not isinstance(entry, Skill) or not str(entry.name or "").strip():
                 logger.warning(
-                    "[SkillUseRail] skip invalid remote skill entry from skill_meta_provider: "
+                    "[SkillUseRail] skip invalid provider skill entry from skill_meta_provider: "
                     f"{entry!r}"
                 )
                 continue
             if entry.name in seen_names:
                 logger.warning(
                     f"[SkillUseRail] duplicate skill name detected: '{entry.name}'. "
-                    f"keep first loaded skill, skip remote entry '{entry.directory}'."
+                    f"keep first loaded skill, skip provider entry '{entry.directory}'."
                 )
                 continue
             seen_names.add(entry.name)
             # Copy so the rail owns its object and never mutates provider state.
-            merged.append(entry.model_copy(update={"remote": True}))
+            merged.append(entry.model_copy())
         return merged
 
     def _is_skill_name_allowed(self, name: str) -> bool:
@@ -719,14 +718,13 @@ class SkillUseRail(DeepAgentRail):
     def _filter_skills(self, skills: List[Skill]) -> List[Skill]:
         """Filter skills by enabled_skills and disabled_skills.
 
-        Local skills are keyed by directory name (the historic behaviour). A
-        remote skill has no host-side directory, so it is keyed by its name —
-        the same key ``skill_tool`` resolves it by.
+        Skills are keyed by directory name (name == the directory's last
+        segment for both scanned and provider entries).
         """
         return [
             skill
             for skill in skills
-            if self._is_skill_name_allowed(skill.name if skill.remote else skill.directory.name)
+            if self._is_skill_name_allowed(skill.directory.name)
         ]
 
     def init(self, agent):
@@ -1033,12 +1031,9 @@ class SkillUseRail(DeepAgentRail):
         for skill in baseline:
             if skill.name not in current_by_name:
                 continue
-            current = current_by_name[skill.name]
-            # Remote metadata is re-read from the provider on every refresh, and a
-            # skill may switch between remote and local with the same name. Serve
-            # the current object whenever either side is remote; only a skill that
-            # is local on both sides keeps the baseline object (prompt-cache stability).
-            merged.append(current if (current.remote or skill.remote) else skill)
+            # Serve the baseline object for names stable across the session
+            # (prompt-cache stability).
+            merged.append(skill)
         known_names = {skill.name for skill in merged}
         merged.extend(skill for skill in self.skills if skill.name not in known_names)
         return merged
@@ -1067,14 +1062,11 @@ class SkillUseRail(DeepAgentRail):
         for item in baseline:
             if not isinstance(item, dict) or not item.get("name") or not item.get("directory"):
                 continue
-            # ``remote`` was added later; baselines written before that simply
-            # lack the key and load as local skills.
             skills.append(
                 Skill(
                     name=str(item["name"]),
                     description=str(item.get("description") or ""),
                     directory=Path(str(item["directory"])),
-                    remote=item.get("remote") is True,
                 )
             )
         return skills
@@ -1102,7 +1094,6 @@ class SkillUseRail(DeepAgentRail):
                             "name": skill.name,
                             "description": skill.description,
                             "directory": str(skill.directory),
-                            "remote": skill.remote,
                         }
                         for skill in skills
                     ],

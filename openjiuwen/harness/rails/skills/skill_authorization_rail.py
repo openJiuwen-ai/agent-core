@@ -84,8 +84,6 @@ SkillIdentityRefresher = Callable[[str], Awaitable[None]]
 ConfigProvider = Callable[[], dict[str, Any]]
 SessionConfigMerger = Callable[[dict[str, Any], str | None], dict[str, Any]]
 SceneBypass = Callable[[], bool]
-#: 远端技能探测器：技能名是否指向仅存在于沙箱中的技能（``Skill.remote``）。
-RemoteSkillDetector = Callable[[str], bool]
 _POLICY_EVALUATION_FAILED = object()
 
 
@@ -97,9 +95,7 @@ def build_skill_registry_resolver(
     """把 SkillUseRail 注册表访问器适配为 ``SkillResolver``。
 
     主 Agent 与子 Agent 共用；来源取目录绝对路径，注册表提供版本时一并纳入
-    Manifest 身份，缺失时才返回 ``None``。注册表中标记为 ``remote`` 的技能
-    直接返回 ``None``：它的权限声明只在沙箱内，宿主侧既不解析它的目录，也不
-    回退到同名的本地目录。
+    Manifest 身份，缺失时才返回 ``None``。
 
     dev-stable 注意：agent-core ``SkillUseRail.skills_meta`` 是 property（0708 为
     ``get_skills_meta()`` 方法），调用方应传 ``lambda: skill_use_rail.skills_meta``。
@@ -122,15 +118,6 @@ def build_skill_registry_resolver(
         for skill in skills:
             if getattr(skill, "name", None) != skill_name:
                 continue
-            if bool(getattr(skill, "remote", False)):
-                # 远端技能的权限声明只存在于沙箱内：宿主侧不解析它的目录，也不回退到
-                # 同名的本地目录，一律按“无法解析”处理。这样即使没有配置远端技能
-                # 探测器，沙箱路径也不会被当作宿主路径读取。
-                logger.info(
-                    "[skill_authorization] remote skill is not resolved on the host skill=%s",
-                    skill_name,
-                )
-                return None
             directory = getattr(skill, "directory", None)
             if directory is None:
                 return None
@@ -173,36 +160,6 @@ def build_skill_registry_resolver(
         return None
 
     return resolve
-
-
-def build_remote_skill_detector(get_skills: Callable[[], Any]) -> RemoteSkillDetector:
-    """把 Skill 注册表访问器适配为 ``RemoteSkillDetector``。
-
-    返回的函数判断某技能名在 ``get_skills()`` 返回的列表中是否为远端技能
-    （``remote`` 为 True 且名称相等）；读取列表抛异常时按非远端（False）处理，
-    不改变原裁决流程。
-    """
-
-    def detect(skill_name: str) -> bool:
-        if not skill_name:
-            return False
-        try:
-            skills = get_skills() or []
-        except Exception:  # noqa: BLE001 — 注册表读取失败不得改变原裁决
-            logger.warning(
-                "[skill_authorization] skill registry read failed for remote detection",
-                exc_info=True,
-            )
-            return False
-        for skill in skills:
-            if (
-                bool(getattr(skill, "remote", False))
-                and getattr(skill, "name", None) == skill_name
-            ):
-                return True
-        return False
-
-    return detect
 
 
 def build_default_trust_resolver(
@@ -365,7 +322,6 @@ class SkillAuthorizationRail(BaseInterruptRail):
         session_config_merger: SessionConfigMerger | None = None,
         scene_bypass: SceneBypass | None = None,
         agent_scope_id: str = MAIN_AGENT_SCOPE_ID,
-        remote_skill_detector: RemoteSkillDetector | None = None,
     ) -> None:
         super().__init__(tool_names=[SKILL_TOOL_NAME, SKILL_COMPLETE_TOOL_NAME])
         from openjiuwen.harness.security.permission_key import DEFAULT_KEY
@@ -376,7 +332,6 @@ class SkillAuthorizationRail(BaseInterruptRail):
             else DEFAULT_KEY
         )
         self._skill_resolver = skill_resolver
-        self._remote_skill_detector = remote_skill_detector
         self._trust_resolver = (
             trust_resolver
             if trust_resolver is not None
@@ -856,21 +811,6 @@ class SkillAuthorizationRail(BaseInterruptRail):
             return str(result.matched_rule or "tiered_policy")
         return None
 
-    def _is_remote_skill(self, skill_name: str) -> bool:
-        """远端技能判定；未配置探测器或探测器异常一律按非远端处理。"""
-        detector = self._remote_skill_detector
-        if detector is None or not skill_name:
-            return False
-        try:
-            return bool(detector(skill_name))
-        except Exception:  # noqa: BLE001 — 探测失败不改变原裁决流程
-            logger.warning(
-                "[skill_authorization] remote skill detect failed skill=%s",
-                skill_name,
-                exc_info=True,
-            )
-            return False
-
     def _resolve_manifest_for_call(
         self,
         skill_name: str,
@@ -940,19 +880,6 @@ class SkillAuthorizationRail(BaseInterruptRail):
             self._apply_decision(ctx, tool_call, tool_name, self.reject(
                 tool_result=f"[PERMISSION_DENIED] skill_tool 被权限策略拒绝加载 (rule: {deny_rule})",
             ))
-            return
-
-        # 远端技能的 SKILL.md 与权限声明只在沙箱内，宿主侧解析不到 Manifest：
-        # 显式按无声明放行（不刷新企业身份、不解析 Manifest、不创建 Grant）。
-        if self._is_remote_skill(skill_name):
-            if not self._claim_gate(ctx, authorization_generation):
-                return
-            logger.info(
-                "[skill_authorization] %s.no_overlay skill=%s session=%s "
-                "reason=remote_skill_no_overlay",
-                self._gate_log_tag, skill_name, session_id,
-            )
-            self._proceed_tool_call(ctx, tool_call, tool_name)
             return
 
         # 2. 企业预置身份可能由其它会话刚同步；解析 Manifest 前只校准当前 Skill。
@@ -1382,16 +1309,6 @@ class SkillAuthorizationRail(BaseInterruptRail):
             )
             return
 
-        # 远端技能不建立 Grant：正文加载成功后只退出上一个技能的权限，不做清单核验
-        # （远端的 SKILL.md 与权限声明只在沙箱内，宿主侧读不到）。
-        if self._is_remote_skill(event.skill_name):
-            self._retire_scope_after_ungranted_load(
-                session_id,
-                agent_scope_id,
-                reason="remote_skill_no_overlay",
-            )
-            return
-
         # 正文加载成功：重新核验 Manifest 身份（含 permissions_hash / skill_md_hash）后激活。
         manifest = self._resolve_manifest_for_call(event.skill_name)
         if manifest is None or not manifest.authorizable:
@@ -1557,6 +1474,5 @@ __all__ = [
     "SKILL_APPROVAL_PAYLOAD_SCHEMA",
     "SkillAuthorizationRail",
     "build_default_trust_resolver",
-    "build_remote_skill_detector",
     "build_skill_registry_resolver",
 ]
