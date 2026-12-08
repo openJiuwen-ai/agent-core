@@ -567,9 +567,10 @@ class ShellOperation(BaseShellOperation):
                 finally:
                     if managed.owner is not None:
                         await wait_for_cleanup(managed.close(proc))
+                stdout, stderr = managed.result_output()
                 invoke_data = InvokeData(
-                    stdout=managed.stdout,
-                    stderr=managed.stderr,
+                    stdout=stdout,
+                    stderr=stderr,
                     exit_code=managed.exit_code if managed.exit_code is not None else -1,
                 )
             else:

@@ -234,8 +234,8 @@ class BashTool(Tool):
         )
 
     def get_background_timeout(self, inputs: dict[str, Any]) -> float | None:
-        """Opt in only explicit background calls to the owned local backend."""
-        if inputs.get("run_in_background") is True and self._supports_managed_background():
+        """Return the command budget only for the owned local backend."""
+        if self._supports_managed_background():
             return self._resolve_timeout(inputs.get("timeout", 300))
         return None
 
@@ -265,7 +265,7 @@ class BashTool(Tool):
             if guard is not None:
                 return guard
 
-        execution = current_tool_execution(self.card) if p.run_in_background else None
+        execution = current_tool_execution(self.card)
         current_cwd = execution.cwd if execution is not None else get_cwd()
         resolved_cwd = p.workdir or current_cwd
         if execution is not None and p.workdir and not Path(p.workdir).is_absolute():
@@ -305,7 +305,7 @@ class BashTool(Tool):
                 p.command, cwd=resolved_cwd, timeout=p.timeout, shell_type=p.shell_type,
             )
         if res.code != StatusCode.SUCCESS.code:
-            if execution is not None:
+            if execution is not None and not execution.shell.keeps_foreground_output:
                 return ToolOutput(success=False, error=res.message)
             # A post-launch failure (e.g. timeout) still carries output collected
             # before the kill in res.data; surface it instead of dropping it.
@@ -337,8 +337,8 @@ class BashTool(Tool):
         if _history_path is not None and not meaning.is_error:
             await _detect_and_record_deletions(_history_path)
 
-        if execution is not None:
-            # Do not persist full output through the legacy foreground renderer.
+        if execution is not None and not execution.shell.keeps_foreground_output:
+            # Do not persist full output after handoff.
             excerpt, _ = execution.shell.excerpt()
             return ToolOutput(
                 success=not meaning.is_error,

@@ -71,11 +71,12 @@ BASH_PARAMS: Dict[str, Dict[str, str]] = {
     },
     "run_in_background": {
         "cn": (
-            "无需立即获取结果时设为 true。只有返回待完成的任务 ID 时才会发送完成通知。"
+            "无需立即获取结果时设为 true。若启用了自动转后台，false 或不传也不能禁用该阈值。"
+            "只有返回待完成的任务 ID 时才会发送完成通知。"
         ),
         "en": (
-            "Set true when output is not needed immediately. Completion notifications require a "
-            "receipt with a pending task ID."
+            "Set true when output is not needed immediately. False or omission does not override "
+            "an enabled automatic background threshold. A pending task ID is required for notification."
         ),
     },
     "workdir": {

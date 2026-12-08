@@ -36,8 +36,12 @@ async def wait_for_cleanup(cleanup: Awaitable[_T]) -> _T:
 class ManagedShellRun:
     """One owned process and bounded, independently drained channel tails."""
 
-    def __init__(self, excerpt_max_chars: int) -> None:
-        self.started: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    def __init__(self, excerpt_max_chars: int, *, keep_foreground_output: bool = False) -> None:
+        self.started: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+        self._collectors: tuple[asyncio.Task, ...] = ()
+        self._foreground: dict[str, list[str]] | None = (
+            {"stdout": [], "stderr": []} if keep_foreground_output else None
+        )
         self.owner: ProcessOwner | None = None
         self.exit_code: int | None = None
         self.stdout = ""
@@ -51,26 +55,50 @@ class ManagedShellRun:
         decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
         while True:
             chunk = await stream.read(65536)
-            text = getattr(self, channel) + decoder.decode(chunk, final=not chunk)
-            self.truncated |= len(text) > self._limit
-            setattr(self, channel, text[-self._limit:] if self._limit else "")
+            decoded = decoder.decode(chunk, final=not chunk)
+            if decoded:
+                if self._foreground is not None:
+                    self._foreground[channel].append(decoded)
+                text = getattr(self, channel) + decoded
+                self.truncated |= len(text) > self._limit
+                setattr(self, channel, text[-self._limit:] if self._limit else "")
             if not chunk:
                 return
 
     async def collect(self, process: asyncio.subprocess.Process, encoding: str) -> None:
         """Signal readiness after pipes are attached; stop and reap on every exit."""
-        tasks = [
+        self._collectors = (
             asyncio.create_task(self._drain(process.stdout, "stdout", encoding)),
             asyncio.create_task(self._drain(process.stderr, "stderr", encoding)),
             asyncio.create_task(process.wait()),
-        ]
+        )
         try:
-            self.started.set_result(None)
-            await asyncio.wait(tasks)
-            for task in tasks:
+            self.started.set_result(asyncio.get_running_loop().time())
+            await asyncio.wait(self._collectors)
+            for task in self._collectors:
                 task.result()
         finally:
-            await wait_for_cleanup(self.close(process, tasks))
+            await wait_for_cleanup(self.close(process, self._collectors))
+
+    @property
+    def command_finished(self) -> bool:
+        """The process and pipes are done, even if post-processing is still running."""
+        return bool(self._collectors) and all(task.done() for task in self._collectors)
+
+    @property
+    def keeps_foreground_output(self) -> bool:
+        """Whether the result still uses the original foreground render path."""
+        return self._foreground is not None
+
+    def discard_foreground_output(self) -> None:
+        """Release foreground buffers at handoff without dropping the tails."""
+        self._foreground = None
+
+    def result_output(self) -> tuple[str, str]:
+        """Return full foreground output, or the bounded tails after handoff."""
+        if self._foreground is None:
+            return self.stdout, self.stderr
+        return "".join(self._foreground["stdout"]), "".join(self._foreground["stderr"])
 
     async def close(self, process: asyncio.subprocess.Process, tasks: Sequence[asyncio.Task] = ()) -> None:
         """Close the process tree, drain outstanding readers and reap the command."""

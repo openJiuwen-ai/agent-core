@@ -17,7 +17,7 @@ from uuid import uuid4
 import anyio
 
 from openjiuwen.core.common.logging import logger
-from openjiuwen.core.foundation.tool.base import Tool, ToolCard
+from openjiuwen.core.foundation.tool.base import Tool, ToolBackgroundConfig, ToolCard
 from openjiuwen.core.foundation.tool.registry import ToolRegistry
 from openjiuwen.core.foundation.tool.schema import ToolOutput
 from openjiuwen.core.sys_operation.execution_environment import ExecutionEnvironment, execution_environment_scope
@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 TaskStatus = Literal["completed", "failed", "timed_out", "cancelled"]
 CancelResult = Literal["cancelled", "already_terminal", "not_found"]
 _TERMINAL_CACHE_SIZE = 128
+_CAPACITY_ERROR = "Too many background tasks; wait for an existing task to finish."
 
 
 @dataclass(frozen=True)
@@ -115,6 +116,7 @@ class _Run:
     task: ToolTask
     handle: ToolExecutionHandle
     callback: ToolTaskCompletedCallback
+    explicit: bool
     detached: bool = False
     receipt_written: bool = False
     discarded: bool = False
@@ -123,7 +125,7 @@ class _Run:
 
 
 class ToolRuntime:
-    """Manage explicitly requested local shell jobs independently of the turn.
+    """Manage opt-in local shell jobs with an independent execution deadline.
 
     A runtime belongs to one event loop. All admission, ownership and notification
     transitions are synchronous within that loop; no transition awaits a callback.
@@ -143,21 +145,68 @@ class ToolRuntime:
         """Register the framework receiver used for subsequent calls."""
         self._callback = callback
 
-    def background_timeout(self, tool: Tool, inputs: Any) -> float | None:
-        """Ask an opted-in, supported tool for its explicit background deadline."""
+    @staticmethod
+    def _foreground_wait(policy: ToolBackgroundConfig, inputs: dict[str, Any]) -> float | None:
+        if inputs.get("run_in_background") is True:
+            return 0.0
+        threshold = policy.auto_background_after_ms
+        return threshold / 1000 if threshold is not None and threshold > 0 else None
+
+    def background_timeout(self, tool: Tool, inputs: dict[str, Any]) -> float | None:
+        """Return a managed deadline only when the tool can be handed off."""
         card = tool.card
-        if self._callback is None or not card.background.allow_background or not self.registry.is_managed(card.name):
+        if self._callback is None or not card.background.allow_background:
+            return None
+        policy = self.registry.get_policy(card.name)
+        if policy is None or self._foreground_wait(policy, inputs) is None:
             return None
         resolve_timeout = getattr(tool, "get_background_timeout", None)
         return resolve_timeout(inputs) if callable(resolve_timeout) else None
 
+    def _at_capacity(self, session_id: str) -> bool:
+        return sum(
+            run.task.session_id == session_id and (run.explicit or run.detached) and not run.handle.task.done()
+            for run in self._runs.values()
+        ) >= self._limit
+
+    @staticmethod
+    async def _should_detach(run: _Run, foreground_wait: float, hard_deadline: float) -> bool:
+        task, shell = run.handle.task, run.handle.shell
+        await asyncio.wait((task, shell.started), return_when=asyncio.FIRST_COMPLETED)
+        if run.discarded or task.cancelled():
+            raise asyncio.CancelledError
+        if not shell.started.done():
+            return False
+
+        clock = asyncio.get_running_loop().time
+        if foreground_wait > 0:
+            foreground_deadline = shell.started.result() + foreground_wait
+            if hard_deadline <= foreground_deadline:
+                return False
+            # Ending the wait must not cancel invoke(). Recheck the clock
+            # because the event loop can fire timers slightly early.
+            while not task.done():
+                remaining = foreground_deadline - clock()
+                if remaining <= 0:
+                    break
+                await asyncio.wait((task,), timeout=remaining)
+            if run.discarded or task.cancelled():
+                raise asyncio.CancelledError
+            return not task.done() and not shell.command_finished and clock() < hard_deadline
+
+        # Preserve the explicit receipt even if a very fast command already
+        # completed, except when the hard deadline won before handoff.
+        return task.result()[1] != "timed_out" if task.done() else clock() < hard_deadline
+
     @staticmethod
     async def _invoke(
-        tool: Tool, inputs: dict[str, Any], context: ToolExecutionContext, shell: ManagedShellRun,
+        tool: Tool, inputs: dict[str, Any], context: ToolExecutionContext,
+        shell: ManagedShellRun, hard_deadline: float,
     ) -> tuple[ToolOutput, TaskStatus]:
         token = _current.set((tool.card, asyncio.current_task(), _Invocation(context.cwd, shell)))
+        remaining = max(0.0, hard_deadline - asyncio.get_running_loop().time())
         try:
-            with execution_environment_scope(context.execution_env), anyio.fail_after(context.hard_timeout):
+            with execution_environment_scope(context.execution_env), anyio.fail_after(remaining):
                 result = await tool.invoke(inputs, session=context.session)
             return result, "completed" if result.success else "failed"
         except TimeoutError:
@@ -177,15 +226,18 @@ class ToolRuntime:
         origin_turn_id: str,
         tool_call_id: str,
     ) -> ToolOutput:
-        """Execute a call admitted by AbilityManager and hand it off after spawn."""
+        """Run once; return the original result or transfer the same handle."""
         callback = self._callback
         policy = self.registry.get_policy(tool.card.name)
         if callback is None or policy is None or self.background_timeout(tool, inputs) is None:
             return ToolOutput(success=False, error="Background execution is unavailable.")
+        foreground_wait = self._foreground_wait(policy, inputs)
+        if foreground_wait is None:
+            return ToolOutput(success=False, error="Background execution is unavailable.")
         session_id = exec_ctx.session.get_session_id()
-        if sum(run.task.session_id == session_id and not run.handle.task.done()
-               for run in self._runs.values()) >= self._limit:
-            return ToolOutput(success=False, error="Too many background tasks; wait for an existing task to finish.")
+        explicit = foreground_wait == 0
+        if explicit and self._at_capacity(session_id):
+            return ToolOutput(success=False, error=_CAPACITY_ERROR)
         command = str(inputs.get("command") or "")
         description = inputs.get("description")
         label = description if isinstance(description, str) and description else command.partition("\n")[0]
@@ -193,24 +245,26 @@ class ToolRuntime:
             f"bg_{uuid4().hex}", session_id, self._generations.get(session_id, 0),
             tool.card.name, tool_call_id, origin_turn_id, label[:60] or tool.card.name,
         )
-        shell = ManagedShellRun(policy.excerpt_max_chars)
-        task = asyncio.create_task(self._invoke(tool, inputs, exec_ctx, shell))
-        run = _Run(identity, ToolExecutionHandle(task, shell), callback)
+        shell = ManagedShellRun(policy.excerpt_max_chars, keep_foreground_output=not explicit)
+        hard_deadline = asyncio.get_running_loop().time() + exec_ctx.hard_timeout
+        task = asyncio.create_task(self._invoke(tool, inputs, exec_ctx, shell, hard_deadline))
+        run = _Run(identity, ToolExecutionHandle(task, shell), callback, explicit=explicit)
         self._runs[identity.task_id] = run
         task.add_done_callback(lambda finished: self._finished(run, finished))
         try:
-            await asyncio.wait((task, shell.started), return_when=asyncio.FIRST_COMPLETED)
-            if run.discarded:
-                raise asyncio.CancelledError
-            if not shell.started.done():
-                result, _ = task.result()
-                return result  # Validation, safety checks or spawn failed before launch.
-            # Atomic handoff: either abort marks it discarded, or this makes the
-            # detached task invisible to turn cancellation.
+            if not await self._should_detach(run, foreground_wait, hard_deadline):
+                await asyncio.wait((task,))
+                if run.discarded:
+                    raise asyncio.CancelledError
+                return task.result()[0]
+
+            if not explicit and self._at_capacity(session_id):
+                return ToolOutput(success=False, error=_CAPACITY_ERROR)
+
+            # No await between the decision and ownership transfer. The turn
+            # owns all cleanup until this point, including a capacity rejection.
+            shell.discard_foreground_output()
             run.detached = True
-            if run.completion is not None and run.completion.status == "cancelled":
-                self._retire(run, run.completion)
-                raise asyncio.CancelledError
             self._publish_if_ready(run)
             return BackgroundLaunch(
                 success=True,
