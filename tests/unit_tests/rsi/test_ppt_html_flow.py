@@ -273,7 +273,7 @@ async def test_design_repairs_zero_width_container_before_publishing(tmp_path, m
     prompts = []
 
     async def invoke(_agent, inputs, root):
-        pages = root / "design-pages"
+        pages, = (root / "attempts").glob("*/design-pages")
         prompts.append(inputs["query"])
         if len(prompts) == 1:
             _css(pages)
@@ -336,7 +336,8 @@ async def test_default_flow_generates_and_repairs_without_ppt_skills(tmp_path, m
         assert [type(rail).__name__ for rail in agent["rails"]] == ["SysOperationRail"]
         if stage == "ppt-design":
             assert "否则按内置 HTML 规则写页" in inputs["query"]
-            write_pages(root / "design-pages", 1930)
+            pages, = (root / "attempts").glob("*/design-pages")
+            write_pages(pages, 1930)
         else:
             assert stage == "ppt-edit"
             page_agent, = agent["subagents"]
@@ -345,7 +346,8 @@ async def test_default_flow_generates_and_repairs_without_ppt_skills(tmp_path, m
             review = root / "rounds" / "1"
             issues = json.loads((review / "issue_list.json").read_text(encoding="utf-8"))["issues"]
             issue_id = next(issue["issue_id"] for issue in issues if issue["category"] == "spatial.overflow")
-            write_json(review / "edit_plan.json", {
+            repaired, = (root / "attempts").glob("*/repaired-pages")
+            write_json(repaired.parent / "edit_plan.json", {
                 "plan_id": "repair-overflow", "base_artifact_id": "ppt-v0", "source_issue_ids": [issue_id],
                 "edits": [{
                     "edit_id": "edit-2", "target": {"slide": 2}, "action": "visual_design",
@@ -353,10 +355,10 @@ async def test_default_flow_generates_and_repairs_without_ppt_skills(tmp_path, m
                     "acceptance_criteria": ["All text is inside the slide"], "source_issue_ids": [issue_id],
                 }],
             })
-            write_json(review / "repair_status.json", {
+            write_json(repaired.parent / "repair_status.json", {
                 "plan_id": "repair-overflow", "items": [{"issue_id": issue_id, "status": "fixed"}],
             })
-            write_pages(review / "repaired-pages", 120)
+            write_pages(repaired, 120)
         return {}
 
     monkeypatch.setattr(assembly_agent, "create_deep_agent", build_agent)

@@ -18,11 +18,14 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.brief import PptTaskSpec, load_saved_brief
-from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import Budget, BudgetExceeded, analysis_stage, budget_scope
+from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import (
+    Budget, BudgetExceeded, analysis_stage, budget_scope, current_budget, current_stop_event,
+)
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import APPROVED_CONTEXT_FILE, digest
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation import grade
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.issue_tracking import (
@@ -50,8 +53,11 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.readonly_recovery import (
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import (
     TERMINAL,
     FlowConfig,
+    advance_after_plan,
+    advance_after_review,
     load_json,
     load_task,
+    record_edit_result,
     task_lock,
     transition,
     write_json,
@@ -121,6 +127,7 @@ async def run_rounds(
     materials: list[str] | None = None,
     templates: list[str] | None = None,
     readonly_resume: str | None = None,
+    recover_interrupted: bool = False,
     failure_reason: str = "",
 ) -> FlowResult:
     """Advance a persistent task; return WAIT_USER until Brief confirmation."""
@@ -169,6 +176,8 @@ async def run_rounds(
         settings = FlowConfig.model_validate(task["config"]).model_copy(update={"max_tokens": None})
         task["config"] = settings.model_dump()
         write_json(root / "task.json", task)
+        if recover_interrupted and task["status"] not in TERMINAL:
+            _restore_confirmed_inputs(root, task)
         brief = (
             load_saved_brief((root / "brief.json").read_text(encoding="utf-8"))
             if (root / "brief.json").exists()
@@ -176,12 +185,14 @@ async def run_rounds(
         )
         if task["status"] in TERMINAL:
             return _result(task, brief)
+        _finish_publication(root)
         budget = Budget(root / "budget")
         budget.initialize(None, settings.max_runtime_seconds, analyze=task.get("stage_analysis") is True)
-        budget.recover()
+        budget.recover(discard_uncheckpointed_time=recover_interrupted)
         budget.start()
+        clock = asyncio.create_task(_checkpoint_runtime(budget)) if recover_interrupted else None
         recoverable_error = False
-        with budget_scope(budget.directory):
+        with budget_scope(budget.directory, stop_event=Event() if recover_interrupted else None):
             try:
                 budget.check()
                 if task["status"] == "INIT":
@@ -260,7 +271,7 @@ async def run_rounds(
                         )
                     task.update(wait_reason=None, question="")
                     transition(root, task, "RENDER" if task.get("current_artifact") else "GENERATE")
-                return await _optimize(
+                return await _run_optimization_stages(
                     root,
                     task,
                     brief,
@@ -269,6 +280,7 @@ async def run_rounds(
                     model,
                     model_name,
                     _OptimizationSteps(generate_deck or _design, evaluate_deck or _evaluate, modify_deck, plan_deck),
+                    recover_interrupted=recover_interrupted,
                 )
             except BudgetExceeded as exc:
                 log_event("task.budget_stop", "任务预算或终止条件触发", level="WARNING", reason=str(exc))
@@ -284,11 +296,34 @@ async def run_rounds(
                     transition(root, task, "STOPPED", f"执行失败：{type(exc).__name__}: {exc}")
                 return _result(task, brief)
             finally:
+                if clock is not None:
+                    clock.cancel()
                 budget.pause()
                 task["budget"] = budget.snapshot()
                 if not recoverable_error:
                     write_json(root / "task.json", task)
                 log_event("budget.summary", "任务消耗统计已保存", **task["budget"])
+
+
+async def _checkpoint_runtime(budget: Budget) -> None:
+    while True:
+        await asyncio.sleep(3)
+        budget.checkpoint_runtime()
+
+
+def _restore_confirmed_inputs(root: Path, task: dict) -> None:
+    brief = root / "brief.json"
+    confirmation = task.get("brief_confirmation") or {}
+    revision = confirmation.get("revision")
+    if not brief.is_file() and isinstance(revision, int):
+        saved = root / "briefs" / f"revision-{revision}.json"
+        if saved.is_file():
+            write_json(brief, load_saved_brief(saved.read_text(encoding="utf-8")).model_dump())
+    for kind, field in (("outline", "slides"), ("content", "pages")):
+        path = root / f"{kind}.json"
+        confirmed = task.get(f"confirmed_{kind}") or {}
+        if not path.is_file() and field in confirmed:
+            write_json(path, {field: confirmed[field]})
 
 
 def _artifact(record):
@@ -447,7 +482,9 @@ class _OptimizationSteps:
     plan_deck: Callable[..., Awaitable[Any]] | None
 
 
-async def _optimize(root, task, brief, settings, budget, model, model_name, steps):
+async def _run_optimization_stages(
+    root, task, brief, settings, budget, model, model_name, steps, *, recover_interrupted=False,
+):
     generate, evaluate, modify, plan_deck = steps.generate, steps.evaluate, steps.modify, steps.plan_deck
 
     @lru_cache(maxsize=1)
@@ -458,43 +495,53 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, step
 
     if generate is _design:
         generate = partial(_design, skill_mount=skill_mount)
-    # Successful outputs are committed before advancing. An interrupted side effect
-    # is never reissued without a committed result.
     if task.get("inflight"):
+        operation = task["inflight"]
         index_path = root / "artifact_index.json"
         index = json.loads(index_path.read_text(encoding="utf-8")) if index_path.exists() else {}
         request_id = (
             "flow-generate" if task["inflight"] == "generate" else f"flow-modify-{task['current_iteration'] + 1}"
         )
+        fence = task.get("inflight_index_size")
+        runs = index.get("runs", [])
+        if fence is not None and not 0 <= fence <= len(runs):
+            raise ValueError("Invalid PPT artifact index checkpoint")
         committed = [
             item
-            for item in index.get("runs", [])
-            if item.get("request_id") == request_id and item.get("status") == "success"
+            for item in runs[fence or 0:]
+            if item.get("status") == "success"
+            and (item.get("operation") == operation if fence is not None else item.get("request_id") == request_id)
         ]
-        if not committed or not resolve_artifact(root, committed[-1]["file_uri"]).is_file():
+        if len(committed) == 1 and (
+            _readable_deck(root, committed[0]) if recover_interrupted
+            else resolve_artifact(root, committed[0]["file_uri"]).is_file()
+        ):
+            item = committed[0]
+            if operation == "modify":
+                task["current_iteration"] += 1
+            task.update(
+                current_artifact={key: item[key] for key in ("artifact_id", "version", "file_uri")},
+                inflight=None, inflight_index_size=None, pending_edit_plan_id=None, wait_reason=None, question="",
+            )
+            transition(root, task, "RENDER", "复用已提交的演示文稿", recovered=True)
+        elif recover_interrupted and len(committed) <= 1:
+            task.update(inflight=None, inflight_index_size=None)
+            target = "GENERATE" if operation == "generate" else "RENDER"
+            transition(root, task, target, "重新执行中断的阶段", recovered=True)
+        else:
             transition(root, task, "STOPPED", "上次调用结果不明，保留产物，请核验后创建恢复任务")
             return _result(task, brief)
-        item = committed[-1]
-        log_event("artifact.recovered", "复用已成功提交的产物", artifact_id=item["artifact_id"])
-        if task["inflight"] == "modify":
-            task["current_iteration"] += 1
-        task.update(
-            current_artifact={key: item[key] for key in ("artifact_id", "version", "file_uri")},
-            inflight=None,
-            pending_edit_plan_id=None,
-            wait_reason=None,
-            question="",
-        )
-        transition(root, task, "RECOVERY", "找到已提交产物")
-        transition(root, task, "RENDER")
+    if recover_interrupted and task.get("current_artifact") and not _readable_deck(root, task["current_artifact"]):
+        _restore_missing_deck(root, task)
     if task["status"] == "GENERATE":
         task["inflight"] = "generate"
+        task["inflight_index_size"] = _artifact_index_size(root)
         write_json(root / "task.json", task)
         draft = await _call(root, task, settings, budget, "GENERATE", "generate", generate, brief, root, model)
         if draft.status != "success" or draft.artifact is None:
             transition(root, task, "STOPPED", f"初稿生成失败：{draft.execution.summary}")
             return _result(task, brief)
-        task.update(current_artifact=draft.artifact.model_dump(), inflight=None)
+        task.update(current_artifact=draft.artifact.model_dump(), inflight=None, inflight_index_size=None)
         transition(root, task, "RENDER")
     while True:
         budget.check()
@@ -507,7 +554,8 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, step
         report_path = review_dir / "evaluation_report.json"
         if evaluate is _evaluate:
             record, report = await _tracked_round(
-                root, task, brief, settings, budget, model, model_name, review_dir, record
+                root, task, brief, settings, budget, model, model_name, review_dir, record,
+                recover_interrupted=recover_interrupted,
             )
             artifact_id = record["artifact_id"]
             pptx = resolve_artifact(root, record["file_uri"])
@@ -515,7 +563,9 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, step
         else:
             report = _read_round_report(report_path)
         if report is not None and report.artifact_id != artifact_id:
-            raise ValueError("评估报告与当前版本不匹配")
+            if not recover_interrupted:
+                raise ValueError("评估报告与当前版本不匹配")
+            report = None
         if report is not None:
             if evaluate is not _evaluate:
                 log_event("evaluation.reused", "复用已保存的评估报告", report_path=str(report_path))
@@ -568,20 +618,22 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, step
                        "layout_only_slides": task.get("content_blocked_slides", [])}
         write_json(review_dir / "issue_list.json", carried)
         write_json(root / "task.json", task)
-        if (root / "cancel.json").exists():
-            raise BudgetExceeded("用户终止")
-        if _passed(report, settings):
-            transition(root, task, "COMPLETED", "达到质量目标")
+        advance_after_review(root, task, settings, qualified=_passed(report, settings), check_budget=budget.check)
+        if task["status"] in TERMINAL:
             return _result(task, brief)
-        budget.check()
-        if iteration >= task["max_iterations"]:
-            transition(root, task, "STOPPED", "达到最大优化轮次")
-            return _result(task, brief)
-        if task["low_gain_rounds"] >= settings.convergence_rounds:
-            transition(root, task, "CONVERGED", "连续优化收益不足")
-            return _result(task, brief)
-        transition(root, task, "PLAN")
+        if recover_interrupted:
+            task["edit_checkpoint"] = {"artifact": record, "iteration": iteration}
         finished = None
+        saved_plan = None
+        if recover_interrupted and task.get("pending_edit_plan_id"):
+            from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.pipeline import load_edit_plan
+
+            try:
+                candidate_plan = load_edit_plan(review_dir / "edit_plan.json")
+                if candidate_plan.plan_id == task["pending_edit_plan_id"] and candidate_plan.base_artifact_id == artifact_id:
+                    saved_plan = candidate_plan
+            except (OSError, ValueError):
+                pass
         if plan_deck is None:
             task["inflight"] = "modify"
             task["inflight_index_size"] = _artifact_index_size(root)
@@ -591,6 +643,8 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, step
                 partial(_edit_round, skill_mount=skill_mount), root, report, review_dir, pptx, model,
             )
             plan = finished.plan
+        elif saved_plan is not None:
+            plan = saved_plan
         else:
             plan = await _call(
                 root, task, settings, budget, "PLAN", f"plan-{iteration}",
@@ -604,18 +658,17 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, step
             target_slides=[edit.target.slide for edit in plan.edits],
             plan_path=str(review_dir / "edit_plan.json") if plan.edits else None,
         )
-        if not plan.edits:
-            task["inflight"] = None
-            transition(root, task, "STOPPED", "未达标且没有可执行的修改")
+        if plan.edits:
+            write_json(review_dir / "edit_plan.json", plan.model_dump())
+            task["pending_edit_plan_id"] = plan.plan_id
+            if evaluate is _evaluate:
+                targets = {item.target.slide for item in plan.edits}
+                task["pending_target_slides"] = (
+                    [number for number, _ in _slide_texts(pptx)] if None in targets else sorted(targets)
+                )
+        advance_after_plan(root, task, has_edits=bool(plan.edits))
+        if task["status"] in TERMINAL:
             return _result(task, brief)
-        write_json(review_dir / "edit_plan.json", plan.model_dump())
-        task["pending_edit_plan_id"] = plan.plan_id
-        if evaluate is _evaluate:
-            targets = {item.target.slide for item in plan.edits}
-            task["pending_target_slides"] = (
-                [number for number, _ in _slide_texts(pptx)] if None in targets else sorted(targets)
-            )
-        transition(root, task, "EXECUTE")
         task["inflight"] = "modify"
         if finished is None:
             task["inflight_index_size"] = _artifact_index_size(root)
@@ -642,22 +695,61 @@ async def _optimize(root, task, brief, settings, budget, model, model_name, step
                 f"flow-modify-{iteration + 1}",
                 model,
             )
-        if revised.status != "success" or revised.artifact is None:
-            transition(root, task, "STOPPED", f"修改失败：{revised.execution.summary}")
+        record_edit_result(root, task, revised)
+        if task["status"] in TERMINAL:
             return _result(task, brief)
-        task.update(
-            current_iteration=iteration + 1,
-            current_artifact=revised.artifact.model_dump(),
-            pending_edit_plan_id=None,
-            inflight=None,
-            inflight_index_size=None,
-        )
         from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.issue_list import note_repair
 
         noted = note_repair(root, review_dir / "repair_status.json")
         if noted is not None:
             write_json(review_dir / "issue_list.json", {**carried, "issues": noted["issues"]})
         transition(root, task, "RENDER")
+
+
+def _readable_deck(root: Path, record: dict) -> bool:
+    try:
+        with zipfile.ZipFile(resolve_artifact(root, record["file_uri"])) as archive:
+            return "ppt/presentation.xml" in archive.namelist()
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+        return False
+
+
+def _restore_missing_deck(root: Path, task: dict) -> None:
+    previous = task.get("edit_checkpoint") or {}
+    artifact = previous.get("artifact")
+    task.update(inflight=None, inflight_index_size=None, pending_edit_plan_id=None, pending_target_slides=[])
+    if not artifact or not _readable_deck(root, artifact):
+        offset = task.get("review_offset", 0)
+        rounds = sorted(
+            (path for path in (root / "rounds").glob("*") if path.name.isdigit()),
+            key=lambda path: int(path.name), reverse=True,
+        )
+        for directory in rounds:
+            iteration = int(directory.name) - 1 - offset
+            if not 0 <= iteration < task["current_iteration"]:
+                continue
+            report = _read_round_report(directory / "evaluation_report.json")
+            if report is None:
+                continue
+            candidate = task["versions"].get(report.artifact_id, {}).get("artifact")
+            if candidate and _readable_deck(root, candidate):
+                previous = {"artifact": candidate, "iteration": iteration}
+                artifact = candidate
+                break
+    if artifact and _readable_deck(root, artifact):
+        task.update(current_artifact=artifact, current_iteration=previous["iteration"], edit_checkpoint=None)
+        if task.get("accepted_artifact") and not _readable_deck(root, task["accepted_artifact"]):
+            task.update(accepted_artifact=None, accepted_report_path=None)
+        transition(root, task, "RENDER", "回到最近的有效演示文稿", recovered=True)
+        return
+    task.update(
+        current_artifact=None, accepted_artifact=None, accepted_report_path=None,
+        last_trial_report=None, last_review=None, best_artifact=None, best_artifact_id=None,
+        low_gain_rounds=0, edit_checkpoint=None,
+        review_offset=max((int(path.name) for path in (root / "rounds").glob("*") if path.name.isdigit()), default=0)
+        - task["current_iteration"],
+    )
+    transition(root, task, "GENERATE", "从已确认的需求重新生成", recovered=True)
 
 
 def _artifact_index_size(root: Path) -> int:
@@ -696,7 +788,9 @@ def _accepted_report(root: Path, task: dict, round_dir: Path, artifact_id: str) 
     return None
 
 
-async def _tracked_round(root, task, brief, settings, budget, model, model_name, directory, candidate):
+async def _tracked_round(
+    root, task, brief, settings, budget, model, model_name, directory, candidate, *, recover_interrupted=False,
+):
     """Select an evaluated candidate before committing the official issue list."""
     approved_context = {
         name: task[f"confirmed_{name}"] for name in ("outline", "content") if task.get(f"confirmed_{name}")
@@ -711,12 +805,20 @@ async def _tracked_round(root, task, brief, settings, budget, model, model_name,
             and decision.get("coverage_reference_sha256") == coverage_reference_sha256
         ):
             report = _read_round_report(root / decision["report"])
-            if report is None or report.artifact_id != decision["artifact"]["artifact_id"]:
+            if report is not None and report.artifact_id == decision["artifact"]["artifact_id"] and (
+                not recover_interrupted or _readable_deck(root, decision["artifact"])
+            ):
+                return _apply_selection(root, task, report_path, decision, report)
+            if not recover_interrupted:
                 raise ValueError("已保存的评估决策与报告不匹配")
-            return _apply_selection(root, task, report_path, decision, report)
 
     candidate_id = candidate["artifact_id"]
-    baseline = _accepted_report(root, task, directory, candidate_id)
+    try:
+        baseline = _accepted_report(root, task, directory, candidate_id)
+    except ValueError:
+        if not recover_interrupted:
+            raise
+        baseline = None
     cache_location = task.get("last_trial_report")
     cache = (_read_round_report(root / cache_location) if cache_location else None) or baseline
     revision = task.get("brief_revision", 0)
@@ -1024,25 +1126,43 @@ def report_from_review(payload: dict[str, Any], artifact_id: str, evaluation_id:
 
 
 async def _outline_stage(root: Path, task: dict, model: Any, outline_deck) -> None:
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.pipeline import present_outline
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.pipeline import load_outline_document, present_outline
 
     path = root / "outline.json"
-    if outline_deck is not None:
-        await outline_deck(root, model)
-    else:
-        await _invoke_outline(root, path, model)
+    checkpoint = root / "checkpoints" / f"outline-{task['brief_revision']}.json"
+    if not checkpoint.is_file():
+        if outline_deck is not None:
+            await outline_deck(root, model)
+            source = path
+        else:
+            source = _attempt_directory(root) / path.name
+            await _invoke_outline(root, source, model)
+        write_json(checkpoint, load_outline_document(source))
+    write_json(path, load_outline_document(checkpoint))
     present_outline(root, task, path)
 
 
 async def _content_stage(root: Path, task: dict, model: Any, content_deck) -> None:
-    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.pipeline import present_content
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.pipeline import load_content_document, present_content
 
     path = root / "content.json"
-    if content_deck is not None:
-        await content_deck(root, model)
-    else:
-        await _invoke_content(root, path, model)
+    checkpoint = root / "checkpoints" / f"content-{task['brief_revision']}.json"
+    if not checkpoint.is_file():
+        if content_deck is not None:
+            await content_deck(root, model)
+            source = path
+        else:
+            source = _attempt_directory(root) / path.name
+            await _invoke_content(root, source, model)
+        write_json(checkpoint, load_content_document(source))
+    write_json(path, load_content_document(checkpoint))
     present_content(root, task, path)
+
+
+def _attempt_directory(root: Path) -> Path:
+    path = root / "attempts" / uuid4().hex
+    path.mkdir(parents=True)
+    return path
 
 
 _HTML_FORMAT = (
@@ -1073,7 +1193,7 @@ async def _invoke_outline(root: Path, path: Path, model: Any) -> None:
 
     if model is None:
         raise RuntimeError("没有可执行的模型")
-    agent = create_ppt_outline_agent(workspace=root / "outline-agent", model=model)
+    agent = create_ppt_outline_agent(workspace=path.parent / "outline-agent", model=model)
     await invoke_until_valid(
         agent=agent,
         query=build_outline_instruction(brief_path=root / "brief.json", output_path=path),
@@ -1092,7 +1212,7 @@ async def _invoke_content(root: Path, path: Path, model: Any) -> None:
 
     if model is None:
         raise RuntimeError("没有可执行的模型")
-    agent = create_ppt_content_agent(workspace=root / "content-agent", model=model)
+    agent = create_ppt_content_agent(workspace=path.parent / "content-agent", model=model)
     await invoke_until_valid(
         agent=agent,
         query=build_content_instruction(
@@ -1114,16 +1234,15 @@ async def _design(
     from openjiuwen.rsi.artifact_rsi.ppt_opt.agents.design import build_design_instruction, create_ppt_design_agent
 
     root = Path(workspace)
-    pages = root / "design-pages"
-    if pages.exists():
-        shutil.rmtree(pages)
-    pages.mkdir(parents=True)
+    attempt = _attempt_directory(root)
+    pages = attempt / "design-pages"
+    pages.mkdir()
     if model is None:
         return _failed_result("flow-generate", "没有可执行的模型")
     from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.format_repair import file_text, invoke_until_valid, require_html_pages
 
     agent = create_ppt_design_agent(
-        workspace=root / "design-agent", model=model, skill_mount=skill_mount() if skill_mount else None,
+        workspace=attempt / "design-agent", model=model, skill_mount=skill_mount() if skill_mount else None,
     )
 
     async def _validate(_result: Any) -> SkillResult:
@@ -1200,9 +1319,10 @@ async def _edit_round(
     if model is None:
         raise RuntimeError("没有可执行的模型")
     issue_path = review_dir / "issue_list.json"
-    plan_path = review_dir / "edit_plan.json"
+    attempt = _attempt_directory(root)
+    plan_path = attempt / "edit_plan.json"
     rubric_path = review_dir / "edit_rubrics.json"
-    status_path = review_dir / "repair_status.json"
+    status_path = attempt / "repair_status.json"
     write_edit_rubrics(rubric_path, report, root)
     if not issue_path.is_file():
         from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.issue_list import update_issue_list
@@ -1216,12 +1336,10 @@ async def _edit_round(
         write_json(issue_path, carried)
     pages = pptx.with_suffix("") / "pages"
     artifact = pages if pages.is_dir() else pptx
-    repaired = review_dir / "repaired-pages"
-    if repaired.exists():
-        shutil.rmtree(repaired)
-    repaired.mkdir(parents=True)
+    repaired = attempt / "repaired-pages"
+    repaired.mkdir()
     agent = create_ppt_edit_agent(
-        workspace=root / "edit-agent", model=model, skill_mount=skill_mount() if skill_mount else None,
+        workspace=attempt / "edit-agent", model=model, skill_mount=skill_mount() if skill_mount else None,
     )
 
     def _check(_result: Any) -> Any:
@@ -1268,6 +1386,8 @@ async def _edit_round(
     )
     if not plan.edits:
         return _EditRoundResult(plan, None)
+    write_json(review_dir / "edit_plan.json", plan.model_dump())
+    write_json(review_dir / "repair_status.json", load_json(attempt, "repair_status.json"))
     published = await _publish_pages(
         root, repaired, f"flow-modify-{plan.plan_id}", "modify", "修复稿已导出", plan.plan_id,
     )
@@ -1283,10 +1403,9 @@ async def _edit_stage(
     if model is None:
         return _failed_result(f"flow-modify-{plan.plan_id}", "没有可执行的模型")
     pages = pptx.with_suffix("") / "pages"
-    repaired = review_dir / "repaired-pages"
-    if repaired.exists():
-        shutil.rmtree(repaired)
-    repaired.mkdir(parents=True)
+    attempt = _attempt_directory(root)
+    repaired = attempt / "repaired-pages"
+    repaired.mkdir()
     from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.format_repair import (
         file_text,
         invoke_until_valid,
@@ -1294,13 +1413,13 @@ async def _edit_stage(
         require_repair_status,
     )
 
-    status_path = review_dir / "repair_status.json"
+    status_path = attempt / "repair_status.json"
     rubric_path = review_dir / "edit_rubrics.json"
     issue_ids = set(plan.source_issue_ids)
     for edit in plan.edits:
         issue_ids.update(edit.source_issue_ids)
     agent = create_ppt_edit_agent(
-        workspace=root / "edit-agent", model=model, skill_mount=skill_mount() if skill_mount else None,
+        workspace=attempt / "edit-agent", model=model, skill_mount=skill_mount() if skill_mount else None,
     )
 
     def _check(_result: Any) -> None:
@@ -1337,6 +1456,7 @@ async def _edit_stage(
         format_hint=_HTML_FORMAT + _STATUS_FORMAT,
         preview=_preview,
     )
+    write_json(review_dir / "repair_status.json", load_json(attempt, "repair_status.json"))
     return await _publish_pages(root, repaired, f"flow-modify-{plan.plan_id}", "modify", "修复稿已导出", plan.plan_id)
 
 
@@ -1355,32 +1475,22 @@ async def _publish_pages(
 
     started = time.monotonic()
     assigned = assign_artifact(root, operation=operation, plan_id=plan_id)
-    output = root / "artifacts" / f"{assigned.artifact_id}.pptx"
-    output.parent.mkdir(parents=True, exist_ok=True)
+    attempt = _attempt_directory(root)
     try:
-        if output.exists():
-            raise ValueError("目标产物已存在")
-        count = await export_deck(pages, output)
-        kept = output.with_suffix("") / "pages"
-        if kept.exists():
-            raise ValueError("页面目录已存在")
-        shutil.copytree(pages, kept)
+        count = await export_deck(pages, attempt / "deck.pptx")
+        shutil.copytree(pages, attempt / "source" / "pages")
     except Exception as exc:
         if retry_render_error and isinstance(exc, SlideRenderError):
             raise
         commit_run(root, request_id=request_id, operation=operation, status="failed", plan_id=plan_id)
         reason = str(exc).strip() or type(exc).__name__
         return _failed_result(request_id, f"HTML 生成或转换失败：{reason}", int(time.monotonic() - started))
-    commit_run(
-        root,
-        request_id=request_id,
-        operation=operation,
-        status="success",
-        plan_id=plan_id,
-        artifact_id=assigned.artifact_id,
-        version=assigned.version,
-        file_uri=assigned.file_uri,
-    )
+    write_json(root / "pending_publication.json", {
+        "attempt": attempt.name,
+        "request_id": request_id, "operation": operation, "plan_id": plan_id,
+        "artifact_id": assigned.artifact_id, "version": assigned.version, "file_uri": assigned.file_uri,
+    })
+    _finish_publication(root)
     return SkillResult(
         request_id=request_id,
         status="success",
@@ -1394,6 +1504,31 @@ async def _publish_pages(
     )
 
 
+def _finish_publication(root: Path) -> None:
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.versions import commit_run
+
+    marker = root / "pending_publication.json"
+    if not marker.is_file():
+        return
+    record = load_json(root, marker.name)
+    attempt_id = record.pop("attempt")
+    if not re.fullmatch(r"[0-9a-f]{32}", attempt_id):
+        raise ValueError("Invalid PPT publication attempt")
+    index = root / "artifact_index.json"
+    runs = load_json(root, index.name).get("runs", []) if index.is_file() else []
+    if not any(run["artifact_id"] == record["artifact_id"] and run["status"] == "success" for run in runs):
+        output = resolve_artifact(root, record["file_uri"])
+        output.parent.mkdir(parents=True, exist_ok=True)
+        attempt = root / "attempts" / attempt_id
+        for source, target in ((attempt / "source", output.with_suffix("")), (attempt / "deck.pptx", output)):
+            if source.exists() and not target.exists():
+                source.rename(target)
+            elif source.exists() or not target.exists():
+                raise ValueError(f"Cannot reconcile PPT publication: {target.name}")
+        commit_run(root, status="success", **record)
+    marker.unlink()
+
+
 def _failed_result(request_id: str, summary: str, runtime: int = 0) -> SkillResult:
     return SkillResult(
         request_id=request_id,
@@ -1401,6 +1536,22 @@ def _failed_result(request_id: str, summary: str, runtime: int = 0) -> SkillResu
         execution=ExecutionReport(summary=summary),
         usage=UsageReport(runtime_seconds=runtime),
     )
+
+
+async def _evaluation_call(function, *args, **kwargs):
+    """Keep the workspace locked until a non-cancellable evaluation worker exits."""
+    worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        stop_event = current_stop_event()
+        if stop_event is not None:
+            stop_event.set()
+        budget = current_budget()
+        if budget is not None:
+            budget.pause()
+        await asyncio.gather(worker, return_exceptions=True)
+        raise
 
 
 async def _evaluate(
@@ -1435,7 +1586,7 @@ async def _evaluate(
     )
     with evaluation_endpoint(model) as endpoint:
         endpoint_hash = digest(endpoint)
-        cached_content = await asyncio.to_thread(_native_report, workspace, cache, "content")
+        cached_content = _native_report(workspace, cache, "content")
         cached_visual = _native_report(workspace, cache, "visual")
         if cached_content.get("model") != review_model or cached_content.get("endpoint_hash") != endpoint_hash:
             cached_content = {}
@@ -1446,7 +1597,7 @@ async def _evaluate(
         ]:
             write_json(run_path / "blueprint.json", prior_blueprint)
         with analysis_stage("evaluation_preparation"):
-            captured = await asyncio.to_thread(capture_artifact, pptx, review_dir / "visual", len(slide_texts))
+            captured = await _evaluation_call(capture_artifact, pptx, review_dir / "visual", len(slide_texts))
         artifact_snapshots = captured[0] if page_files(pages_directory(pptx)) else None
         kwargs = {"baseline": cached_content} if cached_content else {}
         open_issues = [
@@ -1463,18 +1614,18 @@ async def _evaluate(
             review_options["probes"] = [
                 probe for probe in grade.DEFAULT_PROBES if probe not in {"B01", "B07", "B09", "B10"}
             ]
-        raw = await asyncio.to_thread(
+        raw = await _evaluation_call(
             review_run, run_path, review_dir / "review", review_options,
             artifact_snapshots=artifact_snapshots, **kwargs,
         )
-        visual = await asyncio.to_thread(
+        visual = await _evaluation_call(
             review_artifact_visual, pptx, review_dir / "visual", len(slide_texts),
             captured=captured, baseline=cached_visual,
         )
         report = report_from_review(raw, artifact_id, evaluation_id)
         _add_verification_context(report.issues, raw.get("probes", []))
         visual_issues = [_quality_issue(item, index) for index, item in enumerate(visual["issues"], start=1)]
-        grading = await asyncio.to_thread(
+        grading = await _evaluation_call(
             grade.grade_deck,
             workspace,
             brief_revision,
@@ -1487,13 +1638,13 @@ async def _evaluate(
             coverage_reference_sha256=digest(_review_reference(requirement, brief, approved_context)),
             review_request=review_dir / "review" / "request.json",
         )
-        findings, dedup_status, dedup_error = await asyncio.to_thread(
+        findings, dedup_status, dedup_error = await _evaluation_call(
             deduplicate_probe_issues, [*report.issues, *visual_issues], grading.issues, previous_issues, review_model,
         )
         grading.report.deduplication_status = dedup_status
         grading.report.deduplication_error = dedup_error
         audit = []
-        checks = await asyncio.to_thread(
+        checks = await _evaluation_call(
             verify_open, previous_issues, slide_texts, captured[0], "", review_model,
             content_report=raw, grading=grading,
             audit=audit,

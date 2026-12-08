@@ -5,9 +5,10 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import current_attempt_id, current_budget
+from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import current_attempt_id, current_budget, current_stop_event
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.contracts import APPROVED_CONTEXT_FILE, summarize_records
 from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.editorial import (
     EDITORIAL_PROBE_ID,
@@ -251,10 +252,7 @@ def review_pages(pages, output_dir, options=None, baseline=None, *, reuse_artifa
             local_record = editorial_probe(snapshots)
             command = [str(python), "-m", "openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.worker", str(request_path)]
             with (output_dir / "worker.log").open("w") as log:
-                subprocess.run(
-                    command, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=options.get("timeout", 1800),
-                    env=evaluation_worker_env(),
-                )
+                _run_probe_worker(command, log, options.get("timeout", 1800))
             result = json.loads((output_dir / "result.json").read_text(encoding="utf-8"))
             frozen.verify()
             report.update(result)
@@ -283,6 +281,34 @@ def review_pages(pages, output_dir, options=None, baseline=None, *, reuse_artifa
     report["report_path"] = str(output_dir / "report.json")
     write_json(output_dir / "report.json", report)
     return report
+
+
+def _run_probe_worker(command, log, timeout):
+    env = evaluation_worker_env()
+    stop = current_stop_event()
+    if stop is None:
+        subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=timeout, env=env)
+        return
+    if stop.is_set():
+        raise InterruptedError("PPT evaluation stopped")
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=env) as process:
+        try:
+            while not stop.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    exit_code = process.wait(timeout=min(remaining, 0.25))
+                except subprocess.TimeoutExpired:
+                    continue
+                if exit_code:
+                    raise subprocess.CalledProcessError(exit_code, command)
+                return
+            raise InterruptedError("PPT evaluation stopped")
+        finally:
+            if process.poll() is None:
+                process.kill()
 
 
 def _matches_page_snapshot(page):

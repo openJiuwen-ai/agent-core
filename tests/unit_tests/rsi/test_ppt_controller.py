@@ -1,13 +1,17 @@
 """User gates, final validation, recovery and stopping behavior."""
 
 import asyncio
+import json
+import sys
+from threading import Event, Timer
+from zipfile import ZipFile
 
 import pytest
 from filelock import Timeout
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt import cancel_task, confirm_brief, revise_brief
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.brief import PptTaskSpec
-from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import current_budget
+from openjiuwen.rsi.artifact_rsi.ppt_opt.budget import budget_scope, current_budget
 from openjiuwen.rsi.artifact_rsi.ppt_opt.flow import BriefTurn, report_from_review, run_rounds
 from openjiuwen.rsi.artifact_rsi.ppt_opt.versions import ArtifactRecord, ExecutionReport, SkillResult, commit_run
 from tests.unit_tests.rsi.ppt_plan_fixture import plan_deck
@@ -208,6 +212,24 @@ def test_cancellation_and_exclusive_execution(tmp_path):
     assert "generate" not in seen
 
 
+def test_cancellation_during_passing_review_stops_task(tmp_path):
+    options, seen = callbacks(passes_at=0)
+    evaluate = options["evaluate_deck"]
+
+    async def evaluate_then_cancel(*args):
+        report = await evaluate(*args)
+        cancel_task(tmp_path)
+        return report
+
+    options["evaluate_deck"] = evaluate_then_cancel
+    result = confirmed(tmp_path, options)
+
+    assert result.status == "STOPPED"
+    assert result.stop_reason == "用户终止"
+    assert result.artifact_qualified
+    assert seen == ["align", "generate", "evaluate:ppt-v0"]
+
+
 def test_interrupted_generation_recovers_committed_artifact(tmp_path):
     options, seen = callbacks(0)
     waiting = run(tmp_path, options)
@@ -243,6 +265,110 @@ def test_interrupted_generation_does_not_blindly_repeat(tmp_path):
     assert result.status == "STOPPED"
     assert "结果不明" in result.stop_reason
     assert "generate" not in seen
+
+
+def test_swarm_resume_retries_uncommitted_generation(tmp_path):
+    options, seen = callbacks(0)
+    waiting = run(tmp_path, options, recover_interrupted=True)
+    confirm_brief(tmp_path, waiting.brief_revision)
+    task = load_task(tmp_path)
+    task.update(status="GENERATE", inflight="generate", inflight_index_size=0)
+    write_json(tmp_path / "task.json", task)
+
+    assert run(tmp_path, options, recover_interrupted=True).status == "COMPLETED"
+    assert seen == ["align", "generate", "evaluate:ppt-v0"]
+
+
+def test_swarm_resume_finishes_publication_after_process_exit(tmp_path):
+    options, seen = callbacks(0)
+    waiting = run(tmp_path, options, recover_interrupted=True)
+    confirm_brief(tmp_path, waiting.brief_revision)
+    task = load_task(tmp_path)
+    task.update(status="GENERATE", inflight="generate", inflight_index_size=0)
+    write_json(tmp_path / "task.json", task)
+    attempt_id = "a" * 32
+    attempt = tmp_path / "attempts" / attempt_id
+    attempt.mkdir(parents=True)
+    with ZipFile(attempt / "deck.pptx", "w") as deck:
+        deck.writestr("ppt/presentation.xml", "<presentation/>")
+    # The process exited after moving the source pages, but before publishing the deck.
+    (tmp_path / "artifacts" / "ppt-v0" / "pages").mkdir(parents=True)
+    write_json(tmp_path / "pending_publication.json", {
+        "attempt": attempt_id, "request_id": "flow-generate", "operation": "generate",
+        "plan_id": "", "artifact_id": "ppt-v0", "version": "V0", "file_uri": "artifact://ppt-v0",
+    })
+
+    assert run(tmp_path, options, recover_interrupted=True).status == "COMPLETED"
+    assert run(tmp_path, options, recover_interrupted=True).status == "COMPLETED"
+    assert seen == ["align", "evaluate:ppt-v0"]
+    index = json.loads((tmp_path / "artifact_index.json").read_text(encoding="utf-8"))
+    assert [entry["artifact_id"] for entry in index["runs"]] == ["ppt-v0"]
+    assert index["next_version"] == 1
+
+
+def test_resume_reuses_an_earlier_review_when_the_current_deck_is_missing(tmp_path):
+    options, seen = callbacks(0)
+    waiting = run(tmp_path, options, recover_interrupted=True)
+    confirm_brief(tmp_path, waiting.brief_revision)
+    task = load_task(tmp_path)
+    previous = artifact(0).artifact.model_dump()
+    task.update(
+        status="RENDER", current_iteration=1, current_artifact=artifact(1).artifact.model_dump(),
+        versions={"ppt-v0": {"artifact": previous}},
+    )
+    write_json(tmp_path / "task.json", task)
+    deck = tmp_path / "artifacts" / "ppt-v0.pptx"
+    deck.parent.mkdir()
+    with ZipFile(deck, "w") as archive:
+        archive.writestr("ppt/presentation.xml", "<presentation/>")
+    report = report_from_review({"status": "passed", "issues": []}, "ppt-v0", "existing-review")
+    write_json(tmp_path / "rounds" / "1" / "evaluation_report.json", report.model_dump())
+
+    result = run(tmp_path, options, recover_interrupted=True)
+    assert result.status == "COMPLETED"
+    assert result.artifact.artifact.artifact_id == "ppt-v0"
+    assert seen == ["align"]
+
+
+def test_stop_interrupts_probe_subprocess(tmp_path):
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.evaluation.coordinator import _run_probe_worker
+
+    stop = Event()
+    timer = Timer(1, stop.set)
+    timer.start()
+    try:
+        with budget_scope(None, stop_event=stop), (tmp_path / "worker.log").open("w") as log:
+            with pytest.raises(InterruptedError, match="PPT evaluation stopped"):
+                _run_probe_worker([sys.executable, "-c", "import time; time.sleep(30)"], log, 6)
+    finally:
+        timer.cancel()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_generation_can_resume_same_workspace(tmp_path):
+    options, seen = callbacks(0)
+    waiting = await run_rounds("test topic", workspace=tmp_path, **options, recover_interrupted=True)
+    confirm_brief(tmp_path, waiting.brief_revision)
+    started = asyncio.Event()
+
+    async def interrupted(*args):
+        started.set()
+        await asyncio.Event().wait()
+
+    task = asyncio.create_task(run_rounds(
+        "test topic", workspace=tmp_path, **{**options, "generate_deck": interrupted}, recover_interrupted=True,
+    ))
+    await asyncio.wait_for(started.wait(), 3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    saved = load_task(tmp_path)
+    assert (saved["status"], saved["inflight"]) == ("GENERATE", "generate")
+    assert saved["budget"]["active_since"] is None
+
+    result = await run_rounds("test topic", workspace=tmp_path, **options, recover_interrupted=True)
+    assert result.status == "COMPLETED"
+    assert seen == ["align", "generate", "evaluate:ppt-v0"]
 
 
 def test_retries_are_bounded(tmp_path):

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from threading import Event
 from types import MethodType
 from uuid import uuid4
 
@@ -17,6 +19,7 @@ from openjiuwen.rsi.artifact_rsi.ppt_opt.flow.state import write_json
 
 _STAGE: ContextVar[str | None] = ContextVar("ppt_analysis_attempt", default=None)
 _CURRENT: ContextVar[Budget | None] = ContextVar("ppt_budget", default=None)
+_STOP_EVENT: ContextVar[Event | None] = ContextVar("ppt_stop_event", default=None)
 
 
 class BudgetExceeded(RuntimeError):
@@ -122,8 +125,18 @@ class Budget:
                 data["used_tokens"] += max(0, int(total))
             write_json(self.directory / "calls" / f"{call_id}.json", record)
 
-    def recover(self) -> None:
+    def checkpoint_runtime(self) -> None:
+        """Persist active time so restart never charges the offline interval."""
         with self._data() as data:
+            if data["active_since"] is not None:
+                now = time.time()
+                data["used_runtime_seconds"] += max(0, now - data["active_since"])
+                data["active_since"] = now
+
+    def recover(self, *, discard_uncheckpointed_time: bool = False) -> None:
+        with self._data() as data:
+            if discard_uncheckpointed_time:
+                data["active_since"] = None
             if any(call["status"] == "pending" for call in data["calls"].values()):
                 data["complete"] = False
 
@@ -132,13 +145,19 @@ def current_budget() -> Budget | None:
     return _CURRENT.get()
 
 
+def current_stop_event() -> Event | None:
+    return _STOP_EVENT.get()
+
+
 @contextmanager
-def budget_scope(directory, *, attempt_id=None):
+def budget_scope(directory, *, attempt_id=None, stop_event: Event | None = None):
     stage_token = _STAGE.set(attempt_id)
     token = _CURRENT.set(Budget(directory) if directory else None)
+    stop_token = _STOP_EVENT.set(stop_event)
     try:
         yield _CURRENT.get()
     finally:
+        _STOP_EVENT.reset(stop_token)
         _CURRENT.reset(token)
         _STAGE.reset(stage_token)
 
@@ -174,6 +193,9 @@ def analysis_stage(kind, *, iteration=None, artifact_id=None):
     status = "completed"
     try:
         yield result
+    except asyncio.CancelledError:
+        status = "interrupted"
+        raise
     except BaseException:
         status = "failed"
         raise

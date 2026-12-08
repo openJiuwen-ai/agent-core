@@ -3,8 +3,10 @@
 import json
 import os
 import time
+from collections.abc import Callable
 from enum import Enum
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from filelock import FileLock
@@ -12,6 +14,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from openjiuwen.rsi.artifact_rsi.ppt_opt.logging import PptLoggingConfig, bind_context, log_event
 from openjiuwen.rsi.artifact_rsi.ppt_opt.schema.skills import PptSkillConfig
+
+if TYPE_CHECKING:
+    from openjiuwen.rsi.artifact_rsi.ppt_opt.versions import SkillResult
 
 
 class TaskStatus(str, Enum):
@@ -113,10 +118,54 @@ def load_task(root: Path) -> dict:
     return data
 
 
-def transition(root: Path, task: dict, status: str, reason: str = "") -> None:
+def advance_after_review(
+    root: Path, task: dict, config: FlowConfig, *, qualified: bool, check_budget: Callable[[], None],
+) -> None:
+    """Persist the decision to plan another edit or finish the task."""
+    if (root / "cancel.json").exists():
+        check_budget()
+    if qualified:
+        transition(root, task, "COMPLETED", "达到质量目标")
+        return
+    check_budget()
+    if task["current_iteration"] >= task["max_iterations"]:
+        transition(root, task, "STOPPED", "达到最大优化轮次")
+    elif task["low_gain_rounds"] >= config.convergence_rounds:
+        transition(root, task, "CONVERGED", "连续优化收益不足")
+    else:
+        transition(root, task, "PLAN")
+
+
+def advance_after_plan(root: Path, task: dict, *, has_edits: bool) -> None:
+    """Proceed with an actionable plan or stop at the reviewed version."""
+    if has_edits:
+        transition(root, task, "EXECUTE")
+    else:
+        task["inflight"] = None
+        transition(root, task, "STOPPED", "未达标且没有可执行的修改")
+
+
+def record_edit_result(root: Path, task: dict, result: "SkillResult") -> None:
+    """Stop after a failed edit or stage the new version for review."""
+    if result.status != "success" or result.artifact is None:
+        transition(root, task, "STOPPED", f"修改失败：{result.execution.summary}")
+        return
+    task.update(
+        current_iteration=task["current_iteration"] + 1,
+        current_artifact=result.artifact.model_dump(),
+        pending_edit_plan_id=None,
+        inflight=None,
+        inflight_index_size=None,
+    )
+
+
+def transition(root: Path, task: dict, status: str, reason: str = "", *, recovered: bool = False) -> None:
     old = task["status"]
     if old != status:
-        if old in TERMINAL or (status not in {"STOPPED", "RECOVERY"} and status not in _NEXT.get(old, set())):
+        allowed = _NEXT.get(old, set()) | {"STOPPED", "RECOVERY"}
+        if recovered:
+            allowed |= _NEXT["RECOVERY"]
+        if old in TERMINAL or status not in allowed:
             raise ValueError(f"Illegal PPT transition: {old} -> {status}")
         task.setdefault("history", []).append({"from": old, "to": status, "reason": reason, "at": time.time()})
     task["status"] = TaskStatus(status).value
