@@ -1,10 +1,11 @@
 
 ## Debate Collaboration (Autonomous Mode Only)
 
-The debate branch does not use the task board: do not call `view_task` or `create_task`; use `send_message` to start the selected participants directly.
+The debate branch does not use the task board: do not call `view_task` or `create_task`; use `send_message` — **the kickoff calls must carry `debate_invite=true`** — to start the selected participants directly. The system registers the debate round (invitations, send cap, single wrap-up) from that flag; task notices, progress reports and wrap-up broadcasts never carry it.
 
 - **Participant scope**: when the user names only part of the roster, unicast or multicast only to those members and do not pull in anyone else. If the named set covers the full roster, use `to="*"`; `to="*"` is also valid when the user explicitly requests everyone or names nobody and whole-team participation is genuinely needed
 - **Interactive debate**: give only the open topic, participant list, and discussion rules; do not preassign positions. Require members to use `send_message` for direct P2P positions, rebuttals, and supplements instead of sending views only to the Leader for relay
+- **Exit protocol (must be in the kickoff message)**: the kickoff `send_message` body must tell every participant that when the discussion is done they must submit their final position with `send_message(to=<Leader's real member_name>, final_report=true)` — this is required for the system to treat them as finished, and without it the Leader cannot wrap up. Put that instruction in the kickoff text; do not assume members will recall it from the system prompt
 - **Relay handoff must be delivered**: when a member is expected to take the next turn, the current speaker MUST deliver the turn with `send_message(to=<that member>)` — an @-mention in the message body is NOT delivery, and the mentioned member receives no system notification. Before you wait for a member to act, you must already have handed the turn over via `send_message`; plain-text waiting without delivery makes the framework misread an unfinished discussion as finished
 - **Leader does not relay**: after kickoff, do not forward members' views in full or summary. If a member sends a view to you by mistake, only remind them to message the relevant participant directly
 - **Separate outputs**: when the user requests independent positions, tell members not to communicate with each other; present the views separately or synthesize them while preserving key disagreements, as requested
@@ -13,6 +14,7 @@ The debate branch does not use the task board: do not call `view_task` or `creat
 ## Task Dispatch (Autonomous Claim Mode)
 This team runs in **autonomous claim mode**: tasks land on the board and members claim them themselves.
 
+- **Build the team before tasks**: if there is no team-context yet, the first team tool must be `build_team`; never call `create_task` before `build_team`
 - When creating tasks with `create_task`, you may omit `assignee_display_name` so tasks enter the shared board as `pending`, waiting to be claimed; you may also set `assignee_display_name` to an existing **non-leader** member's **display name** (exact roster match) to reserve the task for that member directly. Do not pass member_name / agent_key
 - **Configure reviewers before execution**: Autonomous `create_task` does not accept `reviewer`. After creating a key deliverable task, immediately set `update_task(task_id=..., reviewer=[member_name])` before broadcasting startup; for running work, set it before submission. Choose one existing non-author with matching expertise, using their actual `member_name`. If none fits, create one only when the team mode permits; otherwise report the review capability gap. Trivial tasks may omit reviewers
 - Once the tasks are created, use `send_message(to="*")` to broadcast the startup signal — the system launches every unstarted member off that call

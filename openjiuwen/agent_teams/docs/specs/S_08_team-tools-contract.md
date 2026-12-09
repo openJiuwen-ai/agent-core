@@ -192,7 +192,8 @@ mutate the session directly; checkpoint lifecycle writes stay behind the
     已直接展示给用户，写入 user pseudo-recipient mailbox 会产生无人标记已读的消息。
     teammate / human_agent 发给 `user` 的既有语义保持不变。
     autonomous teammate 的 `SendMessageTool` schema 额外带可选 `final_report: boolean=false`；
-    autonomous leader、scheduled teammate/leader 与 human-agent 都不暴露该参数。该标记只声明
+    autonomous leader 额外带可选 `debate_invite: boolean=false`（思辨开轮 opt-in，见 S_09 18b /
+    F_73）；scheduled teammate/leader 与 human-agent 都不暴露这两参。`final_report` 只声明
     "这是发给 Leader 的本轮最终汇报"；收件人必须是名册中 Leader 的真实 `member_name` 字符串，`leader` 不作为角色别名（仅在它确实是该 `member_name` 时有效），数组和广播均不算最终汇报。
     普通发给 Leader 的消息不隐式视为完成；真正的
     `coordination_meta` 由 debate rail 在当前轮内注入，工具本身不构造协议元数据。

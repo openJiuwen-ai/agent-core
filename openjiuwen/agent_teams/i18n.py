@@ -180,11 +180,13 @@ STRINGS: dict[str, dict[str, str]] = {
         ),
         "debate.cap_private_instruction": (
             "你已达到本轮思辨互发上限（{count}/{max_count}）。请停止等待和互发，"
-            "立即向 Leader 发送一次 final_report=true 的最终要点。"
+            "立即向 Leader 发送一次 final_report=true 的最终要点——"
+            "该汇报不计入互发上限，触顶后仍可发送。"
         ),
         "debate.member_cap_reject": (
             "[系统通知] 你已达到本轮思辨发言上限（{count}/{max_count}），该消息被拒绝。"
-            "请停止继续讨论，立即向 Leader 发送一次 final_report=true 的最终要点。"
+            "请停止继续讨论，立即向 Leader 发送一次 final_report=true 的最终要点"
+            "（该汇报不计入上限，仍可发送）。"
         ),
         "debate.leader_cap_notice": (
             "[系统通知] 本轮思辨消息量已达上限（{count}/{max_count}），讨论需收束。"
@@ -540,12 +542,14 @@ STRINGS: dict[str, dict[str, str]] = {
         "debate.cap_private_instruction": (
             "You have reached this round's debate send limit ({count}/{max_count}). Stop waiting "
             "and messaging peers, and immediately send one final report to the Leader with "
-            "final_report=true."
+            "final_report=true — the final report does not count against the send limit "
+            "and goes through even after you hit the cap."
         ),
         "debate.member_cap_reject": (
             "[Framework notice] You have reached this round's debate send limit ({count}/{max_count}); "
             "this message was rejected. Stop discussing and immediately send one final report to "
-            "the Leader with final_report=true."
+            "the Leader with final_report=true (a final report does not count against the limit "
+            "and can still be sent)."
         ),
         "debate.leader_cap_notice": (
             "[Framework notice] This round's debate traffic has reached its limit ({count}/{max_count}); "

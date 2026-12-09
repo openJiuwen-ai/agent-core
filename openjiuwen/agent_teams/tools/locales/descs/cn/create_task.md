@@ -19,5 +19,5 @@
 
 ## 强制流程
 
-1. **创建前**：若要指定 assignee_display_name，承担任务的成员必须已经存在且不能是 leader（先 `spawn_teammate`）；必须先调用 `view_task` 查看当前任务看板，避免重复创建、避免漏掉依赖、了解可复用的任务 ID
+1. **创建前**：团队必须已 `build_team`（无 team-context 时，第一个团队工具必须是 `build_team`，禁止先 `create_task`）；若要指定 assignee_display_name，承担任务的成员必须已经存在且不能是 leader（先 `spawn_teammate`）；必须先调用 `view_task` 查看当前任务看板，避免重复创建、避免漏掉依赖、了解可复用的任务 ID
 2. **创建后让成员开工前**：再次调用 `view_task` 复查刚刚的写入是否符合预期（标题、依赖关系、指派对象），确认无误后 `send_message(to="*")` 拉起成员——由各自 `claim_task` 认领（未指派进公共池，或认领指派给自己的 pending）
