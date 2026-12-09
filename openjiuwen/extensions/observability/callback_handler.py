@@ -484,12 +484,15 @@ class OtelCallbackHandler:
             # provider 重试导致 LLM_INPUT 再次触发（window 已提交）时，
             # gen_ai.request.model 仍须回填，幂等由「属性已存在即跳过」保证。
             model_name = str(kwargs.get("model_name") or "")
-            if (
+            # G.CTL.03（pylint R0916）：控制语句内布尔条件不超过 3 个，
+            # 判定收敛到具名布尔量，if 只保留单一条件、回填条件可一眼读全。
+            should_backfill_model = (
                 state.span.is_recording()
                 and model_name
                 and model_name.lower() != "unknown"
                 and not state.span.attributes.get(GEN_AI_REQUEST_MODEL)
-            ):
+            )
+            if should_backfill_model:
                 # The model client normalizes the request after the span
                 # opened; backfill so llm.call spans never lack the model.
                 state.span.set_attribute(GEN_AI_REQUEST_MODEL, model_name)
