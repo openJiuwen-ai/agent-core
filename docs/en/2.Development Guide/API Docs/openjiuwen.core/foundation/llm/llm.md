@@ -309,7 +309,7 @@ Client configuration data class.
 * **timeout** (float): Request timeout in seconds. Value range greater than 0. Default value: `60.0`.
 * **max_retries** (int): Maximum retry count. Default value: `3`.
 * **verify_ssl** (bool): Whether to verify SSL certificate. Default value: `True`.
-* **ssl_cert** (str, optional): SSL certificate path. Required when `verify_ssl` is `True`. Default value: `None`.
+* **ssl_cert** (str, optional): Additional PEM CA bundle under `SAFE_CERT_DIR`. When omitted, verification uses the system trust store.
 
 ---
 

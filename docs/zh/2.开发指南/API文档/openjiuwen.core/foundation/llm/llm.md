@@ -313,7 +313,7 @@ class openjiuwen.core.foundation.llm.model_clients.openai_account_model_client.O
 * **timeout**(float)：请求超时，单位：秒。取值范围大于 0。默认值：`60.0`。
 * **max_retries**(int)：最大重试次数。默认值：`3`。
 * **verify_ssl**(bool)：是否验证 SSL 证书。默认值：`True`。
-* **ssl_cert**(str，可选)：SSL 证书路径。当 `verify_ssl` 为 `True` 时必填。默认值：`None`。
+* **ssl_cert**(str，可选)：`SAFE_CERT_DIR` 内的额外 PEM CA 证书束。省略时，证书校验使用系统信任库。
 
 ---
 

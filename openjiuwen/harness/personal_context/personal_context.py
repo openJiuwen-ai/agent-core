@@ -179,6 +179,27 @@ def _describe_error(value: object) -> str:
     return f"{type(value).__name__} (no message)"
 
 
+def _merge_visual_results(previous: object, current: dict[str, object]) -> dict[str, object]:
+    """Accumulate bounded image diagnostics without retaining individual requests."""
+    previous = previous if isinstance(previous, dict) else {}
+    result: dict[str, object] = {
+        field: int(previous.get(field, 0)) + int(current.get(field, 0))
+        for field in ("images_total", "images_succeeded", "images_failed", "images_skipped")
+    }
+    if "text_succeeded_image_failed_items" in previous or "text_succeeded_image_failed_items" in current:
+        result["text_succeeded_image_failed_items"] = (
+            int(previous.get("text_succeeded_image_failed_items", 0))
+            + int(current.get("text_succeeded_image_failed_items", 0))
+        )
+    old_usage = previous.get("usage", {})
+    new_usage = current.get("usage", {})
+    result["usage"] = {
+        field: int(old_usage.get(field, 0)) + int(new_usage.get(field, 0))
+        for field in ("input_tokens", "output_tokens", "unknown_calls")
+    }
+    return result
+
+
 def _fetch_run_status(
     service_id: str,
     *,
@@ -520,7 +541,7 @@ class PersonalContext:
                 capacity_update = self._config.model_copy(update={"max_context_size_mb": config.max_context_size_mb})
                 # Host model resolution generates a new client ID even when the
                 # actual model settings are unchanged. Keep the live client.
-                excluded = {"model_client": {"client_id"}}
+                excluded = {"model_client": {"client_id"}, "vision_model_client": {"client_id"}}
                 if capacity_update.model_dump(exclude=excluded) == config.model_dump(exclude=excluded):
                     self._config = capacity_update
                     if self._pipeline_service is not None:
@@ -2089,7 +2110,7 @@ class PersonalContext:
                     record.setdefault("item_errors", [])
                     record.setdefault("omitted_item_errors", 0)
                 result_fields = {"created_node_count", "updated_node_count", "no_new_content"}
-                if not isinstance(record, dict) or set(record) - {"capacity_maintenance"} not in (
+                if not isinstance(record, dict) or set(record) - {"capacity_maintenance", "vision_processing"} not in (
                     required_fields,
                     required_fields | {"actual_profile"},
                     required_fields | result_fields,
@@ -2104,7 +2125,7 @@ class PersonalContext:
                 }:
                     raise ValueError("invalid history profile")
                 record_progress_fields = progress_fields | (
-                    (result_fields | {"capacity_maintenance"}) & record.keys()
+                    (result_fields | {"capacity_maintenance", "vision_processing"}) & record.keys()
                 )
                 PersonalContextStatus.validate_fetch_run_progress(
                     {service_id: {key: record[key] for key in record_progress_fields}}
@@ -2364,6 +2385,8 @@ class PersonalContext:
     ) -> None:
         normal_started = asyncio.get_running_loop().time()
         config = self._service_config(service_id)
+        # Model selection is immutable for this run, including partial retention.
+        visual_config = self._config
         from .context_usage import context_update_lock
 
         try:
@@ -2390,6 +2413,7 @@ class PersonalContext:
         completed_batches: list[FetchBatch] = []
         completed_candidates: list[dict[str, object]] = []
         organization_candidates: dict[str, list[dict[str, object]]] = {}
+        text_image_failures: dict[str, int] = {}
         organization_refs: dict[str, str] = {}
         organization_pending: list[dict[str, object]] = []
         organization_errors: list[dict[str, object]] = []
@@ -2476,6 +2500,11 @@ class PersonalContext:
             completed_ids = (
                 outcome.get("completed_ids", set()) if isinstance(outcome, dict) else set(organization_candidates)
             )
+            visual_result = self._fetch_run_results.get(service_id, {}).get("vision_processing")
+            if isinstance(visual_result, dict) and "text_succeeded_image_failed_items" in visual_result:
+                visual_result["text_succeeded_image_failed_items"] = sum(
+                    text_image_failures.get(logical_id, 0) for logical_id in completed_ids
+                )
             errors = outcome.get("errors", {}) if isinstance(outcome, dict) else {}
             for logical_id, versions in organization_candidates.items():
                 if logical_id in completed_ids:
@@ -2555,6 +2584,10 @@ class PersonalContext:
             return cancellation_seen, commit_task.result()
 
         try:
+            if isinstance(provider, ContextFetchService):
+                from openjiuwen.harness.personal_context.visual_input import vision_enabled
+
+                provider.set_vision_enabled(visual_config is not None and vision_enabled(visual_config))
             prepared = await provider.prepare_run(
                 run_id=run_id,
                 run_started_at=run_started_at,
@@ -2584,6 +2617,22 @@ class PersonalContext:
                 ensure_run_active()
                 if not isinstance(batch, FetchBatch):
                     raise _fetch_error("provider yielded an invalid batch")
+                if any(item.images for item in batch.items):
+                    pipeline = self._pipeline_service
+                    if pipeline is None or visual_config is None:
+                        raise _fetch_error("visual input pipeline is unavailable")
+                    from openjiuwen.harness.personal_context.visual_input import resolve_visual_config
+
+                    visual_config = await resolve_visual_config(visual_config, model_factory=self._model_factory)
+                    batch, visual_result = await pipeline.prepare_visual_batch(
+                        batch, config=visual_config, service_id=service_id, run_id=run_id,
+                    )
+                    ensure_run_active()
+                    for logical_id in visual_result.pop("_text_image_failed_ids", ()):
+                        text_image_failures[logical_id] = text_image_failures.get(logical_id, 0) + 1
+                    result = self._fetch_run_results.setdefault(service_id, {})
+                    previous_visual = result.get("vision_processing", {})
+                    result["vision_processing"] = _merge_visual_results(previous_visual, visual_result)
                 saw_batch = True
                 batch_start = attempted_items
                 batch_end = batch_start + batch.attempted_count
@@ -2857,6 +2906,13 @@ class PersonalContext:
             raise _fetch_error("fetch run failed", cause=exc) from exc
         finally:
             self._publication_plans.pop((service_id, run_id), None)
+            # This also covers runs that produced no pipeline items.
+            from openjiuwen.harness.personal_context.visual_io import schedule_visual_cleanup
+
+            try:
+                schedule_visual_cleanup(self._home, service_id, run_id)
+            except Exception:
+                logger.warning("PersonalContext temporary image cleanup failed service_id=%s", service_id)
 
     async def _submit_batch(
         self,

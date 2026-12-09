@@ -458,8 +458,8 @@ async def test_build_request_can_fail_the_call_without_contacting_the_client(tmp
 
 @pytest.mark.asyncio
 async def test_deny_added_while_the_client_runs_applies_to_later_calls(tmp_path, runner):
-    from agent_shield.tool_permission.manager import PermissionManager
-    from openjiuwen.harness.security.models import PermissionLevel, PermissionResult
+    from openjiuwen.harness.security.core import PermissionEngine
+    from openjiuwen.harness.security.permission_engine.models import PermissionLevel, PermissionResult
 
     tool = SectionTool()
     recorder = RecordingRail()
@@ -473,7 +473,7 @@ async def test_deny_added_while_the_client_runs_applies_to_later_calls(tmp_path,
     denied = PermissionResult(permission=PermissionLevel.DENY, matched_rule="tools.edit_section", reason="now blocked")
     with scripted(llm):
         [(_, request)] = pending(await run(agent, "edit section 3", "late"))
-        with patch.object(PermissionManager, "check_permission", return_value=denied):
+        with patch.object(PermissionEngine, "check_permission", return_value=denied):
             result = await run(agent, by_interrupt_id(request, "section 3 updated"), "late")
 
     assert result["result_type"] == "answer"

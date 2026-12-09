@@ -2151,7 +2151,6 @@ class AbilityManager:
             callback_context: Optional[AgentCallbackContext] = None,
     ) -> Tuple[Any, ToolMessage]:
         tool_name = tool_call.name
-        from openjiuwen.core.foundation.tool.execution_context import tool_execution_context
 
         mcp_tool_scope = self._resolve_mcp_tool_scope(tool_name)
         if mcp_tool_scope is not None:
@@ -2202,13 +2201,10 @@ class AbilityManager:
                 invoke_kwargs = self._build_tool_invoke_kwargs(
                     tool, call_timeout, session, callback_context
                 )
-                async with tool_execution_context(
-                    tool_name=tool_name, inputs=tool_args, session=session, tool_call_id=tool_call.id,
+                with anyio.fail_after(
+                    self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
                 ):
-                    with anyio.fail_after(
-                        self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
-                    ):
-                        result = await tool.invoke(tool_args, **invoke_kwargs)
+                    result = await tool.invoke(tool_args, **invoke_kwargs)
             except TimeoutError as e:
                 error_msg = self._timeout_error_message(tool_name, call_timeout)
                 logger.warning(error_msg)
@@ -2362,13 +2358,10 @@ class AbilityManager:
                 invoke_kwargs = self._build_tool_invoke_kwargs(
                     tool, call_timeout, session, callback_context
                 )
-                async with tool_execution_context(
-                    tool_name=tool_name, inputs=tool_args, session=session, tool_call_id=tool_call.id,
+                with anyio.fail_after(
+                    self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
                 ):
-                    with anyio.fail_after(
-                        self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
-                    ):
-                        result = await tool.invoke(tool_args, **invoke_kwargs)
+                    result = await tool.invoke(tool_args, **invoke_kwargs)
             except TimeoutError as e:
                 error_msg = self._timeout_error_message(tool_name, call_timeout)
                 logger.warning(error_msg)

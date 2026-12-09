@@ -282,11 +282,7 @@ async def test_tool_ops_select_each_members_tool_and_permission_rail() -> None:
     bus.register_event_handler(TOOL_CHECK, observe, {})
 
     async def execute(agent: DeepAgent, decision: str):
-        # manager 形态下同一 key 的配置互相覆盖；每个成员各自发布独立的 key。
-        agent.add_rail(PermissionInterruptRail(
-            config={"enabled": True, "tools": {"member_echo": decision}},
-            permission_key=f"member-ops:{agent.card.id}",
-        ))
+        agent.add_rail(PermissionInterruptRail(config={"enabled": True, "tools": {"member_echo": decision}}))
         session = create_agent_session(session_id="member-ops-shared", card=agent.card)
         registry.bind(session.get_session_id(), agent)
         ops = builder.build(session_context=SessionContext(session.get_session_id(), agent_id=agent.card.id))

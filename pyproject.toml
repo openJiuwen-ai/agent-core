@@ -100,10 +100,6 @@ dependencies = [
     "opentelemetry-instrumentation-aiohttp-client>=0.44b0",
     # Server-side (inbound traceparent extraction) for FastAPI services.
     "opentelemetry-instrumentation-fastapi>=0.44b0",
-    # 工具权限判定由 agent-security 的 agent_shield 提供，core 只保留宿主回调
-    # 契约与权限配置持久化落盘。本地联调时改为裸名并用 [tool.uv.sources] path
-    # 覆盖（不提交）。
-    "openjiuwen-security @ git+https://gitcode.com/openJiuwen/agent-security.git@f272021ee9eb234e2e1cbb0329a557a8cbc21545",
 ]
 
 # A2A: required for `openjiuwen.remote_clients` / `openjiuwen.server_adapters` A2A entry

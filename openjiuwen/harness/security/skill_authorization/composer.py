@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agent_shield.tool_permission.fileguard.file_guard import _match_glob
+from openjiuwen.harness.security.permission_engine.fileguard.file_guard import _match_glob
 
 logger = logging.getLogger(__name__)
 
@@ -173,13 +173,10 @@ def _compose_rules(merged: dict[str, Any], overlay_rules: list[Any]) -> None:
         # （tiered_policy）按 ``tools`` 过滤规则：追加时补上原生裁决器认可的
         # shell 工具，使命令文本匹配对所有 shell 工具生效。
         # （schema 拒绝规则自带 tools，故覆盖赋值不会吞掉真实声明。）
-        # 名单与 agent_shield builtin_rules.SHELL_TOOLS 对齐（含 powershell /
-        # core.powershell，真源经 tool_catalog re-export），漏掉会让 skill
-        # 声明的命令规则对 powershell 不生效。
-        from openjiuwen.harness.security.tool_catalog import _SHELL_TOOLS
-
         native_rule = copy.deepcopy(rule)
-        native_rule["tools"] = sorted(_SHELL_TOOLS)
+        native_rule["tools"] = [
+            "bash", "mcp_exec_command", "create_terminal",
+        ]
         base_rules.append(native_rule)
         existing.add(fingerprint)
 

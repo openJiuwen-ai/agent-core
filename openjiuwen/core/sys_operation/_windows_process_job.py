@@ -178,12 +178,26 @@ class WindowsProcessJob:
             return info.ActiveProcesses == 0
 
     def close(self) -> None:
+        self._close(verify=False)
+
+    def close_verified(self) -> None:
+        self._close(verify=True)
+
+    def _close(self, *, verify: bool) -> None:
+        import time
+
         with self._lock:
             if self._handle:
                 # KILL_ON_JOB_CLOSE can report exit code zero. Explicit stops
                 # must not look like successfully completed commands to callers.
                 if not self._kernel.TerminateJobObject(self._handle, 1):
                     raise ctypes.WinError(ctypes.get_last_error())
+                if verify:
+                    deadline = time.monotonic() + 3
+                    while not self.is_empty():
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("shell job still has active processes")
+                        time.sleep(0.2)
                 if not self._kernel.CloseHandle(self._handle):
                     raise ctypes.WinError(ctypes.get_last_error())
                 self._handle = None

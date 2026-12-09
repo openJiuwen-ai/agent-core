@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
-from agent_shield.tool_permission.toolguard.shell_ast import _get_tree_sitter_bash_parser
+from openjiuwen.harness.security.permission_engine.toolguard.shell_ast import _get_tree_sitter_bash_parser
 
 
 @dataclass(frozen=True)

@@ -20,7 +20,7 @@ Workflow:
 import asyncio
 from abc import abstractmethod, ABC
 from dataclasses import dataclass
-from typing import AsyncIterator, Callable, Dict, Optional, Tuple, TYPE_CHECKING
+from typing import AsyncIterator, Callable, Dict, Optional, Set, Tuple, TYPE_CHECKING
 
 from openjiuwen.core.context_engine import ContextEngine
 from openjiuwen.core.controller.config import ControllerConfig
@@ -272,6 +272,15 @@ class TaskScheduler:
 
         # Event-driven wakeup for new SUBMITTED tasks
         self._submit_event = asyncio.Event()
+
+        # Sessions whose completion signal is temporarily suppressed while a
+        # caller cancels a task only to immediately resubmit it (e.g. the
+        # modify-task flow). The cancelled executor's wrapper still runs its
+        # finally block during cancel_task, but the store shows no active task
+        # at that moment, so the signal check would wrongly emit
+        # ``all_tasks_processed`` with ``last_chunk=True`` ahead of the
+        # resubmitted task and truncate the turn for last_chunk-aware clients.
+        self._completion_signal_suppressed: Set[str] = set()
 
     @property
     def config(self) -> ControllerConfig:
@@ -543,6 +552,12 @@ class TaskScheduler:
         if self._config.suppress_completion_signal:
             return
 
+        if session_id in self._completion_signal_suppressed:
+            # A cancel-then-resubmit caller (modify flow) owns this window;
+            # the resubmitted task re-arms the signal when it finishes.
+            logger.info(f"Completion signal suppressed for session {session_id} during task restart")
+            return
+
         try:
             # Check if all tasks are done
             if not await self._are_all_tasks_completed(session_id):
@@ -734,7 +749,7 @@ class TaskScheduler:
         logger.info(f"Task {task_id} paused successfully")
         return True
 
-    async def cancel_task(self, task_id: str) -> bool:
+    async def cancel_task(self, task_id: str, *, skip_completion_signal: bool = False) -> bool:
         """Cancel task
 
         Can be called directly by EventHandler in callbacks.
@@ -747,6 +762,12 @@ class TaskScheduler:
 
         Args:
             task_id: Task ID
+            skip_completion_signal: Suppress the session completion signal that
+                the cancelled executor's wrapper emits while it unwinds. Callers
+                that cancel only to immediately resubmit the task (modify flow)
+                must set this, otherwise the store shows no active task during
+                the cancellation await and the signal goes out with
+                ``last_chunk=True`` before the resubmitted task even starts.
 
         Returns:
             bool: Whether it was successfully canceled
@@ -814,6 +835,11 @@ class TaskScheduler:
         await self._prune_session_finished(session)
 
         if exec_task:
+            if skip_completion_signal:
+                # The wrapper's finally block runs inside the await below, so
+                # the suppression window must cover it. asyncio is single
+                # threaded: add/remove around the await is race free.
+                self._completion_signal_suppressed.add(session.get_session_id())
             try:
                 await exec_task
             except asyncio.CancelledError:
@@ -821,6 +847,8 @@ class TaskScheduler:
             except Exception as e:
                 logger.error(f"Error cancelling task {task_id}: {e}", exc_info=True)
                 return False
+            finally:
+                self._completion_signal_suppressed.discard(session.get_session_id())
 
         logger.info(f"Task {task_id} cancelled successfully")
         return True

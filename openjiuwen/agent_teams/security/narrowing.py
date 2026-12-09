@@ -10,66 +10,16 @@ For each tool listed in the override, the effective permission level is the
 from __future__ import annotations
 
 import copy
-import logging
 from typing import Any
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import raise_error
-from openjiuwen.harness.security.models import PermissionLevel
-
-logger = logging.getLogger(__name__)
-
-# strictest 排序与 agent_shield tiered ``_STRICTNESS`` 一致（DENY 数值最小 = 最严；
-# UNDETERMINED 介于 ASK 与 ALLOW 之间）。配置里出现 ``undetermined`` 时不再 KeyError。
-_STRICT_ORDER = {
-    PermissionLevel.DENY: 0,
-    PermissionLevel.ASK: 1,
-    PermissionLevel.UNDETERMINED: 2,
-    PermissionLevel.ALLOW: 3,
-}
-
-
-def _parse_level(value: str) -> PermissionLevel:
-    v = (value or "").strip().lower()
-    return PermissionLevel(v)
-
-
-def strictest(*levels: PermissionLevel) -> PermissionLevel:
-    if not levels:
-        return PermissionLevel.ASK
-    return min(levels, key=lambda p: _STRICT_ORDER[p])
-
-
-def _baseline_level(
-    tools_cfg: dict[str, Any], tool_name: str,
-) -> tuple[PermissionLevel | None, str | None]:
-    if tool_name not in tools_cfg:
-        return None, None
-    raw = tools_cfg[tool_name]
-    if isinstance(raw, str):
-        try:
-            return _parse_level(raw), f"tools.{tool_name}"
-        except ValueError:
-            logger.warning(
-                "[PermissionEngine] permission.tiered_policy.invalid_tool_level tool=%s value=%r",
-                tool_name,
-                raw,
-            )
-            return None, None
-    if isinstance(raw, dict) and isinstance(raw.get("*"), str):
-        try:
-            logger.warning(
-                "[PermissionEngine] permission.tiered_policy.tools_dict_non_scalar tool=%s using=asterisk_only",
-                tool_name,
-            )
-            return _parse_level(raw["*"]), f"tools.{tool_name}.*"
-        except ValueError:
-            return None, None
-    logger.warning(
-        "[PermissionEngine] permission.tiered_policy.invalid_tool_baseline tool=%s reason=non_scalar_level",
-        tool_name,
-    )
-    return None, None
+from openjiuwen.harness.security.permission_engine.models import PermissionLevel
+from openjiuwen.harness.security.permission_engine.toolguard.tool_policy import (
+    _baseline_level,
+    _parse_level,
+    strictest,
+)
 
 
 def narrow_permissions(
