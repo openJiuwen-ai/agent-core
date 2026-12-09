@@ -1259,7 +1259,10 @@ class TeamTaskManager:
         if not raw_path:
             raise ValueError("submit_plan requires plan_path")
 
-        submitted_path = Path(raw_path).expanduser()
+        try:
+            submitted_path = Path(raw_path).expanduser()
+        except (RuntimeError, OSError) as exc:
+            raise ValueError(f"submit_plan plan_path cannot be resolved: {raw_path}") from exc
         if not submitted_path.is_absolute():
             try:
                 from openjiuwen.core.sys_operation.cwd import get_cwd
@@ -1268,13 +1271,18 @@ class TeamTaskManager:
             except Exception:
                 base_dir = Path.cwd()
             submitted_path = base_dir / submitted_path
-        submitted_path = submitted_path.resolve()
-        if not submitted_path.is_file():
-            raise FileNotFoundError(f"submit_plan plan_path does not exist or is not a file: {submitted_path}")
-
+        try:
+            submitted_path = submitted_path.resolve()
+        except (RuntimeError, OSError) as exc:
+            raise ValueError(f"submit_plan plan_path cannot be resolved: {raw_path}") from exc
+        # Check the root boundary before touching the filesystem so an outside
+        # path always reports "outside" rather than becoming an existence
+        # oracle for host files.
         roots = self._plan_source_roots(self.plans_dir)
         if not any(self._is_within(submitted_path, root) for root in roots):
             raise ValueError(f"submit_plan plan_path is outside the allowed plan roots: {submitted_path}")
+        if not submitted_path.is_file():
+            raise FileNotFoundError(f"submit_plan plan_path does not exist or is not a file: {submitted_path}")
         return submitted_path
 
     async def _resolve_leader_member_name(self) -> str:

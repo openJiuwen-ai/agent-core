@@ -1670,6 +1670,48 @@ async def test_plan_mode_submit_plan_rejects_dot_segment_escape(db, message_bus,
 
 @pytest.mark.asyncio
 @pytest.mark.level0
+async def test_plan_mode_submit_plan_outside_root_does_not_reveal_existence(
+    db, message_bus, tmp_path, tmp_path_factory
+):
+    """Outside paths report the root boundary, not whether the host file exists."""
+    await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
+    await db.member.create_member(
+        member_name="member1",
+        team_name="plan_team",
+        display_name="member1",
+        agent_card=AgentCard().model_dump_json(),
+        status="BUSY",
+        mode=MemberMode.PLAN_MODE.value,
+    )
+    manager = TeamTaskManager(
+        team_name="plan_team",
+        member_name="member1",
+        db=db,
+        messager=message_bus,
+        plans_dir=tmp_path / "plans",
+        team_plan_id="plan_1",
+    )
+    created = await manager.add_graph(
+        [TaskGraphSpec(title="Plan task", content="Do work", task_id="preassigned", assignee="member1")]
+    )
+    assert created.ok
+
+    outside_dir = tmp_path_factory.mktemp("outside_missing")
+    missing = outside_dir / "not-there.md"
+    existing = outside_dir / "present.md"
+    existing.write_text("# host secret\n", encoding="utf-8")
+
+    missing_result = await manager.submit_plan("preassigned", plan_path=str(missing))
+    existing_result = await manager.submit_plan("preassigned", plan_path=str(existing))
+
+    assert missing_result["success"] is False
+    assert existing_result["success"] is False
+    assert "outside the allowed plan roots" in missing_result["message"]
+    assert "outside the allowed plan roots" in existing_result["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
 async def test_plan_mode_submit_plan_accepts_managed_snapshot_path(db, message_bus, tmp_path):
     """A previously managed snapshot can be re-submitted as the plan source."""
     await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
