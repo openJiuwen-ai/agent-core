@@ -171,3 +171,69 @@ async def test_agent_step_api_follows_a_delegating_wrapper():
         ("end", True),
         "settle",
     ]
+
+
+@pytest.mark.asyncio
+async def test_agent_step_api_follows_nested_delegating_wrappers():
+    """The delegate chain must be followed to its end, not one level only.
+
+    Regression for hosts stacking two wrappers (e.g. metrics around context
+    snapshots): the second layer left the step calls on the outer wrapper's
+    inherited no-ops, silently dropping crash-resume checkpoints again.
+    """
+    delegate = StepSpyCheckpointer()
+    session = Session(
+        session_id="s-wrapped-2",
+        checkpointer=DelegatingWrapper(DelegatingWrapper(delegate)),
+    )
+
+    await session.save_agent_step(1, "q", final=True)
+    assert session.begin_agent_steps() == StepResume(iteration=2, query="q")
+    await session.end_agent_steps(interrupted=False)
+    session.settle_agent_steps()
+
+    assert delegate.calls == [
+        ("save", 1, "q", True),
+        "begin",
+        ("end", False),
+        "settle",
+    ]
+
+
+class DuckTypedStepCheckpointer:
+    """A real step-checkpointer that does NOT subclass Checkpointer."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def save_agent_step(self, session, iteration, query="", final=False):
+        self.calls.append(("save", iteration, query, final))
+
+    def begin_agent_steps(self, session):
+        self.calls.append("begin")
+        return StepResume(iteration=2, query="q")
+
+
+@pytest.mark.asyncio
+async def test_agent_step_api_follows_duck_typed_delegate():
+    """Delegates are followed by attribute, not by isinstance: hosts may
+    plug a duck-typed checkpointer that does not subclass Checkpointer
+    (regression: the isinstance guard stopped the walk and the calls fell
+    back to the outer wrapper's inherited no-ops)."""
+    delegate = DuckTypedStepCheckpointer()
+    session = Session(session_id="s-duck", checkpointer=DelegatingWrapper(delegate))
+
+    await session.save_agent_step(1, "q", final=True)
+    assert session.begin_agent_steps() == StepResume(iteration=2, query="q")
+    assert delegate.calls == [("save", 1, "q", True), "begin"]
+
+
+@pytest.mark.asyncio
+async def test_agent_step_api_survives_self_referencing_delegate():
+    """A delegate cycle must terminate instead of hanging the walk."""
+    wrapper = DelegatingWrapper(None)
+    wrapper.delegate = wrapper
+    session = Session(session_id="s-cycle", checkpointer=wrapper)
+
+    session.begin_agent_steps()
+    session.settle_agent_steps()
