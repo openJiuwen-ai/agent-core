@@ -128,6 +128,7 @@ def _log_callback_chain_breakdown(event: str, timings: List[tuple]) -> None:
     )
 
 
+_INVOKE_START_EVENT = "before_invoke"
 _INVOKE_END_EVENT = "after_invoke"
 _MAX_TRACKED_ROLLUPS = 256
 _MAX_SAMPLES_PER_EVENT = 2000
@@ -155,6 +156,9 @@ def _record_chain_for_invoke_summary(event: str, timings: List[tuple]) -> None:
     key = (get_session_id(), namespace)
     is_invoke_end = name.lower().endswith(_INVOKE_END_EVENT)
     with _rollup_lock:
+        if name.lower().endswith(_INVOKE_START_EVENT):
+            # An invoke that never reached its end event must not leak into this one.
+            _rollups.pop(key, None)
         rollup = _rollups.get(key)
         if rollup is None:
             if not timings:

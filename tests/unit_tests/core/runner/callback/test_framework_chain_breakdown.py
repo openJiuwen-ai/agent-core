@@ -233,6 +233,22 @@ async def test_nested_agent_does_not_flush_parent_rollup(framework, chain_logger
     assert [rec[1][0] for rec in _summaries(chain_logger)] == ["agentB", _NS]
 
 
+@pytest.mark.asyncio
+async def test_unfinished_invoke_does_not_leak_into_the_next_one(framework, chain_logger):
+    before_invoke = f"{_NS}_AgentCallbackEvent.BEFORE_INVOKE"
+    for event in (before_invoke, _BEFORE_MODEL, _AFTER_INVOKE):
+        framework.on(event)(_QuickRail().hook)
+
+    for event in (before_invoke, _BEFORE_MODEL, _BEFORE_MODEL):  # no AFTER_INVOKE
+        await framework.trigger(event)
+    for event in (before_invoke, _BEFORE_MODEL, _AFTER_INVOKE):
+        await framework.trigger(event)
+
+    body = _summaries(chain_logger)[0][1][1]
+    assert "BEFORE_INVOKE(n=1 " in body
+    assert "BEFORE_MODEL_CALL(n=1 " in body
+
+
 def test_rollup_table_is_bounded(monkeypatch):
     monkeypatch.setattr(framework_module, "_MAX_TRACKED_ROLLUPS", 3)
     for index in range(5):

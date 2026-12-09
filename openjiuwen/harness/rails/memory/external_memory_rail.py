@@ -354,6 +354,9 @@ class ExternalMemoryRail(DeepAgentRail):
         # A resume loses run_kind, so the turn remembers it.
         if self._is_background_run(ctx) or (turn is not None and turn.background):
             return
+        # Late or repeated resume: its turn is already finished or unknown.
+        if turn is None and isinstance(getattr(ctx.inputs, "query", None), InteractiveInput):
+            return
 
         if self._sync_consecutive_failures >= _SYNC_BREAKER_THRESHOLD:
             if time.monotonic() < self._sync_breaker_until:

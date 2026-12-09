@@ -310,7 +310,10 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             return False
         if tool_names is not None and tool_names != self._tool_names:
             return False
-        return self._registered_snapshot() == self._published_snapshot
+        try:
+            return get_permission_manager().get_config(self._key) == self._published_snapshot
+        except KeyError:
+            return False
 
     def _config_for_runtime_patch(self) -> dict[str, Any]:
         """Baseline dict for runtime-only patches (trusted_dirs / workspace_root)."""

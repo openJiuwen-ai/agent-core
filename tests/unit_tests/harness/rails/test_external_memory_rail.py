@@ -664,14 +664,15 @@ async def test_turn_finished_after_resume_is_synced_once():
 
 
 @pytest.mark.asyncio
-async def test_resume_after_completed_turn_is_not_synced_again():
+@pytest.mark.parametrize("resume_raw_query", ["", "what did we decide?"])
+async def test_resume_after_completed_turn_is_not_synced_again(resume_raw_query):
     provider = MockMemoryProvider()
     rail, agent = _wired_rail(provider)
 
     ctx = _invoke_ctx(agent, _WRAPPED, "what did we decide?")
     await rail.before_invoke(ctx)
     await _finish(rail, ctx, {"output": "done"})
-    ctx = _invoke_ctx(agent, InteractiveInput())
+    ctx = _invoke_ctx(agent, InteractiveInput(), resume_raw_query)
     await rail.before_invoke(ctx)
     await _finish(rail, ctx, {"output": "late click"})
 
