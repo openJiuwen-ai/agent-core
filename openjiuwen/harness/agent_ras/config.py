@@ -31,6 +31,15 @@ class RepeatToolConfig(BaseModel):
             "before escalating; hard failures keep using unknown_tool_threshold"
         ),
     )
+    hard_failure_total_threshold: int = Field(
+        default=20, ge=2,
+        description=(
+            "Consecutive non-recoverable failures of one tool tolerated when "
+            "their error signatures differ. Same-signature failures stop at "
+            "unknown_tool_threshold; this backstop stops a model that rotates "
+            "between several bad strategies without ever repeating one."
+        ),
+    )
     ignored_tool_calls: list[IgnoredToolCallRule] = Field(
         default_factory=list,
         description="Outer tool and top-level argument rules excluded from repeat detection",
@@ -43,6 +52,7 @@ class RepeatToolConfig(BaseModel):
             2 * self.global_breaker_threshold,
             2 * self.unknown_tool_threshold,
             2 * self.recoverable_error_threshold,
+            self.hard_failure_total_threshold,
         )
 
 
