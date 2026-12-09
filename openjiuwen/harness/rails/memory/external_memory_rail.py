@@ -5,35 +5,56 @@
 import asyncio
 import json
 import time
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Dict, Optional
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.tool.base import ToolCard
 from openjiuwen.core.foundation.tool.function.function import LocalFunction
-from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, RunKind
-from openjiuwen.harness.rails.base import DeepAgentRail
 from openjiuwen.core.memory.external.provider import MemoryProvider
-from openjiuwen.harness.prompts.sections import SectionName
+from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, RunKind
 from openjiuwen.harness.prompts.prompt_attachment_manager import (
     PromptAttachmentKind,
 )
+from openjiuwen.harness.prompts.sections import SectionName
 from openjiuwen.harness.prompts.sections.external_memory import (
     build_external_memory_section,
 )
+from openjiuwen.harness.rails.base import DeepAgentRail
 
 EXTERNAL_MEMORY_PREFETCH_SECTION = "external_memory_prefetch"
+_PREFETCH_TOKENS_KEY = "_external_memory_prefetch_tokens"
 
 _SYNC_BREAKER_THRESHOLD = 5
 _SYNC_BREAKER_COOLDOWN = 120.0
 
 
+@dataclass
+class _PrefetchState:
+    # Streaming model hooks run in a child task. Share this holder (not just a
+    # ContextVar assignment) so the outer invoke can cancel the request too.
+    task: Optional[asyncio.Task] = None
+    closed: bool = False
+
+
 class ExternalMemoryRail(DeepAgentRail):
-    """ExternalMemoryRail — external memory adapter.
+    """External memory adapter with bounded, best-effort prefetch.
+
+    The first model call waits up to 300 ms for recalled context. Later model
+    calls poll the same task without waiting. Requests retain a five-second
+    timeout and retry twice in the background (after one and two seconds).
+    Results, including empty results and exhausted retries, live for one invoke;
+    pending requests are cancelled when that invoke finishes or is interrupted.
+    Explicit memory tools and sync_turn keep their existing behavior.
     """
-    
+
     priority = 75
     PREFETCH_TIMEOUT = 5.0
-    
+    PREFETCH_WAIT_BUDGET = 0.3
+    PREFETCH_MAX_ATTEMPTS = 3
+    PREFETCH_RETRY_DELAY = 1.0
+
     def __init__(
         self,
         provider: MemoryProvider,
@@ -59,14 +80,19 @@ class ExternalMemoryRail(DeepAgentRail):
         self._owned_tool_cards: Dict[str, ToolCard] = {}
         self.system_prompt_builder = None
         self.attachment_manager = None
-        # Per-invoke prefetch cache
-        self._prefetch_cache: Optional[str] = None
-        self._prefetch_invoke_id: Optional[int] = None
+        # DeepAgent invoke hooks and inner ReAct model hooks have different ctx
+        # objects but share an async context. Isolate nested/concurrent invokes
+        # without treating each model ctx as a new query or caching object IDs.
+        self._prefetch_state: ContextVar[Optional[_PrefetchState]] = ContextVar(
+            "external_memory_prefetch_state",
+            default=None,
+        )
+        self._pending_prefetch_tasks: set[asyncio.Task] = set()
         # Serialized sync_turn + circuit breaker
         self._sync_task: Optional[asyncio.Task] = None
         self._sync_consecutive_failures: int = 0
         self._sync_breaker_until: float = 0.0
-    
+
     def init(self, agent) -> None:
         super().init(agent)
         self.system_prompt_builder = getattr(agent, "system_prompt_builder", None)
@@ -80,8 +106,17 @@ class ExternalMemoryRail(DeepAgentRail):
                 section = build_external_memory_section(prompt_block, language=lang)
                 if section:
                     self.system_prompt_builder.add_section(section)
-    
+
     def uninit(self, agent) -> None:
+        for task in tuple(self._pending_prefetch_tasks):
+            try:
+                task.cancel()
+            except Exception as exc:
+                # The owning loop may already be closed during synchronous
+                # teardown. Still release every other resource below.
+                logger.warning("[ExternalMemoryRail] cancel prefetch task failed: %s", exc)
+        self._pending_prefetch_tasks.clear()
+        self._prefetch_state.set(None)
         # Unregister tools owned by this rail from the agent
         if hasattr(agent, "ability_manager"):
             for tool_name, tool_card in list(self._owned_tool_cards.items()):
@@ -95,14 +130,14 @@ class ExternalMemoryRail(DeepAgentRail):
                 except Exception as exc:
                     logger.warning(f"[ExternalMemoryRail] remove tool '{tool_name}' failed: {exc}")
         self._owned_tool_cards.clear()
-        
+
         # Remove prompt sections
         if self.system_prompt_builder is not None:
             self.system_prompt_builder.remove_section(SectionName.EXTERNAL_MEMORY)
             self.system_prompt_builder.remove_section(EXTERNAL_MEMORY_PREFETCH_SECTION)
             self.system_prompt_builder = None
         self.attachment_manager = None
-        
+
         # Async shutdown via LspRail pattern
         try:
             loop = asyncio.get_running_loop()
@@ -124,14 +159,14 @@ class ExternalMemoryRail(DeepAgentRail):
                 logger.warning(f"[ExternalMemoryRail] shutdown failed: {exc}")
         except Exception as exc:
             logger.warning(f"[ExternalMemoryRail] shutdown failed: {exc}")
-        
+
         self._initialized = False
-    
+
     async def before_invoke(self, ctx: AgentCallbackContext) -> None:
-        # Clear prefetch cache
-        self._prefetch_cache = None
-        self._prefetch_invoke_id = id(ctx)
-        
+        # Restore a parent's prefetch task after a nested invoke finishes.
+        tokens = ctx.extra.setdefault(_PREFETCH_TOKENS_KEY, {})
+        tokens[self] = self._prefetch_state.set(_PrefetchState())
+
         if not self._initialized:
             try:
                 await self._provider.initialize(
@@ -144,44 +179,18 @@ class ExternalMemoryRail(DeepAgentRail):
                 logger.info(f"[ExternalMemoryRail] Provider '{self._provider.name}' initialized")
             except Exception as e:
                 logger.error(f"[ExternalMemoryRail] Provider initialize failed: {e}")
-    
+
     async def before_model_call(self, ctx: AgentCallbackContext) -> None:
         if not self._initialized:
             await self._clear_prefetch_attachment(ctx)
             return
-        
+
         # Remove old cached prefetch section
         if self.system_prompt_builder is not None:
             self.system_prompt_builder.remove_section(EXTERNAL_MEMORY_PREFETCH_SECTION)
-        
-        # Check prefetch cache
-        invoke_id = id(ctx)
-        if self._prefetch_invoke_id == invoke_id and self._prefetch_cache is not None:
-            raw_context = self._prefetch_cache
-        else:
-            # Use a unified user text resolution method to resolve query for prefetch
-            query = self._resolve_user_text_for_memory(ctx)
-            if not query:
-                await self._clear_prefetch_attachment(ctx)
-                return
-            try:
-                raw_context = await asyncio.wait_for(
-                    self._provider.prefetch(
-                        query, user_id=self._user_id, scope_id=self._scope_id,
-                    ),
-                    timeout=self.PREFETCH_TIMEOUT,
-                )
-                self._prefetch_cache = raw_context
-                self._prefetch_invoke_id = invoke_id
-            except asyncio.TimeoutError:
-                logger.warning("[ExternalMemoryRail] prefetch timeout")
-                await self._clear_prefetch_attachment(ctx)
-                return
-            except Exception as e:
-                logger.error(f"[ExternalMemoryRail] prefetch failed: {e}")
-                await self._clear_prefetch_attachment(ctx)
-                return
-        
+
+        raw_context = await self._get_prefetched_context(ctx)
+
         if raw_context:
             fenced = self._build_memory_context_block(raw_context)
             if self.attachment_manager is None:
@@ -205,6 +214,67 @@ class ExternalMemoryRail(DeepAgentRail):
         else:
             await self._clear_prefetch_attachment(ctx)
 
+    async def _get_prefetched_context(self, ctx: AgentCallbackContext) -> Optional[str]:
+        state = self._prefetch_state.get()
+        if state is None:
+            state = _PrefetchState()
+            self._prefetch_state.set(state)
+        if state.closed:
+            return None
+        task = state.task
+        if task is None:
+            query = self._resolve_user_text_for_memory(ctx)
+            if not query:
+                return None
+            task = asyncio.create_task(self._prefetch_with_retry(query))
+            state.task = task
+            self._pending_prefetch_tasks.add(task)
+            task.add_done_callback(self._pending_prefetch_tasks.discard)
+            try:
+                # wait() leaves the request running when the foreground budget
+                # expires. Only task creation pays this budget, never each round.
+                await asyncio.wait({task}, timeout=self.PREFETCH_WAIT_BUDGET)
+            except asyncio.CancelledError:
+                task.cancel()
+                raise
+            if not task.done():
+                logger.debug("[ExternalMemoryRail] prefetch continuing in background")
+        if not task.done() or task.cancelled():
+            return None
+        return task.result()
+
+    async def _prefetch_with_retry(self, query: str) -> Optional[str]:
+        for attempt in range(self.PREFETCH_MAX_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(self.PREFETCH_RETRY_DELAY * (2 ** (attempt - 1)))
+            try:
+                return await asyncio.wait_for(
+                    self._provider.prefetch(query, user_id=self._user_id, scope_id=self._scope_id),
+                    timeout=self.PREFETCH_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "[ExternalMemoryRail] prefetch timeout (attempt %s/%s)", attempt + 1, self.PREFETCH_MAX_ATTEMPTS
+                )
+            except Exception:
+                logger.exception(
+                    "[ExternalMemoryRail] prefetch failed (attempt %s/%s)", attempt + 1, self.PREFETCH_MAX_ATTEMPTS
+                )
+        return None
+
+    def _finish_prefetch(self, ctx: AgentCallbackContext) -> None:
+        state = self._prefetch_state.get()
+        if state is not None:
+            state.closed = True
+            if state.task is not None and not state.task.done():
+                state.task.cancel()
+        tokens = ctx.extra.get(_PREFETCH_TOKENS_KEY, {})
+        token = tokens.pop(self, None)
+        if token is not None:
+            self._prefetch_state.reset(token)
+        else:
+            self._prefetch_state.set(None)
+
     async def _clear_prefetch_attachment(self, ctx: AgentCallbackContext) -> None:
         if self.attachment_manager is None:
             return
@@ -212,25 +282,26 @@ class ExternalMemoryRail(DeepAgentRail):
             await self.attachment_manager.bind_context(ctx).clear_section(EXTERNAL_MEMORY_PREFETCH_SECTION)
         except ValueError as exc:
             logger.warning("[ExternalMemoryRail] skip clearing prefetch prompt attachment: %s", exc)
-    
+
     async def after_invoke(self, ctx: AgentCallbackContext) -> None:
+        self._finish_prefetch(ctx)
         if not self._initialized:
             return
         if self._is_background_run(ctx):
             return
-        
+
         if self._sync_consecutive_failures >= _SYNC_BREAKER_THRESHOLD:
             if time.monotonic() < self._sync_breaker_until:
                 return
             self._sync_consecutive_failures = 0
-        
+
         # Use a unified user text resolution method to ensure consistency between prefetch and sync_turn
         query = self._resolve_user_text_for_memory(ctx)
         output = self._extract_assistant_output(ctx)
-        
+
         if not query or not output:
             return
-        
+
         # Serialize: wait for previous sync_turn to complete
         if self._sync_task and not self._sync_task.done():
             try:
@@ -242,11 +313,12 @@ class ExternalMemoryRail(DeepAgentRail):
                 )
             except Exception as exc:
                 logger.warning(f"[ExternalMemoryRail] Error waiting for sync task: {exc}")
-        
+
         async def _serialized_sync():
             try:
                 await self._provider.sync_turn(
-                    query, output,
+                    query,
+                    output,
                     user_id=self._user_id,
                     scope_id=self._scope_id,
                     session_id=self._session_id,
@@ -263,11 +335,11 @@ class ExternalMemoryRail(DeepAgentRail):
                     )
                 else:
                     logger.warning(f"[ExternalMemoryRail] sync_turn failed: {e}")
-        
+
         self._sync_task = asyncio.create_task(_serialized_sync())
-    
+
     # ---- Tool registration ----
-    
+
     def _register_provider_tools(self, agent) -> None:
         if not hasattr(agent, "ability_manager"):
             return
@@ -277,7 +349,7 @@ class ExternalMemoryRail(DeepAgentRail):
                 tool_name = schema.get("name", "")
                 if not tool_name:
                     continue
-                
+
                 tool_id = f"external_memory_{self._provider.name}_{tool_name}"
                 tool_card = ToolCard(
                     id=tool_id,
@@ -285,17 +357,17 @@ class ExternalMemoryRail(DeepAgentRail):
                     description=schema.get("description", ""),
                     input_params=schema.get("parameters", {}),
                 )
-                
+
                 captured_provider = self._provider
                 captured_name = tool_name
-                
+
                 async def _tool_func(captured_name=captured_name, captured_provider=captured_provider, **kwargs):
                     result_str = await captured_provider.handle_tool_call(captured_name, kwargs)
                     try:
                         return json.loads(result_str)
                     except json.JSONDecodeError:
                         return {"result": result_str}
-                
+
                 local_func = LocalFunction(card=tool_card, func=_tool_func)
 
                 result = agent.ability_manager.add_ability(tool_card, local_func)
@@ -304,7 +376,7 @@ class ExternalMemoryRail(DeepAgentRail):
                     logger.info(f"[ExternalMemoryRail] Registered tool: {tool_name}")
         except Exception as e:
             logger.error(f"[ExternalMemoryRail] Failed to register provider tools: {e}")
-    
+
     # ---- Helper methods ----
 
     @staticmethod
@@ -321,7 +393,7 @@ class ExternalMemoryRail(DeepAgentRail):
         if isinstance(run_kind, str):
             return run_kind in {RunKind.HEARTBEAT.value, RunKind.CRON.value}
         return False
-    
+
     @staticmethod
     def _resolve_user_text_for_memory(ctx: AgentCallbackContext) -> str:
         """Resolve user text for memory storage.
@@ -356,7 +428,7 @@ class ExternalMemoryRail(DeepAgentRail):
             q = ctx.inputs.query
             if isinstance(q, str) and q.strip():
                 return q.strip()
-        
+
         # Fallback to messages field
         if hasattr(ctx.inputs, "messages"):
             messages = ctx.inputs.messages
@@ -367,24 +439,24 @@ class ExternalMemoryRail(DeepAgentRail):
                         role = msg.get("role")
                     else:
                         role = getattr(msg, "role", None)
-                    
+
                     if role == "user":
                         if isinstance(msg, dict):
                             content = msg.get("content")
                         else:
                             content = getattr(msg, "content", None)
-                        
+
                         if isinstance(content, str) and content.strip():
                             return content.strip()
                         if isinstance(content, list):
                             texts = [
-                                p.get("text", "") 
-                                for p in content 
+                                p.get("text", "")
+                                for p in content
                                 if isinstance(p, dict) and p.get("type") == "text" and p.get("text", "").strip()
                             ]
                             if texts:
                                 return " ".join(texts).strip()
-        
+
         # Both query and messages are empty, log warning and return empty string
         session_id = getattr(ctx.inputs, "session_id", "unknown") if hasattr(ctx.inputs, "session_id") else "unknown"
         trace_id = id(ctx) % 10000
@@ -395,39 +467,36 @@ class ExternalMemoryRail(DeepAgentRail):
             f"has_messages={hasattr(ctx.inputs, 'messages')}"
         )
         return ""
-    
+
     @staticmethod
     def _extract_assistant_output(ctx: AgentCallbackContext) -> str:
         """Extract assistant output from after_invoke context.
-        
+
         Supports multiple result structures:
         - ctx.inputs.result.output (DeepAgent common)
         - ctx.inputs.result.message.content
         - ctx.inputs.result.get("content")
-        
+
         Args:
             ctx: AgentCallbackContext
-            
+
         Returns:
             Assistant output string, empty string on parse failure with structured logging
         """
         if not hasattr(ctx.inputs, "result"):
             session_id = (
-                getattr(ctx.inputs, "session_id", "unknown")
-                if hasattr(ctx.inputs, "session_id")
-                else "unknown"
+                getattr(ctx.inputs, "session_id", "unknown") if hasattr(ctx.inputs, "session_id") else "unknown"
             )
-            
+
             logger.warning(
-                f"[ExternalMemoryRail] Cannot extract assistant output: result missing. "
-                f"session_id={session_id}"
+                f"[ExternalMemoryRail] Cannot extract assistant output: result missing. session_id={session_id}"
             )
             return ""
-        
+
         result = ctx.inputs.result
         if not isinstance(result, dict):
             return str(result) if result else ""
-        
+
         # Try multiple output keys
         output_keys = ["output", "message", "content", "text", "response"]
         for key in output_keys:
@@ -440,7 +509,7 @@ class ExternalMemoryRail(DeepAgentRail):
                     content = value["content"]
                     if isinstance(content, str) and content.strip():
                         return content.strip()
-        
+
         # Parse failure, log warning and return empty string
         session_id = getattr(ctx.inputs, "session_id", "unknown") if hasattr(ctx.inputs, "session_id") else "unknown"
         logger.warning(
@@ -448,7 +517,7 @@ class ExternalMemoryRail(DeepAgentRail):
             f"session_id={session_id}, available_keys={list(result.keys())}"
         )
         return ""
-    
+
     @staticmethod
     def _build_memory_context_block(raw_context: str) -> str:
         return (
@@ -457,4 +526,3 @@ class ExternalMemoryRail(DeepAgentRail):
             f"{raw_context}\n"
             "</memory-context>"
         )
-    

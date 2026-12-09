@@ -190,6 +190,170 @@ _CMD_NON_NULL_PATTERNS = (
 _UNIX_ABS_PATH_PATTERN = re.compile(r"(?:^|[\s\"'(=,])(/[a-zA-Z0-9_.][^\s\"'|&;()*?]*)")
 
 
+# ── Windows `timeout /t N` stdin rewrite ──────────────────────────────────────
+# Subprocesses are spawned with ``stdin=DEVNULL`` (see _create_subprocess), so that
+# an interactive command can never block on a pipe nobody drains. The Windows
+# ``timeout`` utility refuses to run in that situation and exits immediately:
+#
+#     ERROR: Input redirection is not supported, exiting the process immediately.
+#
+# A command like `timeout /t 590 /nobreak >nul & <probe>` therefore returns in
+# ~0.2s instead of waiting 590s. Callers that use it to pace polling loops — the
+# common "wait then check the artifact again" pattern — spin at full speed, and
+# worse, conclude the watched process is hung because "10 minutes" elapsed in
+# under a minute. Rewrite the wait to `ping -n` (packet count, does not read
+# stdin) so the declared delay actually happens.
+_TIMEOUT_T_REDIRECT = re.compile(r"\s*/?(?:nobreak|nobrk)\b", re.IGNORECASE)
+
+# Merged redirects (`2>&1`) must be re-emitted: the replacement's null device
+# does not reproduce "send stderr into stdout". Plain `>nul` / `/dev/null` are
+# covered by the null device itself and are simply dropped.
+_TIMEOUT_STREAM_REDIRECT = re.compile(r"[12]?\s*>\s*&\s*[12]\b", re.IGNORECASE)
+# Plain null-device redirect (cmd `>nul`, posix `>/dev/null`), optionally fd-prefixed.
+_TIMEOUT_NULL_REDIRECT = re.compile(r"[12]?\s*>\s*(?:nul\b|/dev/null\b)", re.IGNORECASE)
+# The half of a merged redirect that survives after the separator stop: when
+# `_CMD_TIMEOUT_WAIT` ends at `2>`, the `&1` is still sitting in the source.
+_MERGED_REDIRECT_SPILL = re.compile(r"^&\s*[12]\b")
+# A redirection left truncated at the end of the matched tail (`2>` with its
+# target never consumed). Recognising it keeps the tail "understood".
+_TIMEOUT_TRUNCATED_REDIRECT = re.compile(r"^[12]?>$")
+# A bare fd number left over after a cut at `&` (the "2" of "2>&1").
+_TIMEOUT_BARE_FD = re.compile(r"^[12]$")
+
+# Anchored on a command boundary so a path fragment is not rewritten. The
+# argument list is consumed up to the next separator.
+_CMD_TIMEOUT_WAIT = re.compile(
+    r"""(^|[\s;&|(])timeout\s+/t\s+(\d+)(?P<rest>(?:[^;&|\n])*)""",
+    re.IGNORECASE,
+)
+# Verbs that only *print* their argument. `echo timeout /t 5` must stay literal;
+# turning it into a real 5s wait would corrupt output and test expectations.
+# A fixed-width lookbehind cannot express this (verb lengths differ), so the verb
+# is matched as part of the pattern and re-emitted verbatim.
+_PRINT_ONLY_VERB = re.compile(
+    r"""(?P<verb>\b(?:echo|type|rem|findstr|find)\s+)(?P<literal>timeout\s+/t\s+\d+[^;&|\n]*)""",
+    re.IGNORECASE,
+)
+
+
+def _timeout_tail_is_understood(rest: str) -> tuple[bool, list[str]]:
+    """Does *rest* consist only of known ``timeout`` arguments and redirections?
+
+    Returns ``(understood, surviving_redirections)``. Redirections are returned
+    so the caller can re-emit them after the replacement — dropping them would
+    change where the surrounding command's stdout/stderr go.
+
+    ``rest`` was cut at ``&`` by ``_CMD_TIMEOUT_WAIT``, so ``2>&1`` arrives as a
+    trailing ``" 2"``. The following ``>1`` lives *after* the cut, which is why
+    this reports the redirection as ``2>&1`` instead of trying to re-parse it:
+    the trailing bare fd number *is* the evidence of a split ``2>&1``.
+    """
+    remaining = rest.strip()
+    kept: list[str] = []
+    while remaining:
+        # Check the truncated form FIRST: `_CMD_TIMEOUT_WAIT` cuts at `&`, so a
+        # trailing `2>` is the surviving half of `2>&1`. Letting the full
+        # redirect pattern match it first would consume only `2>` and leave a
+        # stray `1` that the bare-fd rule then turns into a second `>&1`.
+        match = _TIMEOUT_TRUNCATED_REDIRECT.match(remaining)
+        if match:
+            kept.append(f"{remaining[0]}>&1")
+            remaining = ""
+            continue
+        match = _TIMEOUT_STREAM_REDIRECT.match(remaining)
+        if match:
+            kept.append(match.group(0).replace(" ", ""))
+            remaining = remaining[match.end():].strip()
+            continue
+        match = _TIMEOUT_NULL_REDIRECT.match(remaining)
+        if match:
+            remaining = remaining[match.end():].strip()
+            continue
+        match = _TIMEOUT_T_REDIRECT.match(remaining)
+        if match:
+            remaining = remaining[match.end():].strip()
+            continue
+        if _TIMEOUT_BARE_FD.match(remaining):
+            # Split "2>&1"/"1>&2": the fd number survived, the ">N" did not.
+            kept.append(f"{remaining}>&1")
+            remaining = ""
+            continue
+        return False, []
+    return True, kept
+
+
+def _rewrite_windows_stdin_waits(command: str, *, null_device: str = ">nul") -> tuple[str, list[int]]:
+    """Replace ``timeout /t N`` with a stdin-free wait so it really sleeps.
+
+    Returns the rewritten command and the list of delays (seconds) that were
+    substituted, so callers/tests can tell whether a rewrite happened.
+
+    ``null_device`` is the redirection used to silence ``ping``. It must match
+    the shell the command will actually run under: injecting a cmd ``>nul`` into
+    a command that ends up routed to bash would trip
+    ``_reject_cmd_null_redirect_for_bash`` and fail the whole command with an
+    error the user cannot act on (their own text had no ``>nul``).
+    """
+    if "timeout" not in command.lower():
+        return command, []
+    delays: list[int] = []
+
+    # Mask print-only occurrences with a placeholder so the rewrite below cannot
+    # see them, then restore verbatim. Placeholders carry no separators, so they
+    # never affect the command structure.
+    literals: list[str] = []
+
+    def mask(match: re.Match[str]) -> str:
+        literals.append(match.group(0))
+        return f"\x00{len(literals) - 1}\x00"
+
+    masked = _PRINT_ONLY_VERB.sub(mask, command)
+
+    rewritten_parts: list[str] = []
+    cursor = 0
+
+    for match in _CMD_TIMEOUT_WAIT.finditer(masked):
+        if match.start() < cursor:
+            continue
+        head, raw_seconds, rest = match.group(1), match.group(2), match.group(3) or ""
+        replacement = match.group(0)
+        # A merged redirect split by the separator stop leaves `&N` in the source
+        # right after the match (`2>` matched, `&1` still unread). Pull it into
+        # `rest` so the tail parser sees the whole `2>&1` and the rewritten text
+        # does not grow a stray `&1`.
+        consumed_end = match.end()
+        spill = _MERGED_REDIRECT_SPILL.match(masked[consumed_end:])
+        if spill:
+            rest += spill.group(0)
+            consumed_end = spill.end() + match.end()
+
+        understood, kept_redirects = _timeout_tail_is_understood(rest)
+        seconds = int(raw_seconds)
+        if understood and seconds > 0:
+            delays.append(seconds)
+            # ping sends N packets one second apart; N+1 packets ≈ N seconds.
+            #
+            # The replacement already silences itself with ``null_device``, so a
+            # plain ``>nul``/``/dev/null`` in the original tail is covered —
+            # re-emitting it would produce ``>nul >nul``. Only a *merged*
+            # redirect (``2>&1``) carries information the null device does not,
+            # so only those are re-emitted. The trailing space keeps
+            # `cmd & next` spacing intact.
+            merged = [r for r in kept_redirects if ">&" in r]
+            suffix = (" " + " ".join(merged)) if merged else ""
+            replacement = f"{head}ping -n {seconds + 1} 127.0.0.1 {null_device}{suffix} "
+
+        rewritten_parts.append(masked[cursor:match.start()])
+        rewritten_parts.append(replacement)
+        cursor = consumed_end
+
+    rewritten_parts.append(masked[cursor:])
+    rewritten = "".join(rewritten_parts)
+    for index, literal in enumerate(literals):
+        rewritten = rewritten.replace(f"\x00{index}\x00", literal)
+    return rewritten, delays
+
+
 def _track_shell_process(proc: asyncio.subprocess.Process) -> str | None:
     from openjiuwen.core.foundation.tool.background_output import current_execution
 
@@ -627,6 +791,28 @@ class ShellOperation(BaseShellOperation):
             semantics apart from bash/sh/powershell ones.
         """
         args, use_shell, resolved_shell = self._resolve_execution_plan(command, shell_type)
+
+        # Windows `timeout /t N` reads stdin, but this method always spawns with
+        # stdin=DEVNULL, so it exits after ~0.2s and silently breaks every
+        # "wait then re-check" polling loop.
+        #
+        # Rewrite AFTER routing on purpose. The replacement silences itself with a
+        # null-device redirect, and a hard-coded cmd `>nul` injected before
+        # `_resolve_execution_plan` would make a POSIX-routed command (one that
+        # merely mentions `tail`/`ls`/`/dev/null`/`$(...)`) trip
+        # `_reject_cmd_null_redirect_for_bash` and fail outright — with an error
+        # about a `>nul` the user never wrote. Routing the original text keeps the
+        # shell decision on what the caller actually asked for, and
+        # `null_device` then matches the shell that was chosen.
+        if os.name == "nt" and use_shell and "timeout" in command.lower():
+            null_device = ">/dev/null" if resolved_shell != "cmd" else ">nul"
+            command, rewritten_waits = _rewrite_windows_stdin_waits(command, null_device=null_device)
+            if rewritten_waits:
+                sys_operation_logger.info(
+                    f"Rewrote Windows stdin-bound waits to stdin-free equivalents: "
+                    f"delays_seconds={rewritten_waits} shell={resolved_shell}"
+                )
+                args, use_shell, resolved_shell = self._resolve_execution_plan(command, shell_type)
 
         # 进程组隔离：创建新 session，后续可用 os.killpg() 清理整棵进程树。
         # 仅 POSIX 生效；Windows 通过 CREATE_NEW_PROCESS_GROUP 但语义不同，

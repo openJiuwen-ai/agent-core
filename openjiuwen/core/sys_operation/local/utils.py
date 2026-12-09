@@ -2,8 +2,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
+import contextlib
 import os
+import shutil
 import signal
+import subprocess
 import tempfile
 from datetime import (
     datetime,
@@ -24,7 +27,6 @@ from pydantic import (
 )
 
 from openjiuwen.core.common.logging import sys_operation_logger, LogEventType
-from openjiuwen.core.sys_operation.shell_process_registry import terminate_windows_process_tree
 
 # After the direct child has exited, wait at most this long for stdout/stderr EOF.
 # A descendant that inherited the pipes (Start-Process -NoNewWindow) never closes
@@ -103,7 +105,7 @@ class AsyncProcessHandler:
         Final fallback is latin-1 (never fails, preserves raw bytes).
 
         In stream mode (stream=True), chunk boundaries may split multi-byte
-        characters, so fallback decoding is inappropriate — use errors='replace'
+        characters, so fallback decoding is inappropriate 闁?use errors='replace'
         instead to avoid silent data corruption.
         """
         try:
@@ -127,11 +129,10 @@ class AsyncProcessHandler:
                 return data.decode("latin-1", errors="replace")
 
     async def _kill_process_tree(self) -> None:
-        """Kill the subprocess and all its children using process group.
+        """Kill the owned POSIX process group or run Windows taskkill asynchronously.
 
-        Requires ``start_new_session=True`` when creating the subprocess
-        for full process-tree coverage.  Falls back to ``process.kill()``
-        when the owned process group or Windows tree helper is unavailable.
+        Try the Windows tree kill while the parent PID is still alive. If the
+        tree cannot be killed, fall back to terminating the direct child.
         """
         pid = self._process.pid
         if pid is None:
@@ -139,13 +140,68 @@ class AsyncProcessHandler:
         try:
             if os.name != "nt":
                 os.killpg(pid, signal.SIGKILL)
-            elif not await asyncio.to_thread(terminate_windows_process_tree, pid):
+            elif not await self._kill_process_tree_windows(pid):
                 self._process.kill()
         except OSError:
             try:
                 self._process.kill()
             except ProcessLookupError:
                 pass
+
+    @staticmethod
+    def _resolve_taskkill_path() -> str | None:
+        """Absolute path to ``taskkill.exe``, or None when it cannot be found.
+
+        Resolving through PATH would let a same-named binary earlier on PATH be
+        executed instead (and is rejected by the G.EDV.05 rule for invoking
+        external programs). The system copy is preferred by construction:
+        ``%SystemRoot%\\System32\\taskkill.exe``; ``shutil.which`` is only a
+        fallback for unusual layouts.
+        """
+        system_root = os.environ.get("SystemRoot") or os.environ.get("windir")
+        if system_root:
+            candidate = os.path.join(system_root, "System32", "taskkill.exe")
+            if os.path.isfile(candidate):
+                return candidate
+        found = shutil.which("taskkill")
+        return found or None
+
+    @staticmethod
+    async def _kill_process_tree_windows(pid: int) -> bool:
+        """``taskkill /T /F`` the tree rooted at *pid*.
+
+        Returns ``True`` only when taskkill reported success (exit code 0), i.e.
+        the tree is actually gone. A non-zero exit (process already exited,
+        access denied, blocked by a job object) returns ``False`` so the caller
+        falls back to ``process.kill()``; claiming success there would leave the
+        direct child alive -- worse than before this change, and it would hang
+        ``stream()``'s post-kill ``await self._process.wait()``.
+
+        ``taskkill`` walks parent links from the given pid, so it must run while
+        that process is still alive -- i.e. before ``process.kill()``.
+        """
+        taskkill = AsyncProcessHandler._resolve_taskkill_path()
+        if not taskkill:
+            # No usable taskkill: let the caller fall back to process.kill().
+            return False
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                taskkill, "/PID", str(pid), "/T", "/F",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, ValueError):
+            return False
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=10)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            # Do not let a wedged taskkill hold the caller: leave it behind and
+            # fall back so the direct child is still killed.
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+            return False
+        return proc.returncode == 0
 
     async def invoke(self) -> InvokeData:
         """One-time execution to get structured subprocess result by wrapping stream().
@@ -400,7 +456,7 @@ class AsyncProcessHandler:
                 return pid, f"process exited early with code {code}"
             return pid, None
         except asyncio.TimeoutError:
-            return pid, None  # still running after grace period — success
+            return pid, None  # still running after grace period 闁?success
 
     async def _reader(self, stream: asyncio.StreamReader, stream_type: StreamEventType):
         """Background stream reader coroutine for stdout/stderr.
