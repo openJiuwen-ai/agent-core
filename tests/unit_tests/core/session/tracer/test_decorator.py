@@ -830,6 +830,55 @@ class TestDecator:
         # One chunk: first == last timestamp, no interval to average — absent.
         assert usage.get("inter_token_latency_ms") is None
 
+    async def test_tracer_ignores_update_only_chunks(self):
+        """Chunks that hold only typed stream updates (the caller asked for
+        them) are passed on, but the trace reads as if they never came: no
+        first-chunk time, no chunk in the count, nothing in the results."""
+        import asyncio
+
+        from openjiuwen.core.foundation.llm import AssistantMessageChunk, ModelStreamEvent, ModelStreamEventKind
+        from openjiuwen.core.foundation.llm.schema.message import UsageMetadata
+
+        updates = AssistantMessageChunk(
+            stream_events=(ModelStreamEvent(kind=ModelStreamEventKind.RESPONSE_STARTED),)
+        )
+        answer = AssistantMessageChunk(
+            content="Hello", usage_metadata=UsageMetadata(input_tokens=3, output_tokens=1)
+        )
+
+        class _StreamModel:
+            def __init__(self):
+                self.config = MagicMock()
+
+            async def stream(self, messages, **kwargs):
+                yield updates
+                await asyncio.sleep(0.1)
+                yield answer
+                await asyncio.sleep(0.02)
+                yield updates
+
+            async def invoke(self, messages, **kwargs):
+                raise AssertionError("stream test must not hit invoke")
+
+        results = []
+        mocked_model = decorate_model_with_trace(
+            _StreamModel(), self._tpot_mock_env(results)
+        )
+
+        consumed = [
+            item
+            async for item in mocked_model.stream([BaseMessage(role="user", content="hi")])
+        ]
+
+        assert consumed == [updates, answer, updates]
+        end_payload = results[1][2]["outputs"]
+        assert end_payload["outputs"] == [answer]
+        usage = end_payload["usage_metadata"]
+        # Timed from the answer, not from the updates sent at once.
+        assert usage["ttft_seconds"] >= 0.05
+        # One real chunk has no interval to average, as without the updates.
+        assert usage.get("inter_token_latency_ms") is None
+
     async def test_decorate_model_stream_abandoned_fires_end(self):
         """Mid-stream abandonment must not leave the llm span half open.
 
