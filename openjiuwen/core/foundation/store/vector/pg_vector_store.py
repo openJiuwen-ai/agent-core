@@ -181,6 +181,7 @@ class PGVectorStore(BaseVectorStore):
                 error_msg=f"Unsupported distance_metric: {distance_metric!r}",
             )
         self._field_config = field_config or PGVectorField()
+        self._collection_metrics: Dict[str, str] = {}
         self._owns_engine = engine is None
         self._engine: AsyncEngine = engine or create_async_engine(dsn or "", pool_pre_ping=True)
 
@@ -211,6 +212,7 @@ class PGVectorStore(BaseVectorStore):
                 CREATE TABLE IF NOT EXISTS {self.fq_collections} (
                     collection_name TEXT PRIMARY KEY,
                     table_name TEXT NOT NULL DEFAULT '',
+                    distance_metric TEXT NOT NULL DEFAULT 'cosine',
                     schema_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
                     metadata_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -218,6 +220,24 @@ class PGVectorStore(BaseVectorStore):
                 """
             )
         )
+
+    async def _resolve_collection_metric(self, collection_name: str, conn: Any) -> str:
+        cached = self._collection_metrics.get(collection_name)
+        if cached in _METRIC_OPS:
+            return cached
+        try:
+            row = await conn.execute(
+                text(f"SELECT distance_metric FROM {self.fq_collections} WHERE collection_name = :name"),
+                {"name": collection_name},
+            )
+            rec = row.first()
+            if rec and isinstance(rec[0], str) and rec[0].lower() in _METRIC_OPS:
+                resolved = rec[0].lower()
+                self._collection_metrics[collection_name] = resolved
+                return resolved
+        except Exception:  # noqa: BLE001 — fall back to store default if column absent
+            pass
+        return self._metric
 
     async def create_collection(
         self,
@@ -247,6 +267,25 @@ class PGVectorStore(BaseVectorStore):
         )
         async with self._engine.begin() as conn:
             await self._ensure_registry_table(conn)
+            existing_row = await conn.execute(
+                text(
+                    f"SELECT schema_json, distance_metric FROM {self.fq_collections} "
+                    "WHERE collection_name = :name"
+                ),
+                {"name": collection_name},
+            )
+            existing = existing_row.first()
+            if existing is not None and existing[0]:
+                raw_existing = existing[0] if isinstance(existing[0], dict) else json.loads(existing[0])
+                existing_dim = self._extract_schema_dim(CollectionSchema.from_dict(raw_existing))
+                if existing_dim is not None and existing_dim != schema_dim:
+                    raise build_error(
+                        StatusCode.STORE_VECTOR_SCHEMA_INVALID,
+                        error_msg=(
+                            f"Collection {collection_name!r} already exists with dim={existing_dim}; "
+                            f"cannot recreate with dim={schema_dim}"
+                        ),
+                    )
             await conn.execute(
                 text(
                     f"""
@@ -267,11 +306,12 @@ class PGVectorStore(BaseVectorStore):
                 text(
                     f"""
                     INSERT INTO {self.fq_collections}
-                      (collection_name, table_name, schema_json, updated_at)
+                      (collection_name, table_name, distance_metric, schema_json, updated_at)
                     VALUES
-                      (:name, :tbl, cast(:schema as jsonb), now())
+                      (:name, :tbl, :metric, cast(:schema as jsonb), now())
                     ON CONFLICT (collection_name) DO UPDATE
                       SET table_name = excluded.table_name,
+                          distance_metric = excluded.distance_metric,
                           schema_json = excluded.schema_json,
                           updated_at = now()
                     """
@@ -279,12 +319,15 @@ class PGVectorStore(BaseVectorStore):
                 {
                     "name": collection_name,
                     "tbl": table_name,
+                    "metric": metric,
                     "schema": json.dumps(parsed.to_dict(), ensure_ascii=False),
                 },
             )
+        self._collection_metrics[collection_name] = metric
 
     async def delete_collection(self, collection_name: str, **kwargs: Any) -> None:
         _, fq_table = self._fq_collection_table(collection_name)
+        self._collection_metrics.pop(collection_name, None)
         async with self._engine.begin() as conn:
             await conn.execute(text(f"DROP TABLE IF EXISTS {fq_table}"))
             await self._ensure_registry_table(conn)
@@ -373,8 +416,7 @@ class PGVectorStore(BaseVectorStore):
             """
         )
         async with self._engine.begin() as conn:
-            for item in rows_payload:
-                await conn.execute(upsert_sql, item)
+            await conn.execute(upsert_sql, rows_payload)
 
     @staticmethod
     def _build_filter_clause(filters: Optional[Dict[str, Any]]) -> tuple[str, Dict[str, Any]]:
@@ -412,26 +454,27 @@ class PGVectorStore(BaseVectorStore):
                 error_msg=f"top_k must be a positive integer, got {top_k!r}",
             )
         _, fq_table = self._fq_collection_table(collection_name)
-        op, _ = _METRIC_OPS[self._metric]
         where_sql, params = self._build_filter_clause(filters)
         params["qvec"] = _format_vector_literal(query_vector)
         params["top_k"] = top_k
 
-        if self._metric == "cosine":
-            score_expr = f"1.0 - (embedding {op} cast(:qvec as {self._vector_type}))"
-        elif self._metric in ("ip", "dot"):
-            score_expr = f"-(embedding {op} cast(:qvec as {self._vector_type}))"
-        else:
-            score_expr = f"1.0 / (1.0 + (embedding {op} cast(:qvec as {self._vector_type})))"
-
-        sql = (
-            f"SELECT doc_id, scope_id, user_id, content, metadata, {score_expr} AS similarity "
-            f"FROM {fq_table} "
-            f"WHERE {where_sql} "
-            f"ORDER BY embedding {op} cast(:qvec as {self._vector_type}) ASC "
-            f"LIMIT :top_k"
-        )
         async with self._engine.connect() as conn:
+            metric = await self._resolve_collection_metric(collection_name, conn)
+            op, _ = _METRIC_OPS[metric]
+            if metric == "cosine":
+                score_expr = f"1.0 - (embedding {op} cast(:qvec as {self._vector_type}))"
+            elif metric in ("ip", "dot"):
+                score_expr = f"-(embedding {op} cast(:qvec as {self._vector_type}))"
+            else:
+                score_expr = f"1.0 / (1.0 + (embedding {op} cast(:qvec as {self._vector_type})))"
+
+            sql = (
+                f"SELECT doc_id, scope_id, user_id, content, metadata, {score_expr} AS similarity "
+                f"FROM {fq_table} "
+                f"WHERE {where_sql} "
+                f"ORDER BY embedding {op} cast(:qvec as {self._vector_type}) ASC "
+                f"LIMIT :top_k"
+            )
             rows = (await conn.execute(text(sql), params)).fetchall()
 
         results: List[VectorSearchResult] = []
@@ -500,28 +543,25 @@ class PGVectorStore(BaseVectorStore):
     async def update_collection_metadata(
         self, collection_name: str, metadata: Dict[str, Any]
     ) -> None:
-        table_name, _ = self._fq_collection_table(collection_name)
         async with self._engine.begin() as conn:
-            await self._ensure_registry_table(conn)
-            await conn.execute(
+            row = await conn.execute(
                 text(
                     f"""
-                    INSERT INTO {self.fq_collections}
-                      (collection_name, table_name, metadata_json, updated_at)
-                    VALUES
-                      (:name, :tbl, cast(:meta as jsonb), now())
-                    ON CONFLICT (collection_name) DO UPDATE
-                      SET metadata_json = COALESCE({self.fq_collections}.metadata_json, '{{}}'::jsonb)
-                                          || excluded.metadata_json,
-                          updated_at = now()
+                    UPDATE {self.fq_collections}
+                       SET metadata_json = COALESCE(metadata_json, '{{}}'::jsonb)
+                                           || cast(:meta as jsonb),
+                           updated_at = now()
+                     WHERE collection_name = :name
+                    RETURNING collection_name
                     """
                 ),
                 {
                     "name": collection_name,
-                    "tbl": table_name,
                     "meta": json.dumps(metadata, ensure_ascii=False),
                 },
             )
+            if row.first() is None:
+                raise ValueError(f"Collection not found: {collection_name}")
 
     async def get_collection_metadata(self, collection_name: str) -> Dict[str, Any]:
         async with self._engine.connect() as conn:

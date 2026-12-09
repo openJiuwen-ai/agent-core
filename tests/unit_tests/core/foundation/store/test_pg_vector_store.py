@@ -35,28 +35,42 @@ class _FakeResult:
 
 
 class _FakeConn:
-    def __init__(self, log: list[tuple[str, dict]], rows: list[tuple[Any, ...]] | None = None) -> None:
+    def __init__(
+        self,
+        log: list[tuple[str, Any]],
+        rows: list[tuple[Any, ...]] | None = None,
+        select_schema_rows: list[tuple[Any, ...]] | None = None,
+    ) -> None:
         self._log = log
         self._rows = rows or []
+        self._select_schema_rows = select_schema_rows
 
     async def execute(self, stmt, params=None):
-        self._log.append((str(stmt), dict(params or {})))
+        sql = str(stmt)
+        self._log.append((sql, params))
+        if "SELECT schema_json" in sql:
+            return _FakeResult(self._select_schema_rows or [])
         return _FakeResult(self._rows)
 
 
 class _FakeAsyncEngine:
-    def __init__(self, rows: list[tuple[Any, ...]] | None = None) -> None:
-        self.executed: list[tuple[str, dict]] = []
+    def __init__(
+        self,
+        rows: list[tuple[Any, ...]] | None = None,
+        select_schema_rows: list[tuple[Any, ...]] | None = None,
+    ) -> None:
+        self.executed: list[tuple[str, Any]] = []
         self._rows = rows or []
+        self._select_schema_rows = select_schema_rows
         self.disposed = False
 
     @asynccontextmanager
     async def begin(self):
-        yield _FakeConn(self.executed, self._rows)
+        yield _FakeConn(self.executed, self._rows, self._select_schema_rows)
 
     @asynccontextmanager
     async def connect(self):
-        yield _FakeConn(self.executed, self._rows)
+        yield _FakeConn(self.executed, self._rows, self._select_schema_rows)
 
     async def dispose(self) -> None:
         self.disposed = True
@@ -185,11 +199,56 @@ async def test_pg_vector_store_crud_and_filtered_search() -> None:
     await store.delete_docs_by_ids("user_memories", ["doc-1"])
     await store.delete_docs_by_filters("user_memories", {"user_id": "alice", "memory_type": "habit"})
     await store.update_collection_metadata("user_memories", {"version": 1})
-    assert any("|| excluded.metadata_json" in sql for sql, _ in engine.executed)
+    assert any("|| cast(:meta as jsonb)" in sql for sql, _ in engine.executed)
+    # add_docs batches multiple docs in a single executemany call
+    insert_calls = [params for sql, params in engine.executed if f"INSERT INTO private.{tbl}" in sql]
+    assert len(insert_calls) == 1 and isinstance(insert_calls[0], list)
 
     await store.delete_collection("user_memories")
     assert any(f"DROP TABLE IF EXISTS private.{tbl}" in sql for sql, _ in engine.executed)
     assert any("DELETE FROM private.openjiuwen_vector_collections" in sql for sql, _ in engine.executed)
+
+
+@pytest.mark.asyncio
+async def test_pg_vector_store_reuses_per_collection_metric_for_l2_and_ip_search() -> None:
+    engine = _FakeAsyncEngine(rows=[("doc-1", "", "", "text", {}, 0.8)])
+    store = PGVectorStore(engine=engine, distance_metric="cosine")  # type: ignore[arg-type]
+
+    schema = CollectionSchema()
+    schema.add_field(FieldSchema(name="id", dtype=VectorDataType.VARCHAR, is_primary=True))
+    schema.add_field(FieldSchema(name="embedding", dtype=VectorDataType.FLOAT_VECTOR, dim=4))
+
+    await store.create_collection("col_l2", schema, distance_metric="l2")
+    await store.search("col_l2", query_vector=[0.1, 0.2, 0.3, 0.4], vector_field="embedding")
+    l2_sqls = [sql for sql, _ in engine.executed if "SELECT doc_id" in sql]
+    assert any("<->" in s and "1.0 / (1.0 +" in s for s in l2_sqls)
+
+    await store.create_collection("col_ip", schema, distance_metric="ip")
+    await store.search("col_ip", query_vector=[0.1, 0.2, 0.3, 0.4], vector_field="embedding")
+    ip_sqls = [sql for sql, _ in engine.executed if "SELECT doc_id" in sql]
+    assert any("<#>" in s and "-(embedding <#>" in s for s in ip_sqls)
+
+
+@pytest.mark.asyncio
+async def test_pg_vector_store_rejects_dim_mismatch_and_missing_collection_metadata() -> None:
+    existing_schema = {
+        "fields": [
+            {"name": "id", "type": "VARCHAR", "is_primary": True},
+            {"name": "embedding", "type": "FLOAT_VECTOR", "dim": 768},
+        ]
+    }
+    engine = _FakeAsyncEngine(rows=[], select_schema_rows=[(existing_schema, "cosine")])
+    store = PGVectorStore(engine=engine)  # type: ignore[arg-type]
+
+    new_schema_1024 = CollectionSchema()
+    new_schema_1024.add_field(FieldSchema(name="id", dtype=VectorDataType.VARCHAR, is_primary=True))
+    new_schema_1024.add_field(FieldSchema(name="embedding", dtype=VectorDataType.FLOAT_VECTOR, dim=1024))
+
+    with pytest.raises(Exception):
+        await store.create_collection("existing_col", new_schema_1024)
+
+    with pytest.raises(ValueError, match="Collection not found"):
+        await store.update_collection_metadata("nonexistent_col", {"k": "v"})
 
 
 @pytest.mark.asyncio

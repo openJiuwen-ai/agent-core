@@ -122,7 +122,7 @@ def create_vector_store(store_type: str, **kwargs) -> "BaseVectorStore | None":
     """Factory for vector-store backends.
 
     Resolution order:
-      1. Built-in (chroma, milvus, gaussvector) — always wins, closed set.
+      1. Built-in (chroma, milvus, gaussvector, pgvector) — always wins, closed set.
       2. Explicit registrations via ``register_vector_store()``.
       3. Entry_points in group ``openjiuwen.vector_stores``.
 
