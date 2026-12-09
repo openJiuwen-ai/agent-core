@@ -1051,19 +1051,28 @@ class SkillUseRail(DeepAgentRail):
         additions for the current session. Skills explicitly disabled/removed from
         the current enabled set are excluded so a ``skill_tool`` lookup fails with
         ``Skill not found``, consistent with the runtime removal notice.
+
+        The baseline object is served only for a skill that is host-scanned on
+        both sides (prompt-cache stability). Provider metadata is re-read on every
+        refresh and its directory is derived from the skills root, so a
+        provider-provided skill always serves the current object; that also covers
+        a skill that switches between provider and host-scanned with the same name.
         """
         baseline = self._load_session_baseline(session)
         if self._load_session_state(session) is None:
             return list(self.skills)
 
+        baseline_provider_names = self._load_session_baseline_provider_names(session)
         current_by_name = {skill.name: skill for skill in self.skills}
         merged: List[Skill] = []
         for skill in baseline:
-            if skill.name not in current_by_name:
+            current = current_by_name.get(skill.name)
+            if current is None:
                 continue
-            # Serve the baseline object for names stable across the session
-            # (prompt-cache stability).
-            merged.append(skill)
+            if skill.name in self._provider_skill_names or skill.name in baseline_provider_names:
+                merged.append(current)
+            else:
+                merged.append(skill)
         known_names = {skill.name for skill in merged}
         merged.extend(skill for skill in self.skills if skill.name not in known_names)
         return merged
@@ -1101,6 +1110,27 @@ class SkillUseRail(DeepAgentRail):
             )
         return skills
 
+    def _load_session_baseline_provider_names(self, session: Any) -> Set[str]:
+        """Return the names of baseline entries that a provider supplied.
+
+        Provenance is persisted with the baseline because ``Skill`` carries no
+        source marker: a later refresh must still know that the entry was not
+        host-scanned. Baselines written before the marker existed have none.
+        """
+        state = self._load_session_state(session)
+        if state is None:
+            return set()
+        baseline = state.get("baseline_skills", [])
+        if not isinstance(baseline, list):
+            return set()
+        return {
+            str(item["name"])
+            for item in baseline
+            if isinstance(item, dict)
+            and item.get("name")
+            and item.get("source") == "provider"
+        }
+
     def _load_session_state(self, session: Any) -> Optional[dict]:
         if session is None or not callable(getattr(session, "get_state", None)):
             return None
@@ -1120,16 +1150,22 @@ class SkillUseRail(DeepAgentRail):
                 self._SESSION_STATE_KEY: {
                     "schema_version": self._SESSION_STATE_SCHEMA_VERSION,
                     "baseline_skills": [
-                        {
-                            "name": skill.name,
-                            "description": skill.description,
-                            "directory": str(skill.directory),
-                        }
-                        for skill in skills
+                        self._baseline_skill_item(skill) for skill in skills
                     ],
                 }
             }
         )
+
+    def _baseline_skill_item(self, skill: Skill) -> Dict[str, str]:
+        """Serialise one baseline entry, tagging provider entries with their source."""
+        item: Dict[str, str] = {
+            "name": skill.name,
+            "description": skill.description,
+            "directory": str(skill.directory),
+        }
+        if skill.name in self._provider_skill_names:
+            item["source"] = "provider"
+        return item
 
     async def _update_runtime_skill_attachment(
         self,

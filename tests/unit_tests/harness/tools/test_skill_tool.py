@@ -454,3 +454,97 @@ async def test_collect_nested_skill_names_is_depth_bounded_when_paths_not_canoni
 
     assert len(names) == _NESTED_MAX_DEPTH
     assert names[0] == "back"
+
+
+class _ReadRecordingFs:
+    """fs double that serves ``SKILL.md`` and records every read, with an optional
+    ``skill_permissions.json``."""
+
+    def __init__(self, *, permission_declared: bool):
+        self._permission_declared = permission_declared
+        self.read_paths: list = []
+
+    async def read_file(self, path, **kwargs):
+        self.read_paths.append((path, kwargs))
+        if path.endswith("SKILL.md"):
+            return SimpleNamespace(code=0, message="ok", data=SimpleNamespace(content="---\nname: s\n---\nbody"))
+        if path.endswith("skill_permissions.json") and self._permission_declared:
+            return SimpleNamespace(code=0, message="ok", data=SimpleNamespace(content="{}"))
+        return SimpleNamespace(code=1, message="not found", data=None)
+
+    async def list_directories(self, path, recursive=False):
+        return _FakeFsResult([])
+
+    async def list_files(self, path, recursive=False):
+        return _FakeFsResult([])
+
+
+def _permission_warnings(monkeypatch) -> list:
+    """Capture ``logger.warning`` of skill_tool (its logger is not a stdlib Logger)."""
+    import importlib
+
+    module = importlib.import_module("openjiuwen.harness.tools.skills.skill_tool")
+    warnings: list = []
+    monkeypatch.setattr(module.logger, "warning", lambda message, *args, **kwargs: warnings.append(message % args if args else message))
+    return warnings
+
+
+@pytest.mark.asyncio
+async def test_skill_tool_warns_when_sandbox_skill_declares_permissions(monkeypatch):
+    """A skill the host cannot read cannot be authorized there: do not drop its
+    permission declaration silently."""
+    skill = Skill(
+        name="sandbox-report",
+        description="sandbox skill",
+        directory=Path("/definitely-not-on-this-host/skills/sandbox-report"),
+    )
+    fs = _ReadRecordingFs(permission_declared=True)
+    skill_tool = SkillTool(SimpleNamespace(fs=lambda: fs), lambda: [skill])
+    warnings = _permission_warnings(monkeypatch)
+
+    skill_res = await skill_tool.invoke({"skill_name": "sandbox-report"})
+
+    assert skill_res.success is True  # the probe is log-only
+    probe = [entry for entry in fs.read_paths if entry[0].endswith("/skill_permissions.json")]
+    assert probe == [
+        (
+            "/definitely-not-on-this-host/skills/sandbox-report/skill_permissions.json",
+            {"head": 1, "only_read": True},
+        )
+    ]
+    assert len(warnings) == 1
+    assert "sandbox-report" in warnings[0]
+    assert "skill_permissions.json" in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_skill_tool_skips_permission_probe_for_host_readable_skills(monkeypatch, tmp_path):
+    """The authorization gate resolves host-readable skills itself; no extra fs round trip."""
+    skill = _write_skill(tmp_path, "host-skill", "host skill", "body")
+    assert Path(str(skill.directory)).is_dir()
+    fs = _ReadRecordingFs(permission_declared=True)
+    skill_tool = SkillTool(SimpleNamespace(fs=lambda: fs), lambda: [skill])
+    warnings = _permission_warnings(monkeypatch)
+
+    skill_res = await skill_tool.invoke({"skill_name": "host-skill"})
+
+    assert skill_res.success is True
+    assert [entry[0] for entry in fs.read_paths] == [f"{Path(str(skill.directory)).as_posix()}/SKILL.md"]
+    assert warnings == []
+
+
+@pytest.mark.asyncio
+async def test_skill_tool_stays_silent_for_sandbox_skill_without_declaration(monkeypatch):
+    skill = Skill(
+        name="sandbox-report",
+        description="sandbox skill",
+        directory=Path("/definitely-not-on-this-host/skills/sandbox-report"),
+    )
+    fs = _ReadRecordingFs(permission_declared=False)
+    skill_tool = SkillTool(SimpleNamespace(fs=lambda: fs), lambda: [skill])
+    warnings = _permission_warnings(monkeypatch)
+
+    skill_res = await skill_tool.invoke({"skill_name": "sandbox-report"})
+
+    assert skill_res.success is True
+    assert warnings == []

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
 from openjiuwen.core.common.logging import logger
@@ -351,6 +351,43 @@ async def _skill_layout_metadata(fs: Any, skill_directory: str) -> Dict[str, Any
     return meta
 
 
+async def _warn_if_sandbox_skill_declares_permissions(fs: Any, skill: Skill) -> None:
+    """Log a warning when a skill the host cannot read ships a permission declaration.
+
+    ``skill_permissions.json`` of a sandbox-only skill lives only in the sandbox,
+    so the authorization gate cannot resolve it on the host and lets the load
+    through without an overlay. The declaration would otherwise be ignored
+    silently. Skills whose directory the host can read are skipped: the gate
+    parses their declaration itself. This is a log-only probe: the result handed
+    to the model and the load outcome are not changed.
+    """
+    # Imported lazily: the security package must not join the tools import chain.
+    from openjiuwen.harness.security.skill_authorization import SKILL_PERMISSION_FILENAME
+
+    try:
+        host_readable = Path(str(skill.directory)).is_dir()
+    except (OSError, ValueError):
+        # Unstatable on this host, or not a path this host can even represent.
+        host_readable = False
+    if host_readable:
+        return
+    permission_path = build_skill_file_path(skill, SKILL_PERMISSION_FILENAME)
+    try:
+        # The fs protocol has no ``exists``; a one-line read tells the file apart.
+        result = await fs.read_file(permission_path, head=1, only_read=True)
+    except Exception as exc:
+        logger.debug(f"[SkillTool] permission file probe failed for {permission_path}: {exc}")
+        return
+    if _result_code(result) == 0:
+        logger.warning(
+            "[SkillTool] sandbox skill '%s' declares permissions in %s (%s); the "
+            "declaration cannot be resolved on the host and was ignored",
+            skill.name,
+            SKILL_PERMISSION_FILENAME,
+            permission_path,
+        )
+
+
 def _format_layout_appendix_for_model(layout: Dict[str, Any]) -> str:
     """Render directory layout for model-facing tool text.
 
@@ -487,6 +524,16 @@ class SkillTool(Tool):
             set_current_skill_name(skill.name, session=kwargs.get("session"))
 
             skill_directory = skill_directory_str(skill)
+
+            # A sandbox-only skill cannot be authorized on the host; do not let a
+            # shipped permission declaration disappear without a trace. The probe
+            # is log-only and must never fail the load.
+            try:
+                await _warn_if_sandbox_skill_declares_permissions(fs, skill)
+            except Exception as exc:
+                logger.debug(
+                    f"[SkillTool] permission declaration probe failed for '{skill.name}': {exc}"
+                )
 
             data: Dict[str, Any] = {
                 "skill_directory": skill_directory,

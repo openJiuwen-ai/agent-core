@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 from typing import Any, Dict, List
@@ -1415,3 +1416,110 @@ async def test_provider_skill_can_be_disabled_by_name(tmp_path: Path):
     await rail.before_invoke(ctx)
 
     assert _sorted_skill_names(rail.skills) == ["local-one"]
+
+
+def _served_by_name(rail: SkillUseRail, session: _SessionState) -> Dict[str, Any]:
+    return {skill.name: skill for skill in rail.get_skills_for_session(session)}
+
+
+def _posix(skill: Any) -> str:
+    return Path(str(skill.directory)).as_posix()
+
+
+@pytest.mark.asyncio
+async def test_provider_skill_is_not_pinned_to_its_session_baseline(tmp_path: Path):
+    """A provider skill serves its current object; a host-scanned one keeps the baseline.
+
+    Provider metadata is re-read on every refresh and its directory is derived
+    from the skills root, so a skill_tool lookup made later in the same session
+    must see a directory or description change instead of the session-start copy.
+    """
+    from openjiuwen.core.single_agent.skills.skill_manager import Skill
+
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+    _write_skill(skills_root, "local-one", "local skill")
+    provider_state = {"description": "sandbox skill v1", "root": "/workspace/skills"}
+
+    def provider():
+        name = "sandbox-report"
+        return [
+            Skill(
+                name=name,
+                description=provider_state["description"],
+                directory=Path(provider_state["root"]) / name,
+            )
+        ]
+
+    rail = SkillUseRail(
+        skills_dir=str(skills_root),
+        skill_mode="all",
+        include_tools=False,
+        skill_meta_provider=provider,
+    )
+    session = _SessionState("session-provider-baseline")
+    ctx = AgentCallbackContext(agent=None, inputs=None, session=session)
+
+    await rail.before_invoke(ctx)
+
+    persisted = {item["name"]: item for item in session.get_state("skill_use")["baseline_skills"]}
+    assert persisted["sandbox-report"]["source"] == "provider"
+    assert "source" not in persisted["local-one"]
+
+    # Same name, new directory and description: the session must serve them.
+    provider_state.update(description="sandbox skill v2", root="/mnt/skills")
+    await rail.before_invoke(ctx)
+
+    served = _served_by_name(rail, session)
+    assert served["sandbox-report"].description == "sandbox skill v2"
+    assert _posix(served["sandbox-report"]) == "/mnt/skills/sandbox-report"
+
+    # Control: a host-scanned skill keeps the object persisted at session start.
+    local_md = skills_root / "local-one" / "SKILL.md"
+    local_md.write_text(
+        "---\nname: local-one\ndescription: local skill changed\n---\n\n# local-one\n",
+        encoding="utf-8",
+    )
+    later = time.time() + 5
+    os.utime(local_md, (later, later))
+    await rail.before_invoke(ctx)
+
+    assert _served_by_name(rail, session)["local-one"].description == "local skill"
+
+
+@pytest.mark.asyncio
+async def test_skill_switching_from_provider_to_host_scan_serves_current_object(tmp_path: Path):
+    """A name that was provider-supplied at session start follows the host scan later."""
+    from openjiuwen.core.single_agent.skills.skill_manager import Skill
+
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+    name = "sandbox-report"
+    provider_state = {"enabled": True}
+
+    def provider():
+        if not provider_state["enabled"]:
+            return []
+        return [Skill(name=name, description="sandbox skill", directory=Path("/workspace/skills") / name)]
+
+    rail = SkillUseRail(
+        skills_dir=str(skills_root),
+        skill_mode="all",
+        include_tools=False,
+        skill_meta_provider=provider,
+    )
+    session = _SessionState("session-provider-switch")
+    ctx = AgentCallbackContext(agent=None, inputs=None, session=session)
+
+    await rail.before_invoke(ctx)
+    assert _posix(_served_by_name(rail, session)[name]) == "/workspace/skills/sandbox-report"
+
+    # The provider entry disappears and a host-scanned skill with the same name appears.
+    provider_state["enabled"] = False
+    _write_skill(skills_root, name, "host skill")
+    await rail.before_invoke(ctx)
+
+    served = _served_by_name(rail, session)[name]
+    assert served.description == "host skill"
+    assert _posix(served).endswith("/skills/sandbox-report")
+    assert not _posix(served).startswith("/workspace/")
