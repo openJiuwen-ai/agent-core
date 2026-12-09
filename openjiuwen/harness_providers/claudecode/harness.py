@@ -24,6 +24,7 @@ from openjiuwen.harness_protocol import (
     HarnessContext,
     HarnessInput,
     HarnessProtocolError,
+    HarnessStateError,
     HostCapability,
     InteractionResponseStatus,
     JsonObject,
@@ -483,7 +484,13 @@ class ClaudeCodeHarness(SerializedTurnHarness):
             return TurnEventKind.FAILED, accumulator.build_failed_result(error, timing=timing)
 
     async def _steer(self, turn: PendingTurn, content: HarnessInput, *, message_id: str) -> None:
-        _ = turn
+        # base.send validates the active turn under the command lock but runs
+        # this hook outside it; revalidate so a turn that ended in between
+        # raises HarnessStateError (io_adapter retries it as AUTO) instead of
+        # submitting the message into the ended turn, which would orphan the
+        # CLI's new cycle and shift every later turn's result by one.
+        if self._active_turn is not turn or turn.abort_requested:
+            raise HarnessStateError("the Claude Code turn ended before the steer was accepted")
         client = self._client
         if client is None:
             raise HarnessProtocolError("Claude Code client disappeared during an active cycle")
