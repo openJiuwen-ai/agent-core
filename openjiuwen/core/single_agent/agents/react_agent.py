@@ -503,6 +503,8 @@ class ReActAgentConfig(BaseModel):
         api_base: str,
         model_name: str,
         verify_ssl: bool = True,
+        *,
+        ssl_cert: str | None = None,
     ) -> "ReActAgentConfig":
         """Configure model client for LLM initialization
 
@@ -515,6 +517,7 @@ class ReActAgentConfig(BaseModel):
             api_base: API base URL
             model_name: Model name
             verify_ssl: Whether to verify SSL (default True)
+            ssl_cert: Optional CA bundle path for verified HTTPS connections.
 
         Returns:
             self (supports chaining)
@@ -529,6 +532,7 @@ class ReActAgentConfig(BaseModel):
             api_key=api_key,
             api_base=api_base,
             verify_ssl=verify_ssl,
+            ssl_cert=ssl_cert,
             custom_headers=self.custom_headers,
         )
         if self.model_config_obj is None:
