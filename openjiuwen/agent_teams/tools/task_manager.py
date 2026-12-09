@@ -115,14 +115,28 @@ def _json_read(path: Path) -> dict[str, Any]:
 
 
 def _json_write(path: Path, data: dict[str, Any]) -> None:
+    """Publish a complete plan index and clean up an unpublished copy."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=".plan-index-", suffix=".tmp", dir=path.parent)
+    temp_name = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as index_file:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=".plan-index-",
+            suffix=".tmp",
+            dir=path.parent,
+            delete=False,
+        ) as index_file:
+            temp_name = index_file.name
             json.dump(data, index_file, ensure_ascii=False, indent=2)
+        # Close the staging file before replacing the index on Windows.
         os.replace(temp_name, path)
     finally:
-        Path(temp_name).unlink(missing_ok=True)
+        if temp_name is not None:
+            try:
+                os.unlink(temp_name)
+            except FileNotFoundError:
+                pass
 
 
 class TeamTaskManager:

@@ -28,9 +28,32 @@ from openjiuwen.agent_teams.tools.database import (
     TeamDatabase,
 )
 from openjiuwen.agent_teams.schema.task import TaskGraphSpec
+from openjiuwen.agent_teams.tools import task_manager as task_manager_module
 from openjiuwen.agent_teams.tools.task_manager import TeamTaskManager
 from openjiuwen.core.single_agent import AgentCard
 from openjiuwen.core.sys_operation.config import LocalWorkConfig
+
+
+def test_plan_index_cleans_up_staged_file_when_publish_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed replacement leaves the readable index and no staging file."""
+    index = tmp_path / "index.json"
+    task_manager_module._json_write(index, {"plan_id": "existing"})
+
+    def fail_replace(source: str, target: Path) -> None:
+        assert target == index
+        assert json.loads(Path(source).read_text(encoding="utf-8")) == {"plan_id": "new"}
+        raise OSError("replacement failed")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(task_manager_module.os, "replace", fail_replace)
+        with pytest.raises(OSError, match="replacement failed"):
+            task_manager_module._json_write(index, {"plan_id": "new"})
+
+    assert list(tmp_path.iterdir()) == [index]
+    assert json.loads(index.read_text(encoding="utf-8")) == {"plan_id": "existing"}
 
 
 @pytest.fixture

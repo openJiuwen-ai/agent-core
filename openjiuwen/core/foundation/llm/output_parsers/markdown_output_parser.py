@@ -238,10 +238,10 @@ class MarkdownOutputParser(BaseOutputParser):
             line_content = line.rstrip("\r\n")
             match = self._FENCE_LINE.fullmatch(line_content, quote_ends[-1])
             if fence:
-                if (
-                    match and depth == quote_depth and match[1][0] == fence[0]
-                    and len(match[1]) >= len(fence) and not match[2].strip(" \t")
-                ):
+                closing_marker = ""
+                if match and depth == quote_depth and not match[2].strip(" \t"):
+                    closing_marker = match[1]
+                if closing_marker.startswith(fence[0]) and len(closing_marker) >= len(fence):
                     block_end = line_start + len(line_content)
                     code = re.sub(r"(?:\r\n|\n|\r)$", "", "".join(code_lines))
                     elements.append(MarkdownElement(
