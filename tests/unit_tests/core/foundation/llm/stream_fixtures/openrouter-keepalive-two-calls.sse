@@ -1,0 +1,26 @@
+: 
+
+data: {"type":"response.created","response":{"id":"gen-1796352928-22pQrqX48YUltiDzjB2i","status":"in_progress","model":"openai/gpt-5.6-luna","output":[],"usage":null,"incomplete_details":null,"error":null},"sequence_number":0}
+
+data: {"type":"response.in_progress","response":{"id":"gen-1796352928-22pQrqX48YUltiDzjB2i","status":"in_progress","model":"openai/gpt-5.6-luna","output":[],"usage":null,"incomplete_details":null,"error":null},"sequence_number":1}
+
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_tmp_rpugg1zzhp","type":"function_call","status":"in_progress","call_id":"call_7f0a9c0bb0c143f0b4a77d5ff8f68fe5","name":"get_weather","arguments":""},"sequence_number":2}
+
+data: {"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_tmp_rpugg1zzhp","delta":"{\"city\": \"Paris\"}","sequence_number":3}
+
+data: {"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_tmp_rpugg1zzhp","name":"get_weather","arguments":"{\"city\": \"Paris\"}","sequence_number":4}
+
+data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_tmp_rpugg1zzhp","type":"function_call","status":"completed","call_id":"call_7f0a9c0bb0c143f0b4a77d5ff8f68fe5","name":"get_weather","arguments":"{\"city\": \"Paris\"}"},"sequence_number":5}
+
+data: {"type":"response.output_item.added","output_index":1,"item":{"id":"fc_tmp_7z2fxryp1n5","type":"function_call","status":"in_progress","call_id":"call_3716f94940a94991a35baf1cd9d34aed","name":"get_weather","arguments":""},"sequence_number":6}
+
+data: {"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_tmp_7z2fxryp1n5","delta":"{\"city\": \"Tokyo\"}","sequence_number":7}
+
+data: {"type":"response.function_call_arguments.done","output_index":1,"item_id":"fc_tmp_7z2fxryp1n5","name":"get_weather","arguments":"{\"city\": \"Tokyo\"}","sequence_number":8}
+
+data: {"type":"response.output_item.done","output_index":1,"item":{"id":"fc_tmp_7z2fxryp1n5","type":"function_call","status":"completed","call_id":"call_3716f94940a94991a35baf1cd9d34aed","name":"get_weather","arguments":"{\"city\": \"Tokyo\"}"},"sequence_number":9}
+
+data: {"type":"response.completed","response":{"id":"gen-1796352928-22pQrqX48YUltiDzjB2i","status":"completed","model":"openai/gpt-5.6-luna","output":[{"id":"fc_tmp_rpugg1zzhp","type":"function_call","status":"completed","call_id":"call_7f0a9c0bb0c143f0b4a77d5ff8f68fe5","name":"get_weather","arguments":"{\"city\": \"Paris\"}"},{"id":"fc_tmp_7z2fxryp1n5","type":"function_call","status":"completed","call_id":"call_3716f94940a94991a35baf1cd9d34aed","name":"get_weather","arguments":"{\"city\": \"Tokyo\"}"}],"usage":{"input_tokens":64,"output_tokens":48,"total_tokens":112,"output_tokens_details":{"reasoning_tokens":0}},"incomplete_details":null,"error":null},"sequence_number":10}
+
+data: [DONE]
+

@@ -1,0 +1,58 @@
+data: {"type":"response.created","response":{"id":"gen-1796352939-EZWjlE0Zh6DcN08aC94X","status":"in_progress","model":"z-ai/glm-5.3","output":[],"usage":null,"incomplete_details":null,"error":null},"sequence_number":0}
+
+data: {"type":"response.in_progress","response":{"id":"gen-1796352939-EZWjlE0Zh6DcN08aC94X","status":"in_progress","model":"z-ai/glm-5.3","output":[],"usage":null,"incomplete_details":null,"error":null},"sequence_number":1}
+
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"rs_tmp_3yxqrii9i31","type":"reasoning","status":"in_progress","summary":[]},"sequence_number":2}
+
+data: {"type":"response.content_part.added","output_index":0,"item_id":"rs_tmp_3yxqrii9i31","content_index":0,"part":{"type":"reasoning_text","text":""},"sequence_number":3}
+
+data: {"type":"response.reasoning_text.delta","output_index":0,"item_id":"rs_tmp_3yxqrii9i31","content_index":0,"delta":"The user wants weather for Paris and Tokyo. These are independent","sequence_number":4}
+
+data: {"type":"response.reasoning_text.delta","output_index":0,"item_id":"rs_tmp_3yxqrii9i31","content_index":0,"delta":" calls, so I can","sequence_number":5}
+
+data: {"type":"response.reasoning_text.delta","output_index":0,"item_id":"rs_tmp_3yxqrii9i31","content_index":0,"delta":" make them both in the same function_calls block,","sequence_number":6}
+
+data: {"type":"response.reasoning_text.delta","output_index":0,"item_id":"rs_tmp_3yxqrii9i31","content_index":0,"delta":" in parallel.","sequence_number":7}
+
+data: {"type":"response.reasoning_text.done","output_index":0,"item_id":"rs_tmp_3yxqrii9i31","content_index":0,"text":"The user wants weather for Paris and Tokyo. These are independent calls, so I can make them both in the same function_calls block, in parallel.","sequence_number":8}
+
+data: {"type":"response.content_part.done","output_index":0,"item_id":"rs_tmp_3yxqrii9i31","content_index":0,"part":{"type":"reasoning_text","text":"The user wants weather for Paris and Tokyo. These are independent calls, so I can make them both in the same function_calls block, in parallel."},"sequence_number":9}
+
+data: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_tmp_3yxqrii9i31","type":"reasoning","status":"completed","content":[{"type":"reasoning_text","text":"The user wants weather for Paris and Tokyo. These are independent calls, so I can make them both in the same function_calls block, in parallel."}],"summary":[]},"sequence_number":10}
+
+data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_tmp_euzsna3yhhp","type":"message","status":"in_progress","role":"assistant","content":[]},"sequence_number":11}
+
+data: {"type":"response.content_part.added","output_index":1,"item_id":"msg_tmp_euzsna3yhhp","content_index":0,"part":{"type":"output_text","text":"","annotations":[],"logprobs":[]},"sequence_number":12}
+
+data: {"type":"response.output_text.delta","output_index":1,"item_id":"msg_tmp_euzsna3yhhp","content_index":0,"delta":"I'll get the ","logprobs":[],"sequence_number":13}
+
+data: {"type":"response.output_text.delta","output_index":1,"item_id":"msg_tmp_euzsna3yhhp","content_index":0,"delta":"weather for both cities in parallel.","logprobs":[],"sequence_number":14}
+
+data: {"type":"response.output_text.done","output_index":1,"item_id":"msg_tmp_euzsna3yhhp","content_index":0,"text":"I'll get the weather for both cities in parallel.","logprobs":[],"sequence_number":15}
+
+data: {"type":"response.content_part.done","output_index":1,"item_id":"msg_tmp_euzsna3yhhp","content_index":0,"part":{"type":"output_text","text":"I'll get the weather for both cities in parallel.","annotations":[],"logprobs":[]},"sequence_number":16}
+
+data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_tmp_euzsna3yhhp","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"I'll get the weather for both cities in parallel.","annotations":[],"logprobs":[]}]},"sequence_number":17}
+
+data: {"type":"response.output_item.added","output_index":2,"item":{"id":"fc_tmp_348rrz4dqvx","type":"function_call","status":"in_progress","call_id":"call-a85d28e2-bef8-4bb4-855a-d209645b5195","name":"get_weather","arguments":""},"sequence_number":18}
+
+data: {"type":"response.function_call_arguments.delta","output_index":2,"item_id":"fc_tmp_348rrz4dqvx","delta":"{\"city\":\"Paris\"}","sequence_number":19}
+
+data: {"type":"response.function_call_arguments.done","output_index":2,"item_id":"fc_tmp_348rrz4dqvx","name":"get_weather","arguments":"{\"city\":\"Paris\"}","sequence_number":20}
+
+data: {"type":"response.output_item.done","output_index":2,"item":{"id":"fc_tmp_348rrz4dqvx","type":"function_call","status":"completed","call_id":"call-a85d28e2-bef8-4bb4-855a-d209645b5195","name":"get_weather","arguments":"{\"city\":\"Paris\"}"},"sequence_number":21}
+
+data: {"type":"response.output_item.added","output_index":3,"item":{"id":"fc_tmp_ednantav7a","type":"function_call","status":"in_progress","call_id":"call-17787fd7-bd0d-4a13-9deb-e415ac91dbea","name":"get_weather","arguments":""},"sequence_number":22}
+
+data: {"type":"response.function_call_arguments.delta","output_index":3,"item_id":"fc_tmp_ednantav7a","delta":"{\"city\":\"Tok","sequence_number":23}
+
+data: {"type":"response.function_call_arguments.delta","output_index":3,"item_id":"fc_tmp_ednantav7a","delta":"yo\"}","sequence_number":24}
+
+data: {"type":"response.function_call_arguments.done","output_index":3,"item_id":"fc_tmp_ednantav7a","name":"get_weather","arguments":"{\"city\":\"Tokyo\"}","sequence_number":25}
+
+data: {"type":"response.output_item.done","output_index":3,"item":{"id":"fc_tmp_ednantav7a","type":"function_call","status":"completed","call_id":"call-17787fd7-bd0d-4a13-9deb-e415ac91dbea","name":"get_weather","arguments":"{\"city\":\"Tokyo\"}"},"sequence_number":26}
+
+data: {"type":"response.completed","response":{"id":"gen-1796352939-EZWjlE0Zh6DcN08aC94X","status":"completed","model":"z-ai/glm-5.3","output":[{"id":"rs_tmp_3yxqrii9i31","type":"reasoning","status":"completed","content":[{"type":"reasoning_text","text":"The user wants weather for Paris and Tokyo. These are independent calls, so I can make them both in the same function_calls block, in parallel."}],"summary":[]},{"id":"msg_tmp_euzsna3yhhp","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"I'll get the weather for both cities in parallel.","annotations":[],"logprobs":[]}]},{"id":"fc_tmp_348rrz4dqvx","type":"function_call","status":"completed","call_id":"call-a85d28e2-bef8-4bb4-855a-d209645b5195","name":"get_weather","arguments":"{\"city\":\"Paris\"}"},{"id":"fc_tmp_ednantav7a","type":"function_call","status":"completed","call_id":"call-17787fd7-bd0d-4a13-9deb-e415ac91dbea","name":"get_weather","arguments":"{\"city\":\"Tokyo\"}"}],"usage":{"input_tokens":181,"output_tokens":64,"total_tokens":245,"output_tokens_details":{"reasoning_tokens":30}},"incomplete_details":null,"error":null},"sequence_number":27}
+
+data: [DONE]
+

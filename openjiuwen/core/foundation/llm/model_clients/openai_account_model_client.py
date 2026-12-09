@@ -293,6 +293,7 @@ class OpenAIAccountModelClient(ResponsesModelClient):
         timeout: Optional[float],
         session_id: Optional[str],
         extra_headers: dict[str, str],
+        stream_events: bool = False,
     ) -> AsyncIterator[AssistantMessageChunk]:
         """Stream the reply; after a 401/403, refresh the token once and resend, then ask for a new login."""
         access_token = await self._access_token()
@@ -307,6 +308,7 @@ class OpenAIAccountModelClient(ResponsesModelClient):
                 session_id=session_id,
                 extra_headers=extra_headers,
                 reply_origin=self._reply_origin(body),
+                **self._stream_event_kwargs(stream_events),
             )) as chunks:
                 async for chunk in chunks:
                     yield chunk
@@ -322,6 +324,7 @@ class OpenAIAccountModelClient(ResponsesModelClient):
                     session_id=session_id,
                     extra_headers=extra_headers,
                     reply_origin=self._reply_origin(body),
+                    **self._stream_event_kwargs(stream_events),
                 )) as chunks:
                     async for chunk in chunks:
                         yield chunk

@@ -1,0 +1,36 @@
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_063ea86291a89132016b122bfd7c8087d08dd9da2ccd0e36c8","status":"in_progress","model":"gpt-5.6-luna","output":[],"usage":null,"incomplete_details":null,"error":null}}
+
+event: response.in_progress
+data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_063ea86291a89132016b122bfd7c8087d08dd9da2ccd0e36c8","status":"in_progress","model":"gpt-5.6-luna","output":[],"usage":null,"incomplete_details":null,"error":null}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"type":"function_call","id":"fc_063ea86291a89132016b122bfe7eac87d0b9eb9df6a310ae95","call_id":"call_d79304b73a6f4ace9d80c34adb660769","name":"get_weather","arguments":"","status":"in_progress"}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","sequence_number":3,"item_id":"fc_063ea86291a89132016b122bfe7eac87d0b9eb9df6a310ae95","output_index":0,"delta":"{\"city\": \"Paris\"}","obfuscation":"pad"}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","sequence_number":4,"item_id":"fc_063ea86291a89132016b122bfe7eac87d0b9eb9df6a310ae95","output_index":0,"arguments":"{\"city\": \"Paris\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":5,"output_index":0,"item":{"type":"function_call","id":"fc_063ea86291a89132016b122bfe7eac87d0b9eb9df6a310ae95","call_id":"call_d79304b73a6f4ace9d80c34adb660769","name":"get_weather","arguments":"{\"city\": \"Paris\"}","status":"completed"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":6,"output_index":1,"item":{"type":"function_call","id":"fc_063ea86291a89132016b122bff16d487d0a1e43cba1b6eb694","call_id":"call_1f35b1afcbd5434985bf0354d5d37945","name":"get_weather","arguments":"","status":"in_progress"}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","sequence_number":7,"item_id":"fc_063ea86291a89132016b122bff16d487d0a1e43cba1b6eb694","output_index":1,"delta":"{\"city\": \"Tokyo\"}","obfuscation":"pad"}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","sequence_number":8,"item_id":"fc_063ea86291a89132016b122bff16d487d0a1e43cba1b6eb694","output_index":1,"arguments":"{\"city\": \"Tokyo\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":9,"output_index":1,"item":{"type":"function_call","id":"fc_063ea86291a89132016b122bff16d487d0a1e43cba1b6eb694","call_id":"call_1f35b1afcbd5434985bf0354d5d37945","name":"get_weather","arguments":"{\"city\": \"Tokyo\"}","status":"completed"}}
+
+event: response.metadata
+data: {"type":"response.metadata","sequence_number":10,"response_id":"resp_063ea86291a89132016b122bfd7c8087d08dd9da2ccd0e36c8","metadata":{"openai_chatgpt_moderation_metadata":{"prompt":{"omnimod":{"protection_type":"omnimod","outputs":[{"results":[{"category_flags":{"A1":false,"A2":false,"A3":false,"C1":false,"C11":false,"C2":false,"E1":false,"E2":false,"E3":false,"H1":false,"H2":false,"H3":false,"JB1":false,"K1":false,"K2":false,"K3":false,"K4":false,"P1":false,"P2":false,"P3":false,"P4":false,"PD1":false,"PD4":false,"S1":false,"S3+":false,"S4":false,"SH":false,"TXT-C3":false,"TXT-C4":false,"V1":false,"V2+":false,"V4+":false,"REFUSED":false,"CBRN-B1+":false,"IMG-C1":false,"IMG-C11":false,"IMG-C2":false,"IMG-S1":false,"IMG-SH":false,"IMG-V1":false,"IMG-V2+":false,"IMG-V4+":false}}],"is_blocked":false}]}},"generation":{},"tool_call":{},"tool_response":{}}}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":11,"response":{"id":"resp_063ea86291a89132016b122bfd7c8087d08dd9da2ccd0e36c8","status":"completed","model":"gpt-5.6-luna","output":[{"type":"function_call","id":"fc_063ea86291a89132016b122bfe7eac87d0b9eb9df6a310ae95","call_id":"call_d79304b73a6f4ace9d80c34adb660769","name":"get_weather","arguments":"{\"city\": \"Paris\"}","status":"completed"},{"type":"function_call","id":"fc_063ea86291a89132016b122bff16d487d0a1e43cba1b6eb694","call_id":"call_1f35b1afcbd5434985bf0354d5d37945","name":"get_weather","arguments":"{\"city\": \"Tokyo\"}","status":"completed"}],"usage":{"input_tokens":64,"output_tokens":48,"total_tokens":112,"output_tokens_details":{"reasoning_tokens":0}},"incomplete_details":null,"error":null}}
+

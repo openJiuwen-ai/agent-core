@@ -56,6 +56,7 @@ from openjiuwen.core.foundation.llm.schema.message import (
 from openjiuwen.core.foundation.llm.schema.message_chunk import (
     AssistantMessageChunk,
 )
+from openjiuwen.core.foundation.llm.schema.stream_event import ModelStreamEvent, ModelStreamEventKind
 
 from openjiuwen.core.foundation.llm.schema.reference_stream import (
     ReferenceStreamContract,
@@ -147,6 +148,8 @@ _MESSAGE_METADATA_CONSTANTS = [
 # Streaming message classes
 _MESSAGE_CHUNK_CLASSES = [
     "AssistantMessageChunk",
+    "ModelStreamEvent",
+    "ModelStreamEventKind",
 ]
 
 # Tool-related classes

@@ -3,9 +3,10 @@
 
 from typing import Any, List, Optional
 
-from pydantic import ConfigDict
+from pydantic import ConfigDict, Field
 
 from openjiuwen.core.foundation.llm.schema.message import BaseMessage, AssistantMessage, ToolMessage
+from openjiuwen.core.foundation.llm.schema.stream_event import ModelStreamEvent
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 
 
@@ -158,6 +159,10 @@ class BaseMessageChunk(BaseMessage):
 
 
 class AssistantMessageChunk(AssistantMessage, BaseMessageChunk):
+    # Typed stream updates, only for a caller that asks (``Model.stream(stream_events=True)``).
+    # Left out of model_dump(), model_dump_json() and repr; merging chunks with + drops them.
+    stream_events: tuple[ModelStreamEvent, ...] = Field(default=(), exclude=True, repr=False)
+
     def __add__(self, other: Any) -> "AssistantMessageChunk":
         if not isinstance(other, AssistantMessageChunk):
             raise TypeError(f"Cannot add AssistantMessageChunk to {type(other)}")
@@ -341,6 +346,20 @@ class AssistantMessageChunk(AssistantMessage, BaseMessageChunk):
         if self.reasoning_content:
             return True
         return any(call.name or call.arguments for call in self.tool_calls or ())
+
+    def carries_only_stream_events(self) -> bool:
+        """Return whether this chunk holds typed stream updates and nothing else.
+
+        Such chunks reach only a caller that asks for updates. They hold no model output,
+        usage or finish reason, so stream timing, chunk counts and traces skip them.
+        """
+        if not self.stream_events:
+            return False
+        return all(
+            getattr(self, name) == field.get_default(call_default_factory=True)
+            for name, field in type(self).model_fields.items()
+            if name != "stream_events"
+        )
 
 
 def _concat_token_ids(left: Any, right: Any) -> Any:

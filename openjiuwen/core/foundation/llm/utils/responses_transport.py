@@ -232,11 +232,14 @@ class OpenAIAccountResponsesTransport:
         session_id: Optional[str] = None,
         extra_headers: Optional[dict[str, str]] = None,
         reply_origin: Optional[Mapping[str, str]] = None,
+        stream_events: bool = False,
     ) -> AsyncIterator[AssistantMessageChunk]:
         """Stream response chunks from the Responses API.
 
         ``access_token=None`` sends no ``Authorization`` header (see :func:`build_headers`).
         ``reply_origin`` is saved with the reply's items (see :class:`ResponsesStreamParser`).
+        ``stream_events=True`` adds typed updates to the chunks (see :class:`ResponsesStreamParser`).
+        The error of a failure after the first event then carries its update in ``stream_update``.
 
         Raises:
             ResponsesStreamInterruptedError: When the stream breaks before its closing
@@ -278,50 +281,55 @@ class OpenAIAccountResponsesTransport:
                 model_name=effective_model,
                 retry_count=None,
             )
-            parser = ResponsesStreamParser(model_name=effective_model, origin=reply_origin)
-            reader = _SSEBlockReader()
-            read_error: Optional[httpx.HTTPError] = None
+            parser = ResponsesStreamParser(model_name=effective_model, origin=reply_origin, stream_events=stream_events)
             try:
-                async for text in response.aiter_text():
-                    for block in reader.feed(text):
-                        chunk = _parse_block(parser, reader, block)
-                        if chunk:
-                            yield chunk
-            except ResponsesStreamInterruptedError as exc:
-                # A garbled event: parse_sse_block cannot know what came before it.
-                exc.partial = parser.partial_output()
-                raise
-            except (httpx.TransportError, httpx.DecodingError) as exc:
-                read_error = exc
+                reader = _SSEBlockReader()
+                read_error: Optional[httpx.HTTPError] = None
+                try:
+                    async for text in response.aiter_text():
+                        for block in reader.feed(text):
+                            chunk = _parse_block(parser, reader, block)
+                            if chunk:
+                                yield chunk
+                except ResponsesStreamInterruptedError as exc:
+                    # A garbled event: parse_sse_block cannot know what came before it.
+                    exc.partial = parser.partial_output()
+                    raise
+                except (httpx.TransportError, httpx.DecodingError) as exc:
+                    read_error = exc
 
-            # The last block has no blank line after it: the body ended, or the connection
-            # dropped, right after it. It may still hold the closing event.
-            try:
-                chunk = _parse_block(parser, reader, reader.flush())
-            except ResponsesStreamInterruptedError as exc:
+                # The last block has no blank line after it: the body ended, or the connection
+                # dropped, right after it. It may still hold the closing event.
+                try:
+                    chunk = _parse_block(parser, reader, reader.flush())
+                except ResponsesStreamInterruptedError as exc:
+                    if read_error is not None:
+                        chunk = None  # The drop cut this block short; the drop is the reason.
+                    else:
+                        raise ResponsesStreamInterruptedError(
+                            "Responses stream ended in the middle of an event, before its closing event.",
+                            reason=ResponsesStreamInterruptedError.MISSING_CLOSING_EVENT,
+                            partial=parser.partial_output(),
+                        ) from exc
+                if chunk:
+                    yield chunk
+
                 if read_error is not None:
-                    chunk = None  # The drop cut this block short; the drop is the reason.
-                else:
+                    if not parser.finished:
+                        raise _read_error(read_error, parser.partial_output()) from read_error
+                    logger.debug("Ignored a Responses stream read error after the closing event: %s", read_error)
+                elif not parser.finished:
+                    # Without its closing event the reply may be cut short, for example in the
+                    # middle of a tool call's arguments, so it must not count as an answer.
                     raise ResponsesStreamInterruptedError(
-                        "Responses stream ended in the middle of an event, before its closing event.",
+                        _missing_closing_event_message(response, reader),
                         reason=ResponsesStreamInterruptedError.MISSING_CLOSING_EVENT,
                         partial=parser.partial_output(),
-                    ) from exc
-            if chunk:
-                yield chunk
-
-            if read_error is not None:
-                if not parser.finished:
-                    raise _read_error(read_error, parser.partial_output()) from read_error
-                logger.debug("Ignored a Responses stream read error after the closing event: %s", read_error)
-            elif not parser.finished:
-                # Without its closing event the reply may be cut short, for example in the
-                # middle of a tool call's arguments, so it must not count as an answer.
-                raise ResponsesStreamInterruptedError(
-                    _missing_closing_event_message(response, reader),
-                    reason=ResponsesStreamInterruptedError.MISSING_CLOSING_EVENT,
-                    partial=parser.partial_output(),
-                )
+                    )
+            except OpenAIAccountResponsesError as exc:
+                # For a caller who asked for typed updates; the client sends it once it has reported the error.
+                exc.stream_update = parser.failure_chunk(exc)
+                raise
 
     async def aclose(self) -> None:
         """Close the HTTP client this transport owns, if one has been created.

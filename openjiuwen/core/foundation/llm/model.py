@@ -188,6 +188,9 @@ class Model:
                     StatusCode.MODEL_CALL_FAILED, error_msg="Reference streaming is unsupported by this client",
                 )
         stamp_context_compression_model_kwargs(kwargs)
+        # Typed stream updates are for stream() only. A caller that shares its keyword arguments
+        # between invoke() and stream() may pass the option here too; it is never sent.
+        kwargs.pop("stream_events", None)
 
         # Identify this request for the whole callback chain (input event,
         # the client's own LLM_OUTPUT trigger, output event, error event) so
@@ -233,6 +236,7 @@ class Model:
             model: str = None,
             output_parser: Optional[BaseOutputParser] = None,
             timeout: float = None,
+            stream_events: bool = False,
             **kwargs
     ) -> AsyncIterator[AssistantMessageChunk]:
         """Asynchronous streaming LLM invocation
@@ -247,6 +251,10 @@ class Model:
             :param top_p:
             :param max_tokens:
             :param timeout:
+            :param stream_events: When True, chunks also carry typed updates
+                (``AssistantMessageChunk.stream_events``), and chunks with only updates come
+                too. OpenAI Responses API mode only; for any other client it is dropped here,
+                with one warning per model. Never sent to the provider.
             **kwargs: Other parameters
 
         Yields:
@@ -268,6 +276,9 @@ class Model:
         with LlmCallScope(unified_completion=True):
             model_config = getattr(self, "model_config", None)
             effective_model_name = model or getattr(model_config, "model_name", None)
+            # Asked before the KV-cache lease is taken: only the try below gives the lease back.
+            if stream_events and self._gives_stream_events():
+                kwargs["stream_events"] = True
             runtime_lease = await KVCacheModelHook.begin(self, kwargs, effective_model_name)
             succeeded = False
             accumulated_chunk: AssistantMessageChunk | None = None
@@ -364,7 +375,11 @@ class Model:
                             error_msg=f"LLM stream timeout: {error_detail}"
                         ) from exc
 
-                    chunk_count += 1
+                    # Typed updates alone (a caller asked for them) are no model output: they are
+                    # passed on, but not counted, and the completed message is the same without them.
+                    updates_only = isinstance(chunk, AssistantMessageChunk) and chunk.carries_only_stream_events()
+                    if not updates_only:
+                        chunk_count += 1
                     waited_since_progress += time.monotonic() - wait_started_at
                     # Anything other than a message chunk (e.g. a transformed
                     # callback result) cannot be inspected, so it counts as
@@ -375,7 +390,7 @@ class Model:
                     # A client (or an LLM_STREAM_OUTPUT transform callback ahead
                     # of this frame) may yield something other than a message
                     # chunk; only real chunks accumulate into the completion.
-                    if isinstance(chunk, AssistantMessageChunk):
+                    if isinstance(chunk, AssistantMessageChunk) and not updates_only:
                         accumulated_chunk = (
                             accumulated_chunk + chunk
                             if accumulated_chunk is not None
@@ -404,6 +419,19 @@ class Model:
                 model_config=self.model_config,
                 model_client_config=self.model_client_config,
             )
+
+    def _gives_stream_events(self) -> bool:
+        """Whether the client gives typed stream updates; logs one warning per model when it doesn't."""
+        supports = getattr(self._client, "supports_stream_events", None)
+        if callable(supports) and supports():
+            return True
+        if not getattr(self, "_stream_events_warned", False):
+            self._stream_events_warned = True
+            llm_logger.warning(
+                "stream_events=True is ignored: %s gives typed stream updates only in OpenAI Responses API mode.",
+                type(self._client).__name__,
+            )
+        return False
 
     def supports_kv_cache_affinity(self) -> bool:
         """Whether underlying client supports Ascend KV cache affinity actions."""

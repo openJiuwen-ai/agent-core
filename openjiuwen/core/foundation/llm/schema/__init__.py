@@ -7,12 +7,15 @@ from openjiuwen.core.foundation.llm.schema.generation_response import (
     VideoGenerationResponse
 )
 from openjiuwen.core.foundation.llm.schema.config import ReasoningConfig
+from openjiuwen.core.foundation.llm.schema.stream_event import ModelStreamEvent, ModelStreamEventKind
 
 __all__ = [
     "ImageGenerationResponse",
     "AudioGenerationResponse",
     "VideoGenerationResponse",
     "ReasoningConfig",
+    "ModelStreamEvent",
+    "ModelStreamEventKind",
 ]
 
 
