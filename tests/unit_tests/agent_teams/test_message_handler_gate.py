@@ -191,7 +191,8 @@ async def test_deferred_broadcast_does_not_block_newer_inputs(delivery_handler, 
     older, newer = [delivery_mail(name, receiver_routed=True) for name in ("older", "newer")]
     private = delivery_mail("private")
     async def save(message_id, member, mode, tasks):
-        older.meta["delivery_feedback"] = {member: {"mode": mode, "target_tasks": tasks}}
+        target = older if message_id == older.message_id else newer
+        target.meta["delivery_feedback"] = {member: {"mode": mode, "target_tasks": tasks}}
     h._infra.message_manager.db = SimpleNamespace(message=SimpleNamespace(save_delivery_mode=save))
     choose = AsyncMock(side_effect=["follow_up", choice])
     monkeypatch.setattr("openjiuwen.agent_teams.agent.coordination.handlers.message.choose_delivery", choose)
@@ -245,3 +246,18 @@ async def test_disabled_modes_deliver_legacy_input_without_jev_or_stop(delivery_
     assert h._round.deliver_input.call_args.kwargs["use_steer"] is True
     h._stop_for_abort.assert_not_awaited()
     h._broadcast_mode.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice", ["steer", "drop", "follow_up", "legacy"])
+async def test_broadcast_decision_is_recorded_for_display(delivery_handler, monkeypatch, choice):
+    h = delivery_handler
+    h._active_task_versions.return_value = {}
+    h._infra.task_manager = SimpleNamespace(get_tasks_by_assignee=AsyncMock(return_value=[]))
+    save = AsyncMock()
+    h._infra.message_manager.db = SimpleNamespace(message=SimpleNamespace(save_delivery_mode=save))
+    monkeypatch.setattr("openjiuwen.agent_teams.agent.coordination.handlers.message.choose_delivery",
+                        AsyncMock(return_value=choice))
+    result, _ = await h._broadcast_mode("dev-1", delivery_mail("display", receiver_routed=True))
+    assert result == (None if choice == "legacy" else choice)
+    save.assert_awaited_once_with("display", "dev-1", choice, {})

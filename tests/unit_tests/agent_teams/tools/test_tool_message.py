@@ -487,3 +487,16 @@ async def test_default_off_uses_legacy_broadcast_and_rejects_control_modes(db):
     import json
     row = await db.message.get_message(result.data["message_id"])
     assert not json.loads(row.meta or "{}").get("receiver_routed")
+
+
+@pytest.mark.asyncio
+async def test_delivery_observation_is_scoped_and_does_not_consume(db):
+    send = _leader_send(db)
+    mid = (await send.invoke({"to": DEV_1, "content": "later", "mode": "follow_up"})).data["message_id"]
+    assert await db.message.get_delivery_states("other-team", [mid]) == []
+    states = await db.message.get_delivery_states(TEAM_NAME, [mid, "missing"])
+    assert len(states) == 1
+    assert states[0]["message_id"] == mid
+    assert not states[0]["is_read"]
+    assert "content" not in states[0]
+    assert not (await db.message.get_message(mid)).is_read

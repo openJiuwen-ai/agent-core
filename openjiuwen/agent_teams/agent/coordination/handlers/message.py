@@ -526,15 +526,17 @@ class MessageHandler(BaseCoordinationHandler):
             ],
         })
         if mode == "legacy":
+            await self._infra.message_manager.db.message.save_delivery_mode(
+                msg.message_id, member_name, "legacy", {},
+            )
             return None, {}
         if mode == "steer" and versions != await self._active_task_versions(member_name):
             team_logger.info("Broadcast {} for {} changed from steer to follow_up: task changed",
                              msg.message_id, member_name)
             mode = "follow_up"
-        if mode == "follow_up":
-            await self._infra.message_manager.db.message.save_delivery_mode(
-                msg.message_id, member_name, mode, versions,
-            )
+        await self._infra.message_manager.db.message.save_delivery_mode(
+            msg.message_id, member_name, mode or "legacy", versions,
+        )
         return mode, versions
 
     async def _active_task_versions(self, member_name: str) -> dict:

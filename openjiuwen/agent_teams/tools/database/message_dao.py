@@ -177,6 +177,15 @@ class MessageDao:
             row = result.scalar_one_or_none()
         return await self._hydrate_row_off_loop(row)
 
+    async def get_delivery_states(self, team_name: str, message_ids: list[str]) -> list[dict]:
+        """Read delivery metadata without loading message bodies or changing read state."""
+        model = _get_message_model()
+        async with self._sessions.read() as session:
+            result = await session.execute(select(
+                model.message_id, model.to_member_name, model.broadcast, model.is_read, model.meta,
+            ).where(model.team_name == team_name, model.message_id.in_(message_ids[:100])))
+            return [dict(row._mapping) for row in result]
+
     @staticmethod
     def _receiver_routed_clause(session, message_model):
         # SQLite JSON operators consume the text directly; its CAST AS JSON
@@ -197,7 +206,7 @@ class MessageDao:
         }
 
     async def save_delivery_mode(self, message_id: str, member_name: str, mode: str, target_tasks: dict) -> None:
-        """Remember only a deferred broadcast decision; read state stays in mark_read."""
+        """Remember the receiver decision; read state stays in mark_read."""
         async with self._sessions.write() as session:
             model = _get_message_model()
             row = (await session.execute(select(model).where(
