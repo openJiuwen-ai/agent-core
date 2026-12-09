@@ -218,6 +218,93 @@ async def test_on_llm_input_keeps_existing_request_model() -> None:
         provider.shutdown()
 
 
+@pytest.mark.asyncio
+async def test_on_llm_input_backfills_request_model_without_messages() -> None:
+    """边界输入（LLM_INPUT 不带 messages）时 gen_ai.request.model 仍须回填，
+    回填不依赖 context-window 提交分支。"""
+    provider = TracerProvider()
+    tracker = ActiveSpanTracker()
+    provider.add_span_processor(tracker)
+    tracer = provider.get_tracer("llm-model-backfill-no-messages-test")
+    reset_state()
+    set_active_span_tracker(tracker)
+    root = tracer.start_span(
+        "agent.root",
+        attributes={OJ_TRACE_ROOT: True, "gen_ai.conversation.id": "backfill-no-messages"},
+    )
+    set_root_span(root, session_id="backfill-no-messages")
+    handler = OtelCallbackHandler(
+        ObservabilityConfig(enabled=True, service_name="llm-model-backfill-no-messages-test"),
+        tracer=tracer,
+    )
+
+    try:
+        with LlmCallScope(unified_completion=True):
+            await handler.on_llm_stream_input(messages=[{"role": "user", "content": "hi"}])
+            span = get_current_llm_span()
+            assert span is not None
+            assert GEN_AI_REQUEST_MODEL not in span.attributes
+            await handler.on_llm_input(model_name="pangu-pro")
+            assert span.attributes[GEN_AI_REQUEST_MODEL] == "pangu-pro"
+            await handler.on_llm_stream_completed(
+                result=AssistantMessage(content="ok", finish_reason="stop"),
+            )
+    finally:
+        if root.is_recording():
+            root.end()
+        clear_root_span(session_id="backfill-no-messages", expected_span=root)
+        set_active_span_tracker(None)
+        reset_state()
+        provider.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_on_llm_input_backfills_request_model_when_window_already_committed() -> None:
+    """provider 重试再次触发 LLM_INPUT（context window 已提交）时，
+    gen_ai.request.model 仍须回填，不能被提交分支吞掉。"""
+    provider = TracerProvider()
+    tracker = ActiveSpanTracker()
+    provider.add_span_processor(tracker)
+    tracer = provider.get_tracer("llm-model-backfill-retry-test")
+    reset_state()
+    set_active_span_tracker(tracker)
+    root = tracer.start_span(
+        "agent.root",
+        attributes={OJ_TRACE_ROOT: True, "gen_ai.conversation.id": "backfill-retry"},
+    )
+    set_root_span(root, session_id="backfill-retry")
+    handler = OtelCallbackHandler(
+        ObservabilityConfig(enabled=True, service_name="llm-model-backfill-retry-test"),
+        tracer=tracer,
+    )
+
+    try:
+        with LlmCallScope(unified_completion=True):
+            await handler.on_llm_stream_input(messages=[{"role": "user", "content": "hi"}])
+            span = get_current_llm_span()
+            assert span is not None
+            assert GEN_AI_REQUEST_MODEL not in span.attributes
+            # 模拟 provider 重试：window 已在上一次 LLM_INPUT 提交。
+            state = getattr(span, "otel_llm_state", None)
+            assert state is not None
+            state.context_window_committed = True
+            await handler.on_llm_input(
+                messages=[{"role": "user", "content": "hi"}],
+                model_name="pangu-pro",
+            )
+            assert span.attributes[GEN_AI_REQUEST_MODEL] == "pangu-pro"
+            await handler.on_llm_stream_completed(
+                result=AssistantMessage(content="ok", finish_reason="stop"),
+            )
+    finally:
+        if root.is_recording():
+            root.end()
+        clear_root_span(session_id="backfill-retry", expected_span=root)
+        set_active_span_tracker(None)
+        reset_state()
+        provider.shutdown()
+
+
 def test_usage_does_not_fallback_to_legacy_cache_fields() -> None:
     provider = TracerProvider()
     tracer = provider.get_tracer("standard-cache-test")
@@ -1292,6 +1379,57 @@ async def test_dynamic_tool_definitions_recorded_when_reported() -> None:
         "browser_navigate",
         "request_team_recommendation",
     ]
+
+
+@pytest.mark.asyncio
+async def test_dynamic_tool_definitions_truncated_when_registry_surface_huge() -> None:
+    """注册面可能很大（全量连接器工具名）：openjiuwen.tool.dynamic_definitions
+    必须走 truncate 硬截断，属性体积有界，不随注册面无限膨胀。"""
+    exporter = InMemorySpanExporter()
+    runtime = ObservabilityRuntime()
+    runtime.initialize(
+        ObservabilityConfig(
+            enabled=True,
+            service_name="dynamic-tool-definitions-truncate-test",
+            sample_rate=1.0,
+            backend="otlp",
+            # 收紧上限到 81920 下限（max(100*10, 81920)），负载超过即截断。
+            attribute_value_max_length=100,
+        ),
+        span_exporter_override=exporter,
+    )
+    framework = Runner.callback_framework
+    root = runtime.get_tracer("dynamic-tool-definitions-truncate-test").start_span("agent.root")
+    set_root_span(root, session_id="dynamic-tool-definitions-truncate-session")
+    huge_names = [f"connector_tool_{index:06d}_" + "x" * 30 for index in range(2000)]
+    try:
+        await framework.trigger(
+            LLMCallEvents.LLM_INVOKE_INPUT,
+            messages=[{"role": "user", "content": "pick a team"}],
+            model="fake",
+            tools=[],
+            _dynamic_tool_names=huge_names,
+        )
+        await framework.trigger(
+            LLMCallEvents.LLM_INVOKE_OUTPUT,
+            result=AssistantMessage(content="done", finish_reason="stop"),
+        )
+    finally:
+        if root.is_recording():
+            root.end()
+        clear_root_span(session_id="dynamic-tool-definitions-truncate-session", expected_span=root)
+        runtime.shutdown()
+        reset_state()
+
+    span = next(span for span in exporter.get_finished_spans() if span.name == "llm.call")
+    attr = span.attributes[OJ_TOOL_DYNAMIC_DEFINITIONS]
+    full_serialized = json.dumps(sorted(set(huge_names)), ensure_ascii=False)
+    assert len(full_serialized) > 81920
+    # 截断必须发生且有界：81920 上限 + truncate 尾注（< 60 字符）。
+    assert attr.startswith("[")
+    assert "...<truncated " in attr
+    assert len(attr) <= 81920 + 60
+    assert len(attr) < len(full_serialized)
 
 
 @pytest.mark.asyncio

@@ -480,6 +480,19 @@ class OtelCallbackHandler:
             if state is None or not state.span.is_recording():
                 return
             messages = kwargs.get("messages")
+            # 模型回填不依赖 context-window 提交分支：无 messages 的边界输入、
+            # provider 重试导致 LLM_INPUT 再次触发（window 已提交）时，
+            # gen_ai.request.model 仍须回填，幂等由「属性已存在即跳过」保证。
+            model_name = str(kwargs.get("model_name") or "")
+            if (
+                state.span.is_recording()
+                and model_name
+                and model_name.lower() != "unknown"
+                and not state.span.attributes.get(GEN_AI_REQUEST_MODEL)
+            ):
+                # The model client normalizes the request after the span
+                # opened; backfill so llm.call spans never lack the model.
+                state.span.set_attribute(GEN_AI_REQUEST_MODEL, model_name)
             if messages and not state.context_window_committed:
                 provider_messages = self._normalize_messages(messages)
                 if len(provider_messages) == len(state.message_occurrence_ids):
@@ -491,23 +504,13 @@ class OtelCallbackHandler:
                     )
                 else:
                     trajectory_messages = [dict(item) for item in state.initial_trajectory_messages]
-                model_name = str(kwargs.get("model_name") or "")
-                if (
-                    state.span.is_recording()
-                    and model_name
-                    and model_name.lower() != "unknown"
-                    and not state.span.attributes.get(GEN_AI_REQUEST_MODEL)
-                ):
-                    # The model client normalizes the request after the span
-                    # opened; backfill so llm.call spans never lack the model.
-                    state.span.set_attribute(GEN_AI_REQUEST_MODEL, model_name)
                 publish_span_snapshot(state.span, "attributes")
                 emit_context_window_commit(
                     tracer=self._tracer(),
                     llm_span=state.span,
                     messages=trajectory_messages,
                     request_purpose=state.request_purpose,
-                    model=str(kwargs.get("model_name") or ""),
+                    model=model_name,
                 )
                 state.context_window_committed = True
         except Exception as exc:
@@ -1079,15 +1082,19 @@ class OtelCallbackHandler:
         dynamic_tools = kwargs.get("_dynamic_tool_names")
         if dynamic_tools is not None:
             try:
-                span.set_attribute(
-                    OJ_TOOL_DYNAMIC_DEFINITIONS,
-                    json.dumps(
-                        sorted({str(name) for name in dynamic_tools}),
-                        ensure_ascii=False,
-                    ),
+                serialized_dynamic = json.dumps(
+                    sorted({str(name) for name in dynamic_tools}),
+                    ensure_ascii=False,
                 )
             except Exception:
-                span.set_attribute(OJ_TOOL_DYNAMIC_DEFINITIONS, "[]")
+                serialized_dynamic = "[]"
+            # 注册面可能很大（全量连接器工具名）；与上方输入载荷一样走
+            # truncate 硬截断，属性体积有界，不随注册面无限膨胀。
+            dynamic_max_len = max(self._config.attribute_value_max_length * 10, 81920)
+            span.set_attribute(
+                OJ_TOOL_DYNAMIC_DEFINITIONS,
+                truncate(serialized_dynamic, dynamic_max_len),
+            )
 
         self._propagate_session_context(span, include_additive=True)
         subject_id = str(span.attributes.get(OJ_EXECUTION_SUBJECT_ID) or "")
