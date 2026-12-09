@@ -10,7 +10,7 @@ import stat
 import time
 from contextvars import ContextVar, Token
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, Union
 
 import yaml
 
@@ -464,12 +464,16 @@ class SkillUseRail(DeepAgentRail):
 
     async def reload_skills(self) -> None:
         """Refresh managed skills immediately after skills_dir changes."""
-        await self._prepare_skills()
+        signature = await self._prepare_skills()
         await self._fetch_evolution_texts()
-        await self._record_skills_snapshot_signature()
+        await self._record_skills_snapshot_signature(signature)
 
-    async def _record_skills_snapshot_signature(self) -> None:
-        self._skills_snapshot_signature = await asyncio.to_thread(self._build_skills_snapshot_signature)
+    async def _record_skills_snapshot_signature(
+        self, signature: Optional[Tuple[Tuple[str, float], ...]] = None
+    ) -> None:
+        if signature is None:
+            signature = await asyncio.to_thread(self._build_skills_snapshot_signature)
+        self._skills_snapshot_signature = signature
         self._last_signature_check_ts = time.monotonic()
 
     def clear_skills(self) -> None:
@@ -482,23 +486,34 @@ class SkillUseRail(DeepAgentRail):
         self._last_full_refresh_ts = None
         self._last_signature_check_ts = None
 
-    async def _prepare_skills(self) -> None:
+    async def _prepare_skills(self) -> Optional[Tuple[Tuple[str, float], ...]]:
         """Refresh skills incrementally from skills_dir and apply filters.
 
         Directory names are filtered by enabled/disabled lists before any
         SKILL.md read; ``_filter_skills`` remains a safety net on the result.
         Remote entries from ``skill_meta_provider`` are merged *before* that
         final filter so the enable/disable lists apply to them as well.
+
+        Return the observed snapshot for the base signature algorithm, or None
+        when a subclass needs its own signature calculation after preparation.
         """
         if not self.enable_cache:
             self._skill_cache.clear()
             self._skill_update_at.clear()
             self._skill_order.clear()
 
-        await self._refresh_skills_incrementally()
+        signature = await self._refresh_skills_incrementally()
         self.skills = self._filter_skills(
             self._merge_remote_skills(self._collect_skills_in_order())
         )
+        # Subclasses may extend the signature with policy state or unfiltered
+        # library entries. Only reuse a scan for the base signature algorithm.
+        if (
+            getattr(self._build_skills_snapshot_signature, "__func__", None)
+            is SkillUseRail._build_skills_snapshot_signature
+        ):
+            return signature
+        return None
 
     def _merge_remote_skills(self, local_skills: List[Skill]) -> List[Skill]:
         """Append remote skills from ``skill_meta_provider`` to the local scan result.
@@ -548,7 +563,7 @@ class SkillUseRail(DeepAgentRail):
             return False
         return True
 
-    async def _refresh_skills_incrementally(self) -> None:
+    async def _refresh_skills_incrementally(self) -> Tuple[Tuple[str, float], ...]:
         """Refresh skills by loading only new or updated SKILL.md files.
 
         When ``enabled_skills`` / ``disabled_skills`` are set, skip disallowed
@@ -557,6 +572,11 @@ class SkillUseRail(DeepAgentRail):
         Uses a process-level mtime index so a new ``SkillUseRail`` instance
         (new session) does not re-read every SKILL.md. Catalog path only loads
         frontmatter; markdown body stays lazy via ``skill_tool``.
+
+        Returns:
+            Base-signature entries in scan order, including candidates whose
+            frontmatter is rejected. Each mtime is observed before the awaited
+            load, so later file edits remain visible to the next signature check.
         """
         roots = self.normalize_skill_dirs(self.skills_dir)
         if not roots:
@@ -572,14 +592,18 @@ class SkillUseRail(DeepAgentRail):
 
         discovered_keys: Set[str] = set()
         ordered_keys: List[str] = []
+        signature_entries: List[Tuple[str, float]] = []
+        scan_counts = {"scanned": 0, "skipped": 0}
         loaded_or_cached = 0
         cache_hits = 0
         cache_misses = 0
 
+        # Off the event loop: the scan stats every candidate on each refresh.
+        candidates = await asyncio.to_thread(lambda: list(self._iter_skill_candidates(roots, scan_counts)))
 
-        entries, scanned_dirs, skipped_by_filter = await asyncio.to_thread(self._scan_skill_entries, roots)
-
-        for key, item, update_at in entries:
+        for item, key, update_at in candidates:
+            # Rejected metadata stays in the snapshot, but not the skill cache.
+            signature_entries.append((key, update_at))
             discovered_keys.add(key)
             ordered_keys.append(key)
 
@@ -627,8 +651,8 @@ class SkillUseRail(DeepAgentRail):
         cost_ms = (time.perf_counter() - t0) * 1000
         logger.info(
             "[SkillUseRail] filter_before_load done scanned=%s skipped=%s kept=%s",
-            scanned_dirs,
-            skipped_by_filter,
+            scan_counts["scanned"],
+            scan_counts["skipped"],
             loaded_or_cached,
         )
         logger.info(
@@ -639,42 +663,7 @@ class SkillUseRail(DeepAgentRail):
             loaded_or_cached,
             cost_ms,
         )
-
-    def _scan_skill_entries(self, roots: List[Path]) -> Tuple[List[Tuple[str, Path, float]], int, int]:
-        entries: List[Tuple[str, Path, float]] = []
-        scanned_dirs = 0
-        skipped_by_filter = 0
-        for root in roots:
-            if not root.exists():
-                logger.debug(
-                    "[SkillUseRail] skills_dir does not exist, "
-                    "skipping: %s",
-                    root,
-                )
-                continue
-            if not root.is_dir():
-                logger.debug(
-                    "[SkillUseRail] skills_dir is not a directory, "
-                    "skipping: %s",
-                    root,
-                )
-                continue
-
-            for item in sorted(root.iterdir(), key=lambda p: p.name):
-                # Name filter first: a disallowed entry costs no filesystem call.
-                if not self._is_skill_name_allowed(item.name):
-                    skipped_by_filter += 1
-                    continue
-                if not item.is_dir():
-                    continue
-
-                scanned_dirs += 1
-                skill_md_path = item / "SKILL.md"
-                if not skill_md_path.exists():
-                    continue
-
-                entries.append((str(item.resolve()), item, skill_md_path.stat().st_mtime))
-        return entries, scanned_dirs, skipped_by_filter
+        return tuple(signature_entries)
 
     async def _load_skill(self, skill_dir: Path, update_at: float) -> Optional[Skill]:
         """Load one skill from a skill directory.
@@ -864,9 +853,9 @@ class SkillUseRail(DeepAgentRail):
     async def refresh_skill_prompt(self, ctx: AgentCallbackContext) -> None:
         """Regenerate the skills system prompt"""
         _ = ctx
-        await self._prepare_skills()
+        signature = await self._prepare_skills()
         await self._fetch_evolution_texts()
-        await self._record_skills_snapshot_signature()
+        await self._record_skills_snapshot_signature(signature)
 
     async def before_invoke(self, ctx: AgentCallbackContext) -> None:
         """Prepare skills before invoke.
@@ -986,23 +975,30 @@ class SkillUseRail(DeepAgentRail):
         # Windows requires reparse-point metadata; unsupported platforms fall back.
         return os.name == "posix"
 
-    def _build_skills_snapshot_signature(self) -> Tuple[Tuple[str, float], ...]:
-        """Build the same incremental-refresh signature used by _prepare_skills."""
-        entries: List[Tuple[str, float]] = []
-
-        for root in self.normalize_skill_dirs(self.skills_dir):
+    def _iter_skill_candidates(
+        self,
+        roots: List[Path],
+        scan_counts: Optional[Dict[str, int]] = None,
+    ) -> Iterator[Tuple[Path, str, float]]:
+        """Share candidate order, filtering and path identity across both scans."""
+        for root in roots:
             if not root.exists():
+                logger.debug("[SkillUseRail] skills_dir does not exist, skipping: %s", root)
                 continue
             if not root.is_dir():
+                logger.debug("[SkillUseRail] skills_dir is not a directory, skipping: %s", root)
                 continue
 
             for item in sorted(root.iterdir(), key=lambda p: p.name):
-                # Same filter as the refresh: a disallowed SKILL.md never reaches self.skills.
+                # Name filter first: a disallowed entry costs no filesystem call.
                 if not self._is_skill_name_allowed(item.name):
+                    if scan_counts is not None:
+                        scan_counts["skipped"] += 1
                     continue
                 if not item.is_dir():
                     continue
-
+                if scan_counts is not None:
+                    scan_counts["scanned"] += 1
                 skill_md_path = item / "SKILL.md"
                 if not skill_md_path.exists():
                     continue
@@ -1012,9 +1008,12 @@ class SkillUseRail(DeepAgentRail):
                     key = str(item)
                 else:
                     key = str(item.resolve())
-                entries.append((key, skill_md_path.stat().st_mtime))
+                yield item, key, skill_md_path.stat().st_mtime
 
-        return tuple(entries)
+    def _build_skills_snapshot_signature(self) -> Tuple[Tuple[str, float], ...]:
+        """Build the same incremental-refresh signature used by _prepare_skills."""
+        roots = self.normalize_skill_dirs(self.skills_dir)
+        return tuple((key, mtime) for _, key, mtime in self._iter_skill_candidates(roots))
 
     def _build_skills_section(self, skills: Optional[List[Skill]] = None):
         """Build the stable system prompt section from session baseline skills."""

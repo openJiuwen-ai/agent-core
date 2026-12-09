@@ -273,3 +273,154 @@ async def test_disabling_skill_at_runtime_refreshes_before_model_call(tmp_path):
     rail.disabled_skills = {"retired"}
     await rail.before_model_call(ctx)
     assert [skill.name for skill in rail.skills] == ["kept"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh", ["before_invoke", "reload_skills"])
+async def test_refresh_reuses_scan_without_resolving_plain_children(tmp_path, monkeypatch, refresh):
+    _make_skills(tmp_path, ["first", "second"])
+    rail = SkillUseRail(skills_dir=str(tmp_path), include_tools=False)
+    expected = rail._build_skills_snapshot_signature()
+    original_iterdir = Path.iterdir
+    original_resolve = Path.resolve
+    walks = []
+    resolved = []
+
+    def iterdir(path):
+        if path == tmp_path:
+            walks.append(path)
+        return original_iterdir(path)
+
+    def resolve(path, *args, **kwargs):
+        resolved.append(path)
+        return original_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    monkeypatch.setattr(Path, "resolve", resolve)
+    if refresh == "before_invoke":
+        await rail.before_invoke(AgentCallbackContext(agent=None, inputs=None, session=None))
+    else:
+        await rail.reload_skills()
+
+    assert len(walks) == 1
+    assert tmp_path in resolved
+    assert tmp_path / "first" not in resolved
+    assert tmp_path / "second" not in resolved
+    assert rail._skills_snapshot_signature == expected
+    assert [skill.name for skill in rail.skills] == ["first", "second"]
+
+
+@pytest.mark.asyncio
+async def test_reused_signature_includes_rejected_metadata_and_retries_it(tmp_path, monkeypatch):
+    _make_skills(tmp_path, ["valid"])
+    rejected = tmp_path / "rejected"
+    rejected.mkdir()
+    (rejected / "SKILL.md").write_text("---\nname: rejected\n---\n", encoding="utf-8")
+    rail = SkillUseRail(skills_dir=str(tmp_path), include_tools=False)
+    expected = rail._build_skills_snapshot_signature()
+    original_load = rail._load_skill
+    loads = []
+
+    async def load(directory, update_at):
+        loads.append(directory.name)
+        return await original_load(directory, update_at)
+
+    monkeypatch.setattr(rail, "_load_skill", load)
+    await rail.reload_skills()
+    assert rail._skills_snapshot_signature == expected
+    assert [skill.name for skill in rail.skills] == ["valid"]
+    loads.clear()
+    await rail.reload_skills()
+    assert loads == ["rejected"]
+    assert rail._skills_snapshot_signature == expected
+
+
+@pytest.mark.asyncio
+async def test_failed_refresh_does_not_commit_prepared_signature(tmp_path, monkeypatch):
+    _make_skills(tmp_path, ["example"])
+    rail = SkillUseRail(skills_dir=str(tmp_path), include_tools=False)
+    await rail.reload_skills()
+    previous = rail._skills_snapshot_signature
+    skill_md = tmp_path / "example" / "SKILL.md"
+    os.utime(skill_md, (1700000000, 1700000000))
+
+    async def fail_evolution():
+        raise RuntimeError("refresh failed after loading skills")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rail, "_fetch_evolution_texts", fail_evolution)
+        with pytest.raises(RuntimeError, match="refresh failed"):
+            await rail.reload_skills()
+    assert rail._skills_snapshot_signature == previous
+    await rail.reload_skills()
+    assert rail._skills_snapshot_signature == rail._build_skills_snapshot_signature()
+    assert rail._skills_snapshot_signature != previous
+
+
+@pytest.mark.asyncio
+async def test_refresh_preserves_subclass_signature(tmp_path):
+    _make_skills(tmp_path, ["example"])
+
+    class ExtendedSignatureRail(SkillUseRail):
+        def _build_skills_snapshot_signature(self):
+            return (*super()._build_skills_snapshot_signature(), ("external-policy", 1.0))
+
+    rail = ExtendedSignatureRail(skills_dir=str(tmp_path), include_tools=False)
+    await rail.reload_skills()
+    assert rail._skills_snapshot_signature == rail._build_skills_snapshot_signature()
+    assert rail._skills_snapshot_signature[-1] == ("external-policy", 1.0)
+
+
+@pytest.mark.asyncio
+async def test_edit_during_load_is_discovered_before_next_model_call(tmp_path, monkeypatch):
+    _make_skills(tmp_path, ["example"])
+    rail = SkillUseRail(skills_dir=str(tmp_path), skill_mode="all", include_tools=False)
+    rail.system_prompt_builder = SystemPromptBuilder()
+    ctx = AgentCallbackContext(agent=None, inputs=ModelCallInputs(tools=[]), session=None)
+    original_load = rail._load_skill
+    skill_md = tmp_path / "example" / "SKILL.md"
+    initial_mtime = skill_md.stat().st_mtime
+
+    async def load_then_edit(directory, update_at):
+        skill = await original_load(directory, update_at)
+        text = skill_md.read_text(encoding="utf-8")
+        skill_md.write_text(text.replace("example description", "updated description"), encoding="utf-8")
+        os.utime(skill_md, (initial_mtime + 2, initial_mtime + 2))
+        return skill
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rail, "_load_skill", load_then_edit)
+        await rail.before_invoke(ctx)
+    assert rail.skills[0].description == "example description"
+    await rail.before_model_call(ctx)
+    assert rail.skills[0].description == "updated description"
+    assert rail._skills_snapshot_signature == rail._build_skills_snapshot_signature()
+
+
+@pytest.mark.asyncio
+async def test_candidate_filter_is_shared_by_refresh_and_signature(tmp_path, monkeypatch):
+    _make_skills(tmp_path, ["kept", "ignored"])
+
+    class FilteredCandidatesRail(SkillUseRail):
+        def _iter_skill_candidates(self, roots, scan_counts=None):
+            for item, key, mtime in super()._iter_skill_candidates(roots, scan_counts):
+                if item.name != "ignored":
+                    yield item, key, mtime
+
+    rail = FilteredCandidatesRail(skills_dir=str(tmp_path), include_tools=False)
+    rail.system_prompt_builder = SystemPromptBuilder()
+    ctx = AgentCallbackContext(agent=None, inputs=ModelCallInputs(tools=[]), session=None)
+    refreshes = []
+    original_refresh = rail.refresh_skill_prompt
+
+    async def refresh(context):
+        refreshes.append(context)
+        await original_refresh(context)
+
+    monkeypatch.setattr(rail, "refresh_skill_prompt", refresh)
+    await rail.before_invoke(ctx)
+    assert [skill.name for skill in rail.skills] == ["kept"]
+    assert rail._skills_snapshot_signature == rail._build_skills_snapshot_signature()
+    await rail.before_model_call(ctx)
+    await rail.before_model_call(ctx)
+    assert len(refreshes) == 1
