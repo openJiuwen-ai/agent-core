@@ -9,6 +9,8 @@ from typing import Any
 
 import pytest
 
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.foundation.store.base_vector_store import (
     BaseVectorStore,
     CollectionSchema,
@@ -18,6 +20,7 @@ from openjiuwen.core.foundation.store.base_vector_store import (
 from openjiuwen.core.foundation.store.vector.pg_vector_store import (
     PGVectorStore,
     build_collection_table_name,
+    build_filter_index_ddl,
     build_index_ddl,
 )
 from openjiuwen.core.foundation.store.vector_fields.pg_fields import PGVectorField
@@ -86,7 +89,7 @@ def test_build_collection_table_name_is_deterministic_safe_and_bounded() -> None
     assert t1.startswith("ojv_")
 
 
-def test_build_index_ddl_supports_hnsw_and_ivfflat_with_metric_suffix() -> None:
+def test_build_index_and_filter_ddl_support_hnsw_ivfflat_and_btree() -> None:
     hnsw = build_index_ddl(
         schema_name="private",
         table_name="ojv_mem_1234567890",
@@ -105,17 +108,21 @@ def test_build_index_ddl_supports_hnsw_and_ivfflat_with_metric_suffix() -> None:
     assert "idx_ojv_mem_abcdef1234_ivfflat_l2" in ivf
     assert "USING ivfflat (embedding vector_l2_ops) WITH (lists = 200)" in ivf
 
+    btree = build_filter_index_ddl(schema_name="private", table_name="ojv_mem_1234567890")
+    assert "ON private.ojv_mem_1234567890 (scope_id, user_id)" in btree
 
-def test_pg_vector_store_validates_identifiers_and_metrics() -> None:
+
+def test_pg_vector_store_validates_identifiers_and_metrics_with_status_codes() -> None:
     engine = _FakeAsyncEngine()
-    with pytest.raises(Exception):
-        PGVectorStore(engine=engine, schema_name="public; DROP TABLE users;--")  # type: ignore[arg-type]
-    with pytest.raises(Exception):
-        PGVectorStore(engine=engine, vector_type="vector; DROP TABLE x")  # type: ignore[arg-type]
-    with pytest.raises(Exception):
-        PGVectorStore(engine=engine, distance_metric="manhattan")  # type: ignore[arg-type]
-    with pytest.raises(Exception):
-        PGVectorStore()
+    for bad_kwargs in (
+        {"engine": engine, "schema_name": "public; DROP TABLE users;--"},
+        {"engine": engine, "vector_type": "vector; DROP TABLE x"},
+        {"engine": engine, "distance_metric": "manhattan"},
+        {},
+    ):
+        with pytest.raises(BaseError) as exc_info:
+            PGVectorStore(**bad_kwargs)  # type: ignore[arg-type]
+        assert exc_info.value.code == StatusCode.STORE_VECTOR_SCHEMA_INVALID.code
 
 
 @pytest.mark.asyncio
@@ -145,13 +152,15 @@ async def test_pg_vector_store_isolates_per_collection_tables_and_heterogeneous_
     assert any(f"CREATE TABLE IF NOT EXISTS private.{tbl_a}" in s and "extensions.vector(768)" in s for s in sqls)
     assert any(f"CREATE TABLE IF NOT EXISTS private.{tbl_b}" in s and "extensions.vector(1024)" in s for s in sqls)
     assert any(f"ON private.{tbl_a} USING hnsw (embedding vector_cosine_ops)" in s for s in sqls)
+    assert any(f"ON private.{tbl_a} (scope_id, user_id)" in s for s in sqls)
     assert any(f"ON private.{tbl_b} USING hnsw (embedding vector_cosine_ops)" in s for s in sqls)
 
 
 @pytest.mark.asyncio
-async def test_pg_vector_store_crud_and_filtered_search() -> None:
+async def test_pg_vector_store_honors_custom_primary_and_vector_fields_and_normalizes_scores() -> None:
+    # Cosine distance 0.5 -> normalized similarity (2.0 - 0.5) / 2.0 = 0.75 (matches Gauss/Milvus/Chroma)
     engine = _FakeAsyncEngine(
-        rows=[("doc-1", "personal", "alice", "weekly running habit", {"memory_type": "habit"}, 0.94)]
+        rows=[("pk-1", "personal", "alice", "weekly running habit", {"memory_type": "habit"}, 0.5)]
     )
     store = PGVectorStore(
         engine=engine,  # type: ignore[arg-type]
@@ -161,8 +170,8 @@ async def test_pg_vector_store_crud_and_filtered_search() -> None:
     assert isinstance(store, BaseVectorStore)
 
     schema = CollectionSchema()
-    schema.add_field(FieldSchema(name="id", dtype=VectorDataType.VARCHAR, is_primary=True))
-    schema.add_field(FieldSchema(name="embedding", dtype=VectorDataType.FLOAT_VECTOR, dim=4))
+    schema.add_field(FieldSchema(name="mem_pk", dtype=VectorDataType.VARCHAR, is_primary=True))
+    schema.add_field(FieldSchema(name="dense_vec", dtype=VectorDataType.FLOAT_VECTOR, dim=4))
 
     await store.create_collection("user_memories", schema)
     assert await store.collection_exists("user_memories") is True
@@ -171,11 +180,11 @@ async def test_pg_vector_store_crud_and_filtered_search() -> None:
         "user_memories",
         [
             {
-                "id": "doc-1",
+                "mem_pk": "pk-1",
                 "scope_id": "personal",
                 "user_id": "alice",
                 "text": "weekly running habit",
-                "embedding": [0.1, 0.2, 0.3, 0.4],
+                "dense_vec": [0.1, 0.2, 0.3, 0.4],
                 "memory_type": "habit",
             }
         ],
@@ -183,24 +192,30 @@ async def test_pg_vector_store_crud_and_filtered_search() -> None:
     hits = await store.search(
         "user_memories",
         query_vector=[0.1, 0.2, 0.3, 0.4],
-        vector_field="embedding",
+        vector_field="dense_vec",
         top_k=3,
         filters={"scope_id": "personal", "user_id": "alice", "memory_type": "habit"},
     )
     assert len(hits) == 1
-    assert hits[0].score == pytest.approx(0.94)
+    assert hits[0].score == pytest.approx(0.75)
+    assert hits[0].fields["mem_pk"] == "pk-1"
     assert hits[0].fields["content"] == "weekly running habit"
+
+    # Mismatched vector_field in search must fail explicitly with STORE_VECTOR_SCHEMA_INVALID
+    with pytest.raises(BaseError) as exc_info:
+        await store.search("user_memories", query_vector=[0.1, 0.2, 0.3, 0.4], vector_field="wrong_vec")
+    assert exc_info.value.code == StatusCode.STORE_VECTOR_SCHEMA_INVALID.code
 
     tbl = build_collection_table_name("ojv", "user_memories")
     assert any(f"FROM private.{tbl}" in sql and "collection_name" not in sql for sql, _ in engine.executed)
     assert any("metadata @> cast(:f_meta as jsonb)" in sql for sql, _ in engine.executed)
     assert any("scope_id = :f_scope_id" in sql for sql, _ in engine.executed)
 
-    await store.delete_docs_by_ids("user_memories", ["doc-1"])
+    await store.delete_docs_by_ids("user_memories", ["pk-1"])
     await store.delete_docs_by_filters("user_memories", {"user_id": "alice", "memory_type": "habit"})
     await store.update_collection_metadata("user_memories", {"version": 1})
     assert any("|| cast(:meta as jsonb)" in sql for sql, _ in engine.executed)
-    # add_docs batches multiple docs in a single executemany call
+
     insert_calls = [params for sql, params in engine.executed if f"INSERT INTO private.{tbl}" in sql]
     assert len(insert_calls) == 1 and isinstance(insert_calls[0], list)
 
@@ -210,23 +225,26 @@ async def test_pg_vector_store_crud_and_filtered_search() -> None:
 
 
 @pytest.mark.asyncio
-async def test_pg_vector_store_reuses_per_collection_metric_for_l2_and_ip_search() -> None:
-    engine = _FakeAsyncEngine(rows=[("doc-1", "", "", "text", {}, 0.8)])
-    store = PGVectorStore(engine=engine, distance_metric="cosine")  # type: ignore[arg-type]
-
+async def test_pg_vector_store_reuses_per_collection_metric_and_normalizes_l2_and_ip() -> None:
     schema = CollectionSchema()
     schema.add_field(FieldSchema(name="id", dtype=VectorDataType.VARCHAR, is_primary=True))
     schema.add_field(FieldSchema(name="embedding", dtype=VectorDataType.FLOAT_VECTOR, dim=4))
 
-    await store.create_collection("col_l2", schema, distance_metric="l2")
-    await store.search("col_l2", query_vector=[0.1, 0.2, 0.3, 0.4], vector_field="embedding")
-    l2_sqls = [sql for sql, _ in engine.executed if "SELECT doc_id" in sql]
-    assert any("<->" in s and "1.0 / (1.0 +" in s for s in l2_sqls)
+    # L2 distance 1.0 -> squared L2 = 1.0 -> convert_l2_squared(1.0) = (4 - 1) / 4 = 0.75
+    engine_l2 = _FakeAsyncEngine(rows=[("doc-1", "", "", "text", {}, 1.0)])
+    store_l2 = PGVectorStore(engine=engine_l2, distance_metric="cosine")  # type: ignore[arg-type]
+    await store_l2.create_collection("col_l2", schema, distance_metric="l2")
+    l2_hits = await store_l2.search("col_l2", query_vector=[0.1, 0.2, 0.3, 0.4], vector_field="embedding")
+    assert l2_hits[0].score == pytest.approx(0.75)
+    assert any("<->" in sql for sql, _ in engine_l2.executed if "SELECT doc_id" in sql)
 
-    await store.create_collection("col_ip", schema, distance_metric="ip")
-    await store.search("col_ip", query_vector=[0.1, 0.2, 0.3, 0.4], vector_field="embedding")
-    ip_sqls = [sql for sql, _ in engine.executed if "SELECT doc_id" in sql]
-    assert any("<#>" in s and "-(embedding <#>" in s for s in ip_sqls)
+    # IP raw pgvector <#> = -0.5 -> dot = 0.5 -> convert_ip_similarity(0.5) = (0.5 + 1) / 2 = 0.75
+    engine_ip = _FakeAsyncEngine(rows=[("doc-1", "", "", "text", {}, -0.5)])
+    store_ip = PGVectorStore(engine=engine_ip, distance_metric="cosine")  # type: ignore[arg-type]
+    await store_ip.create_collection("col_ip", schema, distance_metric="ip")
+    ip_hits = await store_ip.search("col_ip", query_vector=[0.1, 0.2, 0.3, 0.4], vector_field="embedding")
+    assert ip_hits[0].score == pytest.approx(0.75)
+    assert any("<#>" in sql for sql, _ in engine_ip.executed if "SELECT doc_id" in sql)
 
 
 @pytest.mark.asyncio
@@ -244,32 +262,40 @@ async def test_pg_vector_store_rejects_dim_mismatch_and_missing_collection_metad
     new_schema_1024.add_field(FieldSchema(name="id", dtype=VectorDataType.VARCHAR, is_primary=True))
     new_schema_1024.add_field(FieldSchema(name="embedding", dtype=VectorDataType.FLOAT_VECTOR, dim=1024))
 
-    with pytest.raises(Exception):
+    with pytest.raises(BaseError) as exc_info:
         await store.create_collection("existing_col", new_schema_1024)
+    assert exc_info.value.code == StatusCode.STORE_VECTOR_SCHEMA_INVALID.code
 
     with pytest.raises(ValueError, match="Collection not found"):
         await store.update_collection_metadata("nonexistent_col", {"k": "v"})
 
 
 @pytest.mark.asyncio
-async def test_pg_vector_store_rejects_invalid_inputs_and_nonempty_update_schema() -> None:
+async def test_pg_vector_store_rejects_invalid_docs_top_k_and_nonempty_update_schema() -> None:
     engine = _FakeAsyncEngine()
     store = PGVectorStore(engine=engine)  # type: ignore[arg-type]
 
-    with pytest.raises(Exception):
-        await store.add_docs("user_memories", [{"id": "doc-no-vec", "text": "missing embedding"}])
+    with pytest.raises(BaseError) as missing_pk:
+        await store.add_docs("user_memories", [{"embedding": [0.1, 0.2]}])
+    assert missing_pk.value.code == StatusCode.STORE_VECTOR_DOC_INVALID.code
 
-    with pytest.raises(Exception):
+    with pytest.raises(BaseError) as missing_vec:
+        await store.add_docs("user_memories", [{"id": "doc-no-vec", "text": "missing embedding"}])
+    assert missing_vec.value.code == StatusCode.STORE_VECTOR_DOC_INVALID.code
+
+    with pytest.raises(BaseError) as bool_top_k:
         await store.search(
             "user_memories",
             query_vector=[0.1, 0.2],
             vector_field="embedding",
             top_k=True,  # type: ignore[arg-type]
         )
+    assert bool_top_k.value.code == StatusCode.STORE_VECTOR_SCHEMA_INVALID.code
 
     assert await store.update_schema("user_memories", []) is None
-    with pytest.raises(Exception):
+    with pytest.raises(BaseError) as unsupported_mig:
         await store.update_schema("user_memories", [object()])
+    assert unsupported_mig.value.code == StatusCode.STORE_VECTOR_SCHEMA_INVALID.code
 
 
 @pytest.mark.asyncio
