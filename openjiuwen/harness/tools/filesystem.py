@@ -33,6 +33,11 @@ from openjiuwen.harness.security.permission_engine.fileguard.glob_patterns impor
     expand_brace_pattern,
     validated_glob_patterns,
 )
+from openjiuwen.harness.security.script_safety import (
+    active_code_page_encoding,
+    check_generated_script,
+    prepare_script_text,
+)
 from openjiuwen.harness.tools.base_tool import ToolOutput
 
 
@@ -1177,8 +1182,27 @@ class WriteFileTool(Tool):
         self.operation = operation
 
     @staticmethod
-    def _detect_encoding(raw: bytes) -> str:
-        return "utf-16-le" if raw[:2] == b"\xff\xfe" else "utf-8"
+    def _detect_encoding(raw: bytes, path: str = "") -> str:
+        if raw.startswith(b"\xef\xbb\xbf"):
+            return "utf-8-sig"
+        if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            return "utf-16"
+        try:
+            raw.decode("utf-8")
+            return "utf-8"
+        except UnicodeDecodeError:
+            if str(path).lower().endswith((".bat", ".cmd")):
+                codec = active_code_page_encoding()
+                try:
+                    raw.decode(codec)
+                    return codec
+                except UnicodeDecodeError:
+                    try:
+                        raw.decode("gbk")
+                        return "gbk"
+                    except UnicodeDecodeError:
+                        pass
+            return "utf-8"
 
     def _build_history_path(self, session: Any) -> str:
         base_dir = get_workspace() or str(pathlib.Path(get_cwd()).expanduser().resolve())
@@ -1201,7 +1225,7 @@ class WriteFileTool(Tool):
         if isinstance(raw, str):
             raw = raw.encode("utf-8")
 
-        encoding = self._detect_encoding(raw)
+        encoding = self._detect_encoding(raw, file_path)
         return raw.decode(encoding, errors="replace"), encoding
 
     async def invoke(self, inputs: Dict[str, Any], **kwargs) -> ToolOutput:
@@ -1323,6 +1347,23 @@ class WriteFileTool(Tool):
                     operation_type = "update"
             except OSError as exc:
                 return ToolOutput(success=False, error=str(exc))
+
+        script_error = check_generated_script(
+            path, content, get_workspace() or get_cwd(),
+        )
+        if script_error:
+            return ToolOutput(success=False, error=script_error)
+        try:
+            content, encoding = prepare_script_text(path, content, encoding)
+        except UnicodeEncodeError:
+            return ToolOutput(
+                success=False,
+                error=(
+                    "Cannot write non-ASCII batch content: the active code page "
+                    "cannot represent it. Use ASCII-only .bat/.cmd content or a "
+                    "PowerShell script instead."
+                ),
+            )
 
         res = await self.operation.fs().write_file(
             path,
@@ -1459,8 +1500,27 @@ class EditFileTool(Tool):
         return "\r\n" if b"\r\n" in raw else "\n"
 
     @staticmethod
-    def _detect_encoding(raw: bytes) -> str:
-        return "utf-16-le" if raw[:2] == b"\xff\xfe" else "utf-8"
+    def _detect_encoding(raw: bytes, path: str = "") -> str:
+        if raw.startswith(b"\xef\xbb\xbf"):
+            return "utf-8-sig"
+        if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            return "utf-16"
+        try:
+            raw.decode("utf-8")
+            return "utf-8"
+        except UnicodeDecodeError:
+            if str(path).lower().endswith((".bat", ".cmd")):
+                codec = active_code_page_encoding()
+                try:
+                    raw.decode(codec)
+                    return codec
+                except UnicodeDecodeError:
+                    try:
+                        raw.decode("gbk")
+                        return "gbk"
+                    except UnicodeDecodeError:
+                        pass
+            return "utf-8"
 
     @classmethod
     def _desanitize(cls, value: str) -> str:
@@ -1590,7 +1650,7 @@ class EditFileTool(Tool):
         if isinstance(raw, str):
             raw = raw.encode("utf-8")
 
-        encoding = self._detect_encoding(raw)
+        encoding = self._detect_encoding(raw, file_path)
         return raw.decode(encoding, errors="replace"), raw
 
     # ------------------------------------------------------------------
@@ -1656,8 +1716,30 @@ class EditFileTool(Tool):
                         success=False,
                         error="Cannot create new file - file already exists.",
                     )
+            script_error = check_generated_script(
+                file_path, new_str, get_workspace() or get_cwd(),
+            )
+            if script_error:
+                return ToolOutput(success=False, error=script_error)
+            try:
+                write_content, write_encoding = prepare_script_text(
+                    file_path, new_str,
+                )
+            except UnicodeEncodeError:
+                return ToolOutput(
+                    success=False,
+                    error=(
+                        "Cannot write non-ASCII batch content: the active code "
+                        "page cannot represent it. Use ASCII-only content or a "
+                        "PowerShell script instead."
+                    ),
+                )
             write_res = await self.operation.fs().write_file(
-                file_path, new_str, prepend_newline=False, create_if_not_exist=True
+                file_path,
+                write_content,
+                prepend_newline=False,
+                create_if_not_exist=True,
+                encoding=write_encoding,
             )
             if write_res.code != StatusCode.SUCCESS.code:
                 return ToolOutput(success=False, error=f"Create failed: {write_res.message}")
@@ -1751,6 +1833,7 @@ class EditFileTool(Tool):
             return ToolOutput(success=False, error=str(exc))
 
         eol = self._detect_eol(raw)
+        existing_encoding = self._detect_encoding(raw, file_path)
 
         # Normalise to LF internally for matching and replacement.
         content_lf = content.replace("\r\n", "\n")
@@ -1802,10 +1885,29 @@ class EditFileTool(Tool):
         new_content = new_content_lf.replace("\n", eol) if eol == "\r\n" else new_content_lf
 
         # ---- Write back ----------------------------------------------------------
+        script_error = check_generated_script(
+            file_path, new_content, get_workspace() or get_cwd(),
+        )
+        if script_error:
+            return ToolOutput(success=False, error=script_error)
+        try:
+            write_content, write_encoding = prepare_script_text(
+                file_path, new_content, existing_encoding,
+            )
+        except UnicodeEncodeError:
+            return ToolOutput(
+                success=False,
+                error=(
+                    "Cannot write non-ASCII batch content: the active code page "
+                    "cannot represent it. Use ASCII-only .bat/.cmd content or a "
+                    "PowerShell script instead."
+                ),
+            )
         write_res = await self.operation.fs().write_file(
             file_path,
-            new_content,
+            write_content,
             prepend_newline=False,
+            encoding=write_encoding,
             options={"expected_content_sha256": hashlib.sha256(raw).hexdigest()},
         )
         if write_res.code != StatusCode.SUCCESS.code:
