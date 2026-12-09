@@ -1868,13 +1868,46 @@ class _OpenContext:
         return False
 
 
-@pytest.mark.asyncio
-async def test_head_and_line_range_stream_instead_of_loading_the_file(monkeypatch):
-    """A small line read must not materialize the whole file.
+class _ChunkedBinaryFile:
+    """Binary file double that only serves bounded ``read(size)`` chunks.
 
-    Both helpers used to ``read()`` the entire file and then slice it. On a
-    large log this makes ``read_file(line_range=(1, 10))`` allocate the file
-    size only to keep ten lines.
+    ``read`` rejects unbounded requests and records every call, so a test can
+    assert the number of reads is proportional to chunks, not to lines.
+    """
+
+    def __init__(self, data, max_chunk):
+        self._data = data
+        self._offset = 0
+        self._max_chunk = max_chunk
+        self.read_calls = 0
+
+    async def read(self, size=-1):
+        self.read_calls += 1
+        if size is None or int(size) <= 0 or int(size) > self._max_chunk:
+            raise AssertionError(f"the scanner must read bounded chunks (size={size!r})")
+        chunk = self._data[self._offset : self._offset + int(size)]
+        self._offset += len(chunk)
+        return chunk
+
+
+class _BinaryOpenContext:
+    def __init__(self, file_double):
+        self._file = file_double
+
+    async def __aenter__(self):
+        return self._file
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+
+@pytest.mark.asyncio
+async def test_head_streams_instead_of_loading_the_file(monkeypatch):
+    """A small head read must not materialize the whole file.
+
+    ``_read_head`` used to ``read()`` the entire file and then slice it. On a
+    large log this makes ``read_file(head=10)`` allocate the file size only to
+    keep ten lines.
     """
     from openjiuwen.core.sys_operation.local import fs_operation as fs_operation_module
 
@@ -1888,11 +1921,121 @@ async def test_head_and_line_range_stream_instead_of_loading_the_file(monkeypatc
     head = [line async for line in FsOperation._read_head(Path("unused.txt"), 2, "utf-8")]
     assert head == lines[:2]
 
-    selected = [
-        line async for line in FsOperation._read_line_range(Path("unused.txt"), 2, 4, "utf-8")
-    ]
-    assert selected == lines[1:4]
 
-    assert [line async for line in FsOperation._read_line_range(
-        Path("unused.txt"), 1, 80, "utf-8"
-    )] == lines
+def _mixed_newline_bytes() -> bytes:
+    """A file whose line endings cover every universal-newline case."""
+    parts = [
+        "line-1\n",
+        "line-2\r\n",
+        "\n",
+        "line-4\r",
+        "\r\n",
+        "line-6\r\n\r\n",
+        "line-8-no-eol",
+    ]
+    return "".join(parts).encode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_line_range_matches_text_mode_semantics(monkeypatch):
+    """The chunked scanner must reproduce text-mode universal-newline reads.
+
+    Ground truth is ``io.TextIOWrapper`` iteration (the same semantics a
+    text-mode ``aiofiles`` open provides): ``\\r\\n``, ``\\r`` and ``\\n`` all
+    end a line and are normalized to ``\\n``, the final unterminated segment
+    is still a line, and a ``\\r\\n`` must not count as two breaks even when a
+    chunk boundary falls between ``\\r`` and ``\\n``.
+    """
+    import io
+
+    from openjiuwen.core.sys_operation.local import fs_operation as fs_operation_module
+
+    data = _mixed_newline_bytes()
+    ground_truth = list(io.TextIOWrapper(io.BytesIO(data), encoding="utf-8"))
+
+    tiny_chunk = 4  # forces breaks between "\r" and "\n"
+    monkeypatch.setattr(fs_operation_module, "_LINE_RANGE_SCAN_CHUNK_SIZE", tiny_chunk)
+    monkeypatch.setattr(
+        fs_operation_module.aiofiles,
+        "open",
+        lambda *args, **kwargs: _BinaryOpenContext(_ChunkedBinaryFile(data, tiny_chunk)),
+    )
+
+    full = [line async for line in FsOperation._read_line_range(Path("unused.txt"), 1, 10**6, "utf-8")]
+    assert full == ground_truth
+
+    window = [line async for line in FsOperation._read_line_range(Path("unused.txt"), 3, 6, "utf-8")]
+    assert window == ground_truth[2:6]
+
+    beyond = [line async for line in FsOperation._read_line_range(Path("unused.txt"), 50, 60, "utf-8")]
+    assert beyond == []
+
+
+@pytest.mark.asyncio
+async def test_line_range_gbk_encoding_matches_text_mode(monkeypatch):
+    """The scanner decodes incrementally, so multi-byte encodings stay correct."""
+    import io
+
+    from openjiuwen.core.sys_operation.local import fs_operation as fs_operation_module
+
+    text = "授信-1\n客户-2\n授信-3\n"
+    data = text.encode("gbk")
+    ground_truth = list(io.TextIOWrapper(io.BytesIO(data), encoding="gbk"))
+
+    tiny_chunk = 3  # splits multi-byte GBK characters across chunks
+    monkeypatch.setattr(fs_operation_module, "_LINE_RANGE_SCAN_CHUNK_SIZE", tiny_chunk)
+    monkeypatch.setattr(
+        fs_operation_module.aiofiles,
+        "open",
+        lambda *args, **kwargs: _BinaryOpenContext(_ChunkedBinaryFile(data, tiny_chunk)),
+    )
+
+    selected = [line async for line in FsOperation._read_line_range(Path("unused.txt"), 2, 3, "gbk")]
+    assert selected == ground_truth[1:3]
+
+
+@pytest.mark.asyncio
+async def test_line_range_large_start_reads_chunks_not_lines(monkeypatch):
+    """Skipping to a large ``start`` costs chunk reads, not one read per line.
+
+    The per-line implementation ran one executor round trip per skipped line;
+    on a million-line skip that was minutes of cross-thread wakeups. The
+    scanner must instead bound the read count by the chunk size.
+    """
+    from openjiuwen.core.sys_operation.local import fs_operation as fs_operation_module
+
+    data = (b"x" * 63 + b"\n") * 20000
+    chunk = 65536
+    monkeypatch.setattr(fs_operation_module, "_LINE_RANGE_SCAN_CHUNK_SIZE", chunk)
+    file_double = _ChunkedBinaryFile(data, chunk)
+    monkeypatch.setattr(
+        fs_operation_module.aiofiles,
+        "open",
+        lambda *args, **kwargs: _BinaryOpenContext(file_double),
+    )
+
+    selected = [line async for line in FsOperation._read_line_range(Path("unused.txt"), 19995, 20000, "utf-8")]
+    assert len(selected) == 6
+    assert all(line == "x" * 63 + "\n" for line in selected)
+
+    max_reads = -(-len(data) // chunk) + 1  # ceil division, plus the EOF probe
+    assert file_double.read_calls <= max_reads
+
+
+@pytest.mark.asyncio
+async def test_line_range_invalid_encoding_raises_like_text_mode(monkeypatch):
+    """A decoding error surfaces from the generator, as in text mode."""
+    from openjiuwen.core.sys_operation.local import fs_operation as fs_operation_module
+
+    data = "第一行\n".encode("utf-8") + b"\xff\xfe-broken\n"
+    chunk = 64
+    monkeypatch.setattr(fs_operation_module, "_LINE_RANGE_SCAN_CHUNK_SIZE", chunk)
+    monkeypatch.setattr(
+        fs_operation_module.aiofiles,
+        "open",
+        lambda *args, **kwargs: _BinaryOpenContext(_ChunkedBinaryFile(data, chunk)),
+    )
+
+    with pytest.raises(UnicodeDecodeError):
+        async for _ in FsOperation._read_line_range(Path("unused.txt"), 1, 10**6, "utf-8"):
+            pass

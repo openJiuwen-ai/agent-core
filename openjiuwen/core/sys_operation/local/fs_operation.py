@@ -2,6 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
+import codecs
 import datetime
 import hashlib
 import os
@@ -35,6 +36,10 @@ from openjiuwen.core.sys_operation.local._rw_lock_manager import ReadWriteLockMa
 from openjiuwen.core.sys_operation.local._text_encoding import detect_text_encoding
 
 _AUTO_ENCODING = "auto"
+
+# Chunk size for the line_range scanner: one executor round trip per chunk
+# keeps a large ``start`` cheap while memory stays bounded by the chunk.
+_LINE_RANGE_SCAN_CHUNK_SIZE = 1024 * 1024
 
 
 def _uses_auto_encoding(encoding: str) -> bool:
@@ -1450,30 +1455,90 @@ class FsOperation(BaseFsOperation):
     async def _read_line_range(file_path: pathlib.Path, start: int, end: int, encoding: str):
         """
         Read lines from a specific range in a file as a generator.
-        
+
+        The file is scanned in bounded chunks instead of line by line: skipping
+        the lines before ``start`` costs one executor round trip per chunk, not
+        one per line, so a large ``start`` stays fast while memory stays
+        proportional to the chunk size.
+
         Args:
             file_path: Path to the file
             start: Start line number (1-indexed)
             end: End line number (1-indexed, inclusive)
             encoding: File encoding
-            
+
         Yields:
             Lines within the specified range (with original line endings)
         """
         if start <= 0 or end <= 0 or start > end:
             return
 
+        decoder = codecs.getincrementaldecoder(encoding)()
         current_line = 1
+        # Decoded text not terminated by a line break yet (may end in a lone
+        # "\r" whose "\n" sits in the next chunk).
+        pending = ""
 
-        async with aiofiles.open(file_path, mode="r", encoding=encoding) as f:
-            # Line-by-line iteration keeps memory proportional to one line
-            # (plus the reader's buffer) instead of the whole file.
-            async for line in f:
-                if current_line > end:
-                    break
-                if current_line >= start:
-                    yield line
-                current_line += 1
+        async with aiofiles.open(file_path, mode="rb") as f:
+            while True:
+                chunk = await f.read(_LINE_RANGE_SCAN_CHUNK_SIZE)
+                eof = not chunk
+                text = pending + decoder.decode(chunk, final=eof)
+
+                # Universal-newline semantics: "\r\n", "\r" and "\n" all end a
+                # line and are normalized to "\n". Hold back a trailing "\r" so
+                # a "\r\n" split across chunks still counts as one break.
+                hold = ""
+                if not eof and text.endswith("\r"):
+                    hold = text[-1]
+                    text = text[:-1]
+
+                text_len = len(text)
+                find = text.find
+                pos = 0
+                idx_n = find("\n")
+                idx_r = find("\r")
+                while True:
+                    if idx_n == -1 and idx_r == -1:
+                        break
+                    if idx_r == -1 or (idx_n != -1 and idx_n < idx_r):
+                        # A "\n" ends the line by itself.
+                        if current_line >= start:
+                            yield text[pos:idx_n] + "\n"
+                        pos = idx_n + 1
+                        current_line += 1
+                        if current_line > end:
+                            return
+                        idx_n = find("\n", pos)
+                    elif idx_r + 1 < text_len and text[idx_r + 1] == "\n":
+                        # "\r\n" pairs into a single break.
+                        if current_line >= start:
+                            yield text[pos:idx_r] + "\n"
+                        pos = idx_r + 2
+                        current_line += 1
+                        if current_line > end:
+                            return
+                        if idx_n == idx_r + 1:
+                            idx_n = find("\n", pos)
+                        idx_r = find("\r", pos)
+                    else:
+                        # A lone "\r" ends the line by itself (a "\r" at the
+                        # end of the buffer had its possible "\n" held back).
+                        if current_line >= start:
+                            yield text[pos:idx_r] + "\n"
+                        pos = idx_r + 1
+                        current_line += 1
+                        if current_line > end:
+                            return
+                        idx_r = find("\r", pos)
+
+                if eof:
+                    # The final unterminated segment is still a line.
+                    tail = text[pos:]
+                    if tail and current_line >= start:
+                        yield tail
+                    return
+                pending = text[pos:] + hold
 
     @staticmethod
     async def _read_tail(
