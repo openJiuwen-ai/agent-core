@@ -1,0 +1,6 @@
+{
+  ".agents/agent-docs/designs/agent_teams/agent_swarm_overview.md": ".agents/agent-docs/architecture/agent-teams/overview.md",
+  ".agents/agent-docs/designs/agent_teams/architecture_cn.md": ".agents/agent-docs/architecture/agent-teams/architecture.md",
+  "openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-overview.md": ".agents/agent-docs/architecture/harness/persistent-agent/overview.md",
+  "openjiuwen/harness/persistent_agent/docs/designs/persistent-agent-architecture.md": ".agents/agent-docs/architecture/harness/persistent-agent/architecture.md"
+}
