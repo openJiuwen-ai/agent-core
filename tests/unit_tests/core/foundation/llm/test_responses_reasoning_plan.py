@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -17,7 +18,9 @@ from openjiuwen.core.foundation.llm.model_clients.responses_model_client import 
     ResponsesModelClient,
     ResponsesRequestDefaults,
 )
+from openjiuwen.core.foundation.llm.reasoning import REASONING_CONFIG_IGNORED
 from openjiuwen.core.foundation.llm.schema.config import LLMApiMode, ReasoningConfig
+from openjiuwen.core.foundation.llm.utils.responses_settings import AFFINITY_FIELDS
 from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
 
 _RESPONSES_SSE = (
@@ -29,19 +32,23 @@ _RESPONSES_SSE = (
 ).encode()
 
 
-def _client_config() -> ModelClientConfig:
+_OPENAI_BASE = "https://api.openai.com/v1"
+_OPENROUTER_BASE = "https://openrouter.ai/api/v1"
+_DASHSCOPE_BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+
+
+def _client_config(api_base: str = _OPENAI_BASE, **settings: Any) -> ModelClientConfig:
     return ModelClientConfig(
         client_provider="OpenAI",
         api_key="sk-test",
-        api_base="https://api.openai.com/v1",
+        api_base=api_base,
         api_mode="responses",
         verify_ssl=False,
+        **settings,
     )
 
 
-def _body(configured: Any = None, **call_kwargs: Any) -> dict[str, Any]:
-    config = ModelRequestConfig(model="gpt-5.6-luna", reasoning=configured)
-    client = ResponsesModelClient(config, _client_config())
+def _build(client: ResponsesModelClient, **call_kwargs: Any) -> dict[str, Any]:
     return client._build_responses_request_body(
         messages="hello",
         tools=None,
@@ -52,6 +59,13 @@ def _body(configured: Any = None, **call_kwargs: Any) -> dict[str, Any]:
         stop=None,
         **call_kwargs,
     )
+
+
+def _body(
+    configured: Any = None, *, model: str = "gpt-5.6-luna", api_base: str = _OPENAI_BASE, **call_kwargs: Any
+) -> dict[str, Any]:
+    config = ModelRequestConfig(model=model, reasoning=configured)
+    return _build(ResponsesModelClient(config, _client_config(api_base)), **call_kwargs)
 
 
 @pytest.mark.parametrize(
@@ -72,15 +86,13 @@ def test_configured_reasoning_is_sent_as_responses_reasoning(configured, expecte
 @pytest.mark.parametrize(
     "configured",
     [
-        ReasoningConfig(mode="disabled"),
-        ReasoningConfig(mode="disabled", effort="high"),
         ReasoningConfig(mode="enabled"),
         ReasoningConfig(mode="enabled", budget_tokens=2000),
         ReasoningConfig(),
     ],
 )
 def test_configured_reasoning_without_a_responses_effort_is_omitted(configured):
-    """``mode`` and ``budget_tokens`` have no Responses field; disabled means "omit reasoning"."""
+    """``mode`` and ``budget_tokens`` have no Responses field."""
     body = _body(configured)
 
     assert "reasoning" not in body
@@ -115,12 +127,164 @@ def test_raw_responses_reasoning_dict_is_sent_unchanged(where):
     assert body["reasoning"] == raw
 
 
-def test_explicit_legacy_reasoning_controls_win_over_reasoning_config():
-    """Same rule as Chat Completions: a raw ``thinking`` field means the config is ignored."""
-    body = _body(ReasoningConfig(effort="high"), extra_body={"thinking": {"type": "enabled"}})
+_OFF = {"effort": "none"}
 
-    assert body["thinking"] == {"type": "enabled"}
-    assert "reasoning" not in body
+
+@pytest.mark.parametrize(
+    "setting, sent, warned",
+    [
+        ({"reasoning_effort": "high"}, {"reasoning": {"effort": "high"}}, None),
+        ({"reasoning_effort": "off"}, {"reasoning": _OFF}, None),
+        ({"thinking": {"type": "disabled"}}, {"reasoning": _OFF}, None),
+        ({"thinking": {"type": "enabled", "budget_tokens": 2048}}, {}, "thinking.budget_tokens"),
+        ({"enable_thinking": False}, {"reasoning": _OFF}, None),
+        ({"enable_thinking": True}, {}, None),
+        (
+            {"chat_template_kwargs": {"enable_thinking": False, "k": 1}},
+            {"reasoning": _OFF, "chat_template_kwargs": {"k": 1}},
+            None,
+        ),
+        ({"enable_thinking": 0}, {}, "enable_thinking"),
+        ({"thinking_budget": 1024}, {}, "thinking_budget"),
+        ({"thinking_strategy": "auto"}, {}, "thinking_strategy"),
+        ({"n": 2}, {}, "n"),
+        ({"max_completion_tokens": 64}, {"max_output_tokens": 64}, None),
+        *[({field: "x"}, {}, None) for field in (*AFFINITY_FIELDS, "route_hint")],
+    ],
+)
+@pytest.mark.parametrize("where", ["call keyword", "call extra_body", "config", "config extra_body"])
+def test_chat_only_setting_is_translated_wherever_it_is_set(setting, sent, warned, where):
+    """A Chat-only setting becomes its Responses form, or is left out, wherever the caller puts it.
+
+    ``route_hint`` is this client's configured KV-cache affinity field. A warning is logged once per client.
+    """
+    config = {"config": setting, "config extra_body": {"extra_body": setting}}.get(where, {})
+    client = ResponsesModelClient(
+        ModelRequestConfig(model="gpt-5.6-luna", **config),
+        _client_config(extensions={"kv_cache": {"affinity_field": "route_hint"}}),
+    )
+    call = {"call keyword": setting, "call extra_body": {"extra_body": setting}}.get(where, {})
+    logger = MagicMock()
+
+    with patch.object(client, "_logger", return_value=logger):
+        bodies = [_build(client, **call), _build(client, **call)]
+
+    for body in bodies:
+        assert {key: body[key] for key in sent} == sent
+        assert ("reasoning" in body) == ("reasoning" in sent)
+        assert not (setting.keys() - sent.keys()) & body.keys()
+    not_sent = [logged.args[1] for logged in logger.warning.call_args_list if len(logged.args) > 1]
+    assert not_sent == ([warned] if warned else [])
+
+
+_RAW_REASONING = {"effort": "high", "summary": "auto"}
+
+
+@pytest.mark.parametrize(
+    "configured, call, sent, overridden",
+    [
+        (None, {"reasoning": _RAW_REASONING, "thinking": {"type": "disabled"}}, _RAW_REASONING, False),
+        (ReasoningConfig(effort="high"), {"thinking": {"type": "disabled"}}, _OFF, True),
+        (ReasoningConfig(effort="high"), {"thinking": {"type": "enabled"}}, None, True),
+        (_RAW_REASONING, {"thinking": {"type": "disabled"}}, _OFF, True),
+    ],
+    ids=[
+        "raw_dict_beats_switch",
+        "switch_beats_reasoning_config",
+        "enabled_switch_means_provider_default",
+        "call_switch_beats_configured_raw_dict",
+    ],
+)
+def test_reasoning_precedence_between_raw_dict_switch_and_config(configured, call, sent, overridden):
+    """A raw ``reasoning`` dict on the call beats the call's old switches. A switch on the call beats the
+    model config's reasoning setting, a raw dict included, with today's warning; the dict's ``summary`` is not kept.
+    """
+    logger = MagicMock()
+
+    with patch("openjiuwen.core.foundation.llm.reasoning.logger", logger):
+        body = _body(configured, **call)
+
+    assert body.get("reasoning") == sent
+    assert "thinking" not in body
+    logged = [warning.args for warning in logger.warning.call_args_list]
+    assert logged == ([("Reasoning config resolution: %s", REASONING_CONFIG_IGNORED)] if overridden else [])
+
+
+def test_chatgpt_login_default_yields_to_an_off_switch():
+    """The ChatGPT-login default (medium effort) applies only when nothing asks for a reasoning setting."""
+    client = ResponsesModelClient(ModelRequestConfig(model="gpt-5.6-luna"), _client_config())
+    client._request_defaults = lambda: _ACCOUNT_REQUEST_DEFAULTS
+
+    assert _build(client, reasoning_effort="none")["reasoning"] == _OFF
+    assert _build(client)["reasoning"] == {"effort": "medium", "summary": "auto"}
+
+
+@pytest.mark.parametrize(
+    "configured, call, sent",
+    [
+        ({"enable_thinking": False}, {"reasoning_effort": "high"}, {"effort": "high"}),
+        ({"thinking": {"type": "disabled"}}, {"enable_thinking": True}, None),
+        ({"enable_thinking": False}, {"enable_thinking": 1}, _OFF),
+    ],
+    ids=["call_effort_beats_config_off", "call_on_beats_config_off", "unread_call_value_leaves_config_off"],
+)
+@pytest.mark.parametrize("call_place", ["keyword", "extra_body"])
+def test_call_switches_replace_the_config_switches(configured, call, sent, call_place):
+    """The call's thinking switches replace the model config's as a group; a value not understood takes no part."""
+    client = ResponsesModelClient(ModelRequestConfig(model="gpt-5.6-luna", **configured), _client_config())
+
+    body = _build(client, **(call if call_place == "keyword" else {"extra_body": call}))
+
+    assert body.get("reasoning") == sent
+    assert not (configured.keys() | call.keys()) & body.keys()
+
+
+@pytest.mark.parametrize("login", [False, True], ids=["api_key", "chatgpt_login"])
+def test_max_completion_tokens_warning_only_when_an_output_limit_is_sent(login):
+    """``max_tokens`` beats ``max_completion_tokens``; the warning says so only when the client sends a limit."""
+    client = ResponsesModelClient(
+        ModelRequestConfig(model="gpt-5.6-luna", max_tokens=100, max_completion_tokens=50), _client_config()
+    )
+    if login:
+        client._request_defaults = lambda: _ACCOUNT_REQUEST_DEFAULTS
+    logger = MagicMock()
+
+    with patch.object(client, "_logger", return_value=logger):
+        body = _build(client)
+
+    assert body.get("max_output_tokens") == (None if login else 100)
+    assert "max_completion_tokens" not in body
+    warned = [logged.args[1:] for logged in logger.warning.call_args_list]
+    assert warned == ([] if login else [(50, 100)])
+
+
+@pytest.mark.parametrize(
+    "api_base, model, sent",
+    [
+        ("https://api.deepseek.com/v1", "deepseek-v4-flash", _OFF),
+        (_DASHSCOPE_BASE, "qwen3.8-flash", _OFF),
+        (_OPENAI_BASE, "gpt-5.5", _OFF),
+        (_OPENAI_BASE, "gpt-5-mini", None),
+        (_OPENAI_BASE, "gpt-6-astra", None),
+        ("https://open.bigmodel.cn/api/paas/v4", "glm-5.3", None),
+        (_DASHSCOPE_BASE, "glm-5.3", None),
+        (_OPENROUTER_BASE, "z-ai/glm-5.3", None),
+        ("https://api.moonshot.cn/v1", "kimi-k3", None),
+        (_OPENROUTER_BASE, "moonshotai/kimi-k3", _OFF),
+        ("https://api.minimax.io/v1", "minimax-m3.1-flash", None),
+        (_OPENROUTER_BASE, "minimax/minimax-m3.1-flash", None),
+    ],
+)
+@pytest.mark.parametrize(
+    "off",
+    [ReasoningConfig(mode="disabled"), ReasoningConfig(mode="disabled", effort="high"), ReasoningConfig(effort="off")],
+    ids=["disabled", "disabled_with_effort", "effort_off"],
+)
+def test_thinking_off_sends_effort_none_unless_the_model_never_stops(api_base, model, sent, off):
+    """Thinking off is ``effort: "none"``; a model the capability table lists without "off" gets no reasoning."""
+    body = _body(off, model=model, api_base=api_base)
+
+    assert body.get("reasoning") == sent
 
 
 def test_other_request_extras_are_still_forwarded():
@@ -231,4 +395,4 @@ async def test_stream_sends_translated_reasoning():
 
     assert "".join(chunk.content or "" for chunk in chunks) == "ok"
     assert len(sent_bodies) == 1
-    assert "reasoning" not in sent_bodies[0]
+    assert sent_bodies[0]["reasoning"] == {"effort": "none"}

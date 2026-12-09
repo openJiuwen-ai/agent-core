@@ -116,6 +116,32 @@ def test_tool_without_strict_sends_no_strict(tool):
     assert "strict" not in body["tools"][0]
 
 
+_FLAT_TOOL = {"type": "function", "name": "get_weather", "description": "Weather lookup", "parameters": _PARAMETERS}
+
+
+@pytest.mark.parametrize(
+    "tool, sent",
+    [
+        ({"type": "web_search"}, None),
+        ({"type": "mcp", "server_label": "docs", "server_url": "https://mcp.example.test/sse"}, None),
+        ({"type": "namespace", "name": "crm", "description": "CRM tools", "tools": [_FLAT_TOOL]}, None),
+        ({"type": "custom", "name": "apply_patch", "description": "Edit files", "format": {"type": "text"}}, None),
+        ({"type": "tool_search"}, None),
+        ({**_FLAT_TOOL, "defer_loading": True}, None),
+        (_chat_tool(defer_loading=True), {**_FLAT_TOOL, "defer_loading": True}),
+    ],
+    ids=["web_search", "mcp", "namespace", "custom", "tool_search", "function_extra_key", "chat_function_extra_key"],
+)
+def test_built_in_tools_and_extra_tool_keys_pass_through(tool, sent):
+    """Tools other than plain functions go out as given, and function tools keep keys such as ``defer_loading``.
+
+    A Chat-shaped function is still flattened; ``sent`` is None where the tool goes out unchanged.
+    """
+    body = _body(tools=[tool])
+
+    assert body["tools"] == [sent or tool]
+
+
 def _client_config() -> ModelClientConfig:
     return ModelClientConfig(
         client_provider="OpenAI",

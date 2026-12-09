@@ -1202,27 +1202,26 @@ def _tool_definition(tool: Union[ToolInfo, dict]) -> dict[str, Any]:
     if isinstance(tool, dict):
         function = _dict_or_empty(tool.get("function"))
         if function:
-            return _with_strict(
-                {
-                    "type": "function",
-                    "name": str(function.get("name") or ""),
-                    "description": str(function.get("description") or ""),
-                    "parameters": _schema_dict(function.get("parameters") or {}),
-                },
-                function.get("strict"),
-            )
+            return _function_tool(function, other_keys={**tool, **function})
         if tool.get("type") == "function" and tool.get("name"):
-            return _with_strict(
-                {
-                    "type": "function",
-                    "name": str(tool.get("name") or ""),
-                    "description": str(tool.get("description") or ""),
-                    "parameters": _schema_dict(tool.get("parameters") or {}),
-                },
-                tool.get("strict"),
-            )
+            return _function_tool(tool, other_keys=tool)
+        if tool.get("type") and tool.get("type") != "function":
+            # Built-in and other tool types (web_search, mcp, namespace, ...) go out as given.
+            return dict(tool)
 
     raise OpenAIAccountResponsesError(f"Unsupported tool schema: {tool!r}")
+
+
+def _function_tool(function: dict[str, Any], *, other_keys: dict[str, Any]) -> dict[str, Any]:
+    """A flat Responses function tool, keeping the extra keys of ``other_keys`` (``defer_loading``, ...)."""
+    definition = {key: value for key, value in other_keys.items() if key not in {"type", "function", "strict"}}
+    definition.update(
+        type="function",
+        name=str(function.get("name") or ""),
+        description=str(function.get("description") or ""),
+        parameters=_schema_dict(function.get("parameters") or {}),
+    )
+    return _with_strict(definition, function.get("strict"))
 
 
 def _with_strict(definition: dict[str, Any], strict: Any) -> dict[str, Any]:

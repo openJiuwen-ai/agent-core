@@ -28,7 +28,11 @@ class ReasoningCapability:
 
 @dataclass(frozen=True)
 class ReasoningProfile:
-    """One provider-scoped model family and its protocol wire encoders."""
+    """One provider-scoped model family and its protocol wire encoders.
+
+    ``capability`` lists what Chat Completions mode can send. ``anthropic_capability``
+    and ``responses_capability``, when set, replace it for those modes.
+    """
 
     provider: str
     model_patterns: tuple[str, ...]
@@ -36,6 +40,7 @@ class ReasoningProfile:
     openai_wire: str
     anthropic_wire: str
     anthropic_capability: ReasoningCapability | None = None
+    responses_capability: ReasoningCapability | None = None
 
 
 TOGGLE = ReasoningCapability(options=("off", "on"), recommended="on")
@@ -61,6 +66,8 @@ GLM_52 = ReasoningCapability(
     options=("off", "high", "max"),
     recommended="max",
 )
+# GLM-5.3, GLM-5.4 and their flash variants always think: thinking cannot be
+# turned off, only its effort chosen.
 GLM_53_FLASH = ReasoningCapability(
     options=("low", "high", "max"),
     recommended="max",
@@ -69,9 +76,24 @@ QWEN_38 = ReasoningCapability(
     options=("off", "low", "medium", "xhigh"),
     recommended="xhigh",
 )
+# OpenRouter marks qwen3.8-max reasoning as mandatory and refuses effort "none".
+OPENROUTER_QWEN_38_MAX = ReasoningCapability(
+    options=("minimal", "low", "medium", "high", "xhigh"),
+    recommended="xhigh",
+)
 KIMI_K3 = ReasoningCapability(
     options=("low", "high", "max"),
     recommended="high",
+)
+# Through OpenRouter, Kimi K3 accepts effort "none" and then does not think.
+OPENROUTER_KIMI_K3 = ReasoningCapability(
+    options=("off", "low", "high", "max"),
+    recommended="high",
+)
+# MiniMax M3.1-Flash always thinks and refuses effort "none".
+MINIMAX_M31_FLASH = ReasoningCapability(
+    options=("low", "medium", "high", "xhigh", "max"),
+    recommended="max",
 )
 VOLCENGINE_SEED_20 = ReasoningCapability(
     options=("off", "low", "medium", "high"),
@@ -93,6 +115,19 @@ OPENAI_GPT_5 = ReasoningCapability(
     options=("minimal", "low", "medium", "high"),
     recommended="medium",
 )
+# GPT-6 Astra, GPT-6.1 Sol and GPT-6.2 Astra and Sol refuse effort "none".
+OPENAI_GPT_6_NEVER_OFF = ReasoningCapability(
+    options=("low", "medium", "high", "xhigh", "max"),
+    recommended="medium",
+)
+# What Chat Completions and Anthropic mode send for a model without a row; rows that
+# change only Responses mode keep them for those modes.
+STANDARD_OPENAI_CAPABILITY = ReasoningCapability(
+    options=("off", "low", "medium", "high"),
+)
+STANDARD_ANTHROPIC_CAPABILITY = ReasoningCapability(
+    options=("off", "low", "medium", "high", "max"),
+)
 
 
 # Ordered from exact/specific families to broad families. This is intentionally
@@ -101,6 +136,14 @@ OPENAI_GPT_5 = ReasoningCapability(
 REASONING_PROFILES: tuple[ReasoningProfile, ...] = (
     # First-party protocol models with narrower behavior than the generic
     # protocol defaults.
+    ReasoningProfile(
+        "openai",
+        ("gpt-6-astra*", "gpt-6.1-sol*", "gpt-6.2-astra*", "gpt-6.2-sol*"),
+        OPENAI_GPT_6_NEVER_OFF,
+        "standard_openai",
+        "standard_anthropic",
+        anthropic_capability=STANDARD_ANTHROPIC_CAPABILITY,
+    ),
     ReasoningProfile("openai", ("gpt-5.6*",), OPENAI_GPT_56, "standard_openai", "standard_anthropic"),
     ReasoningProfile("openai", ("gpt-5.5*",), OPENAI_GPT_55, "standard_openai", "standard_anthropic"),
     ReasoningProfile(
@@ -121,12 +164,33 @@ REASONING_PROFILES: tuple[ReasoningProfile, ...] = (
 
     # OpenRouter exposes one normalized reasoning object for both API shapes.
     ReasoningProfile("openrouter", ("openai/gpt-5.6-*",), OPENAI_GPT_56, "openrouter", "openrouter"),
+    # Rows with responses_capability only change Responses mode; Chat and Anthropic
+    # mode keep the capability and wire they had before the row was added.
+    ReasoningProfile(
+        "openrouter",
+        (
+            "openai/gpt-6-astra*",
+            "openai/gpt-6.1-sol*",
+            "openai/gpt-6.2-astra*",
+            "openai/gpt-6.2-sol*",
+            "gpt-6-astra*",
+            "gpt-6.1-sol*",
+            "gpt-6.2-astra*",
+            "gpt-6.2-sol*",
+        ),
+        STANDARD_OPENAI_CAPABILITY,
+        "openrouter",
+        "standard_anthropic",
+        anthropic_capability=STANDARD_ANTHROPIC_CAPABILITY,
+        responses_capability=OPENAI_GPT_6_NEVER_OFF,
+    ),
     ReasoningProfile(
         "openrouter",
         ("qwen/qwen3.8-max*",),
         QWEN_38,
         "openrouter",
         "openrouter",
+        responses_capability=OPENROUTER_QWEN_38_MAX,
     ),
     ReasoningProfile(
         "openrouter",
@@ -142,7 +206,22 @@ REASONING_PROFILES: tuple[ReasoningProfile, ...] = (
         "openrouter",
         "openrouter",
     ),
-    ReasoningProfile("openrouter", ("moonshotai/kimi-k3*",), KIMI_K3, "openrouter", "openrouter"),
+    ReasoningProfile(
+        "openrouter",
+        ("moonshotai/kimi-k3*",),
+        OPENROUTER_KIMI_K3,
+        "openrouter",
+        "openrouter",
+        anthropic_capability=KIMI_K3,
+    ),
+    ReasoningProfile(
+        "openrouter",
+        ("minimax/minimax-m3.1-flash*",),
+        TOGGLE,
+        "openrouter",
+        "openrouter",
+        responses_capability=MINIMAX_M31_FLASH,
+    ),
     ReasoningProfile("openrouter", ("minimax/minimax-m3*",), TOGGLE, "openrouter", "openrouter"),
     ReasoningProfile(
         "openrouter",
@@ -194,6 +273,16 @@ REASONING_PROFILES: tuple[ReasoningProfile, ...] = (
         "glm",
         "dashscope_glm_anthropic",
     ),
+    # GLM-5.3 always thinks here too. Chat and Anthropic mode keep the toggle of
+    # the other GLM-5 models; Responses mode offers its efforts, without "off".
+    ReasoningProfile(
+        "dashscope",
+        ("glm-5.3*",),
+        TOGGLE_WITH_BUDGET,
+        "thinking_toggle",
+        "anthropic_toggle",
+        responses_capability=GLM_53_FLASH,
+    ),
     ReasoningProfile(
         "dashscope",
         ("glm-5*", "glm-4.7*", "kimi-k2.6*", "kimi-k2.5*"),
@@ -211,8 +300,17 @@ REASONING_PROFILES: tuple[ReasoningProfile, ...] = (
     ReasoningProfile("moonshot", ("kimi-k2.7-code*", "kimi-k2-thinking*"), ALWAYS_ON, "always_on", "always_on"),
     ReasoningProfile("moonshot", ("kimi-k2.6*", "kimi-k2.5*"), TOGGLE, "thinking_toggle", "anthropic_toggle"),
 
-    # MiniMax M3 is hybrid; M2/M1 families are native reasoning models without
-    # a documented disable or effort control.
+    # MiniMax M3 is hybrid, but M3.1-Flash always thinks (its Chat and Anthropic
+    # encoders only toggle, so only Responses mode lists its efforts); M2/M1 families
+    # are native reasoning models without a documented disable or effort control.
+    ReasoningProfile(
+        "minimax",
+        ("minimax-m3.1-flash*",),
+        TOGGLE,
+        "minimax_m3",
+        "minimax_m3_anthropic",
+        responses_capability=MINIMAX_M31_FLASH,
+    ),
     ReasoningProfile("minimax", ("minimax-m3*",), TOGGLE, "minimax_m3", "minimax_m3_anthropic"),
     ReasoningProfile(
         "minimax",
@@ -231,6 +329,15 @@ REASONING_PROFILES: tuple[ReasoningProfile, ...] = (
         "glm_53_flash",
         "always_on",
         anthropic_capability=UNSUPPORTED,
+    ),
+    # GLM-5.3 and GLM-5.4 always think like GLM-5.3-Flash; Anthropic mode keeps the GLM-5 toggle.
+    ReasoningProfile(
+        "zhipu",
+        ("glm-5.3*", "glm-5.4*"),
+        GLM_53_FLASH,
+        "glm_53_flash",
+        "anthropic_toggle",
+        anthropic_capability=TOGGLE,
     ),
     ReasoningProfile(
         "zhipu",
@@ -315,6 +422,17 @@ REASONING_PROFILES: tuple[ReasoningProfile, ...] = (
 # upstream vendor. They describe the model family's usual wire format; unknown
 # models still fall through to the conservative protocol defaults below.
 MODEL_REASONING_FALLBACKS: tuple[ReasoningProfile, ...] = (
+    # Rows with responses_capability only change Responses mode; on other hosts Chat
+    # and Anthropic mode keep the capability and wire they had before the row was added.
+    ReasoningProfile(
+        "*",
+        ("gpt-6-astra*", "gpt-6.1-sol*", "gpt-6.2-astra*", "gpt-6.2-sol*"),
+        STANDARD_OPENAI_CAPABILITY,
+        "standard_openai",
+        "standard_anthropic",
+        anthropic_capability=STANDARD_ANTHROPIC_CAPABILITY,
+        responses_capability=OPENAI_GPT_6_NEVER_OFF,
+    ),
     ReasoningProfile("*", ("gpt-5.6*",), OPENAI_GPT_56, "standard_openai", "standard_anthropic"),
     ReasoningProfile("*", ("gpt-5.5*",), OPENAI_GPT_55, "standard_openai", "standard_anthropic"),
     ReasoningProfile(
@@ -348,9 +466,25 @@ MODEL_REASONING_FALLBACKS: tuple[ReasoningProfile, ...] = (
     ReasoningProfile("*", ("kimi-k3*",), KIMI_K3, "kimi_k3", "kimi_k3"),
     ReasoningProfile("*", ("kimi-k2.7-code*", "kimi-k2-thinking*"), ALWAYS_ON, "always_on", "always_on"),
     ReasoningProfile("*", ("kimi-k2.6*", "kimi-k2.5*"), TOGGLE, "thinking_toggle", "anthropic_toggle"),
+    ReasoningProfile(
+        "*",
+        ("minimax-m3.1-flash*",),
+        TOGGLE,
+        "minimax_m3",
+        "minimax_m3_anthropic",
+        responses_capability=MINIMAX_M31_FLASH,
+    ),
     ReasoningProfile("*", ("minimax-m3*",), TOGGLE, "minimax_m3", "minimax_m3_anthropic"),
     ReasoningProfile("*", ("minimax-m2*", "minimax-m1*"), ALWAYS_ON, "minimax_m2", "always_on"),
     ReasoningProfile("*", ("glm-5.2*",), GLM_52, "glm", "glm_anthropic"),
+    ReasoningProfile(
+        "*",
+        ("glm-5.3*", "glm-5.4*"),
+        TOGGLE,
+        "thinking_toggle",
+        "anthropic_toggle",
+        responses_capability=GLM_53_FLASH,
+    ),
     ReasoningProfile("*", ("glm-5*", "glm-4.7*"), TOGGLE, "thinking_toggle", "anthropic_toggle"),
     ReasoningProfile("*", ("codegeex-4*",), UNSUPPORTED, "unsupported", "unsupported"),
     ReasoningProfile("*", ("openpangu-2.0-*",), TOGGLE, "thinking_toggle", "anthropic_toggle"),
@@ -365,14 +499,6 @@ MODEL_REASONING_FALLBACKS: tuple[ReasoningProfile, ...] = (
     ReasoningProfile("*", ("doubao-1.5-pro*", "qianfan-ocr-*"), UNSUPPORTED, "unsupported", "unsupported"),
     ReasoningProfile("*", ("ernie-5.*", "emie-5.*"), TOGGLE, "qianfan_toggle", "anthropic_toggle"),
     ReasoningProfile("*", ("mimo-v2.5*", "mino-v2.5*"), TOGGLE, "thinking_toggle", "anthropic_toggle"),
-)
-
-
-STANDARD_OPENAI_CAPABILITY = ReasoningCapability(
-    options=("off", "low", "medium", "high"),
-)
-STANDARD_ANTHROPIC_CAPABILITY = ReasoningCapability(
-    options=("off", "low", "medium", "high", "max"),
 )
 
 
@@ -402,8 +528,11 @@ def standard_reasoning_capability(protocol: str) -> ReasoningCapability:
 
 
 def profile_reasoning_capability(profile: ReasoningProfile, protocol: str) -> ReasoningCapability:
-    if str(protocol).strip().lower() == "anthropic_messages" and profile.anthropic_capability is not None:
+    protocol_key = str(protocol).strip().lower()
+    if protocol_key == "anthropic_messages" and profile.anthropic_capability is not None:
         return profile.anthropic_capability
+    if protocol_key == "responses" and profile.responses_capability is not None:
+        return profile.responses_capability
     return profile.capability
 
 

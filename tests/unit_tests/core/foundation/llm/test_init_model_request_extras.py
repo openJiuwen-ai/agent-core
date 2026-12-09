@@ -77,8 +77,8 @@ def test_openai_responses_request_body_flattens_config_extra_body() -> None:
     client = ResponsesModelClient(
         ModelRequestConfig(
             model="gpt-test",
-            extra_body={"thinking": {"type": "enabled"}},
-            reasoning_effort="max",
+            extra_body={"top_k": 20},
+            service_tier="flex",
         ),
         ModelClientConfig(
             client_provider="OpenAI",
@@ -96,8 +96,8 @@ def test_openai_responses_request_body_flattens_config_extra_body() -> None:
         max_tokens=None,
         stop=None,
     )
-    assert body["thinking"] == {"type": "enabled"}
-    assert body["reasoning_effort"] == "max"
+    assert body["top_k"] == 20
+    assert body["service_tier"] == "flex"
     assert "extra_body" not in body
 
 

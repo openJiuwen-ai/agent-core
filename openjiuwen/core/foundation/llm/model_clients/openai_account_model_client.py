@@ -32,6 +32,7 @@ from openjiuwen.core.foundation.llm.utils.responses_transport import (
 )
 from openjiuwen.core.foundation.llm.utils.provider_error import format_provider_exception
 from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
+from openjiuwen.core.foundation.llm.utils.responses_settings import TRIED_FIELDS
 from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
 from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ProviderType
 from openjiuwen.core.foundation.llm.schema.generation_response import (
@@ -137,7 +138,11 @@ class OpenAIAccountModelClient(ResponsesModelClient):
                 self._default_store_keys.setdefault(self._client_key[:-1], set()).add(self._client_key)
         self._transport_override = extra.get("openai_account_transport")
         self._request_fallback = RequestParameterFallback(
-            model_client_config.client_provider, "OpenAI Responses", retry_without_stop=True,
+            model_client_config.client_provider,
+            "OpenAI Responses",
+            retry_without_stop=True,
+            retry_without_fields=TRIED_FIELDS,
+            retry_without_disabled_reasoning=True,
         )
         # The transports ResponsesModelClient builds read the fallback under this name.
         self._responses_request_fallback = self._request_fallback

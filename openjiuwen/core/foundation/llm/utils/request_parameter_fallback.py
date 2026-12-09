@@ -37,6 +37,17 @@ _DISABLED_THINKING_VALUE_MARKERS = (
     "off",
     "关闭",
 )
+# What the Responses clients count as a refused "thinking off", which they send as reasoning.effort "none".
+_QUOTED_NONE = re.compile(r"['\"`]none['\"`]")
+_CANNOT_DISABLE_MARKERS = (
+    "cannot be disabled",
+    "can't be disabled",
+    "cannot disable",
+    "can't disable",
+    "不能关闭",
+    "不允许关闭",
+)
+_MAX_DISABLED_THINKING_CACHE_ENTRIES = 128
 _UNSUPPORTED_PARAMETER_CODES = {"unknown_parameter", "unrecognized_parameter", "unsupported_parameter"}
 _UNSUPPORTED_PARAMETER_MARKERS = (
     "unknown parameter",
@@ -57,6 +68,7 @@ _MAX_STOP_CACHE_ENTRIES = 128
 _TOP_P_FIELD = re.compile(r"(?<![a-z0-9_])top_p(?![a-z0-9_])")
 _MAX_TOP_P_CACHE_ENTRIES = 128
 _MAX_TEMPERATURE_CACHE_ENTRIES = 128
+_MAX_FIELD_CACHE_ENTRIES = 128
 _TEMPERATURE_FIELD = re.compile(r"\btemperature\b")
 _UNSUPPORTED_TEMPERATURE = re.compile(
     r"\b(?:unsupported|unknown|unrecognized) (?:parameter|field)[:\s]+['\"`]?temperature\b"
@@ -81,7 +93,11 @@ class RequestParameterFallback:
     (OpenAI) reject the field while others (e.g. Qwen and DeepSeek via OpenRouter)
     honour it, so it is sent as configured and dropped only after a refusal.
     ``retry_without_temperature`` and ``retry_without_top_p`` do the same for a
-    refused ``temperature`` or ``top_p``.
+    refused ``temperature`` or ``top_p``, and ``retry_without_fields`` for each
+    field it names. ``retry_without_disabled_reasoning`` runs the disabled-thinking
+    recovery on every request, not only inside the scope, for the Responses clients:
+    it counts only a refusal of ``reasoning.effort: "none"``. Each refusal is
+    remembered only once a retry without the field works.
     """
 
     def __init__(
@@ -92,31 +108,41 @@ class RequestParameterFallback:
         retry_without_stop: bool = False,
         retry_without_temperature: bool = False,
         retry_without_top_p: bool = False,
+        retry_without_fields: Iterable[str] = (),
+        retry_without_disabled_reasoning: bool = False,
     ) -> None:
         self._provider = provider
         self._api_label = api_label
         self._retry_without_stop = retry_without_stop
         self._retry_without_temperature = retry_without_temperature
         self._retry_without_top_p = retry_without_top_p
-        self._models_rejecting_disabled_thinking: set[str] = set()
+        self._retry_fields = {name: self._field_pattern(name) for name in retry_without_fields}
+        self._retry_without_disabled_reasoning = retry_without_disabled_reasoning
+        self._models_rejecting_disabled_thinking: OrderedDict[str, None] = OrderedDict()
         self._models_rejecting_stop: OrderedDict[str, None] = OrderedDict()
         self._rejected_temperatures: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._rejected_top_p: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._rejected_fields: OrderedDict[tuple[str, str], None] = OrderedDict()
 
     def apply_cached(self, params: dict[str, Any]) -> dict[str, Any]:
         if self._retry_without_stop and "stop" in params and self._model_key(params) in self._models_rejecting_stop:
             params = self._without_stop(params)
+        model_key = self._model_key(params)
+        for name in self._retry_fields:
+            if (model_key, name) in self._rejected_fields and self._has_field(params, name):
+                params = self._without_field(params, name)
+        scoped = is_disabled_thinking_fallback_allowed()
+        if scoped or self._retry_without_disabled_reasoning:
+            if model_key in self._models_rejecting_disabled_thinking and self._has_disabled_thinking_params(params):
+                params = self._without_disabled_thinking_params(params)
+        # A refused top_p or temperature is keyed on the reasoning settings of the request that worked,
+        # so it is looked up after the remembered "thinking off" refusal has been applied.
         if (
             self._retry_without_top_p
             and self._has_field(params, "top_p")
             and self._sampling_cache_key(params, "top_p") in self._rejected_top_p
         ):
             params = self._without_field(params, "top_p")
-        scoped = is_disabled_thinking_fallback_allowed()
-        if scoped:
-            model_key = self._model_key(params)
-            if model_key in self._models_rejecting_disabled_thinking and self._has_disabled_thinking_params(params):
-                params = self._without_disabled_thinking_params(params)
         retry_temperature = scoped or self._retry_without_temperature
         if retry_temperature and self._sampling_cache_key(params, "temperature") in self._rejected_temperatures:
             params = self._without_field(params, "temperature")
@@ -131,14 +157,23 @@ class RequestParameterFallback:
     ) -> Any:
         scoped = is_disabled_thinking_fallback_allowed()
         retry_temperature = scoped or self._retry_without_temperature
-        if not retry_temperature and not self._retry_without_stop and not self._retry_without_top_p:
+        retry_disabled_thinking = scoped or self._retry_without_disabled_reasoning
+        if (
+            not retry_temperature
+            and not retry_disabled_thinking
+            and not self._retry_without_stop
+            and not self._retry_without_top_p
+            and not self._retry_fields
+        ):
             return await create(**params)
 
         request_params = self.apply_cached(params)
         model_key = self._model_key(request_params)
-        rejected_temperature = None
-        rejected_top_p = None
+        # A refused temperature or top_p, with the value sent; remembered once the retry works.
+        rejected_sampling: dict[str, Any] = {}
         rejected_stop = False
+        rejected_fields: list[str] = []
+        rejected_disabled_thinking = False
         # Each recovery removes the fields it matches, so it can run only once.
         while True:
             try:
@@ -151,21 +186,28 @@ class RequestParameterFallback:
                 elif retry_temperature and self._rejects_temperature(exc):
                     if self._exception_status_code(exc) != 400 or not self._has_field(request_params, "temperature"):
                         raise exc
-                    rejected_temperature = self._sampling_cache_key(request_params, "temperature")
+                    rejected_sampling["temperature"] = self._sent_value(request_params, "temperature")
                     request_params = self._without_field(request_params, "temperature")
                     rejected_option = "temperature"
                 elif (
                     self._retry_without_top_p and self._has_field(request_params, "top_p") and self._rejects_top_p(exc)
                 ):
-                    rejected_top_p = self._sampling_cache_key(request_params, "top_p")
+                    rejected_sampling["top_p"] = self._sent_value(request_params, "top_p")
                     request_params = self._without_field(request_params, "top_p")
                     rejected_option = "top_p"
-                elif not scoped:
+                elif (rejected_field := self._refused_retry_field(request_params, exc)) is not None:
+                    rejected_fields.append(rejected_field)
+                    request_params = self._without_field(request_params, rejected_field)
+                    rejected_option = rejected_field
+                elif not retry_disabled_thinking:
                     raise exc
-                elif self._has_disabled_thinking_params(request_params) and self._is_disabled_thinking_rejection(exc):
+                elif self._has_disabled_thinking_params(request_params) and (
+                    self._refuses_effort_none(exc)
+                    if self._retry_without_disabled_reasoning
+                    else self._is_disabled_thinking_rejection(exc)
+                ):
                     request_params = self._without_disabled_thinking_params(request_params)
-                    if model_key:
-                        self._models_rejecting_disabled_thinking.add(model_key)
+                    rejected_disabled_thinking = True
                     rejected_option = "disabled thinking"
                 else:
                     raise exc
@@ -181,15 +223,53 @@ class RequestParameterFallback:
                     self._models_rejecting_stop[model_key] = None
                     if len(self._models_rejecting_stop) > _MAX_STOP_CACHE_ENTRIES:
                         self._models_rejecting_stop.popitem(last=False)
-                if rejected_temperature is not None:
-                    self._rejected_temperatures[rejected_temperature] = None
-                    if len(self._rejected_temperatures) > _MAX_TEMPERATURE_CACHE_ENTRIES:
-                        self._rejected_temperatures.popitem(last=False)
-                if rejected_top_p is not None:
-                    self._rejected_top_p[rejected_top_p] = None
-                    if len(self._rejected_top_p) > _MAX_TOP_P_CACHE_ENTRIES:
-                        self._rejected_top_p.popitem(last=False)
+                # Keyed on the request that worked, with the refused value put back (see apply_cached).
+                for name, value in rejected_sampling.items():
+                    key = self._sampling_cache_key({**request_params, name: value}, name)
+                    if key is None:
+                        continue
+                    if name == "temperature":
+                        self._remember(self._rejected_temperatures, key, _MAX_TEMPERATURE_CACHE_ENTRIES)
+                    else:
+                        self._remember(self._rejected_top_p, key, _MAX_TOP_P_CACHE_ENTRIES)
+                if model_key:
+                    for name in rejected_fields:
+                        self._remember(self._rejected_fields, (model_key, name), _MAX_FIELD_CACHE_ENTRIES)
+                    if rejected_disabled_thinking:
+                        self._remember(
+                            self._models_rejecting_disabled_thinking, model_key, _MAX_DISABLED_THINKING_CACHE_ENTRIES
+                        )
                 return result
+
+    @staticmethod
+    def _remember(cache: OrderedDict, key: Any, max_entries: int) -> None:
+        cache[key] = None
+        cache.move_to_end(key)
+        if len(cache) > max_entries:
+            cache.popitem(last=False)
+
+    @staticmethod
+    def _field_pattern(name: str) -> re.Pattern:
+        """Match ``name`` as a whole word in error text."""
+        return re.compile(rf"(?<![a-z0-9_]){re.escape(name.lower())}(?![a-z0-9_])")
+
+    def _refused_retry_field(self, params: Mapping[str, Any], exc: BaseException) -> Optional[str]:
+        """Return the sent field in ``retry_without_fields`` that ``exc`` refuses, if any.
+
+        The error text is searched without the model name, which can contain a field name: a model
+        called ``doubao-seed-…`` that refuses ``presence_penalty`` has not refused ``seed``. When the
+        text names more than one sent field, a field named after "parameter" or in quotes wins.
+        """
+        sent = [name for name in self._retry_fields if self._has_field(params, name)]
+        if not sent:
+            return None
+        text = self._exception_text(exc).lower()
+        model = (self._model_key(params) or "").lower()
+        for name in (model, model.rsplit("/", 1)[-1]):
+            if name:
+                text = text.replace(name, " ")
+        refused = [name for name in sent if self._rejects_field(exc, name, self._retry_fields[name], text=text)]
+        return max(refused, key=lambda name: _naming_strength(text, name), default=None)
 
     @staticmethod
     def _without_stop(params: Mapping[str, Any]) -> dict[str, Any]:
@@ -206,14 +286,17 @@ class RequestParameterFallback:
         return cls._rejects_field(exc, "top_p", _TOP_P_FIELD)
 
     @classmethod
-    def _rejects_field(cls, exc: BaseException, name: str, pattern: re.Pattern) -> bool:
+    def _rejects_field(
+        cls, exc: BaseException, name: str, pattern: re.Pattern, *, text: Optional[str] = None
+    ) -> bool:
         """Return whether ``exc`` says the endpoint does not accept the field ``name`` at all.
 
         A structured error that names the field in ``param`` counts only with an
         unknown/unsupported-parameter ``code`` or refusal wording, because value and
         type errors set ``param`` too. Otherwise the error text must name the field and
         use refusal wording. Value errors such as "Invalid type for 'stop'" and errors
-        about other fields are raised as before.
+        about other fields are raised as before. ``text`` replaces the lower-cased
+        error text the check searches.
         """
         status_code = cls._exception_status_code(exc)
         if status_code is None or not 400 <= status_code < 500 or status_code in _DISABLED_THINKING_NON_RETRY_STATUSES:
@@ -234,13 +317,22 @@ class RequestParameterFallback:
 
         # The whole error is searched, so errors that a gateway wraps (e.g. OpenRouter's
         # error.metadata.raw) are found too.
-        text = cls._exception_text(exc).lower()
+        if text is None:
+            text = cls._exception_text(exc).lower()
         return any(marker in text for marker in _UNSUPPORTED_PARAMETER_MARKERS) and bool(pattern.search(text))
 
     @staticmethod
     def _has_field(params: Mapping[str, Any], name: str) -> bool:
         extra_body = params.get("extra_body")
         return name in params or (isinstance(extra_body, Mapping) and name in extra_body)
+
+    @staticmethod
+    def _sent_value(params: Mapping[str, Any], name: str) -> Any:
+        """Return the value of ``name`` as sent: an ``extra_body`` value wins, as in the outgoing JSON payload."""
+        extra_body = params.get("extra_body")
+        if isinstance(extra_body, Mapping) and name in extra_body:
+            return extra_body[name]
+        return params[name]
 
     @staticmethod
     def _without_field(params: Mapping[str, Any], name: str) -> dict[str, Any]:
@@ -521,3 +613,41 @@ class RequestParameterFallback:
         if re.search(r"\breasoning\.effort\b[^\n]*['\"`]none['\"`]", error_text):
             return True
         return mentions_disable or "parameter" in error_text or "参数" in error_text
+
+    @classmethod
+    def _refuses_effort_none(cls, exc: BaseException) -> bool:
+        """Return whether ``exc`` refuses thinking off as the Responses clients send it: ``reasoning.effort: "none"``.
+
+        It counts when ``param`` is ``reasoning.effort``; when ``param`` is ``reasoning`` or absent and the
+        text has a quoted ``'none'`` and, without ``param``, names the effort (OpenAI's "does not support
+        'none'", or a pydantic "Input should be ..." with ``input_value='none'``); or when the text says
+        reasoning cannot be disabled (OpenRouter's "Reasoning is mandatory ... cannot be disabled").
+        Other errors that mention reasoning, such as a refused ``reasoning.summary``, are not counted.
+        """
+        status_code = cls._exception_status_code(exc)
+        if status_code in _DISABLED_THINKING_NON_RETRY_STATUSES or (status_code is not None and status_code >= 500):
+            return False
+
+        body = cls._exception_attr(exc, "body")
+        error = body.get("error", body) if isinstance(body, Mapping) else None
+        param = str(error.get("param") or "").strip().lower() if isinstance(error, Mapping) else ""
+        if param == "reasoning.effort":
+            return True
+        if param not in ("", "reasoning"):
+            return False
+
+        error_text = cls._exception_text(exc).lower()
+        if _QUOTED_NONE.search(error_text) and (param or "effort" in error_text):
+            return True
+        mentions_reasoning = "reasoning" in error_text or "thinking" in error_text or "思考" in error_text
+        return mentions_reasoning and any(marker in error_text for marker in _CANNOT_DISABLE_MARKERS)
+
+
+def _naming_strength(text: str, name: str) -> int:
+    """How plainly ``text`` names the field ``name``: after "parameter" (2), in quotes (1) or as a bare word (0)."""
+    escaped = re.escape(name)
+    if re.search(rf"\b(?:parameter|field|argument)s?\W{{0,3}}{escaped}(?![a-z0-9_])", text):
+        return 2
+    if re.search(rf"['\"`]{escaped}['\"`]", text):
+        return 1
+    return 0
