@@ -216,3 +216,30 @@ Human/Bridge/external CLI 排除、scheduled 隔离、显式 `final_report` sche
   进程内状态。
 - peer cap 是成功调用后的本地计数，并发调用可能在竞争窗口中多成功一次；本特性有意不引入
   reservation 层来换取严格上限。
+
+## 修订（2026-12-08）：开轮显式化 + 分支互斥自愈
+
+三个现场会话（2026-12-04、12-07×2）暴露原登记判据的结构性缺陷：`after_model_call` 以"看板
+无开放任务"当思辨分支的正信号，任务收口时刻（全板终态 + Leader 发收束广播）恰好满足同一判据，
+登记出幻影轮——全员被 `[系统提醒]` 催"尚未发言"、各烧一轮回 `final_report`，Leader 再被唤醒
+一次做幻影收束综合。归因见同一时期的问题梳理报告（问题 1）。
+
+1. **开轮 opt-in：`debate_invite=true`。** 只有 autonomous leader 在 `send_message` 上带此参
+   数的调用才 `begin_round()`（变体暴露走 `create_team_tools` 构造期，与 `final_report` 同一
+   F_57 机制；scheduled 不暴露）。板面"无开放任务"降级为负向卫兵：干活期间永不登记，但禁
+   止单独构成登记条件。失效方向反转：漏带标记的真思辨只是少了计次与收束协助（会话预算兜底，
+   零骚扰），不再出现"框架误猜导致的主动骚扰"。终点的 `final_report` 与起点的 `debate_invite`
+   构成同一对声明——轮生命周期两端都显式定界。
+2. **分支互斥自愈：`abandon_round()`。** 思辨分支禁止 `create_task`；Leader 侧 rail 在
+   `before_tool_call` 见到活跃轮内的 `create_task` 即放弃整轮（`DebateRunState.abandon_round`）。
+   一个挂点同时覆盖：同响应竞态（`after_model_call` 先于工具执行，登记后本响应内建任务的情
+   形）与任务收尾时 invitee 触发的重新武装（12-04 幻影链条的后半段）。轮一旦被放弃，
+   relay 守卫的 invitee 判定随 `round_id` 清空而自然失活，无需在守卫侧再加判据。
+
+拒绝的方案：按运行周期记账"本轮建过任务"的 latch——跨周期有洞（持久团队第 1 轮建任务、
+第 3 轮收口广播时 latch 已清零，幻影照发）；改成"本团队建过任务"则误杀"先任务后思辨"的合法
+切换。latch 本质仍是从板面状态反推意图，只挪了求值时机，病根未动。
+
+已知遗留（新增）：漏带 `debate_invite` 的真思辨失去计次与单次收束，退化为普通消息流；会话
+预算 rail 仍硬性封顶。若实测发现模型经常忘带，评估"懒计次"兜底（观测到 taskless 的成员间
+互发时仅启用计次、不启用生命周期），不作为本修订的一部分。

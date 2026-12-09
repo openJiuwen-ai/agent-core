@@ -376,7 +376,13 @@ STRINGS: dict[str, str] = {
         "Set true only for the final debate report using the Leader's actual member_name "
         "from the roster as a string recipient; do not treat 'leader' as a role alias "
         "(it is valid only when it is the actual member_name), and do not use an array or "
-        "broadcast; keep false for ordinary messages"
+        "broadcast; keep false for ordinary messages; the final report is exempt from the "
+        "debate send limit and can still be sent after the cap"
+    ),
+    "send_message.debate_invite": (
+        "Set true only when the debate branch starts a discussion: the system registers "
+        "the debate round (invitations, send cap, single wrap-up) from this flag. "
+        "Task notices, progress reports and wrap-up broadcasts keep false"
     ),
     "send_message.error_leader_to_user": (
         "Leader cannot send_message to 'user'. Reply to the user directly in your assistant output instead."

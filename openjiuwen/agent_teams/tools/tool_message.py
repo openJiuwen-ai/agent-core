@@ -375,6 +375,7 @@ class SendMessageTool(_SendMessageBase):
         on_teammate_created: Callable[[str], Awaitable[None]] | None = None,
         *,
         enable_final_report: bool = False,
+        enable_debate_invite: bool = False,
     ):
         super().__init__(
             message_manager,
@@ -394,6 +395,12 @@ class SendMessageTool(_SendMessageBase):
             self.card.input_params["properties"]["final_report"] = {
                 "type": "boolean",
                 "description": t("send_message", "final_report"),
+                "default": False,
+            }
+        if enable_debate_invite:
+            self.card.input_params["properties"]["debate_invite"] = {
+                "type": "boolean",
+                "description": t("send_message", "debate_invite"),
                 "default": False,
             }
 

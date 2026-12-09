@@ -102,7 +102,22 @@ class DebateRoundCapRail(DeepAgentRail):
         self._leader_notice_pending = False
 
     async def after_model_call(self, ctx: AgentCallbackContext) -> None:
-        """Enroll valid Leader invitations emitted by one model response."""
+        """Enroll Leader invitations that explicitly declare a debate round.
+
+        Enrollment is opt-in: only ``send_message`` calls carrying
+        ``debate_invite=true`` — the flag the debate protocol teaches the
+        Leader to set when starting a round — begin one. The symmetric
+        member-side ``final_report`` flag closes the round; together the
+        two declarations bound the round's lifecycle explicitly on both
+        ends. Anything else the Leader sends while the board is taskless —
+        wrap-up broadcasts, corrections, task notices — is business
+        traffic the debate machinery must stay out of; inferring a debate
+        from the board state alone enrolled phantom rounds whose silent
+        "invitees" then got nudge-spammed at wrap-up.
+
+        The no-open-tasks check is retained as a negative guard (not a
+        trigger): progress reports during real work are never debate.
+        """
         if self._role != TeamRole.LEADER or ctx.extra.get(FORCE_SKIP_ALL_KEY):
             return
         if self._debate.round_id:
@@ -127,6 +142,9 @@ class DebateRoundCapRail(DeepAgentRail):
             if not call_id or call_id in skipped or not self._is_send_message(tool_name):
                 continue
             args = self._parse_args(getattr(call, "arguments", None))
+            if args.get("debate_invite") is not True:
+                # The one positive signal: the Leader declares a debate.
+                continue
             targets = self._invitation_targets(
                 args.get("to"),
                 trackable_participants,
@@ -141,6 +159,26 @@ class DebateRoundCapRail(DeepAgentRail):
 
     async def before_tool_call(self, ctx: AgentCallbackContext) -> None:
         """Tag debate messages and transform over-limit sends into notices."""
+        # Only abandon an *active* (not yet finalized) round. A finalized
+        # round keeps ``round_id`` until the next external input so S_09
+        # 18b's latch holds; create_task after wrap-up is the legitimate
+        # debate→task handoff and must not clear ``finalized`` (that would
+        # let a later debate_invite reopen a phantom round).
+        if (
+            self._role == TeamRole.LEADER
+            and self._debate.round_id
+            and not self._debate.finalized
+        ):
+            if not tool_call_skipped(ctx) and self._is_create_task(ctx.inputs.tool_name):
+                # Branch-exclusivity self-heal: the debate branch forbids
+                # create_task, so a round that meets task creation was a misread
+                # (after_model_call runs before tools, so a same-response
+                # create_task slips past the enrollment guard) or a prompt
+                # violation. Abandon the round before it arms anything — an
+                # invitee nudge firing at task wrap-up is exactly this scenario
+                # left unhealed.
+                await self._debate.abandon_round()
+                return
         if tool_call_skipped(ctx) or not self._is_send_message(ctx.inputs.tool_name):
             return
         if self._role == TeamRole.LEADER:
@@ -561,6 +599,10 @@ class DebateRoundCapRail(DeepAgentRail):
     @staticmethod
     def _is_send_message(tool_name: Any) -> bool:
         return isinstance(tool_name, str) and tool_name.rsplit(".", 1)[-1] == "send_message"
+
+    @staticmethod
+    def _is_create_task(tool_name: Any) -> bool:
+        return isinstance(tool_name, str) and tool_name.rsplit(".", 1)[-1] == "create_task"
 
     @staticmethod
     def _eligibility_key(ctx: AgentCallbackContext) -> str:

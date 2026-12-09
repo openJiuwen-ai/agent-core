@@ -182,6 +182,17 @@ def create_team_tools(
     send_message_cls = _SEND_MESSAGE_CLASS[(dispatch_mode, "leader" if role == "leader" else "member")]
     entry_desc_keys = _ENTRY_DESC_KEYS[dispatch_mode]
 
+    # Variant flags are construction-time only (F_57). An autonomous teammate
+    # closes debate rounds with final_report; an autonomous leader opens
+    # them with debate_invite — enrollment in DebateRoundCapRail is opt-in,
+    # the declared counterpart of final_report (see S_09 invariant 18b).
+    send_message_flags: dict[str, bool] = {}
+    if dispatch_mode == "autonomous":
+        if role == "teammate":
+            send_message_flags = {"enable_final_report": True}
+        elif role == "leader":
+            send_message_flags = {"enable_debate_invite": True}
+
     all_tools = {
         # Team management
         "build_team": BuildTeamTool(agent_team, t, desc_key=entry_desc_keys["build_team"]),
@@ -227,11 +238,7 @@ def create_team_tools(
             t,
             team=agent_team,
             on_teammate_created=on_teammate_created,
-            **(
-                {"enable_final_report": True}
-                if dispatch_mode == "autonomous" and role == "teammate"
-                else {}
-            ),
+            **send_message_flags,
         ),
         # Swarmflow orchestration. The name is in SHARED_TOOLS; the tool is
         # wired only when the caller supplied a worker-model resolver (the
