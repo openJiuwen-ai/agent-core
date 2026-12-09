@@ -1,5 +1,5 @@
 # -*- coding: UTF-8 -*-
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 
 import re
 from typing import Any, Iterator, Optional, Union, Dict, List
@@ -64,6 +64,15 @@ class MarkdownContent:
 
 
 class MarkdownOutputParser(BaseOutputParser):
+    """Extract Markdown elements, hiding fenced content even before a fence closes.
+
+    An unfinished fence is excluded from prose in partial streaming results.
+    A code block is emitted once its closing fence is received.
+    """
+
+    _QUOTE_PREFIX = re.compile(r" {0,3}>[ \t]?")
+    _FENCE_LINE = re.compile(r" {0,3}(`{3,}|~{3,})([^\r\n]*)")
+    _MARKDOWN_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+$")
 
     async def parse(self, llm_output: Union[str, AssistantMessage]) -> Optional[MarkdownContent]:
 
@@ -207,17 +216,56 @@ class MarkdownOutputParser(BaseOutputParser):
     def _extract_all_elements(self, text: str, markdown_content: MarkdownContent):
         elements = []
         prose_start = 0
-        for match in re.finditer(r'```(\w*)\n(.*?)\n```', text, re.DOTALL):
-            self._extract_prose_elements(text, prose_start, match.start(), elements)
-            elements.append(MarkdownElement(
-                type=MarkdownElementType.CODE_BLOCK,
-                content={"language": match.group(1) or "text", "code": match.group(2)},
-                start_pos=match.start(),
-                end_pos=match.end(),
-                raw=match.group(0)
-            ))
-            prose_start = match.end()
-        self._extract_prose_elements(text, prose_start, len(text), elements)
+        fence = ""
+        quote_depth = 0
+        block_start = 0
+        language = "text"
+        code_lines: list[str] = []
+        for line_match in self._MARKDOWN_LINE.finditer(text):
+            line = line_match[0]
+            line_start, line_end = line_match.span()
+            quote_ends = [0]
+            prefix = self._QUOTE_PREFIX.match(line)
+            while prefix:
+                quote_ends.append(prefix.end())
+                prefix = self._QUOTE_PREFIX.match(line, prefix.end())
+            depth = len(quote_ends) - 1
+            if fence and depth < quote_depth:
+                # A fence cannot consume content outside its surrounding quote.
+                fence = ""
+                prose_start = line_start
+
+            line_content = line.rstrip("\r\n")
+            match = self._FENCE_LINE.fullmatch(line_content, quote_ends[-1])
+            if fence:
+                if (
+                    match and depth == quote_depth and match[1][0] == fence[0]
+                    and len(match[1]) >= len(fence) and not match[2].strip(" \t")
+                ):
+                    block_end = line_start + len(line_content)
+                    code = re.sub(r"(?:\r\n|\n|\r)$", "", "".join(code_lines))
+                    elements.append(MarkdownElement(
+                        type=MarkdownElementType.CODE_BLOCK,
+                        content={"language": language, "code": code},
+                        start_pos=block_start,
+                        end_pos=block_end,
+                        raw=text[block_start:block_end],
+                    ))
+                    prose_start = line_end
+                    fence = ""
+                else:
+                    code_lines.append(line[quote_ends[quote_depth]:])
+            elif match and (match[1][0] == "~" or "`" not in match[2]):
+                self._extract_prose_elements(text, prose_start, line_start, elements)
+                block_start = line_start
+                quote_depth = depth
+                fence = match[1]
+                info = match[2].split()
+                language = info[0] if info else "text"
+                code_lines = []
+
+        if not fence:
+            self._extract_prose_elements(text, prose_start, len(text), elements)
 
         elements.sort(key=lambda x: x.start_pos)
         markdown_content.elements = elements
