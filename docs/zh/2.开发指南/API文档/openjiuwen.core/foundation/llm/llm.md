@@ -115,7 +115,7 @@ class openjiuwen.core.foundation.llm.model.Model(model_client_config: ModelClien
 你好！我是一个AI助手，可以帮助你解答问题和完成各种任务。
 ```
 
-### async stream(messages: Union[str, List[BaseMessage], List[dict]], *, tools: Union[List[ToolInfo], List[dict], None] = None, temperature: Optional[float] = None, top_p: Optional[float] = None, max_tokens: Optional[int] = None, stop: Union[Optional[str], None] = None, model: str = None, output_parser: Optional[BaseOutputParser] = None, timeout: float = None, **kwargs) -> AsyncIterator[AssistantMessageChunk]
+### async stream(messages: Union[str, List[BaseMessage], List[dict]], *, tools: Union[List[ToolInfo], List[dict], None] = None, temperature: Optional[float] = None, top_p: Optional[float] = None, max_tokens: Optional[int] = None, stop: Union[Optional[str], None] = None, model: str = None, output_parser: Optional[BaseOutputParser] = None, timeout: float = None, stream_events: bool = False, **kwargs) -> AsyncIterator[AssistantMessageChunk]
 
 异步流式调用 LLM，逐块返回助手消息。
 
@@ -130,6 +130,7 @@ class openjiuwen.core.foundation.llm.model.Model(model_client_config: ModelClien
 * **model**(str，可选)：模型名，优先于 model_config 中的 model_name。默认值：`None`。
 * **output_parser**(BaseOutputParser，可选)：输出解析器，用于解析模型返回的内容。默认值：`None`。
 * **timeout**(float，可选)：请求超时，单位：秒。默认值：`None`。
+* **stream_events**(bool，可选)：为 `True` 时，块还会携带类型化更新（`ModelStreamEvent`），并会出现只含更新的块（`carries_only_stream_events()`）：统计输出或为其计时时须跳过这类块。仅 OpenAI Responses API 模式支持；对其他客户端，`Model.stream` 会丢弃该参数，并为每个模型记录一条警告。默认值：`False`。
 * **kwargs**：可变参数，透传给 ModelClient。
 
 **返回**：
@@ -279,6 +280,8 @@ class openjiuwen.core.foundation.llm.model_clients.responses_model_client.Respon
 `api_mode="responses"` 的 `OpenAIModelClient` 已弃用：它将调用交给本类，且不应用自身的重写；Responses 模式的重写请放在 `ResponsesModelClient` 的子类中。
 
 流在结束事件之前中断（被截断、连接断开或事件损坏）时，调用以 `MODEL_CALL_FAILED` 错误失败，其原因为 `ResponsesStreamInterruptedError`。
+
+使用 `Model.stream(..., stream_events=True)` 时，块还会携带类型化更新，见 `ModelStreamEvent`。
 
 每次回复都会在 `metadata["responses_items"]` 中保存模型返回的输出项（`invoke` 返回的消息上，以及 `stream` 的结束块上）。Chat Completions 请求与模型日志不包含该值。
 
@@ -430,6 +433,38 @@ class openjiuwen.core.foundation.llm.model_clients.openai_account_model_client.O
 ## class openjiuwen.core.foundation.llm.schema.message_chunk.AssistantMessageChunk
 
 助手消息的流式块，继承自 `AssistantMessage` 和 `BaseMessageChunk`。支持与另一 `AssistantMessageChunk` 合并（content、tool_calls 按 id 合并片段，usage_metadata、finish_reason 等取后者或合并）。
+
+`stream_events`（tuple[ModelStreamEvent, ...]）保存调用方通过 `Model.stream(stream_events=True)` 请求的类型化更新。它不出现在 `model_dump()` 与 `repr` 中，两个块相加时会被丢弃。`carries_only_stream_events()` 在块只含更新、不含其他内容时返回 `True`。
+
+---
+
+## class openjiuwen.core.foundation.llm.schema.stream_event.ModelStreamEvent
+
+类型化的流式更新（不可变，但 `provider_event` 更新不可哈希）。使用 `Model.stream(..., stream_events=True)` 时，provider 事件的更新附在该事件对应的块上，位于 `AssistantMessageChunk.stream_events` 中；不产生文本、推理或工具调用的事件对应一个只含更新的块。流式超时计时不把这类块算作输出，轨迹也会跳过它们。块的其他字段与不开启该选项时相同。
+
+更新携带 provider 原样返回的输出：修改块文本的 `LLM_STREAM_OUTPUT` 变换必须同时修改或丢弃该块的增量；基于 `model_dump()` 构建新块的变换必须把 `stream_events` 复制过去。
+
+* **kind**(ModelStreamEventKind)：发生了什么，见下文。
+* **response_id**、**model**(str，可选)：响应的 id 与模型。
+* **item_id**、**item_type**、**output_index**(可选)：条目更新所属的输出项。函数调用还带有 **call_id**、**name** 与 **tool_call_index**（即其块中 `ToolCall.index` 的值）。
+* **delta**(str)：增量添加的文本；**refusal**(bool) 标记拒答文本。
+* **part**(`text` 或 `summary`)、**part_index**(int，可选)：推理增量来自哪一部分。
+* **status**、**reason**、**message**(str，可选)：输出项或响应的状态、未完成或失败的原因，以及错误消息。
+* **open_item_ids**(tuple[str, ...])：流失败时已开始但尚未结束的输出项。
+* **event_type**、**data**：用于 `provider_event`，即事件类型及收到的原始事件。
+
+`ModelStreamEventKind` 的取值按出现顺序为：
+
+* `response_started`，一次。
+* 每个输出项：
+  * `item_started`。
+  * 其 `reasoning_delta`、`text_delta` 或 `arguments_delta` 更新。仅在输出项结束时、或仅在结束事件的输出列表中才到达的文本、推理与参数，会作为一个增量发出，因此拼接各增量即得到合并后的块所含内容。
+  * `item_done`，携带输出项的状态，不携带其内容。
+* 最后是一个结束更新：
+  * `response_done`，位于 `response.completed` 或 `response.incomplete` 对应的块上。
+  * `response_failed`（`response.failed`、`error` 或 `response.cancelled`）或 `stream_interrupted`（带有 `ResponsesStreamInterruptedError` 的 `reason`）：先上报错误（`LLM_CALL_ERROR` 回调与错误日志），再单独用一个块发出该更新，然后抛出错误；在该更新处停止读取的调用方不会收到异常。
+
+`Model.stream` 超时或调用方提前停止读取时，流结束时没有结束更新。`provider_event` 按流中的顺序携带解析器不读取的事件，例如 `response.metadata` 与托管工具事件；`content_part.*`、`reasoning_summary_part.*` 以及文本、推理与参数的 `.done` 事件不产生更新。
 
 ---
 
