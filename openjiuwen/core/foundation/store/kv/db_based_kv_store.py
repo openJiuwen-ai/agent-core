@@ -12,9 +12,11 @@ from typing import (
 )
 
 from sqlalchemy import (
+    BigInteger,
     Column,
     String,
     Text,
+    cast,
     delete,
     select,
 )
@@ -28,6 +30,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
 )
 from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.schema import CreateTable
 
 from openjiuwen.core.foundation.store.base_kv_store import (
     BasedKVStorePipeline,
@@ -63,14 +66,16 @@ class DbBasedKVStore(BaseKVStore):
         self._table_created = False
         self._lock = asyncio.Lock()
 
-    def _get_upsert_stmt(self, key: str, value: str):
+    def _get_upsert_stmt(self, key: str, value: str, *, update_value=None):
         dialect_name = self.engine.dialect.name
+        if update_value is None:
+            update_value = value
 
         if dialect_name == "mysql":
             stmt = (
                 mysql_insert(KVStoreTable)
                 .values(key=key, value=value)
-                .on_duplicate_key_update(value=value)
+                .on_duplicate_key_update(value=update_value)
             )
         else:
             insert = postgresql_insert if dialect_name == "postgresql" else sqlite_insert
@@ -79,7 +84,7 @@ class DbBasedKVStore(BaseKVStore):
                 .values(key=key, value=value)
                 .on_conflict_do_update(
                     index_elements=["key"],
-                    set_={"value": value}
+                    set_={"value": update_value}
                 )
             )
         return stmt
@@ -104,6 +109,20 @@ class DbBasedKVStore(BaseKVStore):
             async with session.begin():
                 stmt = self._get_upsert_stmt(key, encoded_value)
                 await session.execute(stmt)
+
+    async def increment(self, key: str) -> int:
+        """Increment a decimal counter atomically, starting at one when absent."""
+        await self._create_table_if_not_exist()
+        new_value = cast(cast(KVStoreTable.value, BigInteger) + 1, String(32))
+        stmt = self._get_upsert_stmt(key, "1", update_value=new_value)
+        async with self.async_session.begin() as session:
+            if self.engine.dialect.insert_returning:
+                value = await session.scalar(stmt.returning(KVStoreTable.value))
+            else:
+                # The upsert holds the row lock until this transaction commits.
+                await session.execute(stmt)
+                value = await session.scalar(select(KVStoreTable.value).where(KVStoreTable.key == key))
+            return int(value)
 
     async def exclusive_set(
             self, key: str, value: str | bytes, expiry: Optional[int] = None
@@ -270,7 +289,11 @@ class DbBasedKVStore(BaseKVStore):
             if self._table_created:
                 return
             async with self.engine.begin() as conn:
-                await conn.run_sync(Base.metadata.create_all)
+                if self.engine.dialect.name == "sqlite":
+                    # Two engines can open the same new file before either has created the table.
+                    await conn.execute(CreateTable(KVStoreTable.__table__, if_not_exists=True))
+                else:
+                    await conn.run_sync(Base.metadata.create_all)
             self._table_created = True
 
     def pipeline(self):

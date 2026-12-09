@@ -432,3 +432,44 @@ class TestPGVectorStore:
                 pg_uri="uri",
                 vector_field=123  # Invalid type
             )
+
+    def test_rows_to_search_results_custom_field_names(self, vector_store_config):
+        """Result rows are keyed by the actual column names, so custom
+        text_field/metadata_field must be honored instead of hardcoded
+        row.content/row.metadata (regression: AttributeError per row)."""
+        store = PGVectorStore(
+            config=vector_store_config,
+            pg_uri="postgresql+asyncpg://user:pass@localhost/db",
+            text_field="body",
+            metadata_field="meta",
+        )
+
+        class _Row:
+            def __init__(self, mapping):
+                self._mapping = mapping
+                self.id = mapping["id"]
+                self.distance = mapping["distance"]
+
+        row = _Row({"id": "1", "body": "hello", "meta": {"k": "v"}, "distance": 0.5})
+        results = store._rows_to_search_results([row], mode="vector")
+
+        assert len(results) == 1
+        assert results[0].text == "hello"
+        assert results[0].metadata["k"] == "v"
+
+    def test_rows_to_search_results_default_field_names(self, vector_store_config):
+        """Default column names keep working through the same path."""
+        store = PGVectorStore(config=vector_store_config, pg_uri="postgresql+asyncpg://user:pass@localhost/db")
+
+        class _Row:
+            def __init__(self, mapping):
+                self._mapping = mapping
+                self.id = mapping["id"]
+                self.distance = mapping["distance"]
+
+        row = _Row({"id": "1", "content": "hello", "metadata": {"k": "v"}, "distance": 0.5})
+        results = store._rows_to_search_results([row], mode="vector")
+
+        assert len(results) == 1
+        assert results[0].text == "hello"
+        assert results[0].metadata["k"] == "v"

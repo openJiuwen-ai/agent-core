@@ -36,25 +36,42 @@ def _config(*, source: Path | None = None, with_model: bool = False):
 @pytest.mark.asyncio
 async def test_capacity_update_accepts_regenerated_model_id_without_replacing_live_model(tmp_path):
     core = PersonalContext(home=tmp_path)
-    original = _config(with_model=True)
+    value = _config(with_model=True).model_dump()
+    value.update(
+        vision_model_config={"api_key": "visual-key", "base_url": "https://example.invalid/v1", "model": "vision"},
+        vision_model_client={
+            "client_provider": "OpenAI", "api_key": "visual-key", "api_base": "https://example.invalid/v1",
+            "custom_headers": {"X-Workspace": "existing"},
+        },
+    )
+    original = PersonalContext.Config.from_dict(value)
     try:
         await core.set_configuration(original)
         await core.activate_runtime()
         pipeline = core._pipeline_service
         replacement = PersonalContext.Config.from_dict({
-            **original.model_dump(exclude={"model_client": {"client_id"}}), "max_context_size_mb": 75,
+            **original.model_dump(exclude={"model_client": {"client_id"}, "vision_model_client": {"client_id"}}),
+            "max_context_size_mb": 75,
         })
         assert replacement.model_client.client_id != original.model_client.client_id
+        assert replacement.vision_model_client.client_id != original.vision_model_client.client_id
         await core.set_configuration(replacement)
         assert core._config.max_context_size_mb == 75
         assert core._config.model_client is original.model_client
         assert core._config.model_request is original.model_request
+        assert core._config.vision_model_client is original.vision_model_client
         assert core._pipeline_service is pipeline
         assert pipeline._config is core._config
         # Host retries may resolve the same settings to another new client ID.
         await core.set_configuration(replacement)
         assert core._state == "RUNNING"
         assert core._config.model_client is original.model_client
+        assert core._config.vision_model_client is original.vision_model_client
+        changed = replacement.model_copy(update={"vision_model_client": replacement.vision_model_client.model_copy(
+            update={"custom_headers": {"X-Workspace": "changed"}},
+        )})
+        with pytest.raises(BaseError, match="must be stopped"):
+            await core.set_configuration(changed)
     finally:
         await core.deactivate_runtime()
         core.shutdown()

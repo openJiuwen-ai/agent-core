@@ -187,7 +187,22 @@ async def test_real_fetch_passes_usage_across_pipeline_and_preserves_old_history
     async def invoke(messages, **_kwargs):
         payload = json.loads(messages[0].content.split("\n", 1)[1])
         total = 44 if "items" in payload else 66
-        return AssistantMessage(content="{}", usage_metadata=UsageMetadata(total_tokens=total), response_model="actual")
+        if "items" in payload:
+            items = [
+                {"item_index": item["item_index"], "page_title": "Coffee brewing",
+                 "summary": "Beans are sorted and roasted for brewing.", "keywords": ["coffee"]}
+                for item in payload["items"]
+            ]
+        else:
+            items = [
+                {"directory_id": item["directory_id"], "directory_title": "Coffee",
+                 "directory_description": "Notes about coffee preparation."}
+                for item in payload.get("directories", [payload])
+            ]
+        return AssistantMessage(
+            content=json.dumps({"items": items}), usage_metadata=UsageMetadata(total_tokens=total),
+            response_model="actual",
+        )
 
     _build_model(monkeypatch, invoke=invoke)
     source, home = tmp_path / "notes", tmp_path / "runtime"

@@ -271,7 +271,7 @@ class TestEventHandlerWithIntentRecognition(unittest.IsolatedAsyncioTestCase):
         await self.handler.handle_input(inputs)
         
         # Verify task was cancelled and updated
-        self.mock_task_scheduler.cancel_task.assert_called_once_with("task1")
+        self.mock_task_scheduler.cancel_task.assert_called_once_with("task1", skip_completion_signal=True)
         self.mock_task_manager.update_task.assert_called_once()
         updated_task = self.mock_task_manager.update_task.call_args[0][0]
         self.assertEqual(updated_task.description, "Modified task description")
@@ -370,3 +370,151 @@ class TestEventHandlerWithIntentRecognition(unittest.IsolatedAsyncioTestCase):
         
         with self.assertRaises(Exception):
             await self.handler.handle_task_failed(inputs)
+
+
+class TestMissingTaskIntentGuard(unittest.IsolatedAsyncioTestCase):
+    """Resume/supplement/modify intents referencing a nonexistent task must not raise.
+
+    The target task id comes from LLM intent recognition, so it can reference a
+    nonexistent or already pruned task. The handlers used to index into the
+    empty get_task() result (IndexError), and since handle_input gathers intent
+    tasks without return_exceptions, that crash took down the whole input
+    handling for the user turn.
+    """
+
+    def setUp(self):
+        """Set up a handler with a task manager that never finds any task"""
+        self.handler = EventHandlerWithIntentRecognition()
+        self.handler.task_manager = AsyncMock()
+        self.handler.task_manager.get_task = AsyncMock(return_value=[])
+        self.handler.task_scheduler = AsyncMock()
+        self.handler.context_engine = AsyncMock()
+        self.handler.ability_manager = MagicMock()
+        self.handler.recognizer = AsyncMock()
+        self.mock_session = AsyncMock(spec=Session)
+        self.mock_session.get_session_id.return_value = "test_session_id"
+        self.sample_input_event = InputEvent(
+            input_data=[TextDataFrame(text="test")]
+        )
+
+    async def test_resume_task_with_missing_task_does_not_raise(self):
+        intent = Intent(
+            intent_type=IntentType.RESUME_TASK,
+            event=self.sample_input_event,
+            target_task_id="nonexistent-task",
+        )
+        await self.handler._process_resume_task_intent(intent, self.mock_session)
+        # The skip must be visible to the user, not a silent no-op
+        self.mock_session.write_stream.assert_awaited_once()
+
+    async def test_supplement_task_with_missing_task_does_not_raise(self):
+        intent = Intent(
+            intent_type=IntentType.SUPPLEMENT_TASK,
+            event=self.sample_input_event,
+            target_task_id="nonexistent-task",
+            supplementary_info="extra context",
+        )
+        await self.handler._process_supplement_task_intent(intent, self.mock_session)
+        # Guard returns before touching the scheduler for a missing task
+        self.handler.task_scheduler.pause_task.assert_not_called()
+        self.mock_session.write_stream.assert_awaited_once()
+
+    async def test_modify_task_with_missing_task_does_not_raise(self):
+        intent = Intent(
+            intent_type=IntentType.MODIFY_TASK,
+            event=self.sample_input_event,
+            target_task_id="nonexistent-task",
+            target_task_description="new description",
+            modification_details="details",
+        )
+        await self.handler._process_modify_task_intent(intent, self.mock_session)
+        self.handler.task_scheduler.cancel_task.assert_not_called()
+        self.mock_session.write_stream.assert_awaited_once()
+
+    async def test_modify_task_with_existing_task_still_updates(self):
+        existing_task = MagicMock()
+        existing_task.description = "old"
+        existing_task.inputs = []
+        self.handler.task_manager.get_task = AsyncMock(return_value=[existing_task])
+        intent = Intent(
+            intent_type=IntentType.MODIFY_TASK,
+            event=self.sample_input_event,
+            target_task_id="task1",
+            target_task_description="new description",
+            modification_details="new description",
+        )
+        await self.handler._process_modify_task_intent(intent, self.mock_session)
+        self.handler.task_scheduler.cancel_task.assert_awaited_once_with(
+            "task1", skip_completion_signal=True
+        )
+        self.handler.task_manager.update_task.assert_awaited_once_with(existing_task)
+        self.assertEqual(existing_task.description, "new description")
+        self.assertEqual(existing_task.status, TaskStatus.SUBMITTED)
+        self.mock_session.write_stream.assert_not_awaited()
+
+    async def test_modify_task_writeback_uses_post_cancel_record(self):
+        """The writeback must use the store record after cancel_task, not the pre-cancel snapshot.
+
+        cancel_task mutates the store (status=CANCELED plus any executor-side
+        fields such as error_message). Writing back the deep-copied snapshot
+        taken before the cancel would silently revert those fields.
+        """
+        post_cancel_task = MagicMock()
+        post_cancel_task.description = "old"
+        post_cancel_task.inputs = []
+        post_cancel_task.status = TaskStatus.CANCELED
+        post_cancel_task.error_message = "left-over from cancellation"
+        # First get_task returns the pre-cancel snapshot; the re-fetch after
+        # cancel_task must observe the mutated store record.
+        self.handler.task_manager.get_task = AsyncMock(
+            side_effect=[[post_cancel_task], [post_cancel_task]]
+        )
+        intent = Intent(
+            intent_type=IntentType.MODIFY_TASK,
+            event=self.sample_input_event,
+            target_task_id="task1",
+            target_task_description="new description",
+            modification_details="new description",
+        )
+        await self.handler._process_modify_task_intent(intent, self.mock_session)
+        # The re-fetch happened: get_task ran once more after cancel_task
+        self.assertEqual(self.handler.task_manager.get_task.await_count, 2)
+        self.handler.task_manager.update_task.assert_awaited_once_with(post_cancel_task)
+        self.assertEqual(post_cancel_task.description, "new description")
+        self.assertEqual(post_cancel_task.status, TaskStatus.SUBMITTED)
+        # Fields written into the store by the cancel path survive the writeback
+        self.assertEqual(post_cancel_task.error_message, "left-over from cancellation")
+
+    async def test_modify_task_skipped_when_task_pruned_during_cancel(self):
+        """If cancel_task pruned the task (history limit), the modify flow degrades gracefully."""
+        pre_cancel_task = MagicMock()
+        pre_cancel_task.description = "old"
+        pre_cancel_task.inputs = []
+        self.handler.task_manager.get_task = AsyncMock(side_effect=[[pre_cancel_task], []])
+        intent = Intent(
+            intent_type=IntentType.MODIFY_TASK,
+            event=self.sample_input_event,
+            target_task_id="task1",
+            target_task_description="new description",
+            modification_details="new description",
+        )
+        await self.handler._process_modify_task_intent(intent, self.mock_session)
+        self.handler.task_manager.update_task.assert_not_awaited()
+        # The skip is visible to the user instead of a silent no-op
+        self.mock_session.write_stream.assert_awaited_once()
+
+    async def test_supplement_task_with_existing_task_still_updates(self):
+        existing_task = MagicMock()
+        existing_task.description = "old"
+        existing_task.inputs = []
+        self.handler.task_manager.get_task = AsyncMock(return_value=[existing_task])
+        intent = Intent(
+            intent_type=IntentType.SUPPLEMENT_TASK,
+            event=self.sample_input_event,
+            target_task_id="task1",
+            supplementary_info="extra context",
+        )
+        await self.handler._process_supplement_task_intent(intent, self.mock_session)
+        self.handler.task_manager.update_task.assert_awaited_once_with(existing_task)
+        self.assertIn("extra context", existing_task.description)
+        self.mock_session.write_stream.assert_not_awaited()

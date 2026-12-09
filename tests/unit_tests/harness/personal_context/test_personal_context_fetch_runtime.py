@@ -609,6 +609,89 @@ def _run_item(index: int) -> RawChangeItem:
     )
 
 
+@pytest.mark.asyncio
+async def test_public_partial_collection_retries_only_unpublished_versions(tmp_path: Path) -> None:
+    from openjiuwen.core.foundation.llm import AssistantMessage, ModelClientConfig, ModelRequestConfig
+    from openjiuwen.harness.personal_context.context_levels import read_levels
+
+    source = tmp_path / "notes"
+    source.mkdir()
+    for index in range(10):
+        marker = "RETRY_THIS_SOURCE" if index in {1, 6} else "ORDINARY_SOURCE"
+        (source / f"note-{index}.md").write_text(f"# 资料 {index}\n\n{marker} 原始事实。\n", encoding="utf-8")
+    home = tmp_path / "pcs"
+    mode = "partial"
+    requested: list[list[str]] = []
+
+    class Model:
+        async def invoke(self, messages):
+            payload = json.loads(messages[0].content.rsplit("\n", 1)[1])
+            items = payload.get("items", [])
+            if items and "item_index" in items[0]:
+                requested.append([item["preview"] for item in items])
+                if mode == "timeout":
+                    raise TimeoutError("network")
+                if mode == "partial" and "Correct only" in messages[0].content:
+                    raise TimeoutError("network")
+                return AssistantMessage(content=json.dumps({"items": [
+                    {"item_index": item["item_index"], "page_title": item["title"],
+                     "summary": "已经核实的研究资料。", "keywords": ["研究资料"]}
+                    for item in items if mode != "partial" or "RETRY_THIS_SOURCE" not in item["preview"]
+                ]}, ensure_ascii=False))
+            return AssistantMessage(content=json.dumps({"items": [
+                {"directory_id": item["directory_id"], "directory_title": "研究资料",
+                 "directory_description": "本目录收录研究资料。"}
+                for item in payload.get("directories", [payload])
+            ]}, ensure_ascii=False))
+
+    config = _manual_config(tmp_path).model_copy(update={
+        "strategy_profile": "balanced",
+        "model_client": ModelClientConfig(client_provider="OpenAI", api_key="mock", api_base="https://example.invalid/v1"),
+        "model_request": ModelRequestConfig(model="test"),
+    })
+    personal_context = PersonalContext(home=home, model_factory=lambda **kwargs: Model())
+    await personal_context.set_configuration(config)
+    await personal_context.activate_runtime()
+
+    async def collect():
+        accepted = await personal_context.run_fetch(service_id="notes")
+        await asyncio.wait_for(personal_context._manual_fetch_tasks["notes"], timeout=30)
+        return await personal_context.get_fetch_run_status("notes", run_id=accepted["runs"][0]["run_id"])
+
+    try:
+        first = await collect()
+        assert (first["run_state"], first["completed_items"], first["failed_items"]) == ("partial_succeeded", 8, 2)
+        assert first["quarantined_items"] == 0
+        assert {item["message"] for item in first["item_errors"]} == {"PCS_ORGANIZATION_TIMEOUT"}
+        cursor = personal_context._read_cursor("notes")["_selection"]
+        assert len(cursor["completed"]) == 8 and len(cursor["pending"]) == 2
+        assert len([path for path in read_levels(home) if not path.endswith("description.md")]) == 8
+        mode = "success"
+        requested.clear()
+        second = await collect()
+        assert (second["run_state"], second["completed_items"], second["failed_items"]) == ("succeeded", 2, 0)
+        assert sum(len(items) for items in requested) == 2
+        assert all("RETRY_THIS_SOURCE" in text for items in requested for text in items)
+        assert not personal_context._read_cursor("notes")["_selection"]["pending"]
+
+        # Retry an existing page's failed new revision. Source metadata was
+        # already observed on the failed run, but its body was never published.
+        target = source / "note-1.md"
+        target.write_text("# 资料 1\n\nRETRY_THIS_SOURCE 新版本事实。\n", encoding="utf-8")
+        mode = "timeout"
+        third = await collect()
+        assert (third["run_state"], third["completed_items"], third["failed_items"]) == ("failed", 0, 1)
+        mode = "success"
+        requested.clear()
+        fourth = await collect()
+        assert fourth["completed_items"] == 1 and fourth["failed_items"] == 0
+        assert len(requested) == 1 and "新版本事实" in requested[0][0]
+        pages = list((home / "workspace/context").rglob("*.md"))
+        assert any("新版本事实" in path.read_text(encoding="utf-8") for path in pages)
+    finally:
+        await personal_context.deactivate_runtime(timeout_seconds=5)
+
+
 def _item_candidate(item: RawChangeItem) -> dict[str, object]:
     return {
         "stable_id": item.logical_id,
@@ -882,6 +965,203 @@ async def test_skipped_candidate_commits_without_waking_pipeline(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_visual_failure_updates_cursor_before_publication(tmp_path: Path) -> None:
+    personal_context = PersonalContext(home=tmp_path)
+    await personal_context.set_configuration(_config(tmp_path))
+    items = tuple(
+        _run_item(index).model_copy(update={
+            "images": ({"id": "figure", "path": str(tmp_path / "figure.png"), "mime_type": "image/png"},),
+        })
+        for index in range(2)
+    )
+    batch = FetchBatch(batch_id="images", items=items, attempted_count=2, success_offsets=(0, 1))
+    provider = _OutcomeProvider(personal_context._config.fetch_services[0], home=tmp_path, batch=batch)
+    submitted = []
+    stats = {
+        "images_total": 2, "images_succeeded": 1, "images_failed": 1, "images_skipped": 0,
+        "usage": {"input_tokens": 10, "output_tokens": 5, "unknown_calls": 1},
+    }
+
+    async def prepare(incoming, **kwargs):
+        assert incoming is batch
+        assert kwargs["config"] is personal_context._config
+        return FetchBatch(
+            batch_id=batch.batch_id, items=(items[0].model_copy(update={"images": (), "visual_text": "图中事实"}),),
+            attempted_count=2, success_offsets=(0,),
+            failures=({"offset": 1, "item_ref": "file:///notes/item-1", "code": 154002,
+                       "message": "图像处理失败"},),
+        ), stats
+
+    async def submit(_service, _run, processed, *, enqueued=None):
+        submitted.append(processed)
+        enqueued.set()
+
+    async def finish(*_args):
+        assert submitted[0].success_offsets == (0,)
+
+    personal_context._pipeline_service = SimpleNamespace(prepare_visual_batch=prepare)
+    personal_context._submit_batch = submit
+    personal_context._finish_pipeline_run = finish
+    await personal_context._run_fetch_once("notes", provider)
+    status = (await personal_context.snapshot()).fetch_run_progress["notes"]
+    assert status["run_state"] == "partial_succeeded"
+    assert (status["completed_items"], status["failed_items"]) == (1, 1)
+    assert status["vision_processing"] == stats
+    cursor = personal_context._read_cursor("notes")
+    assert len(cursor["_selection"]["completed"]) == 1
+    assert quarantined_candidate_diagnostics(cursor)[0] == 1
+    history = personal_context._read_run_history("notes")
+    assert history[0]["vision_processing"] == stats
+
+
+@pytest.mark.asyncio
+async def test_visual_processing_preserves_raw_input_and_changes_blocks(tmp_path: Path) -> None:
+    pipeline = context_pipeline.ContextPipelineService(
+        home=tmp_path, config=_config(tmp_path), input_queue=asyncio.Queue(),
+    )
+    item = _run_item(0).model_copy(update={
+        "content": "原文\n\n![图](figure.png)", "visual_text": "原文\n\n图中事实是产量增加42%。",
+    })
+    batch = FetchBatch(batch_id="images", items=(item,), attempted_count=1, success_offsets=(0,))
+    records = pipeline._write_batch_records(tmp_path / "sandbox", batch)
+    content_files = list((tmp_path / "sandbox").rglob("content.md"))
+    assert len(records) == len(content_files) == 1
+    assert content_files[0].read_text(encoding="utf-8") == item.content
+    processed = await pipeline._process_deterministic(batch)
+    assert "42%" in processed["documents"][0]["markdown"]
+    assert "figure.png" not in processed["documents"][0]["markdown"]
+    assert any("42%" in block["text"] for block in processed["blocks"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("image_fails", "summary_fails"), [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("native_support", [True, None])
+async def test_visual_facts_reach_published_context_and_assets_are_removed(
+    tmp_path: Path, monkeypatch, image_fails: bool, summary_fails: bool, native_support: bool | None,
+) -> None:
+    from io import BytesIO
+    import threading
+    from PIL import Image
+    from openjiuwen.harness.personal_context import visual_input, visual_io
+    from openjiuwen.harness import image_modality_probe
+    from openjiuwen.core.foundation.llm import ModelClientConfig, ModelRequestConfig
+
+    config = _config(tmp_path).model_copy(update={
+        "strategy_profile": "balanced", "native_image_support": native_support,
+        "model_client": ModelClientConfig(client_provider="OpenAI", api_key="test", api_base="https://example.test"),
+        "model_request": ModelRequestConfig(model="test"),
+    })
+    pcs = PersonalContext(home=tmp_path)
+    await pcs.set_configuration(config)
+    cleanup_finished = asyncio.Event()
+    cleanup_threads = []
+    loop = asyncio.get_running_loop()
+    original_cleanup = visual_io._cleanup
+
+    def completed_cleanup(home, service_id, run_id):
+        try:
+            return original_cleanup(home, service_id, run_id)
+        finally:
+            if home == tmp_path and service_id == "notes":
+                cleanup_threads.append(threading.current_thread())
+                loop.call_soon_threadsafe(cleanup_finished.set)
+
+    monkeypatch.setattr(visual_io, "_cleanup", completed_cleanup)
+    image = BytesIO()
+    Image.new("RGB", (8, 8), "blue").save(image, format="PNG")
+    source_text = "文字记录测试系统2026年的产量为37台。" if image_fails else ""
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "figure.asset").write_bytes(image.getvalue())
+    first_image = "" if summary_fails else "\n![图](figure.asset)"
+    (source / "note.md").write_text(source_text + first_image, encoding="utf-8")
+    marker = "RETRY_THIS_SOURCE " if summary_fails else ""
+    (source / "second.md").write_text(marker + source_text + "\n![图](figure.asset)", encoding="utf-8")
+    monkeypatch.setattr(local_files, "_BATCH_SIZE", 1)
+    monkeypatch.setattr(context_pipeline, "_BALANCED_GROUP_SIZE", 1)
+    config = config.model_copy(update={"fetch_services": (config.fetch_services[0].model_copy(
+        update={"source": {"root_dir": str(source)}},
+    ),)})
+    await pcs.set_configuration(config)
+    probes = []
+
+    async def probe(_model):
+        probes.append(True)
+        return True
+
+    monkeypatch.setattr(image_modality_probe, "probe_image_support", probe)
+
+    seen_images = []
+
+    async def invoke(*, messages):
+        seen_images.append(messages[0].content[1]["image_url"]["url"])
+        if image_fails:
+            raise TimeoutError("Image model unavailable")
+        return SimpleNamespace(content="图表中蓝色系列2026年的产量为42台。", usage_metadata=None)
+
+    monkeypatch.setattr(visual_input, "_model", lambda *_a, **_k: SimpleNamespace(invoke=invoke))
+
+    class SummaryModel:
+        def __init__(self, **kwargs):
+            pass
+
+        async def invoke(self, messages, **kwargs):
+            payload = json.loads(messages[0].content.rsplit("\n", 1)[1])
+            if "items" in payload:
+                items = []
+                for item in payload["items"]:
+                    assert ("产量为37台" if image_fails else "产量为42台") in item["preview"]
+                    if summary_fails and "RETRY_THIS_SOURCE" in item["preview"]:
+                        raise RuntimeError("Summary model unavailable for this source")
+                    items.append({
+                        "item_index": item["item_index"], "summary": item["preview"],
+                        "keywords": ["产量"], "page_title": item["title"],
+                    })
+            else:
+                items = [
+                    {"directory_id": item["directory_id"], "directory_title": "产量记录",
+                     "directory_description": "本目录收录产量记录。"}
+                    for item in payload.get("directories", [payload])
+                ]
+            return SimpleNamespace(content=json.dumps({"items": items}, ensure_ascii=False), usage_metadata=None)
+
+    monkeypatch.setattr(context_pipeline, "Model", SummaryModel)
+    pipeline = context_pipeline.ContextPipelineService(home=tmp_path, config=config, input_queue=pcs._pipeline_queue)
+    pcs._pipeline_service = pipeline
+    await pipeline.start()
+    provider = LocalFilesFetchService(config.fetch_services[0], home=tmp_path)
+    try:
+        await pcs._run_fetch_once("notes", provider)
+        context_root = tmp_path / "workspace" / "context"
+        texts = [page.read_text(encoding="utf-8") for page in context_root.rglob("*.md")]
+        assert seen_images and seen_images[0].startswith("data:image/png;base64,")
+        assert len(probes) == int(native_support is None)
+        assert any(("产量为37台" if image_fails else "产量为42台") in text for text in texts)
+        assert not any("figure.png" in text or "data:image" in text for text in texts)
+        status = (await pcs.get_fetch_run_status("notes"))["runs"][0]
+        assert status["run_state"] == ("partial_succeeded" if summary_fails else "succeeded")
+        assert (status["completed_items"], status["failed_items"]) == (2 - int(summary_fails), int(summary_fails))
+        visual_result = status["vision_processing"]
+        assert visual_result["images_failed"] == (2 - int(summary_fails)) * int(image_fails)
+        assert visual_result["text_succeeded_image_failed_items"] == (0 if summary_fails else 2 * int(image_fails))
+        assert "_text_image_failed_ids" not in visual_result
+        if summary_fails:
+            assert not any("RETRY_THIS_SOURCE" in text for text in texts)
+        cursor = pcs._read_cursor("notes")["_selection"]
+        assert len(cursor["completed"]) == 2 - int(summary_fails)
+        assert len(cursor.get("pending", {})) == int(summary_fails)
+        # Wait for completion, including slot release; the timeout only guards against a hung test.
+        await asyncio.wait_for(cleanup_finished.wait(), 30)
+        for worker in cleanup_threads:
+            await asyncio.to_thread(worker.join, 30)
+            assert not worker.is_alive()
+        assert not list((tmp_path / "state" / "vision-inputs").rglob("*.png"))
+    finally:
+        await pipeline.stop(timeout_seconds=1)
+
+
+@pytest.mark.asyncio
 async def test_manual_run_retries_a_quarantined_revision(tmp_path: Path) -> None:
     class SelectingProvider(ContextFetchService):
         async def prepare_run(
@@ -1019,17 +1299,17 @@ async def test_two_stage_run_freezes_candidates_and_reports_processing_progress(
     submit_release[0].set()
     await asyncio.wait_for(submit_entered[1].wait(), timeout=1)
     first = (await personal_context.snapshot()).fetch_run_progress["notes"]
-    assert (first["completed_items"], first["progress_percent"]) == (2, 6)
+    assert (first["completed_items"], first["progress_percent"]) == (0, 6)
 
     submit_release[1].set()
     await asyncio.wait_for(submit_entered[2].wait(), timeout=1)
     second = (await personal_context.snapshot()).fetch_run_progress["notes"]
-    assert (second["completed_items"], second["progress_percent"]) == (3, 7)
+    assert (second["completed_items"], second["progress_percent"]) == (0, 7)
 
     submit_release[2].set()
     await asyncio.wait_for(finish_entered.wait(), timeout=1)
     publishing = (await personal_context.snapshot()).fetch_run_progress["notes"]
-    assert (publishing["completed_items"], publishing["progress_percent"]) == (20, 25)
+    assert (publishing["completed_items"], publishing["progress_percent"]) == (0, 25)
 
     finish_release.set()
     await asyncio.wait_for(task, timeout=1)
@@ -1107,7 +1387,7 @@ async def test_run_progress_preserves_counts_for_failure_and_cancellation(tmp_pa
         await personal_context._run_fetch_once("notes", failed)
     failed_status = (await personal_context.snapshot()).fetch_run_progress["notes"]
     assert failed_status["run_state"] == "failed"
-    assert (failed_status["completed_items"], failed_status["progress_percent"]) == (2, 6)
+    assert (failed_status["completed_items"], failed_status["progress_percent"]) == (0, 6)
     assert isinstance(failed_status["last_error"], str)
 
     cancelled = CancelledProvider(service_config, home=tmp_path)
@@ -1119,7 +1399,7 @@ async def test_run_progress_preserves_counts_for_failure_and_cancellation(tmp_pa
         await task
     cancelled_status = (await personal_context.snapshot()).fetch_run_progress["notes"]
     assert cancelled_status["run_state"] == "cancelled"
-    assert (cancelled_status["completed_items"], cancelled_status["progress_percent"]) == (2, 6)
+    assert (cancelled_status["completed_items"], cancelled_status["progress_percent"]) == (0, 6)
     assert cancelled_status["last_error"] is None
 
 
@@ -2286,7 +2566,8 @@ async def test_cancelled_during_pipeline_finish_aborts_before_commit(tmp_path: P
         completion.set_result(None)
 
     finish_event, finish_completion = await _next_pipeline_event(personal_context)
-    assert finish_event[:4] == ("finish", "notes", run_id, None)
+    assert finish_event[:3] == ("finish", "notes", run_id)
+    assert callable(finish_event[3]["cursor_builder"])
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -2667,6 +2948,103 @@ async def test_retry_replaces_failed_same_revision_context_without_persistent_so
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("profile,exhausted", [("agent", True), ("balanced", True), ("balanced", False)])
+async def test_public_fetch_model_retry_reports_failure_or_commits_recovered_result(
+    tmp_path: Path, profile: str, exhausted: bool,
+) -> None:
+    from openjiuwen.core.foundation.llm import (
+        AssistantMessage, AssistantMessageChunk, Model, ModelClientConfig, ModelRequestConfig,
+    )
+    from openjiuwen.harness.personal_context.status_codes import StatusCode, build_error
+    from openjiuwen.harness.rails.model_anomaly_detection_rail import ModelAnomalyDetectionRail
+
+    source_root = tmp_path / "notes"
+    source_root.mkdir()
+    (source_root / "note.md").write_text("# 材料\n\n这份材料记录了项目的进展。\n", encoding="utf-8")
+    home = tmp_path / "personal-context"
+    config = _manual_config(tmp_path).model_copy(update={
+        "strategy_profile": profile,
+        "model_client": ModelClientConfig(
+            client_provider="OpenAI", api_key="mock", api_base="https://example.invalid/v1",
+        ),
+        "model_request": ModelRequestConfig(model="personal-context-unknown-model"),
+    })
+    calls = 0
+    constructed = 0
+
+    def response(messages):
+        nonlocal calls
+        calls += 1
+        if exhausted or calls == 1:
+            raise build_error(StatusCode.MODEL_CALL_FAILED, error_msg="request timed out")
+        payload = json.loads(messages[0].content.split("\n", 1)[1])
+        if "items" in payload:
+            items = [
+                {"item_index": item["item_index"], "summary": "材料记录了项目进展。",
+                 "keywords": ["项目"], "page_title": "项目记录"}
+                for item in payload["items"]
+            ]
+        else:
+            items = [
+                {"directory_id": item["directory_id"], "directory_title": "项目",
+                 "directory_description": "本目录收录项目记录。"}
+                for item in payload.get("directories", [payload])
+            ]
+        return AssistantMessage(content=json.dumps({"items": items}, ensure_ascii=False))
+
+    def model_factory(**kwargs):
+        nonlocal constructed
+        constructed += 1
+        model = Model(**kwargs)
+
+        async def invoke(messages, **_kwargs):
+            return response(messages)
+
+        async def stream(messages, **_kwargs):
+            yield AssistantMessageChunk(content=response(messages).content)
+
+        model.invoke = invoke
+        model.stream = stream
+        return model
+
+    personal_context = PersonalContext(
+        home=home, model_factory=model_factory,
+        model_retry_factory=lambda: ModelAnomalyDetectionRail(transient_base_delay_seconds=0),
+    )
+    await personal_context.set_configuration(config)
+    await personal_context.activate_runtime()
+    try:
+        accepted = await personal_context.run_fetch(service_id="notes")
+        await asyncio.wait_for(personal_context._manual_fetch_tasks["notes"], timeout=30)
+        result = await personal_context.get_fetch_run_status("notes", run_id=accepted["runs"][0]["run_id"])
+        pages = [path for path in (home / "workspace" / "context").rglob("*.md")
+                 if path.name != "description.md"]
+        assert constructed == 1
+        if exhausted:
+            assert result["run_state"] == "failed"
+            assert result["item_errors"][0]["message"] == "PCS_ORGANIZATION_TIMEOUT"
+            assert result["completed_items"] == 0 and result["failed_items"] == 1
+            assert calls == 4
+            assert pages == []
+            selection = personal_context._read_cursor("notes")["_selection"]
+            assert selection["completed"] == []
+            assert len(selection["pending"]) == 1
+            assert selection["failed"]["tokens"] == []
+        else:
+            assert result["run_state"] == "succeeded"
+            assert result["last_error"] is None
+            assert len(pages) == 1
+            assert "材料记录了项目进展。" in pages[0].read_text(encoding="utf-8")
+            assert personal_context._read_cursor("notes")["_selection"]["completed"]
+            previous_calls = calls
+            await personal_context.run_fetch(service_id="notes")
+            await asyncio.wait_for(personal_context._manual_fetch_tasks["notes"], timeout=30)
+            assert calls == previous_calls
+    finally:
+        await personal_context.deactivate_runtime(timeout_seconds=5)
+
+
+@pytest.mark.asyncio
 async def test_public_lifecycle_publishes_deduplicated_atomic_sources_without_source_content(
     tmp_path: Path,
 ) -> None:
@@ -2790,7 +3168,7 @@ async def test_public_lifecycle_publishes_deduplicated_atomic_sources_without_so
             path.startswith(("workspace/context/", "workspace/source-meta/", "state/cursors/", "state/run-history/",
                              "state/run-token-usage/"))
             or path in {
-                "state/context_usage.json", "state/context_usage.lock", "state/context_update.lock",
+                "state/context_usage.json", "state/context_levels.json", "state/context_usage.lock", "state/context_update.lock",
                 "state/context_arrange.lock", "state/context_priority.lock", "state/context_sandbox_registry.lock",
                 "state/context_sandbox_cleanup.lock",
             }

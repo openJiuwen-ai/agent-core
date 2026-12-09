@@ -59,7 +59,8 @@ def test_embedded_core_public_surface_and_personal_context_signatures_match_cont
     assert personal_context.__all__ == ["PersonalContext"]
     assert not inspect.iscoroutinefunction(PersonalContext.__init__)
     assert str(inspect.signature(PersonalContext)) == (
-        "(*, home: 'str | Path', model_factory: 'Callable[..., Model] | None' = None) -> 'None'"
+        "(*, home: 'str | Path', model_factory: 'Callable[..., Model] | None' = None, "
+        "model_retry_factory: 'ModelRetryFactory | None' = None) -> 'None'"
     )
     public_methods = {
         name: method

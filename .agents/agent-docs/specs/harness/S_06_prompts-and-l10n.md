@@ -148,6 +148,9 @@ class PromptAttachmentContextWriter:
 并发、收集结果保持原候选顺序；没有 bus 时直接走旧路径，不创建事件任务。事件输入是
 独立只读 DTO，handler 可改写 `text`，返回 `text=None` 时省略本次渲染片段。
 
+Agent Loop（含进程内 Team 成员）调用 `sync_to_context(context, session_id, agent_id=...)` 时
+传入当前 Agent Session 的身份。事件输入和上下文使用同一 `agent_id`，直接调用管理器可省略该参数。
+
 事件改写后的文本写入本次 history `UserMessage`，但 history metadata 中的 state 仍按原始
 attachment 内容计算，因此改写不会制造新的 delta。异常 attachment 回退原文，取消继续向
 调用方传播；只有整批事件完成后才写入 history。没有用户或内置 handler 时由 CORE 原样透传。

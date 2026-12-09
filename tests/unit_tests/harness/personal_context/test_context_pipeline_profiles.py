@@ -106,11 +106,107 @@ def _processing_batch(item_count: int) -> FetchBatch:
     return FetchBatch(batch_id="batch-processing", items=items)
 
 
+def _exhausted_agent_result(sandbox_path: Path, validate_result: Any) -> None:
+    """Simulate the runner boundary after its correction budget is exhausted.
+
+    The real runner's same-session repair and clean redo are tested separately.
+    These pipeline routing fixtures still require an actual quality validator.
+    """
+    errors = validate_result("done", sandbox_path)
+    assert errors
+    raise build_error(
+        StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR,
+        error_msg=errors[0], details={"repair_exhausted": True},
+    )
+
+
 async def _submit_run(queue: asyncio.Queue[object], batch: FetchBatch) -> None:
     for tag, payload in (("batch", batch), ("finish", None)):
         completion = asyncio.get_running_loop().create_future()
         await queue.put((tag, "local", "run-1", payload, completion))
-        await completion
+        outcome = await completion
+        if outcome and outcome["errors"] and not outcome["completed_ids"]:
+            raise next(iter(outcome["errors"].values()))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,item_count,successful,failed,level,page_call_count",
+    [
+        ("partial_quality", 2, 1, 1, "balanced", 2),
+        ("zero_quality", 1, 1, 0, "rules", 2),
+        ("mixed_zero", 6, 5, 1, "rules", 3),
+        ("unchanged_quality", 2, 2, 0, "rules", 2),
+    ],
+)
+async def test_balanced_publishes_only_completed_items_and_uses_explicit_quality_fallback(
+    tmp_path: Path, mode: str, item_count: int, successful: int, failed: int, level: str, page_call_count: int,
+) -> None:
+    from openjiuwen.core.foundation.llm import AssistantMessage
+    from openjiuwen.harness.personal_context._organization import organization_diagnostic
+    from openjiuwen.harness.personal_context.context_levels import read_levels
+
+    page_calls: list[set[int]] = []
+
+    class Model:
+        async def invoke(self, messages):
+            payload = json.loads(messages[0].content.rsplit("\n", 1)[1])
+            items = payload.get("items", [])
+            if items and "item_index" in items[0]:
+                indexes = {item["item_index"] for item in items}
+                page_calls.append(indexes)
+                if mode == "mixed_zero" and min(indexes) >= 5:
+                    raise TimeoutError("private provider diagnostic")
+                accepted = indexes - {1} if mode == "partial_quality" else set()
+                return AssistantMessage(content=json.dumps({"items": [
+                    {"item_index": index, "summary": f"可靠摘要 {index}。", "page_title": f"资料 {index}",
+                     "keywords": ["测试资料"]}
+                    for index in sorted(accepted)
+                ]}, ensure_ascii=False))
+            directories = payload.get("directories", [payload])
+            return AssistantMessage(content=json.dumps({"items": [
+                {"directory_id": item["directory_id"], "directory_title": "测试资料",
+                 "directory_description": "本目录收录测试资料。"} for item in directories
+            ]}, ensure_ascii=False))
+
+    queue = asyncio.Queue()
+    service = ContextPipelineService(
+        home=tmp_path, config=_config("balanced"), input_queue=queue, model_factory=lambda **kwargs: Model(),
+    )
+    await service.start()
+    try:
+        if mode == "unchanged_quality":
+            service._config = _config("rules")
+            await _submit_run(queue, _processing_batch(1))
+            service._config = _config("balanced")
+        for tag, payload in (("batch", _processing_batch(item_count)), ("finish", None)):
+            completion = asyncio.get_running_loop().create_future()
+            await queue.put((tag, "local", "run-outcomes", payload, completion))
+            outcome = await completion
+    finally:
+        await service.stop(timeout_seconds=5)
+    assert len(outcome["completed_ids"]) == successful
+    assert len(outcome["errors"]) == failed
+    pages = context_pipeline._managed_pages_by_source(tmp_path / "workspace/context")
+    assert len(pages) == successful
+    values = read_levels(tmp_path)
+    for path in pages.values():
+        assert values[path.relative_to(tmp_path / "workspace/context").as_posix()] == level
+    if successful:
+        assert "description.md" in values
+        assert set(values) == {
+            path.relative_to(tmp_path / "workspace/context").as_posix()
+            for path in (tmp_path / "workspace/context").rglob("*.md")
+        }
+    else:
+        assert values == {}
+    assert len(page_calls) == page_call_count
+    if mode == "partial_quality":
+        assert page_calls == [{0, 1}, {1}]
+    if mode == "mixed_zero":
+        for error in outcome["errors"].values():
+            diagnostic = organization_diagnostic(error, item_ref="test", failed_at="2026-12-03T00:00:00Z")
+            assert diagnostic["message"] == "PCS_ORGANIZATION_TIMEOUT"
 
 
 def _write_filesystem_agent_candidate(sandbox: Path) -> None:
@@ -506,7 +602,7 @@ async def test_agent_fallback_does_not_migrate_invalid_legacy_root_page(
     monkeypatch.setattr(context_pipeline, "run_personal_context_agent", failed_agent)
     monkeypatch.setattr(service, "_filesystem_balanced_model_attempt", failed_balanced)
 
-    with pytest.raises(ExecutionError, match="root may only contain"):
+    with pytest.raises(ExecutionError, match="agent failed"):
         await service._filesystem_with_fallback(
             run_id="run-progress",
             processed={"documents": [], "blocks": [], "deleted_ids": []},
@@ -555,7 +651,7 @@ def _page_model_calls() -> list[tuple[list[object], dict[str, object]]]:
         call
         for instance in _FakeDirectModel.instances
         for call in instance.calls
-        if "items" in json.loads(str(getattr(call[0][0], "content", "")).split("\n", 1)[1])
+        if "items" in json.loads(str(getattr(call[0][0], "content", "")).rsplit("\n", 1)[1])
     ]
 
 
@@ -1340,7 +1436,7 @@ async def test_balanced_preexisting_managed_source_updates_title_and_summary_wit
 
 
 @pytest.mark.asyncio
-async def test_balanced_invalid_items_fall_back_individually_and_later_groups_continue(
+async def test_balanced_partial_items_do_not_fallback_and_later_groups_continue(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1377,12 +1473,14 @@ async def test_balanced_invalid_items_fall_back_individually_and_later_groups_co
             },
             ensure_ascii=False,
         ),
+        "not-json",
         RuntimeError("model unavailable"),
     ]
     monkeypatch.setattr(context_pipeline, "Model", _FakeDirectModel)
 
+    processed = {"documents": documents, "blocks": [], "deleted_ids": []}
     result = await service._filesystem_with_fallback(
-        processed={"documents": documents, "blocks": [], "deleted_ids": []},
+        processed=processed,
         sandbox=sandbox,
         batch=_processing_batch(7),
         service_id="local",
@@ -1390,14 +1488,15 @@ async def test_balanced_invalid_items_fall_back_individually_and_later_groups_co
     )
 
     assert result == "balanced"
-    assert len(_page_model_calls()) == 2
+    assert len(_page_model_calls()) == 3
     pages = {
         path.read_text(encoding="utf-8")
         for path in context_pipeline._managed_pages_by_source(sandbox / "context").values()
     }
-    assert len(pages) == 7
+    assert len(pages) == 1
+    assert len(processed["_organization_errors"]) == 6
     assert any("唯一被采用的摘要。" in page for page in pages)
-    assert any("Deterministic content 1." in page and "非法链接" not in page for page in pages)
+    assert not any("Deterministic content 1." in page or "非法链接" in page for page in pages)
     assert all("model unavailable" not in page for page in pages)
 
 
@@ -1422,7 +1521,7 @@ async def test_balanced_zero_accepted_items_returns_publishable_rules_candidate(
         "deleted_ids": [],
     }
     _FakeDirectModel.instances.clear()
-    _FakeDirectModel.outputs = ["not-json"]
+    _FakeDirectModel.outputs = ["not-json", "not-json"]
     monkeypatch.setattr(context_pipeline, "Model", _FakeDirectModel)
 
     result = await service._filesystem_with_fallback(
@@ -1597,7 +1696,7 @@ async def test_filesystem_agent_noop_for_non_empty_run_is_repairable_and_falls_b
         errors = validate_result("done", sandbox_path)
         validation_errors.extend(errors)
         if errors:
-            raise build_error(StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR, error_msg=errors[0])
+            raise build_error(StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR, error_msg=errors[0], details={"repair_exhausted": True})
         return "done"
 
     monkeypatch.setattr(context_pipeline, "run_personal_context_agent", noop_agent)
@@ -2300,6 +2399,10 @@ async def test_filesystem_production_prompt_bounds_deleted_ids_documents_and_tit
             )
             == "rules"
         )
+
+    if profile == "balanced":
+        assert len(processed["_organization_errors"]) == len(documents)
+        assert not processed["documents"]
 
     if profile == "agent":
         assert len(prompts) == 1
@@ -4135,8 +4238,7 @@ async def test_agent_to_balanced_cannot_move_new_readable_page_back_into_full_le
     )
 
     async def failed_agent(**kwargs: object) -> str:
-        del kwargs
-        raise build_error(StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR, error_msg="invalid output")
+        _exhausted_agent_result(kwargs["sandbox_path"], kwargs["validate_result"])
 
     monkeypatch.setattr(context_pipeline, "run_personal_context_agent", failed_agent)
     _FakeDirectModel.instances.clear()
@@ -4240,8 +4342,7 @@ async def test_agent_to_balanced_keeps_legal_rules_route_instead_of_leaving_empt
     assert ranked[0][1] < context_pipeline._SEMANTIC_ACCEPT_FLOOR
 
     async def failed_agent(**kwargs: object) -> str:
-        del kwargs
-        raise build_error(StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR, error_msg="invalid output")
+        _exhausted_agent_result(kwargs["sandbox_path"], kwargs["validate_result"])
 
     monkeypatch.setattr(context_pipeline, "run_personal_context_agent", failed_agent)
     _FakeDirectModel.instances.clear()
@@ -4841,11 +4942,12 @@ async def test_deterministic_processing_does_not_prevent_filesystem_agent_attemp
     _FakeDirectModel.outputs = ["bad-1"]
     monkeypatch.setattr("openjiuwen.harness.personal_context.context_pipeline.Model", _FakeDirectModel)
     await service.start()
-    await _submit_run(queue, _batch())
+    with pytest.raises(RuntimeError, match="model unavailable"):
+        await _submit_run(queue, _batch())
 
     assert not (tmp_path / "workspace" / "source-proofs").exists()
     assert profiles == ["agent"]
-    assert len(_page_model_calls()) == 1
+    assert len(_page_model_calls()) == 0
     await service.stop(timeout_seconds=1)
 
 
@@ -4898,17 +5000,17 @@ async def test_direct_agent_prompt_and_inputs_do_not_expose_prescribed_fallback_
         "deleted_ids": [],
     }
 
-    result = await service._filesystem_with_fallback(
-        run_id="run-progress",
-        processed=processed,
-        sandbox=sandbox,
-        batch=batch,
-        provider="feishu",
-        run_time=datetime(2026, 9, 20, tzinfo=timezone.utc),
-        source_ids_by_logical_id={"notes/one": source_id},
-    )
+    with pytest.raises(ExecutionError, match="invalid output"):
+        await service._filesystem_with_fallback(
+            run_id="run-progress",
+            processed=processed,
+            sandbox=sandbox,
+            batch=batch,
+            provider="feishu",
+            run_time=datetime(2026, 9, 20, tzinfo=timezone.utc),
+            source_ids_by_logical_id={"notes/one": source_id},
+        )
 
-    assert result == "rules"
     payload = cast(dict[str, object], captured["payload"])
     previews = cast(list[dict[str, object]], payload["document_previews"])
     assert "fallback_route" not in previews[0]
@@ -4925,8 +5027,10 @@ async def test_agent_success_validates_pages_and_does_not_serialize_raw_snapshot
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     queue: asyncio.Queue[object] = asyncio.Queue(maxsize=4)
+    retry_factory = lambda: None
     service = ContextPipelineService(
         home=tmp_path, config=_config("agent"), input_queue=queue, model_factory=_FakeDirectModel,
+        model_retry_factory=retry_factory,
     )
     calls: list[tuple[str, str]] = []
     route_projections: list[tuple[bool, bool]] = []
@@ -4934,6 +5038,7 @@ async def test_agent_success_validates_pages_and_does_not_serialize_raw_snapshot
     async def successful_agent(*, messages: list[object], **kwargs: object) -> str:
         content = str(getattr(messages[0], "content", ""))
         assert kwargs.pop("model_factory") is _FakeDirectModel
+        assert kwargs.pop("model_retry_factory") is retry_factory
         assert set(kwargs) == {
             "model_client",
             "model_request",
@@ -4944,6 +5049,7 @@ async def test_agent_success_validates_pages_and_does_not_serialize_raw_snapshot
             "recluster_plan",
             "recluster_apply",
             "progress_hook",
+            "relocations",
         }
         profile = _message_profile(messages, kwargs)
         calls.append((profile, content))
@@ -5074,6 +5180,7 @@ async def test_filesystem_agent_content_validation_can_fallback_to_balanced(
     service = ContextPipelineService(home=tmp_path, config=_config("agent"), input_queue=asyncio.Queue())
     sandbox = tmp_path / "sandbox"
     sandbox.mkdir()
+    source_id = _write_atomic_source(tmp_path / "workspace" / "source-meta")
     existing_context = tmp_path / "workspace" / "context"
     existing_topic = existing_context / "既有主题"
     existing_topic.mkdir(parents=True)
@@ -5082,14 +5189,14 @@ async def test_filesystem_agent_content_validation_can_fallback_to_balanced(
     )
     (existing_topic / "description.md").write_text("# 既有主题\n\n- [既有页面](既有页面.md)\n", encoding="utf-8")
     existing_page = existing_topic / "既有页面.md"
-    existing_page.write_text("# 既有页面\n\n既有内容。\n", encoding="utf-8")
+    existing_page.write_text("# 既有页面\n\n既有内容。[[ref:0]]\n", encoding="utf-8")
     processed = {
         "documents": [
             {
                 "logical_id": "notes/one",
                 "revision_id": "rev-1",
                 "title": "One",
-                "markdown": "Processed text.\n",
+                "markdown": "Processed text. [[ref:0]]\n",
             }
         ],
         "blocks": [],
@@ -5100,11 +5207,11 @@ async def test_filesystem_agent_content_validation_can_fallback_to_balanced(
         del kwargs
         page = sandbox_path / "context" / "topics" / "agent.md"
         page.parent.mkdir(parents=True, exist_ok=True)
-        page.write_text("This invalid page has no heading or reference.", encoding="utf-8")
+        page.write_text("This invalid page has no heading.\n[[ref:0]]\n", encoding="utf-8")
         (sandbox_path / "context" / "description.md").write_text("description", encoding="utf-8")
         errors = validate_result("done", sandbox_path)
         if errors:
-            raise build_error(StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR, error_msg=errors[0])
+            raise build_error(StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR, error_msg=errors[0], details={"repair_exhausted": True})
         return "done"
 
     monkeypatch.setattr("openjiuwen.harness.personal_context.context_pipeline.run_personal_context_agent", failed_agent)
@@ -5138,6 +5245,8 @@ async def test_filesystem_agent_content_validation_can_fallback_to_balanced(
         processed=processed,
         sandbox=sandbox,
         batch=_batch(),
+        source_ids_by_logical_id={"notes/one": source_id},
+        alias_targets={"[[ref:0]]": source_id},
         provider="feishu",
         run_time=datetime(2026, 9, 4, tzinfo=timezone.utc),
     )
@@ -5202,10 +5311,7 @@ async def test_agent_originated_fallback_preserves_over_capacity_existing_paths(
     )
 
     async def failed_agent(*, sandbox_path: Path, **kwargs: object) -> str:
-        del kwargs
-        rogue = sandbox_path / "context" / "rogue.md"
-        rogue.write_text("# 失败候选\n", encoding="utf-8")
-        raise build_error(StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR, error_msg="invalid output")
+        _exhausted_agent_result(sandbox_path, kwargs["validate_result"])
 
     monkeypatch.setattr(context_pipeline, "run_personal_context_agent", failed_agent)
     _FakeDirectModel.instances.clear()
@@ -5747,10 +5853,7 @@ async def test_agent_fallback_preserves_every_baseline_path_and_uses_page_metada
     monkeypatch.setattr(context_pipeline, "_validate_context_partition_integrity", track_partition_validation)
 
     async def failed_agent(*, sandbox_path: Path, **kwargs: object) -> str:
-        del kwargs
-        rogue = sandbox_path / "context" / "Agent失败残留.md"
-        rogue.write_text("# Agent失败残留\n", encoding="utf-8")
-        raise build_error(StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR, error_msg="invalid output")
+        _exhausted_agent_result(sandbox_path, kwargs["validate_result"])
 
     monkeypatch.setattr(context_pipeline, "run_personal_context_agent", failed_agent)
     _FakeDirectModel.instances.clear()
@@ -5771,12 +5874,7 @@ async def test_agent_fallback_preserves_every_baseline_path_and_uses_page_metada
     ]
     monkeypatch.setattr(context_pipeline, "Model", _FakeDirectModel)
     if fallback_profile == "rules":
-
-        async def failed_balanced(**kwargs: object) -> tuple[set[str], int]:
-            del kwargs
-            raise build_error(StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR, error_msg="invalid output")
-
-        monkeypatch.setattr(service, "_filesystem_balanced_model_attempt", failed_balanced)
+        _FakeDirectModel.outputs = ["not-json", "not-json"]
     incoming_locator = "file:///sources/2026.md"
     incoming_source_id = _write_atomic_source(
         source_root,
@@ -5824,7 +5922,7 @@ async def test_agent_fallback_preserves_every_baseline_path_and_uses_page_metada
     assert "2026年09月" not in incoming_relative
     assert not (candidate / "Agent失败残留.md").exists()
     assert processed["_filesystem_capacity_exempt"] is True
-    assert len(_FakeDirectModel.instances) == (1 if fallback_profile == "balanced" else 0)
+    assert len(_FakeDirectModel.instances) == 1
     assert len(partition_validation_calls) == 1
     validated_root, validation_kwargs = partition_validation_calls[0]
     assert validated_root == candidate
@@ -5941,7 +6039,7 @@ async def test_direct_balanced_fallback_to_rules_reclusters_over_capacity_contex
 
         async def invoke(self, messages: list[object], **kwargs: object) -> object:
             del messages, kwargs
-            raise RuntimeError("balanced model unavailable")
+            return "not-json"
 
     monkeypatch.setattr(context_pipeline, "Model", FailingModel)
     sandbox = tmp_path / "sandbox"
@@ -5977,7 +6075,7 @@ async def test_direct_balanced_fallback_to_rules_reclusters_over_capacity_contex
 
 
 @pytest.mark.asyncio
-async def test_filesystem_agent_root_layout_failure_falls_back_from_clean_baseline(
+async def test_filesystem_agent_root_layout_failure_does_not_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6030,16 +6128,16 @@ async def test_filesystem_agent_root_layout_failure_falls_back_from_clean_baseli
     ]
     monkeypatch.setattr(context_pipeline, "Model", _FakeDirectModel)
 
-    result = await service._filesystem_with_fallback(
-        run_id="run-progress",
-        processed=processed,
-        sandbox=sandbox,
-        batch=_batch(),
-    )
+    with pytest.raises(ExecutionError, match="root may only contain"):
+        await service._filesystem_with_fallback(
+            run_id="run-progress",
+            processed=processed,
+            sandbox=sandbox,
+            batch=_batch(),
+        )
 
-    assert result == "balanced"
-    assert not (sandbox / "context" / "Agent 根层残留.md").exists()
-    assert all(entry.name == "description.md" or entry.is_dir() for entry in (sandbox / "context").iterdir())
+    assert len(_page_model_calls()) == 0
+    assert not list((tmp_path / "workspace" / "context").rglob("*.md"))
 
 
 @pytest.mark.asyncio
@@ -6052,6 +6150,7 @@ async def test_filesystem_rules_fallback_discards_failed_candidate(
     service = ContextPipelineService(home=tmp_path, config=_config("agent"), input_queue=asyncio.Queue())
     sandbox = tmp_path / "sandbox"
     sandbox.mkdir()
+    source_id = _write_atomic_source(tmp_path / "workspace" / "source-meta")
     processed = {
         "documents": [
             {
@@ -6066,18 +6165,21 @@ async def test_filesystem_rules_fallback_discards_failed_candidate(
     }
 
     async def failed_agent(*, sandbox_path: Path, **kwargs: object) -> str:
-        del kwargs
-        rogue = sandbox_path / "context" / "rogue.md"
+        rogue = sandbox_path / "context" / "invalid" / "rogue.md"
         rogue.parent.mkdir(parents=True, exist_ok=True)
-        rogue.write_text("failed Agent candidate", encoding="utf-8")
-        raise build_error(StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR, error_msg="invalid output")
+        rogue.write_text(
+            "failed Agent candidate\n[[ref:0]]\n",
+            encoding="utf-8",
+        )
+        _exhausted_agent_result(sandbox_path, kwargs["validate_result"])
 
     async def failed_balanced(**kwargs: object) -> tuple[set[str], int]:
         del kwargs
         rogue = sandbox / "context" / "balanced-rogue.md"
         rogue.parent.mkdir(parents=True, exist_ok=True)
         rogue.write_text("failed balanced candidate", encoding="utf-8")
-        raise build_error(StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR, error_msg="invalid output")
+        from openjiuwen.harness.personal_context._organization import quality_error
+        raise quality_error("balanced_response", "two complete malformed responses", exhausted=True)
 
     monkeypatch.setattr(context_pipeline, "run_personal_context_agent", failed_agent)
     monkeypatch.setattr(service, "_filesystem_balanced_model_attempt", failed_balanced)
@@ -6087,11 +6189,13 @@ async def test_filesystem_rules_fallback_discards_failed_candidate(
         processed=processed,
         sandbox=sandbox,
         batch=_batch(),
+        source_ids_by_logical_id={"notes/one": source_id},
+        alias_targets={"[[ref:0]]": source_id},
     )
 
     assert result == "rules"
     assert sorted(entry.name for entry in sandbox.iterdir()) == ["context", "inputs"]
-    assert not (sandbox / "context" / "rogue.md").exists()
+    assert not (sandbox / "context" / "invalid" / "rogue.md").exists()
     assert not (sandbox / "context" / "balanced-rogue.md").exists()
     source_page = next(iter(context_pipeline._managed_pages_by_source(sandbox / "context").values()))
     assert source_page.is_file()
@@ -6160,21 +6264,26 @@ async def test_filesystem_agent_missing_markdown_link_does_not_force_fallback(
 
 
 @pytest.mark.asyncio
-async def test_balanced_invalid_output_does_not_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("initial_response", ["invalid_json", "empty_complete"])
+async def test_balanced_invalid_output_repairs_once_at_same_level(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial_response: str,
+) -> None:
+    from openjiuwen.core.foundation.llm import AssistantMessage
+
     service = ContextPipelineService(home=tmp_path, config=_config("balanced"), input_queue=asyncio.Queue())
     sandbox = tmp_path / "sandbox"
     sandbox.mkdir()
     _FakeDirectModel.instances.clear()
     _FakeDirectModel.outputs = [
-        "bad-1",
+        AssistantMessage(content="", finish_reason="stop") if initial_response == "empty_complete" else "bad-1",
         json.dumps(
             {
                 "items": [
                     {
                         "item_index": 0,
-                        "summary": "This output must remain unused.",
-                        "page_title": "Unused page title",
-                        "keywords": [str("Unused page title")[:40]],
+                        "summary": "Corrected summary.",
+                        "page_title": "Corrected page title",
+                        "keywords": [str("Corrected page title")[:40]],
                     }
                 ],
             }
@@ -6200,11 +6309,11 @@ async def test_balanced_invalid_output_does_not_retry(tmp_path: Path, monkeypatc
         sandbox=sandbox,
         batch=_batch(),
     )
-    assert result == "rules"
+    assert result == "balanced"
     calls = _page_model_calls()
-    assert len(calls) == 1
+    assert len(calls) == 2
     assert len(calls[0][0]) == 1
-    assert len(_FakeDirectModel.outputs) == 0  # Subsequent calls are directory requests, not page retries.
+    assert json.loads(calls[1][0][0].content.rsplit("\n", 1)[1])["items"][0]["item_index"] == 0
 
 
 @pytest.mark.asyncio
@@ -6325,12 +6434,21 @@ async def test_source_ref_alias_survives_balanced_enrichment(
 
 
 @pytest.mark.asyncio
-async def test_balanced_model_error_publishes_rules_candidate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("failure", ["io", "interrupted", "missing_response"])
+async def test_balanced_request_failure_does_not_publish_rules_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    from openjiuwen.core.foundation.llm import AssistantMessage
+
     service = ContextPipelineService(home=tmp_path, config=_config("balanced"), input_queue=asyncio.Queue())
     sandbox = tmp_path / "sandbox"
     sandbox.mkdir()
     _FakeDirectModel.instances.clear()
-    _FakeDirectModel.outputs = [OSError("disk failure")]
+    _FakeDirectModel.outputs = [{
+        "io": OSError("disk failure"),
+        "interrupted": AssistantMessage(content='{"items": [', finish_reason="length"),
+        "missing_response": None,
+    }[failure]]
     monkeypatch.setattr("openjiuwen.harness.personal_context.context_pipeline.Model", _FakeDirectModel)
     processed = {
         "documents": [
@@ -6345,18 +6463,85 @@ async def test_balanced_model_error_publishes_rules_candidate(tmp_path: Path, mo
         "deleted_ids": [],
         "actual_profile": "balanced",
     }
-    assert (
+    with pytest.raises(BaseError) as raised:
         await service._filesystem_with_fallback(
-            run_id="run-progress",
-            processed=processed,
-            sandbox=sandbox,
-            batch=_batch(),
+            run_id="run-progress", processed=processed, sandbox=sandbox, batch=_batch(),
         )
-        == "rules"
-    )
+    assert _profile_fallback_allowed(raised.value) is False
+    if failure == "io":
+        assert "filesystem candidate could not be prepared" in str(raised.value)
+    else:
+        expected = "was not completed" if failure == "interrupted" else "has no textual result"
+        assert expected in str(raised.value)
     assert len(_page_model_calls()) == 1
-    source_page = next(iter(context_pipeline._managed_pages_by_source(sandbox / "context").values()))
-    assert "Processed text." in source_page.read_text(encoding="utf-8")
+    assert not context_pipeline._managed_pages_by_source(sandbox / "context")
+    assert not processed.get("_filesystem_candidate_prepared")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_stage", ["page", "directory"])
+@pytest.mark.parametrize("failures", [1, 4])
+async def test_balanced_host_retry_recovers_or_reports_request_failure(
+    tmp_path: Path, failed_stage: str, failures: int,
+) -> None:
+    from openjiuwen.harness.rails.model_anomaly_detection_rail import ModelAnomalyDetectionRail
+
+    attempts: dict[str, int] = {}
+
+    class TransientModel:
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+        async def invoke(self, messages: list[object]) -> str:
+            payload = json.loads(str(getattr(messages[0], "content")).rsplit("\n", 1)[1])
+            stage = "page" if "items" in payload else "directory"
+            key = json.dumps(payload, sort_keys=True)
+            attempts[key] = attempts.get(key, 0) + 1
+            if stage == failed_stage and attempts[key] <= failures:
+                raise build_error(StatusCode.MODEL_CALL_FAILED, error_msg="request timed out")
+            if stage == "page":
+                items = [
+                    {"item_index": item["item_index"], "summary": "整理后的材料内容。",
+                     "keywords": ["知识整理"], "page_title": "材料记录"}
+                    for item in payload["items"]
+                ]
+            else:
+                items = [
+                    {"directory_id": item["directory_id"], "directory_title": "材料",
+                     "directory_description": "本目录收录材料记录。"}
+                    for item in payload.get("directories", [payload])
+                ]
+            return json.dumps({"items": items}, ensure_ascii=False)
+
+    service = ContextPipelineService(
+        home=tmp_path, config=_config("balanced"), input_queue=asyncio.Queue(),
+        model_factory=TransientModel,
+    )
+    # Assign the injected policy separately so the pre-fix pipeline can also run
+    # this regression and demonstrate the missing retry/terminal-error wiring.
+    service._model_retry_factory = lambda: ModelAnomalyDetectionRail(transient_base_delay_seconds=0)
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    processed = {
+        "documents": [{"logical_id": "notes/one", "revision_id": "rev-1",
+                       "title": "One", "markdown": "Processed text.\n"}],
+        "blocks": [], "deleted_ids": [], "actual_profile": "balanced",
+    }
+    call = service._filesystem_with_fallback(
+        run_id="run-retry", processed=processed, sandbox=sandbox, batch=_batch(),
+    )
+    if failures == 4 and failed_stage == "page":
+        with pytest.raises(BaseError, match="request timed out") as raised:
+            await call
+        assert _profile_fallback_allowed(raised.value) is False
+        assert max(attempts.values()) == 4
+        assert "_filesystem_candidate_profile" not in processed
+    else:
+        assert await call == "balanced"
+        assert max(attempts.values()) == (4 if failures == 4 else 2)
+        if failures == 4:
+            assert processed["_organization_auxiliary_errors"]
+            assert len(processed["documents"]) == 1
 
 
 @pytest.mark.asyncio
@@ -6823,7 +7008,7 @@ async def test_filesystem_fallback_downshifts_after_deterministic_processing(
         profiles.append(profile)
         content = str(getattr(messages[0], "content", ""))
         _assert_new_wiki_prompt(content)
-        raise RuntimeError("filesystem agent unavailable")
+        _exhausted_agent_result(kwargs["sandbox_path"], kwargs["validate_result"])
 
     monkeypatch.setattr("openjiuwen.harness.personal_context.context_pipeline.run_personal_context_agent", mixed_agent)
     _FakeDirectModel.instances.clear()
@@ -6860,16 +7045,15 @@ async def test_filesystem_agent_without_page_output_falls_back_before_publish(
     service = ContextPipelineService(home=tmp_path, config=_config("agent"), input_queue=queue)
 
     async def long_path_agent(*, messages: list[object], **kwargs: object) -> str:
-        del kwargs
         content = str(getattr(messages[0], "content", ""))
         _assert_new_wiki_prompt(content)
-        return "done"
+        _exhausted_agent_result(kwargs["sandbox_path"], kwargs["validate_result"])
 
     monkeypatch.setattr(
         "openjiuwen.harness.personal_context.context_pipeline.run_personal_context_agent", long_path_agent
     )
     _FakeDirectModel.instances.clear()
-    _FakeDirectModel.outputs = ["not-json"]
+    _FakeDirectModel.outputs = ["not-json", "not-json"]
     monkeypatch.setattr(context_pipeline, "Model", _FakeDirectModel)
     await service.start()
     await _submit_run(queue, _batch())
@@ -6903,7 +7087,10 @@ async def test_filesystem_agent_rejects_undeclared_context_files(
     _FakeDirectModel.outputs = ["not-json"]
     monkeypatch.setattr("openjiuwen.harness.personal_context.context_pipeline.Model", _FakeDirectModel)
     await service.start()
-    await _submit_run(queue, _batch())
+    with pytest.raises(BaseError, match="non-Markdown"):
+        await _submit_run(queue, _batch())
+    assert len(_page_model_calls()) == 0
+    assert not list((tmp_path / "workspace" / "context").rglob("not-declared.txt"))
     assert not (tmp_path / "workspace" / "source-proofs").exists()
     await service.stop(timeout_seconds=1)
 
@@ -6930,6 +7117,8 @@ async def test_agent_reads_materialized_candidate_copy_inside_read_only_sandbox(
             page.parent.mkdir(parents=True, exist_ok=True)
             page.write_text("# Agent\n\nAgent filesystem result. [[ref:0]]\n", encoding="utf-8")
             (sandbox_path / "context" / "description.md").write_text("# Agent root\n", encoding="utf-8")
+            context_pipeline._render_context_navigation(sandbox_path / "context")
+            assert kwargs["validate_result"]("done", sandbox_path) == []
             return "done"
         raise AssertionError("Processing must not call DeepAgent")
 
@@ -7021,7 +7210,7 @@ async def test_materialized_source_is_copied_once_and_not_exposed_to_balanced_fa
         for _ in range(2):
             observed_contents.append((sandbox_path / "materialized-source" / "README.md").read_bytes())
             validate_result("invalid", sandbox_path)
-        raise RuntimeError("model output remained invalid")
+        _exhausted_agent_result(sandbox_path, validate_result)
 
     original_balanced = service._filesystem_balanced_model_attempt
     _FakeDirectModel.instances.clear()
@@ -7187,8 +7376,8 @@ async def test_deterministic_processing_error_fails_without_model_fallback_or_pu
         await service.stop(timeout_seconds=1)
 
 
-def test_plain_value_error_remains_eligible_for_filesystem_model_output_repair() -> None:
-    assert _profile_fallback_allowed(ValueError("filesystem model output is invalid"))
+def test_plain_value_error_cannot_authorize_filesystem_fallback() -> None:
+    assert not _profile_fallback_allowed(ValueError("filesystem model output is invalid"))
 
 
 def test_short_references_resolve_at_each_context_depth(tmp_path: Path) -> None:
@@ -7626,3 +7815,78 @@ async def test_balanced_reports_group_level_progress(tmp_path: Path, monkeypatch
     assert organizing == sorted(organizing)
     # Two five-document page groups complete inside stage one (30-70).
     assert [percent for percent in organizing if 30 < percent <= 70] == [50, 70]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,completed",
+    [("initial_timeout", set()), ("repair_timeout", {"notes/0", "notes/2"}),
+     ("dependent_quality", {"notes/2"}), ("unsafe_after_quality", set())],
+)
+async def test_agent_partial_output_requires_complete_turn_and_keeps_body_dependencies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, completed: set[str],
+) -> None:
+    from openjiuwen.harness.personal_context.agent_support import _agent_error
+    from openjiuwen.harness.personal_context._organization import organization_diagnostic
+    from openjiuwen.harness.personal_context.context_levels import read_levels
+
+    queue: asyncio.Queue[object] = asyncio.Queue()
+    service = ContextPipelineService(home=tmp_path, config=_config("agent"), input_queue=queue)
+    lower_calls = []
+
+    async def lower_profile(**kwargs):
+        lower_calls.append(kwargs)
+        raise AssertionError("no downgrade after success or request failure")
+
+    async def agent(*, sandbox_path: Path, validate_result: Any, **kwargs):
+        root = sandbox_path / "context"
+        for index in range(3):
+            page = root / "topic" / f"page{index}.md"
+            page.parent.mkdir(parents=True, exist_ok=True)
+            body = f"# Page {index}\n\nComplete body {index}. [[ref:{index}]]\n"
+            if index == 1:
+                body += "# Invalid second heading\n"
+            if index == 0 and mode == "dependent_quality":
+                body += "[Depends on page 1](page1.md)\n"
+            page.write_text(body, encoding="utf-8")
+        context_pipeline._render_context_navigation(root)
+        if mode == "initial_timeout":
+            raise _agent_error("request failed", fallback_allowed=False) from TimeoutError("private timeout")
+        if mode == "unsafe_after_quality":
+            (root / "topic" / "unsafe.txt").write_text("must never be discarded to hide an error", encoding="utf-8")
+            validate_result("done", sandbox_path)
+            raise AssertionError("unsafe candidate must be rejected")
+        assert validate_result("done", sandbox_path)
+        if mode == "repair_timeout":
+            (root / "topic" / "page0.md").write_text("# Interrupted half edit\n", encoding="utf-8")
+            raise _agent_error("request failed", fallback_allowed=False) from TimeoutError("private timeout")
+        raise _agent_error("quality repairs exhausted", repair_exhausted=True)
+
+    monkeypatch.setattr(context_pipeline, "run_personal_context_agent", agent)
+    monkeypatch.setattr(service, "_filesystem_balanced_model_attempt", lower_profile)
+    await service.start()
+    try:
+        outcomes = []
+        for tag, payload in (("batch", _processing_batch(3)), ("finish", None)):
+            future = asyncio.get_running_loop().create_future()
+            await queue.put((tag, "local", "run-partial", payload, future))
+            outcomes.append(await future)
+        outcome = outcomes[-1]
+        assert outcome["completed_ids"] == completed
+        assert set(outcome["errors"]) == {"notes/0", "notes/1", "notes/2"} - completed
+        assert lower_calls == []
+        root = tmp_path / "workspace" / "context"
+        levels = read_levels(tmp_path)
+        for index in range(3):
+            page = root / "topic" / f"page{index}.md"
+            if f"notes/{index}" in completed:
+                assert f"Complete body {index}" in page.read_text(encoding="utf-8")
+                assert levels[f"topic/page{index}.md"] == "agent"
+            else:
+                assert not page.exists()
+                assert f"topic/page{index}.md" not in levels
+        if mode.endswith("timeout"):
+            assert all(organization_diagnostic(error, item_ref="item", failed_at="now")["message"]
+                       == "PCS_ORGANIZATION_TIMEOUT" for error in outcome["errors"].values())
+    finally:
+        await service.stop(timeout_seconds=2)

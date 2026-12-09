@@ -1818,8 +1818,16 @@ async def test_rules_rejects_malformed_managed_navigation_markers(tmp_path: Path
         await asyncio.wait_for(asyncio.shield(completion), timeout=2)
         finish = asyncio.get_running_loop().create_future()
         await queue.put(("finish", "local", "run-malformed", None, finish))
-        with pytest.raises(BaseError):
-            await asyncio.wait_for(asyncio.shield(finish), timeout=2)
+        outcome = await asyncio.wait_for(asyncio.shield(finish), timeout=2)
+        assert outcome["completed_ids"] == set()
+        assert set(outcome["errors"]) == {_item()["logical_id"]}
+        error = outcome["errors"][_item()["logical_id"]]
+        assert isinstance(error, BaseError)
+        assert "managed Markdown block markers are malformed" in str(error)
+        assert list(description.parent.rglob("*.md")) == [description]
+        assert description.read_text(encoding="utf-8") == (
+            "# Agent 门户\n\n<!-- personal-context:navigation:start -->\n未闭合区块。\n"
+        )
     finally:
         if not completion.done():
             completion.cancel()

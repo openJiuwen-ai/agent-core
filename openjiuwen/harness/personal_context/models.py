@@ -56,6 +56,24 @@ def _validate_capacity_maintenance(value: object) -> None:
             raise ValueError("invalid capacity maintenance count")
 
 
+def _validate_vision_processing(value: object) -> None:
+    counts = {"images_total", "images_succeeded", "images_failed", "images_skipped"}
+    if not isinstance(value, dict) or set(value) - {"text_succeeded_image_failed_items"} != counts | {"usage"}:
+        raise ValueError("invalid vision processing fields")
+    if any(type(value[key]) is not int or value[key] < 0 for key in counts):
+        raise ValueError("invalid vision processing count")
+    if value["images_total"] != sum(value[key] for key in counts - {"images_total"}):
+        raise ValueError("inconsistent vision processing counts")
+    text_only = value.get("text_succeeded_image_failed_items", 0)
+    if type(text_only) is not int or not 0 <= text_only <= value["images_failed"]:
+        raise ValueError("invalid text-only result count")
+    usage = value["usage"]
+    if not isinstance(usage, dict) or set(usage) != {"input_tokens", "output_tokens", "unknown_calls"}:
+        raise ValueError("invalid vision processing usage")
+    if any(type(count) is not int or count < 0 for count in usage.values()):
+        raise ValueError("invalid vision processing usage count")
+
+
 def _json_size(value: object, *, field_name: str, max_bytes: int | None = None) -> None:
     """Validate that a value is JSON encodable and optionally bounded."""
     try:
@@ -128,13 +146,15 @@ class PersonalContextStatus(BaseModel):
         value: dict[str, dict[str, object]],
     ) -> dict[str, dict[str, object]]:
         for service_id, progress in value.items():
-            if not service_id or set(progress) - {"capacity_maintenance", "token_usage"} not in (
+            if not service_id or set(progress) - {"capacity_maintenance", "token_usage", "vision_processing"} not in (
                 _FETCH_RUN_PROGRESS_FIELDS,
                 _FETCH_RUN_PROGRESS_FIELDS | _FETCH_RUN_RESULT_FIELDS,
             ):
                 raise ValueError("fetch run progress has an invalid shape")
             if "capacity_maintenance" in progress:
                 _validate_capacity_maintenance(progress["capacity_maintenance"])
+            if "vision_processing" in progress:
+                _validate_vision_processing(progress["vision_processing"])
             if progress["service_id"] != service_id:
                 raise ValueError("fetch run progress service_id does not match its key")
             run_state = progress["run_state"]
@@ -207,8 +227,9 @@ class PersonalContextStatus(BaseModel):
                     raise ValueError("fetch run progress item_error failed_at must be RFC 3339") from exc
                 if parsed_failed_at.tzinfo is None:
                     raise ValueError("fetch run progress item_error failed_at must include a timezone")
-            if len(item_errors) + omitted != quarantined:
-                raise ValueError("fetch run progress quarantined diagnostics are inconsistent")
+            diagnostic_count = len(item_errors) + omitted
+            if not quarantined <= diagnostic_count <= quarantined + failed:
+                raise ValueError("fetch run progress item and quarantined diagnostics are inconsistent")
             if run_state == "succeeded":
                 if completed != total or failed != 0:
                     raise ValueError("succeeded fetch run progress requires all items completed")
@@ -232,7 +253,10 @@ class PersonalContextStatus(BaseModel):
                 elif not isinstance(last_error, str) or not last_error.strip() or len(last_error) > 512:
                     raise ValueError("system failure progress requires a bounded last_error")
             elif last_error is not None:
-                raise ValueError("only failed fetch run progress may contain last_error")
+                if run_state not in {"succeeded", "partial_succeeded"}:
+                    raise ValueError("only terminal fetch run progress may contain a bounded last_error")
+                if not isinstance(last_error, str) or not last_error.strip() or len(last_error) > 512:
+                    raise ValueError("only terminal fetch run progress may contain a bounded last_error")
             if percent == 100 and run_state not in {"succeeded", "partial_succeeded", "failed"}:
                 raise ValueError("only terminal fetch run progress may be 100 percent")
         return value
@@ -271,6 +295,34 @@ class RawChangeItem(BaseModel):
     original_ref: str = Field(min_length=1)
     metadata: dict[str, object] = Field(default_factory=dict)
     raw_snapshot: str | bytes | None = None
+    text_content: str | None = Field(default=None, max_length=2_000_000)
+    visual_text: str | None = Field(default=None, max_length=2_000_000)
+    images: tuple[dict[str, object], ...] = Field(default=(), max_length=8)
+
+    @field_validator("images")
+    @classmethod
+    def validate_images(cls, value: tuple[dict[str, object], ...]) -> tuple[dict[str, object], ...]:
+        ids: set[str] = set()
+        for image in value:
+            if set(image) - {"id", "path", "mime_type", "caption", "page", "error"}:
+                raise ValueError("image contains unsupported fields")
+            image_id = image.get("id")
+            if not isinstance(image_id, str):
+                raise ValueError("image id must be bounded and unique")
+            if not image_id or len(image_id) > 128 or image_id in ids:
+                raise ValueError("image id must be bounded and unique")
+            ids.add(image_id)
+            if not isinstance(image.get("path"), str) or len(image["path"]) > 4096:
+                raise ValueError("image path must be a bounded string")
+            if image.get("mime_type") not in {"image/png", "image/jpeg"}:
+                raise ValueError("image mime_type must be PNG or JPEG")
+            if "page" in image and (type(image["page"]) is not int or image["page"] < 1):
+                raise ValueError("image page must be positive")
+            for field in ("caption", "error"):
+                if field in image and (not isinstance(image[field], str) or len(image[field]) > 512):
+                    raise ValueError("image description must be a bounded string")
+        _json_size(value, field_name="images", max_bytes=64 * 1024)
+        return value
 
     @model_validator(mode="before")
     @classmethod
