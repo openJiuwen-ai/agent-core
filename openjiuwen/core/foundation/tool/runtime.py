@@ -150,6 +150,8 @@ class ToolRuntime:
         parameter = getattr(tool, "background_request_parameter", None)
         if isinstance(parameter, str) and inputs.get(parameter) is True:
             return 0.0
+        if not policy.allow_auto_background:
+            return None
         threshold = policy.auto_background_after_ms
         return threshold / 1000 if threshold is not None and threshold > 0 else None
 

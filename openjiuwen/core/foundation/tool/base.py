@@ -85,7 +85,9 @@ class ToolBackgroundConfig(BaseModel):
     """Framework-only background execution policy declared by a tool."""
 
     allow_background: bool = False
-    auto_background_after_ms: int | None = None
+    # Automatic handoff needs both switches; a missing or non-positive threshold disables it.
+    allow_auto_background: bool = False
+    auto_background_after_ms: int | None = 10_000
     excerpt_max_chars: int = 4000
 
 

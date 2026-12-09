@@ -78,7 +78,7 @@ class PowerShellTool(Tool):
     ) -> None:
         card = build_tool_card("powershell", "PowerShellTool", language, agent_id=agent_id)
         if supports_managed_shell(operation):
-            card.background = ToolBackgroundConfig(allow_background=True)
+            card.background = ToolBackgroundConfig(allow_background=True, allow_auto_background=True)
         super().__init__(card)
         self._operation = operation
         self._permission = PermissionConfig(
