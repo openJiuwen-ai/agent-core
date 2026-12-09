@@ -7,7 +7,9 @@ This module provides task management functionality for agent teams.
 """
 
 import json
+import os
 import shutil
+import tempfile
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
@@ -1211,12 +1213,80 @@ class TeamTaskManager:
         return self._task_plan_dir(task_id) / "plans" / f"{safe_plan_id}.md"
 
     @staticmethod
-    def _resolve_submitted_plan_path(plan_path: str) -> Path:
+    def _plan_source_roots(plans_dir: Path) -> list[Path]:
+        """Roots a member-authored plan file may live under.
+
+        ``submit_plan`` copies the source into managed plan storage, so the
+        source must be a file the member could legitimately have written.
+        Accept the same roots the fs sandbox uses (agent workspace, project
+        root, cwd), the shared team workspace, and the managed plan storage
+        itself (a member may re-submit an existing snapshot). The parent of
+        ``plans_dir`` is deliberately excluded: it can be an operator-chosen
+        data directory whose siblings are outside the member's workspace.
+        """
+        try:
+            from openjiuwen.core.sys_operation.cwd import (
+                get_cwd,
+                get_project_root,
+                get_team_workspace,
+                get_workspace,
+            )
+
+            workspace = get_workspace()
+            team_workspace = get_team_workspace()
+            raw_roots = [
+                workspace,
+                team_workspace,
+                get_project_root(),
+                get_cwd(),
+            ]
+        except Exception as exc:
+            # The security boundary must not silently widen to the process
+            # cwd: fall back to managed plan storage only.
+            team_logger.warning(
+                "submit_plan could not read agent cwd roots (%s); plan sources "
+                "are limited to managed plan storage",
+                type(exc).__name__,
+            )
+            raw_roots = []
+
+        if raw_roots and raw_roots[0] is None and raw_roots[1] is None:
+            team_logger.warning(
+                "submit_plan found no agent workspace or team workspace; plan "
+                "sources also accept the project root and cwd defaults"
+            )
+
+        roots: list[Path] = []
+        for root in raw_roots + [plans_dir]:
+            if not root:
+                continue
+            try:
+                resolved = Path(root).expanduser().resolve()
+            except (RuntimeError, OSError):
+                # A root that cannot be resolved grants nothing; skipping it
+                # keeps the remaining roots fail-closed.
+                continue
+            if resolved not in roots:
+                roots.append(resolved)
+        return roots
+
+    @staticmethod
+    def _is_within(path: Path, root: Path) -> bool:
+        try:
+            path.relative_to(root)
+            return True
+        except ValueError:
+            return False
+
+    def _resolve_submitted_plan_path(self, plan_path: str) -> Path:
         raw_path = str(plan_path or "").strip()
         if not raw_path:
             raise ValueError("submit_plan requires plan_path")
 
-        submitted_path = Path(raw_path).expanduser()
+        try:
+            submitted_path = Path(raw_path).expanduser()
+        except (RuntimeError, OSError) as exc:
+            raise ValueError(f"submit_plan plan_path cannot be resolved: {raw_path}") from exc
         if not submitted_path.is_absolute():
             try:
                 from openjiuwen.core.sys_operation.cwd import get_cwd
@@ -1225,10 +1295,78 @@ class TeamTaskManager:
             except Exception:
                 base_dir = Path.cwd()
             submitted_path = base_dir / submitted_path
-        submitted_path = submitted_path.resolve()
+        try:
+            submitted_path = submitted_path.resolve()
+        except (RuntimeError, OSError) as exc:
+            raise ValueError(f"submit_plan plan_path cannot be resolved: {raw_path}") from exc
+        # Check the root boundary before touching the filesystem so an outside
+        # path always reports "outside" rather than becoming an existence
+        # oracle for host files.
+        roots = self._plan_source_roots(self.plans_dir)
+        if not any(self._is_within(submitted_path, root) for root in roots):
+            raise ValueError(f"submit_plan plan_path is outside the allowed plan roots: {submitted_path}")
         if not submitted_path.is_file():
             raise FileNotFoundError(f"submit_plan plan_path does not exist or is not a file: {submitted_path}")
         return submitted_path
+
+    def _discard_snapshot(self, target: Path) -> None:
+        """Best-effort removal of a partially written plan snapshot.
+
+        The removal only happens when the target still sits in the managed
+        plan directory; a redirected parent must not turn cleanup into an
+        outside-file unlink.
+        """
+        try:
+            plans_root = self.plans_dir.expanduser().resolve()
+            expected_target = plans_root / target.relative_to(self.plans_dir)
+            if target.parent.resolve() != expected_target.parent:
+                return
+            expected_target.unlink(missing_ok=True)
+        except (OSError, RuntimeError, ValueError):
+            team_logger.warning("submit_plan failed to remove partial snapshot %s", target)
+
+    def _snapshot_plan_source(self, source: Path, target: Path) -> None:
+        """Copy the plan source into managed storage without following links.
+
+        The write goes to a temp file in the resolved plan directory and is
+        then atomically renamed over the target, so a symlink pre-created at
+        the target path is replaced rather than followed. The target parent
+        must resolve inside the managed plan directory; a redirected directory
+        is rejected before anything is written. ``OSError`` propagates so the
+        caller can return ``success=False`` before task state changes.
+        """
+        plans_root = self.plans_dir.expanduser().resolve()
+        expected_target = plans_root / target.relative_to(self.plans_dir)
+        plans_root.mkdir(parents=True, exist_ok=True)
+        # Walk the directory chain without following links: an existing
+        # symlink/junction must not redirect the snapshot outside the managed
+        # plan directory, and missing components are created one level at a
+        # time so nothing is created through a link.
+        expected_parent = plans_root
+        for part in expected_target.parent.relative_to(plans_root).parts:
+            expected_parent = expected_parent / part
+            if expected_parent.is_symlink() or expected_parent.resolve() != expected_parent:
+                raise PermissionError(f"plan storage directory was redirected: {expected_parent}")
+            if expected_parent.exists():
+                if not expected_parent.is_dir():
+                    raise PermissionError(f"plan storage path is not a directory: {expected_parent}")
+            else:
+                expected_parent.mkdir()
+        if target.parent.resolve() != expected_parent:
+            raise PermissionError(f"plan storage directory was redirected: {target.parent}")
+        if source == expected_target:
+            return
+        fd, temp_name = tempfile.mkstemp(prefix=".plan-", suffix=".tmp", dir=str(expected_parent))
+        try:
+            with os.fdopen(fd, "wb") as target_file, open(source, "rb") as source_file:
+                shutil.copyfileobj(source_file, target_file)
+            os.replace(temp_name, expected_target)
+        except BaseException:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+            raise
 
     async def _resolve_leader_member_name(self) -> str:
         if self.leader_member_name:
@@ -1411,35 +1549,58 @@ class TeamTaskManager:
                 "message": str(exc),
             }
 
-        if task.status == TaskStatus.PENDING.value:
+        if task.status == TaskStatus.PENDING.value and self._dispatch_mode == "scheduled":
             # Scheduled dispatch owns every start, including the unassigned
             # case: a member must not self-claim a task the leader has not
             # assigned. The scheduler's scan only starts PENDING(assignee).
-            if self._dispatch_mode == "scheduled":
-                if task.assignee == member_name:
-                    # The scheduler's scan takes PENDING(assignee) to
-                    # PLANNING/IN_PROGRESS and sends the matching start
-                    # handoff; starting it here would race that scan and leave
-                    # the task without a handoff.
-                    return {
-                        "success": True,
-                        "task_id": task_id,
-                        "status": TaskStatus.PENDING.value,
-                        "pending_dispatch": True,
-                        "message": (
-                            f"Task {task_id} is waiting for the scheduler to start it; "
-                            "no plan was recorded. Submit the plan again after the start notice."
-                        ),
-                    }
+            if task.assignee == member_name:
+                # The scheduler's scan takes PENDING(assignee) to
+                # PLANNING/IN_PROGRESS and sends the matching start
+                # handoff; starting it here would race that scan and leave
+                # the task without a handoff.
                 return {
-                    "success": False,
+                    "success": True,
                     "task_id": task_id,
                     "status": TaskStatus.PENDING.value,
+                    "pending_dispatch": True,
                     "message": (
-                        f"Task {task_id} has no assignee; the scheduler starts only assigned "
-                        "tasks. Wait for the leader to assign an owner before submitting a plan."
+                        f"Task {task_id} is waiting for the scheduler to start it; "
+                        "no plan was recorded. Submit the plan again after the start notice."
                     ),
                 }
+            return {
+                "success": False,
+                "task_id": task_id,
+                "status": TaskStatus.PENDING.value,
+                "message": (
+                    f"Task {task_id} has no assignee; the scheduler starts only assigned "
+                    "tasks. Wait for the leader to assign an owner before submitting a plan."
+                ),
+            }
+
+        if task.status == TaskStatus.PLANNING.value and task.assignee != member_name:
+            return {
+                "success": False,
+                "task_id": task_id,
+                "message": f"Task {task_id} is assigned to {task.assignee}, not {member_name}",
+            }
+
+        # Snapshot the source before touching task state: a failed copy must
+        # leave the task exactly where it was, not stranded in PLANNING.
+        member_plan_path = self._task_plan_path(task_id, plan_id)
+        try:
+            self._snapshot_plan_source(submitted_plan_path, member_plan_path)
+        except (OSError, RuntimeError) as exc:
+            # The helper removes its own temp file and never writes through a
+            # redirected parent, so no target cleanup is needed here.
+            return {
+                "success": False,
+                "task_id": task_id,
+                "plan_id": plan_id,
+                "message": f"submit_plan failed to snapshot plan: {exc}",
+            }
+
+        if task.status == TaskStatus.PENDING.value:
             # Autonomous dispatch has no scheduler: the owner starts its own
             # pre-assigned task into the plan gate, while an unassigned task is
             # claimed by the first submitter. claim_task only accepts rows
@@ -1451,8 +1612,8 @@ class TeamTaskManager:
                     to_status=TaskStatus.PLANNING,
                 )
                 if not moved:
+                    self._discard_snapshot(member_plan_path)
                     return {"success": False, "task_id": task_id, "message": "Failed to reserve task for planning"}
-                active_status = TaskStatus.PLANNING.value
             else:
                 claimed = await self.db.task.claim_task(
                     task_id,
@@ -1460,24 +1621,15 @@ class TeamTaskManager:
                     to_status=TaskStatus.PLANNING,
                 )
                 if not claimed:
+                    self._discard_snapshot(member_plan_path)
                     return {"success": False, "task_id": task_id, "message": "Failed to reserve task for planning"}
-                active_status = TaskStatus.PLANNING.value
-        elif task.assignee != member_name:
-            return {
-                "success": False,
-                "task_id": task_id,
-                "message": f"Task {task_id} is assigned to {task.assignee}, not {member_name}",
-            }
+            active_status = TaskStatus.PLANNING.value
         else:
             # Already owned by this member in PLANNING (re-plan after a
             # reject). The plan gate records against it without a status
             # change.
             active_status = task.status
 
-        member_plan_path = self._task_plan_path(task_id, plan_id)
-        member_plan_path.parent.mkdir(parents=True, exist_ok=True)
-        if submitted_plan_path != member_plan_path.resolve():
-            shutil.copyfile(submitted_plan_path, member_plan_path)
         plan_record = {
             "task_id": task_id,
             "plan_id": plan_id,

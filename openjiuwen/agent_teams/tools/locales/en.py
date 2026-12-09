@@ -396,8 +396,10 @@ STRINGS: dict[str, str] = {
     "submit_plan.task_id": "Task ID to plan before execution",
     "submit_plan.plan_id": "Optional member plan ID; the system generates one when omitted. "
                            "The Leader uses this plan_id for review",
-    "submit_plan.plan_path": "Path to the member-authored Markdown plan file; the system copies "
-                             "it to a managed snapshot for Leader review",
+    "submit_plan.plan_path": "Path to the member-authored Markdown plan file. It must be inside the "
+    "member workspace, team workspace, project root, cwd, or managed plan "
+    "storage; paths outside those roots are rejected. The system copies it "
+    "to a managed snapshot for Leader review",
     # ===== approve_tool ========================================================
     # approve_tool._desc lives in descs/en/member/approve_tool.md
     "approve_tool.member_name": (
