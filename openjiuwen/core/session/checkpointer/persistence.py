@@ -221,12 +221,12 @@ def _encode_context_entry(entry: Any) -> Any:
     messages = entry.get("messages")
     has_messages = isinstance(messages, list) and any(isinstance(m, BaseMessage) for m in messages)
     offload_raw = entry.get("offload_messages")
-    has_offload = isinstance(offload_raw, dict) and any(
-        isinstance(m, BaseMessage)
-        for msgs in offload_raw.values()
-        if isinstance(msgs, list)
-        for m in msgs
-    )
+    has_offload = False
+    if isinstance(offload_raw, dict):
+        for msgs in offload_raw.values():
+            if isinstance(msgs, list) and any(isinstance(m, BaseMessage) for m in msgs):
+                has_offload = True
+                break
     if not has_messages and not has_offload:
         return entry
     encoded = dict(entry)
