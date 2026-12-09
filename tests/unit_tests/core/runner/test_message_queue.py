@@ -442,3 +442,58 @@ class TestInflightResponseOrphaning:
             await subscription.deactivate()
             await mq.stop()
 
+
+class NullStreamHandler:
+    async def handle_event(self, request: Any) -> None:
+        return None
+
+
+class PlainStreamHandler:
+    async def handle_event(self, request: Any) -> str:
+        return "plain response"
+
+
+@pytest.mark.asyncio
+class TestStreamQueueMessageResponseValidation:
+    """A StreamQueueMessage handler returning an invalid response must report
+    the validation failure itself (ValueError), not the secondary TypeError
+    raised by calling the invalid response object."""
+
+    @staticmethod
+    async def _produce_and_await(mq: MessageQueueInMemory, topic: str):
+        message = StreamQueueMessage()
+        message.payload = "anything"
+        message.response = asyncio.Future()
+        await mq.produce_message(topic, message)
+        return message
+
+    async def test_stream_handler_returning_none_reports_response_empty(self):
+        mq = MessageQueueInMemory()
+        mq.start()
+        subscription = mq.subscribe("topic_stream_null")
+        subscription.set_message_handler(NullStreamHandler().handle_event)
+        subscription.activate()
+        try:
+            message = await self._produce_and_await(mq, "topic_stream_null")
+            with pytest.raises(ValueError, match="response is empty"):
+                await asyncio.wait_for(message.response, 2)
+            assert message.error_code == StatusCode.MESSAGE_QUEUE_MESSAGE_CONSUME_ERROR.code
+        finally:
+            await subscription.deactivate()
+            await mq.stop()
+
+    async def test_stream_handler_returning_non_iterator_reports_need_async_iterator(self):
+        mq = MessageQueueInMemory()
+        mq.start()
+        subscription = mq.subscribe("topic_stream_plain")
+        subscription.set_message_handler(PlainStreamHandler().handle_event)
+        subscription.activate()
+        try:
+            message = await self._produce_and_await(mq, "topic_stream_plain")
+            with pytest.raises(ValueError, match="StreamQueueMessage need AsyncIterator response"):
+                await asyncio.wait_for(message.response, 2)
+            assert message.error_code == StatusCode.MESSAGE_QUEUE_MESSAGE_CONSUME_ERROR.code
+        finally:
+            await subscription.deactivate()
+            await mq.stop()
+
