@@ -420,6 +420,12 @@ class SkillUseRail(DeepAgentRail):
         self._skill_update_at: Dict[str, float] = {}
         self._skill_order: List[str] = []
 
+        # Names that came from ``skill_meta_provider`` in the last merge. Provider
+        # entries own their name, while their directory may live in a sandbox and
+        # need not end with that name, so enable/disable filtering keys them by
+        # ``skill.name`` instead of the directory's last segment.
+        self._provider_skill_names: Set[str] = set()
+
         # Cache evolution experience texts per skill name.
         self._evolution_texts: Dict[str, str] = {}
 
@@ -494,6 +500,9 @@ class SkillUseRail(DeepAgentRail):
         caches; they live only in the returned list (and therefore in
         ``self.skills``).
         """
+        # The filter keys provider entries by name, so the set is rebuilt on
+        # every merge (including the empty cases below) instead of accumulating.
+        self._provider_skill_names = set()
         provider = self.skill_meta_provider
         if provider is None:
             return local_skills
@@ -523,8 +532,29 @@ class SkillUseRail(DeepAgentRail):
                 continue
             seen_names.add(entry.name)
             # Copy so the rail owns its object and never mutates provider state.
-            merged.append(entry.model_copy())
+            # ``directory`` is normalised here because a provider may build the
+            # entry without model validation, leaving a plain string whose
+            # ``.name`` would raise downstream.
+            merged.append(
+                entry.model_copy(update={"directory": Path(str(entry.directory))})
+            )
+            self._provider_skill_names.add(entry.name)
         return merged
+
+    def _filter_key(self, skill: Skill) -> str:
+        """Return the enable/disable key of ``skill``.
+
+        Scanned skills keep the historic directory-name key. Provider entries
+        use ``skill.name``, since the directory of a sandbox skill need not end
+        with the name the provider registered.
+        """
+        name = str(getattr(skill, "name", "") or "")
+        if name and name in self._provider_skill_names:
+            return name
+        directory = getattr(skill, "directory", None)
+        if directory is None:
+            return name
+        return Path(str(directory)).name
 
     def _is_skill_name_allowed(self, name: str) -> bool:
         """Return whether a skill directory/name should be loaded into the rail."""
@@ -718,13 +748,13 @@ class SkillUseRail(DeepAgentRail):
     def _filter_skills(self, skills: List[Skill]) -> List[Skill]:
         """Filter skills by enabled_skills and disabled_skills.
 
-        Skills are keyed by directory name (name == the directory's last
-        segment for both scanned and provider entries).
+        Scanned skills are keyed by directory name (the historic behaviour);
+        provider entries are keyed by ``skill.name`` (see ``_filter_key``).
         """
         return [
             skill
             for skill in skills
-            if self._is_skill_name_allowed(skill.directory.name)
+            if self._is_skill_name_allowed(self._filter_key(skill))
         ]
 
     def init(self, agent):

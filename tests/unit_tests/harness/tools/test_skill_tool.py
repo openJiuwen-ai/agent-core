@@ -365,3 +365,92 @@ async def test_skill_tool_media_hint_content_keeps_directory_layout(sys_op, temp
     assert "## Directory layout" in model_text
     assert "designer/SKILL.md" in model_text
     assert SKILL_TOOL_MARKDOWN_IMAGES_HINT in model_text
+
+
+class _FakeFsItem:
+    def __init__(self, name: str, path: str):
+        self.name = name
+        self.path = path
+
+
+class _FakeFsResult:
+    def __init__(self, items):
+        self.code = 0
+        self.message = "ok"
+        self.data = SimpleNamespace(list_items=items)
+
+
+class _CanonicalizingFakeFs:
+    """Mimics a backend that resolves the queried path but reports its children.
+
+    A real fs backend resolves the requested directory before listing it, so a
+    symlink such as ``root/loop/back -> root`` lists ``root``'s children with
+    ``root``-relative paths. This stands in for that behaviour where symlinks
+    cannot be created (e.g. an unprivileged Windows run), so the cycle
+    regression is covered on every platform.
+    """
+
+    def __init__(self, tree, links):
+        self._tree = tree  # real path -> (dir names, file names)
+        self._links = links  # requested path -> real path it points at
+
+    async def list_directories(self, path, recursive=False):
+        _dirs, canonical = self._resolve(path)
+        return _FakeFsResult(
+            [_FakeFsItem(name, f"{canonical}/{name}") for name in self._tree[canonical][0]]
+        )
+
+    async def list_files(self, path, recursive=False):
+        _dirs, canonical = self._resolve(path)
+        return _FakeFsResult(
+            [_FakeFsItem(name, f"{canonical}/{name}") for name in self._tree[canonical][1]]
+        )
+
+    def _resolve(self, path):
+        canonical = self._links.get(path, path)
+        return self._tree[canonical], canonical
+
+
+@pytest.mark.asyncio
+async def test_collect_nested_skill_names_skips_symlink_cycle():
+    from openjiuwen.harness.tools.skills.skill_tool import _collect_nested_skill_names
+
+    root = "/skills/cyclic"
+    fs = _CanonicalizingFakeFs(
+        tree={
+            root: (["loop", "designer"], ["SKILL.md"]),
+            f"{root}/loop": (["back"], []),
+            f"{root}/designer": ([], ["SKILL.md"]),
+        },
+        links={f"{root}/loop/back": root},
+    )
+
+    names, truncated = await _collect_nested_skill_names(fs, root, cache={})
+
+    assert names == ["designer"]
+    assert truncated is False
+
+
+@pytest.mark.asyncio
+async def test_collect_nested_skill_names_is_depth_bounded_when_paths_not_canonical():
+    from openjiuwen.harness.tools.skills.skill_tool import (
+        _NESTED_MAX_DEPTH,
+        _collect_nested_skill_names,
+    )
+
+    root = "/skills/endless"
+
+    class _EndlessFs:
+        """Every listing reports fresh syntactic child paths: a cycle a backend
+        without canonical paths cannot expose, so only the depth bound stops it."""
+
+        async def list_directories(self, path, recursive=False):
+            return _FakeFsResult([_FakeFsItem("back", f"{path}/back")])
+
+        async def list_files(self, path, recursive=False):
+            return _FakeFsResult([_FakeFsItem("SKILL.md", f"{path}/SKILL.md")])
+
+    names, _truncated = await _collect_nested_skill_names(_EndlessFs(), root, cache={})
+
+    assert len(names) == _NESTED_MAX_DEPTH
+    assert names[0] == "back"

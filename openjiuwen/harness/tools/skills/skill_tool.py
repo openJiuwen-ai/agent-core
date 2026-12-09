@@ -25,6 +25,10 @@ from openjiuwen.harness.tools import ToolOutput
 _TREE_MAX_DEPTH = 4
 _TREE_MAX_LINES = 200
 _MAX_NESTED_SKILL_NAMES = 50
+# Hard bound for the nested-skill walk; only reached by a backend that cannot
+# report canonical child paths, i.e. one where a symlink cycle looks like an
+# ever growing chain of real directories.
+_NESTED_MAX_DEPTH = 8
 _TREE_SKIP_DIR_NAMES: frozenset[str] = frozenset({
     "output",
     "temp",
@@ -233,6 +237,28 @@ async def _append_skill_tree_lines(
     return False
 
 
+def _listing_identity(directory: str, listing: _SkillDirListing) -> str:
+    """Return the real identity of a listed directory, derived from its children.
+
+    ``fs`` backends resolve *the queried path* before listing it, so the returned
+    child paths are canonical even when ``directory`` is still a symlink path.
+    Every child of one listing therefore shares the same parent — the resolved
+    directory — which collapses a symlink pointing back to an ancestor onto that
+    ancestor's identity and stops the walk.
+
+    Listings whose children disagree on a single parent (a backend that reports
+    paths unrelated to the queried path) fall back to ``directory`` itself, so a
+    backend that cannot canonicalize only relies on the depth bound.
+    """
+    parents = {
+        str(PurePosixPath(path).parent)
+        for _, path in [*listing[0], *listing[1]]
+    }
+    if len(parents) == 1:
+        return parents.pop()
+    return str(PurePosixPath(directory))
+
+
 async def _collect_nested_skill_names(
     fs: Any,
     root: str,
@@ -244,19 +270,27 @@ async def _collect_nested_skill_names(
 
     Walks in the same pre-order as a local walk (a parent nested skill is
     listed before its own nested skills).
+
+    Symlink cycles are not collected and the walk is depth-bounded:
+    ``_listing_identity`` gives each visited directory its resolved identity, so
+    a link back to an ancestor is recognised and skipped, and
+    ``_NESTED_MAX_DEPTH`` caps any backend whose paths cannot be canonicalized.
     """
     names: List[str] = []
     truncated = False
     visited: set[str] = set()
 
-    async def _walk(directory: str, rel: str) -> None:
+    async def _walk(directory: str, rel: str, depth: int) -> None:
         nonlocal truncated
-        if truncated or directory in visited:
+        if truncated:
             return
-        visited.add(directory)
         listing = await _list_skill_dir(fs, directory, cache)
         if listing is None:
             return
+        identity = _listing_identity(directory, listing)
+        if identity in visited:
+            return
+        visited.add(identity)
         dirs, files = listing
         # ``rel`` is empty for the skill root itself, which is not a nested skill.
         if rel and any(name == _ALLOWED_SKILL_FILE_NAME for name, _ in files):
@@ -264,14 +298,16 @@ async def _collect_nested_skill_names(
             if len(names) >= max_names:
                 truncated = True
                 return
+        if depth >= _NESTED_MAX_DEPTH:
+            return
         for name, path in sorted(dirs, key=lambda entry: entry[0].lower()):
             if truncated:
                 return
             if _skill_tree_skip_name(name, is_dir=True):
                 continue
-            await _walk(path, f"{rel}/{name}" if rel else name)
+            await _walk(path, f"{rel}/{name}" if rel else name, depth + 1)
 
-    await _walk(root, "")
+    await _walk(root, "", 0)
     return names, truncated
 
 

@@ -97,6 +97,10 @@ def build_skill_registry_resolver(
     主 Agent 与子 Agent 共用；来源取目录绝对路径，注册表提供版本时一并纳入
     Manifest 身份，缺失时才返回 ``None``。
 
+    目录不在宿主上（脑手分离下 SKILL.md 与权限声明只存在于沙箱）时同样返回
+    ``None``：宿主侧不解析它的目录，也不回退到同名本地目录，按「无声明」放行。
+    这样沙箱路径不会被当作宿主路径读取。
+
     dev-stable 注意：agent-core ``SkillUseRail.skills_meta`` 是 property（0708 为
     ``get_skills_meta()`` 方法），调用方应传 ``lambda: skill_use_rail.skills_meta``。
     """
@@ -122,6 +126,14 @@ def build_skill_registry_resolver(
             if directory is None:
                 return None
             path = Path(str(directory))
+            if not path.is_dir():
+                logger.info(
+                    "[skill_authorization] skill directory is not readable on the host "
+                    "skill=%s dir=%s；按无声明处理，不在宿主侧解析沙箱路径",
+                    skill_name,
+                    path,
+                )
+                return None
             version = _registered_skill_version(skill)
             return path, str(path), version
 

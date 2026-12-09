@@ -1353,3 +1353,65 @@ async def test_skill_rail_refresh_ttl_window_skips_scan_until_expiry(tmp_path: P
     rail._last_full_refresh_ts = 0.0
     await rail.before_invoke(ctx)
     assert calls["n"] == 2
+
+
+@pytest.mark.asyncio
+async def test_provider_skill_is_filtered_by_name_not_directory(tmp_path: Path):
+    """Provider skills keep the provider-owned name as their enable/disable key.
+
+    The directory of a sandbox skill need not end with the registered name, so
+    keying provider entries by ``directory.name`` would drop them from
+    ``enabled_skills``/``disabled_skills``.
+    """
+    from openjiuwen.core.single_agent.skills.skill_manager import Skill
+
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+    _write_skill(skills_root, "local-one", "local skill")
+
+    sandbox_skill = Skill(
+        name="remote-report",
+        description="sandbox skill",
+        directory=Path("/workspace/skills/sandbox-id-7"),
+    )
+
+    rail = SkillUseRail(
+        skills_dir=str(skills_root),
+        skill_mode="all",
+        include_tools=False,
+        enabled_skills=["local-one", "remote-report"],
+        skill_meta_provider=lambda: [sandbox_skill],
+    )
+    ctx = AgentCallbackContext(agent=None, inputs=None, session=_SessionState("session-provider-key"))
+
+    await rail.before_invoke(ctx)
+
+    assert _sorted_skill_names(rail.skills) == ["local-one", "remote-report"]
+
+
+@pytest.mark.asyncio
+async def test_provider_skill_can_be_disabled_by_name(tmp_path: Path):
+    from openjiuwen.core.single_agent.skills.skill_manager import Skill
+
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+    _write_skill(skills_root, "local-one", "local skill")
+
+    sandbox_skill = Skill(
+        name="remote-report",
+        description="sandbox skill",
+        directory=Path("/workspace/skills/sandbox-id-7"),
+    )
+
+    rail = SkillUseRail(
+        skills_dir=str(skills_root),
+        skill_mode="all",
+        include_tools=False,
+        disabled_skills=["remote-report"],
+        skill_meta_provider=lambda: [sandbox_skill],
+    )
+    ctx = AgentCallbackContext(agent=None, inputs=None, session=_SessionState("session-provider-disable"))
+
+    await rail.before_invoke(ctx)
+
+    assert _sorted_skill_names(rail.skills) == ["local-one"]
