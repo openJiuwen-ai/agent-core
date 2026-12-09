@@ -55,6 +55,13 @@ class _PrefetchState:
     turn: Optional[_InterruptedTurn] = None
 
 
+def _finished_prefetch_result(task: Optional[asyncio.Task]) -> Optional[str]:
+    """Result of a prefetch that already finished; None while pending or cancelled."""
+    if task is None or not task.done() or task.cancelled():
+        return None
+    return task.result()
+
+
 class ExternalMemoryRail(DeepAgentRail):
     """External memory adapter with bounded, best-effort prefetch.
 
@@ -323,9 +330,9 @@ class ExternalMemoryRail(DeepAgentRail):
             if not query:
                 return
             turn = _InterruptedTurn(query=query, background=self._is_background_run(ctx))
-        task = state.task if state is not None else None
-        if task is not None and task.done() and not task.cancelled() and task.result() is not None:
-            turn.context = task.result()
+        context = _finished_prefetch_result(state.task if state is not None else None)
+        if context is not None:
+            turn.context = context
             turn.searched_at = state.searched_at
         key = self._session_key(ctx)
         self._interrupted_turns[key] = turn

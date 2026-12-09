@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import weakref
+from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Iterable, Optional, cast
@@ -48,6 +50,43 @@ from openjiuwen.harness.security.permission_key import DEFAULT_KEY
 from openjiuwen.harness.security.permission_checks import fail_closed_permission_callback
 
 _MISSING = object()
+
+_RUNTIME_PATH_KEYS = ("workspace_root", "project_root", "cwd")
+_RUNTIME_PATH_LIST_KEYS = ("trusted_dirs", "immutable_control_roots")
+
+
+def _resolve_path_text(raw: str) -> str:
+    try:
+        return str(Path(os.path.expandvars(raw)).expanduser().resolve(strict=False))
+    except (OSError, RuntimeError, ValueError):
+        return raw
+
+
+def _path_targets(config: Mapping[str, Any]) -> tuple[str, ...]:
+    """Resolved targets of the paths the permission guards resolve when configured.
+
+    The same config text can point somewhere else after a symlink / junction
+    (or one of its parents) is re-pointed. The guards compile the resolved
+    directory at configure time, so a moved target must trigger a republish.
+    """
+    raw: list[str] = []
+    runtime = config.get("runtime")
+    if isinstance(runtime, Mapping):
+        raw.extend(runtime.get(key) for key in _RUNTIME_PATH_KEYS)
+        for key in _RUNTIME_PATH_LIST_KEYS:
+            items = runtime.get(key)
+            if isinstance(items, (list, tuple)):
+                raw.extend(items)
+    file_guard = config.get("file_guard")
+    rules = file_guard.get("paths") if isinstance(file_guard, Mapping) else None
+    if isinstance(rules, list):
+        raw.extend(rule.get("path") for rule in rules if isinstance(rule, Mapping) and rule.get("match") != "glob")
+    external = config.get("external_directory")
+    if isinstance(external, Mapping):
+        raw.extend(key for key in external if key != "*")
+    return tuple(_resolve_path_text(item.strip()) for item in raw if isinstance(item, str) and item.strip())
+
+
 _PERMISSION_WARNINGS_PREFIX = "_permission_warnings:"
 
 TOOL_NAME_ALIASES = {
@@ -164,6 +203,8 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         # Flash fingerprint / suspend paths still read ``_static_config``.
         self._static_config: dict[str, Any] = {}
         self._published_snapshot: dict[str, Any] | None = None
+        # Resolved targets of the paths in the published config (see _path_targets)
+        self._published_path_targets: tuple[str, ...] = ()
         if config is not None:
             self.update_config(config)
         logger.info(
@@ -236,7 +277,8 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             if tool_names is not None
             else None
         )
-        if self._publish_unchanged(merged, new_tool_names):
+        path_targets = _path_targets(merged)
+        if self._publish_unchanged(merged, new_tool_names, path_targets):
             logger.debug(
                 "[PermissionEngine] permission.rail.config_unchanged key=%s",
                 self._key,
@@ -246,6 +288,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         self._static_config = deepcopy(merged)
         self._registration_released = False
         self._published_snapshot = self._registered_snapshot()
+        self._published_path_targets = path_targets
         if new_tool_names is not None:
             self._tool_names = new_tool_names
         logger.info(
@@ -303,10 +346,13 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         self,
         merged: dict[str, Any],
         tool_names: Optional[set[str]],
+        path_targets: tuple[str, ...],
     ) -> bool:
         if self._registration_released or self._published_snapshot is None:
             return False
         if merged != self._static_config:
+            return False
+        if path_targets != self._published_path_targets:
             return False
         if tool_names is not None and tool_names != self._tool_names:
             return False
