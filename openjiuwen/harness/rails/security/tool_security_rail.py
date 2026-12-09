@@ -117,6 +117,24 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             self._engine._model_name,
         )
 
+    def evaluate_global_policy_directly(
+        self, tool_name: str, tool_args: dict[str, Any], *, session_id: str | None = None,
+    ) -> tuple[PermissionLevel | None, str | None]:
+        """Evaluate this rail's configured global policy without starting an approval."""
+        fresh = self._read_permissions_snapshot(session_id)
+        if fresh is not None:
+            self.update_config(fresh)
+        return self._engine.evaluate_global_policy_directly(self._normalize_tool_name(tool_name), tool_args)
+
+    def _read_permissions_snapshot(self, session_id: str | None) -> dict[str, Any] | None:
+        hook = self._host.get_permissions_snapshot
+        if hook is None:
+            return None
+        snapshot = self._invoke_permissions_hook(hook, session_id=session_id)
+        if not isinstance(snapshot, dict):
+            raise TypeError("get_permissions_snapshot must return a dictionary")
+        return snapshot
+
     def _normalize_tool_name(self, tool_name: str) -> str:
         """Normalize tool name using aliases.
 
@@ -692,11 +710,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         fresh: dict | None = None
         if self._host.get_permissions_snapshot is not None:
             try:
-                snap = self._invoke_permissions_hook(
-                    self._host.get_permissions_snapshot,
-                    session_id=session_id,
-                )
-                fresh = snap if isinstance(snap, dict) else None
+                fresh = self._read_permissions_snapshot(session_id)
             except Exception:
                 logger.debug(
                     "[PermissionEngine] permission.rail.snapshot_failed",

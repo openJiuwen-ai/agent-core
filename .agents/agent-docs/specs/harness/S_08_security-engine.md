@@ -103,9 +103,13 @@ class PermissionEngine:
     def trusted_dirs(self) -> list[Path]
     def update_llm(self, llm: Any, model_name: str | None) -> None
     def set_permission_checks_active(self, fn: Callable[[], bool] | None) -> None
-    def check_tool_permission_directly(self, ...) -> PermissionResult
-    def evaluate_global_policy_directly(self, ...) -> PermissionResult
+    def check_tool_permission_directly(self, ...) -> tuple[PermissionLevel | None, str | None]
+    def evaluate_global_policy_directly(self, ...) -> tuple[PermissionLevel | None, str | None]
     async def check_permission(self, ...) -> PermissionResult
+
+class PermissionInterruptRail:
+    # 执行已确认的撤销命令前，按会话读取宿主权限快照，返回全局权限级别与命中规则。
+    def evaluate_global_policy_directly(self, tool_name, tool_args, *, session_id=None) -> tuple[PermissionLevel | None, str | None]
 
 class FileGuardChecker:
     def enabled(self) -> bool
