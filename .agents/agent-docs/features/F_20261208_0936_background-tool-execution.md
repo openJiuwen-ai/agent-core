@@ -70,3 +70,9 @@ design_note: 依据跨仓开发稿《后台工具执行与会话通知详细设�
 - 可跨轮读端直接承载；登记宿主回调的单请求读端结束原请求后，由宿主传稳定请求 ID 重新 attach。专用读端不承载普通排队工作，结束标记仍走原转发确认。
 - 连续系统轮达到 `max_background_system_turns`（默认 8）后，本轮仍可通知但不再允许后台启动。用户输入或交互回复重置计数；停止会话清除通知、工作项及进程。
 - Windows / Python 3.11：用真实本地 Bash 命令和测试模型验证 Core 复用读端及独立接流两条链路；58 个定向测试通过。未运行真实浏览器或外部模型。
+
+## 2026-12-09 自动转后台开关
+
+- Web 实测发现自动转后台因阈值默认 `None` 且无入口而从不生效。新增 `ToolBackgroundConfig.allow_auto_background`（默认 `False`），阈值默认改为 10000 ms；只有本地 Bash / PowerShell 卡片开启该开关，其他工具即使开启 `allow_background` 也只支持显式后台。
+- 两个参数共同决定自动交接：开关关闭、阈值为 `None` 或非正数时一直前台等待。显式 `true` 不受开关影响；`false` 或不传仍服从 ADR-0005。命令 `timeout` 不晚于阈值时按硬超时处理。
+- Windows / Python 3.11：在原 Bash / PowerShell 实机夹具中校验卡片默认值及开关关闭时不计算前台阈值；同批 254 项定向回归通过、10 项跳过，仅排除工单 02 已确认的 Windows 基线失败 `test_timeout_returns_collected_output`。未重启 Web 测试实例验证。
