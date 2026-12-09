@@ -1218,7 +1218,9 @@ class TeamTaskManager:
         source must be a file the member could legitimately have written.
         Accept the same roots the fs sandbox uses (agent workspace, project
         root, cwd), the shared team workspace, and the managed plan storage
-        itself (a member may re-submit an existing snapshot).
+        itself (a member may re-submit an existing snapshot). The parent of
+        ``plans_dir`` is deliberately excluded: it can be an operator-chosen
+        data directory whose siblings are outside the member's workspace.
         """
         try:
             from openjiuwen.core.sys_operation.cwd import (
@@ -1235,13 +1237,21 @@ class TeamTaskManager:
                 get_cwd(),
             ]
         except Exception:
-            raw_roots = [str(Path.cwd())]
+            try:
+                raw_roots = [str(Path.cwd())]
+            except OSError:
+                raw_roots = []
 
         roots: list[Path] = []
-        for root in raw_roots + [plans_dir, plans_dir.parent]:
+        for root in raw_roots + [plans_dir]:
             if not root:
                 continue
-            resolved = Path(root).expanduser().resolve()
+            try:
+                resolved = Path(root).expanduser().resolve()
+            except (RuntimeError, OSError):
+                # A root that cannot be resolved grants nothing; skipping it
+                # keeps the remaining roots fail-closed.
+                continue
             if resolved not in roots:
                 roots.append(resolved)
         return roots
@@ -1284,6 +1294,28 @@ class TeamTaskManager:
         if not submitted_path.is_file():
             raise FileNotFoundError(f"submit_plan plan_path does not exist or is not a file: {submitted_path}")
         return submitted_path
+
+    @staticmethod
+    def _discard_snapshot(target: Path) -> None:
+        """Best-effort removal of a partially written plan snapshot."""
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            team_logger.warning("submit_plan failed to remove partial snapshot %s", target)
+
+    @staticmethod
+    def _snapshot_plan_source(source: Path, target: Path) -> None:
+        """Copy the plan source into managed storage through open handles.
+
+        Opening the source once and copying from the handle avoids a second
+        path traversal in ``shutil.copyfile``. ``OSError`` propagates so the
+        caller can turn it into ``success=False`` before task state changes.
+        """
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if source == target.resolve():
+            return
+        with open(source, "rb") as source_file, open(target, "wb") as target_file:
+            shutil.copyfileobj(source_file, target_file)
 
     async def _resolve_leader_member_name(self) -> str:
         if self.leader_member_name:
@@ -1466,35 +1498,57 @@ class TeamTaskManager:
                 "message": str(exc),
             }
 
-        if task.status == TaskStatus.PENDING.value:
+        if task.status == TaskStatus.PENDING.value and self._dispatch_mode == "scheduled":
             # Scheduled dispatch owns every start, including the unassigned
             # case: a member must not self-claim a task the leader has not
             # assigned. The scheduler's scan only starts PENDING(assignee).
-            if self._dispatch_mode == "scheduled":
-                if task.assignee == member_name:
-                    # The scheduler's scan takes PENDING(assignee) to
-                    # PLANNING/IN_PROGRESS and sends the matching start
-                    # handoff; starting it here would race that scan and leave
-                    # the task without a handoff.
-                    return {
-                        "success": True,
-                        "task_id": task_id,
-                        "status": TaskStatus.PENDING.value,
-                        "pending_dispatch": True,
-                        "message": (
-                            f"Task {task_id} is waiting for the scheduler to start it; "
-                            "no plan was recorded. Submit the plan again after the start notice."
-                        ),
-                    }
+            if task.assignee == member_name:
+                # The scheduler's scan takes PENDING(assignee) to
+                # PLANNING/IN_PROGRESS and sends the matching start
+                # handoff; starting it here would race that scan and leave
+                # the task without a handoff.
                 return {
-                    "success": False,
+                    "success": True,
                     "task_id": task_id,
                     "status": TaskStatus.PENDING.value,
+                    "pending_dispatch": True,
                     "message": (
-                        f"Task {task_id} has no assignee; the scheduler starts only assigned "
-                        "tasks. Wait for the leader to assign an owner before submitting a plan."
+                        f"Task {task_id} is waiting for the scheduler to start it; "
+                        "no plan was recorded. Submit the plan again after the start notice."
                     ),
                 }
+            return {
+                "success": False,
+                "task_id": task_id,
+                "status": TaskStatus.PENDING.value,
+                "message": (
+                    f"Task {task_id} has no assignee; the scheduler starts only assigned "
+                    "tasks. Wait for the leader to assign an owner before submitting a plan."
+                ),
+            }
+
+        if task.status == TaskStatus.PLANNING.value and task.assignee != member_name:
+            return {
+                "success": False,
+                "task_id": task_id,
+                "message": f"Task {task_id} is assigned to {task.assignee}, not {member_name}",
+            }
+
+        # Snapshot the source before touching task state: a failed copy must
+        # leave the task exactly where it was, not stranded in PLANNING.
+        member_plan_path = self._task_plan_path(task_id, plan_id)
+        try:
+            self._snapshot_plan_source(submitted_plan_path, member_plan_path)
+        except (OSError, RuntimeError) as exc:
+            self._discard_snapshot(member_plan_path)
+            return {
+                "success": False,
+                "task_id": task_id,
+                "plan_id": plan_id,
+                "message": f"submit_plan failed to snapshot plan: {exc}",
+            }
+
+        if task.status == TaskStatus.PENDING.value:
             # Autonomous dispatch has no scheduler: the owner starts its own
             # pre-assigned task into the plan gate, while an unassigned task is
             # claimed by the first submitter. claim_task only accepts rows
@@ -1506,8 +1560,8 @@ class TeamTaskManager:
                     to_status=TaskStatus.PLANNING,
                 )
                 if not moved:
+                    self._discard_snapshot(member_plan_path)
                     return {"success": False, "task_id": task_id, "message": "Failed to reserve task for planning"}
-                active_status = TaskStatus.PLANNING.value
             else:
                 claimed = await self.db.task.claim_task(
                     task_id,
@@ -1515,24 +1569,15 @@ class TeamTaskManager:
                     to_status=TaskStatus.PLANNING,
                 )
                 if not claimed:
+                    self._discard_snapshot(member_plan_path)
                     return {"success": False, "task_id": task_id, "message": "Failed to reserve task for planning"}
-                active_status = TaskStatus.PLANNING.value
-        elif task.assignee != member_name:
-            return {
-                "success": False,
-                "task_id": task_id,
-                "message": f"Task {task_id} is assigned to {task.assignee}, not {member_name}",
-            }
+            active_status = TaskStatus.PLANNING.value
         else:
             # Already owned by this member in PLANNING (re-plan after a
             # reject). The plan gate records against it without a status
             # change.
             active_status = task.status
 
-        member_plan_path = self._task_plan_path(task_id, plan_id)
-        member_plan_path.parent.mkdir(parents=True, exist_ok=True)
-        if submitted_plan_path != member_plan_path.resolve():
-            shutil.copyfile(submitted_plan_path, member_plan_path)
         plan_record = {
             "task_id": task_id,
             "plan_id": plan_id,
