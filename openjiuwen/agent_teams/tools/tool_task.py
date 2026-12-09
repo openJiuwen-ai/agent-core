@@ -25,6 +25,7 @@ from openjiuwen.agent_teams.tools.tool_member import (
 )
 from openjiuwen.core.common.logging import team_logger
 from openjiuwen.core.foundation.tool.base import ToolCard
+from openjiuwen.core.sys_operation.config import LocalWorkConfig
 from openjiuwen.harness.tools.base_tool import ToolOutput
 
 if TYPE_CHECKING:
@@ -2046,6 +2047,7 @@ class SubmitPlanTool(TeamTool):
         *,
         name: str = "submit_plan",
         tool_id: str = "team.submit_plan",
+        work_config: LocalWorkConfig | None = None,
     ):
         super().__init__(
             ToolCard(
@@ -2055,6 +2057,7 @@ class SubmitPlanTool(TeamTool):
             )
         )
         self.task_manager = task_manager
+        self._work_config = work_config
         self.card.input_params = {
             "type": "object",
             "properties": {
@@ -2070,6 +2073,7 @@ class SubmitPlanTool(TeamTool):
             task_id=inputs.get("task_id"),
             plan_id=inputs.get("plan_id"),
             plan_path=inputs.get("plan_path") or "",
+            work_config=self._work_config,
         )
         return ToolOutput(
             success=bool(result.get("success")),

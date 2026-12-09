@@ -32,17 +32,15 @@ _LOG_PAYLOAD_MAX_ITEMS = 50
 # File bodies moved by fs operations are secrets as often as not (.env files,
 # key material, tokens), and a verbatim copy in the log is pure noise anyway.
 # Only the payload size is worth recording.
-_LOG_REDACTED_PARAM_KEYS = ("content",)
+_LOG_REDACTED_PARAM_KEYS = ("content", "code")
 _LOG_REDACTED_RESULT_KEYS = ("content", "chunk_content", "code_content")
 
 
 def _redact_content_value(value: Any) -> Any:
-    """Return *value* with non-empty str/bytes payloads replaced by a size marker.
-
-    Non-string payloads (None, ints, ...) and empty strings carry no file body,
-    so they pass through untouched.
-    """
-    if isinstance(value, (str, bytes)) and len(value) > 0:
+    """Replace non-empty text and binary payloads with their respective sizes."""
+    if isinstance(value, (bytes, bytearray)) and value:
+        return f"[REDACTED: {len(value)} bytes]"
+    if isinstance(value, str) and value:
         return f"[REDACTED: {len(value)} chars]"
     return value
 
