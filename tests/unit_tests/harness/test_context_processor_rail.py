@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from pydantic import ValidationError
@@ -1646,3 +1646,156 @@ async def test_before_invoke_resets_bailout_counter(tmp_path: Path):
             TOOL_ARGS_LOOP_COMPACT_BAILOUT_STATE_KEY: 0,
         }
     )
+
+
+# =============================================================================
+# Iteration checkpoint durability (history_flush) tests
+# =============================================================================
+# A rail built without ``history_flush`` used to skip the iteration checkpoint
+# silently, so a mis-assembled team rail was indistinguishable from a healthy
+# one. These tests lock in that the skip is now logged, and that the logging
+# itself can never raise (it runs inside the hook's try/except).
+
+
+def _checkpoint_ctx(agent, session, context):
+    return AgentCallbackContext(
+        agent=agent,
+        inputs=ModelCallInputs(messages=[]),
+        session=session,
+        context=context,
+    )
+
+
+@pytest.mark.asyncio
+async def test_after_react_iteration_warns_when_history_flush_missing(tmp_path: Path, caplog):
+    """A rail/context without history_flush must warn instead of returning silently."""
+    sys_operation = _make_sys_operation(tmp_path)
+    workspace = Workspace(root_path=str(tmp_path))
+    agent = _make_agent(sys_operation, workspace)
+    await agent.ensure_initialized()
+
+    rail = ContextProcessorRail()  # no history_flush
+    mock_session = Mock()
+    ctx = _checkpoint_ctx(agent, mock_session, _MockModelContext(messages=[]))
+
+    with caplog.at_level("WARNING"):
+        await rail.after_react_iteration(ctx)
+
+    assert "history_flush callback is not configured" in caplog.text
+    # Skipped checkpoint must not touch the session.
+    mock_session.update_state.assert_not_called()
+    mock_session.commit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_after_react_iteration_warns_when_history_flush_returns_false(tmp_path: Path, caplog):
+    """A transient flush failure (returns False) must warn, not silently return."""
+    sys_operation = _make_sys_operation(tmp_path)
+    workspace = Workspace(root_path=str(tmp_path))
+    agent = _make_agent(sys_operation, workspace)
+    await agent.ensure_initialized()
+
+    async def _failing_flush() -> bool:
+        return False
+
+    rail = ContextProcessorRail(history_flush=_failing_flush)
+    mock_session = Mock()
+    ctx = _checkpoint_ctx(agent, mock_session, _MockModelContext(messages=[]))
+
+    with caplog.at_level("WARNING"):
+        await rail.after_react_iteration(ctx)
+
+    assert "history_flush returned False" in caplog.text
+    mock_session.update_state.assert_not_called()
+    mock_session.commit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_after_react_iteration_checkpoints_when_flush_ok(tmp_path: Path):
+    """A successful flush must still persist context + commit (no regression)."""
+    sys_operation = _make_sys_operation(tmp_path)
+    workspace = Workspace(root_path=str(tmp_path))
+    agent = _make_agent(sys_operation, workspace)
+    await agent.ensure_initialized()
+
+    calls: list[str] = []
+
+    async def _ok_flush() -> bool:
+        calls.append("flush")
+        return True
+
+    rail = ContextProcessorRail(history_flush=_ok_flush)
+    mock_session = Mock()
+    mock_session.commit = AsyncMock()
+    # AFTER_REACT_ITERATION is fired from ReActAgent's inner loop, so ctx.agent
+    # is the react agent (which owns context_engine), not the DeepAgent wrapper.
+    ctx = _checkpoint_ctx(
+        agent.react_agent, mock_session, _MockModelContext(messages=[])
+    )
+
+    with patch.object(
+        agent.react_agent.context_engine, "save_contexts", new=AsyncMock()
+    ) as save_contexts:
+        await rail.after_react_iteration(ctx)
+
+    assert calls == ["flush"]
+    save_contexts.assert_awaited_once_with(mock_session)
+    mock_session.update_state.assert_called_once()
+    mock_session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_after_react_iteration_logging_never_raises(tmp_path: Path):
+    """Diagnostic field lookup must not turn the new warning back into a silent failure."""
+    sys_operation = _make_sys_operation(tmp_path)
+    workspace = Workspace(root_path=str(tmp_path))
+    agent = _make_agent(sys_operation, workspace)
+    await agent.ensure_initialized()
+
+    class _HostileContext(_MockModelContext):
+        """session_id / context_id raise on access."""
+
+        @property
+        def session_id(self):
+            raise RuntimeError("boom")
+
+        @property
+        def context_id(self):
+            raise RuntimeError("boom")
+
+    rail = ContextProcessorRail()
+    mock_session = Mock()
+    ctx = _checkpoint_ctx(agent, mock_session, _HostileContext(messages=[]))
+
+    # Must not raise; the hook swallows and logs, but must not touch the session.
+    await rail.after_react_iteration(ctx)
+    mock_session.update_state.assert_not_called()
+    mock_session.commit.assert_not_called()
+
+
+def test_safe_context_field_handles_method_attribute_and_errors():
+    """_safe_context_field must tolerate method, attribute, and raising forms."""
+    from openjiuwen.harness.rails.context_engineer.context_processor_rail import (
+        _safe_context_field,
+    )
+
+    class _MethodForm:
+        def session_id(self):
+            return "sess-1"
+
+    class _AttrForm:
+        context_id = "ctx-1"
+
+    class _RaisingForm:
+        @property
+        def session_id(self):
+            raise RuntimeError("boom")
+
+    class _NoneForm:
+        session_id = None
+
+    assert _safe_context_field(_MethodForm(), "session_id") == "sess-1"
+    assert _safe_context_field(_AttrForm(), "context_id") == "ctx-1"
+    assert _safe_context_field(_RaisingForm(), "session_id") == "<unknown>"
+    assert _safe_context_field(_NoneForm(), "session_id") == "<unknown>"
+    assert _safe_context_field(object(), "missing") == "<unknown>"

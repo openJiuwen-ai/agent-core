@@ -538,7 +538,40 @@ class SessionModelContext(ModelContext):
                             and self._session_ref is not None
                         ):
                             try:
-                                if not callable(self.history_flush) or not await self.history_flush():
+                                if not callable(self.history_flush):
+                                    # Passive compression already swapped the live
+                                    # window, but no durability callback is wired on
+                                    # this context, so the compressed state cannot be
+                                    # persisted here. Silently skipping used to make
+                                    # this indistinguishable from "never compressed":
+                                    # the compressed window survives only in memory
+                                    # until the round-end save_contexts + commit, so
+                                    # any cancel / error / restart in between falls
+                                    # back to the pre-compression baseline and the
+                                    # compression has to run again.
+                                    logger.warning(
+                                        "Passive context compression not persisted: "
+                                        "history_flush callback is not configured "
+                                        "(processor=%s session_id=%s context_id=%s) — "
+                                        "compressed window is in-memory only until "
+                                        "round-end commit; check the rail/agent "
+                                        "assembly that builds this context engine",
+                                        processor.processor_type(),
+                                        self._session_id,
+                                        self._context_id,
+                                    )
+                                    continue
+                                if not await self.history_flush():
+                                    logger.warning(
+                                        "Passive context compression not persisted: "
+                                        "history_flush returned False "
+                                        "(processor=%s session_id=%s context_id=%s) — "
+                                        "compressed window is in-memory only until "
+                                        "round-end commit",
+                                        processor.processor_type(),
+                                        self._session_id,
+                                        self._context_id,
+                                    )
                                     continue
                                 if self._context_engine is not None:
                                     await self._context_engine.save_contexts(self._session_ref)
