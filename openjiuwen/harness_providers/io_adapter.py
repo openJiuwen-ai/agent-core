@@ -575,7 +575,7 @@ class HarnessIOAdapter:
             emitted = text
             self._output_text[output.output_id] = text
         elif text.startswith(previous):
-            emitted = text[len(previous) :]
+            emitted = text[len(previous):]  # fmt: skip
             self._output_text[output.output_id] = text
         else:
             # OutputSchema has append-only semantics.  The protocol event stays
