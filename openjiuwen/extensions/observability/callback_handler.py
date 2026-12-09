@@ -605,6 +605,10 @@ class OtelCallbackHandler:
                 return kwargs.get("result")
 
             chunk = kwargs.get("result")
+            if isinstance(chunk, AssistantMessageChunk) and chunk.carries_only_stream_events():
+                # Typed stream updates alone (the caller asked for them) are no model output:
+                # no chunk time, no stream frame, no response attributes.
+                return chunk
             now_ns = time.monotonic_ns()
             if state.first_chunk_ns is None:
                 state.first_chunk_ns = now_ns

@@ -23,6 +23,8 @@ from openjiuwen.core.foundation.llm import (
     Model,
     ModelClientConfig,
     ModelRequestConfig,
+    ModelStreamEvent,
+    ModelStreamEventKind,
     ProviderType,
     UserMessage,
     UsageMetadata,
@@ -1574,6 +1576,65 @@ async def test_long_stream_keeps_every_frame_and_a_bounded_span(monkeypatch) -> 
         record for record in consumer.snapshots if record.update_kind == "stream_chunk"
     ]
     assert chunk_snapshots == []
+
+
+@pytest.mark.asyncio
+async def test_trace_export_ignores_update_only_chunks(monkeypatch) -> None:
+    """Chunks that hold only typed stream updates (the caller asked for them) are no output.
+
+    They set no time to first chunk and become no stream frame, so the trace
+    reads as if they never came.
+    """
+    processor = SpanRecordProcessor()
+    consumer = _LiveRecordConsumer()
+    processor.register_consumer(consumer)
+    provider = TracerProvider()
+    tracker = ActiveSpanTracker()
+    provider.add_span_processor(tracker)
+    provider.add_span_processor(processor)
+    tracer = provider.get_tracer("stream-updates-test")
+    monkeypatch.setattr(demand_module, "_SPAN_RECORD_PROCESSOR", processor)
+    reset_state()
+    set_active_span_tracker(tracker)
+    root = tracer.start_span(
+        "agent.root",
+        attributes={OJ_TRACE_ROOT: True, "gen_ai.conversation.id": "updates-session"},
+    )
+    set_root_span(root, session_id="updates-session")
+    handler = OtelCallbackHandler(
+        ObservabilityConfig(enabled=True, service_name="stream-updates-test"),
+        tracer=tracer,
+    )
+    updates = AssistantMessageChunk(stream_events=(ModelStreamEvent(kind=ModelStreamEventKind.RESPONSE_STARTED),))
+    llm_span = None
+
+    try:
+        with LlmCallScope(unified_completion=True):
+            await handler.on_llm_stream_input(
+                messages=[{"role": "user", "content": "hello"}],
+                model="test-model",
+            )
+            await handler.on_llm_input(messages=[{"role": "user", "content": "hello"}])
+            llm_span = get_current_llm_span()
+            await handler.on_llm_stream_output(result=updates)
+            first_chunk_time_after_updates = llm_span.attributes.get(GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK)
+            for text in ("hel", "lo"):
+                await handler.on_llm_stream_output(result=AssistantMessageChunk(content=text))
+                await handler.on_llm_stream_output(result=updates)
+            await handler.on_llm_stream_completed(
+                result=AssistantMessage(content="hello", finish_reason="stop"),
+            )
+    finally:
+        if root.is_recording():
+            root.end()
+        clear_root_span(session_id="updates-session", expected_span=root)
+        set_active_span_tracker(None)
+        reset_state()
+        provider.shutdown()
+
+    assert first_chunk_time_after_updates is None
+    assert [(frame.kind, frame.text) for frame in consumer.frames] == [("text-delta", "hel"), ("text-delta", "lo")]
+    assert llm_span.events[-1].attributes[OJ_STREAM_FRAME_COUNT] == 2
 
 
 def test_request_numbers_are_allocated_without_a_root_span() -> None:
