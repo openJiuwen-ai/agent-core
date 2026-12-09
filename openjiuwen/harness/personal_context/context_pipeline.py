@@ -96,6 +96,7 @@ from openjiuwen.harness.personal_context.source_metadata import (
     upsert_source_metadata,
 )
 from openjiuwen.harness.personal_context.status_codes import StatusCode, build_error
+from openjiuwen.harness.personal_context.visual_assets import text_without_images
 
 _SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PIPELINE_CANCEL_GRACE_SECONDS = 1.0
@@ -7950,6 +7951,12 @@ class ContextPipelineService:
         async with context_update_lock(self._home):
             pass  # Recover an interrupted publication before sandbox cleanup.
         await _cancel_safe_to_thread(self._cleanup_stale_run_sandboxes)
+        from openjiuwen.harness.personal_context.visual_io import schedule_stale_visual_cleanup
+
+        try:
+            schedule_stale_visual_cleanup(self._home)
+        except Exception:
+            logger.warning("PersonalContext temporary image cleanup could not start")
         self._accepting = True
         self._consumer_task = asyncio.create_task(self._consume(), name="personal-context-context-pipeline")
 
@@ -8035,6 +8042,22 @@ class ContextPipelineService:
             current = asyncio.current_task()
             if current is not None and current.cancelling():
                 raise
+
+    async def prepare_visual_batch(
+        self,
+        batch: FetchBatch,
+        *,
+        config: PersonalContextConfig,
+        service_id: str,
+        run_id: str,
+    ) -> tuple[FetchBatch, dict[str, object]]:
+        """Prepare run-owned visual inputs outside the shared publication queue."""
+        from openjiuwen.harness.personal_context.visual_input import prepare_visual_batch
+
+        return await prepare_visual_batch(
+            batch, config=config, home=self._home, service_id=service_id, run_id=run_id,
+            model_factory=self._model_factory,
+        )
 
     async def _consume(self) -> None:
         while True:
@@ -8619,6 +8642,7 @@ class ContextPipelineService:
                 "raw_snapshot_path": raw_path,
                 "source_record_path": record_root_value,
                 "source_links": document.get("source_links", {}),
+                "visual_input": document.get("visual_input") is True,
             }
             _atomic_write(
                 entry_root / "record.json",
@@ -8720,6 +8744,7 @@ class ContextPipelineService:
                         "raw_snapshot": raw_snapshot,
                         "actual_profile": str(record.get("actual_profile", "deterministic")),
                         "source_links": record.get("source_links", {}),
+                        "visual_input": record.get("visual_input") is True,
                     }
                     if not document["logical_id"] or not document["revision_id"] or not document["original_ref"]:
                         raise _pipeline_error("processed record identifiers are invalid")
@@ -9079,7 +9104,8 @@ class ContextPipelineService:
         documents: list[dict[str, object]] = []
         blocks: list[dict[str, object]] = []
         for item in batch.items:
-            markdown, source_links = register_source_links(_normalize_markdown(item.content or ""), item.original_ref)
+            content = item.visual_text if item.visual_text is not None else item.content or ""
+            markdown, source_links = register_source_links(_normalize_markdown(content), item.original_ref)
             document: dict[str, object] = {
                 "logical_id": item.logical_id,
                 "revision_id": item.revision_id,
@@ -9090,6 +9116,7 @@ class ContextPipelineService:
                 "raw_snapshot": item.raw_snapshot,
                 "actual_profile": "deterministic",
                 "source_links": source_links,
+                "visual_input": item.visual_text is not None or bool(item.images),
             }
             documents.append(document)
             for order, block_text in enumerate(_split_blocks(markdown)):
@@ -10205,6 +10232,13 @@ class ContextPipelineService:
                 and candidate_prepared
                 and processed.get("_filesystem_candidate_profile") == "rules"
             )
+            visual_cleaned_paths: set[str] = set()
+            if any(document.get("visual_input") is True for document in _processed_documents(processed)):
+                visual_changed_paths = set(navigation_changed_paths or ())
+                visual_changed_paths.update(processed.get("_agent_changed_context_paths", ()))
+                visual_cleaned_paths = await _cancel_safe_to_thread(
+                    _remove_generated_image_embeds, candidate_context, visual_changed_paths,
+                )
             if not retained_rules_candidate_is_finalized:
                 await _finalize_semantic_context_hybrid(
                     candidate_context,
@@ -10234,6 +10268,19 @@ class ContextPipelineService:
                     source_root=self._source_meta_root,
                     alias_targets=alias_targets,
                 )
+            if visual_cleaned_paths and processed.get("_sandbox_levels"):
+                from .context_levels import sandbox_levels
+
+                actual_profile = processed["actual_profile"]
+                remaining_edits = await _cancel_safe_to_thread(
+                    sandbox_levels, baseline_root or self._context_root, candidate_context,
+                    level="rules" if actual_profile == "balanced" else actual_profile,
+                    relocations=relocations, overrides=processed.get("_balanced_level_paths", {}),
+                )
+                processed["_sandbox_levels"] = {
+                    relative: level for relative, level in processed["_sandbox_levels"].items()
+                    if relative not in visual_cleaned_paths or relative in remaining_edits
+                }
             merge_snapshot = (
                 await _cancel_safe_to_thread(prepare_context_merge, baseline_root, candidate_context)
                 if baseline_root is not None else None
@@ -11608,6 +11655,29 @@ def _load_agent_json(text: str, *, error_message: str) -> object:
             if isinstance(value, dict):
                 return value
     raise _pipeline_error(error_message)
+
+
+def _remove_generated_image_embeds(context_root: Path, changed_paths: set[str]) -> set[str]:
+    """Keep generated visual knowledge textual without rewriting untouched pages."""
+    visual_html = re.compile(
+        r"<\s*(svg|picture)\b[^>]*>.*?</\s*\1\s*>|<\s*(?:img|source)\b[^>]*>",
+        re.IGNORECASE | re.DOTALL,
+    )
+    image_payload = re.compile(r"data:image/[^\s<>\"']+", re.IGNORECASE)
+    cleaned_paths: set[str] = set()
+    for relative in changed_paths:
+        page = context_root / _validated_relative_path(relative, name="visual Context page")
+        if page.suffix.casefold() != ".md" or not _path_is_file(page):
+            continue
+        original = _extended_path(page).read_text(encoding="utf-8")
+        if not any(marker in original.lower() for marker in ("![", "<img", "<svg", "<picture", "data:image/")):
+            continue
+        cleaned = text_without_images(original)
+        cleaned = rewrite_markdown_prose(cleaned, lambda prose: image_payload.sub("", visual_html.sub("", prose)))
+        if cleaned.strip() != original.strip():
+            _atomic_write(page, (cleaned.rstrip() + "\n").encode("utf-8"))
+            cleaned_paths.add(relative)
+    return cleaned_paths
 
 
 def _validate_candidate(
