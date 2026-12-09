@@ -30,6 +30,10 @@ class ProcessOwner(Protocol):
     def is_empty(self) -> bool:
         ...
 
+    def close_verified(self) -> None:
+        """Terminate and verify all live members have exited."""
+        ...
+
     def close(self) -> None:
         ...
 
@@ -141,6 +145,12 @@ class PosixProcessOwner:
             return now - self._empty_since >= 1
 
     def close(self) -> None:
+        self._close(verify=False)
+
+    def close_verified(self) -> None:
+        self._close(verify=True)
+
+    def _close(self, *, verify: bool) -> None:
         with self._lock:
             if self._closed:
                 return
@@ -150,9 +160,20 @@ class PosixProcessOwner:
                 os.killpg(self._guardian.pid, signal.SIGKILL)
             except ProcessLookupError:
                 # The group is already gone; its guardian still needs reaping.
-                self._guardian.wait(timeout=3)
-            else:
-                self._guardian.wait(timeout=3)
+                pass
+            except PermissionError:
+                # Darwin may return EPERM for a group containing only unreaped zombies.
+                # Preserve the denial if any member is live or membership is unknown.
+                if _posix_members(self._guardian.pid):
+                    raise
+            if verify:
+                # Retain the guardian PID until no live member of this group remains.
+                deadline = time.monotonic() + 3
+                while _posix_members(self._guardian.pid):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("shell process group is still running")
+                    time.sleep(0.2)
+            self._guardian.wait(timeout=3)
             if self._guardian.stdin is not None:
                 self._guardian.stdin.close()
             self._closed = True

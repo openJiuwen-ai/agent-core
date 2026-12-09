@@ -24,6 +24,7 @@ from openjiuwen.core.foundation.tool.base import Tool
 from openjiuwen.core.sys_operation import SysOperation
 from openjiuwen.harness.prompts.tools import build_tool_card
 from openjiuwen.harness.tools.base_tool import ToolOutput
+from openjiuwen.harness.tools.shell.background import BackgroundShellOutput
 from openjiuwen.harness.tools.shell.bash._output import (
     CommandOutput,
     render_partial_on_failure,
@@ -263,7 +264,8 @@ class BashTool(Tool):
             )
             if res.code != StatusCode.SUCCESS.code:
                 return ToolOutput(success=False, error=res.message)
-            return ToolOutput(success=True, data={"pid": res.data.pid, "status": "started"})
+            return BackgroundShellOutput(success=True, data={"pid": res.data.pid, "status": "started"},
+                                         ownership_receipt=getattr(res.data, "ownership_receipt", None))
 
         # ── pre-execution: record explicit rm targets ─────────
         _session = get_current_session()
@@ -295,9 +297,10 @@ class BashTool(Tool):
                     ),
                     res.message,
                 )
-            if partial is not None:
-                return ToolOutput(success=False, data={"content": partial}, error=partial)
-            return ToolOutput(success=False, error=res.message)
+            data = {"content": partial} if partial is not None else {}
+            if res.data is not None and getattr(res.data, "timed_out", False) is True:
+                data["timed_out"] = True
+            return ToolOutput(success=False, data=data or None, error=partial or res.message)
 
         exit_code = res.data.exit_code if res.data else -1
         stdout = (res.data.stdout or "") if res.data else ""
