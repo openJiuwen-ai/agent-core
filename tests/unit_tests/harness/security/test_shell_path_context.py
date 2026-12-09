@@ -7,9 +7,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from agent_shield.tool_permission.fileguard.shell_paths import ShellPathAnalysis
-
-from openjiuwen.harness.security.shell_path_context import (
+from openjiuwen.harness.security.permission_engine.fileguard.shell_paths import ShellPathAnalysis
+from openjiuwen.harness.security.permission_engine.shell_path_context import (
     current_shell_path_analysis,
     shell_path_call,
 )
