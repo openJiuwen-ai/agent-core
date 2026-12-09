@@ -191,7 +191,7 @@ class MessageDao:
             result = await session.execute(select(
                 model.message_id, model.to_member_name, model.broadcast, model.is_read, model.meta,
             ).where(model.team_name == team_name, model.message_id.in_(message_ids)))
-            states = [dict(row._mapping) for row in result]
+            states = [dict(row) for row in result.mappings()]
             for state in states:
                 if state["broadcast"]:
                     state.pop("is_read", None)
