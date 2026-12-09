@@ -255,6 +255,7 @@ class DeepAgent(BaseAgent):
         self._interaction_session: Optional[Session] = None
         self._background_runtime: ToolRuntime | None = None
         self._background_wakeup_callback = None
+        self._background_requires_request_id = False
         self._background_state_callback = None
         self._background_workspace_resolver = None
         self._background_wakeup_pending = False
@@ -3155,9 +3156,12 @@ class DeepAgent(BaseAgent):
     def has_output_stream(self) -> bool:
         return self._interaction_output.has_consumer()
 
-    def set_background_turn_wakeup_callback(self, callback: Callable[[str], Any] | None) -> None:
+    def set_background_turn_wakeup_callback(
+        self, callback: Callable[[str], Any] | None, *, require_request_id: bool = False,
+    ) -> None:
         """Register the host that can attach a reader to an idle session."""
         self._background_wakeup_callback = callback
+        self._background_requires_request_id = require_request_id
         if self._background_runtime is not None:
             self._background_runtime.accepting = callback is not None
             self._background_wakeup_pending = False
@@ -3178,6 +3182,10 @@ class DeepAgent(BaseAgent):
     def list_background_tasks(self) -> list[dict]:
         runtime = self._background_runtime
         return runtime.list_running_tasks() if runtime is not None else []
+
+    def has_background_work(self) -> bool:
+        """Return whether a session still owns an execution or an undelivered notice."""
+        return self._background_runtime is not None and self._background_runtime.has_unfinished_work()
 
     async def cancel_background_task(self, task_id: str) -> str:
         runtime = self._background_runtime
@@ -3465,7 +3473,9 @@ class DeepAgent(BaseAgent):
         self._active_interaction_round = None
         self._interaction_round_task = None
 
-    async def attach_output(self, *, steal: bool = False) -> Optional[InteractionOutputStream]:
+    async def attach_output(
+        self, *, steal: bool = False, background_request_id: str | None = None,
+    ) -> Optional[InteractionOutputStream]:
         """Claim the sole output reader for this interaction.
 
         Returns ``None`` when another consumer already holds the lease and
@@ -3480,12 +3490,30 @@ class DeepAgent(BaseAgent):
         call does not obtain the lease, so an already-attached reader continues
         to receive goal progress (session switch / concurrent attach_goal).
         """
+        if background_request_id is not None and (
+            steal or not isinstance(background_request_id, str) or not background_request_id.strip()
+        ):
+            raise ValueError("A background reader requires a nonempty request ID and cannot steal a lease.")
         self._ensure_interaction_running()
 
         async with self._interaction_send_lock:
             self._ensure_interaction_running()
             async with self._interaction_control_lock:
                 self._ensure_interaction_running()
+                runtime = self._background_runtime
+                can_attach_background = (
+                    runtime is not None and self._background_wakeup_pending and not steal
+                    and runtime.follow_up.has_notices() and self._active_interaction_round is None
+                    and not self._event_manager.has_pending_work()
+                    and not self._interaction_session.get_state(INTERRUPTION_KEY)
+                )
+                if background_request_id is not None and not can_attach_background:
+                    return None
+                if background_request_id is not None:
+                    goal = self._load_goal_record_locked()
+                    if goal is not None and goal.status is GoalStatus.ACTIVE:
+                        self.goal_manager.ensure_active_goal_work_locked()
+                        return None
                 if steal:
                     round_task = self._interaction_round_task
                     has_active_round = (
@@ -3509,14 +3537,10 @@ class DeepAgent(BaseAgent):
                         # tokens (or hang the new SSE if _OUTPUT_END is lost).
                         self._interaction_lease_hold = True
                 stream = await self._attach_output_locked(steal=steal)
-                runtime = self._background_runtime
                 if stream is not None:
                     self._background_request_id = None
-                    if (runtime is not None and self._background_wakeup_pending and not steal
-                            and runtime.follow_up.has_notices() and self._active_interaction_round is None
-                            and not self._event_manager.has_pending_work()
-                            and not self._interaction_session.get_state(INTERRUPTION_KEY)):
-                        self._background_request_id = uuid.uuid4().hex
+                    if can_attach_background and (background_request_id or not self._background_requires_request_id):
+                        self._background_request_id = background_request_id or uuid.uuid4().hex
                         self._background_wakeup_pending = False
                         self._notify_work()
                 if steal:

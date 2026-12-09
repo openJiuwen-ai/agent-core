@@ -161,6 +161,8 @@ async def abort(
 
 在工具卡的 `background` 上设置 `allow_background` 和可选的 `auto_background_after_ms`。LOCAL Bash 的 `run_in_background=true` 和 PowerShell 的 `background=true` 请求立即交接。省略或传 false 仍服从已配置的前台窗口。未挂载运行时时，显式后台请求返回可恢复错误。启动回执关联原工具调用，包含 `background_task_id` 和可用的 `output_file`。完成结果通过框架来源的 `UserMessage` 投递，空闲时另开系统轮。
 
+需要按请求 ID 分流的宿主可注册 `set_background_turn_wakeup_callback(callback, require_request_id=True)`。收到唤醒后先登记该系统轮的接收者，再调用 `await attach_output(background_request_id=request_id)`。获得读端后，该轮从首帧起沿用传入的 ID。用户工作、现存读端、活动目标或待答交互占用会话时返回 `None`，宿主可在下一次准入时重试。若存在独立的空闲回收机制，可用 `has_background_work()` 检查执行和未投递通知，两者均结束后才回收会话。
+
 宿主调用 `list_background_tasks()` 获取运行中任务，或 `await cancel_background_task(task_id)` 单独取消，返回 `cancelled`、`already_terminal` 或 `not_found`。聊天 `cancel_round` 后已提交回执的后台任务仍可继续，`stop()` 清理该会话的存活执行。进程重启不恢复这些任务。
 
 ---

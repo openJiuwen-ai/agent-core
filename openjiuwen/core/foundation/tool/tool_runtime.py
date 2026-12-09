@@ -195,6 +195,12 @@ class ToolRuntime:
     def list_running_tasks(self) -> list[dict]:
         return [r.snapshot(self.session_id, self.generation) for r in self._records.values() if r.status == "running"]
 
+    def has_unfinished_work(self) -> bool:
+        return any(
+            r.status == "running" or r.notice_status not in ("notified", "discarded")
+            for r in self._records.values()
+        )
+
     async def wait(self, task_id: str, timeout: float | None = None) -> dict | None:
         record = self._records.get(task_id)
         if record is None:

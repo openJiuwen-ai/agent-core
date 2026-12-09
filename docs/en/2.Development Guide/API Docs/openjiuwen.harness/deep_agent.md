@@ -135,6 +135,8 @@ Configure `allow_background` and optional `auto_background_after_ms` on the tool
 
 Call `list_background_tasks()` for running tasks and `await cancel_background_task(task_id)` to cancel one task. Cancellation returns `cancelled`, `already_terminal`, or `not_found`. Jobs with committed receipts survive `cancel_round`. Stopping the interaction terminates its remaining jobs. Tasks are process-local.
 
+Hosts that route by request ID can register `set_background_turn_wakeup_callback(callback, require_request_id=True)`. After a wakeup, register the receiver for the system turn and call `await attach_output(background_request_id=request_id)`. A successful lease binds that ID from the first frame. The method returns `None` while user work, an existing reader, an active goal, or a pending interaction prevents admission. Retry when the session is eligible. A host with idle eviction can call `has_background_work()` to retain sessions with active executions or undelivered notices.
+
 ---
 
 ### method add_rail

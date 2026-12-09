@@ -181,24 +181,36 @@ async def test_real_local_shell_handoff_then_idle_system_turn(tmp_path, immediat
             model=_build_mock_model(model), tools=[shell], system_prompt="Test", enable_task_loop=False
         )
         wakes, states = asyncio.Queue(), asyncio.Queue()
-        agent.set_background_turn_wakeup_callback(wakes.put_nowait)
+        agent.set_background_turn_wakeup_callback(wakes.put_nowait, require_request_id=not immediate)
         agent.set_background_task_state_callback(states.put_nowait)
         agent.set_background_output_dir_resolver(lambda session_id: tmp_path)
         await agent.start(session=create_agent_session(session_id=sid, card=agent.card))
         await asyncio.wait_for(await start_user(agent, "A"), 12)
         running = agent.list_background_tasks()
+        assert agent.has_background_work()
         assert len(running) == 1 and (await states.get())["status"] == "running"
         assert model.call_count == 2
+        assert await agent.attach_output(background_request_id="unoffered") is None
         (tmp_path / "release").touch()
         assert await asyncio.wait_for(wakes.get(), 10) == sid
-        chunks = await asyncio.wait_for(consume(await agent.attach_output()), 10)
+        if immediate:
+            stream = await agent.attach_output()
+        else:
+            ordinary = await agent.attach_output()
+            assert await agent.attach_output(background_request_id="relay-C") is None
+            await ordinary.close(abort_active_round=False)
+            stream = await agent.attach_output(background_request_id="relay-C")
+        chunks = await asyncio.wait_for(consume(stream), 10)
         events = [c.payload for c in chunks if getattr(c, "type", "") == "background_tool_notification"]
         assert len(events) == 1 and events[0]["request_id"] not in (None, "A")
+        if not immediate:
+            assert events[0]["request_id"] == "relay-C"
         assert events[0]["tool_call_id"] == "shell-call"
         assert "shell complete" in events[0]["content"] and "exit code: 0" in events[0]["content"]
         assert (tmp_path / "starts").read_text().splitlines() == ["once"]
         assert (tmp_path / running[0]["output_file"]).read_text().strip() == "shell complete"
         assert (await states.get())["status"] == "completed" and not agent.list_background_tasks()
+        assert not agent.has_background_work()
         assert model.call_count == 3
         system_input = model.call_history[-1][-1]
         assert system_input.role == "user"
