@@ -298,6 +298,7 @@ generated: true
 
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
+| [D-20261129-1937-tool-undo](active/D-20261129-1937-tool-undo/design.md) | 工具操作撤销清单设计方案 | in-development | Song Haoran | harness | 2026-12-09 |
 | [D-20261204-1106-subagent-catalog-extension](active/D-20261204-1106-subagent-catalog-extension/design.md) | 扩展包增删 SubAgent 的事件扩展方案 | in-development | 聪 | harness | 2026-12-15 |
 | [D-20261110-1903-team-goal-mode](active/D_20261110_1903_team-goal-mode/design.md) | Team Leader 与成员 Goal 模式设计方案 | in-development | alan_cheng | harness | 2026-11-10 |
 | [D-20261112-1120-goal-assessment-isolation](active/D_20261112_1120_goal-assessment-isolation/design.md) | Goal 独立评估的轨迹与执行上下文隔离 | in-development | alan_cheng | observability | 2026-11-12 |
