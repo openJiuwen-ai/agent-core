@@ -494,15 +494,17 @@ class PGVectorStore(VectorStore):
     def _rows_to_search_results(self, rows: List[Any], mode: str) -> List[SearchResult]:
         results = []
         for row in rows:
-            # Row is keyed by column
+            # Row is keyed by column; column names come from the configurable
+            # text_field / metadata_field, so resolve attributes dynamically.
             # In sqlalchemy 2.0+ result rows are accessible by name
             # row.id, row.text, etc.
 
-            meta = dict(row.metadata) if row.metadata else {}
+            raw_metadata = getattr(row, self.metadata_field)
+            meta = dict(raw_metadata) if raw_metadata else {}
 
             # Ensure special fields in metadata
-            if self.doc_id_field not in meta and self.doc_id_field in row.metadata:
-                meta[self.doc_id_field] = row.metadata[self.doc_id_field]
+            if raw_metadata and self.doc_id_field not in meta and self.doc_id_field in raw_metadata:
+                meta[self.doc_id_field] = raw_metadata[self.doc_id_field]
 
             score = 0.0
             raw_score = 0.0
@@ -536,7 +538,7 @@ class PGVectorStore(VectorStore):
             results.append(
                 SearchResult(
                     id=str(row.id),
-                    text=row.content,  # using content column name
+                    text=getattr(row, self.text_field),
                     score=score,
                     metadata=meta,
                 )
