@@ -510,6 +510,7 @@ class MessageHandler(BaseCoordinationHandler):
         versions = {task.task_id: task.updated_at for task in active}
         body = getattr(msg, "content", "") or ""
         if not body.strip() or msg.from_member_name == member_name:
+            await self._record_broadcast_mode(msg.message_id, member_name, "drop", {})
             return "drop", {}
         snapshot_getter = getattr(self._round, "active_input_snapshot", None)
         snapshot = snapshot_getter() if callable(snapshot_getter) else None
@@ -526,16 +527,29 @@ class MessageHandler(BaseCoordinationHandler):
             ],
         })
         if mode == "legacy":
+            await self._record_broadcast_mode(
+                msg.message_id, member_name, "legacy", {},
+            )
             return None, {}
         if mode == "steer" and versions != await self._active_task_versions(member_name):
             team_logger.info("Broadcast {} for {} changed from steer to follow_up: task changed",
                              msg.message_id, member_name)
             mode = "follow_up"
-        if mode == "follow_up":
-            await self._infra.message_manager.db.message.save_delivery_mode(
-                msg.message_id, member_name, mode, versions,
-            )
+        await self._record_broadcast_mode(
+            msg.message_id, member_name, mode or "legacy", versions,
+        )
         return mode, versions
+
+    async def _record_broadcast_mode(self, message_id: str, member_name: str, mode: str, versions: dict) -> None:
+        try:
+            await self._infra.message_manager.db.message.save_delivery_mode(
+                message_id, member_name, mode, versions,
+            )
+        except Exception:
+            # A deferred decision is routing state; other modes are only observations.
+            if mode == "follow_up":
+                raise
+            team_logger.warning("Could not record broadcast mode {} for {}: {}", mode, member_name, message_id)
 
     async def _active_task_versions(self, member_name: str) -> dict:
         manager = self._infra.task_manager
