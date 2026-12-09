@@ -4,6 +4,7 @@
 
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -65,10 +66,17 @@ async def test_echo(sys_op) -> None:
     assert res.error is None
 
 
-def test_default_timeout_is_thirty_minutes() -> None:
+def test_default_timeout_is_two_minutes() -> None:
     parsed = BashTool._parse_inputs({"command": "echo hello"})
 
-    assert parsed.timeout == 1800
+    assert parsed.timeout == 120
+
+
+def test_timeout_is_clamped_to_ten_minutes(monkeypatch) -> None:
+    monkeypatch.delenv("BASH_TOOL_MAX_TIMEOUT_SECONDS", raising=False)
+
+    assert BashTool._resolve_timeout(None) == 120
+    assert BashTool._resolve_timeout(9999) == 600
 
 
 def test_tool_card_delegates_call_timeout_to_bash() -> None:
@@ -272,13 +280,38 @@ async def test_small_output_not_persisted(sys_op) -> None:
 # ── timeout surfaces collected output ─────────────────────────
 
 @pytest.mark.asyncio
-async def test_timeout_returns_collected_output(sys_op) -> None:
+async def test_timeout_detaches_and_returns_partial_output(sys_op) -> None:
     tool = BashTool(sys_op)
-    # echo runs first, then sleep blows the 1s timeout: the kill must not drop
-    # the output already collected before it.
-    res = await tool.invoke({"command": "echo partial; sleep 5", "timeout": 1})
-    assert res.success is False
-    assert "partial" in res.data["content"]
+    # echo runs first, then sleep exceeds the 1s deadline: the command must
+    # continue in the background instead of being killed, and partial output
+    # collected before the timeout must be returned.
+    res = await tool.invoke(
+        {"command": "echo partial; sleep 5", "timeout": 1, "shell_type": "bash"}
+    )
+    assert res.success is True
+    assert res.data["timed_out"] is True
+    assert res.data["status"] == "running"
+    assert "partial" in res.data["partial_stdout"]
+    assert res.data["task_id"]
+    assert res.data["pid"] > 0
+
+    # Best-effort teardown without psutil (not in the CI UT environment):
+    # the detached process runs with start_new_session, so killing the
+    # process group takes the whole tree down on POSIX.
+    try:
+        os.killpg(os.getpgid(res.data["pid"]), signal.SIGKILL)
+    except AttributeError:
+        # Windows: no killpg — taskkill the tree, or leave the short-lived
+        # sleep to finish on its own if that also fails.
+        subprocess.run(
+            ["taskkill", "/T", "/F", "/PID", str(res.data["pid"])],
+            capture_output=True,
+        )
+    except OSError:
+        try:
+            os.kill(res.data["pid"], signal.SIGKILL)
+        except OSError:
+            pass
 
 
 # ── empty command ─────────────────────────────────────────────
