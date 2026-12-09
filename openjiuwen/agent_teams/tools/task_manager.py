@@ -22,6 +22,8 @@ from typing import (
     Optional,
 )
 
+from filelock import AsyncFileLock
+
 from openjiuwen.agent_teams.messager import Messager
 from openjiuwen.agent_teams.paths import team_workspace_dir
 from openjiuwen.agent_teams.schema.events import (
@@ -75,6 +77,8 @@ from openjiuwen.agent_teams.tools.database.graph import TASK_TERMINAL_STATUSES, 
 from openjiuwen.agent_teams.tools.models import TeamTaskReviewVoteBase
 from openjiuwen.agent_teams.tools.message_manager import TeamMessageManager
 from openjiuwen.core.common.logging import team_logger
+from openjiuwen.core.sys_operation.config import LocalWorkConfig
+from openjiuwen.core.sys_operation.local.fs_operation import FsOperation
 
 
 def _open_assignee_status(task: TeamTaskBase, member_statuses: dict[str, str]) -> str | None:
@@ -112,7 +116,13 @@ def _json_read(path: Path) -> dict[str, Any]:
 
 def _json_write(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    fd, temp_name = tempfile.mkstemp(prefix=".plan-index-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as index_file:
+            json.dump(data, index_file, ensure_ascii=False, indent=2)
+        os.replace(temp_name, path)
+    finally:
+        Path(temp_name).unlink(missing_ok=True)
 
 
 class TeamTaskManager:
@@ -820,7 +830,7 @@ class TeamTaskManager:
         if member.mode == MemberMode.PLAN_MODE.value:
             plan_index = self._read_task_plan_index(task_id)
             latest_plan_id = str(plan_index.get("latest_plan_id") or "")
-            self._write_task_plan_index(
+            await self._update_task_plan_index(
                 task_id,
                 {
                     "task_id": task_id,
@@ -1213,48 +1223,21 @@ class TeamTaskManager:
         return self._task_plan_dir(task_id) / "plans" / f"{safe_plan_id}.md"
 
     @staticmethod
-    def _plan_source_roots(plans_dir: Path) -> list[Path]:
-        """Roots a member-authored plan file may live under.
+    def _plan_source_roots(plans_dir: Path, work_config: LocalWorkConfig | None) -> list[Path]:
+        """Return roots allowed by the member's file policy and managed storage."""
+        from openjiuwen.core.sys_operation.cwd import get_initialized_cwd, get_team_workspace
 
-        ``submit_plan`` copies the source into managed plan storage, so the
-        source must be a file the member could legitimately have written.
-        Accept the same roots the fs sandbox uses (agent workspace, project
-        root, cwd), the shared team workspace, and the managed plan storage
-        itself (a member may re-submit an existing snapshot). The parent of
-        ``plans_dir`` is deliberately excluded: it can be an operator-chosen
-        data directory whose siblings are outside the member's workspace.
-        """
+        raw_roots = []
         try:
-            from openjiuwen.core.sys_operation.cwd import (
-                get_cwd,
-                get_project_root,
-                get_team_workspace,
-                get_workspace,
-            )
-
-            workspace = get_workspace()
-            team_workspace = get_team_workspace()
-            raw_roots = [
-                workspace,
-                team_workspace,
-                get_project_root(),
-                get_cwd(),
-            ]
+            if work_config is not None and get_initialized_cwd() is not None:
+                if work_config.restrict_to_sandbox:
+                    raw_roots = FsOperation.sandbox_roots(work_config)
+                else:
+                    raw_roots = FsOperation.sandbox_roots(LocalWorkConfig())
+                    raw_roots.append(get_team_workspace())
         except Exception as exc:
-            # The security boundary must not silently widen to the process
-            # cwd: fall back to managed plan storage only.
-            team_logger.warning(
-                "submit_plan could not read agent cwd roots (%s); plan sources "
-                "are limited to managed plan storage",
-                type(exc).__name__,
-            )
+            team_logger.warning("submit_plan file policy unavailable (%s)", type(exc).__name__)
             raw_roots = []
-
-        if raw_roots and raw_roots[0] is None and raw_roots[1] is None:
-            team_logger.warning(
-                "submit_plan found no agent workspace or team workspace; plan "
-                "sources also accept the project root and cwd defaults"
-            )
 
         roots: list[Path] = []
         for root in raw_roots + [plans_dir]:
@@ -1278,7 +1261,11 @@ class TeamTaskManager:
         except ValueError:
             return False
 
-    def _resolve_submitted_plan_path(self, plan_path: str) -> Path:
+    def _resolve_submitted_plan_path(
+        self,
+        plan_path: str,
+        work_config: LocalWorkConfig | None,
+    ) -> Path:
         raw_path = str(plan_path or "").strip()
         if not raw_path:
             raise ValueError("submit_plan requires plan_path")
@@ -1288,12 +1275,9 @@ class TeamTaskManager:
         except (RuntimeError, OSError) as exc:
             raise ValueError(f"submit_plan plan_path cannot be resolved: {raw_path}") from exc
         if not submitted_path.is_absolute():
-            try:
-                from openjiuwen.core.sys_operation.cwd import get_cwd
+            from openjiuwen.core.sys_operation.cwd import get_initialized_cwd
 
-                base_dir = Path(get_cwd()).expanduser()
-            except Exception:
-                base_dir = Path.cwd()
+            base_dir = Path(get_initialized_cwd() or self.plans_dir)
             submitted_path = base_dir / submitted_path
         try:
             submitted_path = submitted_path.resolve()
@@ -1302,7 +1286,7 @@ class TeamTaskManager:
         # Check the root boundary before touching the filesystem so an outside
         # path always reports "outside" rather than becoming an existence
         # oracle for host files.
-        roots = self._plan_source_roots(self.plans_dir)
+        roots = self._plan_source_roots(self.plans_dir, work_config)
         if not any(self._is_within(submitted_path, root) for root in roots):
             raise ValueError(f"submit_plan plan_path is outside the allowed plan roots: {submitted_path}")
         if not submitted_path.is_file():
@@ -1325,7 +1309,7 @@ class TeamTaskManager:
         except (OSError, RuntimeError, ValueError):
             team_logger.warning("submit_plan failed to remove partial snapshot %s", target)
 
-    def _snapshot_plan_source(self, source: Path, target: Path) -> None:
+    def _snapshot_plan_source(self, source: Path, target: Path) -> bool:
         """Copy the plan source into managed storage without following links.
 
         The write goes to a temp file in the resolved plan directory and is
@@ -1333,7 +1317,8 @@ class TeamTaskManager:
         the target path is replaced rather than followed. The target parent
         must resolve inside the managed plan directory; a redirected directory
         is rejected before anything is written. ``OSError`` propagates so the
-        caller can return ``success=False`` before task state changes.
+        caller can return ``success=False`` before task state changes. Return
+        whether this submission wrote the snapshot and may clean it up.
         """
         plans_root = self.plans_dir.expanduser().resolve()
         expected_target = plans_root / target.relative_to(self.plans_dir)
@@ -1355,7 +1340,7 @@ class TeamTaskManager:
         if target.parent.resolve() != expected_parent:
             raise PermissionError(f"plan storage directory was redirected: {target.parent}")
         if source == expected_target:
-            return
+            return False
         fd, temp_name = tempfile.mkstemp(prefix=".plan-", suffix=".tmp", dir=str(expected_parent))
         try:
             with os.fdopen(fd, "wb") as target_file, open(source, "rb") as source_file:
@@ -1367,6 +1352,7 @@ class TeamTaskManager:
             except OSError:
                 pass
             raise
+        return True
 
     async def _resolve_leader_member_name(self) -> str:
         if self.leader_member_name:
@@ -1430,6 +1416,15 @@ class TeamTaskManager:
             )
             return None
 
+    def _plan_index_lock(self) -> AsyncFileLock:
+        """Serialize plan publication and index updates across member processes."""
+        self.plans_dir.mkdir(parents=True, exist_ok=True)
+        return AsyncFileLock(str(self.plans_dir.resolve() / ".index.lock"), timeout=30)
+
+    async def _update_task_plan_index(self, task_id: str, update: dict[str, Any]) -> None:
+        async with self._plan_index_lock():
+            self._write_task_plan_index(task_id, update)
+
     def _write_task_plan_index(self, task_id: str, update: dict[str, Any]) -> None:
         index_path = self.plans_dir / "index.json"
         index = _json_read(index_path)
@@ -1443,8 +1438,10 @@ class TeamTaskManager:
             if plan_id not in known_ids:
                 known_ids.append(plan_id)
             current = {**current, "plan_ids": known_ids}
-        task_record = {**current, **update}
-        tasks[task_id] = task_record
+        if not plan_id or "latest_plan_id" in update or plan_id == current.get("latest_plan_id"):
+            tasks[task_id] = {**current, **update}
+        else:
+            tasks[task_id] = current
 
         task_plans = index.get("task_plans") if isinstance(index.get("task_plans"), dict) else {}
         if plan_id:
@@ -1487,8 +1484,13 @@ class TeamTaskManager:
         plan_path: str,
         plan_id: str | None = None,
         tool_call_id: str = "",
+        *,
+        work_config: LocalWorkConfig | None = None,
     ) -> dict[str, Any]:
-        """Snapshot a member execution plan file and reserve the task as PLANNING."""
+        """Snapshot a member execution plan file and reserve the task as PLANNING.
+
+        Without an effective local file policy, only managed sources are allowed.
+        """
         member_name = self.member_name
         member = await self.db.member.get_member(member_name, self.team_name)
         if not member:
@@ -1532,15 +1534,8 @@ class TeamTaskManager:
             }
 
         plan_id = _safe_token(plan_id or self._new_plan_id(), "plan")
-        if self._read_plan_index(plan_id):
-            return {
-                "success": False,
-                "task_id": task_id,
-                "plan_id": plan_id,
-                "message": f"Plan ID {plan_id} already exists; use a new plan_id",
-            }
         try:
-            submitted_plan_path = self._resolve_submitted_plan_path(plan_path)
+            submitted_plan_path = self._resolve_submitted_plan_path(plan_path, work_config)
         except (FileNotFoundError, ValueError) as exc:
             return {
                 "success": False,
@@ -1585,65 +1580,79 @@ class TeamTaskManager:
                 "message": f"Task {task_id} is assigned to {task.assignee}, not {member_name}",
             }
 
-        # Snapshot the source before touching task state: a failed copy must
-        # leave the task exactly where it was, not stranded in PLANNING.
-        member_plan_path = self._task_plan_path(task_id, plan_id)
-        try:
-            self._snapshot_plan_source(submitted_plan_path, member_plan_path)
-        except (OSError, RuntimeError) as exc:
-            # The helper removes its own temp file and never writes through a
-            # redirected parent, so no target cleanup is needed here.
-            return {
-                "success": False,
+        async with self._plan_index_lock():
+            if self._read_plan_index(plan_id):
+                return {
+                    "success": False,
+                    "task_id": task_id,
+                    "plan_id": plan_id,
+                    "message": f"Plan ID {plan_id} already exists; use a new plan_id",
+                }
+            if task.status == TaskStatus.PLANNING.value:
+                latest_task = await self.get(task_id)
+                if (
+                    latest_task is None or latest_task.status != TaskStatus.PLANNING.value
+                    or latest_task.assignee != member_name
+                ):
+                    return {"success": False, "task_id": task_id, "message": "Task is no longer awaiting your plan"}
+            # The index lock and duplicate check grant exclusive publication
+            # rights. Finish the copy before task reservation so a write
+            # failure leaves the task unchanged.
+            member_plan_path = self._task_plan_path(task_id, plan_id)
+            try:
+                snapshot_created = self._snapshot_plan_source(submitted_plan_path, member_plan_path)
+            except (OSError, RuntimeError) as exc:
+                # The helper removes its own temp file and never writes through a
+                # redirected parent, so no target cleanup is needed here.
+                return {
+                    "success": False,
+                    "task_id": task_id,
+                    "plan_id": plan_id,
+                    "message": f"submit_plan failed to snapshot plan: {exc}",
+                }
+
+            if task.status == TaskStatus.PENDING.value:
+                # Autonomous dispatch has no scheduler: the owner starts its own
+                # pre-assigned task into the plan gate, while an unassigned task is
+                # claimed by the first submitter. claim_task only accepts rows
+                # whose assignee is still NULL.
+                if task.assignee == member_name:
+                    moved = await self.db.task.start_task(
+                        task_id,
+                        member_name,
+                        to_status=TaskStatus.PLANNING,
+                    )
+                else:
+                    moved = await self.db.task.claim_task(
+                        task_id,
+                        member_name,
+                        to_status=TaskStatus.PLANNING,
+                    )
+                if not moved:
+                    if snapshot_created:
+                        self._discard_snapshot(member_plan_path)
+                    return {"success": False, "task_id": task_id, "message": "Failed to reserve task for planning"}
+                active_status = TaskStatus.PLANNING.value
+            else:
+                # Already owned by this member in PLANNING (re-plan after a
+                # reject). The plan gate records against it without a status
+                # change.
+                active_status = task.status
+
+            plan_record = {
                 "task_id": task_id,
                 "plan_id": plan_id,
-                "message": f"submit_plan failed to snapshot plan: {exc}",
+                "team_plan_id": self.team_plan_id,
+                "latest_plan_id": plan_id,
+                "member_name": member_name,
+                "status": active_status,
+                "member_plan_md": str(member_plan_path),
+                "source_plan_path": str(submitted_plan_path),
+                "tool_call_id": tool_call_id,
+                "decision": "pending",
+                "submitted_at": _now_iso(),
             }
-
-        if task.status == TaskStatus.PENDING.value:
-            # Autonomous dispatch has no scheduler: the owner starts its own
-            # pre-assigned task into the plan gate, while an unassigned task is
-            # claimed by the first submitter. claim_task only accepts rows
-            # whose assignee is still NULL.
-            if task.assignee == member_name:
-                moved = await self.db.task.start_task(
-                    task_id,
-                    member_name,
-                    to_status=TaskStatus.PLANNING,
-                )
-                if not moved:
-                    self._discard_snapshot(member_plan_path)
-                    return {"success": False, "task_id": task_id, "message": "Failed to reserve task for planning"}
-            else:
-                claimed = await self.db.task.claim_task(
-                    task_id,
-                    member_name,
-                    to_status=TaskStatus.PLANNING,
-                )
-                if not claimed:
-                    self._discard_snapshot(member_plan_path)
-                    return {"success": False, "task_id": task_id, "message": "Failed to reserve task for planning"}
-            active_status = TaskStatus.PLANNING.value
-        else:
-            # Already owned by this member in PLANNING (re-plan after a
-            # reject). The plan gate records against it without a status
-            # change.
-            active_status = task.status
-
-        plan_record = {
-            "task_id": task_id,
-            "plan_id": plan_id,
-            "team_plan_id": self.team_plan_id,
-            "latest_plan_id": plan_id,
-            "member_name": member_name,
-            "status": active_status,
-            "member_plan_md": str(member_plan_path),
-            "source_plan_path": str(submitted_plan_path),
-            "tool_call_id": tool_call_id,
-            "decision": "pending",
-            "submitted_at": _now_iso(),
-        }
-        self._write_task_plan_index(task_id, {**plan_record, "updated_at": _now_iso()})
+            self._write_task_plan_index(task_id, {**plan_record, "updated_at": _now_iso()})
 
         await self._publish_task_event(
             TaskPlanRequestEvent(
@@ -1659,7 +1668,7 @@ class TeamTaskManager:
         )
         leader_message_id = await self._notify_leader_of_plan(plan_record)
         if leader_message_id:
-            self._write_task_plan_index(
+            await self._update_task_plan_index(
                 task_id,
                 {
                     "plan_id": plan_id,
@@ -2338,108 +2347,90 @@ class TeamTaskManager:
         if not plan_id:
             return TaskOpResult.fail("approve_plan requires plan_id")
 
-        plan_index = self._read_plan_index(plan_id)
-        if not plan_index:
-            return TaskOpResult.fail(f"Plan {plan_id} not found")
+        async with self._plan_index_lock():
+            plan_index = self._read_plan_index(plan_id)
+            if not plan_index:
+                return TaskOpResult.fail(f"Plan {plan_id} not found")
 
-        indexed_task_id = str(plan_index.get("task_id") or "").strip()
-        if not indexed_task_id:
-            return TaskOpResult.fail(f"Plan {plan_id} has no task_id")
-        task_id = indexed_task_id
+            indexed_task_id = str(plan_index.get("task_id") or "").strip()
+            if not indexed_task_id:
+                return TaskOpResult.fail(f"Plan {plan_id} has no task_id")
+            task_id = indexed_task_id
 
-        existing = await self.db.task.get_task(task_id)
-        if not existing:
-            return TaskOpResult.fail(f"Task {task_id} not found")
-        # PLANNING is the plan-gate state a plan is decided from.
-        if existing.status != TaskStatus.PLANNING.value:
-            return TaskOpResult.fail(
-                f"Task {task_id} cannot be plan-approved from status "
-                f"'{existing.status}'; only a task in planning can be approved or rejected"
-            )
-        if not existing.assignee:
-            return TaskOpResult.fail(f"Task {task_id} has no assignee")
+            existing = await self.db.task.get_task(task_id)
+            if not existing:
+                return TaskOpResult.fail(f"Task {task_id} not found")
+            # PLANNING is the plan-gate state a plan is decided from.
+            if existing.status != TaskStatus.PLANNING.value:
+                return TaskOpResult.fail(
+                    f"Task {task_id} cannot be plan-approved from status "
+                    f"'{existing.status}'; only a task in planning can be approved or rejected"
+                )
+            if not existing.assignee:
+                return TaskOpResult.fail(f"Task {task_id} has no assignee")
 
-        task_plan_index = self._read_task_plan_index(task_id)
-        latest_plan_id = str(task_plan_index.get("latest_plan_id") or "")
-        if latest_plan_id and plan_id != latest_plan_id:
-            return TaskOpResult.fail(
-                f"Plan {plan_id} is stale; review latest plan_id {latest_plan_id}"
-            )
+            task_plan_index = self._read_task_plan_index(task_id)
+            latest_plan_id = str(task_plan_index.get("latest_plan_id") or "")
+            if latest_plan_id and plan_id != latest_plan_id:
+                return TaskOpResult.fail(
+                    f"Plan {plan_id} is stale; review latest plan_id {latest_plan_id}"
+                )
 
-        if plan_index.get("decision") != "pending":
-            return TaskOpResult.fail(
-                f"Plan {plan_id} was already {plan_index.get('decision')}; "
-                "the member must call submit_plan again before another approval decision"
-            )
+            if plan_index.get("decision") != "pending":
+                return TaskOpResult.fail(
+                    f"Plan {plan_id} was already {plan_index.get('decision')}; "
+                    "the member must call submit_plan again before another approval decision"
+                )
 
-        plan_path_raw = str(plan_index.get("member_plan_md") or "").strip()
-        plan_path = Path(plan_path_raw) if plan_path_raw else self._task_plan_path(task_id, plan_id)
-        if not plan_path.is_file():
-            return TaskOpResult.fail(
-                f"Plan {plan_id} for task {task_id} has no submitted plan file; "
-                "the member must call submit_plan first"
-            )
+            plan_path_raw = str(plan_index.get("member_plan_md") or "").strip()
+            plan_path = Path(plan_path_raw) if plan_path_raw else self._task_plan_path(task_id, plan_id)
+            if not plan_path.is_file():
+                return TaskOpResult.fail(
+                    f"Plan {plan_id} for task {task_id} has no submitted plan file; "
+                    "the member must call submit_plan first"
+                )
 
-        tool_call_id = str(plan_index.get("tool_call_id") or "")
+            tool_call_id = str(plan_index.get("tool_call_id") or "")
 
-        # Rejection keeps the task in PLANNING so the member can revise and
-        # resubmit; approval advances the plan gate to IN_PROGRESS.
-        next_status = TaskStatus.IN_PROGRESS.value if approved else existing.status
-        plan_path.parent.mkdir(parents=True, exist_ok=True)
-        approval = {
-            "task_id": task_id,
-            "plan_id": plan_id,
-            "team_plan_id": self.team_plan_id,
-            "latest_plan_id": plan_id,
-            "decision": "approve" if approved else "reject",
-            "status": next_status,
-            "feedback": feedback,
-            "leader_name": leader_name or self.member_name or "leader",
-            "member_name": existing.assignee,
-            "member_plan_md": str(plan_path),
-            "decided_at": _now_iso(),
-        }
+            # Rejection keeps the task in PLANNING so the member can revise and
+            # resubmit; approval advances the plan gate to IN_PROGRESS.
+            next_status = TaskStatus.IN_PROGRESS.value if approved else existing.status
+            plan_path.parent.mkdir(parents=True, exist_ok=True)
+            approval = {
+                "task_id": task_id,
+                "plan_id": plan_id,
+                "team_plan_id": self.team_plan_id,
+                "latest_plan_id": plan_id,
+                "decision": "approve" if approved else "reject",
+                "status": next_status,
+                "feedback": feedback,
+                "leader_name": leader_name or self.member_name or "leader",
+                "member_name": existing.assignee,
+                "member_plan_md": str(plan_path),
+                "decided_at": _now_iso(),
+            }
 
-        if not approved:
+            if approved:
+                task = await self.db.task.approve_plan_task(task_id)
+                if not task:
+                    return TaskOpResult.fail(f"Task {task_id} could not transition to plan_approved")
             self._write_task_plan_index(
                 task_id,
                 {**approval, "tool_call_id": tool_call_id, "updated_at": _now_iso()},
             )
-            await self._publish_task_event(
-                TaskPlanResponseEvent(
-                    team_name=self.team_name,
-                    task_id=task_id,
-                    member_name=existing.assignee,
-                    approved=False,
-                    status=existing.status,
-                    plan_id=plan_id,
-                    feedback=feedback,
-                    tool_call_id=tool_call_id,
-                ),
-                error_label=f"Task plan response event for {task_id}",
-            )
-            team_logger.info("Task %s plan rejected; task remains %s", task_id, existing.status)
-            return TaskOpResult.success()
 
-        task = await self.db.task.approve_plan_task(task_id)
-        if not task:
-            return TaskOpResult.fail(f"Task {task_id} could not transition to plan_approved")
-        self._write_task_plan_index(
-            task_id,
-            {**approval, "tool_call_id": tool_call_id, "updated_at": _now_iso()},
-        )
         await self._publish_task_event(
             TaskPlanResponseEvent(
                 team_name=self.team_name,
                 task_id=task_id,
-                member_name=task.assignee,
-                approved=True,
-                status=TaskStatus.IN_PROGRESS.value,
+                member_name=existing.assignee,
+                approved=approved,
+                status=next_status,
                 plan_id=plan_id,
                 feedback=feedback,
                 tool_call_id=tool_call_id,
             ),
             error_label=f"Task plan response event for {task_id}",
         )
-        team_logger.info(f"Task {task_id} approved successfully")
+        team_logger.info("Task %s plan decision %s recorded", task_id, approval["decision"])
         return TaskOpResult.success()

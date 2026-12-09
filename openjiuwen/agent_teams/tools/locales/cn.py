@@ -299,8 +299,8 @@ STRINGS: dict[str, str] = {
     "submit_plan.task_id": "执行前需要提交计划的任务 ID",
     "submit_plan.plan_id": "可选。成员计划 ID；不传时系统自动生成。Leader 后续用该 plan_id 审批",
     "submit_plan.plan_path": (
-        "成员已经写好的 Markdown 计划文件路径，须位于成员工作区、团队工作区、项目根、"
-        "当前目录或受管计划目录内，目录外路径会被拒绝；系统会复制为受管快照供 Leader 审批"
+        "成员已经写好的 Markdown 计划文件路径，须符合该成员生效的本地文件访问策略，或位于受管计划目录内。"
+        "本地文件策略不可用时只接受受管目录的文件；系统会复制为受管快照供 Leader 审批"
     ),
     # ===== approve_tool ========================================================
     # approve_tool._desc lives in descs/cn/member/approve_tool.md
