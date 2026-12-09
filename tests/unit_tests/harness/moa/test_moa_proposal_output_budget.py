@@ -186,6 +186,42 @@ def test_empty_call_body_does_not_confuse_chat_and_responses_cap_precedence(resp
         assert budget.mode == "unspecified"
 
 
+def test_responses_max_completion_tokens_is_read_as_the_output_limit():
+    """Responses mode sends ``max_completion_tokens`` as ``max_output_tokens``, so the budget reads it the same way."""
+    model = primary(api_mode=LLMApiMode.Responses)
+    model.model_config.max_tokens = None
+    kwargs = {"max_completion_tokens": 444}
+
+    body = model._client._build_responses_request_body(
+        messages=[UserMessage(content="task")], tools=None, temperature=None,
+        top_p=None, model=None, stop=None, max_tokens=None, **kwargs,
+    )
+    budget = _output_budget(model, kwargs)
+
+    assert body["max_output_tokens"] == 444
+    assert (budget.mode, budget.tokens) == ("known", 444)
+
+
+@pytest.mark.parametrize("call_place", ["keyword", "extra_body"])
+def test_responses_max_completion_tokens_none_on_the_call_leaves_the_config_value(call_place):
+    """The client counts ``max_completion_tokens=None`` as not set, so the config's value stays the limit."""
+    model = primary(api_mode=LLMApiMode.Responses)
+    model.model_config.max_tokens = None
+    model.model_config.max_completion_tokens = 300
+    kwargs = {"max_completion_tokens": None} if call_place == "keyword" else {
+        "extra_body": {"max_completion_tokens": None}
+    }
+
+    body = model._client._build_responses_request_body(
+        messages=[UserMessage(content="task")], tools=None, temperature=None,
+        top_p=None, model=None, stop=None, max_tokens=None, **kwargs,
+    )
+    budget = _output_budget(model, kwargs)
+
+    assert body["max_output_tokens"] == 300
+    assert (budget.mode, budget.tokens) == ("known", 300)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("configured, overrides, expected_cap", [
