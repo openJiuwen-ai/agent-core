@@ -342,3 +342,33 @@ async def test_member_send_never_starts_anyone(db):
     on_started.assert_not_awaited()
     m3 = await db.member.get_member(DEV_3, TEAM_NAME)
     assert m3.status == MemberStatus.UNSTARTED.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_leader_cannot_message_exhausted_member(db):
+    """成员耗尽后 lead 的消息被显式拒绝，避免反复唤醒。
+
+    Broadcast 是写信道、不触发拉起，保持放行；单播/多播点名耗尽成员必须失败。
+    """
+    backend = _backend(db, LEADER_NAME, True)
+    backend.task_manager.set_member_exhausted_gate(lambda name: name == DEV_1)
+    send = _send_tool(
+        create_team_tools(role="leader", agent_team=backend, lang="cn")
+    )
+
+    unicast = await send.invoke({"to": DEV_1, "content": "please retry"})
+    assert not unicast.success
+    assert "耗尽" in unicast.error
+
+    multicast = await send.invoke(
+        {"to": [DEV_1], "content": "status sync"}
+    )
+    assert not multicast.success
+    assert any(
+        item.get("to") == DEV_1
+        for item in (multicast.data or {}).get("failed", [])
+    )
+
+    broadcast = await send.invoke({"to": "*", "content": "global announcement"})
+    assert broadcast.success

@@ -1448,7 +1448,6 @@ class TeamBackend:
             team_logger.info(f"No tasks to cancel in team {self.team_name}")
             return 0
 
-
         team_logger.info(f"Cancelled {len(cancelled_tasks)} tasks in team {self.team_name}")
         return len(cancelled_tasks)
 
@@ -2245,6 +2244,19 @@ class TeamBackend:
         if member_dao is None:
             return None
         return await member_dao.get_member_status(self.team_name, member_name)
+
+    def is_member_exhausted(self, member_name: str) -> bool:
+        """Whether ``member_name`` exhausted its budget this round.
+
+        In-memory leader-kernel roster (not a persisted status). Members
+        themselves only report their own exhaustion; a missing gate reports
+        False so older/test wiring keeps its previous behavior.
+        """
+        task_manager = getattr(self, "task_manager", None)
+        probe = getattr(task_manager, "is_member_round_exhausted", None)
+        if not callable(probe):
+            return False
+        return probe(member_name) is True
 
     async def register_human_agent_inbound(
             self,

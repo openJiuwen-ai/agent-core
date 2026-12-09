@@ -200,6 +200,10 @@ class TaskCompletionRail(DeepAgentRail):
         # 成员池到顶（leader 仍持有预留）：leader rail 由 kernel 置位，
         # 停轮后进入收尾；成员侧不使用该标志。
         self._member_budget_exhausted = False
+        # 全员耗尽收尾（member-exhausted wrap-up）：leader 由 kernel 在
+        # “所有非 leader 成员都耗尽 + 仍有未指派 PENDING”时置位。本轮结果
+        # 打 stop_reason=member_exhausted，扩张工具同样封锁。
+        self._member_exhausted_endgame = False
         self.budget_tick: Optional[Callable[[], Optional[int]]] = None
         # 非变更探针：只读剩余额度，不计数（结算点/看门狗用）。
         self.budget_probe: Optional[Callable[[], Optional[int]]] = None
@@ -399,6 +403,7 @@ class TaskCompletionRail(DeepAgentRail):
         self._iteration_cap_hit = False
         self._budget_total_exhausted = False
         self._member_budget_exhausted = False
+        self._member_exhausted_endgame = False
         self._budget_finish_armed = False
         self._wrap_up_consumed = False
         self._in_wrap_up_round = False
@@ -431,6 +436,22 @@ class TaskCompletionRail(DeepAgentRail):
         holds the reserved share for the current round.
         """
         self._member_budget_exhausted = True
+
+    def mark_member_exhausted_endgame(self) -> None:
+        """Leader rail hook: every non-leader member is exhausted this round.
+
+        The kernel injects the member-exhausted wrap-up event and sets this
+        flag so the round is tagged ``member_exhausted`` and expansion tools
+        stay blocked (same gate as the budget endgame).
+        """
+        self._member_exhausted_endgame = True
+
+    def consume_member_exhausted_endgame(self) -> bool:
+        """One-shot: was this the member-exhausted wrap-up round?"""
+        if not self._member_exhausted_endgame:
+            return False
+        self._member_exhausted_endgame = False
+        return True
 
     @property
     def budget_wrap_up_pending(self) -> bool:
@@ -864,7 +885,11 @@ class TaskCompletionRail(DeepAgentRail):
         not create/reassign tasks or wake members — those only produce
         claim-then-stop churn on exhausted members.
         """
-        if not (self._in_wrap_up_round or self._member_budget_exhausted):
+        if not (
+                self._in_wrap_up_round
+                or self._member_budget_exhausted
+                or self._member_exhausted_endgame
+        ):
             return
         inputs = ctx.inputs
         tool_name = getattr(inputs, "tool_name", "") or ""
