@@ -12,6 +12,7 @@ from unittest.mock import (
 )
 
 import pytest
+from openjiuwen.core.sys_operation.config import LocalWorkConfig
 import pytest_asyncio
 
 from openjiuwen.agent_teams.agent.agent_configurator import _validate_member_worktree_isolation
@@ -218,6 +219,7 @@ class TestApprovePlan:
         submit_result = await member_task_manager.submit_plan(
             task.task_id,
             plan_path=str(plan_path),
+            work_config=LocalWorkConfig(),
         )
         assert submit_result["success"] is True
         return task, submit_result["plan_id"]
