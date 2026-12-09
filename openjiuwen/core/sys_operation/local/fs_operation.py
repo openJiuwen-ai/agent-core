@@ -1437,9 +1437,10 @@ class FsOperation(BaseFsOperation):
         count = 0
 
         async with aiofiles.open(file_path, mode="r", encoding=encoding) as f:
-            content = await f.read()
-            lines = content.splitlines(True)
-            for line in lines:
+            # Iterate instead of ``read()``: a ``head`` or ``line_range`` read
+            # asks for a handful of lines, and materializing the whole file
+            # first makes a small read cost as much memory as the file size.
+            async for line in f:
                 if count >= head:
                     break
                 yield line
@@ -1465,12 +1466,13 @@ class FsOperation(BaseFsOperation):
         current_line = 1
 
         async with aiofiles.open(file_path, mode="r", encoding=encoding) as f:
-            content = await f.read()
-            for line in content.splitlines(True):
-                if current_line >= start and current_line <= end:
-                    yield line
-                elif current_line > end:
+            # Line-by-line iteration keeps memory proportional to one line
+            # (plus the reader's buffer) instead of the whole file.
+            async for line in f:
+                if current_line > end:
                     break
+                if current_line >= start:
+                    yield line
                 current_line += 1
 
     @staticmethod

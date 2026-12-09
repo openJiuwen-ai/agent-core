@@ -1836,3 +1836,63 @@ async def test_fs_read_default_encoding_stays_utf8(sys_op, work_dir):
     result = await sys_op.fs().read_file(path=file_path)
     assert result.code != StatusCode.SUCCESS.code
     assert "utf-8" in result.message.lower()
+
+
+class _LineOnlyFile:
+    """Async file double that supports line iteration but not a full read."""
+
+    def __init__(self, lines):
+        self._lines = iter(lines)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            return next(self._lines)
+        except StopIteration:
+            raise StopAsyncIteration from None
+
+    async def read(self, *args, **kwargs):
+        raise AssertionError("a line-oriented read must not call read()")
+
+
+class _OpenContext:
+    def __init__(self, lines):
+        self._file = _LineOnlyFile(lines)
+
+    async def __aenter__(self):
+        return self._file
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+
+@pytest.mark.asyncio
+async def test_head_and_line_range_stream_instead_of_loading_the_file(monkeypatch):
+    """A small line read must not materialize the whole file.
+
+    Both helpers used to ``read()`` the entire file and then slice it. On a
+    large log this makes ``read_file(line_range=(1, 10))`` allocate the file
+    size only to keep ten lines.
+    """
+    from openjiuwen.core.sys_operation.local import fs_operation as fs_operation_module
+
+    lines = [f"line-{index}\n" for index in range(1, 6)]
+    monkeypatch.setattr(
+        fs_operation_module.aiofiles,
+        "open",
+        lambda *args, **kwargs: _OpenContext(lines),
+    )
+
+    head = [line async for line in FsOperation._read_head(Path("unused.txt"), 2, "utf-8")]
+    assert head == lines[:2]
+
+    selected = [
+        line async for line in FsOperation._read_line_range(Path("unused.txt"), 2, 4, "utf-8")
+    ]
+    assert selected == lines[1:4]
+
+    assert [line async for line in FsOperation._read_line_range(
+        Path("unused.txt"), 1, 80, "utf-8"
+    )] == lines
