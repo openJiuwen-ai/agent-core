@@ -83,7 +83,9 @@ from openjiuwen.harness.revert.effects import (
     reverse_command_problem,
     revert_outcome,
 )
-from openjiuwen.harness.revert.external import back_up_paths, backup_changed, later_change, put_back, record_after, resolve_paths
+from openjiuwen.harness.revert.external import (
+    back_up_paths, backup_changed, later_change, put_back, record_after, resolve_paths,
+)
 from openjiuwen.harness.revert.lock import OtherCallsMark, WorkspaceLock, overlapped
 from openjiuwen.harness.revert.manifest import Entry, Manifest, ManifestRecord
 from openjiuwen.harness.revert.models import (
@@ -116,8 +118,8 @@ from openjiuwen.harness.tools.shell.background import BackgroundShellOutput
 from openjiuwen.harness.revert.reasons import (
     ALREADY_BACK, BLOCKED, CALL_DIR_GONE, DENIED, FAILED_CALL_COMMAND, GLOBAL_IN_SANDBOX, HOST_CHECK_FAILED,
     IN_SANDBOX, LIST_UNREAD_AFTER, LIST_UNREAD_BEFORE, MANAGER_CHANGED, NO_ANSWER, NO_CALL_DIR, NO_PROCESS_HANDLE,
-    OTHER_SESSION_CALLS, OTHER_SESSION_INSIDE, POLICY_UNCHECKED, PREVIOUS_UNKNOWN, PROCESS_UNAVAILABLE, RESULT_UNKNOWN, SAME_OBJECT_FAILED, STILL_RUNNING,
-    TIMED_OUT, UNOBSERVED_SUBTREE, VERIFIED_BY_HAND, reason_text,
+    OTHER_SESSION_CALLS, OTHER_SESSION_INSIDE, POLICY_UNCHECKED, PREVIOUS_UNKNOWN, PROCESS_UNAVAILABLE,
+    RESULT_UNKNOWN, SAME_OBJECT_FAILED, STILL_RUNNING, TIMED_OUT, UNOBSERVED_SUBTREE, VERIFIED_BY_HAND, reason_text,
 )
 from openjiuwen.harness.revert.rail import RevertRail
 from openjiuwen.harness.revert.store import RevertStore, owner_key
@@ -142,6 +144,7 @@ REVERT_NOTE_SOURCE_KIND = "revert_note"
 REVERT_NOTE_IDS_METADATA = "revert_note_ids"
 """Message metadata key: the ids of the revert notes in that message."""
 _DB_FILENAME = "revert.db"
+_UNFINISHED_OUTCOMES = (EffectOutcome.FAILED, EffectOutcome.UNKNOWN, EffectOutcome.PENDING, EffectOutcome.CANCELLED)
 _RECORD_KEY = "_revert_record"
 _OTHER_CALL_KEY = "_revert_other_call"
 _UNRECORDED = "this call was not run because revert could not record it; check the revert storage"
@@ -361,7 +364,8 @@ class RevertManager:
         self.check_workspace(workspace_root)
         root = Path(workspace_root).expanduser().resolve()
         key = ("sandbox:" if sandboxed else "") + hashlib.sha256(str(root).encode()).hexdigest()
-        if (sandboxed and key == self._workspace_key) or (not sandboxed and self._workspace_config == (root, kept_dirs)):
+        already_bound = key == self._workspace_key if sandboxed else self._workspace_config == (root, kept_dirs)
+        if already_bound:
             return
         if self._applying:
             raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR,
@@ -435,8 +439,9 @@ class RevertManager:
                 for key, value in added.items():
                     if schema.get("properties", {}).get(key) == value:
                         schema["properties"].pop(key)
-                if SIDE_EFFECT_ARG not in original.get("required", []) and SIDE_EFFECT_ARG in schema.get("required", []):
-                    schema["required"].remove(SIDE_EFFECT_ARG)
+                required = schema.get("required", [])
+                if SIDE_EFFECT_ARG not in original.get("required", []) and SIDE_EFFECT_ARG in required:
+                    required.remove(SIDE_EFFECT_ARG)
                 for key in ("required", "properties"):
                     if key not in original and not schema.get(key):
                         schema.pop(key, None)
@@ -614,8 +619,10 @@ class RevertManager:
         if self._workspace_lock is not None and self._workspace_lock.holder not in (None, session_id):
             raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR, error_msg="another session holds the workspace")
         self._select_snapshot(session_id)
-        records = [r for r in await self._revert_store().ops(session_id) if r.workspace_key == self._workspace_key
-                   and (session_id, r.op_id) not in self._inflight]
+        records = []
+        for record in await self._revert_store().ops(session_id):
+            if record.workspace_key == self._workspace_key and (session_id, record.op_id) not in self._inflight:
+                records.append(record)
         known = {r.op_id: r for r in records}
         seen = await self._overlapped(records)
         for op_id in selected:
@@ -652,9 +659,14 @@ class RevertManager:
             completed = set(record.completed_actions)
             # What an earlier, partial revert already did is not done again, and is not where later changes are marked.
             # A target where another session may have changed something is left (planning.protected).
-            actions = [a for a in self._actions(record, planned_files) if a.action_id not in completed
-                       and not (a.kind == ActionKind.STOP and PROCESS_UNAVAILABLE in blockers)
-                       and not planning.left_alone(a, protected)]
+            actions = []
+            for action in self._actions(record, planned_files):
+                if action.action_id in completed:
+                    continue
+                if action.kind == ActionKind.STOP and PROCESS_UNAVAILABLE in blockers:
+                    continue
+                if not planning.left_alone(action, protected):
+                    actions.append(action)
             operations.append(PlannedOperation(
                 op_id=record.op_id, round=record.round, tool_name=record.tool_name,
                 args_summary=record.args_summary, pulled_in=record.op_id not in selected,
@@ -662,9 +674,13 @@ class RevertManager:
                 irreversible=planning.irreversible(record),
             ))
         await self._mark_later_changes(list(zip(ordered, operations)))
-        changed_after = {key for op in operations for action in op.actions for key in action.overwrites}
+        changed_after = set()
+        for operation in operations:
+            for action in operation.actions:
+                changed_after.update(action.overwrites)
         plan = RevertPlan(
-            plan_id=self._revert_store().new_plan_id(session_id), session_id=session_id, workspace_key=self._workspace_key, initiator=initiator,
+            plan_id=self._revert_store().new_plan_id(session_id), session_id=session_id,
+            workspace_key=self._workspace_key, initiator=initiator,
             reason=reason, selected=selected, operations=operations, changed_after=sorted(changed_after),
         )
         plan.signature = _signature(plan)
@@ -675,8 +691,11 @@ class RevertManager:
         if self._workspace is not None:
             current = await self._scan()
             envs = await self._list_envs(current)
-            whole = {a.target for _, op in plan for a in op.actions
-                     if a.kind == ActionKind.RESTORE_ENV and a.environment_manager not in ("python", "npm")}
+            whole = set()
+            for _, operation in plan:
+                for action in operation.actions:
+                    if action.kind == ActionKind.RESTORE_ENV and action.environment_manager not in ("python", "npm"):
+                        whole.add(action.target)
             planning.mark_later_changes(plan, current.entries, current.dependency_dirs,
                                         {env: listed.packages for env, listed in envs.items()}, whole, current.observes)
         seen: set[str] = set()
@@ -737,7 +756,9 @@ class RevertManager:
             if before is None:
                 add(ActionKind.REMOVE_ENV, env)
             else:
-                manager = environment_manager(self._workspace.root / env, planned_files) if self._workspace else "unknown"
+                manager = (
+                    environment_manager(self._workspace.root / env, planned_files) if self._workspace else "unknown"
+                )
                 if manager not in ("python", "npm"):
                     detail = f"{WHOLE_ENVIRONMENT}: {detail}" if detail else WHOLE_ENVIRONMENT
                 add(ActionKind.RESTORE_ENV, env, detail)
@@ -790,7 +811,9 @@ class RevertManager:
             if plan is None or plan.status != RevertStatus.PLANNED:
                 raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR, error_msg="revert is no longer waiting")
             if plan.workspace_key != self._workspace_key:
-                raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR, error_msg="the plan belongs to a different workspace")
+                raise build_error(
+                    StatusCode.DEEPAGENT_INPUT_PARAM_ERROR, error_msg="the plan belongs to a different workspace",
+                )
             lock = self._workspace_lock
             newly_claimed = lock is not None and lock.holder is None
             if lock is not None:
@@ -834,11 +857,22 @@ class RevertManager:
             await store.put_plan(plan)
             raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR,
                               error_msg="what this revert would do changed since it was shown; plan it again")
-        commands = {a.action_id: a for op in fresh.operations for a in op.actions if a.kind == ActionKind.COMMAND}
-        cancelled, verified = set(approval.cancelled_actions), set(approval.verified_actions)
-        if (len(cancelled) != len(approval.cancelled_actions) or len(verified) != len(approval.verified_actions)
-                or cancelled - commands.keys() or cancelled & verified or (verified and plan.initiator != Initiator.HUMAN)
-                or any(key not in commands or not commands[key].requires_verification for key in verified)):
+        commands = {}
+        for operation in fresh.operations:
+            for action in operation.actions:
+                if action.kind == ActionKind.COMMAND:
+                    commands[action.action_id] = action
+
+        cancelled = set(approval.cancelled_actions)
+        verified = set(approval.verified_actions)
+        duplicates = (len(cancelled) != len(approval.cancelled_actions)
+                      or len(verified) != len(approval.verified_actions))
+        invalid_cancellations = not cancelled.issubset(commands) or not cancelled.isdisjoint(verified)
+        verifiable = set()
+        if plan.initiator == Initiator.HUMAN:
+            verifiable = {key for key, command in commands.items() if command.requires_verification}
+        invalid_verifications = not verified.issubset(verifiable)
+        if duplicates or invalid_cancellations or invalid_verifications:
             raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR, error_msg="invalid command action selection")
 
     async def _apply_confirmed(
@@ -889,8 +923,7 @@ class RevertManager:
                     action.outcome, action.message = EffectOutcome.SKIPPED, SAME_OBJECT_FAILED
                 continue
             await self._revert_operation(record, planned, approval)
-            unfinished = [a for a in planned.actions if a.outcome in (
-                EffectOutcome.FAILED, EffectOutcome.UNKNOWN, EffectOutcome.PENDING, EffectOutcome.CANCELLED)]
+            unfinished = [action for action in planned.actions if action.outcome in _UNFINISHED_OUTCOMES]
             if unfinished:  # Only what those actions should have put back holds older operations back.
                 failed_objects |= {obj for action in unfinished for obj in _action_objects(record, action)}
             else:
@@ -923,7 +956,9 @@ class RevertManager:
                 action.outcome = EffectOutcome.CANCELLED
                 continue
             if action.kind == ActionKind.STOP:
-                stopped, action.message = await asyncio.to_thread(SHELL_PROCESS_REGISTRY.stop_background, record.ownership_receipt)
+                stopped, action.message = await asyncio.to_thread(
+                    SHELL_PROCESS_REGISTRY.stop_background, record.ownership_receipt,
+                )
                 action.outcome = EffectOutcome.REVERTED if stopped else EffectOutcome.FAILED
             elif action.kind == ActionKind.COMMAND:
                 if action.action_id in record.inflight_commands:
@@ -964,7 +999,9 @@ class RevertManager:
                 continue
             if action.kind == ActionKind.REMOVE_ENV:
                 error = await asyncio.to_thread(self._workspace.remove_environment, action.target)
-                action.outcome, action.message = (EffectOutcome.FAILED, error) if error else (EffectOutcome.REVERTED, "")
+                action.outcome, action.message = (
+                    (EffectOutcome.FAILED, error) if error else (EffectOutcome.REVERTED, "")
+                )
             elif action.kind == ActionKind.RESTORE_ENV:
                 error = await self._restore_env(record, action)
                 action.outcome, action.message = (
@@ -1019,7 +1056,9 @@ class RevertManager:
             if already:
                 return EffectOutcome.REVERTED, already
         if tool_name in SHELL_TOOLS:
-            blocked = await self._blocked_command(str(args.get("command") or ""), tool_name, session_id=record.session_id)
+            blocked = await self._blocked_command(
+                str(args.get("command") or ""), tool_name, session_id=record.session_id,
+            )
             if blocked is not None:
                 return EffectOutcome.FAILED, blocked
             if not generated:
@@ -1042,7 +1081,8 @@ class RevertManager:
             error = f"{type(exc).__name__}: {exc}"
             return EffectOutcome.UNKNOWN, RESULT_UNKNOWN.format(tool=tool_name, error=error)[:300]
         data = result_data(result)
-        if tool_name in SHELL_TOOLS and is_failure(result) and isinstance(data, dict) and data.get("timed_out") is True:
+        failed_shell = tool_name in SHELL_TOOLS and is_failure(result)
+        if failed_shell and isinstance(data, dict) and data.get("timed_out") is True:
             return EffectOutcome.UNKNOWN, TIMED_OUT
         outcome, message = revert_outcome(tool_name, result, check)
         return {"done": EffectOutcome.REVERTED, "pending": EffectOutcome.PENDING}.get(
@@ -1091,7 +1131,9 @@ class RevertManager:
         try:
             for rail in deep_agent.configured_rails():
                 if isinstance(rail, PermissionInterruptRail):
-                    level, rule = rail.evaluate_global_policy_directly(tool_name, {"command": command}, session_id=session_id)
+                    level, rule = rail.evaluate_global_policy_directly(
+                        tool_name, {"command": command}, session_id=session_id,
+                    )
                     if level == PermissionLevel.DENY:
                         return DENIED.format(rule=rule)
         except Exception as exc:  # A check that cannot decide does not let the command run unattended.
@@ -1172,8 +1214,12 @@ class RevertManager:
             if planned.blockers:
                 reasons = "；".join(reason_text(r, cn) for r in planned.blockers) if cn else "; ".join(planned.blockers)
                 if planned.irreversible:
-                    items.append(f"仍然有效、撤不回：它在工作区外的效果（{reasons}）" if cn
-                                 else f"still in effect, cannot be reverted: its effect outside the workspace ({reasons})")
+                    if cn:
+                        items.append(f"仍然有效、撤不回：它在工作区外的效果（{reasons}）")
+                    else:
+                        items.append(
+                            f"still in effect, cannot be reverted: its effect outside the workspace ({reasons})"
+                        )
                 else:
                     items.append(f"未能撤销或核实：{reasons}" if cn else f"could not revert or verify: {reasons}")
             if not items:
@@ -1276,12 +1322,15 @@ class RevertManager:
         """Tell the model about a revert that stopped half way, as when its process ended; once."""
         store = self._revert_store()
         for record in await store.ops(session_id):
-            if not record.revert_of or record.status != OpStatus.INTENDED or (session_id, record.op_id) in self._inflight:
+            if not record.revert_of or record.status != OpStatus.INTENDED:
+                continue
+            if (session_id, record.op_id) in self._inflight:
                 continue
             record.status, record.completed_at = OpStatus.FAILED, time.time()
             await store.put_op(record)
             for plan in await store.plans(session_id):
-                if (plan.session_id, plan.revert_op_id, plan.status) == (session_id, record.op_id, RevertStatus.APPLYING):
+                plan_state = (plan.session_id, plan.revert_op_id, plan.status)
+                if plan_state == (session_id, record.op_id, RevertStatus.APPLYING):
                     plan.status = RevertStatus.PARTIAL
                     await store.put_plan(plan)
             ops = ", ".join(f"#{n}" for n in record.revert_of)
@@ -1358,7 +1407,8 @@ class RevertManager:
         try:
             store = self._revert_store()
             record = OperationRecord(
-                session_id=session_id, workspace_key=self._workspace_key, op_id=0, round=await store.current_round(session_id),
+                session_id=session_id, workspace_key=self._workspace_key,
+                op_id=0, round=await store.current_round(session_id),
                 tool_call_id=call_id, tool_name=tool_name, args_summary=_summary(tool_name, args),
                 category=call.declaration.category, detail=call.detail,
             )
@@ -1403,7 +1453,8 @@ class RevertManager:
             if call.declaration.category == EffectCategory.REVERSIBLE:
                 self._keep_revert(record, call.declaration, args, result, failed)
             data = result_data(result)
-            if not failed and record.tool_name in SHELL_TOOLS and isinstance(data, dict) and data.get("status") == "started":
+            successful_shell = not failed and record.tool_name in SHELL_TOOLS
+            if successful_shell and isinstance(data, dict) and data.get("status") == "started":
                 # Only the local shell's own output carries a handle that can stop the process.
                 receipt = result.ownership_receipt if isinstance(result, BackgroundShellOutput) else None
                 if self._workspace_config is not None and SHELL_PROCESS_REGISTRY.receipt_available(receipt):
@@ -1499,12 +1550,14 @@ class RevertManager:
             envs = await self._list_envs(after)
             # The scan can see the directory mode without seeing writes inside it.
             for path in sorted(before.manifest.unreadable_dirs ^ after.unreadable_dirs):
-                if path in before.manifest.unreadable_dirs or path in before.manifest.entries or path == "." or path in before.envs:
+                existed = path in before.manifest.entries or path in before.envs or path == "."
+                if existed or path in before.manifest.unreadable_dirs:
                     record.generated_cannot.append(UNOBSERVED_SUBTREE.format(path=path))
             packages_before: dict[str, dict[str, str] | None] = {}
             for env in sorted(before.envs.keys() | envs.keys()):
-                if (env in before.manifest.unreadable_dirs or env in after.unreadable_dirs
-                        or not before.manifest.observes(env) or not after.observes(env)):
+                if env in before.manifest.unreadable_dirs or env in after.unreadable_dirs:
+                    continue
+                if not before.manifest.observes(env) or not after.observes(env):
                     continue
                 old_env, new_env = before.envs.get(env), envs.get(env)
                 if old_env is None or new_env is None:
@@ -1733,8 +1786,11 @@ def _action_objects(record: OperationRecord, action: RevertAction) -> set[planni
     if action.kind == ActionKind.COMMAND and action.detail == FROM_LISTS:
         index = record.generated_revert.index(action.target) if action.target in record.generated_revert else -1
         manager = record.generated_managers[index] if 0 <= index < len(record.generated_managers) else None
-        return {(c.kind, c.key) for c in record.changes if c.kind == ChangeKind.GLOBAL
-                and (manager is None or c.key.startswith(f"{manager}::"))}
+        objects = set()
+        for change in record.changes:
+            if change.kind == ChangeKind.GLOBAL and (manager is None or change.key.startswith(f"{manager}::")):
+                objects.add((change.kind, change.key))
+        return objects
     # The model's command or the declared revert tool, or stopping a process: what no scan sees.
     return {obj for obj in planning.objects(record) if obj[0] == ChangeKind.PROCESS}
 

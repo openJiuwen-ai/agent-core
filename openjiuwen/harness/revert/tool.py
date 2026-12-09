@@ -93,19 +93,21 @@ def render_plan(plan: RevertPlan, language: str = "en") -> str:
     cn = language != "en"
     title = "模型申请撤销" if cn else "Revert requested by the model"
     lines = [title + (("：" if cn else ": ") + plan.reason if plan.reason else "")]
+    later = {}
     for op in plan.operations:
         lines.extend(["", f"#{op.op_id} {op.tool_name}: {op.args_summary}"])
         if op.pulled_in:
             shared = ", ".join(op.shared)
             lines.append(f"连带撤销：在 #{op.pulled_by} 之后也改了 {shared}" if cn
                          else f"Included because it changed {shared} after #{op.pulled_by}")
-        lines.extend(f"  - {plan_action(action, cn)}" for action in op.actions)
+        for action in op.actions:
+            lines.append(f"  - {plan_action(action, cn)}")
+            later.update(action.overwrites)
         if any(action.requires_verification for action in op.actions):
             lines.append("  ! 命令结果未知，请核实后在工具撤销面板勾选已完成。" if cn else
                          "  ! Command result unknown. Verify its effect, then mark it complete in Tool Revert.")
         prefix = "  ! 无法撤销：" if cn else "  ! cannot revert: "
         lines.extend(prefix + reason_text(reason, cn) for reason in op.blockers)
-    later = {key: kind for op in plan.operations for action in op.actions for key, kind in action.overwrites.items()}
     if later:
         prefix = ("撤销会覆盖或删除之后的人为改动：" if cn
                   else "This revert overwrites or deletes later changes by someone else: ")
