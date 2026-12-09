@@ -55,5 +55,5 @@ async def test_single_round_stream_forwards_the_same_rail_reminder():
     ctx = AgentCallbackContext(agent=agent, inputs=InvokeInputs(query="solve"))
     ctx.bind_steering_queue(asyncio.Queue())
     ctx.push_steering("Finish the streamed report.")
-    chunks = [item async for item in agent._run_single_round_stream(ctx, None, None)]
+    chunks = [item async for item in agent._run_single_round_stream(ctx, None)]
     assert chunks == ["Finish the streamed report."]
