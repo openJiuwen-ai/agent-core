@@ -500,3 +500,21 @@ async def test_delivery_observation_is_scoped_and_does_not_consume(db):
     assert not states[0]["is_read"]
     assert "content" not in states[0]
     assert not (await db.message.get_message(mid)).is_read
+
+
+@pytest.mark.asyncio
+async def test_broadcast_observation_uses_receiver_feedback(db):
+    import json
+
+    mid = (await _leader_send(db).invoke({"to": "*", "content": "change"})).data["message_id"]
+    await db.message.save_delivery_mode(mid, DEV_1, "steer", {})
+    await db.message.save_delivery_mode(mid, DEV_2, "follow_up", {})
+    await db.message.mark_message_read(mid, DEV_1)
+    state, = await db.message.get_delivery_states(TEAM_NAME, [mid])
+    assert "is_read" not in state
+    feedback = json.loads(state["meta"])["delivery_feedback"]
+    assert feedback[DEV_1]["handled"] is True
+    assert not feedback[DEV_2].get("handled", False)
+    assert feedback[DEV_2]["mode"] == "follow_up"
+    with pytest.raises(ValueError, match="at most 100"):
+        await db.message.get_delivery_states(TEAM_NAME, [str(i) for i in range(101)])

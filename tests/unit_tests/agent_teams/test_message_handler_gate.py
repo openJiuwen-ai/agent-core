@@ -261,3 +261,39 @@ async def test_broadcast_decision_is_recorded_for_display(delivery_handler, monk
     result, _ = await h._broadcast_mode("dev-1", delivery_mail("display", receiver_routed=True))
     assert result == (None if choice == "legacy" else choice)
     save.assert_awaited_once_with("display", "dev-1", choice, {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice", ["steer", "drop", "follow_up", "legacy"])
+async def test_observation_failure_preserves_delivery_mode(delivery_handler, monkeypatch, choice):
+    h = delivery_handler
+    h._active_task_versions.return_value = {}
+    h._infra.task_manager = SimpleNamespace(get_tasks_by_assignee=AsyncMock(return_value=[]))
+    h._infra.message_manager.db = SimpleNamespace(message=SimpleNamespace(
+        save_delivery_mode=AsyncMock(side_effect=RuntimeError("database locked")),
+    ))
+    monkeypatch.setattr("openjiuwen.agent_teams.agent.coordination.handlers.message.choose_delivery",
+                        AsyncMock(return_value=choice))
+    if choice == "follow_up":
+        # Follow-up persistence already controls deferral; do not bypass its failure.
+        with pytest.raises(RuntimeError, match="database locked"):
+            await h._broadcast_mode("dev-1", delivery_mail("display", receiver_routed=True))
+    else:
+        result, _ = await h._broadcast_mode("dev-1", delivery_mail("display", receiver_routed=True))
+        assert result == (None if choice == "legacy" else choice)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty", [True, False])
+async def test_automatic_broadcast_drop_is_recorded(delivery_handler, empty):
+    h = delivery_handler
+    h._infra.task_manager = SimpleNamespace(get_tasks_by_assignee=AsyncMock(return_value=[]))
+    save = AsyncMock()
+    h._infra.message_manager.db = SimpleNamespace(message=SimpleNamespace(save_delivery_mode=save))
+    msg = delivery_mail("auto-drop", receiver_routed=True)
+    if empty:
+        msg.content = " "
+    else:
+        msg.from_member_name = "dev-1"
+    assert await h._broadcast_mode("dev-1", msg) == ("drop", {})
+    save.assert_awaited_once_with("auto-drop", "dev-1", "drop", {})
