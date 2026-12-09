@@ -541,3 +541,106 @@ async def test_receipt_context_failure_reconciles_or_rolls_back(monkeypatch, wri
         if agent is not None:
             await agent.stop()
         await Runner.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost_write_ack", ["receipt", "notification", "notification_read_outage"])
+async def test_idle_report_recovers_after_committed_append_raises(monkeypatch, lost_write_ack):
+    """The user sends A once. Recovery must submit C once with its original notification."""
+    slow, model = DelayedTool(), MockLLMModel()
+    responses = [create_tool_call_response("delayed", '{"background":true}', tool_call_id="job")]
+    if lost_write_ack.startswith("notification"):
+        responses.append(create_text_response("A returned"))
+    model.set_responses([*responses, create_text_response("report from C")])
+    original_add = SessionModelContext.add_messages
+    original_read = SessionModelContext.get_messages
+    unreadable = set()
+    appended = []
+    failed_reads = 0
+
+    async def write(context, message, **kwargs):
+        result = await original_add(context, message, **kwargs)
+        meta = getattr(message, "metadata", {})
+        if meta.get("message_origin") == "background_tool_notification":
+            appended.append(message)
+            if lost_write_ack.startswith("notification"):
+                if lost_write_ack == "notification_read_outage":
+                    unreadable.add(id(context))
+                raise OSError("lost notification acknowledgement")
+        if lost_write_ack == "receipt" and meta.get("background_pending"):
+            unreadable.add(id(context))
+            raise OSError("lost receipt acknowledgement")
+        return result
+
+    def read(context, *args, **kwargs):
+        nonlocal failed_reads
+        if id(context) in unreadable:
+            failed_reads += 1
+            if lost_write_ack == "notification_read_outage" and failed_reads == 2:
+                unreadable.discard(id(context))
+            raise OSError("receipt store temporarily unavailable")
+        return original_read(context, *args, **kwargs)
+
+    monkeypatch.setattr(SessionModelContext, "add_messages", write)
+    monkeypatch.setattr(SessionModelContext, "get_messages", read)
+    await Runner.start()
+    agent = create_deep_agent(model=_build_mock_model(model), tools=[slow], system_prompt="Test", enable_task_loop=False)
+    wake = asyncio.Queue()
+    agent.set_background_turn_wakeup_callback(wake.put_nowait, require_request_id=True)
+    try:
+        sid = uuid4().hex
+        await agent.start(session=create_agent_session(session_id=sid, card=agent.card))
+        await asyncio.wait_for(await start_user(agent, "A"), 10)
+        before = model.call_count
+        slow.release.set()
+        unreadable.clear()
+        assert await asyncio.wait_for(wake.get(), 5) == sid
+        frames = await asyncio.wait_for(consume(await agent.attach_output(background_request_id="C")), 10)
+        assert len(appended) == 1 and model.call_count == before + 1 and slow.calls == 1
+        if lost_write_ack == "notification_read_outage":
+            assert failed_reads == 2
+        assert [c.payload["request_id"] for c in frames if getattr(c, "type", "") == "background_tool_notification"] == ["C"]
+    finally:
+        await agent.stop()
+        await Runner.stop()
+
+
+@pytest.mark.asyncio
+async def test_rejected_timeout_cannot_deliver_ready_notification_in_foreground(monkeypatch):
+    slow, model = DelayedTool(), MockLLMModel()
+    slow.card.background.auto_background_after_ms = 100
+    model.set_responses([
+        create_tool_call_response("delayed", '{"background":true}', tool_call_id="original"),
+        create_tool_call_response("delayed", '{"timeout":0}', tool_call_id="denied"),
+        create_text_response("A complete"),
+        create_text_response("C report"),
+    ])
+    await Runner.start()
+    agent = create_deep_agent(model=_build_mock_model(model), tools=[slow], system_prompt="Test", enable_task_loop=False)
+    wake = asyncio.Queue()
+    agent.set_background_turn_wakeup_callback(wake.put_nowait, require_request_id=True)
+    original_stream = model.stream
+
+    async def stream(*args, **kwargs):
+        if model.call_count == 1:
+            slow.release.set()
+            async with asyncio.timeout(5):
+                while not agent._background_runtime.steering.has_notices():
+                    await asyncio.sleep(0)
+        async for part in original_stream(*args, **kwargs):
+            yield part
+
+    monkeypatch.setattr(model, "stream", stream)
+    try:
+        await agent.start(session=create_agent_session(session_id=uuid4().hex, card=agent.card))
+        frames = await asyncio.wait_for(await start_user(agent, "A"), 8)
+        assert not any(getattr(c, "type", "") == "background_tool_notification" for c in frames)
+        assert any("Hard timeout" in str(m.content) for m in model.call_history[-1] if getattr(m, "tool_call_id", "") == "denied")
+        await asyncio.wait_for(wake.get(), 5)
+        report = await asyncio.wait_for(consume(await agent.attach_output(background_request_id="C")), 8)
+        assert [c.payload["request_id"] for c in report if getattr(c, "type", "") == "background_tool_notification"] == ["C"]
+        assert slow.calls == 1
+    finally:
+        slow.release.set()
+        await agent.stop()
+        await Runner.stop()

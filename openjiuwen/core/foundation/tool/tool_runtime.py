@@ -27,15 +27,25 @@ from openjiuwen.core.foundation.tool.schema import ToolOutput
 
 _executing_round: ContextVar[str | None] = ContextVar("background_execution_round", default=None)
 _generations = count(1)
+ModelSource = tuple[str, str, str, str | None]
+ReportingSources = tuple[str, str, tuple[ModelSource, ...]]
+_model_sources: ContextVar[ReportingSources | None] = ContextVar("background_model_sources", default=None)
+
+
+def current_background_model_sources() -> ReportingSources | None:
+    """Trusted source records for the reporting round of the current model call."""
+    return _model_sources.get()
 
 
 @contextmanager
 def bind_tool_round(task_id: str):
     """Carry the scheduler task identity into ReAct and its tool-call children."""
     token = _executing_round.set(task_id)
+    sources = _model_sources.set(None)
     try:
         yield
     finally:
+        _model_sources.reset(sources)
         _executing_round.reset(token)
 
 
@@ -50,6 +60,10 @@ class ToolRegistry:
         if isinstance(card, ToolCard) and card.background.allow_background:
             return card.background
         return None
+
+
+class ToolAdmissionFailure(ToolOutput):
+    """The managed Shell returned before a process had started."""
 
 
 class BackgroundReceipt(ToolOutput):
@@ -94,6 +108,7 @@ class ToolTaskRecord:
     label: str
     output_file: str | None = None
     workspace: Path | None = None
+    origin_invocation_id: str | None = None
     output_written: bool = False
     status: str = "running"
     notice_status: str = "waiting"
@@ -121,6 +136,73 @@ class ToolTaskRecord:
         }
 
 
+class BackgroundNoticeArbiter:
+    """Serializes selective claims on the owning event loop. No I/O inside a transition."""
+
+    def __init__(self, runtime):
+        self.runtime = runtime
+        self.claims: dict[str, tuple[NoticeQueue, tuple[BackgroundNotice, ...]]] = {}
+
+    def move_to_follow_up(self, limit: int | None = None) -> tuple[BackgroundNotice, ...]:
+        items = self.runtime.steering.take_notices(limit=limit)
+        for notice in items:
+            self.runtime.follow_up.put_nowait(notice)
+        return items
+
+    def claim(self, queue: NoticeQueue, limit: int = 8) -> tuple[BackgroundNotice, ...]:
+        if self.runtime._closed:
+            return ()
+        window = self.runtime.notice_window_tokens
+        budget = min(32768, window // 4) if window else 32768
+        items = queue.take_notices(limit=limit, byte_budget=max(1024, budget))
+        if not items:
+            return ()
+        claim_id = uuid4().hex
+        claimed = tuple(replace(item, claim_id=claim_id) for item in items)
+        for item in claimed:
+            record = self.runtime._records[item.task_id]
+            record.notice_status = "claimed"
+            record.claim_id = claim_id
+        self.claims[claim_id] = queue, claimed
+        return claimed
+
+    def owns(self, item: BackgroundNotice) -> bool:
+        record = self.runtime._records.get(item.task_id)
+        return bool(not self.runtime._closed and record and record.notice_status == "claimed"
+                    and record.claim_id == item.claim_id)
+
+    def settle(self, items, queue=None) -> tuple[BackgroundNotice, ...]:
+        settled = []
+        touched = set()
+        for item in items:
+            if not self.owns(item):
+                continue
+            record = self.runtime._records[item.task_id]
+            if queue is not None and record.writing:
+                continue
+            record.writing = False
+            record.claim_id = None
+            record.notice_status = "notified" if queue is None else "queued"
+            if queue is not None:
+                queue.put_nowait(record.notice or item)
+            touched.add(item.claim_id)
+            settled.append(item)
+        for claim_id in touched:
+            claim = self.claims.get(claim_id)
+            if claim and not any(self.owns(n) for n in claim[1]):
+                self.claims.pop(claim_id)
+        return tuple(settled)
+
+    def by_id(self, claim_id: str, *, release: bool) -> tuple[BackgroundNotice, ...]:
+        claim = self.claims.get(claim_id)
+        if claim is None:
+            return ()
+        queue, items = claim
+        # A hook cannot retire a notification while its framework append is in flight.
+        idle = (n for n in items if self.owns(n) and not self.runtime._records[n.task_id].writing)
+        return self.settle(idle, queue if release else None)
+
+
 class ToolRuntime:
     """All state transitions are synchronous on one session event loop.
 
@@ -143,6 +225,7 @@ class ToolRuntime:
     ):
         self.session_id = session_id
         self.generation = next(_generations)
+        self.arbiter = BackgroundNoticeArbiter(self)
         self.registry = registry
         self.steering = steering
         self.follow_up = follow_up
@@ -153,6 +236,9 @@ class ToolRuntime:
         self._reserved_slots = 0
         self._max_system_turns = max_system_turns
         self.system_depth = 0
+        self.turn_admitted = True
+        self.origin_invocation_id: str | None = None
+        self.reporting_sources: ReportingSources | None = None
         self.turn_id: str | None = None
         self.execution_id: str | None = None
         self._aborting_turn: str | None = None
@@ -162,6 +248,8 @@ class ToolRuntime:
         self._foreground: dict[asyncio.Task, str] = {}
         self._callbacks: set[asyncio.Task] = set()
         self._sequence = count(1)
+        self._receipt_retry: asyncio.Task | None = None
+        self.notice_window_tokens: int | None = None
         self._closed = False
         self.accepting = True
 
@@ -222,13 +310,32 @@ class ToolRuntime:
     def owns_current_execution(self) -> bool:
         return not self._closed and (self.execution_id is None or _executing_round.get() == self.execution_id)
 
-    def begin_turn(self, turn_id: str, execution_id: str, notices: tuple[BackgroundNotice, ...]) -> None:
+    def begin_turn(self, turn_id: str, execution_id: str, notices: tuple[BackgroundNotice, ...],
+                   *, admitted: bool = True, origin_invocation_id: str | None = None, resume_sources=None) -> None:
+        self.turn_admitted = admitted
+        self.origin_invocation_id = origin_invocation_id
+        self.reporting_sources = resume_sources
+        if notices:
+            self.reporting_sources = (self.session_id, turn_id, tuple(
+                (n.task_id, n.origin_request_id, n.tool_call_id, n.origin_invocation_id) for n in notices
+            ))
         self.turn_id = turn_id
         self._aborting_turn = None
         self.execution_id = execution_id
         self.system_claim = notices
         if notices:
             self.system_depth += 1
+
+    def bind_model_sources(self, notifications=()) -> None:
+        if self.reporting_sources is None:
+            return
+        if notifications:
+            sid, turn, existing = self.reporting_sources
+            items = {item[0]: item for item in existing}
+            for n in notifications:
+                items[n["task_id"]] = (n["task_id"], n["origin_request_id"], n["tool_call_id"], n.get("origin_invocation_id"))
+            self.reporting_sources = sid, turn, tuple(items.values())
+        _model_sources.set(self.reporting_sources)
 
     async def execute(
         self,
@@ -282,6 +389,7 @@ class ToolRuntime:
             self.turn_id,
             tool.card.name,
             label,
+            origin_invocation_id=self.origin_invocation_id,
         )
         capture = ToolExecutionContext(policy.max_output_bytes, policy.excerpt_max_chars)
         if getattr(tool, "requires_shell_start", False) is True:
@@ -387,6 +495,8 @@ class ToolRuntime:
                 status = "failed"
                 result = ToolOutput(success=False, error=str(exc))
             if not capture.detached:
+                if capture.started is not None and not capture.started.is_set() and isinstance(result, ToolOutput):
+                    return ToolAdmissionFailure(**result.model_dump())
                 return result
             try:
                 rendered = tool.render_for_llm(result)
@@ -417,10 +527,12 @@ class ToolRuntime:
                     excerpt,
                     capture.exit_code,
                     record.output_file,
+                    origin_invocation_id=record.origin_invocation_id,
                 )
                 self._finish(record, status)
                 self._queue_if_ready(record)
         finally:
+            capture.close_spools()
             current_execution.reset(token)
 
     async def _store_output(self, record: ToolTaskRecord, text: str, limit: int, truncated: bool) -> None:
@@ -475,8 +587,12 @@ class ToolRuntime:
                 msg.metadata.get("background_task_id") == task_id and msg.metadata.get("background_pending")
                 for msg in record.receipt_context.get_messages()
             )
-        except Exception:  # noqa: BLE001 - retain evidence until the next boundary or teardown
-            logger.warning("Unable to confirm background receipt for %s", task_id)
+        except Exception:  # The write may already have committed. Keep the original context.
+            if not self._closed and (self._receipt_retry is None or self._receipt_retry.done()):
+                self._receipt_retry = asyncio.create_task(self._retry_receipts())
+                self._callbacks.add(self._receipt_retry)
+                self._receipt_retry.add_done_callback(self._callbacks.discard)
+                logger.warning("Deferring confirmation of background receipt %s", task_id)
             return
         if present:
             self.mark_receipt_written(task_id)
@@ -485,6 +601,17 @@ class ToolRuntime:
             record.notice_status = "discarded"
             await self.cancel_task(task_id)
 
+    async def _retry_receipts(self) -> None:
+        delay = 0.1
+        while not self._closed:
+            await asyncio.sleep(delay)
+            for record in tuple(self._records.values()):
+                if record.receipt_context is not None and not record.receipt_writing:
+                    await self.reconcile_receipt(record.task_id)
+            if not any(r.receipt_context is not None and not r.receipt_writing for r in self._records.values()):
+                return
+            delay = min(5.0, delay * 2)
+
     def _queue_if_ready(self, record: ToolTaskRecord) -> None:
         if record.receipt_written and record.notice and record.notice_status == "waiting" and not self._closed:
             record.notice_status = "queued"
@@ -492,32 +619,13 @@ class ToolRuntime:
             self._on_ready()
 
     def move_to_follow_up(self) -> None:
-        for notice in self.steering.take_notices():
-            self.follow_up.put_nowait(notice)
+        self.arbiter.move_to_follow_up()
 
-    def claim(self, queue: NoticeQueue) -> tuple[BackgroundNotice, ...]:
-        notices = queue.take_notices()
-        if not notices:
-            return ()
-        claim_id = uuid4().hex
-        for n in notices:
-            self._records[n.task_id].notice_status = "claimed"
-            self._records[n.task_id].claim_id = claim_id
-        return tuple(replace(n, claim_id=claim_id) for n in notices)
+    def claim(self, queue: NoticeQueue, limit: int = 8) -> tuple[BackgroundNotice, ...]:
+        return self.arbiter.claim(queue, limit)
 
     def release(self, notices: tuple[BackgroundNotice, ...], queue: NoticeQueue) -> None:
-        for n in notices:
-            record = self._records.get(n.task_id)
-            if (
-                record
-                and record.notice_status == "claimed"
-                and record.claim_id == n.claim_id
-                and not record.writing
-                and not self._closed
-            ):
-                record.notice_status = "queued"
-                record.claim_id = None
-                queue.put_nowait(n)
+        self.arbiter.settle(notices, queue)
 
     @staticmethod
     def _written_ids(context) -> set[str]:
@@ -528,27 +636,64 @@ class ToolRuntime:
             for task_id in message.metadata.get("background_task_ids", [])
         }
 
+    async def _confirm_system_write(self, notices, message, context, kwargs):
+        """Retain the accepted turn and its reader while the outcome of its append is unknown."""
+        delay = 0.1
+        inspect_first = any(self._records[n.task_id].uncertain_write for n in notices)
+        while not self._closed and all(self.arbiter.owns(n) for n in notices):
+            if inspect_first:
+                try:
+                    written = self._written_ids(context)
+                except OSError:
+                    await asyncio.sleep(delay)
+                    delay = min(5.0, delay * 2)
+                    continue
+                missing = tuple(n for n in notices if n.task_id not in written)
+                if not missing:
+                    return
+                message = notification_message(missing)
+            try:
+                await context.add_messages(message, **kwargs)
+                return
+            except OSError:
+                # Never repeat an ambiguous append until a successful read proved absence.
+                for n in notices:
+                    record = self._records.get(n.task_id)
+                    if record:
+                        record.uncertain_write = True
+                if inspect_first:
+                    await asyncio.sleep(delay)
+                    delay = min(5.0, delay * 2)
+                inspect_first = True
+        raise asyncio.CancelledError
+
     async def deliver(self, notices, queue, context, **kwargs):
         """Confirm only after a context write, including write-then-raise outcomes."""
-        notices = tuple(n for n in notices if self._owns_claim(n) and not self._records[n.task_id].writing)
+        notices = tuple(n for n in notices if self.arbiter.owns(n) and not self._records[n.task_id].writing)
         if not notices:
             return None
-        if any(self._records[n.task_id].uncertain_write for n in notices):
+        recovered = ()
+        accepted_system_turn = queue is self.follow_up and bool(self.system_claim)
+        if not accepted_system_turn and any(self._records[n.task_id].uncertain_write for n in notices):
             try:
                 written = self._written_ids(context)
             except Exception:
                 self.release(notices, queue)
                 raise
-            self._commit(n for n in notices if n.task_id in written)
+            recovered = tuple(n for n in notices if n.task_id in written)
+            self._commit(recovered)
             notices = tuple(n for n in notices if n.task_id not in written)
             if not notices:
-                return None
+                return notification_message(recovered)
         message = notification_message(notices)
         for n in notices:
             self._records[n.task_id].writing = True
         try:
-            await context.add_messages(message, **kwargs)
-        except BaseException:
+            if accepted_system_turn:
+                await self._confirm_system_write(notices, message, context, kwargs)
+            else:
+                await context.add_messages(message, **kwargs)
+        except BaseException as exc:
             # The writer may have appended before raising. If inspection is also
             # unavailable, retain this uncertainty across batch merges and retries.
             for n in notices:
@@ -562,24 +707,16 @@ class ToolRuntime:
                 written = set()
             self._commit(n for n in notices if n.task_id in written)
             self.release(notices, queue)
+            from openjiuwen.core.runner.callback.errors import AbortError
+            if isinstance(exc, Exception) and not isinstance(exc, AbortError) and all(n.task_id in written for n in notices):
+                return notification_message(recovered + notices) if recovered else message
             raise
         self._commit(notices)
-        return message
+        return notification_message(recovered + notices) if recovered else message
 
     def _commit(self, notices) -> None:
-        for n in notices:
-            if self._owns_claim(n):
-                record = self._records[n.task_id]
-                record.writing = False
-                record.claim_id = None
-                record.notice_status = "notified"
+        self.arbiter.settle(notices)
         self._prune()
-
-    def _owns_claim(self, notice: BackgroundNotice) -> bool:
-        record = self._records.get(notice.task_id)
-        return bool(
-            not self._closed and record and record.notice_status == "claimed" and record.claim_id == notice.claim_id
-        )
 
     def _prune(self) -> None:
         retired = [
@@ -630,7 +767,8 @@ class ToolRuntime:
             if r.origin_request_id == turn_id and not r.receipt_written and r.receipt_context is None:
                 r.notice_status = "discarded"
         await self.abort_turn(turn_id)
-        self.release(self.system_claim, self.follow_up)
+        for queue, items in tuple(self.arbiter.claims.values()):
+            self.release(items, queue)
         self.system_claim = ()
         self.move_to_follow_up()
         self._prune()
@@ -652,4 +790,5 @@ class ToolRuntime:
         for r in self._records.values():
             r.notice_status = "discarded"
             self._finish(r, "cancelled")
+        self.arbiter.claims.clear()
         self._records.clear()

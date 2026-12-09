@@ -2542,6 +2542,14 @@ class ReActAgent(BaseAgent):
             "tools": ctx.extra.get("_active_tools") or [],
         }
         runtime = self.ability_manager.runtime_for_session(session)
+        if runtime is not None:
+            window = context.context_window_tokens()
+            if isinstance(window, int) and window > 0:
+                usage = getattr(getattr(ctx, "context_usage_report", None), "context_window", None)
+                used = getattr(usage, "input_tokens", None)
+                if not isinstance(used, int):
+                    used = getattr(usage, "local_estimated_input_tokens", None)
+                runtime.notice_window_tokens = min(window, max(1, window - used)) if isinstance(used, int) else window
         receipts = []
         eligible = False
         try:
@@ -2566,7 +2574,7 @@ class ReActAgent(BaseAgent):
             if multimodal_message is not None:
                 await context.add_messages(multimodal_message, **add_kwargs)
             if runtime is not None and eligible and all(msg is not None for _, msg in results):
-                await self._deliver_background(ctx, context, runtime, runtime.claim(runtime.steering),
+                await self._deliver_background(ctx, context, runtime, ctx.claim_background_notices("steer").items,
                                                runtime.steering, **add_kwargs)
         finally:
             if runtime is not None:
@@ -2587,11 +2595,15 @@ class ReActAgent(BaseAgent):
         request_id = runtime.turn_id
         try:
             message = await runtime.deliver(notices, queue, context, **kwargs)
+        except AbortError:
+            raise
         except Exception:
             if queue is not runtime.steering:
                 raise
             logger.exception("Background notification context write failed during a foreground step")
             return
+        if message is not None:
+            runtime.bind_model_sources(message.metadata["notifications"])
         if (message is not None and ctx.extra.get("_streaming") and runtime.turn_id == request_id
                 and runtime.owns_current_execution()):
             try:
@@ -3195,6 +3207,8 @@ class ReActAgent(BaseAgent):
 
                 start_iteration = 0
                 background = self.ability_manager.runtime_for_session(session)
+                if background is not None:
+                    background.bind_model_sources()
                 if background is not None and background.system_claim:
                     if interruption_state is not None:
                         raise RuntimeError("Cannot deliver a background notification into a pending interaction.")
@@ -3320,7 +3334,7 @@ class ReActAgent(BaseAgent):
 
                         # Inject pending steering messages
                         # before the next model call.
-                        steering = ctx.drain_steering()
+                        steering = ctx.drain_user_steering()
                         if steering:
                             await self._admit_user_message(
                                 ctx,
@@ -3507,7 +3521,7 @@ class ReActAgent(BaseAgent):
                                     budget = _soft_stop_max_continues(ctx)
                                     if used < budget:
                                         ctx.extra[SOFT_STOP_CONTINUE_COUNT_KEY] = used + 1
-                                        if not ctx.has_pending_steering():
+                                        if not ctx.has_pending_user_steering():
                                             # Queue missing/stale or inject landed on
                                             # context only — force a steer into context.
                                             await context.add_messages(
@@ -3527,7 +3541,7 @@ class ReActAgent(BaseAgent):
                                             budget,
                                             session.get_session_id(),
                                             bool(reasoning),
-                                            ctx.has_pending_steering(),
+                                            ctx.has_pending_user_steering(),
                                         )
                                         continue
                                     await context.add_messages(

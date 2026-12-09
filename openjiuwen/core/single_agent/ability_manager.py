@@ -24,7 +24,7 @@ from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm import ToolMessage, ToolCall
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.foundation.tool.execution_context import invoke_with_context
-from openjiuwen.core.foundation.tool.tool_runtime import BackgroundReceipt, ToolRegistry, ToolRuntime
+from openjiuwen.core.foundation.tool.tool_runtime import BackgroundReceipt, ToolAdmissionFailure, ToolRegistry, ToolRuntime
 from openjiuwen.core.foundation.tool import Tool
 from openjiuwen.core.foundation.tool import ToolCard
 from openjiuwen.core.foundation.tool import McpServerConfig
@@ -272,7 +272,7 @@ class AbilityManager:
 
     def runtime_for_session(self, session) -> ToolRuntime | None:
         runtime = self.tool_runtime
-        if (runtime is not None and runtime.turn_id is not None
+        if (runtime is not None and runtime.turn_admitted and runtime.turn_id is not None
                 and runtime.session_id == self._session_label(session) and runtime.owns_current_execution()):
             return runtime
         return None
@@ -734,7 +734,7 @@ class AbilityManager:
         return value if value > 0 else None
 
     @staticmethod
-    def _timeout_seconds_from_args(tool_args: Any) -> Optional[float]:
+    def _timeout_seconds_from_args(tool_args: Any, *, include_nonpositive: bool = False) -> Optional[float]:
         """Read the caller-declared tool timeout from ``tool_args``, in seconds.
 
         Long-running tools (``bash`` / ``powershell`` / ``mcp_exec_command``)
@@ -753,13 +753,13 @@ class AbilityManager:
             if isinstance(raw_value, bool):
                 return None
             if isinstance(raw_value, (int, float)):
-                return float(raw_value) if raw_value > 0 else None
+                return float(raw_value) if raw_value > 0 or (include_nonpositive and raw_value <= 0) else None
             if isinstance(raw_value, str):
                 try:
                     parsed = float(raw_value.strip())
                 except ValueError:
                     return None
-                return parsed if parsed > 0 else None
+                return parsed if parsed > 0 or (include_nonpositive and parsed <= 0) else None
             return None
 
         for key in _TIMEOUT_ARG_KEYS_MS:
@@ -2096,6 +2096,8 @@ class AbilityManager:
             logger.error(f"Tool '{tool_name}' got malformed arguments: {exc}")
             raise self._build_execution_error(tool_call, str(exc)) from exc
 
+        # A runtime admission error still needs a paired tool reply, but cannot admit notifications.
+        dispatched = True
         # Check ability type and execute accordingly
         if tool_name in self._tools:
             # Execute Tool - get instance from Runner.resource_mgr
@@ -2122,6 +2124,8 @@ class AbilityManager:
                     tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit
                 )
                 async def invoke(arguments):
+                    nonlocal dispatched
+                    dispatched = True
                     return await invoke_with_context(tool, arguments, session=session, tool_call_id=tool_call.id,
                                                      tool_name=tool_name, **invoke_kwargs)
 
@@ -2129,10 +2133,11 @@ class AbilityManager:
                 policy = self.tool_registry.get_policy(tool_name) if runtime is not None else None
                 if policy is not None and (policy.auto_background_after_ms is not None
                                            or tool_args.get("run_in_background") or tool_args.get("background")):
-                    explicit_timeout = self._timeout_seconds_from_args(tool_args)
+                    explicit_timeout = self._timeout_seconds_from_args(tool_args, include_nonpositive=True)
                     resolve_timeout = getattr(tool, "get_call_timeout", None)
                     tool_timeout = resolve_timeout(tool_args) if callable(resolve_timeout) else explicit_timeout
                     hard_timeout = min(call_timeout, tool_timeout or call_timeout, MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT)
+                    dispatched = False
                     result = await runtime.execute(tool, tool_args, tool_call_id=tool_call.id, invoke=invoke,
                                                    hard_timeout=hard_timeout, explicit_timeout=explicit_timeout)
                 else:
@@ -2291,6 +2296,8 @@ class AbilityManager:
             content=content,
             tool_call_id=tool_call.id
         )
+        if not dispatched or isinstance(result, ToolAdmissionFailure):
+            tool_message.metadata["tool_skipped"] = True
         if isinstance(result, BackgroundReceipt):
             tool_message.metadata.update(background_task_id=result.data["background_task_id"],
                                          background_pending=True, output_file=result.data["output_file"])

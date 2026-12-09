@@ -256,6 +256,8 @@ class DeepAgent(BaseAgent):
         self._background_runtime: ToolRuntime | None = None
         self._background_wakeup_callback = None
         self._background_requires_request_id = False
+        self._background_requires_tool_admission = False
+        self._background_dedicated_reader = False
         self._background_state_callback = None
         self._background_workspace_resolver = None
         self._background_wakeup_pending = False
@@ -3158,10 +3160,12 @@ class DeepAgent(BaseAgent):
 
     def set_background_turn_wakeup_callback(
         self, callback: Callable[[str], Any] | None, *, require_request_id: bool = False,
+        require_tool_admission: bool = False,
     ) -> None:
         """Register the host that can attach a reader to an idle session."""
         self._background_wakeup_callback = callback
         self._background_requires_request_id = require_request_id
+        self._background_requires_tool_admission = require_tool_admission
         if self._background_runtime is not None:
             self._background_runtime.accepting = callback is not None
             self._background_wakeup_pending = False
@@ -3430,6 +3434,7 @@ class DeepAgent(BaseAgent):
             self.ability_manager.attach_tool_runtime(None)
             await runtime.terminate_session()
         self._background_wakeup_pending = False
+        self._background_dedicated_reader = False
         self._background_request_id = None
         if not self._interaction_started:
             return
@@ -3538,6 +3543,7 @@ class DeepAgent(BaseAgent):
                         self._interaction_lease_hold = True
                 stream = await self._attach_output_locked(steal=steal)
                 if stream is not None:
+                    self._background_dedicated_reader = background_request_id is not None
                     self._background_request_id = None
                     if can_attach_background and (background_request_id or not self._background_requires_request_id):
                         self._background_request_id = background_request_id or uuid.uuid4().hex
@@ -3680,7 +3686,8 @@ class DeepAgent(BaseAgent):
 
             self._background_user_input(inputs)
 
-            if mode is InputDispatchMode.STEER and self._active_interaction_round is not None:
+            if (mode is InputDispatchMode.STEER and self._active_interaction_round is not None
+                    and not self._background_dedicated_reader):
                 if loop is None:
                     raise RuntimeError("active interaction round cannot accept steer without loop_controller")
                 loop.enqueue_steer(str(inputs["query"]))
@@ -3760,8 +3767,9 @@ class DeepAgent(BaseAgent):
             run_kind = run.get("kind") if isinstance(run, dict) else run
             if run_kind in (None, "normal", RunKind.NORMAL) and data.get("source") != "system":
                 self._background_runtime.system_depth = 0
-            self._background_wakeup_pending = False
-            self._background_request_id = None
+            if not self._background_dedicated_reader:
+                self._background_wakeup_pending = False
+                self._background_request_id = None
 
     async def _attach_output_locked(self, *, steal: bool = False) -> Optional[InteractionOutputStream]:
         lease = await self._interaction_output.attach(steal=steal)
@@ -3776,6 +3784,9 @@ class DeepAgent(BaseAgent):
     def _background_reader_released(self) -> None:
         # finish_current enqueues EOF; the old lease is really released only
         # when its reader consumes EOF. Recheck notices that arrived in that gap.
+        if self._background_dedicated_reader and not self._interaction_output.has_consumer():
+            self._background_dedicated_reader = False
+            self._notify_work()
         runtime = self._background_runtime
         if (runtime is not None and self._is_interaction_running() and runtime.follow_up.has_notices()
                 and not self._interaction_output.has_consumer()):
@@ -3938,7 +3949,18 @@ class DeepAgent(BaseAgent):
                     await self._interaction_wakeup.wait()
                     continue
 
-                work = self._event_manager.next_work()
+                if self._background_dedicated_reader:
+                    work = self._take_background_work()
+                    if work is None:
+                        # This lease is exclusively for the granted system turn. Leave later
+                        # user work queued until its own consumer obtains the next lease.
+                        self._interaction_wakeup.clear()
+                        await self._interaction_output.finish_current()
+                        if self._background_dedicated_reader:
+                            await self._interaction_wakeup.wait()
+                        continue
+                else:
+                    work = self._event_manager.next_work()
                 if work is None:
                     if not self._is_interaction_running():
                         return
@@ -4116,7 +4138,11 @@ class DeepAgent(BaseAgent):
         self._event_manager.mark_started(work)
         runtime = self._background_runtime
         if runtime is not None:
-            runtime.begin_turn(work.request_id or task_id, task_id, work.background_notices)
+            runtime.begin_turn(work.request_id or task_id, task_id, work.background_notices,
+                               admitted=(bool(work.background_notices) or not self._background_requires_tool_admission
+                                         or work.inputs.get("_background_tools_admitted") is True),
+                               origin_invocation_id=work.inputs.get("_background_origin_invocation"),
+                               resume_sources=work.inputs.get("_background_resume_sources"))
         steering_window = self._steering_inbox.begin_round(work.request_id)
         try:
             if session is None or not self._interaction_output.has_consumer():

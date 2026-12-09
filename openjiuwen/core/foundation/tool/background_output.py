@@ -6,11 +6,13 @@ from __future__ import annotations
 import asyncio
 import os
 import stat
+import tempfile
 from collections.abc import Callable
 from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 
 
 @dataclass
@@ -28,6 +30,8 @@ class ToolExecutionContext:
     stdout: bytearray = field(default_factory=bytearray)
     stderr: bytearray = field(default_factory=bytearray)
     tails: dict[str, bytearray] = field(default_factory=dict)
+    overflow: dict[str, BinaryIO] = field(default_factory=dict)
+    spill_errors: set[str] = field(default_factory=set)
     release_foreground_process: Callable[[], bool] | None = None
     started: asyncio.Event | None = None
     ownership_decided: asyncio.Event | None = None
@@ -40,6 +44,7 @@ class ToolExecutionContext:
         self.detached = True
         if self.ownership_decided is not None:
             self.ownership_decided.set()
+        self.close_spools()
         if len(self.stdout) + len(self.stderr) > self.max_bytes:
             self.truncated = True
             del self.stdout[self.max_bytes :]
@@ -50,12 +55,35 @@ class ToolExecutionContext:
         tail = self.tails.setdefault(channel, bytearray())
         tail.extend(data)
         del tail[: max(0, len(tail) - self.excerpt_chars * 4)]
-        if self.detached:
-            remaining = max(0, self.max_bytes - len(self.stdout) - len(self.stderr))
-            if len(data) > remaining:
-                self.truncated = True
-                data = data[:remaining]
+        remaining = max(0, self.max_bytes - len(self.stdout) - len(self.stderr))
+        if len(data) > remaining:
+            self.truncated = True
+            if not self.detached and channel not in self.spill_errors:
+                try:
+                    spool = self.overflow.get(channel)
+                    if spool is None:
+                        spool = self.overflow[channel] = tempfile.TemporaryFile()
+                    spool.write(data[remaining:])
+                except OSError:
+                    # Continue draining both pipes even if foreground overflow storage is full.
+                    self.spill_errors.add(channel)
+            data = data[:remaining]
         buf.extend(data)
+
+    def foreground_bytes(self, channel: str) -> bytes | bytearray:
+        prefix = self.stdout if channel == "stdout" else self.stderr
+        if channel in self.spill_errors:
+            return prefix + b"\n[output truncated: temporary storage unavailable]\n"
+        spool = self.overflow.get(channel)
+        if spool is None:
+            return prefix
+        spool.seek(0)
+        return prefix + spool.read()
+
+    def close_spools(self) -> None:
+        for spool in self.overflow.values():
+            spool.close()
+        self.overflow.clear()
 
     def shell_text(self, *, tail: bool = False) -> str:
         out = self.tails.get("stdout", b"") if tail else self.stdout

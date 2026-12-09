@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+import heapq
+from dataclasses import dataclass, replace
 
 from openjiuwen.core.foundation.llm.schema.message import (
     OPENJIUWEN_MESSAGE_ORIGIN_HARNESS_INTERNAL,
@@ -29,6 +30,7 @@ class BackgroundNotice:
     exit_code: int | None
     output_file: str | None
     claim_id: str | None = None
+    origin_invocation_id: str | None = None
 
     def render(self) -> str:
         status = f"status: {self.status}"
@@ -43,6 +45,12 @@ class BackgroundNotice:
         )
 
 
+@dataclass(frozen=True)
+class ClaimedBackgroundNotices:
+    items: tuple[BackgroundNotice, ...] = ()
+    claim_id: str | None = None
+
+
 class NoticeQueue(asyncio.Queue):
     """One typed ingress; ordinary queue consumers see only user input.
 
@@ -53,9 +61,12 @@ class NoticeQueue(asyncio.Queue):
     def __init__(self):
         super().__init__()
         self._notices: dict[str, BackgroundNotice] = {}
+        self._order: list[tuple[int, str]] = []
 
     def put_nowait(self, item) -> None:
         if isinstance(item, BackgroundNotice):
+            if item.task_id not in self._notices:
+                heapq.heappush(self._order, (item.sequence, item.task_id))
             self._notices[item.task_id] = item
         else:
             super().put_nowait(item)
@@ -63,10 +74,27 @@ class NoticeQueue(asyncio.Queue):
     def has_notices(self) -> bool:
         return bool(self._notices)
 
-    def take_notices(self) -> tuple[BackgroundNotice, ...]:
-        batch = tuple(sorted(self._notices.values(), key=lambda n: n.sequence))
-        self._notices.clear()
-        return batch
+    def take_notices(self, limit: int | None = None, byte_budget: int | None = None) -> tuple[BackgroundNotice, ...]:
+        batch = []
+        # Include the system-reminder wrapper as well as the per-notice envelope.
+        remaining = byte_budget - 512 if byte_budget is not None else None
+        while self._order and (limit is None or len(batch) < limit):
+            _, task_id = self._order[0]
+            notice = self._notices[task_id]
+            if remaining is not None:
+                size = len(notice.render().encode("utf-8")) + 2
+                if size > remaining:
+                    if batch:
+                        break
+                    # Keep identifiers and the file reference even for a small context.
+                    excerpt = notice.excerpt.encode("utf-8")
+                    keep = max(0, remaining - size + len(excerpt))
+                    notice = replace(notice, excerpt=excerpt[-keep:].decode("utf-8", "ignore") if keep else "")
+                remaining -= size
+            heapq.heappop(self._order)
+            del self._notices[task_id]
+            batch.append(notice)
+        return tuple(batch)
 
 
 def notification_message(notices: tuple[BackgroundNotice, ...]) -> UserMessage:
@@ -85,6 +113,7 @@ def notification_message(notices: tuple[BackgroundNotice, ...]) -> UserMessage:
                 "task_id": n.task_id,
                 "tool_call_id": n.tool_call_id,
                 "origin_request_id": n.origin_request_id,
+                **({"origin_invocation_id": n.origin_invocation_id} if n.origin_invocation_id else {}),
                 "status": n.status,
                 "output_file": n.output_file,
             }

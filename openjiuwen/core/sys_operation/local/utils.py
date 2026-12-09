@@ -248,6 +248,9 @@ class AsyncProcessHandler:
         ]
 
         def _decode(buf: bytearray) -> str:
+            if execution is not None and not execution.detached:
+                channel = "stdout" if buf is stdout_buf else "stderr"
+                return self._decode_output(execution.foreground_bytes(channel))
             return self._decode_output(buf)
 
         async def _finish_readers(grace: float) -> None:

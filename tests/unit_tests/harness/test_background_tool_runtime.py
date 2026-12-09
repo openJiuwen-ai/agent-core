@@ -124,8 +124,8 @@ async def test_single_execution_and_dual_readiness(tmp_path, args):
             raise RuntimeError("failed after append")
 
         context = SimpleNamespace(add_messages=add, get_messages=lambda: messages)
-        with pytest.raises(RuntimeError, match="after append"):
-            await runtime.deliver(notices, runtime.follow_up, context)
+        delivered = await runtime.deliver(notices, runtime.follow_up, context)
+        assert delivered is messages[0] and len(messages) == 1
         runtime.release(notices, runtime.follow_up)
         assert not runtime.follow_up.has_notices()
         assert messages[0].metadata["origin_request_ids"] == ["A"]
@@ -348,4 +348,41 @@ async def test_backend_gate_and_execution_context_survive_handoff(monkeypatch, t
         assert released.is_set() and observed == [("s", "original", str(tmp_path)), str(tmp_path)]
     finally:
         set_cwd(original)
+        await rt.terminate_session()
+
+
+@pytest.mark.asyncio
+async def test_limited_claims_preserve_user_input_and_return_abandoned_claim_on_round_end():
+    from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
+
+    tool = Probe()
+    tool.gate.set()
+    rt = runtime_for(tool)
+    manager = SimpleNamespace(runtime_for_session=lambda _: rt)
+    ctx = AgentCallbackContext(agent=SimpleNamespace(ability_manager=manager), session=SimpleNamespace())
+    ctx.bind_steering_queue(rt.steering)
+    ids = []
+    try:
+        for i in range(19):
+            receipt = await call(rt, tool, {"background": True}, call_id=str(i))
+            tid = receipt.data["background_task_id"]
+            rt.mark_receipt_written(tid)
+            await rt.wait(tid, 2)
+            ids.append(tid)
+        for prompt in ("first", "second"):
+            ctx.push_steering(prompt)
+        assert ctx.user_steering_pending_count() == 2 and ctx.has_pending_user_steering()
+        assert ctx.drain_user_steering(1) == ["first"]
+        first = ctx.claim_background_notices("steer", 2)
+        assert [n.task_id for n in first.items] == ids[:2]
+        await rt.end_turn("A")
+        assert not ctx.commit_background_notices(first.claim_id)
+        assert ctx.drain_steering() == ["second"]
+        recovered = []
+        while ctx.has_pending_background_notices():
+            batch = ctx.claim_background_notices("follow_up", 4)
+            assert 0 < len(batch.items) <= 4
+            recovered.extend(n.task_id for n in ctx.commit_background_notices(batch.claim_id))
+        assert recovered == ids
+    finally:
         await rt.terminate_session()

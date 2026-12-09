@@ -139,6 +139,10 @@ Hosts that route by request ID can register `set_background_turn_wakeup_callback
 
 ---
 
+Multi-client hosts can register the wakeup callback with `require_tool_admission=True`. In this mode a fresh user round needs a trusted, host-supplied `_background_tools_admitted=True` in its SDK input. The host sets it after checking the connection and session binding. Standalone callers retain the original default. An explicitly identified background reader closes after its granted round. Input queued after the grant runs on the next available reader. Background receipts whose context write is temporarily unverifiable are reconciled while the session is idle. A verified notification append can continue the same round when the writer raises after committing it.
+
+Rails can use `AgentCallbackContext.has_pending_user_steering()`, `user_steering_pending_count()` and `drain_user_steering(limit)` for user input. `claim_background_notices(channel, limit)` returns a batch with ordered `items` and a `claim_id` for `steer` or `follow_up`. Confirm only after the context write, using `commit_background_notices(claim_id)`, or return the batch using `release_background_notices(claim_id)`. Unconsumed items can be moved with `move_background_notices_to_follow_up(limit)`. `has_pending_background_notices()` reports queued work.
+
 ### method add_rail
 
 ```python
