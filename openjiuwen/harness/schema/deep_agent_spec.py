@@ -13,7 +13,8 @@ from typing import (
     Optional,
 )
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from openjiuwen.core.foundation.tool.timeout import ToolCallTimeouts, SubagentTimeouts
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm import (
@@ -36,6 +37,7 @@ from openjiuwen.core.sys_operation.config import (
 from openjiuwen.core.sys_operation.sys_operation import SysOperation, SysOperationCard
 from openjiuwen.harness.schema.build_context import (
     PARENT_SYS_OPERATION_EXTRAS_KEY,
+    SYSTEM_PROMPT_SECTIONS_EXTRAS_KEY,
     BuildContext,
     extension_bus as get_extension_bus,
 )
@@ -448,6 +450,8 @@ class DeepAgentSpec(BaseModel):
     Hosts that mix event-supported core providers with legacy platform
     providers can list the supported provider types explicitly.
     """
+    tool_call_timeouts: ToolCallTimeouts = Field(default_factory=ToolCallTimeouts)
+    subagent_timeouts: dict[str, SubagentTimeouts] = Field(default_factory=dict)
     subagent_registration_mode: Literal["legacy", "event"] = "legacy"
     event_subagent_types: Optional[list[str]] = None
     """Sub-agent card names whose configs use ``agent.register`` in event mode.
@@ -465,6 +469,7 @@ class DeepAgentSpec(BaseModel):
     enable_subagent_runtime: bool = False
     add_general_purpose_agent: bool = False
     enable_security_rail: bool = True
+    enable_model_anomaly_detection_rail: bool = True
     enable_tool_resilience_rail: bool = True
     max_iterations: Optional[int] = None
     workspace: Optional[WorkspaceSpec] = None
@@ -586,6 +591,9 @@ class DeepAgentSpec(BaseModel):
                 member_card_id=member_card_id,
             )
 
+        # These sections apply only to this agent, so keep them out of provider contexts.
+        system_prompt_sections = build_ctx.extras.pop(SYSTEM_PROMPT_SECTIONS_EXTRAS_KEY, None)
+
         # Always publish the parent model (maybe None when Spec has no model)
         # so core.subagent.* / progressive_tool factories can read extras.
         build_ctx.extras["_parent_model"] = llm_model
@@ -648,11 +656,14 @@ class DeepAgentSpec(BaseModel):
             card=self.card,
             tool_owner_id=build_ctx.tool_owner_id,
             tool_registration_mode=self.tool_registration_mode,
+            tool_call_timeouts=self.tool_call_timeouts,
+            subagent_timeouts=self.subagent_timeouts,
             subagent_registration_mode=self.subagent_registration_mode,
             event_tool_instances=event_tool_instances,
             event_subagent_configs=event_subagent_configs,
             extension_bus=get_extension_bus(build_ctx),
             system_prompt=self.system_prompt,
+            system_prompt_sections=system_prompt_sections,
             tools=resolved_tools,
             mcps=self.mcps,
             subagents=subagents,
@@ -662,6 +673,7 @@ class DeepAgentSpec(BaseModel):
             enable_subagent_runtime=self.enable_subagent_runtime,
             add_general_purpose_agent=self.add_general_purpose_agent,
             enable_security_rail=self.enable_security_rail,
+            enable_model_anomaly_detection_rail=self.enable_model_anomaly_detection_rail,
             enable_tool_resilience_rail=self.enable_tool_resilience_rail,
             max_iterations=self.max_iterations,
             workspace=workspace,

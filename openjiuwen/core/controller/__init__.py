@@ -31,6 +31,7 @@ from openjiuwen.core.controller.modules import (
     TaskManagerState,
     TaskManager,
     TaskFilter,
+    TaskView,
     TaskExecutor,
     TaskExecutorRegistry,
     TaskScheduler,
@@ -115,6 +116,7 @@ _NEW_CLASS = [
     "TaskManagerState",
     "TaskManager",
     "TaskFilter",
+    "TaskView",
     # Task Execution
     "TaskExecutor",
     "TaskExecutorRegistry",

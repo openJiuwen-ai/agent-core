@@ -7,7 +7,12 @@ from typing import Any, Callable, List, Optional
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.tool import McpToolCard
 from openjiuwen.core.foundation.tool.auth.auth import ToolAuthConfig, ToolAuthResult
-from openjiuwen.core.foundation.tool.mcp.base import McpServerConfig, NO_TIMEOUT, extract_mcp_tool_result_content
+from openjiuwen.core.foundation.tool.mcp.base import (
+    McpServerConfig,
+    NO_TIMEOUT,
+    extract_mcp_tool_result_content,
+    mcp_tool_annotations,
+)
 from openjiuwen.core.foundation.tool.mcp.client.mcp_client import McpClient
 from openjiuwen.core.foundation.tool.mcp.client.reconnect import (
     mark_reconnect_applied,
@@ -209,7 +214,10 @@ class SseClient(McpClient):
             )
             self._auth_provider = self._extract_auth_provider(auth_result)
             actual_timeout = self._resolve_timeout(timeout)
-            self._client = sse_client(self._server_path, timeout=actual_timeout, auth=self._auth_provider)
+            self._client = sse_client(
+                self._server_path, timeout=actual_timeout, auth=self._auth_provider,
+                **self._http_client_factory_options(),
+            )
             self._read, self._write = await self._exit_stack.enter_async_context(self._client)
             self._session = await self._exit_stack.enter_async_context(ClientSession(
                 self._read, self._write, sampling_callback=None
@@ -420,6 +428,7 @@ class SseClient(McpClient):
                     server_name=self._name,
                     description=getattr(tool, "description", ""),
                     input_params=getattr(tool, "inputSchema", {}),
+                    annotations=mcp_tool_annotations(tool),
                 )
                 for tool in tools_response.tools
             ]

@@ -9,48 +9,43 @@ if TYPE_CHECKING:
     from openjiuwen.harness.prompts.builder import PromptSection
 
 
+CONTEXT_RELOAD_SECTION = "context_compression_and_reload"
+
 RELOAD_HINT_CN = (
-    "# 上下文压缩与恢复\n\n"
-    "上下文过长时会被自动压缩，并使用以下 marker 标记：\n\n"
-    "```text\n"
-    "[[OFFLOAD: handle=<id>, type=<type>, path=<path>]]\n"
-    "```\n\n"
-    "需要被隐藏的原始内容时：\n\n"
-    "- marker 包含 `path` 时，使用其精确值作为 `read_file.file_path`。\n"
-    "- `handle` 是内容标识，不是文件路径；不要把它当成 `file_path`。\n"
-    "- marker 没有 `path` 时，不要猜测或拼接路径，应说明无法通过 `read_file` 精确恢复。\n"
-    "- 只需定位特定内容时，优先搜索相关片段，不要盲目读取整个文件。\n\n"
-    "`filesystem` 表示内容已经持久化到 `path`；"
-    "`in_memory` 表示内容只在会话缓存中，没有 `path` 时无法通过 `read_file` 恢复。"
+    "压缩后的内容可能包含 `[[OFFLOAD: handle=<id>, type=<type>, path=<path>]]`。"
+    "需要原文时，用 `read_file` 读取 `path` 的相关部分。"
+    "`handle` 是内容标识。没有 `path` 时说明无法精确回取，勿猜测路径。"
+    "`filesystem` 将原文保存到 `path`，`in_memory` 仅保存在会话缓存。"
 )
 
 RELOAD_HINT_EN = (
-    "# Context Compression and Recovery\n\n"
-    "When the context becomes too long, it may be compressed and marked with:\n\n"
-    "```text\n"
-    "[[OFFLOAD: handle=<id>, type=<type>, path=<path>]]\n"
-    "```\n\n"
-    "When hidden original content is needed:\n\n"
-    "- If the marker contains `path`, use its exact value as `read_file.file_path`.\n"
-    "- `handle` identifies content and is not a file path; do not use it as `file_path`.\n"
-    "- If the marker has no `path`, do not guess or construct one; explain that `read_file` cannot recover it "
-    "precisely.\n"
-    "- When only specific content is needed, search for relevant portions instead of reading the entire file.\n\n"
-    "`filesystem` means the content is persisted at `path`; `in_memory` means it exists only in the session cache "
-    "and cannot be recovered with `read_file` when no `path` is present."
+    "Compressed content may use `[[OFFLOAD: handle=<id>, "
+    "type=<type>, path=<path>]]`. Read needed portions via read_file using the exact path; handle is "
+    "an ID, never a path. Without path, do not guess one: explain precise read_file recovery is "
+    "unavailable. filesystem persists content at path; in_memory is session-cache-only and cannot be "
+    "recovered through read_file without path. Retrieve only needed content.\n"
 )
 
 
 def build_reload_section(
-        language: str = "cn",
+    language: str = "cn",
+    *,
+    continuation: str = "",
+    include_reload: bool = True,
 ) -> "PromptSection":
-    """Build a PromptSection for context offload hints."""
+    """Build the shared compression and reload section."""
     from openjiuwen.harness.prompts.builder import PromptSection
 
+    heading = "# 上下文压缩与重载" if language == "cn" else "# Context Compression and Reload"
     hint = RELOAD_HINT_CN if language == "cn" else RELOAD_HINT_EN
+    parts = [heading]
+    if continuation:
+        parts.append(continuation)
+    if include_reload:
+        parts.append(hint)
 
     return PromptSection(
-        name="offload",
-        content={language: hint},
+        name=CONTEXT_RELOAD_SECTION,
+        content={language: "\n\n".join(parts)},
         priority=90,
     )

@@ -6,6 +6,7 @@ import datetime
 import hashlib
 import os
 import pathlib
+import tempfile
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from typing import Optional, Tuple, Dict, Any, Literal, List, AsyncIterator, Iterator
@@ -17,6 +18,7 @@ import aiofiles
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import LogEventType, sys_operation_logger
+from openjiuwen.core.sys_operation.config import LocalWorkConfig
 from openjiuwen.core.sys_operation.fs import BaseFsOperation, DEFAULT_READ_STREAM_CHUNK_SIZE, DEFAULT_READ_CHUNK_SIZE, \
     DEFAULT_UPLOAD_CHUNK_SIZE, DEFAULT_UPLOAD_STREAM_CHUNK_SIZE, DEFAULT_DOWNLOAD_CHUNK_SIZE, \
     DEFAULT_DOWNLOAD_STREAM_CHUNK_SIZE, TAIL_CHUNK_SIZE
@@ -509,16 +511,30 @@ class FsOperation(BaseFsOperation):
                 else:
                     data_bytes = content if isinstance(content, (bytes, bytearray)) else bytes(content)
 
-                write_mode = "xb" if create_if_absent else "ab" if append else "wb"
-                try:
-                    async with aiofiles.open(file_path, mode=write_mode) as f:
+                if conditional_write_requested:
+                    # Preserve target write-permission checks before atomic publication.
+                    if expected_hash is not None and not os.access(file_path, os.W_OK):
+                        raise PermissionError(f"Permission denied: {file_path}")
+                    # Publish complete bytes under the same lock as the version check.
+                    with tempfile.NamedTemporaryFile(dir=file_path.parent, delete=False) as temporary:
+                        temporary_path = pathlib.Path(temporary.name)
+                    try:
+                        async with aiofiles.open(temporary_path, mode="wb") as f:
+                            await f.write(data_bytes)
+                        self._apply_permissions(temporary_path, permissions)
+                        if create_if_absent:
+                            try:
+                                os.link(temporary_path, file_path)
+                            except FileExistsError:
+                                return version_conflict()
+                        else:
+                            os.replace(temporary_path, file_path)
+                    finally:
+                        temporary_path.unlink(missing_ok=True)
+                else:
+                    async with aiofiles.open(file_path, mode="ab" if append else "wb") as f:
                         await f.write(data_bytes)
-                except FileExistsError:
-                    if create_if_absent:
-                        return version_conflict()
-                    raise
-
-                self._apply_permissions(file_path, permissions)
+                    self._apply_permissions(file_path, permissions)
 
             success_result = WriteFileResult(
                 code=StatusCode.SUCCESS.code,
@@ -1109,11 +1125,7 @@ class FsOperation(BaseFsOperation):
         workspace stays a private artifact directory elsewhere, so cwd is not
         necessarily inside either of the other two roots.
         """
-        from openjiuwen.core.sys_operation.cwd import (
-            get_cwd,
-            get_project_root,
-            get_workspace,
-        )
+        from openjiuwen.core.sys_operation.cwd import get_cwd
 
         # Path resolution: based on ContextVar CWD. Resolve symlinks with
         # strict=False so the comparison matches sandbox roots (which are
@@ -1126,13 +1138,7 @@ class FsOperation(BaseFsOperation):
         # Sandbox check: based on config (independent of CWD)
         restrict = getattr(self._run_config, 'restrict_to_sandbox', False)
         if restrict:
-            configured = getattr(self._run_config, 'sandbox_root', None)
-            if configured:
-                roots = list(configured)
-            else:
-                roots = [p for p in (get_workspace(), get_project_root(), get_cwd()) if p]
-
-            resolved_roots = [pathlib.Path(r).expanduser().resolve() for r in roots]
+            resolved_roots = [pathlib.Path(r).expanduser().resolve() for r in self.sandbox_roots(self._run_config)]
             if not any(self._is_within(normalized, root) for root in resolved_roots):
                 raise build_error(
                     status=StatusCode.SYS_OPERATION_FS_EXECUTION_ERROR,
@@ -1147,6 +1153,14 @@ class FsOperation(BaseFsOperation):
         if create_parent:
             final_path.parent.mkdir(parents=True, exist_ok=True)
         return final_path
+
+    @staticmethod
+    def sandbox_roots(config: LocalWorkConfig) -> list[str]:
+        """Return the configured roots or the file sandbox's cwd-derived roots."""
+        from openjiuwen.core.sys_operation.cwd import get_cwd, get_project_root, get_workspace
+
+        configured = getattr(config, "sandbox_root", None)
+        return list(configured) if configured else [p for p in (get_workspace(), get_project_root(), get_cwd()) if p]
 
     @staticmethod
     def _is_within(path: pathlib.Path, root: pathlib.Path) -> bool:

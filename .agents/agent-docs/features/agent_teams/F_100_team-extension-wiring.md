@@ -8,8 +8,8 @@ type: F
 modules:
 - openjiuwen/agent_teams
 files: []
-designs: []
-design_note: 本仓未维护独立设计文档；方案与取舍记录在本文档正文中（含历次设计缩减）
+designs: [D-20261125-1951-team-extension-mechanism]
+design_note: 设计 D-20261125-1951 于 2026-11-25 迁入；方案与取舍记录在本文档正文
 ---
 
 # Team 扩展机制接入（契约层 + 成员侧接线）

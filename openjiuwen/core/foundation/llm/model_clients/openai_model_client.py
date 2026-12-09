@@ -1,7 +1,10 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 
+import asyncio
 import json
+import os
+import threading
 import weakref
 from copy import deepcopy
 from dataclasses import dataclass
@@ -123,6 +126,16 @@ DASHSCOPE_LANGUAGE_TYPE = frozenset({
 })
 _KV_ACTIONS = {"evict", "offload", "prefetch"}
 _KV_TARGETS = {"messages", "tools", "session"}
+
+_STREAM_STAGE_LLM_INPUT = "llm_input"
+_STREAM_STAGE_CLIENT_ACQUIRE = "client_acquire"
+_STREAM_STAGE_REQUEST = "request"
+_STREAM_STAGE_AFFINITY = "affinity_stream"
+_STREAM_STAGE_RESPONSE_STARTED = "response_started_callback"
+_STREAM_STAGE_READ = "stream_read"
+_STREAM_STAGE_FINALIZE = "finalize"
+_STREAM_STAGE_LLM_OUTPUT = "llm_output_callback"
+
 _OPENAI_EXTRA_BODY_EXTENSION_FIELDS = {
     "agent_hint",
     "cache_salt",
@@ -274,6 +287,20 @@ def _format_exception_detail(exc: BaseException) -> str:
     return format_provider_exception(exc)
 
 
+def _async_client_log_context(client: object | None) -> dict[str, Any]:
+    """Identify the process, loop and client without logging connection credentials."""
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        loop_id = None
+    return {
+        "process_id": os.getpid(),
+        "thread_id": threading.get_ident(),
+        "event_loop_id": loop_id,
+        "client_id": id(client) if client is not None else None,
+    }
+
+
 def _first_text(*values: Any) -> Optional[str]:
     for value in values:
         if isinstance(value, str) and value:
@@ -334,7 +361,9 @@ def _gateway_nested_error_message(payload: Any) -> Optional[str]:
     return None
 
 
-def _parse_gateway_stream_line(line: str) -> Optional[AssistantMessageChunk]:
+def _parse_gateway_stream_line(
+        line: str, *, model_name: str = "",
+) -> Optional[AssistantMessageChunk]:
     """Parse one SSE or JSON line from an OpenAI-compatible / affinity gateway."""
     raw = (line or "").strip()
     if not raw or raw == "data: [DONE]" or raw == "data:[DONE]":
@@ -355,8 +384,13 @@ def _parse_gateway_stream_line(line: str) -> Optional[AssistantMessageChunk]:
     if top_error and not payload.get("choices"):
         raise ValueError(top_error)
 
+    usage_metadata = BaseModelClient.parse_openai_usage_metadata(
+        payload.get("usage"), model_name=str(payload.get("model") or model_name),
+    )
     choices = payload.get("choices") or []
     if not choices:
+        if usage_metadata is not None:
+            return AssistantMessageChunk(content="", usage_metadata=usage_metadata, finish_reason="null")
         return None
     choice = choices[0] if isinstance(choices[0], dict) else {}
     delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
@@ -394,6 +428,7 @@ def _parse_gateway_stream_line(line: str) -> Optional[AssistantMessageChunk]:
         content=content or "",
         reasoning_content=reasoning_content,
         tool_calls=tool_calls or None,
+        usage_metadata=usage_metadata,
         finish_reason=finish_reason,
     )
 
@@ -608,7 +643,7 @@ class OpenAIModelClient(BaseModelClient):
                             continue
                         if len(raw_samples) < 4:
                             raw_samples.append(line[:300])
-                        chunk = _parse_gateway_stream_line(line)
+                        chunk = _parse_gateway_stream_line(line, model_name=params.get("model") or "")
                         if chunk is None:
                             continue
                         parsed_chunks += 1
@@ -621,7 +656,7 @@ class OpenAIModelClient(BaseModelClient):
                     stripped = raw.strip()
                     if stripped:
                         raw_samples.append(stripped[:300])
-                    chunk = _parse_gateway_stream_line(stripped)
+                    chunk = _parse_gateway_stream_line(stripped, model_name=params.get("model") or "")
                     if chunk is not None:
                         parsed_chunks += 1
                         has_model_output = bool(
@@ -633,7 +668,7 @@ class OpenAIModelClient(BaseModelClient):
                             line = line.strip()
                             if not line:
                                 continue
-                            parsed = _parse_gateway_stream_line(line)
+                            parsed = _parse_gateway_stream_line(line, model_name=params.get("model") or "")
                             if parsed is None:
                                 continue
                             parsed_chunks += 1
@@ -1182,11 +1217,12 @@ class OpenAIModelClient(BaseModelClient):
             cache_loops=self._client_cache_loops,
             loop_finalizers=self._loop_finalizers,
             build_client=self._build_async_openai_client,
-            on_created=lambda: llm_logger.info(
+            on_created=lambda client: llm_logger.info(
                 "Created shared long-lived AsyncOpenAI client.",
                 event_type=LogEventType.LLM_CALL_START,
                 timeout=self.model_client_config.timeout,
                 max_retries=0,
+                metadata=_async_client_log_context(client),
             ),
             client_label="AsyncOpenAI client",
         )
@@ -1887,6 +1923,9 @@ class OpenAIModelClient(BaseModelClient):
             await tracer_record_data(llm_params=params)
 
         async_client = None
+        sdk_client_used = False
+        failure_stage = _STREAM_STAGE_LLM_INPUT
+        output_emitted = False
         try:
             await trigger(
                 LLMCallEvents.LLM_INPUT,
@@ -1902,7 +1941,9 @@ class OpenAIModelClient(BaseModelClient):
                 stop=params.get("stop"),
                 is_stream=True)
 
+            failure_stage = _STREAM_STAGE_CLIENT_ACQUIRE
             async_client = self._create_async_openai_client(timeout=timeout)
+            failure_stage = _STREAM_STAGE_REQUEST
 
             # Per-request timeout override; cached shared client is never rebuilt
             # just to change the timeout.
@@ -1911,6 +1952,7 @@ class OpenAIModelClient(BaseModelClient):
 
             final_message = None
             if self._uses_affinity_gateway() and not output_parser:
+                failure_stage = _STREAM_STAGE_AFFINITY
                 async for parsed_chunk in self._iter_affinity_gateway_stream(
                         params,
                         timeout=timeout,
@@ -1923,20 +1965,24 @@ class OpenAIModelClient(BaseModelClient):
                         final_message = final_message + parsed_chunk
                     else:
                         final_message = parsed_chunk
+                    output_emitted = True
                     yield parsed_chunk
             else:
+                sdk_client_used = True
                 response_stream = await self._chat_request_fallback.call(
                     async_client.chat.completions.create,
                     params,
                     is_stream=True,
                 )
                 # The awaited create returns once the response headers arrive.
+                failure_stage = _STREAM_STAGE_RESPONSE_STARTED
                 await trigger(
                     LLMCallEvents.LLM_RESPONSE_STARTED,
                     model_name=params.get("model"),
                     model_provider=self.model_client_config.client_provider,
                     retry_count=self._sdk_retry_count(getattr(response_stream, "response", None)),
                 )
+                failure_stage = _STREAM_STAGE_READ
                 if output_parser:
                     async for parsed_result in self._astream_with_parser(response_stream, output_parser):
                         await trigger(
@@ -1947,6 +1993,7 @@ class OpenAIModelClient(BaseModelClient):
                             final_message = final_message + parsed_result
                         else:
                             final_message = parsed_result
+                        output_emitted = True
                         yield parsed_result
                 else:
                     async for chunk in response_stream:
@@ -1960,11 +2007,14 @@ class OpenAIModelClient(BaseModelClient):
                                 final_message = final_message + parsed_chunk
                             else:
                                 final_message = parsed_chunk
+                            output_emitted = True
                             yield parsed_chunk
 
+            failure_stage = _STREAM_STAGE_FINALIZE
             if tracer_record_data:
                 await tracer_record_data(llm_response=final_message)
 
+            failure_stage = _STREAM_STAGE_LLM_OUTPUT
             await trigger(
                 LLMCallEvents.LLM_OUTPUT,
                 model_name=params.get("model"),
@@ -1976,19 +2026,14 @@ class OpenAIModelClient(BaseModelClient):
                 tool_calls=final_message.tool_calls if final_message else None)
 
         except Exception as e:
-            # Many stream-layer exceptions (httpx.RemoteProtocolError,
-            # APIConnectionError wrappers, asyncio.CancelledError) return an
-            # empty str(), which leaves the error log unactionable. Always
-            # surface the exception type so the cause is identifiable.
+            # Keep the original traceback: transport, parsing and callbacks can
+            # all fail, including after output was emitted.
             error_detail = _format_exception_detail(e)
-            await trigger(
-                LLMCallEvents.LLM_CALL_ERROR,
-                model_name=params.get("model"),
-                model_provider=self.model_client_config.client_provider,
-                is_stream=True,
-                error=e,
-                error_message=error_detail if not str(e).strip() else None)
-            llm_logger.error(
+            diagnostic_context = _async_client_log_context(async_client if sdk_client_used else None)
+            diagnostic_context["stage"] = failure_stage
+            diagnostic_context["output_emitted"] = output_emitted
+            diagnostic_context["shared_client"] = sdk_client_used and self._use_shared_client()
+            llm_logger.exception(
                 "OpenAI API async stream error.",
                 event_type=LogEventType.LLM_CALL_ERROR,
                 model_name=params.get("model"),
@@ -1999,8 +2044,16 @@ class OpenAIModelClient(BaseModelClient):
                 top_p=params.get("top_p"),
                 max_tokens=params.get("max_tokens"),
                 is_stream=True,
-                exception=error_detail
+                exception=error_detail,
+                metadata=diagnostic_context,
             )
+            await trigger(
+                LLMCallEvents.LLM_CALL_ERROR,
+                model_name=params.get("model"),
+                model_provider=self.model_client_config.client_provider,
+                is_stream=True,
+                error=e,
+                error_message=error_detail if not str(e).strip() else None)
             if isinstance(e, ValidationError) and getattr(e, "details", None) == {"stage": "request_encoding"}:
                 raise
             raise build_error(
@@ -2705,23 +2758,10 @@ class OpenAIModelClient(BaseModelClient):
         # Some OpenAI-compatible providers send a final usage-only chunk with no
         # choices. Keep that chunk so usage_metadata can propagate to the final
         # accumulated AssistantMessage.
-        usage_metadata = None
-        if hasattr(chunk, 'usage') and chunk.usage:
-            input_cost, output_cost, total_cost = self._extract_cost_info(chunk.usage)
-            usage_metadata = UsageMetadata(
-                model_name=self._served_model_name(chunk)
-                or self.model_config.model_name,
-                input_tokens=getattr(chunk.usage, 'prompt_tokens', 0) or 0,
-                output_tokens=getattr(chunk.usage, 'completion_tokens', 0) or 0,
-                total_tokens=getattr(chunk.usage, 'total_tokens', 0) or 0,
-                cache_tokens=self._extract_cache_tokens(chunk.usage),
-                **self._cache_usage_metadata(chunk.usage),
-                cache_creation_input_tokens=self._extract_cache_creation_tokens(chunk.usage),
-                reasoning_tokens=self._extract_reasoning_tokens(chunk.usage),
-                input_cost=input_cost,
-                output_cost=output_cost,
-                total_cost=total_cost,
-            )
+        usage_metadata = self.parse_openai_usage_metadata(
+            getattr(chunk, "usage", None),
+            model_name=self._served_model_name(chunk) or self.model_config.model_name,
+        )
 
         # vLLM's return_token_ids streams prompt_token_ids only on the first
         # chunk at the top level; surface it whether or not choices is empty.

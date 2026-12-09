@@ -5,7 +5,7 @@
 
 from typing import TYPE_CHECKING, Any, Callable
 
-from openjiuwen.agent_teams.message_template import task_links, upstream_lines
+from openjiuwen.agent_teams.message_template import task_links, unblocked_lines, upstream_lines
 from openjiuwen.agent_teams.schema.status import MEMBER_DEPARTED_STATUSES, MemberMode, MemberStatus, TaskStatus
 from openjiuwen.agent_teams.schema.task import TaskGraphSpec
 from openjiuwen.agent_teams.timefmt import format_time_context
@@ -25,6 +25,7 @@ from openjiuwen.agent_teams.tools.tool_member import (
 )
 from openjiuwen.core.common.logging import team_logger
 from openjiuwen.core.foundation.tool.base import ToolCard
+from openjiuwen.core.sys_operation.config import LocalWorkConfig
 from openjiuwen.harness.tools.base_tool import ToolOutput
 
 if TYPE_CHECKING:
@@ -88,6 +89,7 @@ def _inline_member_schema(
     *,
     expert_enabled: bool = False,
     external_cli_properties: dict[str, Any] | None = None,
+    cli_agent_enum: list[str] | None = None,
 ) -> dict:
     """Schema of ``create_task``'s inline ``member`` object (scheduled only, F_118).
 
@@ -106,6 +108,8 @@ def _inline_member_schema(
     same gate as ``spawn_teammate``'s ``cli_agent``) adds ``cli_agent`` — the
     member runs on that CLI, as with ``spawn_teammate`` — and the
     ``external_cli`` object, for either kind of external CLI member.
+    ``cli_agent_enum`` carries the declared kinds into the parameter's enum
+    whenever ``external_cli_properties`` is present.
     """
     schema = {
         "type": "object",
@@ -142,7 +146,11 @@ def _inline_member_schema(
     if external_cli_properties is not None:
         schema["properties"].update(
             {
-                "cli_agent": {"type": "string", "description": t("create_task_scheduled", "task.member.cli_agent")},
+                "cli_agent": {
+                    "type": "string",
+                    "enum": cli_agent_enum or [],
+                    "description": t("create_task_scheduled", "task.member.cli_agent"),
+                },
                 "external_cli": {
                     "type": "object",
                     "description": t("create_task_scheduled", "task.member.external_cli"),
@@ -153,6 +161,48 @@ def _inline_member_schema(
     return schema
 
 
+def _verification_off_error(passed: list[str]) -> str:
+    """Rejection for verify-gate arguments when the team's verification is off."""
+    return (
+        f"Cannot use {', '.join(passed)}: task verification is switched off for this team, "
+        "so tasks carry no reviewers and complete without review. Write the acceptance "
+        "criteria into the task content and check the result yourself."
+    )
+
+
+def _scheduled_review_properties(t: Translator) -> dict[str, Any]:
+    """The verify-gate properties of a scheduled task node.
+
+    ``reviewer`` is a list of structured objects; the model passes ``type``
+    (+ ``instruction``) and ``reviewer_id`` is numbered per type in code
+    (verifier_1, inspector_1, ...) when omitted.
+    """
+    return {
+        "reviewer": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "type": {
+                        "type": "string",
+                        "enum": ["verifier", "inspector", "challenger"],
+                        "description": t("create_task", "task.reviewer_type"),
+                    },
+                    "reviewer_id": {"type": "string", "description": t("create_task", "task.reviewer_id")},
+                    "instruction": {"type": "string", "description": t("create_task", "task.reviewer_instruction")},
+                },
+                "required": ["type"],
+            },
+            "description": t("create_task", "task.reviewer"),
+        },
+        "max_review_rounds": {
+            "type": "integer",
+            "minimum": 1,
+            "description": t("create_task", "task.max_review_rounds"),
+        },
+    }
+
+
 def _scheduled_task_node_schema(
     t: Translator,
     *,
@@ -160,6 +210,8 @@ def _scheduled_task_node_schema(
     member_model_description: str | None = None,
     expert_enabled: bool = False,
     external_cli_properties: dict[str, Any] | None = None,
+    review_enabled: bool = True,
+    cli_agent_enum: list[str] | None = None,
 ) -> dict:
     """Build the scheduled create_task node schema.
 
@@ -167,38 +219,14 @@ def _scheduled_task_node_schema(
     exactly one per task, enforced in ``invoke`` (JSON schema has no clean
     "one of two keys" without ``anyOf``, which the team schemas avoid). The
     ``member`` property is gated like ``spawn_teammate`` itself: a predefined
-    roster cannot grow, so the property and its prose both disappear.
+    roster cannot grow, so the property and its prose both disappear. The
+    verify-gate properties (``reviewer`` / ``max_review_rounds``) follow the
+    team's task-verification flag the same way.
     """
     properties = _base_task_node_properties(t)
-    properties.update(
-        {
-            "assignee": {"type": "string", "description": t("create_task_scheduled", "task.assignee")},
-            # reviewer 结构化对象数组。model 只传 type + description，
-            # reviewer_id 由代码按类型自动编号（verifier_1, inspector_1 等）。
-            "reviewer": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "type": {
-                            "type": "string",
-                            "enum": ["verifier", "inspector", "challenger"],
-                            "description": t("create_task", "task.reviewer_type"),
-                        },
-                        "reviewer_id": {"type": "string", "description": t("create_task", "task.reviewer_id")},
-                        "instruction": {"type": "string", "description": t("create_task", "task.reviewer_instruction")},
-                    },
-                    "required": ["type"],
-                },
-                "description": t("create_task", "task.reviewer"),
-            },
-            "max_review_rounds": {
-                "type": "integer",
-                "minimum": 1,
-                "description": t("create_task", "task.max_review_rounds"),
-            },
-        }
-    )
+    properties["assignee"] = {"type": "string", "description": t("create_task_scheduled", "task.assignee")}
+    if review_enabled:
+        properties.update(_scheduled_review_properties(t))
     if inline_member_enabled:
         properties["member"] = {
             **_inline_member_schema(
@@ -206,6 +234,7 @@ def _scheduled_task_node_schema(
                 member_model_description,
                 expert_enabled=expert_enabled,
                 external_cli_properties=external_cli_properties,
+                cli_agent_enum=cli_agent_enum,
             ),
             "description": t("create_task_scheduled", "task.member"),
         }
@@ -856,6 +885,10 @@ class ScheduledTaskCreateTool(TeamTool):
     #: ``spawn_teammate``'s fork slot: the model never reads about an
     #: argument it has no way to pass.
     _INLINE_MEMBER_SLOT = frozenset({"create_task_inline_member"})
+    #: Verify-gate properties and the description slot documenting them, gated
+    #: together on the team's task-verification flag.
+    _REVIEW_PARAMS = ("reviewer", "max_review_rounds")
+    _REVIEW_SLOT = frozenset({"create_task_review_fields"})
 
     def __init__(
         self,
@@ -866,25 +899,31 @@ class ScheduledTaskCreateTool(TeamTool):
         model_config_allocator: "Callable[[str | None], Allocation | None] | None" = None,
         expert_resolver: "ExpertTemplateResolver | None" = None,
     ):
+        # The verify gate follows the team's task-verification flag: with it
+        # off, reviewers are dropped on write, so neither the properties nor
+        # the prose about them reach the model.
+        review_enabled = agent_team.task_verification_enabled()
+        omit = (frozenset() if inline_member_enabled else self._INLINE_MEMBER_SLOT) | (
+            frozenset() if review_enabled else self._REVIEW_SLOT
+        )
         super().__init__(
             ToolCard(
                 id="team.create_task",
                 name="create_task",
-                description=t(
-                    "create_task_scheduled",
-                    omit=None if inline_member_enabled else self._INLINE_MEMBER_SLOT,
-                ),
+                description=t("create_task_scheduled", omit=omit or None),
             )
         )
         self.agent_team = agent_team
         self.task_manager = agent_team.task_manager
         self._inline_member_enabled = inline_member_enabled
+        self._review_enabled = review_enabled
         self._allocate_model_config = model_config_allocator
         # Same gate as spawn_expert: inline members may name an expert only
         # when the host injected an expert catalog.
         self._expert_resolver = expert_resolver if inline_member_enabled else None
         # Same gate as spawn_teammate's cli_agent: inline members may run on an
-        # external CLI only when the team declares CLI kinds.
+        # external CLI only when the team declares CLI kinds — the parameter's
+        # enum lists the declared kinds so the leader sees the legal values.
         self._external_cli_enabled = inline_member_enabled and bool(agent_team.external_cli_kinds())
         external_cli_properties = (
             external_cli_option_properties(
@@ -904,6 +943,8 @@ class ScheduledTaskCreateTool(TeamTool):
                         member_model_description=model_name_description(agent_team, t),
                         expert_enabled=self._expert_resolver is not None,
                         external_cli_properties=external_cli_properties,
+                        review_enabled=review_enabled,
+                        cli_agent_enum=sorted(agent_team.external_cli_kinds()) if self._external_cli_enabled else None,
                     ),
                     "description": t("create_task", "tasks"),
                 },
@@ -931,6 +972,17 @@ class ScheduledTaskCreateTool(TeamTool):
         tasks = inputs.get("tasks", [])
         if not tasks:
             return ToolOutput(success=False, error="'tasks' is required")
+
+        # Second-layer enforcement of the verify-gate gate for MCP clients,
+        # which call ``invoke`` without validating against ``input_params``.
+        if not self._review_enabled:
+            passed_keys: set[str] = set()
+            for spec in tasks:
+                if isinstance(spec, dict):
+                    passed_keys.update(key for key in self._REVIEW_PARAMS if spec.get(key) is not None)
+            passed = sorted(passed_keys)
+            if passed:
+                return ToolOutput(success=False, error=_verification_off_error(passed))
 
         error = _validate_task_batch(tasks)
         if error:
@@ -1391,12 +1443,16 @@ class ViewTaskToolV2(TeamTool):
         *,
         desc_key: str = "view_task",
         language: str | None = None,
+        review_enabled: bool = True,
     ):
+        # ``in_review`` lists the tasks a reviewer has to rule on; with the
+        # team's task verification off no task ever gets there, so the action
+        # and the prose about it are dropped together.
         super().__init__(
             ToolCard(
                 id="team.view_task",
                 name="view_task",
-                description=t(desc_key),
+                description=t(desc_key, omit=None if review_enabled else frozenset({"view_task_in_review"})),
             )
         )
         self.task_manager = task_manager
@@ -1409,13 +1465,13 @@ class ViewTaskToolV2(TeamTool):
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["get", "note", "list", "claimable", "in_review"],
-                    "description": t("view_task", "action"),
+                    "enum": ["get", "note", "list", "claimable", *(["in_review"] if review_enabled else [])],
+                    "description": t("view_task", "action" if review_enabled else "action_unreviewed"),
                 },
                 "task_id": {"type": "string", "description": t("view_task", "task_id")},
                 "status": {
                     "type": "string",
-                    "description": t("view_task", "status"),
+                    "description": t("view_task", "status" if review_enabled else "status_unreviewed"),
                 },
             },
             "required": [],
@@ -1573,7 +1629,9 @@ class UpdateTaskTool(TeamTool):
     signal. The gate is not cosmetic — that mode has no scheduling runtime to
     summon reviewers (``TeamScheduler`` is built only for a scheduled-dispatch
     leader), so a task pushed into ``IN_REVIEW`` there would stall forever and
-    hold its assignee's only active-task slot.
+    hold its assignee's only active-task slot. Under scheduled dispatch the
+    same unit also follows the team's task-verification flag: switched off,
+    reviewers are dropped on write, so the model is told nothing about them.
     """
 
     #: Verify-gate properties and the description slot documenting them.
@@ -1589,10 +1647,14 @@ class UpdateTaskTool(TeamTool):
             agent_team: Backend the tool mutates tasks through.
             t: Locale-bound translator.
             dispatch_mode: How tasks reach members. ``"scheduled"`` wires the
-                verify-gate properties and their description section;
+                verify-gate properties and their description section (unless
+                the team's task verification is off);
                 ``"autonomous"`` drops both as one unit.
         """
-        review_enabled = dispatch_mode == "scheduled"
+        # The gate needs both: a scheduling runtime to summon reviewers, and
+        # the team's task-verification flag (F_62) not switched off.
+        review_enabled = dispatch_mode == "scheduled" and agent_team.task_verification_enabled()
+        self._scheduled = dispatch_mode == "scheduled"
         super().__init__(
             ToolCard(
                 id="team.update_task",
@@ -1687,6 +1749,8 @@ class UpdateTaskTool(TeamTool):
         # and it would go on waiting for a verdict that is never coming.
         if not self._review_enabled:
             passed = [key for key in self._REVIEW_PARAMS if inputs.get(key) is not None]
+            if passed and self._scheduled:
+                return ToolOutput(success=False, error=_verification_off_error(passed))
             if passed:
                 return ToolOutput(
                     success=False,
@@ -1809,13 +1873,12 @@ class UpdateTaskTool(TeamTool):
             revision_info = await self._revision_info(task, result.data or {})
 
         # Assign task to member. When the task is already owned by a
-        # different member, treat this as a leader-driven reassignment: the
-        # assignee is swapped in place and the status is preserved, so an
-        # assigned-but-not-yet-started task (the scheduled mode's resting
-        # state) stays waiting for its owner rather than being started or
-        # released. The former assignee is told via a targeted TASK_REVOKED
-        # event (not a member-wide cancel), so only this one task moves — its
-        # other claims and in-flight round survive. Same-member is idempotent.
+        # different member, treat this as a leader-driven reassignment: live
+        # owners keep status; departed owners with an IN_PROGRESS task take
+        # the directed-pending path (pending + new assignee) so a not-yet-
+        # ready replacement still sees the work on startup survey and idle
+        # teammates cannot race the claimable pool. The former assignee is
+        # told via TASK_REVOKED; same-member is idempotent.
         if assignee:
             # One active task per member: reject before any state change so a
             # rejected assign never disturbs the current owner or this task.
@@ -1948,8 +2011,8 @@ class UpdateTaskTool(TeamTool):
         if not task.assignee or task.status in TASK_TERMINAL_STATUSES or task.status == TaskStatus.IN_REVIEW.value:
             return None
         if task.status in TASK_WORKING_STATUSES:
-            return "pushed" if self._review_enabled else "notified"
-        if self._review_enabled and task.status == TaskStatus.BLOCKED.value and task.resume_pending:
+            return "pushed" if self._scheduled else "notified"
+        if self._scheduled and task.status == TaskStatus.BLOCKED.value and task.resume_pending:
             return "review_requested"
         return "on_start"
 
@@ -1984,6 +2047,7 @@ class SubmitPlanTool(TeamTool):
         *,
         name: str = "submit_plan",
         tool_id: str = "team.submit_plan",
+        work_config: LocalWorkConfig | None = None,
     ):
         super().__init__(
             ToolCard(
@@ -1993,6 +2057,7 @@ class SubmitPlanTool(TeamTool):
             )
         )
         self.task_manager = task_manager
+        self._work_config = work_config
         self.card.input_params = {
             "type": "object",
             "properties": {
@@ -2008,6 +2073,7 @@ class SubmitPlanTool(TeamTool):
             task_id=inputs.get("task_id"),
             plan_id=inputs.get("plan_id"),
             plan_path=inputs.get("plan_path") or "",
+            work_config=self._work_config,
         )
         return ToolOutput(
             success=bool(result.get("success")),
@@ -2019,6 +2085,10 @@ class SubmitPlanTool(TeamTool):
         if not output.success:
             return output.error or "Failed to submit member plan"
         d = output.data
+        if d.get("pending_dispatch"):
+            return d.get("message") or (
+                f"Task {d.get('task_id')} is waiting for the scheduler to start it"
+            )
         return (
             f"Member plan submitted: task_id={d.get('task_id')} plan_id={d.get('plan_id')} "
             f"status={d.get('status')} "
@@ -2108,6 +2178,13 @@ class ClaimTaskTool(TeamTool):
                 else TaskStatus.COMPLETED.value
             )
             status_change = {"from": task.status, "to": to_status}
+            # The completer never receives its own TASK_UNBLOCKED events (the
+            # kernel self-filter drops them), so the unblocked dependents are
+            # rendered into this tool result — the one channel guaranteed to
+            # reach the member that just completed.
+            unblocked = (complete_result.data or {}).get("unblocked") or []
+            if unblocked:
+                extra["unblocked"] = unblocked_lines(unblocked)
 
         else:
             return ToolOutput(success=False, error=f"Invalid status: {status}")
@@ -2149,7 +2226,11 @@ class ClaimTaskTool(TeamTool):
         """Map claim_task result with behavior guidance on completion.
 
         A claim also lists the direct upstream deliveries (completion summaries)
-        so the member starts with what it builds on (F_120).
+        so the member starts with what it builds on (F_120). A completion lists
+        the dependents this completion unblocked: the completer's own
+        TASK_UNBLOCKED events are dropped by the kernel self-filter, so the
+        tool text is the only channel that tells it what just became
+        actionable.
         """
         if not output.success:
             return output.error or "Task not found"
@@ -2163,6 +2244,9 @@ class ClaimTaskTool(TeamTool):
         if d.get("fields_ignored"):
             result += "\n\n" + self._t("claim_task", "fields_ignored")
         if sc["to"] == TaskStatus.COMPLETED.value:
+            if d.get("unblocked"):
+                lines = [self._t("claim_task", "unblocked_header"), *d["unblocked"]]
+                result += "\n\n" + "\n".join(lines)
             result += "\n\nTask completed. Call view_task now to find your next available task."
         return result
 

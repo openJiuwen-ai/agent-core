@@ -2,6 +2,8 @@
 
 """Tests for openjiuwen.harness.tools.worktree.manager."""
 
+from pathlib import Path
+
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -19,6 +21,10 @@ from tests.test_logger import logger
 
 
 MOCK_WORKSPACE = "/mock/workspace"
+# init_cwd resolves the workspace via Path.resolve(), which turns a
+# POSIX-style absolute into "E:\\mock\\workspace" on Windows. Compare with
+# the resolved form so the expectation matches every platform.
+_RESOLVED_WORKSPACE = str(Path(MOCK_WORKSPACE).resolve())
 
 
 @pytest.fixture
@@ -93,7 +99,7 @@ class TestEnter:
         mock_backend.create.assert_awaited_once_with(
             "my-slug",
             "/repo",
-            f"{MOCK_WORKSPACE}/.worktrees/my-slug",
+            str(Path(_RESOLVED_WORKSPACE, ".worktrees", "my-slug")),
         )
 
         # ContextVar should be set

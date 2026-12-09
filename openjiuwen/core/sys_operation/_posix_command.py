@@ -29,14 +29,29 @@ def detach_terminal() -> None:
         os.close(terminal)
 
 
+JOIN_PROCESS_GROUP_FLAG = "--join-process-group"
+
+
+def take_join_process_group(arguments: list[str]) -> list[str]:
+    """Join an existing process group, then return the command to exec.
+
+    uvloop rejects the asyncio process_group kwarg, so the helper joins
+    the guardian group itself before replacing this process.
+    """
+    if len(arguments) >= 2 and arguments[0] == JOIN_PROCESS_GROUP_FLAG:
+        os.setpgid(0, int(arguments[1]))
+        return arguments[2:]
+    return arguments
+
+
 def main() -> None:
+    arguments = take_join_process_group(sys.argv[1:])
     detach_terminal()
     # Match Popen(restore_signals=True) after this interpreter's startup.
     for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
         number = getattr(signal, name, None)
         if number is not None:
             signal.signal(number, signal.SIG_DFL)
-    arguments = sys.argv[1:]
     os.execv(arguments[0], arguments)
 
 

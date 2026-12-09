@@ -120,10 +120,10 @@ class LocalFunction(Tool):
                 ToolCallEvents.TOOL_PARSE_FINISHED,
                 tool_name=self.card.name, tool_id=self.card.id,
                 formatted_inputs=inputs)
-        if inspect.isgeneratorfunction(self._func) or inspect.isasyncgenfunction(self._func):
+        if inspect.isgeneratorfunction(self._raw_func) or inspect.isasyncgenfunction(self._raw_func):
             raise build_error(StatusCode.TOOL_LOCAL_FUNCTION_EXECUTION_ERROR, method="invoke",
                               reason="func can not be generator", card=self._card)
-        if inspect.iscoroutinefunction(self._func):
+        if inspect.iscoroutinefunction(self._raw_func):
             res = await self._func(**inputs)
         else:
             res = self._func(**inputs)
@@ -147,10 +147,10 @@ class LocalFunction(Tool):
                 ToolCallEvents.TOOL_PARSE_FINISHED,
                 tool_name=self.card.name, tool_id=self.card.id,
                 formatted_inputs=inputs)
-        if inspect.isasyncgenfunction(self._func):
+        if inspect.isasyncgenfunction(self._raw_func):
             async for item in self._func(**inputs):
                 yield item
-        elif inspect.isgeneratorfunction(self._func):
+        elif inspect.isgeneratorfunction(self._raw_func):
             for item in self._func(**inputs):
                 yield item
         else:

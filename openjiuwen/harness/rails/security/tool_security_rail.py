@@ -117,6 +117,24 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             self._engine._model_name,
         )
 
+    def evaluate_global_policy_directly(
+        self, tool_name: str, tool_args: dict[str, Any], *, session_id: str | None = None,
+    ) -> tuple[PermissionLevel | None, str | None]:
+        """Evaluate this rail's configured global policy without starting an approval."""
+        fresh = self._read_permissions_snapshot(session_id)
+        if fresh is not None:
+            self.update_config(fresh)
+        return self._engine.evaluate_global_policy_directly(self._normalize_tool_name(tool_name), tool_args)
+
+    def _read_permissions_snapshot(self, session_id: str | None) -> dict[str, Any] | None:
+        hook = self._host.get_permissions_snapshot
+        if hook is None:
+            return None
+        snapshot = self._invoke_permissions_hook(hook, session_id=session_id)
+        if not isinstance(snapshot, dict):
+            raise TypeError("get_permissions_snapshot must return a dictionary")
+        return snapshot
+
     def _normalize_tool_name(self, tool_name: str) -> str:
         """Normalize tool name using aliases.
 
@@ -489,17 +507,9 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                     return self.reject(tool_result=msg)
 
         if user_input is None:
-            from openjiuwen.core.runner import Runner
-
-            bus = Runner.get_extension_bus()
-            if bus is None:
-                result = await self._first_permission_check(
-                    tool_name, normalized_name, tool_args, session_id
-                )
-            else:
-                result = await self._first_permission_check_event(
-                    bus, ctx, tool_call, tool_name, normalized_name, tool_args, session_id
-                )
+            result = await self._first_permission_check(
+                tool_name, normalized_name, tool_args, session_id
+            )
 
             if result.permission == PermissionLevel.ALLOW:
                 logger.info(
@@ -700,11 +710,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         fresh: dict | None = None
         if self._host.get_permissions_snapshot is not None:
             try:
-                snap = self._invoke_permissions_hook(
-                    self._host.get_permissions_snapshot,
-                    session_id=session_id,
-                )
-                fresh = snap if isinstance(snap, dict) else None
+                fresh = self._read_permissions_snapshot(session_id)
             except Exception:
                 logger.debug(
                     "[PermissionEngine] permission.rail.snapshot_failed",
@@ -762,52 +768,6 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             reason=output.reason,
             external_paths=None if result is None else result.external_paths,
         )
-
-    async def _first_permission_check_event(
-        self,
-        bus: Any,
-        ctx: AgentCallbackContext,
-        tool_call: Optional[ToolCall],
-        tool_name: str,
-        normalized_name: str,
-        tool_args: dict,
-        session_id: str | None,
-    ) -> PermissionResult:
-        """Run the first check through ``tool.check``; failures propagate without a direct retry."""
-        from openjiuwen.core.events import Event
-        from openjiuwen.core.events.builtins.event_types.tool_check import (
-            TOOL_CHECK,
-            ToolCheckInput,
-            ToolCheckOutput,
-            ToolCheckTriggerContext,
-        )
-
-        event_input = ToolCheckInput(
-            tool_call_id=getattr(tool_call, "id", None),
-            tool_name=tool_name,
-            agent_id=getattr(getattr(ctx.agent, "card", None), "id", None),
-        )
-
-        async def invoke_original(_ctx: AgentCallbackContext) -> tuple[PermissionResult, ToolCheckOutput]:
-            result = await self._first_permission_check(
-                tool_name, normalized_name, tool_args, session_id
-            )
-            return result, ToolCheckOutput(
-                decision=PermissionLevel(result.permission).value,
-                reason=result.reason,
-            )
-
-        trigger_context = ToolCheckTriggerContext(
-            callback_ctx=ctx,
-            invoke_original=invoke_original,
-        )
-        output = await bus.trigger(
-            Event(TOOL_CHECK, event_input),
-            ctx.session,
-            trigger_context=trigger_context,
-        )
-        result = trigger_context.raw_result
-        return self.apply_tool_check_output(result, output)
 
     @staticmethod
     def parse_tool_args(tool_call: Optional[ToolCall]) -> dict:

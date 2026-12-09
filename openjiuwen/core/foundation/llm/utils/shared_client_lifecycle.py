@@ -88,7 +88,7 @@ def get_or_build_shared_async_client(
     cache_loops: CacheEntryLoopMap,
     loop_finalizers: LoopFinalizerMap,
     build_client: Callable[[], ClientT],
-    on_created: Callable[[], None],
+    on_created: Callable[[ClientT], None],
     client_label: str,
 ) -> ClientT:
     """Return a cached client bound to the current event loop, rebuilding if the loop changed."""
@@ -116,7 +116,7 @@ def get_or_build_shared_async_client(
                 loop_finalizers,
                 client_label,
             )
-        on_created()
+        on_created(client)
 
     return client
 

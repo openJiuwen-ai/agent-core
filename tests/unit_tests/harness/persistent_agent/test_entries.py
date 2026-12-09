@@ -1065,8 +1065,11 @@ async def test_stop_saves_the_context_reached_so_far(harness, turns):
     assert events[-1].payload.reason == "stopped"
     messages = harness.store.record["state"]["context"]["default_context_id"]["messages"]
     assert messages[0].content == "please summarize"
+    assert messages[-1].content == "[Request cancelled by user]"
     if turns:
-        assert [type(message).__name__ for message in messages] == ["UserMessage", "AssistantMessage", "ToolMessage"]
+        assert [type(message).__name__ for message in messages] == [
+            "UserMessage", "AssistantMessage", "ToolMessage", "AssistantMessage",
+        ]
         assert messages[1].tool_calls[0].id == "call-1" and messages[2].tool_call_id == "call-1"
 
 

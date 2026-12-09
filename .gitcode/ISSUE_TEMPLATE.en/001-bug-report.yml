@@ -1,0 +1,27 @@
+name: Bug report
+description: Report an error with the information needed to investigate it.
+title: "[Bug]: "
+labels: ["bug"]
+type: "Bug-Report"
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem description
+      description: Describe the problem, expected behavior, actual behavior and impact.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps or logs
+      description: Provide minimal steps, code or relevant logs. If full reproduction is unavailable, explain limitations, external dependencies and open questions. Remove secrets and personal information.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Version and environment
+      description: Include the project version or commit, branch, affected module and relevant system, Python, dependency and model service information. Mark unknown details explicitly.
+    validations:
+      required: true

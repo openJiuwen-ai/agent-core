@@ -89,7 +89,6 @@ def test_main_trainer_init_creates_coordinator_and_proxy(mock_rl_trainer, traine
                 rl_trainer=mock_rl_trainer,
                 config=trainer_config,
                 collate_fn=None,
-                task_runner=MagicMock(),
             )
             m_coord.assert_called_once()
             m_proxy.assert_called_once()
@@ -120,6 +119,5 @@ def test_update_backends_calls_proxy_update_backend_servers(mock_rl_trainer, tra
                 config=trainer_config,
                 collate_fn=None,
             )
-            trainer.simulate_proxy_already_started()
             trainer.update_backends(["http://a:8000"])
             proxy.update_backend_servers.assert_called_once_with(["http://a:8000"])

@@ -15,6 +15,7 @@ from openjiuwen.core.foundation.tool.base import (
     Tool,
     ToolCard,
     render_payload_text,
+    render_tool_output,
 )
 from openjiuwen.core.foundation.tool.schema import McpToolInfo
 from openjiuwen.core.runner.callback import trigger
@@ -150,6 +151,11 @@ class McpServerConfig(BaseModel):
         ),
     )
 
+    @property
+    def server_tls_verify(self) -> bool:
+        """Whether HTTPS connections for this MCP transport verify the peer certificate."""
+        return self.params.get("server_tls_verify") is not False
+
 
 class McpToolResult(BaseModel):
     """Tool result carrying failure status or multimodal data from an MCP server.
@@ -166,9 +172,32 @@ class McpToolResult(BaseModel):
     error: Optional[str] = None
 
 
+def mcp_tool_annotations(tool: Any) -> Optional[Dict[str, Any]]:
+    """The hints an MCP server gives about a listed tool, as a dict; ``None`` when it gives none.
+
+    ``tool`` is an MCP SDK ``Tool``; its ``annotations`` are ``ToolAnnotations``
+    (``title``, ``readOnlyHint``, ``destructiveHint``, ``idempotentHint``,
+    ``openWorldHint``) or a plain dict.
+    """
+    annotations = getattr(tool, "annotations", None)
+    if annotations is None:
+        return None
+    if isinstance(annotations, dict):
+        return dict(annotations)
+    dump = getattr(annotations, "model_dump", None)
+    return dump(exclude_none=True) if callable(dump) else None
+
+
 class McpToolCard(ToolCard):
     server_name: str
     server_id: str = ''
+    annotations: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description=(
+            "Hints the MCP server gives about the tool (MCP ToolAnnotations, such as readOnlyHint and "
+            "destructiveHint). The server describes itself and may be wrong; treat them as defaults only."
+        ),
+    )
 
     def tool_info(self):
         return McpToolInfo(name=self.name, description=self.description, parameters=self.input_params,
@@ -239,5 +268,7 @@ class MCPTool(Tool):
         the value itself (text as-is, structured values as JSON) instead of the
         wrapper. A multimodal ``McpToolResult`` renders its ``content`` text.
         """
-        payload = output.data if isinstance(output, McpToolResult) else output["result"]
-        return render_payload_text(payload) or EMPTY_SUCCESS_TEXT
+        if isinstance(output, McpToolResult):
+            return render_tool_output(output)
+        text = render_payload_text(output["result"])
+        return text if text.strip() else EMPTY_SUCCESS_TEXT

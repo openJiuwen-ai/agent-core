@@ -180,7 +180,7 @@ def test_snapshot_is_frozen_detached_and_excludes_reference_text():
             "previous_score",
             "jev_calls",
             "last_jev_decision",
-            "last_jev_reason",
+            "last_jev_reason", "last_execution_score", "proposal_score_calls",
             "pending_target",
             "latest_attempt",
         }

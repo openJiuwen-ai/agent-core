@@ -52,9 +52,10 @@ if TYPE_CHECKING:
     from openjiuwen.agent_teams.schema.team import TeamRuntimeContext
     from openjiuwen.agent_teams.tools.team import TeamBackend
 
-# The checkpoint tools snapshot the conversation of the local harness the
-# leader no longer has.
-_CHECKPOINT_TOOLS = frozenset({"checkpoint", "list_checkpoints"})
+# ``checkpoint`` snapshots the conversation of the local harness the leader
+# no longer has. ``list_checkpoints`` stays: with fork on, the leader still
+# reads its native teammates' snapshots before forking from them.
+_CHECKPOINT_TOOLS = frozenset({"checkpoint"})
 # The async-task tools query an async tool runtime. A leader has one only
 # while a swarmflow host stands in for the local harness.
 _ASYNC_TASK_TOOLS = frozenset({"async_tasks_list", "async_task_output", "async_task_cancel"})
@@ -154,7 +155,9 @@ def build_external_leader_runtime(
             base_prompt=base_prompt,
             language=language,
             mcp_server_name=_tool_namespace(ctx),
-            loader=make_template_loader(team_backend.workspace_cache),
+            loader=make_template_loader(
+                team_backend.workspace_cache, message_delivery_modes=team_backend.enable_message_delivery_modes,
+            ),
         )
         return HarnessContext(
             agent_name=member_name,
@@ -207,7 +210,9 @@ def _leader_policy_text(spec: "TeamAgentSpec", ctx: "TeamRuntimeContext", team_b
     from openjiuwen.agent_teams.agent.agent_configurator import _resolve_team_mode
 
     language = _language(ctx)
-    loader = make_template_loader(team_backend.workspace_cache)
+    loader = make_template_loader(
+        team_backend.workspace_cache, message_delivery_modes=team_backend.enable_message_delivery_modes,
+    )
     body = build_leader_policy_disclosure(
         lifecycle=spec.lifecycle,
         teammate_mode=spec.teammate_mode,
@@ -217,6 +222,7 @@ def _leader_policy_text(spec: "TeamAgentSpec", ctx: "TeamRuntimeContext", team_b
         member_subtasks=team_backend.member_subtasks_enabled() is True,
         language=language,
         hitt_enabled=team_backend.hitt_enabled(),
+        task_verification=team_backend.task_verification_enabled(),
         loader=loader,
     )
     server = _tool_namespace(ctx)

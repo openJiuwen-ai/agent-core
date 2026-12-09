@@ -21,6 +21,7 @@ from openjiuwen.core.foundation.llm import (
     ModelClientConfig,
     ModelRequestConfig,
     ProviderType,
+    ToolCall,
 )
 from openjiuwen.core.foundation.llm.request_context import disabled_thinking_fallback_scope
 from openjiuwen.core.foundation.llm.schema.config import LLMAuthMode
@@ -375,8 +376,10 @@ class TestMidConversationSystemSupport:
             {"role": "tool", "tool_call_id": "t1", "content": ""},
         ])
         tool_result = messages[0]["content"][0]
-        # Anthropic requires non-empty content for tool_result; should be padded
-        assert tool_result["content"] == [{"type": "text", "text": ""}]
+        # Preserve the result fact without constructing an invalid empty text block.
+        assert tool_result["content"] == [{
+            "type": "text", "text": "Tool returned no readable content; execution status is unspecified."
+        }]
 
     def test_unknown_role_treated_as_user(self):
         _, messages = _convert_message_schemas([
@@ -1022,6 +1025,145 @@ class TestResponseReasoning:
         assert chunk is not None
         assert chunk.finish_reason == "max_tokens"
         assert chunk.provider_metadata == {"stop_reason": "max_tokens"}
+
+
+class TestStreamToolCallDeltas:
+    """input_json_delta surfaces argument deltas on the chunk (FEAT-147).
+
+    Tool-call assembly is streamed the same way text is: one frame per delta,
+    keyed by call id, with ``name`` only on the first frame.
+    """
+
+    def _start_tool_use(self, state: dict, index: int = 0, name: str = "lookup") -> None:
+        # ``name`` is reserved by MagicMock's constructor, so set it afterwards.
+        block = MagicMock(type="tool_use", id="toolu_1", input={})
+        block.name = name
+        start = MagicMock(type="content_block_start", index=index)
+        start.content_block = block
+        assert _make_client()._event_to_chunk(start, state) is None
+
+    def _json_delta(self, index: int, partial_json: str) -> MagicMock:
+        event = MagicMock(type="content_block_delta", index=index)
+        event.delta = MagicMock(type="input_json_delta", partial_json=partial_json)
+        return event
+
+    def test_first_delta_carries_id_name_and_first_arguments(self):
+        client = _make_client()
+        state = {}
+        self._start_tool_use(state)
+
+        chunk = client._event_to_chunk(self._json_delta(0, '{"x": '), state)
+
+        assert chunk is not None
+        assert chunk.tool_calls == [
+            ToolCall(id="toolu_1", type="function", name="lookup", arguments='{"x": ', index=0)
+        ]
+
+    def test_second_delta_keeps_id_but_drops_name(self):
+        client = _make_client()
+        state = {}
+        self._start_tool_use(state)
+
+        client._event_to_chunk(self._json_delta(0, '{"x": '), state)
+        chunk = client._event_to_chunk(self._json_delta(0, "1}"), state)
+
+        assert chunk is not None
+        assert chunk.tool_calls == [
+            ToolCall(id="toolu_1", type="function", name="", arguments="1}", index=0)
+        ]
+
+    def test_empty_partial_json_emits_no_frame(self):
+        client = _make_client()
+        state = {}
+        self._start_tool_use(state)
+
+        assert client._event_to_chunk(self._json_delta(0, ""), state) is None
+
+    def test_no_argument_tool_use_emits_tool_call_on_stop(self):
+        client = _make_client()
+        state = {}
+        self._start_tool_use(state)
+
+        stop_chunk = client._event_to_chunk(MagicMock(type="content_block_stop", index=0), state)
+
+        assert stop_chunk is not None
+        assert stop_chunk.tool_calls == [
+            ToolCall(id="toolu_1", type="function", name="lookup", arguments="{}", index=0)
+        ]
+        assert state[0]["input"] == {}
+
+    def test_start_populated_input_without_deltas_emits_tool_call_on_stop(self):
+        client = _make_client()
+        state = {}
+        block = MagicMock(type="tool_use", id="toolu_2", input={"city": "北京"})
+        block.name = "lookup"
+        start = MagicMock(type="content_block_start", index=0)
+        start.content_block = block
+        assert client._event_to_chunk(start, state) is None
+
+        stop_chunk = client._event_to_chunk(MagicMock(type="content_block_stop", index=0), state)
+
+        assert stop_chunk is not None
+        assert stop_chunk.tool_calls == [
+            ToolCall(id="toolu_2", type="function", name="lookup", arguments='{"city": "北京"}', index=0)
+        ]
+
+    def test_input_json_delta_skips_metadata_snapshot_until_stop(self):
+        client = _make_client()
+        state = {}
+        self._start_tool_use(state)
+
+        delta_chunk = client._event_to_chunk(self._json_delta(0, '{"x": 1}'), state)
+        stop_chunk = client._event_to_chunk(MagicMock(type="content_block_stop", index=0), state)
+
+        assert delta_chunk.metadata == {}
+        assert stop_chunk.metadata[_ANTHROPIC_CONTENT_BLOCKS_METADATA_KEY] == [
+            {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"x": 1}}
+        ]
+        accumulated = delta_chunk + stop_chunk
+        assert accumulated.metadata == stop_chunk.metadata
+        assert accumulated.tool_calls == [
+            ToolCall(id="toolu_1", type="function", name="lookup", arguments='{"x": 1}', index=0)
+        ]
+
+    def test_content_block_stop_no_longer_emits_assembled_tool_call(self):
+        client = _make_client()
+        state = {}
+        self._start_tool_use(state)
+        client._event_to_chunk(self._json_delta(0, '{"x": '), state)
+        client._event_to_chunk(self._json_delta(0, "1}"), state)
+
+        stop_chunk = client._event_to_chunk(MagicMock(type="content_block_stop", index=0), state)
+
+        assert stop_chunk.tool_calls is None
+        assert state[0]["args_str"] == '{"x": 1}'
+        assert state[0]["input"] == {"x": 1}
+
+    def test_accumulated_deltas_match_assembled_tool_call(self):
+        client = _make_client()
+        state = {}
+        self._start_tool_use(state)
+
+        chunks = [
+            client._event_to_chunk(self._json_delta(0, part), state)
+            for part in ('{"x": ', "1}")
+        ]
+
+        accumulated = chunks[0] + chunks[1]
+        assert accumulated.tool_calls == [
+            ToolCall(id="toolu_1", type="function", name="lookup", arguments='{"x": 1}', index=0)
+        ]
+
+    def test_stop_with_invalid_json_keeps_raw_arguments(self):
+        client = _make_client()
+        state = {}
+        self._start_tool_use(state)
+        client._event_to_chunk(self._json_delta(0, "{not json"), state)
+
+        stop_chunk = client._event_to_chunk(MagicMock(type="content_block_stop", index=0), state)
+
+        assert stop_chunk.tool_calls is None
+        assert state[0]["input"] == {"_raw_arguments": "{not json"}
 
 
 # ---------------------------------------------------------------------------

@@ -113,6 +113,12 @@ class ToolMgr:
         async with self._mcp_server_lock(server_config.server_id):
             existing = self._mcp_server_resources.get(server_config.server_id)
             if existing is not None:
+                if existing.config.server_tls_verify != server_config.server_tls_verify:
+                    raise build_error(
+                        StatusCode.RESOURCE_MCP_SERVER_PARAM_INVALID,
+                        server_config=server_config.server_id,
+                        reason="remove the registered server before changing server_tls_verify",
+                    )
                 # Already registered — return the cached tool cards so the
                 # caller observes a successful add without spinning up a
                 # second stdio subprocess or duplicating tool entries.
@@ -290,7 +296,7 @@ class ToolMgr:
             self.add_tool(card.id, MCPTool(mcp_client=client, tool_info=deepcopy(card)))
         mcp_ids = [card.id for card in mcp_cards]
         self._mcp_server_resources[server_config.server_id] = McpServerResource(
-            config=server_config,
+            config=server_config.model_copy(update={"params": server_config.params.copy()}),
             expiry_time=expiry_time,
             client=client,
             last_update_time=time.time(),

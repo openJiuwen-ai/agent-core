@@ -57,6 +57,7 @@ builtins/
 - 新增 EventType 和 CORE Handler：见第 3 章。
 - 新增 USER / BUILTIN Handler：见第 4 章。
 - 新增和使用 Ops：见第 5 章。
+- 使用内置事件与 Ops：见第 6 章。
 
 ## 3. 新增 EventType
 
@@ -504,15 +505,131 @@ def create_call_tool(bus: ExtensionEventBus) -> OpsMethod:
     return call_tool
 ```
 
-### 5.4 内置 package 能力
+## 6. 内置事件与 Ops 使用参考
+
+本章说明预置能力的调用前提和业务校验；Ops 的通用开发与调用方式见第 5 章。
+
+<a id="54-内置-package-能力"></a>
+
+### 6.1 内置 package 能力
 
 Handler 可使用预置的 `ops.package` 能力读取所属包的根目录和包 ID。
 方法说明、调用前提、Handler 示例及登记流程见
 [F_06 包信息读取能力](../features/F_06_ops-package.md#5-使用方式与实现)。
 
-### 5.5 内置 store 能力
+<a id="55-内置-store-能力"></a>
+
+### 6.2 内置 store 能力
 
 `ops.store.get/set/delete/keys` 通过同名事件访问宿主配置的包持久化存储。
 输入、输出、匹配与失败规则见 [S_02](../specs/S_02_store.md)，
 实现与验证见 [F_14](../features/F_14_ops-store.md)。宿主通过 `Registry.init(store=JsonStore(directory))`
 注入明确目录，插件不需要传目录或包 ID。监听 store 事件时调用 next 获取下游结果，避免同名 Ops 递归。
+
+<a id="56-内置-agent-能力"></a>
+
+### 6.3 内置 agent 能力
+
+以下方法在 Handler 内使用，要求宿主已完成 `ops.build`，当前 `SessionContext` 对应已初始化并绑定到 Runtime 的 `DeepAgent`。
+两者分别触发 `agent.register`、`agent.spawn` 事件链，均不会自动推进原事件；需要继续原链时调用 `return await event_next(event)`。
+
+#### 6.3.1 `ops.agent.register(data)`：登记子 Agent 类型
+
+接受 `SubAgentConfig` 或 `AgentRegisterInput`，返回 `AgentRegisterValue`。
+成功返回的 `registered.agent` 等于类型的 `agent_card.name`；登记只保存类型配置，不创建实例或启动任务。
+
+```python
+from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+from openjiuwen.harness.schema.config import SubAgentConfig
+
+config = SubAgentConfig(
+    agent_card=AgentCard(id="reviewer-agent", name="reviewer", description="检查代码"),
+    system_prompt="检查代码并报告问题。",
+)
+registered = await ops.agent.register(config)
+# registered.agent == "reviewer"
+```
+
+上例展示最小类型声明；实际任务需要的工具、工作区及系统操作等资源由注册方配置。
+完整配置责任、重复登记和拒绝规则见 [F_10 agent.register](../features/F_10_ev10-agent-register-ops.md)。
+
+#### 6.3.2 `ops.agent.spawn(request)`：创建实例并提交任务
+
+接受 `AgentSpawnInput`，四个字段均为非空字符串：`subagent_type` 是已登记的类型名称，
+`task_description` 是任务内容，`display_name` 和 `role` 是本次实例的展示名称与角色。
+除上述公共前提外，调用时还必须存在与事件上下文身份匹配的当前真实 Session。
+
+```python
+from openjiuwen.core.events.builtins.event_types.agent_spawn import AgentSpawnInput
+
+# 前提：当前父 DeepAgent 已登记名为 reviewer 的类型。
+spawned = await ops.agent.spawn(
+    AgentSpawnInput(
+        subagent_type="reviewer",
+        task_description="检查本次代码修改并报告问题。",
+        display_name="代码检查员",
+        role="reviewer",
+    )
+)
+# spawned.subagent_id 是实例 ID，spawned.status 是初始状态；返回值不包含最终任务结果。
+```
+
+可以直接使用宿主已登记的类型；若需自定义类型，先调用 `ops.agent.register(config)`，
+再将返回的 `registered.agent` 传给 `AgentSpawnInput.subagent_type`。
+`agent_card.id`、类型名称和 `spawned.subagent_id` 含义不同；未知类型不能通过 `spawn` 自动登记。
+
+`subagent_spawn` 工具与 `ops.agent.spawn()` 的类型校验路径不同：
+
+- 配置工具可用类型白名单时，工具在触发 `agent.spawn` 前预检；不允许的类型报
+  `Subagent type '{type}' is not available through subagent_spawn`。
+- 事件 CORE 使用同一白名单再次校验，防止 Handler 将合法类型改写为不允许的类型；拒绝原因是
+  `subagent type is not available: {type}`。因此该 CORE 分支并非不可达。
+- `ops.agent.spawn()` 不注入工具白名单；格式合法但未登记的类型最终由 `create_subagent()` 拒绝，
+  报 `Subagent spec not found: {type}`。
+
+### 6.4 工具调用与检查
+
+#### 6.4.1 `tool.call` / `ops.tool.call()`：执行与批次校验
+
+预置 `tool.call` 的输入为 `tuple[ToolCallEventInput, ...]`，输出为 `tuple[ToolCallEventOutput, ...]`；
+`ops.tool.call(tool_name, arguments)` 使用单元素批次触发事件并返回该工具的输出。
+Ops 调用要求宿主已完成 `ops.build`，当前会话对应已初始化并绑定的 `DeepAgent`。
+CORE 实际执行工具时，还要求存在与事件上下文身份匹配的当前真实 Session；仅构造 `SessionContext`
+不会创建或激活该 Session。
+
+| 校验位置 | 必须保留的内容 | 校验失败原因 |
+| --- | --- | --- |
+| 转发输入至 CORE | 批次数量、顺序、`tool_call_id`、`tool_name`；仅允许改写 `arguments` | `tool.call batch identity changed` |
+| 处理最终输出 | 批次数量、顺序及对应的 `tool_call_id` | `tool.call output does not match the tool batch` |
+
+两者是独立校验。若 Handler 在调用 `next()` 后改写输出，工具可能已经执行；输出校验失败不会回滚工具副作用。
+上述文案适用于 DTO 结构合法、进入对应业务校验的情况；DTO 结构非法时，按第 4.2 节的通用校验与容错规则处理。
+
+<a id="57-内置-toolcheck-能力"></a>
+
+#### 6.4.2 `tool.check` / `ops.tool.check()`：执行前拦截与显式权限查询
+
+**自动触发：** 宿主发布事件总线后，模型工具调用和 `ops.tool.call()` 在单工具首次执行前触发
+`tool.check`，使用 `tool.call` Handler 改写后的实际调用，Handler 可改写最终的 `ToolCheckOutput(decision, reason)`：
+
+- `allow`：继续原有权限校验，通过后执行工具。
+- `deny`：跳过后续校验和工具执行，返回含 `[PERMISSION_DENIED]` 及拒绝原因的 `ToolMessage`。
+- `ask`：请求本次确认；批准后继续原有校验，拒绝则不执行工具。
+
+外层 `tool.call` Handler 直接返回、未进入执行入口时，不触发自动检查。
+
+**显式查询：** `await ops.tool.check(tool_name, arguments)` 主动触发同一事件，
+要求 Ops 已构建，当前会话对应已初始化并绑定的 `DeepAgent`，无需当前执行中的真实 Session。
+CORE 使用权限 Rail 查询，未装配时默认返回 `allow`；Handler 可改写查询结果。
+该方法只返回 `ToolCheckOutput`，不执行工具、不自动确认或阻止外层调用，也不推进原事件链。
+
+### 6.5 turn.step 输出改写校验
+
+`turn.step` Handler 改写输出时，除 DTO 结构校验外，还须满足以下转换约束：
+
+| 字段约束 | 校验失败原因 |
+| --- | --- |
+| `tool_uses[].arguments` 为字符串或可 JSON 序列化的值 | `turn.step tool arguments must be JSON serializable` |
+| `usage` 不为 `None` 时，须能转换为 `UsageMetadata` | `turn.step usage is invalid` |
+
+上述校验发生在事件输出转换为模型消息时；错误按调用方的异常处理链传播，不保证特定前端错误事件或展示方式。

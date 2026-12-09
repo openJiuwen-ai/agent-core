@@ -320,7 +320,7 @@ Configure maximum number of iterations.
 
 **ReActAgentConfig**, self, supports chained calls.
 
-### configure_model_client(provider: str, api_key: str, api_base: str, model_name: str, verify_ssl: bool = False) -> 'ReActAgentConfig'
+### configure_model_client(provider: str, api_key: str, api_base: str, model_name: str, verify_ssl: bool = True, *, ssl_cert: str | None = None) -> 'ReActAgentConfig'
 
 Configure model client for LLM initialization.
 
@@ -330,7 +330,8 @@ Configure model client for LLM initialization.
 * **api_key** (str): API key.
 * **api_base** (str): API base URL.
 * **model_name** (str): Model name.
-* **verify_ssl** (bool, optional): Whether to verify SSL. Default value: `False`.
+* **verify_ssl** (bool, optional): Whether to verify SSL. Default value: `True`.
+* **ssl_cert** (str, optional): Additional PEM CA bundle under `SAFE_CERT_DIR`.
 
 **Returns:**
 

@@ -113,8 +113,8 @@ def test_browser_agent_registers_runtime_task_cleanup() -> None:
 
     del calls
     agent.register_task_resource_cleanup.assert_any_call(
-        runtime_cls.return_value.release_task_resources,
-        prepare=runtime_cls.return_value.acquire_task_resources,
+        runtime_cls.return_value.cleanup_task_resources,
+        prepare=runtime_cls.return_value.prepare_task_resources,
     )
 
 

@@ -42,7 +42,7 @@ async def test_task_loop_without_session_retains_framework_error(stream, convers
     primary_model.invoke = AsyncMock()
     reference = model()
     reference.invoke = AsyncMock()
-    deep = agent(primary_model, MoAConfig(
+    deep = agent(primary_model, MoAConfig(persist_reference_proposals=False,
         mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5,
     ), enable_task_loop=True)
     inputs = {"query": "task", "conversation_id": conversation_id}
@@ -66,7 +66,7 @@ async def test_task_loop_without_session_retains_framework_error(stream, convers
 async def test_model_callback_rechecks_state_after_skill_validation(monkeypatch, change):
     reference = model()
     reference.invoke = AsyncMock()
-    rail = MoARail(MoAConfig(
+    rail = MoARail(MoAConfig(persist_reference_proposals=False,
         mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5,
     ))
     state = MoAState()
@@ -142,17 +142,17 @@ async def test_reference_refresh_partial_success_replaces_and_empty_failure_pres
             return_value=AssistantMessage(content=output),
         )
         references.append(reference)
-    config = MoAConfig(reference_models=tuple(references))
+    config = MoAConfig(persist_reference_proposals=False, reference_models=tuple(references))
     count = await prepare_reference(config, state, request_messages(), (key[0], 2))
     assert state.reference_calls == 1
     assert state.proposals.active is old
     if outputs[0] == "new-B":
-        assert count == 1
+        assert count.success_count == 1
         assert [source.text for source in state.proposals.ready.sources] == ["new-B"]
         state.proposals.activate((key[0], 2))
         assert state.proposals.active is not old
     else:
-        assert count == 0
+        assert count.success_count == 0
         assert state.proposals.ready is None
 
 
@@ -174,7 +174,7 @@ async def test_late_reference_result_cannot_publish_after_owner_changes(fence):
 
     reference.invoke = response
     pending = asyncio.create_task(prepare_reference(
-        MoAConfig(reference_models=(reference,)), state, request_messages(), (key[0], 2),
+        MoAConfig(persist_reference_proposals=False, reference_models=(reference,)), state, request_messages(), (key[0], 2),
     ))
     await asyncio.wait_for(started.wait(), timeout=2)
     if fence == "new_input":
@@ -184,7 +184,7 @@ async def test_late_reference_result_cannot_publish_after_owner_changes(fence):
     else:
         store.close("task_end")
     release.set()
-    assert await asyncio.wait_for(pending, timeout=2) == 0
+    assert (await asyncio.wait_for(pending, timeout=2)).success_count == 0
     assert store.ready is None
     if fence == "work_end":
         assert store.active is old
@@ -211,15 +211,15 @@ async def test_concurrent_reference_refresh_keeps_latest_successful_started_batc
         return AssistantMessage(content=f"refresh-{index}")
 
     reference.invoke = response
-    config = MoAConfig(reference_models=(reference,))
+    config = MoAConfig(persist_reference_proposals=False, reference_models=(reference,))
     first = asyncio.create_task(prepare_reference(config, state, request_messages(), (key[0], 2)))
     await asyncio.wait_for(started[0].wait(), timeout=2)
     second = asyncio.create_task(prepare_reference(config, state, request_messages(), (key[0], 2)))
     await asyncio.wait_for(started[1].wait(), timeout=2)
     release[1].set()
-    assert await asyncio.wait_for(second, timeout=2) == 1
+    assert (await asyncio.wait_for(second, timeout=2)).success_count == 1
     release[0].set()
-    assert await asyncio.wait_for(first, timeout=2) == 1
+    assert not (await asyncio.wait_for(first, timeout=2)).sources
     assert state.proposals.ready.sources[0].text == "refresh-1"
     assert state.reference_calls == 2
 
@@ -271,7 +271,7 @@ async def test_routing_await_does_not_consult_after_input_epoch_changes(mode):
         return 0.2
 
     if mode == "verifier":
-        config = MoAConfig(
+        config = MoAConfig(persist_reference_proposals=False,
             mode="verifier_routed", reference_models=(reference,), scorer=decision,
             verifier=VerifierConfig(interval=1),
         )
@@ -397,7 +397,7 @@ def test_late_failed_stream_work_cannot_retire_already_started_same_scope_resume
 @pytest.mark.asyncio
 async def test_old_after_invoke_cannot_remove_a_replacement_work_state():
     reference = model()
-    rail = MoARail(MoAConfig(mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5))
+    rail = MoARail(MoAConfig(persist_reference_proposals=False, mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5))
     store = ProposalStore()
     old = MoAState(proposals=store, owns_proposals=False)
     current = MoAState(proposals=store, owns_proposals=False)
@@ -472,7 +472,7 @@ async def test_passive_internal_work_reuses_proposal_but_next_user_request_start
         async def stream(self, inputs, **kwargs):
             yield await self.invoke(inputs, **kwargs)
 
-    deep = agent(primary_model, MoAConfig(
+    deep = agent(primary_model, MoAConfig(persist_reference_proposals=False,
         mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5,
         verifier=VerifierConfig(interval=10),
     ), tools=[SetTestPlan()], enable_task_loop=True)
@@ -562,7 +562,7 @@ async def test_passive_permission_reply_preserves_request_proposal_until_complet
         RuntimeError("resume reference unavailable"),
         AssistantMessage(content="fresh-private-proposal"),
     ])
-    deep = agent(primary_model, MoAConfig(
+    deep = agent(primary_model, MoAConfig(persist_reference_proposals=False,
         mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5,
     ), tools=[Echo()], rails=[ConfirmInterruptRail(tool_names=["echo"])], enable_task_loop=True)
     session = Session(session_id=f"moa-permission-{uuid4().hex}", card=deep.card)
@@ -616,7 +616,7 @@ async def test_passive_output_detach_preserves_only_a_round_allowed_to_continue(
     primary_model.stream = stream
     reference = model()
     reference.invoke = AsyncMock(return_value=AssistantMessage(content="detach-private-proposal"))
-    deep = agent(primary_model, MoAConfig(
+    deep = agent(primary_model, MoAConfig(persist_reference_proposals=False,
         mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5,
     ), enable_task_loop=True)
     session = Session(session_id=f"moa-detach-{uuid4().hex}", card=deep.card)
@@ -663,7 +663,7 @@ async def test_direct_stream_permission_reply_keeps_proposal_and_terminal_respon
         AssistantMessage(content="stream-permission-private-proposal"),
         RuntimeError("resume reference unavailable"),
     ])
-    deep = agent(primary_model, MoAConfig(
+    deep = agent(primary_model, MoAConfig(persist_reference_proposals=False,
         mode="verifier_routed", reference_models=(reference,), scorer=lambda *_: 0.5,
     ), tools=[Echo()], rails=[ConfirmInterruptRail(tool_names=["echo"])])
     session = Session(session_id=f"moa-direct-permission-{uuid4().hex}", card=deep.card)

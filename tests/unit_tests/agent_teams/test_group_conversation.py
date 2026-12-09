@@ -25,6 +25,7 @@ async def group(tmp_path, monkeypatch):
     for name, role in (("leader", "leader"), ("alice", "teammate"), ("bob", "teammate")):
         await db.member.create_member(name, "group", name, "{}", "unstarted", role=role)
     backend = TeamBackend("group", "leader", True, db, SimpleNamespace(publish=AsyncMock()))
+    backend.enable_message_delivery_modes = True
     backend.group_chat_spec = SimpleNamespace(
         language="cn", workspace=None,
     )
@@ -34,9 +35,11 @@ async def group(tmp_path, monkeypatch):
         "openjiuwen.agent_teams.tools.database.message_dao.get_current_time", lambda: clock["timestamp"],
     )
     host = SimpleNamespace(deliver_input=AsyncMock(), has_pending_interrupt=lambda: False,
+                           has_in_flight_round=lambda: False,
+                           active_input_snapshot=lambda: None,
                            auto_start_member=AsyncMock())
     blueprint = SimpleNamespace(member_name="alice", role=TeamRole.TEAMMATE, team_spec=backend.group_chat_spec)
-    infra = SimpleNamespace(team_backend=backend, message_manager=backend.message_manager)
+    infra = SimpleNamespace(team_backend=backend, message_manager=backend.message_manager, task_manager=None)
     handler = GroupMessageHandler(host, blueprint, infra, AsyncMock())
     try:
         yield SimpleNamespace(backend=backend, db=db, clock=clock, host=host, handler=handler)
@@ -48,6 +51,57 @@ async def group(tmp_path, monkeypatch):
 
 async def post(group, content, mentions=()):
     return await group.backend.append_group_message("user", content, client_message_id=content, mentions=mentions)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy,mentioned,choice,steers", [
+    (True, False, "steer", None),
+    (False, True, "steer", False),
+    (True, True, "steer", True),
+    (True, True, "follow_up", False),
+    (True, True, "drop", True),
+    (True, True, None, True),
+])
+async def test_group_mention_selects_delivery_without_discarding(group, monkeypatch, busy, mentioned, choice, steers):
+    monkeypatch.setenv("JEV_BASE_URL", "http://unit-test.invalid")
+    group.host.has_in_flight_round = lambda: busy
+    client = SimpleNamespace(system_one=AsyncMock(), close=AsyncMock())
+    if choice is None:
+        client.system_one.side_effect = TimeoutError
+    else:
+        client.system_one.return_value = {"delivery": {"choice": choice}}
+    monkeypatch.setattr("openjiuwen.agent_evolving.attribution.jev.JevClient", lambda **kwargs: client)
+    await post(group, "change the current draft", ["alice"] if mentioned else ["bob"])
+    await group.handler.on_poll_mailbox(None)
+
+    if busy and mentioned:
+        client.system_one.assert_awaited_once()
+    else:
+        client.system_one.assert_not_awaited()
+    if mentioned:
+        group.host.deliver_input.assert_awaited_once()
+        assert group.host.deliver_input.call_args.kwargs["use_steer"] is steers
+        assert await group.db.message.get_broadcast_read_at("group", "alice") == 10
+    else:
+        group.host.deliver_input.assert_not_awaited()
+        assert await group.db.message.get_broadcast_read_at("group", "alice") == 0
+
+
+@pytest.mark.asyncio
+async def test_group_steer_does_not_target_a_new_round(group, monkeypatch):
+    active = object()
+    group.host.has_in_flight_round = lambda: True
+    group.host.active_input_snapshot = lambda: (active, "Review the old draft")
+
+    async def decide(state, **kwargs):
+        nonlocal active
+        active = object()
+        return "steer"
+
+    monkeypatch.setattr("openjiuwen.agent_teams.group_chat.message_handler.choose_delivery", decide)
+    await post(group, "correct the old draft", ["alice"])
+    await group.handler.on_poll_mailbox(None)
+    assert group.host.deliver_input.call_args.kwargs["use_steer"] is False
 
 
 @pytest.mark.asyncio
@@ -83,7 +137,7 @@ async def test_history_jsonl_keeps_multiline_content_in_one_record(group):
         group.clock["timestamp"] += 10
     await post(group, contents[0])
     log = await group.backend.group_conversation()
-    lines = log.history_path.read_text().split("\n")
+    lines = log.history_path.read_text(encoding="utf-8").split("\n")
     assert log.history_path.name == "history.jsonl"
     assert lines[-1] == ""
     assert len(lines[:-1]) == 2
@@ -100,7 +154,7 @@ async def test_no_mentions_broadcasts_and_archives_without_consuming(group):
     assert await group.db.message.get_broadcast_read_at("group", "alice") == 0
     assert await group.db.message.get_messages("group", "alice") == []
     log = await group.backend.group_conversation()
-    records = [json.loads(line) for line in log.history_path.read_text().splitlines()]
+    records = [json.loads(line) for line in log.history_path.read_text(encoding="utf-8").splitlines()]
     assert records[0]["content"] == "discussion"
     assert result.message.message_id == records[0]["message_id"]
     assert not (log.path / ".notified.json").exists()
@@ -364,3 +418,49 @@ def test_context_notice_makes_reading_history_conditional():
     assert "回答任务前" not in STRINGS["cn"]["conversation.context"]
     assert "without reading the file" in STRINGS["en"]["conversation.context"]
     assert "Before answering" not in STRINGS["en"]["conversation.context"]
+
+
+@pytest.mark.asyncio
+async def test_disabled_group_delivery_uses_original_mention_wakeup(group, monkeypatch):
+    group.backend.enable_message_delivery_modes = False
+    group.host.has_in_flight_round = lambda: True
+    decide = AsyncMock(side_effect=AssertionError("Jev must not run"))
+    monkeypatch.setattr("openjiuwen.agent_teams.group_chat.message_handler.choose_delivery", decide)
+    await post(group, "update this draft", ["alice"])
+    await group.handler.on_poll_mailbox(None)
+    assert group.host.deliver_input.call_args.kwargs["use_steer"] is True
+    decide.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sender", ["user", "alice"])
+async def test_group_mentions_reject_leader(tmp_path, sender):
+    home = set_task_openjiuwen_home(tmp_path)
+    token = set_session_id("session-real-leader")
+    db = TeamDatabase(DatabaseConfig(connection_string=":memory:"))
+    await db.initialize()
+    try:
+        backend = TeamBackend("group-real", "team-leader", True, db, SimpleNamespace(publish=AsyncMock()))
+        backend.group_chat_spec = SimpleNamespace(language="cn", workspace=None)
+        backend.conversation_mode = "group_chat"
+        backend.bind_group_session("session-real-leader")
+        await backend.build_team(
+            display_name="Group", desc="Group", leader_display_name="Leader", leader_desc="Leader",
+        )
+        await db.member.create_member("alice", "group-real", "Alice", "{}", "ready", role="teammate")
+
+        leader_name = await backend.resolve_leader_member_name()
+        leader_row = await db.member.get_member(leader_name, "group-real")
+        assert leader_row is not None
+        assert leader_row.role == TeamRole.LEADER.value
+
+        with pytest.raises(ValueError, match="Group leader cannot be mentioned"):
+            await backend.append_group_message(
+                sender, "ping leader", client_message_id=f"ping-{sender}", mentions=[leader_name],
+            )
+        assert await db.message.get_team_messages("group-real", broadcast=True) == []
+        assert await db.message.get_unread_group_members("group-real") == []
+    finally:
+        reset_session_id(token)
+        await db.close()
+        reset_task_openjiuwen_home(home)

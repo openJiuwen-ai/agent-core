@@ -25,6 +25,7 @@ from openjiuwen.core.sys_operation.result import (
     ExecuteCmdBackgroundData, ExecuteCmdBackgroundResult
 )
 from openjiuwen.core.sys_operation.shell_process_registry import (
+    SHELL_PROCESS_REGISTRY,
     adopt_shell_process,
     finish_shell_spawn,
     register_shell_process,
@@ -33,7 +34,12 @@ from openjiuwen.core.sys_operation.shell_process_registry import (
     terminate_shell_process,
     unregister_shell_process,
 )
-from openjiuwen.core.sys_operation._process_owner import create_process_owner, wrap_posix_command
+from openjiuwen.core.sys_operation._process_owner import (
+    await_posix_process_group,
+    create_process_owner,
+    loop_supports_process_group_kwarg,
+    wrap_posix_command,
+)
 
 
 _POWERSHELL_TOKENS = (
@@ -261,6 +267,33 @@ def _normalize_windows_paths_for_bash(command: str) -> str:
     return _UNQUOTED_WINDOWS_PATH_PATTERN.sub(replace_path, normalized)
 
 
+async def _reap_despite_cancellation(process: asyncio.subprocess.Process) -> None:
+    """Wait for *process* to exit without letting cancellation abandon the reap.
+
+    A cancelled task raises CancelledError at every await until the cancellation
+    is handled, so a plain ``await process.wait()`` in a cleanup path can be cut
+    short by a second cancel. Shield the wait and keep retrying until it finishes
+    or the 5s reap budget elapses; the caller re-raises the original error afterwards.
+    """
+    reap = asyncio.ensure_future(process.wait())
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5.0
+    while not reap.done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        try:
+            await asyncio.wait_for(asyncio.shield(reap), timeout=remaining)
+        except asyncio.CancelledError:
+            continue
+        except Exception:  # noqa: BLE001 - cleanup must not mask the original spawn error
+            break
+    if not reap.done():
+        reap.cancel()
+    elif not reap.cancelled():
+        reap.exception()  # Retrieve a failed wait so it is not reported as unhandled.
+
+
 @operation(name="shell", mode=OperationMode.LOCAL, description="local shell operation")
 class ShellOperation(BaseShellOperation):
     """Shell operation"""
@@ -408,11 +441,21 @@ class ShellOperation(BaseShellOperation):
             subprocess_kw = owner.spawn_options() if owner is not None else {}
             if use_shell:
                 args = self._wrap_command_with_buffering(args) if (stream and not background) else args
+            pending_process_group = None
             if owner is not None and os.name != "nt":
                 # Joining a guardian in another session would fail with EPERM.
                 # Detach only the command's tty, then exec in the anchored group.
-                args = wrap_posix_command(["/bin/sh", "-c", args] if use_shell else args)
+                process_group = subprocess_kw.get("process_group")
+                args = wrap_posix_command(
+                    ["/bin/sh", "-c", args] if use_shell else args,
+                    process_group=process_group,
+                )
                 use_shell = False
+                # uvloop rejects process_group; the POSIX helper joins the group.
+                # Keep membership confirmation pending until after spawn returns.
+                if process_group is not None and not loop_supports_process_group_kwarg():
+                    subprocess_kw = {key: value for key, value in subprocess_kw.items() if key != "process_group"}
+                    pending_process_group = process_group
             if use_shell:
                 creation = asyncio.create_task(asyncio.create_subprocess_shell(
                     args, cwd=str(cwd), env=env, stdin=stdin, stdout=stdout, stderr=stderr, **subprocess_kw,
@@ -424,6 +467,10 @@ class ShellOperation(BaseShellOperation):
             # Cancellation must not lose a newly created process before it can
             # be assigned to its owner (especially a suspended Windows process).
             process = await asyncio.shield(creation)
+            if pending_process_group is not None:
+                # Close the uvloop-only race: do not treat the spawn as owned
+                # until group membership is established or confirmed.
+                await await_posix_process_group(process.pid, pending_process_group)
             if owner is not None:
                 owner.attach(process.pid)
             adopt_shell_process(ticket, process, owner)
@@ -447,7 +494,10 @@ class ShellOperation(BaseShellOperation):
                 # Job alone cannot stop it after an assignment failure.
                 if process is not None:
                     terminate_shell_process(process)
-                    await asyncio.wait_for(process.wait(), timeout=5)
+                    # Reap even under repeated cancellation, so a child spawned
+                    # before ownership (e.g. during the uvloop group handoff)
+                    # is fully cleaned up before the error propagates.
+                    await _reap_despite_cancellation(process)
             raise
         finally:
             finish_shell_spawn(ticket)
@@ -519,7 +569,7 @@ class ShellOperation(BaseShellOperation):
             if blocked:
                 return _create_exec_cmd_err(error_msg=f"command rejected for safety: {blocked}",
                                             data=ExecuteCmdData(command=command, cwd=str(actual_cwd)))
-            if not self._check_allowlist(command):
+            if not self._check_allowlist(command, shell_type_enum):
                 return _create_exec_cmd_err(error_msg="command not allowed by allowlist",
                                             data=ExecuteCmdData(command=command, cwd=str(actual_cwd)))
 
@@ -562,6 +612,7 @@ class ShellOperation(BaseShellOperation):
             if isinstance(invoke_exception, asyncio.TimeoutError):
                 return _create_exec_cmd_err(f"execution timeout after {timeout} seconds",
                                             data=ExecuteCmdData(
+                                                timed_out=True,
                                                 command=command,
                                                 cwd=str(actual_cwd),
                                                 exit_code=invoke_data.exit_code,
@@ -666,7 +717,7 @@ class ShellOperation(BaseShellOperation):
                     error_msg=f"command rejected for safety: {blocked}",
                     data=ExecuteCmdChunkData(chunk_index=chunk_index, exit_code=-1))
                 return
-            if not self._check_allowlist(command):
+            if not self._check_allowlist(command, shell_type_enum):
                 yield _create_exec_cmd_stream_err(
                     error_msg="command not allowed by allowlist",
                     data=ExecuteCmdChunkData(chunk_index=chunk_index, exit_code=-1))
@@ -853,7 +904,7 @@ class ShellOperation(BaseShellOperation):
                 return _create_exec_cmd_background_err(
                     error_msg=f"command rejected for safety: {blocked}",
                     data=ExecuteCmdBackgroundData(command=command, cwd=str(actual_cwd)))
-            if not self._check_allowlist(command):
+            if not self._check_allowlist(command, shell_type_enum):
                 return _create_exec_cmd_background_err(
                     error_msg="command not allowed by allowlist",
                     data=ExecuteCmdBackgroundData(command=command, cwd=str(actual_cwd)))
@@ -871,6 +922,7 @@ class ShellOperation(BaseShellOperation):
             )
             track_sid = _track_shell_process(process)
 
+            receipt = SHELL_PROCESS_REGISTRY.background_receipt(process)
             process_handler = OperationUtils.create_handler(process=process)
             try:
                 pid, err = await process_handler.background(grace=grace)
@@ -893,6 +945,7 @@ class ShellOperation(BaseShellOperation):
                     command=command,
                     cwd=str(actual_cwd),
                     pid=pid,
+                    ownership_receipt=receipt,
                 )
             )
             sys_operation_logger.info("End to execute cmd background", event=self._create_sys_operation_event(
@@ -922,7 +975,80 @@ class ShellOperation(BaseShellOperation):
                 return label
         return None
 
-    def _check_allowlist(self, command: str) -> bool:
+    @staticmethod
+    def _has_shell_redirection(text: str, shell_name: str) -> bool:
+        """Return True when *shell_name* would treat ``<``/``>`` as redirection.
+
+        Allowlist mode authorises a single executable by its first token, but
+        the command string is still parsed by a shell. Which characters quote
+        or escape depends on that shell:
+
+        * ``cmd``: only ``"`` quotes; ``^`` escapes outside quotes; ``\\`` is
+          literal and ``'`` is not a quote.
+        * ``bash``/``sh``: ``'`` and ``"`` quote; ``\\`` escapes outside
+          single quotes.
+        * ``powershell``: ``'`` and ``"`` quote; backtick escapes outside
+          single quotes.
+
+        Matching the model to the shell that will actually run the command
+        avoids both bypasses (cmd's ``^"`` keeps a quote literal) and false
+        rejects (bash's ``\\"`` is a literal quote). Chaining and command
+        substitution are handled separately.
+        """
+        if shell_name == "cmd":
+            in_double = False
+            i = 0
+            length = len(text)
+            while i < length:
+                ch = text[i]
+                if in_double:
+                    if ch == '"':
+                        in_double = False
+                    i += 1
+                    continue
+                if ch == "^" and i + 1 < length:
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_double = True
+                elif ch in "<>":
+                    return True
+                i += 1
+            return False
+
+        escape = "`" if shell_name == "powershell" else "\\"
+        in_single = False
+        in_double = False
+        i = 0
+        length = len(text)
+        while i < length:
+            ch = text[i]
+            if in_single:
+                if ch == "'":
+                    in_single = False
+                i += 1
+                continue
+            if in_double:
+                if ch == escape and i + 1 < length:
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_double = False
+                i += 1
+                continue
+            if ch == escape and i + 1 < length:
+                i += 2
+                continue
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch in "<>":
+                return True
+            i += 1
+        return False
+
+    def _check_allowlist(self, command: str, shell_type: ShellType = ShellType.AUTO) -> bool:
         """Check if command is in allowlist."""
         if not hasattr(self._run_config, 'shell_allowlist') or not self._run_config.shell_allowlist:
             return True
@@ -930,6 +1056,16 @@ class ShellOperation(BaseShellOperation):
         text = command.strip()
         if os.name == "nt" and text.startswith("&") and not text.startswith("&&"):
             text = text[1:].lstrip()
+        try:
+            _, _, shell_name = self._resolve_execution_plan(text, shell_type)
+            if self._has_shell_redirection(text, shell_name):
+                return False
+        except Exception:
+            # The execution path will report the resolution error. Before that,
+            # fail closed on every model plausible for the host.
+            models = ("cmd", "powershell", "bash") if os.name == "nt" else ("sh",)
+            if any(self._has_shell_redirection(text, name) for name in models):
+                return False
         try:
             tokens = shlex.split(text, posix=False)
         except ValueError:

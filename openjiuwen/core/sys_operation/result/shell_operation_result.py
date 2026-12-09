@@ -13,6 +13,7 @@ class ExecuteCmdData(BaseModel):
     command: str = Field(..., description="Original shell command executed")
     cwd: str = Field(default=".", description="Current working directory")
     exit_code: Optional[int] = Field(default=None, description="Command exit code")
+    timed_out: bool = Field(default=False, description="The launched command timed out; its effects are unknown")
     stdout: str = Field(default="", description="The command's standard output (stdout) stream")
     stderr: str = Field(default="", description="The command's standard error (stderr) stream")
 
@@ -36,6 +37,7 @@ class ExecuteCmdBackgroundData(BaseModel):
 
     command: str = Field(..., description="Original shell command executed")
     cwd: str = Field(default=".", description="Current working directory")
+    ownership_receipt: str | None = Field(default=None, exclude=True, repr=False)
     pid: Optional[int] = Field(default=None, description="Process ID of the background process")
 
     model_config = ConfigDict(arbitrary_types_allowed=True)

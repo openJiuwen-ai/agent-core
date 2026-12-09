@@ -131,6 +131,11 @@ STRINGS: dict[str, str] = {
         "Set to a teammate name (e.g. 'understander') to fork from that member. "
         "The source member must already be spawned and running in-process"
     ),
+    "spawn_teammate.fork_source_member_only": (
+        "Name of the member whose context to fork from; required when forking. Must be a native "
+        "teammate already spawned in-process, never the leader (the leader runs on a third-party "
+        "harness and holds no context to inherit)"
+    ),
     "spawn_teammate.fork_mode": (
         "Which side of the checkpoint to keep. Options: 'full' (the source's "
         "whole context, default for fork=true), 'before' (messages before the "
@@ -307,6 +312,10 @@ STRINGS: dict[str, str] = {
         "Requires fork=true. Omit or name the leader for live self-context, "
         "or name an idle native teammate for its last completed turn"
     ),
+    "spawn_expert.fork_source_member_only": (
+        "Required with fork=true. Name an idle in-process native teammate to inherit its last "
+        "completed turn; never the leader, which runs on a third-party harness"
+    ),
     "spawn_expert.expert": (
         "Required. A single expert's package name; with group, a member name of that group (not leader)"
     ),
@@ -387,8 +396,9 @@ STRINGS: dict[str, str] = {
     "submit_plan.task_id": "Task ID to plan before execution",
     "submit_plan.plan_id": "Optional member plan ID; the system generates one when omitted. "
                            "The Leader uses this plan_id for review",
-    "submit_plan.plan_path": "Path to the member-authored Markdown plan file; the system copies "
-                             "it to a managed snapshot for Leader review",
+    "submit_plan.plan_path": "Path to the member-authored Markdown plan file. The file must satisfy the "
+    "member's effective local file policy or reside in managed plan storage. If the local policy is "
+    "unavailable, only managed sources are accepted. The system copies it to a managed snapshot for Leader review",
     # ===== approve_tool ========================================================
     # approve_tool._desc lives in descs/en/member/approve_tool.md
     "approve_tool.member_name": (
@@ -513,10 +523,21 @@ STRINGS: dict[str, str] = {
         "'claimable' (pending tasks ready to claim), "
         "'in_review' (tasks assigned to you to verify, currently in_review)"
     ),
+    "view_task.action_unreviewed": (
+        "View mode: 'list' (default, summary of all tasks), "
+        "'get' (single task detail, requires task_id), "
+        "'note' (a task's full completion summary and note, requires task_id), "
+        "'claimable' (pending tasks ready to claim)"
+    ),
     "view_task.task_id": "Task ID — required when action=get or note, ignored otherwise",
     "view_task.status": (
         "Status filter for action=list only: "
         "pending/blocked/planning/in_progress/in_review/completed/cancelled. "
+        "Omit to list all."
+    ),
+    "view_task.status_unreviewed": (
+        "Status filter for action=list only: "
+        "pending/blocked/planning/in_progress/completed/cancelled. "
         "Omit to list all."
     ),
     # ===== update_task =========================================================
@@ -594,6 +615,7 @@ STRINGS: dict[str, str] = {
     "claim_task.upstream_note_hint": (
         "For an upstream task's full completion note, call `view_task(action='note', task_id=...)`."
     ),
+    "claim_task.unblocked_header": "This completion unblocked the following tasks (ready to start or claim):",
     # ===== member_complete_task ===============================================
     # member_complete_task._desc lives in descs/en/task/member_complete_task.md
     "member_complete_task.task_id": (
@@ -621,9 +643,8 @@ STRINGS: dict[str, str] = {
         'Single recipient: member_name for a point-to-point DM (e.g. "backend-dev-1"), '
         "visible only to you and that member; "
         '"user" (teammates only, to reply to the user; leader calls are rejected); '
-        '"*" to broadcast on the team channel, visible to all members — one broadcast '
-        "wakes every member for a full LLM turn, so cost scales linearly with team size; "
-        "reserve it for announcements everyone must see and use it sparingly. "
+        '"*" to record a team broadcast; recipients may receive it, defer it, or discard it. '
+        "Broadcast success does not confirm receipt. "
         "For multicast, leave this field unset and use targets"
     ),
     "send_message.targets": (
@@ -634,6 +655,11 @@ STRINGS: dict[str, str] = {
     ),
     "send_message.content": "Message content with clear action guidance or information",
     "send_message.summary": "5-10 word summary for message preview and logging",
+    "send_message.broadcast_receipt_pending": (
+        "Broadcast recorded. Each recipient decides when to receive it or whether to discard it. "
+        "This result confirms no recipient's receipt. Without explicit acknowledgment, report receipt as "
+        "unconfirmed. Task completion does not confirm receipt."
+    ),
     "send_message.error_group_to_user": (
         "Use group_send_message to reply in a group chat; send_message(to='user') is not a public group reply."
     ),
@@ -667,8 +693,8 @@ STRINGS: dict[str, str] = {
         'Single recipient: "leader" (a role name — the system delivers it to the real '
         "Leader), another member's member_name (a point-to-point DM for coordination), "
         '"user" (only to reply when an incoming message came from the user), or "*" to '
-        "broadcast to every member — one broadcast wakes every member for a full LLM "
-        "turn, so use it sparingly. For multicast, leave this field unset and use targets"
+        "record a team broadcast; recipients may defer or discard it. Broadcast success does not confirm receipt. "
+        "For multicast, leave this field unset and use targets"
     ),
     "send_message_scheduled_peers.targets": (
         'Multicast recipient array (e.g. ["leader","m2"]): the same content is sent as '

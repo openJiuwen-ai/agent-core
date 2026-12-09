@@ -42,6 +42,7 @@ from openjiuwen.harness.subagent_lifecycle import (
     cleanup_subagent_task_resources,
     prepare_subagent_task_resources,
 )
+from openjiuwen.harness.subagent_type import resolve_subagent_type_name
 from openjiuwen.harness.tools.base_tool import ToolOutput
 
 try:
@@ -237,6 +238,15 @@ class TaskTool(Tool):
             None
             if allowed_subagent_types is None
             else frozenset(str(name).strip() for name in allowed_subagent_types if str(name).strip())
+        )
+
+    def get_call_timeout(self, inputs: dict, *, default_timeout: float) -> float:
+        """Use the selected subagent type's whole-task deadline."""
+        from openjiuwen.core.foundation.tool.timeout import resolve_subagent_timeout
+
+        return resolve_subagent_timeout(
+            self.parent_agent, str(inputs.get("subagent_type", "")).strip(),
+            "task_timeout_s", default_timeout,
         )
 
     @staticmethod
@@ -523,7 +533,11 @@ class TaskTool(Tool):
                 StatusCode.TOOL_TASK_TOOL_INVOKED,
                 reason="Both 'subagent_type' and 'task' are required",
             )
-        normalized_type = str(subagent_type).strip()
+        normalized_type = resolve_subagent_type_name(
+            self.parent_agent,
+            subagent_type,
+            self._allowed_subagent_types,
+        )
         if self._allowed_subagent_types is not None and normalized_type not in self._allowed_subagent_types:
             raise build_error(
                 StatusCode.TOOL_TASK_TOOL_INVOKED,
@@ -935,14 +949,17 @@ class TaskTool(Tool):
     def _cua_delegation_budget_s(self) -> float:
         """Seconds a cua delegation may run before it is returned as resumable.
 
-        Derived from the tool card's ``resilience.timeout_s`` (the ceiling the
+        Derived from the tool card's ``call_timeout`` (the ceiling the
         AbilityManager enforces) minus a margin, so this path always wins the
-        race against the hard timeout. Cards without the property (tests,
-        hand-built tools) fall back to the configured default ceiling.
+        race against the hard timeout. Per-type overrides and the None
+        hard-limit fallback follow the same rules as the outer invocation.
         """
-        properties = getattr(self.card, "properties", None)
-        resilience = properties.get("resilience") if isinstance(properties, dict) else None
-        ceiling = resilience.get("timeout_s") if isinstance(resilience, dict) else None
+        from openjiuwen.core.single_agent.ability_manager import AbilityManager
+
+        manager = getattr(self.parent_agent, "ability_manager", None)
+        if not isinstance(manager, AbilityManager):
+            manager = AbilityManager()
+        ceiling = manager.get_tool_call_timeout(self, {"subagent_type": "cua_agent"})
         if not isinstance(ceiling, (int, float)) or isinstance(ceiling, bool) or ceiling <= 0:
             ceiling = resolve_subagent_task_timeout_s()
         return max(float(ceiling) - _CUA_TIMEOUT_MARGIN_S, float(ceiling) * 0.5)
@@ -1366,10 +1383,7 @@ def create_task_tool(
         agent_id=agent_id,
         options=ToolCardBuildOptions(format_args={"available_agents": available_agents}),
     )
-    card.properties = {
-        **(card.properties if isinstance(card.properties, dict) else {}),
-        "resilience": {"timeout_s": resolve_subagent_task_timeout_s()},
-    }
+    card.call_timeout = resolve_subagent_task_timeout_s()
 
     return [
         TaskTool(

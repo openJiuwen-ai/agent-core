@@ -75,7 +75,7 @@ agent_teams/
 ├── spawn/               # 成员启动（process / inprocess）
 ├── monitor/             # 团队运行态监控（TeamMonitor 只读视图 + TeamStreamLogger 流式诊断日志）
 ├── observability/       # 团队 OpenTelemetry 观测。三方 harness 成员不在这里：其模型请求由 provider 以 ModelRequestEvent 交付，`harness_providers/trajectory.py` 记录（F_112）。agent 层 span 不在这里——`TeamObservabilityRail` 只贡献 `agentteam.*` 增量，span 本身由 `harness/observability/` 的 `AgentObservabilityRail` 开关（成对挂载，不继承）；两边共用 `extensions/observability/`（含 demand.py 的 provider 需求协调，进程内只允许一个 TracerProvider） **team 根 span（`team.{name}`）按 session 注册**（`get_or_create_team_span(session_id=)` → `set_root_span(session_id=)`，session 由 runner 传入而非只靠 ContextVar）：进程内 teammate 在自己的 task 里跑，只按 session id 查根，注册不上就整轮不落记录。**interact 路径（用户 `@` 直呼成员）也要开根**——它不属于任何 streaming run，上一条 trace finalize 后就没有根可挂了。
-├── extensions/          # Team 扩展机制契约层（F_100）：两个事件 `team.monitor_event` / `team.build_policy` 的输入输出模型与匹配函数、默认 Policy 构建（含 leader 前缀/披露双视图）、监控事件桥接（TeamMonitorEventBridge）、Ops 侧 resolver 与调用范围绑定。宿主接线（`register_team_event_types` + `TeamRuntimeManager.set_extension_bus`）后插件可改写协作规则；无 bus 一律走本地默认，行为与不接扩展逐字一致。Ops namespace 的 build handler 在 `openjiuwen/extensions/ops_build_handlers/team.py`
+├── extensions/          # Team 扩展机制契约层（F_100 + F_20261125_1727 + F_20261125_1927）：四个事件——`team.monitor_event` / `team.build_policy` / `team.build_reliability` / `team.create_harness`——的输入输出模型与匹配函数、默认构建（policy 前缀/披露双视图、默认检测器工厂）、监控事件桥接（TeamMonitorEventBridge）、Ops 侧 resolver 与调用范围绑定，以及插件供给新 Agent 种类的入口——spec 声明的名字（无已知后端时，唯此来源触发）经 `create_harness` 由 Handler 供给实例，插件卸载后创建明确失败；SDK/adapter/注册 provider 成员不经链、本地构造为唯一路径。宿主接线（`register_team_event_types` + `TeamRuntimeManager.set_extension_bus`）后插件可改写协作规则、贡献可靠性组件、供给新 Agent 种类；无 bus 一律走本地默认，行为与不接扩展逐字一致。Ops namespace 的 build handler 在 `openjiuwen/extensions/ops_build_handlers/team.py`
 ├── reliability/         # 主动可靠性框架（健康信号采集 rail + 检测器 + 分级处置；opt-in）
 ├── team_workspace/      # 团队共享工作空间（跨成员的文件/锁/版本）
 ├── cli/                 # 交互式 TUI / 斜杠命令子模块（prompt_toolkit + rich）
@@ -284,7 +284,7 @@ provider session/Turn 协议合并。
   `TeamContextTracker` 与 startup hook。leader 工具集、系统提示词、轨迹 recorder 都在每次
   `start(team_session)` 以当前 session 重建，工具由 leader 自己的 `TeamBackend` 构造并走进程内通道。
   `enable_swarmflow` 的团队里 Leader 的 `swarmflow` / `async_task*` 由 `ExternalSwarmflowHost` 托管（宿主跨
-  run cycle 复用）。外部 Leader 没有 fork / 团队记忆；`enable_fork` 与它同开时 spec 校验拒绝。见 `S_27`
+  run cycle 复用）。外部 Leader 没有团队记忆；`enable_fork` 可与它同开，但 fork 来源只能是进程内原生队友（Leader 无 `checkpoint`，保留 `list_checkpoints`），见 `F_20261203_2023_external-leader-native-fork`。见 `S_27`
   不变量 16–19 与 `F_20261110_1851_leader-external-harness`。
 - `external/cli_agent/claude/`：只剩团队侧接线——`sdk_mcp.py`（进程内 SDK MCP 团队工具集，作为
   `McpServerConfig(IN_PROCESS)` 挂到 runtime）、`ssh_transport.py`（Claude SDK ssh transport，经

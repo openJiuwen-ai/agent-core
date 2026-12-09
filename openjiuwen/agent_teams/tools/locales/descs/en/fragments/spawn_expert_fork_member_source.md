@@ -1,0 +1,1 @@
+- You run on a third-party harness and hold no local conversation to inherit: with `fork=true`, `fork_source` is required and must name an idle in-process native teammate, never yourself.

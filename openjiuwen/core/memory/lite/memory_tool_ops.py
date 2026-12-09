@@ -8,11 +8,51 @@ import os
 import re
 from typing import Any, Dict, Optional, TYPE_CHECKING
 
+from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import memory_logger as logger
 from openjiuwen.core.memory.lite.memory_tool_context import MemoryToolContext
 
 if TYPE_CHECKING:
+    from openjiuwen.core.sys_operation import SysOperation
     from openjiuwen.harness.workspace.workspace import Workspace
+
+# FS backends share one error code for every read failure and only tell a
+# missing file apart through the message, so match the known phrasings.
+_MISSING_FILE_MARKERS = (
+    "file not found:",
+    "file does not exist:",
+    "no such file or directory",
+    "[winerror 2]",
+)
+
+
+def _is_missing_file_message(message: Any) -> bool:
+    lowered = str(message).lower()
+    return any(marker in lowered for marker in _MISSING_FILE_MARKERS)
+
+
+async def _probe_file_existed(sys_op: "SysOperation", path: str) -> Optional[bool]:
+    """Report whether ``path`` exists before a write.
+
+    Returns ``True`` when the file can be read, ``False`` only when the backend
+    says it is missing, and ``None`` when the read failed for another reason
+    (encoding, lock timeout, sandbox denial), since that says nothing about
+    whether the file is new. Reads a single line so large memory files are not
+    loaded in full.
+    """
+    try:
+        probe = await sys_op.fs().read_file(path, head=1)
+    except FileNotFoundError:
+        return False
+    except Exception as probe_error:
+        logger.warning(f"Memory write existence probe failed for {path}: {probe_error}")
+        return None
+    if probe.code == StatusCode.SUCCESS.code:
+        return True
+    if _is_missing_file_message(probe.message):
+        return False
+    logger.warning(f"Memory write existence probe failed for {path}: {probe.message}")
+    return None
 
 
 def validate_memory_path(path: str, workspace: "Workspace") -> tuple[bool, str]:
@@ -139,6 +179,10 @@ async def write_memory_with_context(
         resolved_path = result
         sys_op = ctx.sys_operation if ctx else None
         if sys_op:
+            # fs().write_file() reports the number of bytes written, not the
+            # file size after the write, so it cannot tell whether the target
+            # already existed. Probe before writing instead.
+            file_existed = await _probe_file_existed(sys_op, resolved_path)
             write_result = await sys_op.fs().write_file(
                 resolved_path,
                 content=content,
@@ -146,7 +190,11 @@ async def write_memory_with_context(
                 prepend_newline=append,
                 append=True,
             )
-            file_existed = write_result.data.size > 0
+            # FS backends report a failed write through the result code, not
+            # an exception, so it must be checked before claiming success.
+            if write_result.code != StatusCode.SUCCESS.code:
+                logger.error(f"Memory write failed for {resolved_path}: {write_result.message}")
+                return {"success": False, "path": resolved_path, "error": write_result.message}
             logger.info(f"{'Appended to' if append else 'Wrote'} file: {resolved_path}")
             return {
                 "success": True,

@@ -93,13 +93,24 @@ class TestSharedClientPooling:
 
         mock_async_client = _mock_async_client()
         build_mock = MagicMock(return_value=mock_async_client)
-        with patch.object(client, "_build_async_openai_client", build_mock):
+        with (
+            patch.object(client, "_build_async_openai_client", build_mock),
+            patch("openjiuwen.core.foundation.llm.model_clients.openai_model_client.llm_logger") as log,
+        ):
             await model.invoke(messages=[UserMessage(content="hi")])
             await model.invoke(messages=[UserMessage(content="hi again")])
 
         # Built once, reused for the second call.
         assert build_mock.call_count == 1
         assert mock_async_client.chat.completions.create.call_count == 2
+        creation_logs = [
+            call for call in log.info.call_args_list
+            if call.args == ("Created shared long-lived AsyncOpenAI client.",)
+        ]
+        assert len(creation_logs) == 1
+        context = creation_logs[0].kwargs["metadata"]
+        assert context["client_id"] == id(mock_async_client)
+        assert context["event_loop_id"] == id(asyncio.get_running_loop())
         # Never closed on the hot path.
         assert mock_async_client.close.call_count == 0
 

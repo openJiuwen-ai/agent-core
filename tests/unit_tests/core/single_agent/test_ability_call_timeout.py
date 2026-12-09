@@ -10,13 +10,17 @@ from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 from typing import Any, Dict
+from unittest.mock import MagicMock
 
 import pytest
 
 from openjiuwen.core.foundation.llm import ToolCall
 from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
 from openjiuwen.core.runner import Runner
+from openjiuwen.core.session.agent import create_agent_session
+from openjiuwen.core.session.tracer import TraceExtAgentHandler, TracerHandlerRegistry, decorate_tool_with_trace
 from openjiuwen.core.single_agent import ability_manager as am_mod
 from openjiuwen.core.single_agent.ability_manager import AbilityManager
 from openjiuwen.core.single_agent.ability_manager import AbilityExecutionError
@@ -82,6 +86,102 @@ def _tool_call(name: str, *, args: str = "{}") -> ToolCall:
 
 def _run_async(coro):
     return asyncio.run(coro)
+
+
+@pytest.fixture
+def traced_session():
+    """Use real session tracing; mock only the external trace consumer."""
+    handler = MagicMock(spec=TraceExtAgentHandler)
+    name = "ability-timeout-regression"
+    TracerHandlerRegistry.register_handler(name, handler)
+    try:
+        session = create_agent_session(session_id=name)
+        assert session._inner.tracer().agent_handler_valid()
+        yield session, handler
+    finally:
+        TracerHandlerRegistry.unregister_handler(name)
+
+
+@pytest.mark.parametrize("traced", [False, True])
+@pytest.mark.parametrize(
+    ("inputs", "expected"),
+    [
+        ({"command": "unused", "timeout": 3000}, 3030),
+        ({"command": "unused", "timeout": 5000}, 3630),
+        ({"command": "unused", "timeout": 3000, "run_in_background": True}, 300),
+    ],
+)
+def test_bash_invocation_budget_survives_tracing(monkeypatch, traced_session, traced, inputs, expected):
+    """Tracing must preserve Bash normalization, cleanup grace and background policy."""
+    from openjiuwen.harness.tools.shell.bash._tool import BashTool
+
+    monkeypatch.delenv("BASH_TOOL_MAX_TIMEOUT_SECONDS", raising=False)
+    tool = BashTool(None)
+    session, _ = traced_session
+    wrapped = decorate_tool_with_trace(tool, session) if traced else tool
+    assert (wrapped is not tool) == traced
+    assert AbilityManager._resolve_invocation_timeout(wrapped, inputs, 300) == expected
+
+
+@pytest.mark.parametrize("tool", [object(), SimpleNamespace(get_call_timeout=None)])
+def test_invocation_budget_without_callable_hook_keeps_default(tool):
+    assert AbilityManager._resolve_invocation_timeout(tool, {"timeout": 3000}, 42) == 42
+
+
+@pytest.mark.parametrize("result", [MagicMock(), None, True, False, "60"])
+def test_invocation_budget_with_non_numeric_hook_result_keeps_default(result):
+    hook = MagicMock(return_value=result)
+    tool = SimpleNamespace(get_call_timeout=hook)
+    assert AbilityManager._resolve_invocation_timeout(tool, {}, 42) == 42
+    hook.assert_called_once_with({}, default_timeout=42)
+
+
+def test_invocation_budget_with_dynamic_mock_attribute_keeps_default():
+    assert AbilityManager._resolve_invocation_timeout(MagicMock(), {}, 42) == 42
+
+
+@pytest.mark.parametrize("timeout", [12, 12.5])
+def test_invocation_budget_accepts_numeric_duck_typed_hook(timeout):
+    tool = SimpleNamespace(get_call_timeout=lambda inputs, *, default_timeout: timeout)
+    assert AbilityManager._resolve_invocation_timeout(tool, {}, 42) == timeout
+
+
+@pytest.mark.parametrize("registered", [True, False])
+@pytest.mark.parametrize("custom_budget", [False, True])
+def test_traced_tool_execution_honors_budget(monkeypatch, traced_session, registered, custom_budget):
+    """Exercise real resource lookup and tracing in both AbilityManager dispatch paths."""
+    async def _run():
+        await Runner.start()
+        manager = AbilityManager(owner_id="traced-timeout")
+        tool = _make_fast_tool("traced_deadline", timeout_s=0.01, delay=0.05)
+        session, handler = traced_session
+        if custom_budget:
+            monkeypatch.setattr(tool, "get_call_timeout", lambda inputs, *, default_timeout: 1.0)
+        try:
+            if registered:
+                manager.add_ability(tool.card, tool)
+            else:
+                Runner.resource_mgr.add_tool(tool)
+            wrapped = Runner.resource_mgr.get_tool(tool_id=tool.card.id, session=session)
+            assert wrapped is not tool
+            call = manager._execute_single_tool_call(_tool_call(tool.card.name), session=session)
+            if custom_budget:
+                result, _ = await asyncio.wait_for(call, timeout=2)
+                assert result == "traced_deadline:ok"
+                handler.on_plugin_end.assert_awaited_once()
+                handler.on_plugin_error.assert_not_awaited()
+            else:
+                with pytest.raises(AbilityExecutionError, match="timed out"):
+                    await asyncio.wait_for(call, timeout=2)
+            handler.on_plugin_start.assert_awaited_once()
+        finally:
+            if registered:
+                manager.remove_ability(tool.card.name)
+            else:
+                Runner.resource_mgr.remove_tool(tool_id=tool.card.id)
+            await Runner.stop()
+
+    _run_async(_run())
 
 
 # Lazily-imported real tool classes. Construction is deferred so importing this
@@ -338,10 +438,55 @@ def test_timeout_error_carries_tool_message_for_llm() -> None:
             # the timeout error carries a tool_message that
             # execute()'s rewrite path will return to the LLM.
             assert raised.tool_message is not None
-            assert "timed out" in str(raised.tool_message.content)
+            assert raised.tool_message.content == (
+                "Tool 'hang_e2e' execution failed: timed out after 0.5s."
+            )
             assert raised.tool_message.tool_call_id == "tc-hang_e2e"
         finally:
             am.remove_ability("hang_e2e")
             await Runner.stop()
 
     _run_async(_run())
+
+
+def test_build_tool_invoke_kwargs_forwards_budget_to_mcp_tools() -> None:
+    """``_build_tool_invoke_kwargs`` is the single place both execution
+    branches share (issue #1976 review): an MCP tool gets the resolved call
+    timeout as the per-call ``timeout`` kwarg, ordinary tools keep their
+    contract (no extra kwarg), and the callback-context kwarg stays opt-in.
+    """
+    from openjiuwen.core.foundation.tool import McpToolCard
+    from openjiuwen.core.foundation.tool.mcp.base import MCPTool
+
+    class _FakeMcpClient:
+        async def call_tool(self, tool_name, arguments, **kwargs):
+            return "mcp-result"
+
+    mcp_card = McpToolCard(
+        name="solve",
+        description="",
+        input_params={"type": "object", "properties": {}},
+        server_name="sim-server",
+    )
+    mcp_tool = MCPTool(_FakeMcpClient(), mcp_card)
+
+    plain_tool = _make_fast_tool("plain", timeout_s=5.0)
+
+    # MCP tool: budget forwarded alongside the session kwarg.
+    kwargs = AbilityManager._build_tool_invoke_kwargs(mcp_tool, 120.0, None, None)
+    assert kwargs == {"session": None, "timeout": 120.0}
+
+    # Ordinary tool: no timeout kwarg leaks into its invoke signature.
+    kwargs = AbilityManager._build_tool_invoke_kwargs(plain_tool, 120.0, None, None)
+    assert kwargs == {"session": None}
+
+    # Callback context stays opt-in: only tools that accept it get the kwarg.
+    class _ContextConsumer:
+        accepts_tool_callback_context = True
+        card = mcp_card
+
+        async def invoke(self, inputs, **kwargs):  # noqa: ANN202
+            return "ok"
+
+    kwargs = AbilityManager._build_tool_invoke_kwargs(_ContextConsumer(), 60.0, "sess", "ctx")
+    assert kwargs == {"session": "sess", "timeout": 60.0, "_tool_callback_context": "ctx"}

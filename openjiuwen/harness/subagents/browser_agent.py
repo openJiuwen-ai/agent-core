@@ -6,8 +6,11 @@ from __future__ import annotations
 
 import copy
 import dataclasses
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from collections.abc import Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager
+from threading import Lock
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+from uuid import uuid4
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.context_engine import ToolResultWindowProcessorConfig
@@ -243,7 +246,7 @@ DEFAULT_BROWSER_AGENT_SYSTEM_PROMPT: Dict[str, str] = {
 }
 
 DEFAULT_BROWSER_AGENT_DESCRIPTION_EN = (
-    "Dedicated browser subagent that directly controls the browser with Playwright MCP tools."
+    'Control the browser using Playwright; select the capabilities below.'
 )
 DEFAULT_BROWSER_AGENT_DESCRIPTION_CN = "专用浏览器子代理，直接使用 Playwright MCP 工具执行网页任务。"
 DEFAULT_BROWSER_AGENT_DESCRIPTION: Dict[str, str] = {
@@ -417,6 +420,37 @@ def build_browser_agent_config(
     )
 
 
+def _browser_tool_scope(agent: DeepAgent, tools: list[Tool]) -> Callable[[], AbstractContextManager[None]]:
+    """Keep the instance's helper registrations while a task is active or waiting."""
+    from openjiuwen.core.runner import Runner
+
+    users = 0
+    lock = Lock()
+
+    @contextmanager
+    def registered() -> Iterator[None]:
+        nonlocal users
+        try:
+            with lock:
+                users += 1
+                if users == 1:
+                    for tool in tools:
+                        # Respect event registration and abilities explicitly removed by the host.
+                        if (agent.ability_manager.get(tool.card.name) is tool.card
+                                and Runner.resource_mgr.get_tool(tool.card.id) is None):
+                            agent.ability_manager.add_ability(tool.card, tool)
+            yield
+        finally:
+            with lock:
+                users -= 1
+                if users == 0:
+                    for tool in tools:
+                        if Runner.resource_mgr.get_tool(tool.card.id) is tool:
+                            Runner.resource_mgr.remove_tool(tool.card.id)
+
+    return registered
+
+
 def create_browser_agent(
     model: Model,
     *,
@@ -561,6 +595,10 @@ def create_browser_agent(
     final_mcps = list(mcps or [])
     final_rails = list(rails or []) + injected_rails
 
+    # Checkpoint identity stays stable, but tools hold this live runtime instance.
+    # A concurrent browser subagent must never replace its helpers in Runner.
+    if not config_kwargs.get("tool_owner_id"):
+        config_kwargs["tool_owner_id"] = f"{final_card.id}:{uuid4().hex}"
     config_kwargs["parallel_tool_calls"] = False
     agent = create_deep_agent(
         model=browser_model,
@@ -580,12 +618,12 @@ def create_browser_agent(
         prompt_mode=prompt_mode,
         **config_kwargs,
     )
+
+    browser_backend.task_tool_scope = _browser_tool_scope(agent, injected_tools)
     agent.register_task_resource_cleanup(
-        browser_backend.release_task_resources,
-        prepare=browser_backend.acquire_task_resources,
+        browser_backend.cleanup_task_resources,
+        prepare=browser_backend.prepare_task_resources,
     )
-    if decision_policy is not None:
-        agent.register_task_resource_cleanup(decision_policy.release_task_resources)
     return agent
 
 

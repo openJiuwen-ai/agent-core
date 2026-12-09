@@ -176,6 +176,18 @@ config = RLConfig(
 | actor_optimizer_lr | Actor 模型学习率 |
 | actor_clip_ratio_low / actor_clip_ratio_high | PPO clip 上下界 |
 
+### 批次对齐与整步跳过
+
+训练更新前，框架会把 `run_ppo_step` 收到的样本数向下对齐到
+`ppo_mini_batch_size * rollout.n` 的整数倍，默认对齐单位为
+`16 * 8 = 128` 个样本；不足一个对齐单位的尾部样本会被丢弃。
+
+因此，如果某个 round 组装出的训练样本少于对齐单位（默认 128），该 round
+会丢弃全部样本并跳过本次参数更新。跳过时会打印 warning，并记录
+`training/alignment_below_update_unit` 与 `training/skipped_empty_batch`
+指标。可通过增加每轮 prompt 数（`train_batch_size`）或降低 `rollout_n`
+使样本数达到对齐单位。
+
 **AgentRuntimeConfig（运行时配置）**
 
 | 参数 | 说明 |
