@@ -38,6 +38,21 @@ def test_posix_group_is_anchored_until_after_signalling(guardian):
     guardian.stdin.close.assert_called_once()
 
 
+@pytest.mark.parametrize("members", [set(), {4567}])
+def test_denied_final_signal_only_reaps_an_empty_group(guardian, monkeypatch, members):
+    owner = module.PosixProcessOwner()
+    module.os.killpg.side_effect = PermissionError("denied")
+    monkeypatch.setattr(module, "_posix_members", lambda _: members)
+    if members:
+        with pytest.raises(PermissionError):
+            owner.close()
+        guardian.wait.assert_not_called()
+    else:
+        owner.close()
+        guardian.wait.assert_called_once()
+        guardian.stdin.close.assert_called_once()
+
+
 def test_empty_posix_group_requires_stable_observation(guardian, monkeypatch):
     members = Mock(side_effect=[{4567}, {4567, 6789}, {4567}, {4567}])
     monkeypatch.setattr(module, "_posix_members", members)
