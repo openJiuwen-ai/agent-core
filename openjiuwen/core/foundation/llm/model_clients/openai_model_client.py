@@ -364,9 +364,32 @@ def _parse_gateway_stream_line(line: str) -> Optional[AssistantMessageChunk]:
         or delta.get("reasoning_token_text")
     )
     finish_reason = choice.get("finish_reason") or "null"
+
+    # Parse tool_calls. The affinity gateway serves both streaming deltas and
+    # non-streaming single-shot responses through this one parser; tool_calls
+    # live under `delta` in the former and `message` in the latter. Previously
+    # only content/reasoning were surfaced, so any tool_call emitted by an
+    # affinity-routed model was silently dropped — the caller saw no tool call
+    # and no arguments.
+    tool_calls: list[ToolCall] = []
+    for source in (delta, message):
+        for tc in source.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function")
+            fn = fn if isinstance(fn, dict) else {}
+            tool_calls.append(ToolCall(
+                id=tc.get("id") or "",
+                type=tc.get("type") or "function",
+                name=fn.get("name") or "",
+                arguments=fn.get("arguments") or "",
+                index=tc.get("index"),
+            ))
+
     return AssistantMessageChunk(
         content=content or "",
         reasoning_content=reasoning_content,
+        tool_calls=tool_calls if tool_calls else None,
         finish_reason=finish_reason,
     )
 
