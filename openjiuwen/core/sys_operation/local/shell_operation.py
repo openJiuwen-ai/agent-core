@@ -25,6 +25,7 @@ from openjiuwen.core.sys_operation.result import (
     ExecuteCmdBackgroundData, ExecuteCmdBackgroundResult
 )
 from openjiuwen.core.sys_operation.shell_process_registry import (
+    SHELL_PROCESS_REGISTRY,
     adopt_shell_process,
     finish_shell_spawn,
     register_shell_process,
@@ -611,6 +612,7 @@ class ShellOperation(BaseShellOperation):
             if isinstance(invoke_exception, asyncio.TimeoutError):
                 return _create_exec_cmd_err(f"execution timeout after {timeout} seconds",
                                             data=ExecuteCmdData(
+                                                timed_out=True,
                                                 command=command,
                                                 cwd=str(actual_cwd),
                                                 exit_code=invoke_data.exit_code,
@@ -920,6 +922,7 @@ class ShellOperation(BaseShellOperation):
             )
             track_sid = _track_shell_process(process)
 
+            receipt = SHELL_PROCESS_REGISTRY.background_receipt(process)
             process_handler = OperationUtils.create_handler(process=process)
             try:
                 pid, err = await process_handler.background(grace=grace)
@@ -942,6 +945,7 @@ class ShellOperation(BaseShellOperation):
                     command=command,
                     cwd=str(actual_cwd),
                     pid=pid,
+                    ownership_receipt=receipt,
                 )
             )
             sys_operation_logger.info("End to execute cmd background", event=self._create_sys_operation_event(

@@ -15,6 +15,7 @@ import threading
 from contextvars import Token
 from dataclasses import dataclass
 from typing import Any, Union
+from uuid import uuid4
 
 from openjiuwen.core.common.logging import sys_operation_logger
 from openjiuwen.core.sys_operation._process_owner import ProcessOwner
@@ -72,6 +73,9 @@ class ShellProcessRegistry:
         self._processes: dict[str, set[ProcessHandle]] = {}
         self._cancelled_sessions: set[str] = set()
         self._owners: dict[ProcessHandle, ProcessOwner] = {}
+        self._epoch = uuid4().hex
+        self._receipts: dict[str, ProcessHandle] = {}
+        self._receipt_by_process: dict[ProcessHandle, str] = {}
         self._pending: set[PendingShellSpawn] = set()
         self._reaper: threading.Thread | None = None
 
@@ -102,7 +106,40 @@ class ShellProcessRegistry:
                     self._reaper.start()
             self._pending.discard(ticket)
 
+    def background_receipt(self, proc: ProcessHandle) -> str | None:
+        """Issue proof for the exact locally spawned process while its OS owner is retained."""
+        with self._lock:
+            if proc not in self._owners:
+                return None
+            if proc not in self._receipt_by_process:
+                receipt = f"{self._epoch}/{uuid4().hex}"
+                self._receipt_by_process[proc] = receipt
+                self._receipts[receipt] = proc
+            return self._receipt_by_process[proc]
+
+    def receipt_available(self, receipt: str | None) -> bool:
+        return bool(receipt and receipt.partition("/")[0] == self._epoch)
+
+    def stop_background(self, receipt: str | None) -> tuple[bool, str]:
+        if not self.receipt_available(receipt):
+            return False, "the worker no longer holds the original process ownership handle"
+        with self._lock:
+            proc = self._receipts.get(receipt)
+            owner = self._owners.get(proc)
+        if owner is None:
+            return True, "already exited"
+        try:
+            owner.close_verified()
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            return False, f"could not confirm termination: {exc}"
+        with self._lock:
+            self._forget_locked(proc)
+        return True, "stopped"
+
     def _forget_locked(self, proc: ProcessHandle) -> None:
+        receipt = self._receipt_by_process.pop(proc, None)
+        if receipt:
+            self._receipts.pop(receipt, None)
         self._owners.pop(proc, None)
         for sid, processes in list(self._processes.items()):
             processes.discard(proc)
