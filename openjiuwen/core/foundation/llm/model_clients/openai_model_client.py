@@ -40,6 +40,10 @@ from openjiuwen.core.foundation.llm.schema.config import (
 from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, BaseMessage, UsageMetadata, UserMessage
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+from openjiuwen.core.foundation.llm.utils.control_tokens import (
+    contains_model_control_token,
+    strip_model_control_tokens,
+)
 from openjiuwen.core.foundation.llm.utils.endpoint_profiles import (
     apply_message_transforms,
     apply_request_header_transforms,
@@ -323,6 +327,14 @@ def _gateway_nested_error_message(payload: Any) -> Optional[str]:
     return None
 
 
+def _strip_stream_control_tokens(text: Optional[str], field: str) -> Optional[str]:
+    """Drop leaked end-of-turn tokens from one stream delta (see control_tokens)."""
+    if not contains_model_control_token(text):
+        return text
+    llm_logger.warning("[OpenAIModelClient] leaked model control token stripped from stream field=%s", field)
+    return strip_model_control_tokens(text)
+
+
 def _parse_gateway_stream_line(line: str) -> Optional[AssistantMessageChunk]:
     """Parse one SSE or JSON line from an OpenAI-compatible / affinity gateway."""
     raw = (line or "").strip()
@@ -387,8 +399,8 @@ def _parse_gateway_stream_line(line: str) -> Optional[AssistantMessageChunk]:
             ))
 
     return AssistantMessageChunk(
-        content=content or "",
-        reasoning_content=reasoning_content,
+        content=_strip_stream_control_tokens(content, "content") or "",
+        reasoning_content=_strip_stream_control_tokens(reasoning_content, "reasoning_content") or None,
         tool_calls=tool_calls if tool_calls else None,
         finish_reason=finish_reason,
     )
@@ -3041,8 +3053,8 @@ class OpenAIModelClient(BaseModelClient):
         logprobs = self._normalize_logprobs(getattr(choice, 'logprobs', None))
 
         return AssistantMessageChunk(
-            content=content,
-            reasoning_content=reasoning_content,
+            content=_strip_stream_control_tokens(content, "content") or "",
+            reasoning_content=_strip_stream_control_tokens(reasoning_content, "reasoning_content") or None,
             tool_calls=tool_calls if tool_calls else None,
             usage_metadata=usage_metadata,
             finish_reason=choice.finish_reason or "null",

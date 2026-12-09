@@ -469,6 +469,31 @@ class TestUtf8SafeInboundAssistantReply:
         ).encode("utf-8")
 
 
+    def test_parse_stream_chunk_strips_leaked_control_token(self):
+        """openpangu via modelgw leaked ``<|message_end|>`` into reasoning (E-1207-0910-aafe)."""
+        client = _make_client()
+
+        class _Choice:
+            finish_reason = "stop"
+            delta = _Delta(content=None, reasoning_content="证据清单：\n-<|message_end|>", tool_calls=None)
+            logprobs = None
+            token_ids = None
+
+        class _Chunk:
+            choices = [_Choice()]
+            usage = None
+            id = "chatcmpl-test"
+            model = "openpangu-2.1-pro"
+            prompt_token_ids = None
+            system_fingerprint = None
+            service_tier = None
+
+        parsed = client._parse_stream_chunk(_Chunk())
+        assert parsed is not None
+        assert parsed.reasoning_content == "证据清单：\n-"
+        assert parsed.content == ""
+
+
 class TestParseGatewayStreamLine:
     """affinity 网关行解析必须透传 tool_calls（流式 delta / 非流式 message 两种形态）。"""
 

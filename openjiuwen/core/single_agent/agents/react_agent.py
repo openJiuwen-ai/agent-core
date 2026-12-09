@@ -60,6 +60,10 @@ from openjiuwen.core.foundation.llm import (
     UserMessage,
 )
 from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ModelRequestConfig
+from openjiuwen.core.foundation.llm.utils.control_tokens import (
+    contains_model_control_token,
+    strip_model_control_tokens,
+)
 from openjiuwen.core.foundation.prompt import PromptTemplate
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.session import with_session
@@ -247,6 +251,17 @@ EMPTY_RESPONSE_MSG = "模型未返回有效内容（空响应），请重试或�
 # own retry (2026-11-18 E-1118-0853-3c4f: the 3rd call's empty turn used the
 # budget and recovered, the 5th call's empty turn then hard-failed).
 EMPTY_RESPONSE_MAX_RETRIES = 1
+# The empty turn itself is never committed to context: replaying a
+# reasoning-only turn (often cut mid-thought by a leaked end-of-turn token)
+# made the retry copy it verbatim and stop at the same spot (2026-12-07
+# E-1207-0910-aafe). The retry sees only this notice, and once the budget is
+# exhausted the notices are rolled back so the failed round leaves nothing
+# behind for later turns to replay.
+EMPTY_RESPONSE_NOTICE = (
+    "[EMPTY_RESPONSE] The previous attempt had no content and no tool_calls "
+    "and was discarded. Reply now with user-visible content or a tool call; "
+    "do not end the turn inside your reasoning."
+)
 # Truncated streams (finish_reason == "length"): first a retry with a larger
 # budget, then persist-continuations across iterations. Real server-side
 # "length" cuts keep the historical unbounded-until-max_iterations behavior,
@@ -298,6 +313,50 @@ def _soft_stop_max_continues(ctx: AgentCallbackContext) -> int:
     except (TypeError, ValueError):
         return SOFT_STOP_MAX_CONTINUES
     return value if value >= 0 else SOFT_STOP_MAX_CONTINUES
+
+
+def _strip_leaked_control_tokens(ai_message: AssistantMessage, session_id: str, iteration: int) -> None:
+    """Remove leaked end-of-turn tokens before the message is judged or stored.
+
+    Stream chunks are already cleaned in the model client; this also covers
+    non-stream responses and tokens split across chunks.
+    """
+    leaked = [
+        field for field in ("content", "reasoning_content")
+        if contains_model_control_token(getattr(ai_message, field, None))
+    ]
+    if not leaked:
+        return
+    for field in leaked:
+        setattr(ai_message, field, strip_model_control_tokens(getattr(ai_message, field)))
+    logger.warning(
+        "[ReActAgent] leaked model control token stripped session_id=%s iteration=%s "
+        "fields=%s finish_reason=%s has_tool_calls=%s content_empty=%s",
+        session_id,
+        iteration,
+        leaked,
+        getattr(ai_message, "finish_reason", "null"),
+        bool(ai_message.tool_calls),
+        not (ai_message.content or "").strip(),
+    )
+
+
+def _rollback_empty_response_notices(context: ModelContext, count: int) -> int:
+    """Pop up to ``count`` trailing EMPTY_RESPONSE notices; return how many were removed."""
+    removed = 0
+    for _ in range(count):
+        try:
+            tail = context.get_messages(1)
+            last = tail[-1] if tail else None
+            if not isinstance(last, UserMessage) or last.content != EMPTY_RESPONSE_NOTICE:
+                break
+            context.pop_messages(1)
+        except Exception as exc:
+            # Rollback is cleanup on the error path; never mask the empty-response error.
+            logger.warning("[ReActAgent] EMPTY_RESPONSE notice rollback stopped: %s", exc)
+            break
+        removed += 1
+    return removed
 
 
 def _soft_stop_abs_start(text: str, window: str, start_pos: int) -> Optional[int]:
@@ -3413,18 +3472,27 @@ class ReActAgent(BaseAgent):
                                     ))
                                     continue
 
-                            await context.add_messages(
-                                AssistantMessage(
-                                    content=ai_message.content,
-                                    metadata=ai_message.metadata,
-                                    tool_calls=ai_message.tool_calls,
-                                    reasoning_content=ai_message.reasoning_content,
-                                    usage_metadata=ai_message.usage_metadata,
-                                    finish_reason=ai_message.finish_reason,
-                                ),
-                                system_messages=ctx.extra.get("_active_system_messages") or [],
-                                tools=ctx.extra.get("_active_tools") or [],
+                            _strip_leaked_control_tokens(ai_message, session.get_session_id(), iteration + 1)
+                            # An ordinary empty no-tool turn is not committed (see
+                            # EMPTY_RESPONSE_NOTICE); soft-stop partials still are.
+                            _discard_empty_turn = (
+                                not ai_message.tool_calls
+                                and not (ai_message.content or "").strip()
+                                and not ctx.extra.get(SOFT_STOP_NEEDS_CONTINUE_KEY)
                             )
+                            if not _discard_empty_turn:
+                                await context.add_messages(
+                                    AssistantMessage(
+                                        content=ai_message.content,
+                                        metadata=ai_message.metadata,
+                                        tool_calls=ai_message.tool_calls,
+                                        reasoning_content=ai_message.reasoning_content,
+                                        usage_metadata=ai_message.usage_metadata,
+                                        finish_reason=ai_message.finish_reason,
+                                    ),
+                                    system_messages=ctx.extra.get("_active_system_messages") or [],
+                                    tools=ctx.extra.get("_active_tools") or [],
+                                )
 
                             if not ai_message.tool_calls:
                                 content = (getattr(ai_message, "content", None) or "").strip()
@@ -3526,16 +3594,6 @@ class ReActAgent(BaseAgent):
                                 # falls into for-else as "Max iterations reached" and
                                 # loses EMPTY_RESPONSE / finish_reason / reasoning_present.
                                 if not content:
-                                    await context.add_messages(
-                                        UserMessage(
-                                            content=(
-                                                "[EMPTY_RESPONSE] The previous turn had "
-                                                "no content and no tool_calls. Reply "
-                                                "with user-visible content or a tool "
-                                                "call."
-                                            ),
-                                        )
-                                    )
                                     has_next_iteration = (
                                         iteration + 1 < self._config.max_iterations
                                     )
@@ -3544,6 +3602,9 @@ class ReActAgent(BaseAgent):
                                         and has_next_iteration
                                     ):
                                         _empty_response_retry_count += 1
+                                        await context.add_messages(
+                                            UserMessage(content=EMPTY_RESPONSE_NOTICE)
+                                        )
                                         logger.info(
                                             "[ReActAgent] empty no-tool turn; "
                                             "same-round retry=%s/%s session_id=%s "
@@ -3555,6 +3616,19 @@ class ReActAgent(BaseAgent):
                                             bool(reasoning),
                                         )
                                         continue
+                                    rolled_back = _rollback_empty_response_notices(
+                                        context, _empty_response_retry_count
+                                    )
+                                    logger.warning(
+                                        "[ReActAgent] empty no-tool turn; retries exhausted "
+                                        "session_id=%s iteration=%s finish_reason=%s "
+                                        "reasoning_present=%s notices_rolled_back=%s",
+                                        session.get_session_id(),
+                                        iteration + 1,
+                                        getattr(ai_message, "finish_reason", "null"),
+                                        bool(reasoning),
+                                        rolled_back,
+                                    )
                                     await self.context_engine.save_contexts(session)
                                     result = {
                                         "output": EMPTY_RESPONSE_MSG,
