@@ -18,6 +18,7 @@ from openjiuwen.core.foundation.llm.model_clients.openai_model_client import (
     _AffinityGatewayHTTPError,
     _finish_reason_normalize_enabled,
     _normalize_missing_finish_reason,
+    _parse_gateway_stream_line,
 )
 from openjiuwen.core.foundation.llm.schema.config import LLMAuthMode
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
@@ -466,6 +467,122 @@ class TestUtf8SafeInboundAssistantReply:
             },
             ensure_ascii=False,
         ).encode("utf-8")
+
+
+class TestParseGatewayStreamLine:
+    """affinity 网关行解析必须透传 tool_calls（流式 delta / 非流式 message 两种形态）。"""
+
+    def test_parses_streaming_delta_tool_calls(self):
+        line = "data: " + json.dumps({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "apply_ops", "arguments": '{"ops": []}'},
+                        }
+                    ]
+                },
+                "finish_reason": None,
+            }],
+        })
+        chunk = _parse_gateway_stream_line(line)
+        assert chunk is not None
+        assert chunk.tool_calls is not None
+        assert len(chunk.tool_calls) == 1
+        tc = chunk.tool_calls[0]
+        assert tc.id == "call_1"
+        assert tc.type == "function"
+        assert tc.name == "apply_ops"
+        assert tc.arguments == '{"ops": []}'
+        assert tc.index == 0
+
+    def test_parses_non_streaming_message_tool_calls(self):
+        payload = json.dumps({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_2",
+                            "type": "function",
+                            "function": {"name": "read_slide", "arguments": '{"slide": 1}'},
+                        }
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }],
+        })
+        chunk = _parse_gateway_stream_line(payload)
+        assert chunk is not None
+        assert chunk.tool_calls is not None
+        assert len(chunk.tool_calls) == 1
+        assert chunk.tool_calls[0].name == "read_slide"
+        assert chunk.tool_calls[0].arguments == '{"slide": 1}'
+
+    def test_without_tool_calls_keeps_content_and_reasoning(self):
+        line = "data: " + json.dumps({
+            "choices": [{
+                "delta": {"content": "hi", "reasoning_content": "think"},
+                "finish_reason": None,
+            }],
+        })
+        chunk = _parse_gateway_stream_line(line)
+        assert chunk is not None
+        assert chunk.content == "hi"
+        assert chunk.reasoning_content == "think"
+        assert chunk.tool_calls is None
+
+    def test_tolerates_missing_function_block(self):
+        line = "data: " + json.dumps({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [
+                        {"index": 0},
+                        {"index": 1, "function": {"name": "f"}},
+                    ]
+                },
+                "finish_reason": None,
+            }],
+        })
+        chunk = _parse_gateway_stream_line(line)
+        assert chunk is not None
+        assert chunk.tool_calls is not None
+        assert len(chunk.tool_calls) == 2
+        assert chunk.tool_calls[0].name == ""
+        assert chunk.tool_calls[0].arguments == ""
+        assert chunk.tool_calls[1].name == "f"
+
+    def test_streamed_arguments_fragments_concatenate(self):
+        frag1 = _parse_gateway_stream_line("data: " + json.dumps({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [
+                        {"index": 0, "id": "c", "function": {"name": "f", "arguments": '{"a":'}},
+                    ]
+                },
+                "finish_reason": None,
+            }],
+        }))
+        frag2 = _parse_gateway_stream_line("data: " + json.dumps({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [
+                        {"index": 0, "function": {"arguments": "1}"}},
+                    ]
+                },
+                "finish_reason": "tool_calls",
+            }],
+        }))
+        assert frag1 is not None and frag2 is not None
+        merged = frag1 + frag2
+        assert merged.tool_calls is not None
+        assert len(merged.tool_calls) == 1
+        assert merged.tool_calls[0].name == "f"
+        assert merged.tool_calls[0].arguments == '{"a":1}'
 
 
 class TestDisabledThinkingCompatibility:
