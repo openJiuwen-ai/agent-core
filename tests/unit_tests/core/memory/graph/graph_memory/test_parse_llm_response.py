@@ -46,6 +46,31 @@ class TestParseIso:
         assert result[0] >= 0
         assert isinstance(result[1], int)
 
+    @staticmethod
+    def test_positive_timezone_offset_value():
+        """Positive offset yields the exact UTC timestamp and +15min-unit offset"""
+        from datetime import datetime, timezone
+
+        expected_ts = int(datetime(2025, 6, 1, 4, 0, 0, tzinfo=timezone.utc).timestamp())
+        assert parse_iso("2025-06-01T12:00:00+08:00") == (expected_ts, 32)
+
+    @staticmethod
+    def test_negative_timezone_offset_is_honored():
+        """Negative offset no longer dropped as a naive local time"""
+        from datetime import datetime, timezone
+
+        expected_ts = int(datetime(2026, 1, 1, 17, 0, 0, tzinfo=timezone.utc).timestamp())
+        assert parse_iso("2026-01-01T12:00:00-05:00") == (expected_ts, -20)
+
+    @staticmethod
+    def test_zulu_suffix_yields_utc_timestamp_and_zero_offset():
+        """Trailing Z is UTC: timestamp must not depend on the host timezone"""
+        from datetime import datetime, timezone
+
+        expected_ts = int(datetime(2025, 6, 1, 12, 0, 0, tzinfo=timezone.utc).timestamp())
+        assert parse_iso("2025-06-01T12:00:00Z") == (expected_ts, 0)
+        assert parse_iso("2025-06-01T12:00:00z") == (expected_ts, 0)
+
 
 class TestDict2relation:
     """Tests for dict2relation"""

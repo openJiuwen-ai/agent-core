@@ -226,13 +226,16 @@ def load_stored_time_from_db(timestamp: int | float, offset: int) -> Optional[da
 def _store_tz_offset(tz_str: str) -> int:
     """Parse timezone string and return integer offset (in unit of 15 minutes)"""
     if tz_str and tz_str.removeprefix("UTC"):
-        offsets = tz_str.removeprefix("UTC+").split(":")
+        # tzname() of a fixed-offset tz is "UTC+HH:MM" or "UTC-HH:MM"; keep the sign.
+        body = tz_str.removeprefix("UTC")
+        sign = -1 if body.startswith("-") else 1
+        offsets = body.lstrip("+-").split(":")
         hr = mi = 0
         if offsets:
             hr = offsets[0]
             if len(offsets) > 1:
                 mi = offsets[1]
-        return int(hr) * 4 + int(mi) // 15
+        return sign * (int(hr) * 4 + int(mi) // 15)
     return 0
 
 

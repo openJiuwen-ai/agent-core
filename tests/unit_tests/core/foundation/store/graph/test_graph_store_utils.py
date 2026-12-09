@@ -302,3 +302,26 @@ class TestTzOffsetRoundtrip:
 
         tz = _load_tz_offset(0)
         assert tz.utcoffset(None).total_seconds() == 0
+
+    @staticmethod
+    def test_negative_fixed_offset_tzname():
+        """tzname() of a fixed negative offset tz ('UTC-05:00') parses instead of raising."""
+        from datetime import timedelta, timezone
+
+        from openjiuwen.core.foundation.store.graph.utils import _store_tz_offset
+
+        # CPython returns 'UTC-05:00' for timezone(timedelta(hours=-5)).tzname()
+        tz_name = timezone(timedelta(hours=-5)).tzname(None)
+        assert tz_name == "UTC-05:00"
+        assert _store_tz_offset(tz_name) == -20
+
+    @staticmethod
+    def test_positive_fixed_offset_tzname():
+        """tzname() of a fixed positive offset tz ('UTC+08:00') still parses."""
+        from datetime import timedelta, timezone
+
+        from openjiuwen.core.foundation.store.graph.utils import _store_tz_offset
+
+        tz_name = timezone(timedelta(hours=8)).tzname(None)
+        assert tz_name == "UTC+08:00"
+        assert _store_tz_offset(tz_name) == 32
