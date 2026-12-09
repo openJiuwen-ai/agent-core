@@ -52,6 +52,9 @@ async def background_call(monkeypatch, tmp_path, request):
         config = LocalWorkConfig()
     operation = SysOperation(SysOperationCard(id=sid, mode=OperationMode.LOCAL, work_config=config))
     tool = PowerShellTool(operation) if use_powershell else BashTool(operation)
+    policy = tool.card.background
+    assert ToolRuntime._foreground_wait(tool, policy, {}) == 10
+    assert ToolRuntime._foreground_wait(tool, policy.model_copy(update={"allow_auto_background": False}), {}) is None
     manager.add_ability(tool.card, tool)
     agent = SimpleNamespace(agent_callback_manager=AgentCallbackManager(sid))
 
