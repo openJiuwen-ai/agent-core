@@ -25,6 +25,7 @@ from openjiuwen.core.sys_operation.result import (
     ExecuteCmdBackgroundData, ExecuteCmdBackgroundResult
 )
 from openjiuwen.core.sys_operation.shell_process_registry import (
+    SHELL_PROCESS_REGISTRY,
     adopt_shell_process,
     finish_shell_spawn,
     register_shell_process,
@@ -33,7 +34,12 @@ from openjiuwen.core.sys_operation.shell_process_registry import (
     terminate_shell_process,
     unregister_shell_process,
 )
-from openjiuwen.core.sys_operation._process_owner import create_process_owner, wrap_posix_command
+from openjiuwen.core.sys_operation._process_owner import (
+    await_posix_process_group,
+    create_process_owner,
+    loop_supports_process_group_kwarg,
+    wrap_posix_command,
+)
 
 
 _POWERSHELL_TOKENS = (
@@ -261,6 +267,33 @@ def _normalize_windows_paths_for_bash(command: str) -> str:
     return _UNQUOTED_WINDOWS_PATH_PATTERN.sub(replace_path, normalized)
 
 
+async def _reap_despite_cancellation(process: asyncio.subprocess.Process) -> None:
+    """Wait for *process* to exit without letting cancellation abandon the reap.
+
+    A cancelled task raises CancelledError at every await until the cancellation
+    is handled, so a plain ``await process.wait()`` in a cleanup path can be cut
+    short by a second cancel. Shield the wait and keep retrying until it finishes
+    or the 5s reap budget elapses; the caller re-raises the original error afterwards.
+    """
+    reap = asyncio.ensure_future(process.wait())
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5.0
+    while not reap.done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        try:
+            await asyncio.wait_for(asyncio.shield(reap), timeout=remaining)
+        except asyncio.CancelledError:
+            continue
+        except Exception:  # noqa: BLE001 - cleanup must not mask the original spawn error
+            break
+    if not reap.done():
+        reap.cancel()
+    elif not reap.cancelled():
+        reap.exception()  # Retrieve a failed wait so it is not reported as unhandled.
+
+
 @operation(name="shell", mode=OperationMode.LOCAL, description="local shell operation")
 class ShellOperation(BaseShellOperation):
     """Shell operation"""
@@ -408,11 +441,21 @@ class ShellOperation(BaseShellOperation):
             subprocess_kw = owner.spawn_options() if owner is not None else {}
             if use_shell:
                 args = self._wrap_command_with_buffering(args) if (stream and not background) else args
+            pending_process_group = None
             if owner is not None and os.name != "nt":
                 # Joining a guardian in another session would fail with EPERM.
                 # Detach only the command's tty, then exec in the anchored group.
-                args = wrap_posix_command(["/bin/sh", "-c", args] if use_shell else args)
+                process_group = subprocess_kw.get("process_group")
+                args = wrap_posix_command(
+                    ["/bin/sh", "-c", args] if use_shell else args,
+                    process_group=process_group,
+                )
                 use_shell = False
+                # uvloop rejects process_group; the POSIX helper joins the group.
+                # Keep membership confirmation pending until after spawn returns.
+                if process_group is not None and not loop_supports_process_group_kwarg():
+                    subprocess_kw = {key: value for key, value in subprocess_kw.items() if key != "process_group"}
+                    pending_process_group = process_group
             if use_shell:
                 creation = asyncio.create_task(asyncio.create_subprocess_shell(
                     args, cwd=str(cwd), env=env, stdin=stdin, stdout=stdout, stderr=stderr, **subprocess_kw,
@@ -424,6 +467,10 @@ class ShellOperation(BaseShellOperation):
             # Cancellation must not lose a newly created process before it can
             # be assigned to its owner (especially a suspended Windows process).
             process = await asyncio.shield(creation)
+            if pending_process_group is not None:
+                # Close the uvloop-only race: do not treat the spawn as owned
+                # until group membership is established or confirmed.
+                await await_posix_process_group(process.pid, pending_process_group)
             if owner is not None:
                 owner.attach(process.pid)
             adopt_shell_process(ticket, process, owner)
@@ -447,7 +494,10 @@ class ShellOperation(BaseShellOperation):
                 # Job alone cannot stop it after an assignment failure.
                 if process is not None:
                     terminate_shell_process(process)
-                    await asyncio.wait_for(process.wait(), timeout=5)
+                    # Reap even under repeated cancellation, so a child spawned
+                    # before ownership (e.g. during the uvloop group handoff)
+                    # is fully cleaned up before the error propagates.
+                    await _reap_despite_cancellation(process)
             raise
         finally:
             finish_shell_spawn(ticket)
@@ -562,6 +612,7 @@ class ShellOperation(BaseShellOperation):
             if isinstance(invoke_exception, asyncio.TimeoutError):
                 return _create_exec_cmd_err(f"execution timeout after {timeout} seconds",
                                             data=ExecuteCmdData(
+                                                timed_out=True,
                                                 command=command,
                                                 cwd=str(actual_cwd),
                                                 exit_code=invoke_data.exit_code,
@@ -871,6 +922,7 @@ class ShellOperation(BaseShellOperation):
             )
             track_sid = _track_shell_process(process)
 
+            receipt = SHELL_PROCESS_REGISTRY.background_receipt(process)
             process_handler = OperationUtils.create_handler(process=process)
             try:
                 pid, err = await process_handler.background(grace=grace)
@@ -893,6 +945,7 @@ class ShellOperation(BaseShellOperation):
                     command=command,
                     cwd=str(actual_cwd),
                     pid=pid,
+                    ownership_receipt=receipt,
                 )
             )
             sys_operation_logger.info("End to execute cmd background", event=self._create_sys_operation_event(

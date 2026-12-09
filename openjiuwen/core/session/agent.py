@@ -312,27 +312,47 @@ class Session:
         """Persist an interrupt checkpoint without closing the stream."""
         await self._inner.checkpointer().interrupt_agent_execute(self._inner)
 
+    def _step_checkpointer(self) -> Checkpointer:
+        """Return the checkpointer that owns the agent-step API.
+
+        A host may wrap the real checkpointer (for example to add context
+        snapshots) and rely on ``__getattr__`` for passthrough. The base
+        ``Checkpointer`` defines the step methods as no-ops, so such a wrapper
+        silently drops them instead of reaching the delegate. Follow the
+        ``delegate`` chain down to its end (delegates need not subclass
+        ``Checkpointer``; duck-typed implementations are followed too) with a
+        cycle guard.
+        """
+        checkpointer = self._inner.checkpointer()
+        seen = {id(checkpointer)}
+        while True:
+            delegate = getattr(checkpointer, "delegate", None)
+            if delegate is None or delegate is checkpointer or id(delegate) in seen:
+                return checkpointer
+            checkpointer = delegate
+            seen.add(id(checkpointer))
+
     async def save_agent_step(self, iteration: int, query: str = "", final: bool = False) -> None:
         """Append the current ReAct iteration as a durable increment."""
-        await self._inner.checkpointer().save_agent_step(
+        await self._step_checkpointer().save_agent_step(
             self._inner, iteration, query=query, final=final
         )
 
     def begin_agent_steps(self) -> "StepResume | None":
         """Take the pending step resume point, if this run resumes one."""
-        return self._inner.checkpointer().begin_agent_steps(self._inner)
+        return self._step_checkpointer().begin_agent_steps(self._inner)
 
     def peek_agent_step_resume(self) -> "StepResume | None":
         """Read the pending step resume point without consuming it."""
-        return self._inner.checkpointer().peek_agent_step_resume(self._inner)
+        return self._step_checkpointer().peek_agent_step_resume(self._inner)
 
     async def end_agent_steps(self, interrupted: bool) -> None:
         """Close this run's step records, marking how it stopped."""
-        await self._inner.checkpointer().end_agent_steps(self._inner, interrupted)
+        await self._step_checkpointer().end_agent_steps(self._inner, interrupted)
 
     def settle_agent_steps(self) -> None:
         """Mark a replayed run idle without recording a new step."""
-        self._inner.checkpointer().settle_agent_steps(self._inner)
+        self._step_checkpointer().settle_agent_steps(self._inner)
 
     def create_workflow_session(self) -> WorkflowSession:
         return WorkflowSession(parent=self._inner, session_id=self.get_session_id())

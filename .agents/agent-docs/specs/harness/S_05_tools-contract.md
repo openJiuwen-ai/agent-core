@@ -18,10 +18,21 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-12-07 |
+| 最近一次修订日期 | 2026-12-09 |
 | 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
 
 ## 范围 / 边界
+
+### 单工具调用超时
+
+- `ToolCard.call_timeout` 是有限正数或 `None`，默认 `DEFAULT_TOOL_CALL_TIMEOUT=300` 秒。显式字段优先于兼容保留的 `properties["resilience"]["timeout_s"]`；`None` 仍受 `MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT=3600` 秒兜底约束。该兜底值不截短显式正数配置，例如 `task_timeout_s=7200` 表示 7200 秒。
+- `DeepAgentConfig.tool_call_timeouts` 支持 `tools[ToolCard.name]` 和 `mcp[server_name][原始工具名]`。注册表保留原卡片对象，保证 `ability_manager.get(name) is tool.card`，供 rail 卸载时核对归属；超时覆盖单独保存在各 agent 的执行策略卡片中，不修改共享资源的超时。缺省值和显式 null 在序列化后仍须可区分。
+- 跨模块读取卡片预算使用 `AbilityManager.resolve_call_timeout`；读取包含配置与输入参数的调用预算使用 `manager.get_tool_call_timeout`。浏览器等需要进一步收紧预算时，通过 `manager.get_tool_timeout_card` 操作执行策略卡片，不替换注册表中的卡片。
+- 主 agent 与通过 `create_subagent` 创建或复用的子 agent 继承相同配置。复用实例只更新配置和能力管理器的超时策略，不能因此重建 rails 或清除运行状态；子实例尚未 configure 时跳过其空配置，仍更新能力管理器的策略。
+- 普通工具的输入相关预算不能扩大显式 `call_timeout`。`task_tool` 按目标子 agent 类型选择任务预算；`subagent_wait` 按实际等待参数计时。
+- 渐进式 `tool_call` 外层取目标工具完整外层预算加 10 秒，仍走原授权、回调和工具执行链。MCP 目标的完整预算包含通信清理时间。
+- MCP 通信收到完整调用预算，外层增加 10%（最少 5 秒、最多 60 秒）；120 秒对应外层 132 秒。`None` 兜底不加余量。注册路径和 resource_mgr 回退路径一致。
+- 验证入口：`tests/unit_tests/core/single_agent/test_tool_timeout_configuration.py`、`tests/unit_tests/harness/test_tool_timeout_inheritance.py`。
 
 本规约定义 harness 的工具（tools）子系统契约：工具形态、注册/发现、分组工具、描述与
 i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件），但每类只钉**契约**，
@@ -656,9 +667,10 @@ budget, dates, object and stopping point; optional phase fields are handoff, not
 
 ## TaskTool cua 委派与续跑（F_21，当前契约）
 
-- **委派上限可配**：task_tool 卡片的 `resilience.timeout_s` 取 `resolve_subagent_task_timeout_s()`：
+- **委派上限可配**：task_tool 卡片的 `call_timeout` 取 `resolve_subagent_task_timeout_s()`：
   环境变量 `OPENJIUWEN_SUBAGENT_TASK_TIMEOUT_S` 为正数时用它，否则用 `DEFAULT_SUBAGENT_TASK_TIMEOUT_S`
-  （720 秒）；非法值记 warning 后回退默认。
+  （720 秒）；非法值记 warning 后回退默认。配置 `subagent_timeouts[类型].task_timeout_s` 时，
+  本次委派采用该类型的预算，单位为秒；显式 None 采用 3600 秒兜底，正数不按此兜底值截短。
 - **显式续跑类型**：`browser_agent` 与 `cua_agent` 都非 sticky（`S_16`），只有它们接受
   `resume_task_id`；值必须以 `{parent_session_id}_sub_{subagent_type}_` 开头，否则拒绝。其他类型
   传入 `resume_task_id` 报 `TOOL_TASK_TOOL_INVOKED`。
@@ -892,3 +904,18 @@ See F_27 for replay boundaries and validation results.
 2. 选中正文同时受 256 KiB 与既有 token 上限约束，显式 limit 不豁免字节检查。失败不附加全文；继续提示仅由 render_for_llm 加入模型文本，不写入结构化 data.content，不计入 line_count 或读覆盖区间。依赖正文的 RSI 等消费者继续取得带原始行号的正文。
 3. 图片输入上限 50 MiB、6400 万像素、单边 65535；必须成功解码。按 EXIF 修正方向、等比规范化到长边 1536，仍超过输出预算才使用既有 800/400 档。原始编码更小不能绕过几何限制。
 4. 透明图片压缩保留透明度；重编码前将目标格式不支持的图像模式转换为 RGB/RGBA，兼容 CMYK、浮点等 TIFF。缺少 Pillow、损坏或超限输入返回工具失败，不发送未经检查的原始图；解码失败与编码失败分别报告。数据通过现有 ToolOutput 多模态通道交给支持图片的宿主。
+
+## 工具撤销对工具的要求（S_20）
+
+开启工具撤销（`RevertManager.attach` 或注册 `rails()`）后，撤销会在运行时改动以下工具卡片，卸载时还原：
+
+- `bash`、`powershell`、`code` 的 `input_params` 加 `side_effect`（必填）、`reverse_command`、`external_paths` 三个参数，模型按调用声明效果（S_20 不变量 28）。
+- 可能有改动的工具卡片设为 `parallel_safe=False`，同一步的这些调用逐个执行；只读工具和服务器标了 `readOnlyHint` 的 MCP 工具照常并行。
+
+以下行为不受撤销开关影响，宿主读工具结果时适用：
+
+- bash、PowerShell 的后台启动返回 `BackgroundShellOutput`（`ToolOutput` 子类）。模型看到的仍只有 `{"pid", "status": "started"}`；
+  `ownership_receipt` 不序列化，只在进程内交给撤销，用于之后停止这个进程。
+- 前台命令启动后超时：`ExecuteCmdData.timed_out=True`，bash 结果的 `data` 带 `timed_out: true`。命令可能已经生效。
+- `cron_delete_job` 返回 `{"job_id", "status", "deleted", "message"}`，`status` 为 `deleted`（确认已删）、`pending`（已提交未确认）或
+  `not_deleted`；后端 `delete_job` 可以返回 `bool` 或这样的回执。

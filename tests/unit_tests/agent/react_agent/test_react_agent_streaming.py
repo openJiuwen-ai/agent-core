@@ -14,11 +14,17 @@ from unittest.mock import patch
 import pytest
 
 from openjiuwen.core.common.exception.errors import FrameworkError
+from openjiuwen.core.foundation.llm import ToolCall
 from openjiuwen.core.foundation.llm.schema.message import UsageMetadata
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
 from openjiuwen.core.session.agent import create_agent_session
 from openjiuwen.core.single_agent.agents.react_agent import ReActAgent, ReActAgentConfig
-from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, AgentRail, ModelCallInputs
+from openjiuwen.core.single_agent.rail.base import (
+    MODEL_VISIBLE_OUTPUT_EMITTED_KEY,
+    AgentCallbackContext,
+    AgentRail,
+    ModelCallInputs,
+)
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.core.runner import Runner
 
@@ -304,6 +310,157 @@ class TestReActAgentStreaming(unittest.IsolatedAsyncioTestCase):
             rail.captured_usages[0]["inter_token_latency_ms"],
             usage.inter_token_latency_ms,
         )
+
+    @pytest.mark.asyncio
+    async def test_streaming_writes_tool_call_deltas_to_session(self):
+        """Tool-call deltas reach the session as llm_output frames (FEAT-147).
+
+        Mirrors content streaming: each chunk carrying ``tool_calls`` produces
+        one frame whose payload holds the per-call delta list, and the frame
+        index keeps increasing across reasoning/content/tool-call frames.
+        """
+        agent = _make_agent("agent_stream_tool_call_deltas")
+        frames = []
+
+        class _CaptureSession(_FakeSession):
+            async def write_stream(self, frame):
+                frames.append(frame)
+
+        async def streaming_chunks(*args, **kwargs):
+            yield AssistantMessageChunk(reasoning_content="Let me look.", finish_reason="null")
+            yield AssistantMessageChunk(content="Checking.", finish_reason="null")
+            yield AssistantMessageChunk(
+                tool_calls=[ToolCall(id="call_1", type="function", name="lookup", arguments='{"x": ')],
+                finish_reason="null",
+            )
+            yield AssistantMessageChunk(
+                tool_calls=[ToolCall(id="call_1", type="function", name="", arguments="1}")],
+                finish_reason="null",
+            )
+            yield AssistantMessageChunk(finish_reason="tool_calls")
+
+        ctx = AgentCallbackContext(
+            agent=agent,
+            session=_CaptureSession(),
+            context=_FakeContext(),
+            inputs=ModelCallInputs(messages=[], tools=[]),
+            extra={"_streaming": True},
+        )
+
+        with patch(
+            "openjiuwen.core.foundation.llm.model.Model.stream",
+            side_effect=streaming_chunks,
+        ):
+            result = await agent._railed_model_call(ctx)
+
+        self.assertEqual(
+            [f.type for f in frames],
+            ["llm_reasoning", "llm_output", "llm_output", "llm_output"],
+        )
+        self.assertEqual([f.index for f in frames], [0, 1, 2, 3])
+        self.assertEqual(frames[1].payload, {"content": "Checking.", "result_type": "answer"})
+        self.assertEqual(
+            frames[2].payload,
+            {
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "name": "lookup",
+                     "arguments": '{"x": ', "index": None, "response_item_id": None}
+                ],
+                "result_type": "answer",
+            },
+        )
+        self.assertEqual(
+            frames[3].payload,
+            {
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "name": "",
+                     "arguments": "1}", "index": None, "response_item_id": None}
+                ],
+                "result_type": "answer",
+            },
+        )
+        # The accumulated AssistantMessage still carries the assembled call.
+        self.assertEqual(result.tool_calls[0].name, "lookup")
+        self.assertEqual(result.tool_calls[0].arguments, '{"x": 1}')
+        self.assertEqual(ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY], True)
+
+    @pytest.mark.asyncio
+    async def test_streaming_skips_tool_call_frames_without_name_or_arguments(self):
+        """A tool_calls entry with neither name nor arguments yields no frame."""
+        agent = _make_agent("agent_stream_tool_call_empty")
+        frames = []
+
+        class _CaptureSession(_FakeSession):
+            async def write_stream(self, frame):
+                frames.append(frame)
+
+        async def streaming_chunks(*args, **kwargs):
+            yield AssistantMessageChunk(
+                tool_calls=[ToolCall(id="call_1", type="function", name="", arguments="")],
+                finish_reason="null",
+            )
+            yield AssistantMessageChunk(content="done", finish_reason="stop")
+
+        ctx = AgentCallbackContext(
+            agent=agent,
+            session=_CaptureSession(),
+            context=_FakeContext(),
+            inputs=ModelCallInputs(messages=[], tools=[]),
+            extra={"_streaming": True},
+        )
+
+        with patch(
+            "openjiuwen.core.foundation.llm.model.Model.stream",
+            side_effect=streaming_chunks,
+        ):
+            await agent._railed_model_call(ctx)
+
+        self.assertEqual([f.type for f in frames], ["llm_output"])
+        self.assertEqual(frames[0].index, 0)
+
+    @pytest.mark.asyncio
+    async def test_streaming_tool_calls_only_does_not_mark_visible_output_emitted(self):
+        """Pure tool_calls streams must keep MODEL_VISIBLE_OUTPUT_EMITTED_KEY False for retries."""
+        agent = _make_agent("agent_stream_tool_calls_only")
+        frames = []
+
+        class _CaptureSession(_FakeSession):
+            async def write_stream(self, frame):
+                frames.append(frame)
+
+        async def streaming_chunks(*args, **kwargs):
+            yield AssistantMessageChunk(
+                tool_calls=[
+                    ToolCall(id="call_1", type="function", name="write_file", arguments='{"path": ')
+                ],
+                finish_reason="null",
+            )
+            yield AssistantMessageChunk(
+                tool_calls=[
+                    ToolCall(id="call_1", type="function", name="", arguments='"a.txt"}')
+                ],
+                finish_reason="tool_calls",
+            )
+
+        ctx = AgentCallbackContext(
+            agent=agent,
+            session=_CaptureSession(),
+            context=_FakeContext(),
+            inputs=ModelCallInputs(messages=[], tools=[]),
+            extra={"_streaming": True},
+        )
+
+        with patch(
+            "openjiuwen.core.foundation.llm.model.Model.stream",
+            side_effect=streaming_chunks,
+        ):
+            result = await agent._railed_model_call(ctx)
+
+        self.assertEqual([f.type for f in frames], ["llm_output", "llm_output"])
+        self.assertEqual([f.index for f in frames], [0, 1])
+        self.assertEqual(result.tool_calls[0].name, "write_file")
+        self.assertEqual(result.tool_calls[0].arguments, '{"path": "a.txt"}')
+        self.assertFalse(ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY])
 
     @pytest.mark.asyncio
     async def test_no_session_falls_back_to_invoke(self):

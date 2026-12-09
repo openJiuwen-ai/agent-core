@@ -247,6 +247,11 @@ class TraceBaseHandler:
             return
         await self._stream_writer.write(self._format_data(span))
 
+    def _release_span_payload(self, span) -> None:
+        # The trace event for this span has already been emitted; keeping the
+        # payload alive only pins prompts/tool results for the session's life.
+        self._span_manager.end_span(span.invoke_id)
+
     async def _send_data(self, span, exclude=None):
         if exclude:
             clean_dict = span.model_dump(exclude=exclude)
@@ -362,10 +367,12 @@ class TraceAgentHandler(TraceBaseHandler):
     async def on_chain_end(self, span: TraceAgentSpan, outputs, **kwargs):
         self._update_end_trace_data(span=span, outputs=outputs, **kwargs)
         await self._send_data(span)
+        self._release_span_payload(span)
 
     async def on_chain_error(self, span: TraceAgentSpan, error, **kwargs):
         self._update_error_trace_data(span=span, error=error, **kwargs)
         await self._send_data(span)
+        self._release_span_payload(span)
 
     async def on_llm_start(self, span: TraceAgentSpan, inputs: Any, instance_info: dict, **kwargs):
         self._update_start_trace_data(invoke_type=InvokeType.LLM.value, span=span, inputs=inputs,
@@ -379,10 +386,12 @@ class TraceAgentHandler(TraceBaseHandler):
     async def on_llm_end(self, span: TraceAgentSpan, outputs, **kwargs):
         self._update_end_trace_data(span=span, outputs=outputs, **kwargs)
         await self._send_data(span)
+        self._release_span_payload(span)
 
     async def on_llm_error(self, span: TraceAgentSpan, error, **kwargs):
         self._update_error_trace_data(span=span, error=error, **kwargs)
         await self._send_data(span)
+        self._release_span_payload(span)
 
     async def on_prompt_start(self, span: TraceAgentSpan, inputs: Any, instance_info: dict, **kwargs):
         self._update_start_trace_data(invoke_type=InvokeType.PROMPT.value, span=span, inputs=inputs,
@@ -392,10 +401,12 @@ class TraceAgentHandler(TraceBaseHandler):
     async def on_prompt_end(self, span: TraceAgentSpan, outputs, **kwargs):
         self._update_end_trace_data(span=span, outputs=outputs, **kwargs)
         await self._send_data(span)
+        self._release_span_payload(span)
 
     async def on_prompt_error(self, span: TraceAgentSpan, error, **kwargs):
         self._update_error_trace_data(span=span, error=error, **kwargs)
         await self._send_data(span)
+        self._release_span_payload(span)
 
     async def on_plugin_start(self, span: TraceAgentSpan, inputs: Any, instance_info: dict, **kwargs):
         self._update_start_trace_data(invoke_type=InvokeType.PLUGIN.value, span=span, inputs=inputs,
@@ -405,10 +416,12 @@ class TraceAgentHandler(TraceBaseHandler):
     async def on_plugin_end(self, span: TraceAgentSpan, outputs, **kwargs):
         self._update_end_trace_data(span=span, outputs=outputs, **kwargs)
         await self._send_data(span)
+        self._release_span_payload(span)
 
     async def on_plugin_error(self, span: TraceAgentSpan, error, **kwargs):
         self._update_error_trace_data(span=span, error=error, **kwargs)
         await self._send_data(span)
+        self._release_span_payload(span)
 
     async def on_retriever_start(self, span: TraceAgentSpan, inputs: Any, instance_info: dict, **kwargs):
         self._update_start_trace_data(invoke_type=InvokeType.RETRIEVER.value, span=span, inputs=inputs,
@@ -418,10 +431,12 @@ class TraceAgentHandler(TraceBaseHandler):
     async def on_retriever_end(self, span: TraceAgentSpan, outputs, **kwargs):
         self._update_end_trace_data(span=span, outputs=outputs, **kwargs)
         await self._send_data(span)
+        self._release_span_payload(span)
 
     async def on_retriever_error(self, span: TraceAgentSpan, error, **kwargs):
         self._update_error_trace_data(span=span, error=error, **kwargs)
         await self._send_data(span)
+        self._release_span_payload(span)
 
     async def on_evaluator_start(self, span: TraceAgentSpan, inputs: Any, instance_info: dict, **kwargs):
         self._update_start_trace_data(invoke_type=InvokeType.EVALUATOR.value, span=span, inputs=inputs,
@@ -431,10 +446,12 @@ class TraceAgentHandler(TraceBaseHandler):
     async def on_evaluator_end(self, span: TraceAgentSpan, outputs, **kwargs):
         self._update_end_trace_data(span=span, outputs=outputs, **kwargs)
         await self._send_data(span)
+        self._release_span_payload(span)
 
     async def on_evaluator_error(self, span: TraceAgentSpan, error, **kwargs):
         self._update_error_trace_data(span=span, error=error, **kwargs)
         await self._send_data(span)
+        self._release_span_payload(span)
 
     async def on_workflow_start(self, span: TraceAgentSpan, inputs: Any, instance_info: dict, **kwargs):
         self._update_start_trace_data(invoke_type=InvokeType.WORKFLOW.value, span=span, inputs=inputs,
@@ -444,10 +461,12 @@ class TraceAgentHandler(TraceBaseHandler):
     async def on_workflow_end(self, span: TraceAgentSpan, outputs, **kwargs):
         self._update_end_trace_data(span=span, outputs=outputs, **kwargs)
         await self._send_data(span)
+        self._release_span_payload(span)
 
     async def on_workflow_error(self, span: TraceAgentSpan, error, **kwargs):
         self._update_error_trace_data(span=span, error=error, **kwargs)
         await self._send_data(span)
+        self._release_span_payload(span)
 
 
 class TraceWorkflowHandler(TraceBaseHandler):
@@ -519,6 +538,11 @@ class TraceWorkflowHandler(TraceBaseHandler):
             else:
                 span.error = {"error_code": StatusCode.WORKFLOW_EXECUTION_ERROR.code,
                               "message": StatusCode.WORKFLOW_EXECUTION_ERROR.errmsg.format(reason=str(exception))}
+            # A late error event can arrive after an earlier terminal frame
+            # already released the payload; rebuild the list instead of
+            # appending to None.
+            if not isinstance(span.on_invoke_data, list):
+                span.on_invoke_data = []
             if on_invoke_data:
                 if isinstance(on_invoke_data, dict) and "inner_error" in on_invoke_data:
                     span.inner_error = on_invoke_data["inner_error"]
@@ -553,6 +577,11 @@ class TraceWorkflowHandler(TraceBaseHandler):
             self._span_manager.update_span(span, {"inner_error": None})
         if exception and span.component_type == "LLM":
             self._span_manager.update_span(span, {})
+        if exception is not None and not isinstance(exception, GraphInterrupt):
+            # A component error is terminal: on_call_done never follows, so the
+            # frame above is the last reader of this span's payload. An
+            # interrupt can resume on the same span, so it keeps its payload.
+            self._release_span_payload(span)
 
     async def on_post_stream(self, invoke_id: str, chunk, **kwargs):
         span = self._get_tracer_workflow_span(invoke_id)
@@ -578,6 +607,17 @@ class TraceWorkflowHandler(TraceBaseHandler):
         await self._send_data(span)
         if span.component_type == "End" and span.end_time:
             self._span_manager.update_span(span, {})
+        self._release_span_payload(span)
+
+    async def on_call_cancel(self, invoke_id: str, **kwargs):
+        # The built-in trace schema never emitted a final frame for a cancelled
+        # component (only the OTel handler reacts to this event), so do not
+        # synthesise one here. Just drop the payload: otherwise a cancelled span
+        # pins its inputs/stream buffers until the session ends.
+        span = self._span_manager.get_span(invoke_id)
+        if span is None:
+            return
+        self._release_span_payload(span)
 
     async def on_interact(self, invoke_id: str, inputs: Any, component_metadata: dict, need_send: bool = False,
                           **kwargs):

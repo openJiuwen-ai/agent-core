@@ -446,6 +446,147 @@ def test_pipeline_rejects_fan_out_beyond_cap(tmp_path):
         asyncio.run(run_workflow(script, backend=MockBackend()))
 
 
+def test_pipeline_drains_sibling_chains_when_one_is_cancelled():
+    """One chain's internal cancellation must cancel & drain the sibling chains.
+
+    asyncio.gather does NOT cancel the remaining children when one child raises —
+    a CancelledError raised inside a chain (inner timeout / cancellation) used to
+    escape pipeline() while sibling chains kept running past engine teardown,
+    where the closed backend sessions turn their next send_turn into "unknown
+    session" and leak the in-flight LLM call. Mirrors the drain backstop
+    parallel() already has.
+    """
+    from openjiuwen.agent_teams.workflow.engine import primitives
+
+    cancelled: list[int] = []
+
+    async def stage(prev, item, i):
+        if i == 0:
+            await asyncio.sleep(0.05)
+            raise asyncio.CancelledError
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.append(i)
+            raise
+        return item
+
+    async def main():
+        driver = asyncio.create_task(primitives.pipeline([0, 1, 2], stage))
+        await asyncio.sleep(0.15)  # chain 0 raises its internal CancelledError at ~0.05
+        with pytest.raises(asyncio.CancelledError):
+            await driver
+        # Assert while the loop is still running — asyncio.run's shutdown
+        # cancellation would otherwise stop the pending siblings and mask the
+        # bug the same way the drain backstop does.
+        assert sorted(cancelled) == [1, 2]
+
+    asyncio.run(main())
+
+
+def test_pipeline_drains_sibling_chains_on_workflow_aborted():
+    """WorkflowAborted (BaseException) escaping one chain drains the siblings.
+
+    ``WorkflowAborted`` inherits ``BaseException`` — the chain's ``except
+    Exception`` guard never maps it to None, and asyncio.gather propagates a
+    child's non-cancel exception without cancelling the others: a pause landing
+    in chain 0 used to leave chains 1/2 running past engine teardown, hitting
+    "unknown session" on their next send_turn and leaking in-flight calls.
+    """
+    from openjiuwen.agent_teams.workflow.engine import primitives
+    from openjiuwen.agent_teams.workflow.engine.errors import WorkflowAborted
+
+    cancelled: list[int] = []
+
+    async def stage(prev, item, i):
+        if i == 0:
+            await asyncio.sleep(0.05)
+            raise WorkflowAborted(reason="pause")
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.append(i)
+            raise
+        return item
+
+    async def main():
+        driver = asyncio.create_task(primitives.pipeline([0, 1, 2], stage))
+        await asyncio.sleep(0.15)  # chain 0 aborts at ~0.05
+        with pytest.raises(WorkflowAborted):
+            await driver
+        assert sorted(cancelled) == [1, 2]
+
+    asyncio.run(main())
+
+
+def test_pipeline_drains_sibling_chains_on_budget_exhausted():
+    """BudgetExhausted (BaseException) escaping one chain drains the siblings.
+
+    Same gap as WorkflowAborted: the token ceiling raised in chain 0 must cancel
+    and drain the sibling chains before pipeline() re-raises — the run is over,
+    no sibling may survive teardown with a live LLM call.
+    """
+    from openjiuwen.agent_teams.workflow.engine import primitives
+    from openjiuwen.agent_teams.workflow.engine.errors import BudgetExhausted
+
+    cancelled: list[int] = []
+
+    async def stage(prev, item, i):
+        if i == 0:
+            await asyncio.sleep(0.05)
+            raise BudgetExhausted("workflow ledger exhausted", scope="workflow")
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.append(i)
+            raise
+        return item
+
+    async def main():
+        driver = asyncio.create_task(primitives.pipeline([0, 1, 2], stage))
+        await asyncio.sleep(0.15)  # chain 0 exhausts at ~0.05
+        with pytest.raises(BudgetExhausted):
+            await driver
+        assert sorted(cancelled) == [1, 2]
+
+    asyncio.run(main())
+
+
+def test_parallel_drains_sibling_branches_on_workflow_aborted():
+    """parallel() drains sibling branches when one aborts (same signal set).
+
+    parallel() shares the drain backstop with pipeline(): its branches carry
+    the same ``except Exception`` guard, so a WorkflowAborted raised in branch 0
+    must cancel and drain branches 1/2 before re-raising.
+    """
+    from openjiuwen.agent_teams.workflow.engine import primitives
+    from openjiuwen.agent_teams.workflow.engine.errors import WorkflowAborted
+
+    cancelled: list[int] = []
+
+    async def branch(i):
+        if i == 0:
+            await asyncio.sleep(0.05)
+            raise WorkflowAborted(reason="pause")
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.append(i)
+            raise
+        return i
+
+    async def main():
+        driver = asyncio.create_task(
+            primitives.parallel([lambda i=i: branch(i) for i in range(3)])
+        )
+        await asyncio.sleep(0.15)  # branch 0 aborts at ~0.05
+        with pytest.raises(WorkflowAborted):
+            await driver
+        assert sorted(cancelled) == [1, 2]
+
+    asyncio.run(main())
+
+
 # ── reported model flows into AGENT_COMPLETED / AGENT_FAILED ─────────────────
 _ONE_AGENT_SCRIPT = '''
 from swarmflow import agent

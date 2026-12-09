@@ -29,6 +29,7 @@ from openjiuwen.core.foundation.tool import ToolCard, ToolExposure
 from openjiuwen.core.foundation.tool.base import render_tool_output
 from openjiuwen.core.foundation.tool.schema import ToolOutput
 from openjiuwen.core.foundation.llm.utils.request_sanitizer import EMPTY_TOOL_RESULT_TEXT
+from openjiuwen.core.foundation.tool.timeout import DEFAULT_TOOL_CALL_TIMEOUT, ToolCallTimeouts
 from openjiuwen.core.foundation.tool.client import (
     ClientTool,
     ClientToolContext,
@@ -263,12 +264,10 @@ def resolve_tool_result_text(
 
 # 单次 tool.invoke 的默认调用级超时上限(秒)。作为"工具自身无超时"时的
 # 兜底,防止卡死的 tool.invoke 永久阻塞整轮 task_loop。工具可在
-# ``ToolCard.properties["resilience"]["timeout_s"]`` 声明覆盖;声明 ``None``
-# 表示豁免外层超时(完全交给工具内部超时管控)。
-DEFAULT_TOOL_CALL_TIMEOUT: float = float(os.getenv("DEFAULT_TOOL_CALL_TIMEOUT", 300.0))
+# ``ToolCard.call_timeout`` 声明覆盖；声明 ``None`` 时仍受硬上限约束。
 
-#: 全局绝对硬上限(秒)。即使工具被声明为非幂等或显式豁免(timeout_s=None)，
-#: 也不能超过此上限，防止"合法挂起"。
+#: Fallback ceiling for tools explicitly exempted with call_timeout=None.
+#: Explicit positive budgets may exceed it; it is not a cap on configured values.
 MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT: float = float(
     os.getenv("MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT", "3600.0")
 )
@@ -322,6 +321,76 @@ class AbilityManager:
         # Owner agent id used to qualify stateful tool ids on registration so
         # each agent owns an exclusive resource-manager entry.
         self._owner_id: Optional[str] = owner_id
+        self._tool_call_timeouts = ToolCallTimeouts()
+        self._tool_timeout_cards: Dict[str, ToolCard] = {}
+
+    def set_tool_call_timeouts(self, config: ToolCallTimeouts | dict | None) -> None:
+        """Update timeout cards without replacing registered cards or their owners."""
+        self._tool_call_timeouts = ToolCallTimeouts.model_validate(config or {})
+        self._tool_timeout_cards = {
+            name: self._apply_tool_call_timeout(card) for name, card in self._tools.items()
+        }
+
+    def get_tool_timeout_card(self, card: ToolCard) -> ToolCard:
+        """Return this agent's timeout policy card, separate from registry ownership.
+
+        A configured override uses a private copy; otherwise the declared card
+        is returned. Callers imposing runtime limits must use this card so
+        their limits apply to execution without replacing the registry card.
+        """
+        if self._tools.get(card.name) is card:
+            return self._tool_timeout_cards.get(card.name, card)
+        return self._apply_tool_call_timeout(card)
+
+    @staticmethod
+    def resolve_call_timeout(card: Optional[ToolCard]) -> Optional[float]:
+        """Read a card's explicit or legacy budget; None requests the fallback ceiling."""
+        return AbilityManager._resolve_call_timeout(card)
+
+    def get_tool_call_timeout(self, tool: Any, inputs: Any) -> float:
+        """Resolve the configured, input-aware budget before transport cleanup slack."""
+        card = self._tools.get(tool.card.name, tool.card)
+        card = self.get_tool_timeout_card(card)
+        timeout = self._resolve_call_timeout(card)
+        budget_is_hard_limit = timeout is None
+        return self._resolve_configured_invocation_timeout(
+            tool, card, inputs,
+            MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT if budget_is_hard_limit else timeout,
+            budget_is_hard_limit=budget_is_hard_limit,
+        )
+
+    def _apply_tool_call_timeout(self, card: ToolCard) -> ToolCard:
+        overrides = self._tool_call_timeouts.tools
+        name = card.name
+        if isinstance(card, McpToolCard):
+            overrides = self._tool_call_timeouts.mcp.get(card.server_name, {})
+            name = name.removeprefix(mcp_model_tool_prefix(card.server_name))
+        if name not in overrides:
+            return card
+        return card.model_copy(update={"call_timeout": overrides[name]})
+
+    def _resolve_forwarded_timeout(self, tool, inputs, timeout, *, tag, session):
+        """Let progressive forwarding outlive the target's complete outer budget."""
+        if not getattr(tool, "accepts_tool_callback_context", False) or tool.card.name != "tool_call":
+            return timeout
+        if not isinstance(inputs, dict) or inputs.get("name") == "tool_call":
+            return timeout
+        card = self._tools.get(inputs.get("name"))
+        if card is None:
+            return timeout
+        card = self.get_tool_timeout_card(card)
+        from openjiuwen.core.runner import Runner
+
+        target = Runner.resource_mgr.get_tool(tool_id=card.id, tag=tag, session=session)
+        if target is None:
+            return timeout
+        budget = self._resolve_call_timeout(card)
+        exempt = budget is None
+        budget = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT if exempt else budget
+        budget = self._resolve_configured_invocation_timeout(
+            target, card, inputs.get("args", {}), budget, budget_is_hard_limit=exempt,
+        )
+        return self._resolve_outer_timeout(target, budget, budget_is_hard_limit=exempt) + 10.0
 
     @property
     def registry_revision(self) -> int:
@@ -734,10 +803,11 @@ class AbilityManager:
 
         Override order:
 
-        1. ``ToolCard.properties["resilience"]["timeout_s"]`` declared:
+        1. Explicit ``ToolCard.call_timeout`` (including ``None``).
+        2. Legacy ``ToolCard.properties["resilience"]["timeout_s"]`` declared:
            ``None`` or non-positive → ``None`` (exempt, internal timeout governs);
            a positive number → that many seconds.
-        2. absent / no ``resilience`` block → ``DEFAULT_TOOL_CALL_TIMEOUT``.
+        3. Neither declared → ``DEFAULT_TOOL_CALL_TIMEOUT``.
 
         ``ToolCard.idempotent`` is no longer consulted here. Whether a tool
         is retried on failure is owned by ``ToolCallResilienceRail``; the
@@ -747,6 +817,8 @@ class AbilityManager:
         from this fallback and the invocation inputs.
         """
         properties = getattr(tool_card, "properties", None) if tool_card else None
+        if tool_card is not None and "call_timeout" in tool_card.model_fields_set:
+            return tool_card.call_timeout
         if not isinstance(properties, dict):
             return DEFAULT_TOOL_CALL_TIMEOUT
         resilience = properties.get("resilience")
@@ -781,6 +853,24 @@ class AbilityManager:
         timeout = get_call_timeout(tool_args, default_timeout=default_timeout)
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
             return default_timeout
+        return timeout
+
+    @staticmethod
+    def _resolve_configured_invocation_timeout(
+            tool: Any,
+            card: ToolCard,
+            inputs: Any,
+            default_timeout: float,
+            *,
+            budget_is_hard_limit: bool,
+    ) -> float:
+        timeout = AbilityManager._resolve_invocation_timeout(tool, inputs, default_timeout)
+        if budget_is_hard_limit:
+            return min(timeout, MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT)
+        # These two dispatch tools derive their budget from the selected child
+        # or wait request. Ordinary tools cannot expand an explicit card limit.
+        if "call_timeout" in card.model_fields_set and card.name not in {"task_tool", "subagent_wait"}:
+            return min(timeout, card.call_timeout)
         return timeout
 
     @staticmethod
@@ -876,9 +966,9 @@ class AbilityManager:
     def _timeout_error_message(
             tool_name: str,
             call_timeout: float,
-            timeout: TimeoutError,
+            timeout: Optional[TimeoutError] = None,
     ) -> str:
-        """Build the model-facing text of a timeout reported by the MCP client.
+        """Build model-facing text identifying timeout as the execution failure.
 
         The generic text always comes first and names the declared budget, so
         callers that parse ``timed out after Ns`` and the retry rail's
@@ -886,11 +976,11 @@ class AbilityManager:
         has one, is appended as the precise cause; a bare ``TimeoutError``
         (streamable-http, SSE) adds nothing rather than an empty fragment.
         """
-        message = f"Tool '{tool_name}' timed out after {call_timeout}s"
-        client_message = str(timeout).strip()
-        if not client_message:
-            return message
-        return f"{message} ({client_message})"
+        message = f"Tool '{tool_name}' execution failed: timed out after {call_timeout}s"
+        client_message = str(timeout).strip() if timeout is not None else ""
+        if client_message:
+            message = f"{message} ({client_message})"
+        return f"{message}."
 
     @staticmethod
     def _get_stream_writer_manager(session: Session) -> Any:
@@ -933,6 +1023,7 @@ class AbilityManager:
                         added=False,
                         reason="duplicate_tool",
                     )
+                self._tool_timeout_cards[_ability.name] = self._apply_tool_call_timeout(_ability)
                 self._apply_tool_exposure_policy(_ability)
                 existing = self._tools.get(_ability.name)
                 if existing is not None and existing.id == _ability.id:
@@ -1191,6 +1282,7 @@ class AbilityManager:
             removed = None
             if name in self._tools:
                 removed = self._tools.pop(name, None)
+                self._tool_timeout_cards.pop(name, None)
             if name in self._workflows:
                 removed = self._workflows.pop(name, None)
             if name in self._agents:
@@ -1208,6 +1300,7 @@ class AbilityManager:
                     ]
                     for tool_name in tools_to_remove:
                         self._tools.pop(tool_name, None)
+                        self._tool_timeout_cards.pop(tool_name, None)
                     self._mcp_tool_allowlists.pop(server_id, None)
                 removed = mcp_server
             if removed is not None:
@@ -1219,6 +1312,7 @@ class AbilityManager:
                 removed = None
                 if item in self._tools:
                     removed = self._tools.pop(item, None)
+                    self._tool_timeout_cards.pop(item, None)
                 if item in self._workflows:
                     removed = self._workflows.pop(item, None)
                 if item in self._agents:
@@ -1236,6 +1330,7 @@ class AbilityManager:
                         ]
                         for tool_name in tools_to_remove:
                             self._tools.pop(tool_name, None)
+                            self._tool_timeout_cards.pop(tool_name, None)
                         self._mcp_tool_allowlists.pop(server_id, None)
                     removed = mcp_server
                 result.append(removed)
@@ -1420,7 +1515,9 @@ class AbilityManager:
                         # through the same registration policy as ordinary
                         # tools so progressive agents mark them deferred and
                         # advance the ordinary registry revision through add().
-                        existing_card = ToolCard(
+                        existing_card = McpToolCard(
+                            server_name=mcp_server_name,
+                            server_id=mcp_server_id,
                             id=mcp_tool_id,
                             name=mcp_tool_name,
                             description=mcp_tool.description,
@@ -2077,7 +2174,7 @@ class AbilityManager:
         # Check ability type and execute accordingly
         if tool_name in self._tools:
             # Execute Tool - get instance from Runner.resource_mgr
-            tool_card = self._tools[tool_name]
+            tool_card = self.get_tool_timeout_card(self._tools[tool_name])
             tool_id = tool_card.id or tool_card.name
             from openjiuwen.core.runner import Runner
             tool = Runner.resource_mgr.get_tool(tool_id=tool_id, tag=tag, session=session)
@@ -2087,13 +2184,20 @@ class AbilityManager:
                     f"Tool instance not found in resource_mgr: {tool_id}",
                 )
             call_timeout = self._resolve_call_timeout(tool_card)
-            # Global hard limit: even exempt tools (None) get a ceiling so they
-            # cannot hang the round indefinitely.
+            # Exempt tools (None) still get a fallback ceiling so they cannot
+            # hang the round indefinitely. Explicit positive budgets are kept.
             budget_is_hard_limit = call_timeout is None
             if call_timeout is None:
                 call_timeout = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
             try:
-                call_timeout = self._resolve_invocation_timeout(tool, tool_args, call_timeout)
+                call_timeout = self._resolve_configured_invocation_timeout(
+                    tool, tool_card, tool_args, call_timeout, budget_is_hard_limit=budget_is_hard_limit,
+                )
+                call_timeout = self._resolve_forwarded_timeout(
+                    tool, tool_args, call_timeout, tag=tag, session=session,
+                )
+                if budget_is_hard_limit:
+                    call_timeout = min(call_timeout, MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT)
                 invoke_kwargs = self._build_tool_invoke_kwargs(
                     tool, call_timeout, session, callback_context
                 )
@@ -2102,7 +2206,7 @@ class AbilityManager:
                 ):
                     result = await tool.invoke(tool_args, **invoke_kwargs)
             except TimeoutError as e:
-                error_msg = f"Tool '{tool_name}' timed out after {call_timeout}s"
+                error_msg = self._timeout_error_message(tool_name, call_timeout)
                 logger.warning(error_msg)
                 raise self._build_execution_error(
                     tool_call,
@@ -2236,13 +2340,21 @@ class AbilityManager:
                     f"Ability not found in resource_mgr: {tool_name}",
                 )
             # Use the same card policy and input-aware budget as registered tools.
-            call_timeout = self._resolve_call_timeout(tool.card)
-            # Global hard limit: even exempt tools (None) get a ceiling.
+            tool_card = self.get_tool_timeout_card(tool.card)
+            call_timeout = self._resolve_call_timeout(tool_card)
+            # Exempt tools (None) still get the fallback ceiling.
             budget_is_hard_limit = call_timeout is None
             if call_timeout is None:
                 call_timeout = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
             try:
-                call_timeout = self._resolve_invocation_timeout(tool, tool_args, call_timeout)
+                call_timeout = self._resolve_configured_invocation_timeout(
+                    tool, tool_card, tool_args, call_timeout, budget_is_hard_limit=budget_is_hard_limit,
+                )
+                call_timeout = self._resolve_forwarded_timeout(
+                    tool, tool_args, call_timeout, tag=tag, session=session,
+                )
+                if budget_is_hard_limit:
+                    call_timeout = min(call_timeout, MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT)
                 invoke_kwargs = self._build_tool_invoke_kwargs(
                     tool, call_timeout, session, callback_context
                 )
@@ -2251,7 +2363,7 @@ class AbilityManager:
                 ):
                     result = await tool.invoke(tool_args, **invoke_kwargs)
             except TimeoutError as e:
-                error_msg = f"Tool '{tool_name}' timed out after {call_timeout}s"
+                error_msg = self._timeout_error_message(tool_name, call_timeout)
                 logger.warning(error_msg)
                 raise self._build_execution_error(
                     tool_call,

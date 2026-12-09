@@ -169,6 +169,38 @@ class TestChromaVectorField:
         assert any("invalid_sync_threshold" in str(error) for error in errors)
 
     @staticmethod
+    def test_validation_bool_resize_factor_rejected():
+        """bool must not pass as resize_factor: bool is an int subclass, True == 1"""
+        with pytest.raises(ValidationError) as exc_info:
+            ChromaVectorField(extra_search={"resize_factor": True})
+        errors = exc_info.value.errors()
+        assert any("invalid_resize_factor" in str(error) for error in errors)
+
+    @staticmethod
+    def test_validation_bool_num_threads_rejected():
+        """bool must not pass as num_threads: bool is an int subclass"""
+        with pytest.raises(ValidationError) as exc_info:
+            ChromaVectorField(extra_search={"num_threads": True})
+        errors = exc_info.value.errors()
+        assert any("invalid_num_threads" in str(error) for error in errors)
+
+    @staticmethod
+    def test_validation_bool_batch_size_rejected():
+        """bool must not pass as batch_size: bool is an int subclass"""
+        with pytest.raises(ValidationError) as exc_info:
+            ChromaVectorField(extra_search={"batch_size": True})
+        errors = exc_info.value.errors()
+        assert any("invalid_batch_size" in str(error) for error in errors)
+
+    @staticmethod
+    def test_validation_bool_sync_threshold_rejected():
+        """bool must not pass as sync_threshold: bool is an int subclass"""
+        with pytest.raises(ValidationError) as exc_info:
+            ChromaVectorField(extra_search={"sync_threshold": True})
+        errors = exc_info.value.errors()
+        assert any("invalid_sync_threshold" in str(error) for error in errors)
+
+    @staticmethod
     def test_to_dict_search():
         """Test to_dict method for search stage"""
         field = ChromaVectorField(

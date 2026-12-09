@@ -37,6 +37,10 @@ from openjiuwen.core.foundation.llm import AssistantMessage, BaseMessage, Model,
 from openjiuwen.core.foundation.store.base_embedding import EmbeddingConfig
 from openjiuwen.core.retrieval.embedding.api_embedding import APIEmbedding
 from openjiuwen.harness.personal_context.agent_support import run_personal_context_agent
+from openjiuwen.harness.personal_context._organization import (
+    exhausted_quality, is_quality_error, quality_error, request_balanced_items,
+)
+from openjiuwen.harness.personal_context._model_retry import ModelRetryFactory, gather_model_requests, invoke_model
 from openjiuwen.harness.personal_context._run_token_usage import (
     RunUsage,
     model_usage_phase,
@@ -92,6 +96,7 @@ from openjiuwen.harness.personal_context.source_metadata import (
     upsert_source_metadata,
 )
 from openjiuwen.harness.personal_context.status_codes import StatusCode, build_error
+from openjiuwen.harness.personal_context.visual_assets import text_without_images
 
 _SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PIPELINE_CANCEL_GRACE_SECONDS = 1.0
@@ -320,6 +325,12 @@ def _pipeline_error(message: str = "context pipeline execution failed") -> BaseE
 
 def _publish_error(message: str = "context publication failed") -> BaseError:
     return build_error(StatusCode.CONTEXT_PROACTIVE_PUBLISH_EXECUTION_ERROR, error_msg=message)
+
+
+def _candidate_quality_error(reason: str, message: str, path: str, *, repairable: bool) -> BaseError:
+    if repairable:
+        return quality_error(reason, message, paths=[path])
+    return _publish_error(message)
 
 
 def _safe_segment(value: object, *, name: str) -> str:
@@ -1613,8 +1624,16 @@ def _validate_context_capacities(
     )
     for directory in _validation_directories(context_root, changed_paths):
         if _directory_ordinary_markdown_count(directory) > max_pages:
+            if repairable:
+                raise quality_error("directory_capacity", "candidate Context directory page capacity is exceeded",
+                                    paths=[(directory.relative_to(context_root) / "description.md").as_posix()])
             raise error("candidate Context directory page capacity is exceeded")
         if _directory_direct_subdirectory_count(directory) > max_subdirectories:
+            if repairable:
+                raise quality_error(
+                    "directory_capacity", "candidate Context directory subdirectory capacity is exceeded",
+                    paths=[(directory.relative_to(context_root) / "description.md").as_posix()],
+                )
             raise error("candidate Context directory subdirectory capacity is exceeded")
 
 
@@ -3031,7 +3050,10 @@ def _validate_description_coverage(
     for directory in _validation_directories(context_root, changed_paths):
         description = directory / "description.md"
         if not _path_is_file(description) or _path_is_link_or_reparse(description):
-            raise error("candidate description coverage is incomplete")
+            raise _candidate_quality_error(
+                "directory_description", "candidate description coverage is incomplete",
+                description.relative_to(context_root).as_posix(), repairable=repairable,
+            )
         try:
             direct_entries = [directory / entry.name for entry in _extended_path(directory).iterdir()]
         except OSError as exc:
@@ -3053,14 +3075,20 @@ def _validate_description_coverage(
                 continue
             child_description = child / "description.md"
             if not _path_is_file(child_description) or _path_is_link_or_reparse(child_description):
-                raise error("candidate description coverage is incomplete")
+                raise _candidate_quality_error(
+                    "directory_description", "candidate description coverage is incomplete",
+                    child_description.relative_to(context_root).as_posix(), repairable=repairable,
+                )
             expected.add(child_description.relative_to(context_root).as_posix())
         expected.difference_update(_inherited_navigation_omissions(
             context_root, directory, expected, baseline_root=baseline_root, baseline=baseline,
             changed_paths=changed_paths,
         ))
         if not expected.issubset(_context_markdown_targets(description, context_root=context_root)):
-            raise error("candidate description coverage is incomplete")
+            raise _candidate_quality_error(
+                "directory_navigation", "candidate description coverage is incomplete",
+                description.relative_to(context_root).as_posix(), repairable=repairable,
+            )
 
 
 def _inherited_navigation_omissions(
@@ -6983,6 +7011,7 @@ def _rename_balanced_directories(
     source_root: Path,
     titles: Mapping[Path, str],
     existing_directories: set[str],
+    relocations: dict[str, str] | None = None,
 ) -> None:
     """Preflight a full final-tree mapping, then move only new directory identities."""
     _assert_no_symlinks(context_root)
@@ -7059,6 +7088,7 @@ def _rename_balanced_directories(
         _remove_empty_directories(context_root)
     finally:
         _remove_tree_entry(staged)
+    _record_context_relocations(relocations, mapping)
 
 
 def _strip_known_source_title_extension(value: str) -> str:
@@ -7463,6 +7493,7 @@ def _validate_reference_graph(
     baseline_root: Path | None = None,
     baseline: Mapping[str, tuple[int, str]] | None = None,
     baseline_path_by_candidate: Mapping[str, str] | None = None,
+    integrity_only: bool = False,
 ) -> None:
     """Require every Context Markdown to reach an atomic source."""
 
@@ -7478,7 +7509,7 @@ def _validate_reference_graph(
         if page.suffix.casefold() == ".md" and _path_is_file(page)
     }
     root_description = "description.md"
-    if root_description not in pages:
+    if root_description not in pages and not integrity_only:
         raise error("candidate root description.md is missing")
 
     context_edges: dict[str, set[str]] = {relative: set() for relative in pages}
@@ -7562,7 +7593,7 @@ def _validate_reference_graph(
     for relative in sorted(affected):
         if relative in reference_errors:
             raise reference_errors[relative]
-        if relative in missing_targets:
+        if relative in missing_targets and not integrity_only:
             # An edit can keep an existing broken body link. Compare edges, not
             # just page signatures: a new edge on the same page must still fail.
             previous_relative = (baseline_path_by_candidate or {}).get(relative, relative)
@@ -7578,10 +7609,16 @@ def _validate_reference_graph(
                     context_root / target
                 ):
                     continue
-                raise error("candidate Markdown reference target is missing")
+                raise _candidate_quality_error(
+                    "missing_page_target" if not _is_program_description(target) else "directory_navigation",
+                    "candidate Markdown reference target is missing", relative, repairable=repairable,
+                )
         for source_id in source_edges[relative]:
             if source_id in source_errors:
                 raise source_errors[source_id]
+
+    if integrity_only:
+        return
 
     pages_by_directory: dict[PurePosixPath, set[str]] = {}
     for relative in pages:
@@ -7601,7 +7638,10 @@ def _validate_reference_graph(
         if description.startswith("./"):
             description = description[2:]
         if description not in pages:
-            raise error("candidate Context directory is missing description.md")
+            raise _candidate_quality_error(
+                "directory_description", "candidate Context directory is missing description.md",
+                description, repairable=repairable,
+            )
         direct_pages = {
             matched_relative
             for matched_relative in pages_by_directory.get(directory, set())
@@ -7615,7 +7655,10 @@ def _validate_reference_graph(
         ))
         missing = expected - context_edges[description]
         if missing:
-            raise error("candidate description.md does not link every direct child")
+            raise _candidate_quality_error(
+                "directory_navigation", "candidate description.md does not link every direct child",
+                description, repairable=repairable,
+            )
 
     reachable_from_root: set[str] = set()
     pending = [root_description]
@@ -7817,6 +7860,7 @@ class ContextPipelineService:
         config: PersonalContextConfig,
         input_queue: asyncio.Queue[object],
         model_factory: Callable[..., Model] | None = None,
+        model_retry_factory: ModelRetryFactory | None = None,
         embedding_config: EmbeddingConfig | None = None,
         progress_callback: Callable[[str, str, str, int], None] | None = None,
         profile_callback: Callable[[str, str, str], None] | None = None,
@@ -7827,6 +7871,7 @@ class ContextPipelineService:
         self._config = config
         self._input_queue = input_queue
         self._model_factory = model_factory
+        self._model_retry_factory = model_retry_factory
         self._context_root = self._home / "workspace" / "context"
         self._source_meta_root = self._home / "workspace" / "source-meta"
         self._sandboxes_root = self._home / "workspace" / "sandboxes"
@@ -7903,7 +7948,15 @@ class ContextPipelineService:
         """Start the sole consumer coroutine; repeated calls are idempotent."""
         if self.is_running():
             return
+        async with context_update_lock(self._home):
+            pass  # Recover an interrupted publication before sandbox cleanup.
         await _cancel_safe_to_thread(self._cleanup_stale_run_sandboxes)
+        from openjiuwen.harness.personal_context.visual_io import schedule_stale_visual_cleanup
+
+        try:
+            schedule_stale_visual_cleanup(self._home)
+        except Exception:
+            logger.warning("PersonalContext temporary image cleanup could not start")
         self._accepting = True
         self._consumer_task = asyncio.create_task(self._consume(), name="personal-context-context-pipeline")
 
@@ -7990,6 +8043,22 @@ class ContextPipelineService:
             if current is not None and current.cancelling():
                 raise
 
+    async def prepare_visual_batch(
+        self,
+        batch: FetchBatch,
+        *,
+        config: PersonalContextConfig,
+        service_id: str,
+        run_id: str,
+    ) -> tuple[FetchBatch, dict[str, object]]:
+        """Prepare run-owned visual inputs outside the shared publication queue."""
+        from openjiuwen.harness.personal_context.visual_input import prepare_visual_batch
+
+        return await prepare_visual_batch(
+            batch, config=config, home=self._home, service_id=service_id, run_id=run_id,
+            model_factory=self._model_factory,
+        )
+
     async def _consume(self) -> None:
         while True:
             item = await self._input_queue.get()
@@ -8046,24 +8115,29 @@ class ContextPipelineService:
             raise _pipeline_error("invalid context pipeline queue item")
         safe_service = _safe_segment(service_id, name="service_id")
         safe_run = _safe_segment(run_id, name="run_id")
+        outcome = None
         if tag == "batch":
             if not isinstance(payload, FetchBatch):
                 raise _pipeline_error("batch event payload must be a FetchBatch")
             await self._process_batch_event(safe_service, safe_run, payload)
         elif tag == "finish":
-            if payload is not None:
-                raise _pipeline_error("finish event payload must be None")
+            if payload is not None and not isinstance(payload, dict):
+                raise _pipeline_error("finish event payload must be a publication plan or None")
             # Normal runs remain serialized; maintenance can run while the
             # model arranges its private snapshot.
             async with context_arrange_lock(self._home) as allow_parallel:
-                await self._finish_run_event(safe_service, safe_run, allow_parallel=allow_parallel)
+                outcome = await self._finish_run_event(
+                    safe_service, safe_run, allow_parallel=allow_parallel, publication_plan=payload,
+                )
         elif tag == "retain":
-            if payload is not None:
-                raise _pipeline_error("retain event payload must be None")
+            if payload is not None and not isinstance(payload, dict):
+                raise _pipeline_error("retain event payload must be a publication plan or None")
             if (safe_service, safe_run) not in self._invalidated_run_keys:
                 self._cancelled_run_keys.discard((safe_service, safe_run))
             async with context_arrange_lock(self._home) as allow_parallel:
-                await self._finish_run_event(safe_service, safe_run, retaining=True, allow_parallel=allow_parallel)
+                outcome = await self._finish_run_event(
+                    safe_service, safe_run, retaining=True, allow_parallel=allow_parallel, publication_plan=payload,
+                )
         elif tag == "abort":
             if payload is not None:
                 raise _pipeline_error("abort event payload must be None")
@@ -8075,7 +8149,7 @@ class ContextPipelineService:
         else:
             raise _pipeline_error("unknown context pipeline event tag")
         if not completion.done():
-            completion.set_result(None)
+            completion.set_result(outcome)
 
     async def _process_batch_event(self, service_id: str, run_id: str, batch: FetchBatch) -> None:
         """Process one batch into its run-owned disk inputs without publishing."""
@@ -8271,7 +8345,8 @@ class ContextPipelineService:
         *,
         retaining: bool = False,
         allow_parallel: bool = True,
-    ) -> None:
+        publication_plan: dict[str, object] | None = None,
+    ) -> dict[str, object] | None:
         """Compile and publish all persisted batches from one run exactly once."""
 
         key = (service_id, run_id)
@@ -8281,8 +8356,9 @@ class ContextPipelineService:
         if retaining and state.get("status") == "published":
             # Cancellation may have arrived while the commit worker was
             # settling. Its already-published result must not be overwritten.
+            outcome = state.get("outcome")
             await self._cleanup_run_state(key)
-            return
+            return outcome
         if state.get("status") != "processing":
             await self._cleanup_run_state(key)
             raise _pipeline_error("run has no processed batches to finish")
@@ -8295,10 +8371,16 @@ class ContextPipelineService:
             await self._cleanup_run_state(key)
             raise _pipeline_error("run sandbox state is invalid")
         state["status"] = "finishing"
+        state["publication_plan"] = publication_plan
         snapshot_lock = contextlib.AsyncExitStack()
+        input_ids: set[str] = set()
+        publishing = False
+        outcome: dict[str, object] = {"completed_ids": set(), "errors": {}, "auxiliary_errors": []}
         try:
             self._raise_if_publication_fenced(key)
             processed = await _cancel_safe_to_thread(self._prepare_run_finish_io, sandbox, dict(state))
+            input_ids = {str(document["logical_id"]) for document in _processed_documents(processed)}
+            input_ids.update(_processed_deleted_ids(processed))
             batch = FetchBatch(
                 batch_id="finish-run",
                 items=(),
@@ -8306,6 +8388,11 @@ class ContextPipelineService:
                 materialized_revision=cast(str | None, state.get("materialized_revision")),
             )
             alias_targets, logical_sources, provider = self._validated_finish_state(state)
+            if publication_plan is not None:
+                processed["changed_source_ids"].update(
+                    logical_sources[logical_id] for logical_id in publication_plan.get("force_logical_ids", set())
+                    if logical_id in logical_sources
+                )
             deleted_source_ids = {
                 logical_sources[logical_id]
                 for logical_id in _processed_deleted_ids(processed)
@@ -8346,11 +8433,28 @@ class ContextPipelineService:
                 processed["_retaining"] = True
             actual_profile = filesystem_profile
             processed["actual_profile"] = actual_profile
+            from .context_levels import sandbox_levels
+
+            processed["_sandbox_levels"] = await _cancel_safe_to_thread(
+                sandbox_levels, baseline_root or self._context_root, sandbox / "context",
+                level="rules" if actual_profile == "balanced" else actual_profile,
+                relocations=processed.get("_context_relocations", {}),
+                overrides=processed.get("_balanced_level_paths", {}),
+            )
             documents_value = processed.get("documents", [])
             if isinstance(documents_value, list):
                 for document in documents_value:
                     if isinstance(document, dict):
                         document["actual_profile"] = actual_profile
+            completed_ids = {str(document["logical_id"]) for document in _processed_documents(processed)}
+            completed_ids.update(_processed_deleted_ids(processed))
+            cursor_builder = (publication_plan or {}).get("cursor_builder")
+            if callable(cursor_builder):
+                processed["_publication_cursor"] = cursor_builder(completed_ids)
+            recovery_cursor = (publication_plan or {}).get("recovery_cursor")
+            if callable(recovery_cursor):
+                processed["_publication_retry_cursor"] = recovery_cursor()
+            publishing = True
             await self._publish_processed(
                 service_id=service_id,
                 run_id=run_id,
@@ -8366,17 +8470,42 @@ class ContextPipelineService:
                 update_lock_held=baseline_root is None,
             )
             state["status"] = "published"
+            completed_ids = {str(document["logical_id"]) for document in _processed_documents(processed)}
+            completed_ids.update(_processed_deleted_ids(processed))
+            outcome = {
+                "completed_ids": completed_ids,
+                "errors": {
+                    logical_id: error for logical_id, error in processed.get("_organization_errors", {}).items()
+                    if logical_id not in completed_ids
+                },
+                "auxiliary_errors": processed.get("_organization_auxiliary_errors", []),
+            }
         except (asyncio.CancelledError, Timeout):
             if state.get("status") != "published":
                 await _cancel_safe_to_thread(self._restore_run_checkpoint, sandbox)
                 state["status"] = "processing"
             raise
+        except Exception as error:
+            if publishing:
+                await self._cleanup_run_state(key)
+                if isinstance(error, OSError):
+                    raise _publish_error(
+                        f"Context publication failed ({type(error).__name__}, errno={error.errno})",
+                    ) from error
+                raise
+            if input_ids:
+                errors = processed.get("_organization_errors", {})
+                outcome["errors"] = {logical_id: errors.get(logical_id, error) for logical_id in input_ids}
+            else:
+                await self._cleanup_run_state(key)
+                raise
         except BaseException:
             await self._cleanup_run_state(key)
             raise
         finally:
             await snapshot_lock.aclose()
         await self._cleanup_run_state(key)
+        return outcome
 
     def _create_context_baseline(self, sandbox_id: str) -> Path:
         """Allocate a run baseline outside all Agent-writable sandbox paths."""
@@ -8513,6 +8642,7 @@ class ContextPipelineService:
                 "raw_snapshot_path": raw_path,
                 "source_record_path": record_root_value,
                 "source_links": document.get("source_links", {}),
+                "visual_input": document.get("visual_input") is True,
             }
             _atomic_write(
                 entry_root / "record.json",
@@ -8614,6 +8744,7 @@ class ContextPipelineService:
                         "raw_snapshot": raw_snapshot,
                         "actual_profile": str(record.get("actual_profile", "deterministic")),
                         "source_links": record.get("source_links", {}),
+                        "visual_input": record.get("visual_input") is True,
                     }
                     if not document["logical_id"] or not document["revision_id"] or not document["original_ref"]:
                         raise _pipeline_error("processed record identifiers are invalid")
@@ -8973,7 +9104,8 @@ class ContextPipelineService:
         documents: list[dict[str, object]] = []
         blocks: list[dict[str, object]] = []
         for item in batch.items:
-            markdown, source_links = register_source_links(_normalize_markdown(item.content or ""), item.original_ref)
+            content = item.visual_text if item.visual_text is not None else item.content or ""
+            markdown, source_links = register_source_links(_normalize_markdown(content), item.original_ref)
             document: dict[str, object] = {
                 "logical_id": item.logical_id,
                 "revision_id": item.revision_id,
@@ -8984,6 +9116,7 @@ class ContextPipelineService:
                 "raw_snapshot": item.raw_snapshot,
                 "actual_profile": "deterministic",
                 "source_links": source_links,
+                "visual_input": item.visual_text is not None or bool(item.images),
             }
             documents.append(document)
             for order, block_text in enumerate(_split_blocks(markdown)):
@@ -9162,7 +9295,7 @@ class ContextPipelineService:
             processed["_filesystem_capacity_exempt"] = preserve_existing_paths
             return baseline, changed
 
-        if requested == "rules" or self._config.model_client is None or self._config.model_request is None:
+        if requested == "rules":
             await prepare_rules_candidate(
                 preserve_existing_paths=retaining or requested == "agent",
             )
@@ -9170,6 +9303,8 @@ class ContextPipelineService:
             log_agent_fallback("rules")
             report_progress(88)
             return "rules"
+        if self._config.model_client is None or self._config.model_request is None:
+            raise build_error(StatusCode.CONTEXT_PROACTIVE_CONFIG_INVALID, error_msg="model configuration is missing")
         profiles = [
             candidate
             for candidate in ("agent", "balanced", "rules")
@@ -9188,6 +9323,10 @@ class ContextPipelineService:
             _snapshot_managed_files(sandbox / "materialized-source") if materialized_path is not None else None
         )
         for candidate in profiles:
+            stage_documents = _processed_documents(processed)
+            validate_agent_result = None
+            completed_candidate = None
+            completed_relocations: dict[str, str] = {}
             if candidate == "rules":
                 await prepare_rules_candidate(preserve_existing_paths=requested == "agent")
                 report_progress(30)
@@ -9423,13 +9562,14 @@ class ContextPipelineService:
                         # liveness signal inside 30-85, not an exact loop fraction.
                         report_progress(30 + min(55, turn_count * 55 // expected_turns))
 
-                    output = await run_personal_context_agent(
-                        model_factory=self._model_factory,
-                        model_client=self._config.model_client,
-                        model_request=self._config.model_request,
-                        sandbox_path=sandbox,
-                        messages=[message],
-                        validate_result=lambda text, candidate_path: _validate_filesystem_agent_result(
+                    def check_agent_result(
+                        text: str, candidate_path: Path, *,
+                        context_baseline: Mapping[str, tuple[int, str]] = context_baseline,
+                        inputs_baseline: Mapping[str, tuple[int, str]] | None = inputs_baseline,
+                        baseline_managed_pages: Mapping[str, str] = preexisting_managed_pages_by_source,
+                        baseline_partitions: Mapping[str, str] = baseline_partition_path_by_identity,
+                    ) -> list[str]:
+                        return _validate_filesystem_agent_result(
                             text,
                             candidate_path,
                             processed,
@@ -9442,15 +9582,45 @@ class ContextPipelineService:
                             source_root=self._source_meta_root,
                             alias_targets=alias_targets,
                             deleted_source_ids=effective_deleted_source_ids,
-                            baseline_managed_pages_by_source=preexisting_managed_pages_by_source,
+                            baseline_managed_pages_by_source=baseline_managed_pages,
                             max_pages_per_directory=self._config.max_pages_per_directory,
                             max_subdirectories_per_directory=self._config.max_subdirectories_per_directory,
-                            baseline_partition_path_by_identity=baseline_partition_path_by_identity,
-                        ),
+                            baseline_partition_path_by_identity=baseline_partitions,
+                        )
+
+                    def validate_agent_result(
+                        text: str, candidate_path: Path, *,
+                        check_result: Callable[[str, Path], list[str]] = check_agent_result,
+                    ) -> list[str]:
+                        nonlocal completed_candidate, completed_relocations
+                        errors = check_result(text, candidate_path)
+                        if errors:
+                            # Only complete model turns reach this callback. Keep
+                            # their candidate outside the Agent-writable tree so
+                            # an interrupted repair cannot publish its half edits.
+                            if completed_candidate is None:
+                                completed_candidate = Path(tempfile.mkdtemp(
+                                    prefix="pcs-complete-candidate-", dir=sandbox.parent,
+                                ))
+                            else:
+                                _remove_tree_entry(completed_candidate)
+                            _copy_tree(candidate_path / "context", completed_candidate)
+                            completed_relocations = dict(relocations)
+                        return errors
+
+                    output = await run_personal_context_agent(
+                        model_factory=self._model_factory,
+                        model_retry_factory=self._model_retry_factory,
+                        model_client=self._config.model_client,
+                        model_request=self._config.model_request,
+                        sandbox_path=sandbox,
+                        messages=[message],
+                        validate_result=validate_agent_result,
                         max_pages_per_directory=self._config.max_pages_per_directory,
                         max_subdirectories_per_directory=self._config.max_subdirectories_per_directory,
                         recluster_plan=recluster_plan,
                         recluster_apply=recluster_apply,
+                        relocations=relocations,
                         progress_hook=report_agent_turn,
                     )
                     del output
@@ -9475,7 +9645,8 @@ class ContextPipelineService:
                     if preexisting_managed_pages_by_source:
                         current_pages = _managed_pages_by_source(sandbox / "context")
                         expected_source_ids = (
-                            set(preexisting_managed_pages_by_source) | set(effective_source_ids.values())
+                            set(preexisting_managed_pages_by_source)
+                            | {effective_source_ids[str(doc["logical_id"])] for doc in _processed_documents(processed)}
                         ) - effective_deleted_source_ids
                         if set(current_pages) != expected_source_ids:
                             raise _pipeline_error("balanced managed source identities changed")
@@ -9516,7 +9687,7 @@ class ContextPipelineService:
                         baseline=context_baseline,
                     )
                 ):
-                    raise _pipeline_error("agent did not add or update any Context knowledge page")
+                    raise quality_error("no_body_change", "agent did not add or update any Context knowledge page")
                 if alias_targets is not None:
                     _validate_reference_graph(
                         sandbox / "context",
@@ -9543,7 +9714,7 @@ class ContextPipelineService:
                 processed["_agent_changed_context_paths"] = changed_paths
                 processed["_agent_candidate_prepared"] = True
                 processed["_filesystem_candidate_prepared"] = True
-                final_candidate = "balanced" if candidate == "balanced" and balanced_accepted_count > 0 else candidate
+                final_candidate = candidate
                 if candidate == "balanced" and balanced_accepted_count == 0:
                     final_candidate = "rules"
                 processed["_filesystem_candidate_profile"] = final_candidate
@@ -9554,8 +9725,61 @@ class ContextPipelineService:
             except (OSError, UnicodeError) as error:
                 raise _publish_error("filesystem candidate could not be prepared") from error
             except Exception as error:
+                if candidate == "agent" and (getattr(error, "details", None) or {}).get("repair_exhausted") is True:
+                    validation_error = processed.get("_agent_validation_error")
+                    if isinstance(validation_error, BaseException) and is_quality_error(validation_error):
+                        error = exhausted_quality(validation_error)
+                failures = processed.setdefault("_organization_errors", {})
+                if candidate == "agent" and validate_agent_result is not None:
+                    if completed_candidate is None:
+                        raise error
+                    if (
+                        not is_quality_error(error)
+                        and (getattr(error, "details", None) or {}).get("fallback_allowed") is not False
+                    ):
+                        raise error
+                    _validate_agent_sandbox_layout(
+                        sandbox, materialized_baseline=materialized_baseline, inputs_baseline=inputs_baseline,
+                    )
+                    _remove_tree_entry(sandbox / "context")
+                    _copy_tree(completed_candidate, sandbox / "context")
+                    relocations.clear()
+                    relocations.update(completed_relocations)
+                    partial = _select_agent_partial(
+                        processed, sandbox=sandbox, baseline_root=baseline_root,
+                        context_baseline=context_baseline, source_root=self._source_meta_root,
+                        final_context_root=self._context_root, source_ids=effective_source_ids,
+                        alias_targets=alias_targets, validate=check_agent_result, failure=error,
+                    )
+                    if partial:
+                        processed["_filesystem_candidate_prepared"] = True
+                        processed["_filesystem_candidate_profile"] = "agent"
+                        processed["_agent_changed_context_paths"] = _changed_context_paths(
+                            sandbox / "context", context_baseline,
+                        )
+                        return "agent"
+                    retry_documents = [
+                        document for document in stage_documents
+                        if _profile_fallback_allowed(failures.get(str(document["logical_id"]), error))
+                    ]
+                    if retry_documents:
+                        processed["documents"] = retry_documents
+                        continue
+                    raise error
+                if candidate == "balanced" and processed.get("_balanced_no_new_success"):
+                    if isinstance(failures, dict) and failures:
+                        retry_documents = []
+                        for document in stage_documents:
+                            logical_id = str(document["logical_id"])
+                            if logical_id not in failures or _profile_fallback_allowed(failures[logical_id]):
+                                retry_documents.append(document)
+                        if retry_documents:
+                            processed["documents"] = retry_documents
+                            continue
                 if not _profile_fallback_allowed(error):
-                    raise
+                    raise error
+                for document in stage_documents:
+                    failures[str(document["logical_id"])] = error
                 logger.warning(
                     "PersonalContext filesystem profile candidate=%s failed; falling back (%s: %.400s)",
                     candidate,
@@ -9563,6 +9787,9 @@ class ContextPipelineService:
                     str(error),
                 )
                 continue
+            finally:
+                if completed_candidate is not None:
+                    _remove_tree_entry(completed_candidate)
         report_progress(88)
         return "rules"
 
@@ -9653,35 +9880,60 @@ class ContextPipelineService:
 
             async def invoke_page_group(
                 request: tuple[int, list[dict[str, object]], UserMessage],
-            ) -> tuple[int, list[dict[str, object]], dict[int, dict[str, object]]]:
+            ) -> tuple[dict[int, dict[str, object]], dict[int, BaseException]]:
                 nonlocal completed_page_groups
                 start, items, message = request
-                try:
+
+                async def invoke(request_message: UserMessage) -> str:
                     async with semaphore:
                         with model_usage_phase("semantic_enrichment"):
-                            result = await model.invoke(cast(list[BaseMessage], [message]))
-                    accepted = _parse_balanced_page_semantics(
-                        _model_result_text(result),
-                        allowed_indices=set(range(start, start + len(items))),
-                    )
-                except Exception:
-                    accepted = {}
+                            result = await invoke_model(
+                                model, cast(list[BaseMessage], [request_message]), self._model_retry_factory,
+                            )
+                    return _model_result_text(result)
+
+                def parse(text: str, pending: set[int]) -> dict[int, dict[str, object]]:
+                    accepted = _parse_balanced_page_semantics(text, allowed_indices=pending)
+                    filtered: dict[int, dict[str, object]] = {}
+                    for index, enrichment in accepted.items():
+                        for word in cast(list[str], enrichment["keywords"]):
+                            if str(word).casefold() not in {
+                                str(items[index - start][field]).casefold()
+                                for field in ("provider", "source_type", "service")
+                            }:
+                                filtered[index] = enrichment
+                                break
+                    return filtered
+
+                accepted, errors = await request_balanced_items(
+                    message, items, key="item_index", collection="items", invoke=invoke, parse=parse,
+                )
                 completed_page_groups += 1
                 if progress_hook is not None and total_page_groups > 0:
                     # Stage one (page semantics) spans 30-70 of organizing.
                     progress_hook(30 + completed_page_groups * 40 // total_page_groups)
-                return start, items, accepted
+                return accepted, errors
 
-            page_results = await asyncio.gather(*(invoke_page_group(request) for request in page_requests))
-            for start, items, accepted in page_results:
+            page_results = await gather_model_requests(invoke_page_group(request) for request in page_requests)
+            failures = processed.setdefault("_organization_errors", {})
+            for accepted, errors in page_results:
                 for index, enrichment in accepted.items():
-                    source_labels = {
-                        str(items[index - start][field]).casefold() for field in ("provider", "source_type", "service")
-                    }
-                    if all(str(word).casefold() in source_labels for word in cast(list[str], enrichment["keywords"])):
-                        continue
                     cached[str(eligible[index]["logical_id"])] = enrichment
+                for index, error in errors.items():
+                    failures[str(eligible[index]["logical_id"])] = error
             processed["_balanced_page_semantics"] = cached
+        eligible_ids = {str(document["logical_id"]) for document in eligible}
+        documents = [
+            document for document in documents
+            if str(document["logical_id"]) not in eligible_ids or str(document["logical_id"]) in cached
+        ]
+        processed["documents"] = documents
+        no_new_success = bool(eligible) and not any(str(document["logical_id"]) in cached for document in eligible)
+        processed["_balanced_no_new_success"] = no_new_success and not _processed_deleted_ids(processed)
+        if processed["_balanced_no_new_success"]:
+            failures = cast(dict[str, BaseException], processed["_organization_errors"])
+            if not documents or any(_profile_fallback_allowed(error) for error in failures.values()):
+                raise next(iter(failures.values()))
         enriched_documents = [
             {**document, "_balanced_semantics": cached[str(document["logical_id"])]}
             if str(document["logical_id"]) in cached
@@ -9704,17 +9956,25 @@ class ContextPipelineService:
             preserve_existing_paths=preserve_existing_paths,
             finalize_context=False,
         )
-        accepted_count = sum(
-            str(document["logical_id"]) in cached
-            and _prospective_rules_page_partition(
+        accepted_source_ids: set[str] = set()
+        for document in eligible:
+            logical_id = str(document["logical_id"])
+            if logical_id not in cached:
+                continue
+            source_id = source_ids_by_logical_id[logical_id]
+            if _prospective_rules_page_partition(
                 document,
                 source_root=self._source_meta_root,
-                source_id=source_ids_by_logical_id[str(document["logical_id"])],
-            )[0]
-            == "normal"
-            for document in eligible
-        )
+                source_id=source_id,
+            )[0] == "normal":
+                accepted_source_ids.add(source_id)
+        accepted_count = len(accepted_source_ids)
         directories = _context_directories(context_root)
+        level_paths = {
+            page.relative_to(context_root).as_posix(): "balanced"
+            for source_id, page in _managed_pages_by_source(context_root).items()
+            if source_id in accepted_source_ids
+        }
         directory_ids = {directory: f"directory-{index}" for index, directory in enumerate(directories)}
         directory_titles: dict[Path, str] = {}
         semaphore = asyncio.Semaphore(_BALANCED_MODEL_CONCURRENCY)
@@ -9722,27 +9982,35 @@ class ContextPipelineService:
         async def invoke_directory_presentations(
             message: UserMessage,
             *,
-            directory_ids_in_group: set[str],
+            directory_payloads: list[dict[str, object]],
         ) -> dict[str, dict[str, str]]:
-            try:
+
+            async def invoke(request_message: UserMessage) -> str:
                 async with semaphore:
                     with model_usage_phase("directory_description"):
-                        result = await model.invoke(cast(list[BaseMessage], [message]))
-                result_text = _model_result_text(result)
+                        result = await invoke_model(
+                            model, cast(list[BaseMessage], [request_message]), self._model_retry_factory,
+                        )
+                return _model_result_text(result)
+
+            def parse(result_text: str, pending: set[str]) -> dict[str, dict[str, str]]:
                 parsed = _parse_balanced_directory_presentations(
-                    result_text,
-                    allowed_ids=directory_ids_in_group,
+                    result_text, allowed_ids=pending,
                 )
-                if parsed or len(directory_ids_in_group) != 1:
+                if parsed or len(pending) != 1:
                     return parsed
-                directory_id = next(iter(directory_ids_in_group))
+                directory_id = next(iter(pending))
                 single = _parse_balanced_directory_presentation(
                     result_text,
                     directory_id=directory_id,
                 )
                 return {directory_id: single} if single is not None else {}
-            except Exception:
-                return {}
+
+            accepted, errors = await request_balanced_items(
+                message, directory_payloads, key="directory_id", collection="directories", invoke=invoke, parse=parse,
+            )
+            processed.setdefault("_organization_auxiliary_errors", []).extend(errors.values())
+            return accepted
 
         depths = sorted(
             {len(directory.relative_to(context_root).parts) for directory in directories},
@@ -9802,11 +10070,11 @@ class ContextPipelineService:
                 )
                 for group in grouped_requests
             ]
-            group_presentations = await asyncio.gather(
-                *(
+            group_presentations = await gather_model_requests(
+                (
                     invoke_directory_presentations(
                         message,
-                        directory_ids_in_group={directory_ids[request[0]] for request in group},
+                        directory_payloads=[request[4] for request in group],
                     )
                     for group, message in zip(grouped_requests, group_messages, strict=True)
                 )
@@ -9825,6 +10093,7 @@ class ContextPipelineService:
                     or f"本目录收录{'、'.join(_directory_semantic_labels(directory)[:3]) or '相关主题'}资料。"
                 )
                 if presentation is not None:
+                    level_paths[(directory / "description.md").relative_to(context_root).as_posix()] = "balanced"
                     title, intro = (
                         presentation["directory_title"],
                         presentation["directory_description"],
@@ -9845,12 +10114,16 @@ class ContextPipelineService:
             if progress_hook is not None and total_depths > 0:
                 # Stage two (directory presentations) spans 70-85 of organizing.
                 progress_hook(70 + completed_depths * 15 // total_depths)
+        renamed: dict[str, str] = {}
         _rename_balanced_directories(
             context_root,
             source_root=self._source_meta_root,
             titles=directory_titles,
             existing_directories=_baseline_context_directories(context_baseline),
+            relocations=renamed,
         )
+        _record_context_relocations(cast(dict[str, str] | None, processed.get("_context_relocations")), renamed)
+        processed["_balanced_level_paths"] = {renamed.get(path, path): level for path, level in level_paths.items()}
         await _finalize_semantic_context_hybrid(
             context_root,
             embed_texts=self._embed_semantic_texts if self._embedding is not None else None,
@@ -9959,6 +10232,13 @@ class ContextPipelineService:
                 and candidate_prepared
                 and processed.get("_filesystem_candidate_profile") == "rules"
             )
+            visual_cleaned_paths: set[str] = set()
+            if any(document.get("visual_input") is True for document in _processed_documents(processed)):
+                visual_changed_paths = set(navigation_changed_paths or ())
+                visual_changed_paths.update(processed.get("_agent_changed_context_paths", ()))
+                visual_cleaned_paths = await _cancel_safe_to_thread(
+                    _remove_generated_image_embeds, candidate_context, visual_changed_paths,
+                )
             if not retained_rules_candidate_is_finalized:
                 await _finalize_semantic_context_hybrid(
                     candidate_context,
@@ -9988,10 +10268,26 @@ class ContextPipelineService:
                     source_root=self._source_meta_root,
                     alias_targets=alias_targets,
                 )
+            if visual_cleaned_paths and processed.get("_sandbox_levels"):
+                from .context_levels import sandbox_levels
+
+                actual_profile = processed["actual_profile"]
+                remaining_edits = await _cancel_safe_to_thread(
+                    sandbox_levels, baseline_root or self._context_root, candidate_context,
+                    level="rules" if actual_profile == "balanced" else actual_profile,
+                    relocations=relocations, overrides=processed.get("_balanced_level_paths", {}),
+                )
+                processed["_sandbox_levels"] = {
+                    relative: level for relative, level in processed["_sandbox_levels"].items()
+                    if relative not in visual_cleaned_paths or relative in remaining_edits
+                }
             merge_snapshot = (
                 await _cancel_safe_to_thread(prepare_context_merge, baseline_root, candidate_context)
                 if baseline_root is not None else None
             )
+            from .context_levels import fingerprints, publication_levels
+
+            sandbox_fingerprints = await _cancel_safe_to_thread(fingerprints, candidate_context)
             async with contextlib.nullcontext() if update_lock_held else context_update_lock(self._home):
                 if baseline_root is not None:
                     await _cancel_safe_to_thread(
@@ -10045,12 +10341,28 @@ class ContextPipelineService:
                 if self._profile_callback is not None and isinstance(actual_profile, str):
                     self._profile_callback(service_id, run_id, actual_profile)
                 result = _count_published_nodes(before, after, relocations=relocations)
+                levels = await _cancel_safe_to_thread(
+                    publication_levels, self._home, candidate_context, relocations=relocations,
+                    sandbox_values=processed.get("_sandbox_levels", {}), sandbox_fingerprints=sandbox_fingerprints,
+                )
                 committed = False
 
                 def commit() -> None:
                     nonlocal committed
-                    publish_with_usage(
-                        self._home, candidate_context, relocations, snapshots=(before_usage, after_usage),
+                    from ._publication import commit_publication
+
+                    run_state = self._run_states.get((service_id, run_id), {})
+                    commit_publication(
+                        self._home, changed_paths=validation_paths, levels=levels,
+                        publish=lambda: publish_with_usage(
+                            self._home, candidate_context, relocations, snapshots=(before_usage, after_usage),
+                        ),
+                        cursor=processed.get("_publication_cursor"),
+                        source_metadata={
+                            source_id: (previous, run_state["source_metadata_written"][source_id])
+                            for source_id, previous in run_state.get("source_metadata_before", {}).items()
+                        },
+                        retry_cursor=processed.get("_publication_retry_cursor"),
                     )
                     committed = True
 
@@ -10063,6 +10375,21 @@ class ContextPipelineService:
                         state = self._run_states.get((service_id, run_id))
                         if state is not None:
                             state["status"] = "published"
+                            completed_ids = {
+                                str(document["logical_id"]) for document in _processed_documents(processed)
+                            }
+                            completed_ids.update(_processed_deleted_ids(processed))
+                            state["outcome"] = {
+                                "completed_ids": completed_ids,
+                                "errors": {
+                                    key: error for key, error in processed.get("_organization_errors", {}).items()
+                                    if key not in completed_ids
+                                },
+                                "auxiliary_errors": processed.get("_organization_auxiliary_errors", []),
+                            }
+                            plan = state.get("publication_plan")
+                            if isinstance(plan, dict):
+                                plan["outcome"] = state["outcome"]
                         if self._result_callback is not None:
                             self._result_callback(service_id, run_id, result)
 
@@ -10145,8 +10472,7 @@ def _profile_fallback_allowed(error: BaseException) -> bool:
         return False
     if status in _NON_FALLBACK_AGENT_STATUSES:
         return False
-    details = getattr(error, "details", None)
-    return not (isinstance(details, Mapping) and details.get("fallback_allowed") is False)
+    return is_quality_error(error, exhausted=True)
 
 
 def _reset_filesystem_sandbox(sandbox: Path) -> None:
@@ -10554,10 +10880,116 @@ def _validate_agent_pages(context_root: Path, relative_paths: Sequence[str]) -> 
             raise _publish_error("agent page is unreadable") from exc
         except UnicodeError as exc:
             raise _pipeline_error("agent page is not valid UTF-8") from exc
-        if not content.strip() or len(content) > 2_000_000:
-            raise _pipeline_error("agent page is empty or exceeds the safety limit")
+        if not content.strip():
+            raise quality_error("empty_body", "agent page is empty", paths=[relative])
+        if len(content) > 2_000_000:
+            raise _pipeline_error("agent page exceeds the safety limit")
         if content.lstrip().startswith("---"):
             raise _publish_error("agent page must not contain frontmatter")
+
+
+def _select_agent_partial(
+    processed: dict[str, object], *, sandbox: Path, baseline_root: Path,
+    context_baseline: Mapping[str, tuple[int, str]], source_root: Path,
+    final_context_root: Path, source_ids: Mapping[str, str],
+    alias_targets: Mapping[str, str] | None, validate: Callable, failure: BaseException,
+) -> bool:
+    """Select only source-attributable, independently valid Agent output.
+
+    A complete valid run still uses the ordinary aggregate-page contract. This
+    path only handles a failed run and never infers semantic source coverage.
+    All pages sharing a source succeed or fail together. Body links are kept
+    intact; a new dangling link makes its referring group fail as well.
+    """
+    root = sandbox / "context"
+    documents = _processed_documents(processed)
+    failures = cast(dict[str, BaseException], processed.setdefault("_organization_errors", {}))
+    exhausted = is_quality_error(failure, exhausted=True)
+    messages = validate("", sandbox)  # Includes readonly-input and path protection.
+    current_error = processed.get("_agent_validation_error") if messages else None
+    if (
+        is_quality_error(failure)
+        and (getattr(failure, "details", None) or {}).get("quality_reason") == "no_body_change"
+    ):
+        failures.update({str(document["logical_id"]): failure for document in documents})
+        return False
+
+    changed = _changed_context_paths(root, context_baseline)
+    sources_by_page: dict[str, set[str]] = {}
+    for relative in sorted(changed):
+        if _is_program_description(relative) or not (root / relative).is_file():
+            continue
+        sources_by_page[relative] = _source_ids_reachable_from_page(
+            root, final_context_root=final_context_root, source_root=source_root,
+            page_relative=relative, alias_targets=alias_targets, allow_missing_body=True,
+        )
+    known_sources = set().union(*sources_by_page.values()) if sources_by_page else set()
+    requested_sources = {source_ids[str(document["logical_id"])] for document in documents}
+    remaining = known_sources & requested_sources
+    unassigned = build_error(
+        StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR,
+        error_msg="failed Agent result cannot be reliably assigned to this source",
+        details={"organization_reason": "unassigned"},
+    )
+    for document in documents:
+        logical_id = str(document["logical_id"])
+        if source_ids[logical_id] not in remaining:
+            failures[logical_id] = unassigned if exhausted else failure
+
+    while remaining:
+        rejected: set[str] = set()
+        if isinstance(current_error, BaseException):
+            details = getattr(current_error, "details", {})
+            for relative in details.get("quality_paths", []):
+                if _is_program_description(relative):
+                    parent = PurePosixPath(relative).parent
+                    for page, values in sources_by_page.items():
+                        if parent == PurePosixPath(".") or parent in PurePosixPath(page).parents:
+                            rejected.update(values)
+                else:
+                    rejected.update(sources_by_page.get(relative, set()))
+            if not rejected & remaining:
+                # A global or unassignable failure cannot authorize a downgrade.
+                failures.update({
+                    str(document["logical_id"]): failure if not exhausted else unassigned
+                    for document in documents if source_ids[str(document["logical_id"])] in remaining
+                })
+                return False
+            reason = exhausted_quality(current_error) if exhausted else failure
+            # A combined page must not complete only some of its input sources.
+            while True:
+                expanded = rejected | set().union(*(
+                    values for values in sources_by_page.values() if values & rejected
+                ))
+                if expanded == rejected:
+                    break
+                rejected = expanded
+            for document in documents:
+                if source_ids[str(document["logical_id"])] in rejected:
+                    failures[str(document["logical_id"])] = reason
+            remaining -= rejected
+        if not remaining:
+            break
+        keep_pages = {page for page, values in sources_by_page.items() if values & remaining and not values & rejected}
+        for relative in changed:
+            if _is_program_description(relative) or relative in keep_pages:
+                continue
+            original = baseline_root / relative
+            target = root / relative
+            if original.is_file():
+                _atomic_write(target, original.read_bytes())
+            else:
+                target.unlink(missing_ok=True)
+        _remove_empty_directories(root)
+        _render_context_navigation(root)
+        messages = validate("", sandbox)
+        if not messages:
+            processed["documents"] = [
+                document for document in documents if source_ids[str(document["logical_id"])] in remaining
+            ]
+            return True
+        current_error = processed.get("_agent_validation_error")
+    return False
 
 
 def _validate_filesystem_agent_result(
@@ -10588,6 +11020,8 @@ def _validate_filesystem_agent_result(
     """
 
     del text
+    if isinstance(processed, dict):
+        processed.pop("_agent_validation_error", None)
     try:
         _validate_agent_sandbox_layout(
             sandbox,
@@ -10595,6 +11029,14 @@ def _validate_filesystem_agent_result(
             inputs_baseline=inputs_baseline,
         )
         changed_paths = _changed_context_paths(sandbox / "context", context_baseline)
+        if alias_targets is not None:
+            _validate_reference_graph(
+                sandbox / "context", final_context_root=final_context_root, source_root=source_root,
+                alias_targets=alias_targets, repairable=True, changed_paths=changed_paths,
+                changed_source_ids=deleted_source_ids, baseline_root=baseline_root,
+                baseline=context_baseline, baseline_path_by_candidate=baseline_path_by_candidate,
+                integrity_only=True,
+            )
         _validate_agent_candidate(
             sandbox / "context",
             baseline=context_baseline,
@@ -10621,7 +11063,7 @@ def _validate_filesystem_agent_result(
                 baseline=context_baseline,
             )
         ):
-            raise _pipeline_error("agent did not add or update any Context knowledge page")
+            raise quality_error("no_body_change", "agent did not add or update any Context knowledge page")
         if alias_targets is not None:
             _validate_reference_graph(
                 sandbox / "context",
@@ -10638,16 +11080,17 @@ def _validate_filesystem_agent_result(
     except BaseError as error:
         # Publish/path/sandbox failures are security or integrity failures;
         # they must not be sent back as model repair instructions.
-        if getattr(error, "status", None) != StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR:
+        if not is_quality_error(error):
             raise
+        if isinstance(processed, dict):
+            processed["_agent_validation_error"] = error
         return _bounded_validation_errors(error)
     except UnicodeError as error:
-        del error
-        return _bounded_validation_errors(_pipeline_error("agent candidate contains invalid UTF-8"))
+        raise _publish_error("agent candidate contains invalid UTF-8") from error
     except OSError as error:
         raise _publish_error("agent candidate could not be inspected") from error
     except Exception as error:
-        return _bounded_validation_errors(error)
+        raise _pipeline_error("agent candidate validation failed") from error
     return []
 
 
@@ -10758,26 +11201,24 @@ def _validate_agent_candidate(
     baseline_paths = set(baseline)
     changed_paths = set(changed_paths)
     candidate_paths: set[str] = set()
+    content_errors: list[BaseError] = []
     root_description = context_root / "description.md"
     if require_description:
-        try:
-            root_description_stat = _extended_path(root_description).lstat()
-        except FileNotFoundError as exc:
-            raise _pipeline_error("agent root description.md is missing or empty") from exc
-        except OSError as exc:
-            raise _publish_error("agent root description.md is unreadable") from exc
-        if stat.S_ISLNK(root_description_stat.st_mode):
-            raise _publish_error("agent root description.md path is invalid")
-        if not stat.S_ISREG(root_description_stat.st_mode):
-            raise _pipeline_error("agent root description.md is missing or empty")
-        try:
-            root_description_text = _extended_path(root_description).read_text(encoding="utf-8")
-        except OSError as exc:
-            raise _publish_error("agent root description.md is unreadable") from exc
-        except UnicodeError as exc:
-            raise _pipeline_error("agent root description.md is not valid UTF-8") from exc
-        if not root_description_text.strip():
-            raise _pipeline_error("agent root description.md is missing or empty")
+        if not _path_is_file(root_description):
+            content_errors.append(quality_error(
+                "directory_description", "agent root description.md is missing or empty", paths=["description.md"],
+            ))
+        else:
+            try:
+                root_description_text = _extended_path(root_description).read_text(encoding="utf-8")
+            except OSError as exc:
+                raise _publish_error("agent root description.md is unreadable") from exc
+            except UnicodeError as exc:
+                raise _pipeline_error("agent root description.md is not valid UTF-8") from exc
+            if not root_description_text.strip():
+                content_errors.append(quality_error(
+                    "directory_description", "agent root description.md is missing or empty", paths=["description.md"],
+                ))
     for path in files:
         relative = path.relative_to(context_root).as_posix()
         candidate_paths.add(relative)
@@ -10802,14 +11243,21 @@ def _validate_agent_candidate(
             except UnicodeError as exc:
                 raise _pipeline_error("agent description is not valid UTF-8") from exc
             if size == 0 or not description_text.strip():
-                raise _pipeline_error("agent description is empty")
+                content_errors.append(quality_error(
+                    "directory_description", "agent description is empty", paths=[relative],
+                ))
             if description_text.lstrip().startswith("---"):
                 raise _pipeline_error("agent description contains frontmatter")
             continue
         if path.suffix.lower() != ".md":
             raise _pipeline_error("agent context contains a non-Markdown page")
         if changed:
-            _validate_agent_pages(context_root, [relative])
+            try:
+                _validate_agent_pages(context_root, [relative])
+            except BaseError as error:
+                if not is_quality_error(error):
+                    raise
+                content_errors.append(error)
             if require_single_h1:
                 try:
                     page_content = _extended_path(path).read_text(encoding="utf-8")
@@ -10818,9 +11266,11 @@ def _validate_agent_candidate(
                 except UnicodeError as exc:
                     raise _pipeline_error("agent context page is not valid UTF-8") from exc
                 if _top_level_heading_count(page_content) != 1:
-                    raise _pipeline_error(
-                        "agent context page must contain exactly one top-level heading outside fenced code blocks"
-                    )
+                    content_errors.append(quality_error(
+                        "body_heading",
+                        "agent context page must contain exactly one top-level heading outside fenced code blocks",
+                        paths=[relative],
+                    ))
     _validate_new_context_path_segments(
         candidate_paths,
         baseline_paths=baseline_paths,
@@ -10910,6 +11360,9 @@ def _validate_agent_candidate(
         _validate_unchanged_tree(materialized_root, materialized_baseline, name="materialized-source")
     if require_description:
         _validate_context_root_layout(context_root, repairable=True)
+    if content_errors:
+        raise content_errors[0]
+    if require_description:
         _validate_description_coverage(
             context_root, repairable=True, changed_paths=changed_paths, baseline_root=baseline_root, baseline=baseline,
         )
@@ -11122,19 +11575,26 @@ def _is_sensitive_metadata_key(value: object) -> bool:
 def _model_result_text(result: object) -> str:
     """Extract a bounded text response from the direct balanced Model call."""
 
+    reason = result.get("finish_reason") if isinstance(result, Mapping) else getattr(result, "finish_reason", None)
+    if isinstance(reason, str) and reason.casefold() in {"length", "max_tokens", "max_output_tokens", "content_filter"}:
+        raise build_error(
+            StatusCode.MODEL_CALL_FAILED, error_msg="balanced model response was not completed",
+            details={"fallback_allowed": False},
+        )
     if isinstance(result, str):
         text = result
     elif isinstance(result, AssistantMessage):
-        text = result.content if isinstance(result.content, str) else ""
+        text = result.content
     elif isinstance(result, Mapping):
-        value = result.get("output", result.get("content", result.get("result")))
-        text = value if isinstance(value, str) else ""
+        text = result.get("output", result.get("content", result.get("result")))
     else:
-        value = getattr(result, "output", getattr(result, "content", ""))
-        text = value if isinstance(value, str) else ""
+        text = getattr(result, "output", getattr(result, "content", None))
+    if not isinstance(text, str):
+        raise build_error(
+            StatusCode.MODEL_CALL_FAILED, error_msg="balanced model response has no textual result",
+            details={"fallback_allowed": False},
+        )
     text = text.strip()
-    if not text:
-        raise _pipeline_error("balanced model returned empty output")
     if len(text) > _MAX_MODEL_OUTPUT_CHARS:
         raise _pipeline_error("balanced model output exceeds the configured size limit")
     return text
@@ -11195,6 +11655,29 @@ def _load_agent_json(text: str, *, error_message: str) -> object:
             if isinstance(value, dict):
                 return value
     raise _pipeline_error(error_message)
+
+
+def _remove_generated_image_embeds(context_root: Path, changed_paths: set[str]) -> set[str]:
+    """Keep generated visual knowledge textual without rewriting untouched pages."""
+    visual_html = re.compile(
+        r"<\s*(svg|picture)\b[^>]*>.*?</\s*\1\s*>|<\s*(?:img|source)\b[^>]*>",
+        re.IGNORECASE | re.DOTALL,
+    )
+    image_payload = re.compile(r"data:image/[^\s<>\"']+", re.IGNORECASE)
+    cleaned_paths: set[str] = set()
+    for relative in changed_paths:
+        page = context_root / _validated_relative_path(relative, name="visual Context page")
+        if page.suffix.casefold() != ".md" or not _path_is_file(page):
+            continue
+        original = _extended_path(page).read_text(encoding="utf-8")
+        if not any(marker in original.lower() for marker in ("![", "<img", "<svg", "<picture", "data:image/")):
+            continue
+        cleaned = text_without_images(original)
+        cleaned = rewrite_markdown_prose(cleaned, lambda prose: image_payload.sub("", visual_html.sub("", prose)))
+        if cleaned.strip() != original.strip():
+            _atomic_write(page, (cleaned.rstrip() + "\n").encode("utf-8"))
+            cleaned_paths.add(relative)
+    return cleaned_paths
 
 
 def _validate_candidate(

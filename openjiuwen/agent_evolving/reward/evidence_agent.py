@@ -277,7 +277,7 @@ def evidence_tools(run):
     class EvidenceTool(Tool):
         def __init__(self, name, description, params, required, handler):
             super().__init__(ToolCard(id=f"reward.{name}", name=name, description=description,
-                                      parallel_safe=True, properties={"resilience": {"timeout_s": None}},
+                                      parallel_safe=True, call_timeout=None,
                                       input_params={"type": "object", "properties": params, "required": required,
                                                     "additionalProperties": False}))
             self.handler = handler

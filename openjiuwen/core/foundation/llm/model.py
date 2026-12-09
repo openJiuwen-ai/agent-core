@@ -677,7 +677,8 @@ def init_model(
         max_tokens: Optional[int] = None,
         timeout: float = 60.0,
         max_retries: int = 3,
-        verify_ssl: bool = False,
+        verify_ssl: bool = True,
+        ssl_cert: str | None = None,
         custom_headers: Optional[dict[str, str]] = None,
         extra_body: Optional[dict] = None,
         reasoning_effort: Optional[str] = None,
@@ -695,7 +696,9 @@ def init_model(
         max_tokens: Maximum tokens to generate.
         timeout: Request timeout in seconds.
         max_retries: Maximum number of retries.
-        verify_ssl: Whether to verify SSL certificates.
+        verify_ssl: Whether to verify SSL certificates. Defaults to True, matching
+            ``ModelClientConfig``.
+        ssl_cert: Optional CA bundle path for verified HTTPS connections.
         custom_headers: Additional headers sent with each model request.
         extra_body: Extra JSON body fields (e.g. DeepSeek ``thinking``,
             OpenLux ``enable_thinking``). Prefer this over top-level kwargs.
@@ -715,6 +718,7 @@ def init_model(
         timeout=timeout,
         max_retries=max_retries,
         verify_ssl=verify_ssl,
+        ssl_cert=ssl_cert,
         custom_headers=custom_headers,
     )
     request_kwargs: dict = {}
