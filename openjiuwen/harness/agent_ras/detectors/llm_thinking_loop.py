@@ -212,39 +212,19 @@ def _strategy_suffix_cycle(
     return None
 
 
-def _largest_similar_cluster(
-    clauses: list[str],
-    sim_threshold: float,
-) -> list[int]:
-    """Return indices of the largest connected component under pairwise similarity."""
-    n = len(clauses)
-    if n < 2:
-        return []
-    adj: list[set[int]] = [set() for _ in range(n)]
-    for i in range(n):
-        for j in range(i + 1, n):
-            if _clause_similarity(clauses[i], clauses[j]) >= sim_threshold:
-                adj[i].add(j)
-                adj[j].add(i)
+def _clause_canonical(clause: str) -> str:
+    """Canonical clause form for the byte-identity repetition edge.
 
-    seen: set[int] = set()
-    best: list[int] = []
-    for start in range(n):
-        if start in seen or not adj[start]:
-            continue
-        stack = [start]
-        seen.add(start)
-        comp: list[int] = []
-        while stack:
-            u = stack.pop()
-            comp.append(u)
-            for v in adj[u]:
-                if v not in seen:
-                    seen.add(v)
-                    stack.append(v)
-        if len(comp) > len(best):
-            best = comp
-    return best
+    Reuses window-level normalize semantics at clause granularity — case
+    folding, whitespace collapsing, clause-head enumerating prefixes
+    (``1.`` / ``2)`` / ``Step 3:``) are stripped — while digits stay
+    PRESERVED, unlike the digit-collapsing lexical key. Enumerated
+    variants (``第1步：检查配置`` vs ``第2步：检查配置``) therefore remain
+    distinct and no longer fold into one repetition group.
+    """
+    if not clause:
+        return ""
+    return normalize(clause).strip()
 
 
 def _strategy_similar_clauses(
@@ -256,19 +236,33 @@ def _strategy_similar_clauses(
     if len(clauses) < threshold:
         return None
 
-    # Count the largest similarity connected component (not the union of all
-    # pairwise hits), so unrelated small pairs cannot accumulate to threshold.
-    cluster = _largest_similar_cluster(clauses, sim_threshold)
-    if len(cluster) < threshold:
+    # Two-tier edges (incident 23a3d8a4): only byte-identical canonical
+    # clauses count toward the threshold — group clauses by canonical form
+    # and take the largest exact-identity group. Pairs differing only in
+    # digits / enumerating prefixes (enum-variant edges) and lexically
+    # similar paraphrases no longer trip L1/L2; those gray shapes are left
+    # to the L3 semantic judge (has_progress / novelty). ``sim_threshold``
+    # stays in the signature for config/deployment compatibility only.
+    groups: dict[str, list[int]] = {}
+    for idx, clause in enumerate(clauses):
+        canonical = _clause_canonical(clause)
+        if not canonical:
+            continue
+        groups.setdefault(canonical, []).append(idx)
+    if not groups:
+        return None
+
+    best_group = max(groups.values(), key=len)
+    if len(best_group) < threshold:
         return None
 
     positions = _clause_positions_in_text(text, clauses)
-    start_pos = min(positions[i] for i in cluster)
+    start_pos = min(positions[i] for i in best_group)
     return DetectionResult(
         detected=True,
         start_pos=start_pos,
         mode="similar_clauses",
-        count=len(cluster),
+        count=len(best_group),
         threshold=threshold,
     )
 
@@ -291,6 +285,9 @@ class LoopDetector:
     """Literal loop detector — suffix_cycle → similar_clauses (stateless)."""
 
     min_text_length: int = 80
+    # Kept for config/deployment compatibility: similar_clauses now counts
+    # byte-identical canonical clauses only — this threshold no longer
+    # participates in tripping decisions.
     similar_clause_sim_threshold: float = 0.95
     _strategies: list = field(default_factory=list, init=False, repr=False)
 
@@ -356,6 +353,9 @@ class _PlanExecutionChannel:
     detection_latched: bool = False
     # overthinking 推进豁免状态（随 channel 生命周期，即每模型调用重置）
     seen_clause_keys: frozenset[str] = frozenset()
+    # 已并入 seen_clause_keys 的评估窗口数（novelty 基线计数）：首个评估窗口
+    # 基线为空时 novelty 恒为 1.0，不代表推进——复核 payload 据此甄别其信息量。
+    seen_window_count: int = 0
     progress_exempt_count: int = 0
     # L3 判官连续失败熔断（P2 观测性）：判官不可达时快速失败会以增量节奏
     # 反复重试（曾观测到一次任务内 13 次在途调用），烧钱且无告警。连续失败
@@ -875,8 +875,11 @@ class LlmThinkingLoopDetector:
         if generation != self._generation:
             return
 
-        # 推进证据（程序化）：本窗口子句键相对此前所有评估窗口的新颖度
+        # 推进证据（程序化）：本窗口子句键相对此前所有评估窗口的新颖度。
+        # novelty 仅测字面重复度（换说法 ⇒ 全新键），语义死锁恰表现为高 novelty；
+        # 首窗基线为空时恒为 1.0，故同时携带基线窗口数供复核方甄别信息量。
         window_keys = _excerpt_clause_keys(excerpt)
+        novelty_baseline_windows = ch.seen_window_count
         novelty = (
             len(window_keys - ch.seen_clause_keys) / len(window_keys)
             if window_keys
@@ -884,6 +887,7 @@ class LlmThinkingLoopDetector:
         )
         if window_keys:
             ch.seen_clause_keys = ch.seen_clause_keys | window_keys
+            ch.seen_window_count += 1
 
         if not abnormal:
             return
@@ -919,6 +923,34 @@ class LlmThinkingLoopDetector:
                 ch.total_length,
                 novelty,
                 skill_result.get("has_progress"),
+                str(skill_result.get("rationale") or "")[:200],
+            )
+            return
+
+        # 契约缺口兜底（事故 bf337187）：判官输出 semantic_deadlock 但缺失
+        # has_progress 字段（按 SKILL.md 契约为必填）时，判决不完整——无法区分
+        # 「确认无推进」与「未观察推进」。高置信误判案（0.85-0.9）凭缺失字段
+        # 绕过豁免与置信度门控直接软停（fail-closed 必杀）。契约规定死锁的
+        # 定义即无推进，缺该字段时宁可降级 observe-only 等待下一次完整判决，
+        # 也不凭不完整判决杀死健康会话；窗口随后续增量继续送判，无漏检放大。
+        if (
+            primary_fault == "semantic_deadlock"
+            and self._config.semantic_deadlock_missing_progress_observe_only
+            and skill_result.get("has_progress") is None
+        ):
+            ch.eval_in_flight = False
+            ch.last_evaluated_pos = trigger_buffer_len
+            ch.last_evaluated_at = time.monotonic()
+            logger.warning(
+                "[LlmThinkingLoopDetector] L3 semantic_deadlock MISSING "
+                "has_progress (incomplete verdict), observe-only "
+                "member=%s chunk_type=%s confidence=%s "
+                "total_chars=%d novelty=%.2f rationale=%s",
+                member,
+                chunk_type,
+                skill_result.get("confidence"),
+                ch.total_length,
+                novelty,
                 str(skill_result.get("rationale") or "")[:200],
             )
             return
@@ -984,6 +1016,7 @@ class LlmThinkingLoopDetector:
                 "primary_fault": primary_fault,
                 "skill_has_progress": skill_result.get("has_progress"),
                 "progress_novelty": round(novelty, 4),
+                "progress_novelty_baseline_windows": novelty_baseline_windows,
                 "progress_exempt_count": ch.progress_exempt_count,
                 "skill_rationale": str(skill_result.get("rationale") or ""),
                 "skill_confidence": skill_result.get("confidence"),

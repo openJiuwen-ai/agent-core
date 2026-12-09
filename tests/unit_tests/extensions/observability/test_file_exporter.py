@@ -236,3 +236,52 @@ def test_build_exporter_returns_trace_file_exporter(file_config: ObservabilityCo
     assert isinstance(exporter, TraceFileExporter)
     assert exporter.root_dir == file_config.traces_dir
     assert exporter.retention_days == 7
+
+
+def test_file_exporter_enforces_max_total_bytes(tmp_path: Path) -> None:
+    """Historical trace files are pruned oldest-first by mtime once over budget,
+    and an oversized active day file is skipped without raising."""
+    from openjiuwen.extensions.observability.runtime import build_span_exporter
+
+    default_cfg = ObservabilityConfig()
+    assert default_cfg.file_max_total_bytes == 512 * 1024 * 1024
+
+    history_dir = tmp_path / "history"
+    cfg = ObservabilityConfig(
+        enabled=True,
+        exporter="file",
+        traces_dir=str(history_dir),
+        file_retention_days=30,
+        file_max_total_bytes=750,
+    )
+    exporter = build_span_exporter(cfg)
+    assert isinstance(exporter, TraceFileExporter)
+    assert exporter.max_total_bytes == 750
+
+    now = time.time()
+    oldest = history_dir / "traces-2026-01-01.jsonl"
+    middle = history_dir / "traces-2026-01-02.jsonl"
+    newest = history_dir / "traces-2026-01-03.jsonl"
+    for offset, path in ((300, oldest), (200, middle), (100, newest)):
+        path.write_bytes(b"x" * 350)
+        os.utime(path, (now - offset, now - offset))
+
+    exporter._cleanup_old_files()
+
+    assert not oldest.exists()
+    assert middle.exists()
+    assert newest.exists()
+    total_size = sum(p.stat().st_size for p in history_dir.glob("*.jsonl"))
+    assert total_size <= 750
+
+    single_dir = tmp_path / "single"
+    strict_exporter = TraceFileExporter(
+        root_dir=str(single_dir),
+        retention_days=30,
+        max_total_bytes=32,
+    )
+    result = strict_exporter.export([_make_span("oversized.span")])
+    assert result == SpanExportResult.SUCCESS
+    day_path = _day_file(single_dir)
+    if day_path.exists():
+        assert day_path.stat().st_size <= 32

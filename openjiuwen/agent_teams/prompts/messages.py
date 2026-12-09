@@ -50,9 +50,8 @@ _LABELS: dict[str, dict[str, str]] = {
         "team_workspace": "团队共享工作空间",
         "team_workspace_purpose": (
             "用于存放团队共享文件（方案、设计、交付成果），"
-            "所有成员通过该路径前缀读写同一份文件，系统自动管理版本和文件锁"
+            "读写共享文件及交接时，请使用以此目录为根的绝对文件路径"
         ),
-        "team_workspace_abs": "绝对路径",
         "members_heading": "# 成员关系",
         "roster_change_heading": "# 成员变更",
         "roster_joined": "加入",
@@ -76,10 +75,8 @@ _LABELS: dict[str, dict[str, str]] = {
         "team_workspace": "Team Shared Workspace",
         "team_workspace_purpose": (
             "Holds team-shared files (plans, designs, deliverables); "
-            "all members read/write the same files through this path prefix. "
-            "Versioning and file locks are managed automatically"
+            "use absolute file paths under this directory for shared file I/O and handoffs"
         ),
-        "team_workspace_abs": "Absolute path",
         "members_heading": "# Relationships",
         "roster_change_heading": "# Roster Change",
         "roster_joined": "joined",
@@ -254,13 +251,9 @@ def build_team_info_text(
     Args:
         team_info: Mapping with optional ``team_name``, ``display_name`` and
             ``desc`` keys (the shape returned by ``TeamBackend.get_team_info``).
-        team_workspace_mount: Agent-relative mount point of the team shared
-            workspace (normally ``.team/``). When set, the body appends
-            a bullet telling the LLM how to read/write team-shared files from
-            its own workspace.
-        team_workspace_path: Absolute path of the team shared workspace on disk.
-            Appended as a nested bullet when ``team_workspace_mount`` is
-            provided, or as a standalone bullet when only the path is known.
+        team_workspace_mount: Legacy mount hint, shown only if no absolute path
+            is available.
+        team_workspace_path: Absolute shared workspace path used for handoffs.
         language: Body language.
 
     Returns:
@@ -282,13 +275,10 @@ def build_team_info_text(
         lines.append(f"- {labels['display_name_label']}: {display_name}")
     if desc:
         lines.append(f"- {labels['team_desc']}: {desc}")
-    if mount:
-        lines.append(f"- {labels['team_workspace']}: `{mount}`")
-        lines.append(f"  - {labels['team_workspace_purpose']}")
-        if path:
-            lines.append(f"  - {labels['team_workspace_abs']}: `{path}`")
-    elif path:
-        lines.append(f"- {labels['team_workspace']}: `{path}`")
+    workspace = path or mount
+    if workspace:
+        lines.append(f"- {labels['team_workspace']}: `{workspace}`")
+    if path:
         lines.append(f"  - {labels['team_workspace_purpose']}")
     return "\n".join(lines) + "\n"
 

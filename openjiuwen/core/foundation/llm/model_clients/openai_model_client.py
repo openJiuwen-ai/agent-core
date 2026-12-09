@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 import inspect
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -17,6 +18,7 @@ from openjiuwen.core.common.exception.errors import ModelError, build_error
 from openjiuwen.core.common.logging import LogEventType, llm_logger, logger
 from openjiuwen.core.common.security.ssl_utils import SslUtils
 from openjiuwen.core.common.security.url_utils import UrlUtils
+from openjiuwen.core.common.security.user_config import UserConfig
 from openjiuwen.core.foundation.llm.headers_helper import (
     PROTECTED_HEADERS,
     build_base_headers,
@@ -279,17 +281,15 @@ def _should_omit_authorization(model_client_config: ModelClientConfig) -> bool:
 
 
 def _normalize_openai_base_url(api_base: str) -> str:
-    """Normalize host /v1 /chat/completions forms to an OpenAI SDK base_url.
-
-    An api_base already ending in a version segment (e.g. ``/v2``) is
-    kept as-is; only version-less host/root forms get ``/v1`` appended.
-    """
+    """Preserve custom base paths and default host-only URLs to /v1."""
     base = str(api_base or "").strip().rstrip("/")
     if not base:
         return base
     if base.endswith("/chat/completions"):
         base = base[: -len("/chat/completions")].rstrip("/")
-    if re.search(r"/v\d+$", base):
+    # Parse a bare host or host:port as an authority without changing the URL.
+    parsed_base = base if "://" in base or base.startswith("//") else f"//{base}"
+    if urlsplit(parsed_base).path:
         return base
     return f"{base}/v1"
 
@@ -1865,35 +1865,35 @@ class OpenAIModelClient(BaseModelClient):
         """
         tracer_record_data = kwargs.pop("tracer_record_data", None)
         request_custom_headers = kwargs.pop("custom_headers", None)
-
-        # Build request parameters
-        params = self._build_request_params(
-            messages=messages,
-            tools=tools,
-            model=model,
-            temperature=temperature,
-            top_p=top_p,
-            stop=stop,
-            max_tokens=max_tokens,
-            stream=False,
-            **kwargs
-        )
-
-        effective_headers = self._build_request_headers(
-            self._base_headers,
-            request_custom_headers,
-        )
-        if effective_headers:
-            params["extra_headers"] = effective_headers
-
-        self._apply_model_specific_params(model, params)
-        self._move_openai_extra_body_extensions(params)
-        params = self._apply_disabled_thinking_cache(params)
-        if tracer_record_data:
-            await tracer_record_data(llm_params=params)
-
+        params: Dict[str, Any] = {}
         async_client = None
         try:
+            # Build request parameters inside try so large-context OOMs are wrapped cleanly.
+            params = self._build_request_params(
+                messages=messages,
+                tools=tools,
+                model=model,
+                temperature=temperature,
+                top_p=top_p,
+                stop=stop,
+                max_tokens=max_tokens,
+                stream=False,
+                **kwargs
+            )
+
+            effective_headers = self._build_request_headers(
+                self._base_headers,
+                request_custom_headers,
+            )
+            if effective_headers:
+                params["extra_headers"] = effective_headers
+
+            self._apply_model_specific_params(model, params)
+            self._move_openai_extra_body_extensions(params)
+            params = self._apply_disabled_thinking_cache(params)
+            if tracer_record_data:
+                await tracer_record_data(llm_params=params)
+
             await trigger(
                 LLMCallEvents.LLM_INPUT,
                 model_name=params.get("model"),
@@ -1960,28 +1960,18 @@ class OpenAIModelClient(BaseModelClient):
             return assistant_message
 
         except Exception as e:
-            await trigger(
-                LLMCallEvents.LLM_CALL_ERROR,
-                model_name=params.get("model"),
-                model_provider=self.model_client_config.client_provider,
+            error_detail = _format_exception_detail(e)
+            await self._record_llm_call_error(
+                log_message="OpenAI API async invoke error.",
+                params=params,
+                fallback_model=model,
                 is_stream=False,
-                error=e)
-            llm_logger.error(
-                "OpenAI API async invoke error.",
-                event_type=LogEventType.LLM_CALL_ERROR,
-                model_name=params.get("model"),
-                model_provider=self.model_client_config.client_provider,
-                messages=params.get("messages"),
-                tools=params.get("tools"),
-                temperature=params.get("temperature"),
-                top_p=params.get("top_p"),
-                max_tokens=params.get("max_tokens"),
-                is_stream=False,
-                exception=_format_exception_detail(e)
+                error=e,
+                error_detail=error_detail,
             )
             raise build_error(
                 StatusCode.MODEL_CALL_FAILED,
-                error_msg=f"openAI API async invoke error: {_format_exception_detail(e)}"
+                error_msg=f"openAI API async invoke error: {error_detail}"
             ) from e
         finally:
             # Only close clients we own (fallback path). Shared/pooled clients
@@ -1989,6 +1979,61 @@ class OpenAIModelClient(BaseModelClient):
             # shared transport.
             if async_client is not None and not self._use_shared_client():
                 await async_client.close()
+
+    async def _record_llm_call_error(
+        self,
+        *,
+        log_message: str,
+        params: Dict[str, Any],
+        fallback_model: Optional[str],
+        is_stream: bool,
+        error: Exception,
+        error_detail: str,
+    ) -> None:
+        """Emit error callback and log safely without masking primary exceptions."""
+        model_name = params.get("model") or fallback_model or getattr(self.model_config, "model_name", None)
+        model_provider = self.model_client_config.client_provider
+        try:
+            await trigger(
+                LLMCallEvents.LLM_CALL_ERROR,
+                model_name=model_name,
+                model_provider=model_provider,
+                is_stream=is_stream,
+                error=error,
+            )
+        except Exception as exc:
+            logger.debug("LLM_CALL_ERROR trigger failed: %s", exc)
+
+        log_kwargs: Dict[str, Any] = {
+            "event_type": LogEventType.LLM_CALL_ERROR,
+            "model_name": model_name,
+            "model_provider": model_provider,
+            "temperature": params.get("temperature"),
+            "top_p": params.get("top_p"),
+            "max_tokens": params.get("max_tokens"),
+            "is_stream": is_stream,
+            "exception": error_detail,
+        }
+        if not UserConfig.is_sensitive():
+            log_kwargs["messages"] = params.get("messages")
+            log_kwargs["tools"] = params.get("tools")
+        try:
+            llm_logger.error(log_message, **log_kwargs)
+        except Exception:
+            try:
+                llm_logger.error(
+                    log_message,
+                    event_type=LogEventType.LLM_CALL_ERROR,
+                    model_name=model_name,
+                    model_provider=model_provider,
+                    is_stream=is_stream,
+                    exception=error_detail,
+                )
+            except Exception as exc:
+                logger.debug(
+                    "Failed to emit fallback LLM_CALL_ERROR log: %s",
+                    exc,
+                )
 
     async def stream(
             self,
@@ -2023,44 +2068,44 @@ class OpenAIModelClient(BaseModelClient):
         """
         tracer_record_data = kwargs.pop("tracer_record_data", None)
         request_custom_headers = kwargs.pop("custom_headers", None)
-
-        # Build request parameters
-        params = self._build_request_params(
-            messages=messages,
-            tools=tools,
-            temperature=temperature,
-            top_p=top_p,
-            model=model,
-            stop=stop,
-            max_tokens=max_tokens,
-            stream=True,
-            **kwargs
-        )
-
-        # OpenAI-compatible streaming responses only include usage on the final
-        # chunk when include_usage is explicitly requested.
-        stream_options = params.get("stream_options")
-        if isinstance(stream_options, dict):
-            stream_options.setdefault("include_usage", True)
-        elif stream_options is None:
-            params["stream_options"] = {"include_usage": True}
-
-        effective_headers = self._build_request_headers(
-            self._base_headers,
-            request_custom_headers,
-        )
-        if effective_headers:
-            params["extra_headers"] = effective_headers
-
-        self._apply_model_specific_params(model, params)
-        self._move_openai_extra_body_extensions(params)
-        params = self._apply_disabled_thinking_cache(params)
-
-        if tracer_record_data:
-            await tracer_record_data(llm_params=params)
-
+        params: Dict[str, Any] = {}
         async_client = None
         try:
+            # Build request parameters inside try so large-context OOMs are wrapped cleanly.
+            params = self._build_request_params(
+                messages=messages,
+                tools=tools,
+                temperature=temperature,
+                top_p=top_p,
+                model=model,
+                stop=stop,
+                max_tokens=max_tokens,
+                stream=True,
+                **kwargs
+            )
+
+            # OpenAI-compatible streaming responses only include usage on the final
+            # chunk when include_usage is explicitly requested.
+            stream_options = params.get("stream_options")
+            if isinstance(stream_options, dict):
+                stream_options.setdefault("include_usage", True)
+            elif stream_options is None:
+                params["stream_options"] = {"include_usage": True}
+
+            effective_headers = self._build_request_headers(
+                self._base_headers,
+                request_custom_headers,
+            )
+            if effective_headers:
+                params["extra_headers"] = effective_headers
+
+            self._apply_model_specific_params(model, params)
+            self._move_openai_extra_body_extensions(params)
+            params = self._apply_disabled_thinking_cache(params)
+
+            if tracer_record_data:
+                await tracer_record_data(llm_params=params)
+
             await trigger(
                 LLMCallEvents.LLM_INPUT,
                 model_name=params.get("model"),
@@ -2191,24 +2236,13 @@ class OpenAIModelClient(BaseModelClient):
             # empty str(), which leaves the error log unactionable. Always
             # surface the exception type so the cause is identifiable.
             error_detail = _format_exception_detail(e)
-            await trigger(
-                LLMCallEvents.LLM_CALL_ERROR,
-                model_name=params.get("model"),
-                model_provider=self.model_client_config.client_provider,
+            await self._record_llm_call_error(
+                log_message="OpenAI API async stream error.",
+                params=params,
+                fallback_model=model,
                 is_stream=True,
-                error=e)
-            llm_logger.error(
-                "OpenAI API async stream error.",
-                event_type=LogEventType.LLM_CALL_ERROR,
-                model_name=params.get("model"),
-                model_provider=self.model_client_config.client_provider,
-                messages=params.get("messages"),
-                tools=params.get("tools"),
-                temperature=params.get("temperature"),
-                top_p=params.get("top_p"),
-                max_tokens=params.get("max_tokens"),
-                is_stream=True,
-                exception=error_detail
+                error=e,
+                error_detail=error_detail,
             )
             raise build_error(
                 StatusCode.MODEL_CALL_FAILED,

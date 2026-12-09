@@ -8,6 +8,11 @@ import sqlite3
 import struct
 import asyncio
 import contextlib
+import concurrent.futures
+import functools
+import hashlib
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Dict, Any, Set, TYPE_CHECKING
 from dataclasses import dataclass
@@ -30,8 +35,6 @@ def _cross_process_lock(lock_path: str, timeout: float = 30.0):
     the caller must NOT run the rebuild without the lock, so we fail loudly
     rather than silently proceeding and racing with another rebuild.
     """
-    import time
-
     ensure_dir(os.path.dirname(lock_path) or ".")
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
     acquired = False
@@ -89,7 +92,7 @@ from .internal import (
     hash_text, build_fts_query, bm25_rank_to_score, is_memory_path,
     split_query_tokens
 )
-from .embeddings import EmbeddingProvider, create_embedding_provider
+from .embeddings import EmbeddingAuthError, EmbeddingProvider, create_embedding_provider
 from .config import MemorySettings
 
 META_KEY = "memory_index_meta_v1"
@@ -107,6 +110,77 @@ INDEX_CACHE: Dict[str, 'MemoryIndexManager'] = {}
 # asyncio.Lock() would be a fresh instance each time and serialize nothing.
 # Python 3.10+ defers loop binding to first await, so defining at import is safe.
 _REBUILD_INTRAPROCESS_LOCK = asyncio.Lock()
+
+# SQLite 连接与文件索引只在专用单线程 worker 内执行：事件循环只负责调度。
+# 同一 db 路径的所有 manager 共用一个 worker，天然形成单写者；引用计数归零后回收线程。
+_DB_WORKERS: Dict[str, concurrent.futures.ThreadPoolExecutor] = {}
+_DB_WORKER_REFS: Dict[str, int] = {}
+_DB_WORKERS_LOCK = threading.Lock()
+
+# 全量重建需要真配置变化；锁冲突或短暂异常不得把它变成高频重试。
+MIN_FULL_REINDEX_INTERVAL_S = 300.0
+# embedding 凭据失效后只走 FTS，避免每个 chunk 都打一次 401。
+EMBEDDING_COOLDOWN_S = 600.0
+
+
+def _db_worker_key(db_path: str) -> str:
+    return os.path.normcase(os.path.abspath(db_path))
+
+
+def _acquire_db_worker(
+        db_path: str,
+) -> tuple[concurrent.futures.ThreadPoolExecutor, str]:
+    """Return this database's write worker and increase its reference count."""
+    key = _db_worker_key(db_path)
+    with _DB_WORKERS_LOCK:
+        worker = _DB_WORKERS.get(key)
+        if worker is None:
+            worker = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="memory-db",
+            )
+            _DB_WORKERS[key] = worker
+        _DB_WORKER_REFS[key] = _DB_WORKER_REFS.get(key, 0) + 1
+        return worker, key
+
+
+def _release_db_worker(key: str) -> None:
+    """Decrease the worker reference count and shut it down at zero."""
+    with _DB_WORKERS_LOCK:
+        refs = _DB_WORKER_REFS.get(key, 0) - 1
+        if refs > 0:
+            _DB_WORKER_REFS[key] = refs
+            return
+        _DB_WORKER_REFS.pop(key, None)
+        worker = _DB_WORKERS.pop(key, None)
+    if worker is not None:
+        worker.shutdown(wait=False)
+
+
+def _resolve_memory_db_path(store_path: str, memory_dir: str) -> str:
+    """Resolve the physical memory database path (single source of truth)."""
+    if os.path.isabs(store_path):
+        return store_path
+    workspace_name = os.path.basename(memory_dir)
+    if store_path.startswith(f"{workspace_name}/") or store_path.startswith(f"{workspace_name}\\"):
+        store_path = store_path[len(workspace_name) + 1:]
+    return os.path.join(memory_dir, store_path)
+
+
+def _embedding_config_fingerprint(config: Any) -> str:
+    """Stable, non-secret fingerprint of the caller's embedding configuration."""
+    if config is None:
+        return "none"
+    api_key = getattr(config, "api_key", "") or ""
+    base_url = getattr(config, "base_url", "") or ""
+    model_name = getattr(config, "model_name", "") or ""
+    key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+    return f"{base_url}|{model_name}|{key_hash}"
+
+
+def _read_text(abs_path: str) -> str:
+    with open(abs_path, "r", encoding="utf-8", errors="replace") as handle:
+        return handle.read()
 
 
 @dataclass
@@ -143,11 +217,11 @@ def _open_database(db_path: str) -> sqlite3.Connection:
     """Open SQLite database."""
     ensure_dir(os.path.dirname(db_path) or ".")
 
-    conn = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
+    conn = sqlite3.connect(db_path, timeout=2.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    # busy_timeout lets SQLite wait (up to ms) for a lock instead of failing
-    # immediately with "database is locked" when another process is writing.
-    conn.execute("PRAGMA busy_timeout=10000")
+    # 写操作已串行到专用 worker，锁等待只用于吸收跨进程短冲突；
+    # 失败要快，再由调用方降级/重试，不能把长锁等待带回事件循环。
+    conn.execute("PRAGMA busy_timeout=2000")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
 
@@ -246,6 +320,15 @@ class MemoryIndexManager:
         self.session_warm: Set[str] = set()
         self.closed = False
 
+        self._db_worker: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._db_worker_key: Optional[str] = None
+        self._sync_lock: asyncio.Lock = asyncio.Lock()
+        self._sync_requested = False
+        self._sync_requested_force = False
+        self._last_full_reindex_at: Optional[float] = None
+        self._embedding_blocked_until: Optional[float] = None
+        self._cache_key: Optional[str] = None
+
         self.fts_enabled = settings.store.get("fts", {}).get("enabled", True)
         self.vector_enabled = settings.store.get("vector", {}).get("enabled", True)
         self.cache_enabled = settings.cache.get("enabled", True)
@@ -289,26 +372,36 @@ class MemoryIndexManager:
         Returns:
             MemoryIndexManager instance, or None if memory is disabled.
         """
-        node_path = params.workspace.get_node_path(params.node_name)
-        memory_dir = str(node_path) if node_path else ""
-        cache_key = f"{params.agent_id}:{params.node_name}:{memory_dir}"
-
-        if cache_key in INDEX_CACHE:
-            manager = INDEX_CACHE[cache_key]
-            if not manager.closed:
-                return manager
-
         settings = params.settings or MemorySettings()
+
         manager = cls(params.agent_id, params.workspace, settings, params.node_name)
         manager.embedding_config = params.embedding_config
         manager.sys_operation = params.sys_operation
+        # 缓存键包含调用方 settings 与 embedding 配置指纹：同一物理库 + 同一配置
+        # 才复用 manager；不同配置不能因为路径相同而静默拿到别人的 provider。
+        cache_key = manager._make_cache_key()
 
+        if cache_key in INDEX_CACHE:
+            cached = INDEX_CACHE[cache_key]
+            if not cached.closed:
+                # 同一物理库 + 同一配置的调用方共享实例；sys_operation 不参与
+                # 缓存键，命中时保留首建实例的读写语义，差异必须可观测。
+                if cached.sys_operation is not manager.sys_operation:
+                    logger.warning(
+                        "Memory manager cache hit for agent %s reuses another agent's "
+                        "sys_operation; file access follows the first caller",
+                        manager.agent_id,
+                    )
+                return cached
+
+        manager._cache_key = cache_key
         try:
             await manager.initialize()
             INDEX_CACHE[cache_key] = manager
             return manager
         except Exception as e:
             logger.error(f"Failed to initialize memory manager: {e}")
+            await manager.close()
             return None
 
     async def initialize(self) -> None:
@@ -319,10 +412,11 @@ class MemoryIndexManager:
             self._event_loop = None
 
         self.db_path = self._resolve_db_path()
-        self.db = _open_database(self.db_path)
-        self._ensure_schema()
+        self._db_worker, self._db_worker_key = _acquire_db_worker(self.db_path)
+        self.db = await self._db(_open_database, self.db_path)
+        await self._db(self._ensure_schema)
         await self._initialize_provider()
-        await self._load_vector_extension()
+        await self._db(self._load_vector_extension)
 
         # Embedding 配置变化时，清空索引表数据后重新索引，而不是在脏库上做增量 reindex。
         # 原因：旧库的向量表里残留着旧模型/旧维度的向量行，且其 rowid 与重新写入的 chunks
@@ -340,22 +434,27 @@ class MemoryIndexManager:
         # 但 files/chunks 行未动，增量 sync 会因 hash 未变而跳过重建、留下空 FTS 表，
         # 必须 force=True 全量重写。
         config_rebuild = await self._needs_rebuild_on_config_change()
-        fts_migration = self._needs_fts_migration_reindex()
-        if config_rebuild or fts_migration:
-            lock_path = self._rebuild_lock_path()
-            async with _REBUILD_INTRAPROCESS_LOCK:  # 本进程内串行（多个 manager 实例同进程时）
-                with _cross_process_lock(lock_path, timeout=120.0):
-                    # 持锁后再检测一次：可能在等锁期间，别的进程已完成重建、meta 已更新。
-                    if await self._needs_rebuild_on_config_change():
-                        self._clear_index_tables()
-                        # 在锁内一次跑完整个重建，释放锁时表已是完整的新索引，避免别的
-                        # 进程看到半成品（chunks 有数据但向量表空）。
-                        await self.sync(reason="initial")
-                    elif self._needs_fts_migration_reindex():
-                        # config 没变，必须 force=True 才会重写未变文件，填满 trigram 表。
-                        await self.sync(reason="fts_migration", force=True)
-        else:
-            await self.sync(reason="initial")
+        fts_migration = await self._db(self._needs_fts_migration_reindex)
+        try:
+            if config_rebuild or fts_migration:
+                lock_path = self._rebuild_lock_path()
+                async with _REBUILD_INTRAPROCESS_LOCK:  # 本进程内串行（多个 manager 实例同进程时）
+                    with _cross_process_lock(lock_path, timeout=120.0):
+                        # 持锁后再检测一次：可能在等锁期间，别的进程已完成重建、meta 已更新。
+                        if await self._needs_rebuild_on_config_change():
+                            await self._db(self._clear_index_tables)
+                            # 在锁内一次跑完整个重建，释放锁时表已是完整的新索引，避免别的
+                            # 进程看到半成品（chunks 有数据但向量表空）。
+                            await self.sync(reason="initial")
+                        elif await self._db(self._needs_fts_migration_reindex):
+                            # config 没变，必须 force=True 才会重写未变文件，填满 trigram 表。
+                            await self.sync(reason="fts_migration", force=True)
+            else:
+                await self.sync(reason="initial")
+        except Exception as exc:
+            # 首次同步失败只影响本轮索引；manager 保持可用，后续 interval/watch
+            # 触发会继续重试，不能让单个坏文件或一次锁冲突禁用整个记忆功能。
+            logger.error("Initial memory sync failed; manager remains available: %s", exc)
 
         if self.settings.sync.get("watch", True):
             self._setup_file_watcher()
@@ -363,6 +462,40 @@ class MemoryIndexManager:
         self._ensure_interval_sync()
 
         logger.info(f"Memory manager initialized for agent: {self.agent_id}")
+
+    async def _db(self, fn, *args, **kwargs):
+        """Run a blocking DB/file operation on this database's single worker."""
+        if self._db_worker is None:
+            self._db_worker, self._db_worker_key = _acquire_db_worker(self.db_path)
+        loop = asyncio.get_running_loop()
+        call = functools.partial(fn, *args, **kwargs)
+        return await loop.run_in_executor(self._db_worker, call)
+
+    def _release_db_worker(self) -> None:
+        key = self._db_worker_key
+        if key is None:
+            return
+        self._db_worker_key = None
+        self._db_worker = None
+        _release_db_worker(key)
+
+    def _make_cache_key(self) -> str:
+        db_path = _resolve_memory_db_path(
+            self.settings.store.get("path", "memory.db"),
+            self.memory_dir,
+        )
+        config = {
+            "sources": self.settings.sources,
+            "chunking": self.settings.chunking,
+            "query": self.settings.query,
+            "store": self.settings.store,
+            "cache": self.settings.cache,
+            "model": self.settings.model,
+            "embedding": _embedding_config_fingerprint(self.embedding_config),
+        }
+        payload = json.dumps(config, sort_keys=True, ensure_ascii=False, default=str)
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+        return f"{os.path.normcase(os.path.abspath(db_path))}#{digest}"
 
     def _rebuild_lock_path(self) -> str:
         """Path to the cross-process rebuild lock file (next to the DB)."""
@@ -376,6 +509,9 @@ class MemoryIndexManager:
         mismatched index in place. Returns False when there is no prior index — in
         that case ``sync`` builds the index normally, nothing to rebuild.
         """
+        return await self._db(self._needs_rebuild_on_config_change_sync)
+
+    def _needs_rebuild_on_config_change_sync(self) -> bool:
         try:
             cursor = self.db.execute(
                 "SELECT value FROM meta WHERE key = ?", (META_KEY,)
@@ -384,9 +520,11 @@ class MemoryIndexManager:
             if not row:
                 return False
             meta = json.loads(row["value"])
-            if meta.get("provider") != self.provider.id:
+            provider_id = self.provider.id if self.provider else None
+            provider_model = self.provider.model if self.provider else None
+            if meta.get("provider") != provider_id:
                 return True
-            if meta.get("model") != self.provider.model:
+            if meta.get("model") != provider_model:
                 return True
             if meta.get("providerKey") != self.provider_key:
                 return True
@@ -437,11 +575,11 @@ class MemoryIndexManager:
         constraint, so a plain DELETE clears it for re-indexing. And unlike the
         vector table it is never recreated after init — ``_ensure_schema`` (the
         only place that creates it) runs once *before* this method; the later
-        ``sync``/``_index_chunk`` path only INSERTs into it. Dropping it here
+        ``sync``/``_insert_chunk`` path only INSERTs into it. Dropping it here
         would leave ``fts_available`` True but the table gone, so every FTS
         insert (debug-swallowed) and keyword search (returns [] silently) fails
         for the rest of this instance's life. DELETE keeps the structure so
-        ``_index_chunk`` can repopulate it during the rebuild.
+        ``_insert_chunk`` can repopulate it during the rebuild.
         """
         if not self.db:
             return
@@ -493,15 +631,10 @@ class MemoryIndexManager:
 
         确保向量数据库索引文件存放在与 MEMORY.md 同目录 (workspace/agent/memory/)
         """
-        store_path = self.settings.store.get("path", "memory.db")
-        if os.path.isabs(store_path):
-            return store_path
-
-        workspace_name = os.path.basename(self.memory_dir)
-        if store_path.startswith(f"{workspace_name}/") or store_path.startswith(f"{workspace_name}\\"):
-            store_path = store_path[len(workspace_name) + 1:]
-
-        return os.path.join(self.memory_dir, store_path)
+        return _resolve_memory_db_path(
+            self.settings.store.get("path", "memory.db"),
+            self.memory_dir,
+        )
 
     def _ensure_schema(self) -> None:
         """Ensure database schema exists."""
@@ -661,8 +794,8 @@ class MemoryIndexManager:
             logger.error(f"Failed to initialize embedding provider: {e}")
             raise
 
-    async def _load_vector_extension(self) -> None:
-        """Load sqlite-vec extension."""
+    def _load_vector_extension(self) -> None:
+        """Load sqlite-vec extension (runs on the database worker)."""
         if not self.vector_enabled or not self.db:
             return
 
@@ -850,11 +983,32 @@ class MemoryIndexManager:
             reason: Optional[str] = None,
             force: bool = False
     ) -> None:
-        """Synchronize memory index."""
+        """Synchronize memory index.
+
+        Concurrent triggers (watch / search / interval) coalesce: the running
+        sync stays in charge and requests one follow-up pass instead of letting
+        every trigger start its own reindex.
+        """
         if self.closed:
             return
+        if self._sync_lock.locked():
+            self._sync_requested = True
+            self._sync_requested_force = self._sync_requested_force or force
+            return
 
+        async with self._sync_lock:
+            await self._sync_once(reason, force)
+            while self._sync_requested and not self.closed:
+                follow_force = self._sync_requested_force
+                self._sync_requested = False
+                self._sync_requested_force = False
+                await self._sync_once(reason, force=follow_force)
+
+    async def _sync_once(self, reason: Optional[str], force: bool) -> None:
         needs_full_reindex = force or await self._should_full_reindex()
+
+        if needs_full_reindex and not force and not self._claim_full_reindex():
+            needs_full_reindex = False
 
         if needs_full_reindex:
             logger.info(f"Running full reindex (reason: {reason or 'unknown'})...")
@@ -870,8 +1024,26 @@ class MemoryIndexManager:
         if "sessions" in self.settings.sources:
             await self._sync_session_files()
 
+    def _claim_full_reindex(self) -> bool:
+        """Allow at most one full reindex per interval unless explicitly forced."""
+        now = time.monotonic()
+        if self._last_full_reindex_at is not None:
+            elapsed = now - self._last_full_reindex_at
+            if elapsed < MIN_FULL_REINDEX_INTERVAL_S:
+                logger.warning(
+                    "Skip full reindex: last run %.0fs ago (min interval %.0fs)",
+                    elapsed,
+                    MIN_FULL_REINDEX_INTERVAL_S,
+                )
+                return False
+        self._last_full_reindex_at = now
+        return True
+
     async def _should_full_reindex(self) -> bool:
         """Check if full reindex is needed."""
+        return await self._db(self._should_full_reindex_sync)
+
+    def _should_full_reindex_sync(self) -> bool:
         try:
             cursor = self.db.execute(
                 "SELECT value FROM meta WHERE key = ?",
@@ -906,6 +1078,13 @@ class MemoryIndexManager:
 
             return False
 
+        except sqlite3.OperationalError as e:
+            if "locked" in str(e).lower() or "busy" in str(e).lower():
+                # 锁冲突只说明当前写者繁忙，不代表索引失效；升级全量只会放大锁竞争。
+                logger.warning("Meta read blocked by db lock; keep incremental sync")
+                return False
+            logger.warning(f"Failed to check meta: {e}")
+            return True
         except Exception as e:
             logger.warning(f"Failed to check meta: {e}")
             return True
@@ -938,7 +1117,7 @@ class MemoryIndexManager:
         if self.vector_available and self.vector_dims:
             meta["vectorDims"] = self.vector_dims
 
-        self._write_meta(meta)
+        await self._db(self._write_meta, meta)
 
     async def _sync_memory_files(self, force: bool = False) -> None:
         """Sync memory files.
@@ -951,7 +1130,7 @@ class MemoryIndexManager:
         get re-embedded under the new model/dims. This is the intended meaning
         of "re-index already-indexed files on vector config switch" — not skip.
         """
-        files = list_memory_files(self.workspace, node_name=self.node_name)
+        files = await asyncio.to_thread(list_memory_files, self.workspace, node_name=self.node_name)
 
         logger.debug(f"Syncing {len(files)} memory files (force={force})")
 
@@ -959,25 +1138,31 @@ class MemoryIndexManager:
 
         for filepath in files:
             base_dir = self._get_base_dir_for_file(filepath)
-            entry = await build_file_entry(filepath, base_dir)
+            entry = await asyncio.to_thread(build_file_entry, filepath, base_dir)
             active_paths.add(entry["path"])
 
             if not force:
-                cursor = self.db.execute(
-                    "SELECT hash FROM files WHERE path = ? AND source = ?",
-                    (entry["path"], "memory")
-                )
-                row = cursor.fetchone()
-
-                if row and row["hash"] == entry["hash"]:
+                current_hash = await self._db(self._get_file_hash, entry["path"], "memory")
+                if current_hash == entry["hash"]:
                     continue
 
             await self._index_file(entry, "memory")
 
-        cursor = self.db.execute("SELECT path FROM files WHERE source = ?", ("memory",))
-        for row in cursor.fetchall():
-            if row["path"] not in active_paths:
-                self._remove_file_from_index(row["path"])
+        indexed_paths = await self._db(self._list_indexed_paths, "memory")
+        for path in indexed_paths:
+            if path not in active_paths:
+                await self._db(self._remove_file_from_index, path)
+
+    def _get_file_hash(self, path: str, source: str) -> Optional[str]:
+        row = self.db.execute(
+            "SELECT hash FROM files WHERE path = ? AND source = ?",
+            (path, source),
+        ).fetchone()
+        return row["hash"] if row else None
+
+    def _list_indexed_paths(self, source: str) -> List[str]:
+        cursor = self.db.execute("SELECT path FROM files WHERE source = ?", (source,))
+        return [row["path"] for row in cursor.fetchall()]
 
     def _get_base_dir_for_file(self, filepath: str) -> str:
         """Get the base directory for calculating relative path of a file."""
@@ -995,98 +1180,113 @@ class MemoryIndexManager:
         if not os.path.exists(sessions_dir):
             return
 
-        session_files = []
-        for root, _, files in os.walk(sessions_dir):
-            for f in files:
-                if f.endswith(".jsonl"):
-                    session_files.append(os.path.join(root, f))
+        session_files = await asyncio.to_thread(self._collect_session_files, sessions_dir)
 
         logger.debug(f"Syncing {len(session_files)} session files (force={force})")
 
         active_paths = set()
         for session_file in session_files:
-            entry = await build_file_entry(session_file, self.memory_dir)
+            entry = await asyncio.to_thread(build_file_entry, session_file, self.memory_dir)
             active_paths.add(entry["path"])
 
             if not force:
-                cursor = self.db.execute(
-                    "SELECT hash FROM files WHERE path = ? AND source = ?",
-                    (entry["path"], "sessions")
-                )
-                row = cursor.fetchone()
-
-                if row and row["hash"] == entry["hash"]:
+                current_hash = await self._db(self._get_file_hash, entry["path"], "sessions")
+                if current_hash == entry["hash"]:
                     continue
 
             await self._index_file(entry, "sessions")
 
-        cursor = self.db.execute("SELECT path FROM files WHERE source = ?", ("sessions",))
-        for row in cursor.fetchall():
-            if row["path"] not in active_paths:
-                self._remove_file_from_index(row["path"])
+        indexed_paths = await self._db(self._list_indexed_paths, "sessions")
+        for path in indexed_paths:
+            if path not in active_paths:
+                await self._db(self._remove_file_from_index, path)
+
+    @staticmethod
+    def _collect_session_files(sessions_dir: str) -> List[str]:
+        session_files = []
+        for root, _, files in os.walk(sessions_dir):
+            for name in files:
+                if name.endswith(".jsonl"):
+                    session_files.append(os.path.join(root, name))
+        return session_files
 
     async def _index_file(self, entry: Dict[str, Any], source: str) -> None:
-        """Index a single file."""
-        try:
-            if self.sys_operation:
-                read_result = await self.sys_operation.fs().read_file(entry["absPath"])
-                content = read_result.data.content
-            else:
-                logger.error("no available sys_operation when _index_file")
-            chunks = chunk_markdown(content, self.settings.chunking)
+        """Index a single file.
 
+        File reading/chunking run outside the event loop. Embeddings are
+        prefetched before the write transaction so the SQLite write lock is
+        never held across an HTTP await. A single unreadable file must not
+        abort the whole sync pass or initialize().
+        """
+        try:
+            content = await self._read_memory_file(entry["absPath"])
+            if content is None:
+                logger.warning("Skip indexing %s: file content unavailable", entry["path"])
+                return
+            chunks = await asyncio.to_thread(chunk_markdown, content, self.settings.chunking)
+            prepared: List[tuple] = []
+            for chunk in chunks:
+                prepared.append((chunk, await self._get_embedding(chunk.text)))
+            await self._db(self._write_file_index, entry, source, prepared)
+        except Exception as exc:
+            logger.error("Failed to index file %s: %s", entry["path"], exc)
+
+    async def _read_memory_file(self, abs_path: str) -> Optional[str]:
+        if self.sys_operation:
+            read_result = await self.sys_operation.fs().read_file(abs_path)
+            # 非 0 状态码与缺失 data 都表示读取失败；不能把失败当成空文件，
+            # 否则会用真实 hash 写 files 行，后续 sync 因 hash 未变而永不重读。
+            if read_result.code != 0 or read_result.data is None:
+                return None
+            return read_result.data.content or ""
+        return await asyncio.to_thread(_read_text, abs_path)
+
+    def _write_file_index(self, entry: Dict[str, Any], source: str, prepared: List[tuple]) -> None:
+        try:
             # Before deleting the old chunks, drop their vector rows too —
-            # otherwise re-indexing a file (force reindex / hash change) leaves
-            # orphan vectors in chunks_vec whose rowids no longer match any chunk
-            # (the new chunks get fresh rowids), polluting the index and breaking
-            # the rowid join used by search.
+            # otherwise re-indexing a file leaves orphan vectors whose rowids no
+            # longer match any chunk.
             old_rowids = []
-            for r in self.db.execute(
-                "SELECT rowid FROM chunks WHERE path = ?", (entry["path"],)
+            for row in self.db.execute(
+                    "SELECT rowid FROM chunks WHERE path = ?", (entry["path"],)
             ).fetchall():
-                old_rowids.append(r["rowid"])
+                old_rowids.append(row["rowid"])
             if self.vector_available:
-                for rid in old_rowids:
+                for rowid in old_rowids:
                     try:
-                        self.db.execute(
-                            f"DELETE FROM {VECTOR_TABLE} WHERE rowid = ?", (rid,)
-                        )
-                    except sqlite3.Error as e:
-                        logger.debug(f"Skipping orphan vector row delete (rowid={rid}): {e}")
+                        self.db.execute(f"DELETE FROM {VECTOR_TABLE} WHERE rowid = ?", (rowid,))
+                    except sqlite3.Error as exc:
+                        logger.debug("Skipping orphan vector delete (rowid=%s): %s", rowid, exc)
 
             self.db.execute("DELETE FROM chunks WHERE path = ?", (entry["path"],))
             if self.fts_available:
                 try:
                     self.db.execute(f"DELETE FROM {FTS_TABLE} WHERE path = ?", (entry["path"],))
-                except sqlite3.Error as e:
-                    logger.debug(f"Skipping FTS delete for {entry['path']}: {e}")
+                except sqlite3.Error as exc:
+                    logger.debug("Skipping FTS delete for %s: %s", entry["path"], exc)
 
-            for chunk in chunks:
-                await self._index_chunk(entry["path"], source, chunk)
+            for chunk, embedding in prepared:
+                self._insert_chunk(entry["path"], source, chunk, embedding)
 
             self.db.execute("""
                 INSERT OR REPLACE INTO files (path, source, hash, mtime, size)
                 VALUES (?, ?, ?, ?, ?)
             """, (entry["path"], source, entry["hash"], entry["mtimeMs"], entry["size"]))
-
             self.db.commit()
 
-        except Exception as e:
-            logger.error(f"Failed to index file {entry['path']}: {e}")
+        except Exception as exc:
+            logger.error("Failed to index file %s: %s", entry["path"], exc)
             self.db.rollback()
 
-    async def _index_chunk(
+    def _insert_chunk(
             self,
             file_path: str,
             source: str,
-            chunk: MemoryChunk
+            chunk: MemoryChunk,
+            embedding: Optional[List[float]],
     ) -> None:
-        """Index a single chunk."""
         chunk_id = f"{file_path}:{chunk.start_line}:{chunk.end_line}"
         chunk_hash = hash_text(chunk.text)
-
-        embedding = await self._get_embedding(chunk.text)
-
         model_name = self.provider.model if self.provider else None
 
         cursor = self.db.execute("""
@@ -1098,7 +1298,7 @@ class MemoryIndexManager:
             chunk_id, file_path, source, chunk.start_line, chunk.end_line,
             chunk_hash, model_name, chunk.text,
             vector_to_blob(embedding) if embedding else None,
-            int(asyncio.get_event_loop().time()) if self._event_loop else 0
+            int(time.time()) if self._event_loop else 0,
         ))
         row = cursor.fetchone()
         chunk_rowid = row["rowid"] if row else None
@@ -1109,8 +1309,8 @@ class MemoryIndexManager:
                     INSERT OR REPLACE INTO {FTS_TABLE} (rowid, id, path, source, text)
                     VALUES (?, ?, ?, ?, ?)
                 """, (chunk_rowid, chunk_id, file_path, source, chunk.text))
-            except Exception as e:
-                logger.debug(f"Failed to insert into FTS: {e}")
+            except Exception as exc:
+                logger.debug("Failed to insert into FTS: %s", exc)
 
         if self.vector_available and embedding and chunk_rowid:
             try:
@@ -1119,8 +1319,8 @@ class MemoryIndexManager:
                         INSERT OR REPLACE INTO {VECTOR_TABLE} (rowid, embedding)
                         VALUES (?, vec_f32(?))
                     """, (chunk_rowid, vector_to_blob(embedding)))
-            except Exception as e:
-                logger.debug(f"Failed to insert into vector table: {e}")
+            except Exception as exc:
+                logger.debug("Failed to insert into vector table: %s", exc)
 
     def _remove_file_from_index(self, file_path: str) -> None:
         """Remove file from index."""
@@ -1155,38 +1355,59 @@ class MemoryIndexManager:
         """Get embedding for text (with caching)."""
         if not self.provider:
             return None
+        if (
+            self._embedding_blocked_until is not None
+            and time.monotonic() < self._embedding_blocked_until
+        ):
+            return None
 
         text_hash = hash_text(text)
 
         if self.cache_enabled:
-            cursor = self.db.execute(f"""
-                SELECT embedding FROM {EMBEDDING_CACHE_TABLE}
-                WHERE provider = ? AND model = ? AND provider_key = ? AND hash = ?
-            """, (self.provider.id, self.provider.model, self.provider_key, text_hash))
-            row = cursor.fetchone()
-            if row:
-                return blob_to_vector(row["embedding"])
+            cached = await self._db(self._cache_get, text_hash)
+            if cached is not None:
+                return cached
 
         try:
             embedding = await self.provider.embed_query(text)
-
-            if self.cache_enabled:
-                self.db.execute(f"""
-                    INSERT OR REPLACE INTO {EMBEDDING_CACHE_TABLE}
-                    (provider, model, provider_key, hash, embedding, dims, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    self.provider.id, self.provider.model, self.provider_key,
-                    text_hash, vector_to_blob(embedding), len(embedding),
-                    int(asyncio.get_event_loop().time()) if self._event_loop else 0
-                ))
-                self.db.commit()
-
-            return embedding
-
-        except Exception as e:
-            logger.error(f"Failed to get embedding: {e}")
+        except EmbeddingAuthError as exc:
+            self._embedding_blocked_until = time.monotonic() + EMBEDDING_COOLDOWN_S
+            logger.error(
+                "Embedding auth failed; falling back to FTS for %.0fs: %s",
+                EMBEDDING_COOLDOWN_S,
+                exc,
+            )
             return None
+        except Exception as exc:
+            logger.error("Failed to get embedding: %s", exc)
+            return None
+
+        if self.cache_enabled:
+            await self._db(self._cache_put, text_hash, embedding)
+        return embedding
+
+    def _cache_get(self, text_hash: str) -> Optional[List[float]]:
+        if not self.provider:
+            return None
+        row = self.db.execute(f"""
+            SELECT embedding FROM {EMBEDDING_CACHE_TABLE}
+            WHERE provider = ? AND model = ? AND provider_key = ? AND hash = ?
+        """, (self.provider.id, self.provider.model, self.provider_key, text_hash)).fetchone()
+        return blob_to_vector(row["embedding"]) if row else None
+
+    def _cache_put(self, text_hash: str, embedding: List[float]) -> None:
+        if not self.provider:
+            return
+        self.db.execute(f"""
+            INSERT OR REPLACE INTO {EMBEDDING_CACHE_TABLE}
+            (provider, model, provider_key, hash, embedding, dims, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (
+            self.provider.id, self.provider.model, self.provider_key,
+            text_hash, vector_to_blob(embedding), len(embedding),
+            int(time.time()) if self._event_loop else 0,
+        ))
+        self.db.commit()
 
     async def search(
             self,
@@ -1221,7 +1442,7 @@ class MemoryIndexManager:
         keyword_results = []
         if hybrid.get("enabled", True) and self.fts_available:
             try:
-                keyword_results = await self._search_keyword(cleaned, candidates)
+                keyword_results = await self._db(self._search_keyword, cleaned, candidates)
             except Exception as e:
                 logger.debug(f"Keyword search failed: {e}")
 
@@ -1268,19 +1489,28 @@ class MemoryIndexManager:
     ) -> List[Dict[str, Any]]:
         """Search using vector similarity."""
         if not self.vector_enabled:
-            return await self._search_vector_fallback(query_vec, limit)
+            return await self._db(self._search_vector_fallback, query_vec, limit)
 
         if not self.vector_dims:
             if not self.provider:
                 return []
-            sample = await self.provider.embed_query("sample")
-            self._ensure_vector_table(len(sample))
+            sample = await self._embed_query_with_timeout("sample")
+            if not sample:
+                return []
+            await self._db(self._ensure_vector_table, len(sample))
         else:
-            self._ensure_vector_table(self.vector_dims)
+            await self._db(self._ensure_vector_table, self.vector_dims)
 
         if not self.vector_available:
-            return await self._search_vector_fallback(query_vec, limit)
+            return await self._db(self._search_vector_fallback, query_vec, limit)
 
+        return await self._db(self._search_vector_sync, query_vec, limit)
+
+    def _search_vector_sync(
+            self,
+            query_vec: List[float],
+            limit: int
+    ) -> List[Dict[str, Any]]:
         try:
             query_blob = vector_to_blob(query_vec)
 
@@ -1331,9 +1561,9 @@ class MemoryIndexManager:
 
         except Exception as e:
             logger.debug(f"Vector search with sqlite-vec failed: {e}")
-            return await self._search_vector_fallback(query_vec, limit)
+            return self._search_vector_fallback(query_vec, limit)
 
-    async def _search_vector_fallback(
+    def _search_vector_fallback(
             self,
             query_vec: List[float],
             limit: int
@@ -1383,7 +1613,7 @@ class MemoryIndexManager:
         results.sort(key=lambda x: x["score"], reverse=True)
         return results[:limit]
 
-    async def _search_keyword(
+    def _search_keyword(
             self,
             query: str,
             limit: int
@@ -1503,21 +1733,15 @@ class MemoryIndexManager:
         return (f"source IN ({', '.join(['?'] * len(sources))})", sources)
 
     async def _embed_query_with_timeout(self, query: str) -> List[float]:
-        """Embed query with timeout."""
+        """Embed a query with timeout, reusing the index path's cache and auth circuit."""
         if not self.provider:
             return []
         try:
-            timeout = 60.0
-            return await asyncio.wait_for(
-                self.provider.embed_query(query),
-                timeout=timeout
-            )
+            embedding = await asyncio.wait_for(self._get_embedding(query), timeout=60.0)
         except asyncio.TimeoutError:
             logger.warning("Embedding query timed out")
             return []
-        except Exception as e:
-            logger.error(f"Embedding query failed: {e}")
-            return []
+        return embedding or []
 
     async def read_file(
             self,
@@ -1584,24 +1808,40 @@ class MemoryIndexManager:
         self.db.commit()
 
     def status(self) -> Dict[str, Any]:
-        """Get memory system status."""
-        if not self.db:
+        """Get memory system status.
+
+        Uses a short-lived connection so the synchronous ``status()`` API is
+        safe to call off the database worker. Intended for low-frequency
+        monitoring/debugging; do not poll it in a tight loop.
+        """
+        if not self.db_path or not os.path.isfile(self.db_path):
+            return {"available": False}
+        try:
+            conn = _open_database(self.db_path)
+        except Exception as exc:
+            logger.warning("Failed to open memory db for status: %s", exc)
             return {"available": False}
 
-        cursor = self.db.execute("SELECT COUNT(*) as count FROM files")
-        file_count = cursor.fetchone()["count"]
+        try:
+            file_count = conn.execute("SELECT COUNT(*) as count FROM files").fetchone()["count"]
+            chunk_count = conn.execute("SELECT COUNT(*) as count FROM chunks").fetchone()["count"]
+            source_rows = conn.execute("""
+                SELECT source, COUNT(*) as files
+                FROM files
+                GROUP BY source
+            """).fetchall()
+            cache_count = conn.execute(
+                f"SELECT COUNT(*) as count FROM {EMBEDDING_CACHE_TABLE}"
+            ).fetchone()["count"]
+        except sqlite3.Error as exc:
+            logger.debug("Failed to read memory db status: %s", exc)
+            return {"available": False}
+        finally:
+            conn.close()
 
-        cursor = self.db.execute("SELECT COUNT(*) as count FROM chunks")
-        chunk_count = cursor.fetchone()["count"]
-
-        cursor = self.db.execute("""
-                                 SELECT source, COUNT(*) as files
-                                 FROM files
-                                 GROUP BY source
-                                 """)
         source_counts = [
             {"source": str(row["source"]), "files": int(row["files"])}
-            for row in cursor.fetchall()
+            for row in source_rows
         ]
 
         return {
@@ -1625,17 +1865,9 @@ class MemoryIndexManager:
             },
             "cache": {
                 "enabled": self.cache_enabled,
-                "entries": int(self._get_cache_entry_count())
+                "entries": int(cache_count)
             }
         }
-
-    def _get_cache_entry_count(self) -> int:
-        """Get number of cache entries."""
-        try:
-            cursor = self.db.execute(f"SELECT COUNT(*) as count FROM {EMBEDDING_CACHE_TABLE}")
-            return cursor.fetchone()["count"]
-        except sqlite3.Error:
-            return 0
 
     async def close(self) -> None:
         """Close the memory manager."""
@@ -1658,14 +1890,28 @@ class MemoryIndexManager:
             except Exception:
                 logger.warning("File observer stopped")
 
-        if self.db:
-            self.db.close()
+        if self._sync_lock is not None:
+            async with self._sync_lock:
+                pass
 
-        cache_key = f"{self.agent_id}:{self.node_name}:{self.memory_dir}"
+        if self.db:
+            try:
+                await self._db(self._close_db)
+            except Exception as exc:
+                logger.warning("Failed to close memory db: %s", exc)
+
+        self._release_db_worker()
+
+        cache_key = self._cache_key or self._make_cache_key()
         if cache_key in INDEX_CACHE:
             del INDEX_CACHE[cache_key]
 
         logger.info("Memory manager closed")
+
+    def _close_db(self) -> None:
+        if self.db:
+            self.db.close()
+            self.db = None
 
 
 def clear_memory_manager_cache() -> None:

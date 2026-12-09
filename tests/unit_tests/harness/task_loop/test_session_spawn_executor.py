@@ -3,7 +3,7 @@
 """Tests for async browser capability delegation."""
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -50,3 +50,66 @@ async def test_executor_forwards_browser_capabilities_to_subagent_creation() -> 
     )
     subagent.prepare_task_resources.assert_awaited_once()
     subagent.cleanup_task_resources.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_task_failed_non_empty_for_empty_str_exception() -> None:
+    """Empty-str exceptions (e.g. bare MemoryError) must fall back to exception class name."""
+    from openjiuwen.core.controller.config import ControllerConfig
+    from openjiuwen.core.controller.modules.task_scheduler import TaskScheduler
+    from openjiuwen.core.controller.schema import EventType, TextDataFrame
+    from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
+    from openjiuwen.harness.task_loop.task_loop_event_executor import TaskLoopEventExecutor
+
+    task_manager = MagicMock()
+    task_manager.get_task = AsyncMock(return_value=[])
+    deep_agent = SimpleNamespace(
+        react_agent=MagicMock(invoke=AsyncMock(side_effect=MemoryError())),
+        loop_coordinator=None,
+        event_handler=None,
+    )
+    executor = TaskLoopEventExecutor(
+        SimpleNamespace(
+            config=MagicMock(),
+            ability_manager=MagicMock(),
+            context_engine=MagicMock(),
+            task_manager=task_manager,
+            event_queue=MagicMock(),
+        ),
+        deep_agent,
+    )
+    session = MagicMock()
+    session.get_session_id.return_value = "sess-mem"
+    state = SimpleNamespace(task_plan=SimpleNamespace(mark_in_progress=MagicMock(), mark_cancelled=MagicMock()))
+    with (
+        patch.object(TaskLoopEventExecutor, "_get_state", return_value=state),
+        patch.object(
+            TaskLoopEventExecutor,
+            "_get_plan_task",
+            return_value=SimpleNamespace(content="write chapter", description=None),
+        ),
+        patch.object(AgentCallbackContext, "fire", AsyncMock()),
+    ):
+        chunks = [chunk async for chunk in executor.execute_ability("task-mem", session)]
+
+    assert len(chunks) == 1
+    assert chunks[0].payload.type == EventType.TASK_FAILED
+    assert isinstance(chunks[0].payload.data[0], TextDataFrame)
+    assert chunks[0].payload.data[0].text == "MemoryError"
+    state.task_plan.mark_cancelled.assert_called_once_with("task-mem", "MemoryError")
+
+    scheduler = TaskScheduler(
+        config=ControllerConfig(),
+        task_manager=MagicMock(),
+        context_engine=MagicMock(),
+        ability_manager=MagicMock(),
+        event_queue=MagicMock(),
+        card=MagicMock(),
+    )
+    with (
+        patch.object(scheduler, "execute_task", AsyncMock(side_effect=MemoryError())),
+        patch.object(scheduler, "_handle_task_execution_failure", AsyncMock()) as mock_failure,
+        patch.object(scheduler, "_ensure_session_completion_signal", AsyncMock()),
+    ):
+        await scheduler._execute_task_wrapper("task-sched", session)  # pylint: disable=protected-access
+    mock_failure.assert_awaited_once_with("task-sched", session, "MemoryError")

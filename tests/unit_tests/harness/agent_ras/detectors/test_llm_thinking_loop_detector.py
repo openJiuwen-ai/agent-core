@@ -14,6 +14,7 @@ from openjiuwen.harness.agent_ras.config import LlmThinkingLoopConfig
 from openjiuwen.harness.agent_ras.detectors.llm_thinking_loop import (
     LlmThinkingLoopDetector,
     LoopDetector,
+    _clause_canonical,
     _clause_similarity,
     _extract_lexical_key,
 )
@@ -160,9 +161,12 @@ def _stream_chunk(text: str, chunk_type: str = "llm_output", member: str = "m") 
 class _CaptureAgents:
     def __init__(self, *, response: dict | str | None = None):
         self.calls: list[tuple[str, str, str, float]] = []
+        # has_progress=False：完整死锁判决（判官确认无推进），不被
+        # 缺字段兜底（semantic_deadlock_missing_progress_observe_only）降级。
         self._response = response or {
             "abnormal": True,
             "primary_fault": "semantic_deadlock",
+            "has_progress": False,
         }
 
     async def invoke_skill(self, *, role: str, skill_name: str, payload: str, timeout: float):
@@ -244,10 +248,14 @@ class TestSimilarClauses:
                 similar_clause_sim_threshold=0.9,
             )
         )
+        target = "明白，我先看看当前磁盘状况，再开始测试"
+        # Byte-identical clauses interleaved with distinct fillers: true
+        # literal repeat on the observe path, non-contiguous so suffix_cycle
+        # cannot fire first.
         core = (
-            "明白，我先看看当前磁盘状况和之前的工作上下文，再开始测试。"
-            "明白，我先看看当前磁盘状况和之前的工作进展，再开始测试。"
-            "明白，我先看看当前磁盘状况和之前的上下文，再开始测试。"
+            f"{target}。环境检查已经全部完成，等待后续操作安排。"
+            f"{target}。网络连通性验证通过，可以继续推进任务。"
+            f"{target}。"
         )
         # Prefix pad: L1/L2 FIFO keeps the tail within window_max_chars.
         text = ("前缀填充。" * 10) + core
@@ -263,13 +271,14 @@ class TestSimilarClauses:
         assert k1 == k2
         assert "1" not in k1 and "2" not in k2
 
-    def test_p_l2_identical_step_bodies_detected(self):
-        """Incrementing steps with identical bodies must hit L2 (no enum exempt)."""
+    def test_p_l2_cn_step_digit_variants_not_detected(self):
+        """Incident 23a3d8a4: CN steps with identical bodies but incrementing
+        digits are enum-variant edges — no longer trip L1/L2 (left to the L3
+        semantic judge)."""
         text = "。".join(f"第{i}步：检查配置是否正确" for i in range(1, 6))
         detector = LoopDetector(min_text_length=10, similar_clause_sim_threshold=0.95)
         result = detector.detect(text, threshold=5)
-        assert result.detected is True
-        assert result.mode == "similar_clauses"
+        assert result.detected is False
 
     def test_p_l2_different_step_bodies_not_detected(self):
         """Incrementing steps that do different work stay below similarity threshold."""
@@ -296,8 +305,9 @@ class TestSimilarClauses:
         assert result.detected is True
         assert result.mode == "similar_clauses"
 
-    def test_p_l2_paraphrase_loop_still_detected(self):
-        """Digit-free paraphrase loop must still hit L2 (regression vs scenario-3 fix)."""
+    def test_p_l2_paraphrase_loop_left_to_l3_judge(self):
+        """① two-tier edges: digit-free paraphrase cycles no longer trip L2 —
+        only byte-identical clauses count; gray shapes go to the L3 judge."""
         text = "。".join([
             "我需要再确认一下当前磁盘空间和网络连接是否正常",
             "我需要再确认一下当前磁盘空间和网络是否正常",
@@ -307,8 +317,7 @@ class TestSimilarClauses:
         ])
         detector = LoopDetector(min_text_length=10, similar_clause_sim_threshold=0.95)
         result = detector.detect(text, threshold=5)
-        assert result.detected is True
-        assert result.mode == "similar_clauses"
+        assert result.detected is False
 
     def test_n_s3_research_p_list_not_detected(self):
         """Scenario 3: research-p2..p6 checklist must not false-positive after fix."""
@@ -358,22 +367,56 @@ class TestSimilarClauses:
         result = detector.detect(WIN_MULTI_SMALL_CLUSTERS, threshold=5)
         assert result.detected is False
 
-    def test_l2_single_large_cluster_still_detected(self):
-        """One connected similar cluster >= threshold still hits."""
-        text = "。".join(
-            [
-                "我需要再确认一下当前磁盘空间和网络连接是否正常",
-                "我需要再确认一下当前磁盘空间和网络是否正常",
-                "我需要再确认一下磁盘空间和网络连接是否正常",
-                "我需要再确认一下当前的磁盘空间和网络连接是否正常",
-                "我需要再确认一下磁盘空间与网络连接是否正常",
-            ]
-        )
+    def test_l2_largest_identical_group_still_detected(self):
+        """Byte-identical clause group >= threshold still hits, interleaved
+        with distinct fillers so suffix_cycle cannot fire first."""
+        base = "我需要再确认一下当前磁盘空间和网络连接是否正常"
+        text = "。".join([
+            base,
+            "先核对当前的系统服务列表",
+            base,
+            "磁盘占用数据已经记录完成",
+            base,
+            "接下来验证端口连通状态",
+            base,
+            "最后整理一次检查结论",
+            base,
+        ])
         detector = LoopDetector(min_text_length=10, similar_clause_sim_threshold=0.95)
         result = detector.detect(text, threshold=5)
         assert result.detected is True
         assert result.mode == "similar_clauses"
-        assert result.count >= 5
+        assert result.count == 5
+
+    def test_p_l2_canonical_strips_head_enum_keeps_digits(self):
+        """Canonical form: head enum prefixes strip; digits stay distinct."""
+        assert _clause_canonical("Step 3: check config") == "check config"
+        assert _clause_canonical("1. verify config") == "verify config"
+        assert _clause_canonical("第1步：检查配置") != _clause_canonical(
+            "第2步：检查配置"
+        )
+
+    def test_n_s4_enum_folder_checklist_not_detected(self):
+        """Incident 23a3d8a4: enumerated folder checks whose only per-line
+        difference is the folder number must not trip L1/L2."""
+        text = "\n".join(
+            f"Date: 2025.07.30 核对文件夹{i:03d}的内容与索引是否一致"
+            for i in range(1, 6)
+        )
+        detector = LoopDetector(min_text_length=50, similar_clause_sim_threshold=0.95)
+        result = detector.detect(text, threshold=5)
+        assert result.detected is False
+
+    def test_n_s5_word_count_drift_loop_not_detected(self):
+        """Incident 15660738: word-count drift loop (bare digit varies per
+        clause) must not trip L1/L2."""
+        counts = [1200, 1350, 1500, 1650, 1800]
+        text = "。".join(
+            f"目前进度大约{c}字，还需要继续补充内容" for c in counts
+        )
+        detector = LoopDetector(min_text_length=10, similar_clause_sim_threshold=0.95)
+        result = detector.detect(text, threshold=5)
+        assert result.detected is False
 
 
 class TestSkillTrigger:
@@ -964,11 +1007,12 @@ class TestOverthinkingProgressExemption:
     @pytest.mark.asyncio
     async def test_deadlock_high_confidence_still_latches(self):
         # 高置信度死锁（真死锁信号）不受门控影响，仍正常触发恢复。
-        # fixture 不带 has_progress —— 同时覆盖旧契约判官（deadlock 不输出该字段）
-        # 的 fail-safe 路径：豁免不生效，由置信度门控兜底。
+        # fixture 显式 has_progress=False（完整判决：判官确认无推进）——
+        # 显式无推进的死锁判决不被缺字段兜底降级。
         agents = _CaptureAgents(response={
             "abnormal": True,
             "primary_fault": "semantic_deadlock",
+            "has_progress": False,
             "confidence": 0.95,
         })
         captured: list = []
@@ -981,14 +1025,19 @@ class TestOverthinkingProgressExemption:
         await det.observe(_stream_chunk("x" * 200))
         assert await self._wait_until(lambda: captured)
         assert captured[0].evidence.get("primary_fault") == "semantic_deadlock"
+        # 首个评估窗口 novelty 基线为空：基线计数 0 随 evidence 携带，
+        # 复核 payload 据此甄别 novelty（恒 1.0）不携带信息。
+        assert captured[0].evidence.get("progress_novelty_baseline_windows") == 0
         assert det._plan_exec_channel("llm_output").detection_latched
 
     @pytest.mark.asyncio
     async def test_deadlock_confidence_missing_not_gated(self):
-        # 判官未返回 confidence（老版契约）时不门控，保持既有行为。
+        # 判官未返回 confidence（老版契约）时不门控，保持既有行为
+        # （has_progress=False 完整判决仍触发恢复）。
         agents = _CaptureAgents(response={
             "abnormal": True,
             "primary_fault": "semantic_deadlock",
+            "has_progress": False,
         })
         captured: list = []
 
@@ -1000,6 +1049,82 @@ class TestOverthinkingProgressExemption:
         await det.observe(_stream_chunk("x" * 200))
         assert await self._wait_until(lambda: captured)
         assert captured[0].evidence.get("primary_fault") == "semantic_deadlock"
+
+    @pytest.mark.asyncio
+    async def test_deadlock_missing_has_progress_observe_only(self):
+        # bf337187 契约缺口回归：高置信度（0.85-0.9，全 ≥0.8 绕过置信度门控）
+        # 死锁判决缺失必填 has_progress 字段 → 判决不完整，降级 observe-only
+        # 而非 fail-closed 必杀。健康会话不凭不完整判决被软停。
+        agents = _CaptureAgents(response={
+            "abnormal": True,
+            "primary_fault": "semantic_deadlock",
+            "confidence": 0.9,
+        })
+        captured: list = []
+
+        async def handler(anomaly, chunk_type):
+            captured.append(anomaly)
+
+        det = LlmThinkingLoopDetector(self._config(), agents=agents)
+        det.set_async_recovery_handler(handler)
+        await det.observe(_stream_chunk("x" * 200))
+        assert await self._wait_until(
+            lambda: agents.calls and not det.has_eval_in_flight()
+        )
+        await asyncio.sleep(0.05)
+        assert captured == []
+        assert not det._plan_exec_channel("llm_output").detection_latched
+        # 缺字段降级不计入豁免计数（区别于 has_progress=true 的推进豁免）
+        assert det._plan_exec_channel("llm_output").progress_exempt_count == 0
+
+    @pytest.mark.asyncio
+    async def test_deadlock_missing_has_progress_observe_only_disabled(self):
+        # 关闭兜底开关后回退旧行为：缺 has_progress 的死锁判决仍必杀。
+        agents = _CaptureAgents(response={
+            "abnormal": True,
+            "primary_fault": "semantic_deadlock",
+            "confidence": 0.9,
+        })
+        captured: list = []
+
+        async def handler(anomaly, chunk_type):
+            captured.append(anomaly)
+
+        det = LlmThinkingLoopDetector(
+            self._config(
+                semantic_deadlock_missing_progress_observe_only=False,
+            ),
+            agents=agents,
+        )
+        det.set_async_recovery_handler(handler)
+        await det.observe(_stream_chunk("x" * 200))
+        assert await self._wait_until(lambda: captured)
+        assert captured[0].evidence.get("primary_fault") == "semantic_deadlock"
+        assert det._plan_exec_channel("llm_output").detection_latched
+
+    @pytest.mark.asyncio
+    async def test_deadlock_low_confidence_and_missing_progress_still_observe_only(self):
+        # 缺字段兜底与置信度门控叠加：低置信 + 缺 has_progress 双重降级信号，
+        # 仍为 observe-only（置信度门控先命中，无异常抛出）。
+        agents = _CaptureAgents(response={
+            "abnormal": True,
+            "primary_fault": "semantic_deadlock",
+            "confidence": 0.62,
+        })
+        captured: list = []
+
+        async def handler(anomaly, chunk_type):
+            captured.append(anomaly)
+
+        det = LlmThinkingLoopDetector(self._config(), agents=agents)
+        det.set_async_recovery_handler(handler)
+        await det.observe(_stream_chunk("x" * 200))
+        assert await self._wait_until(
+            lambda: agents.calls and not det.has_eval_in_flight()
+        )
+        await asyncio.sleep(0.05)
+        assert captured == []
+        assert not det._plan_exec_channel("llm_output").detection_latched
 
     @pytest.mark.asyncio
     async def test_semantic_eval_circuit_breaker(self):
@@ -1092,6 +1217,8 @@ class TestOverthinkingProgressExemption:
         await det.observe(_stream_chunk("x" * 200))
         assert await self._wait_until(lambda: len(agents.calls) >= 2 and captured)
         assert captured[0].evidence.get("progress_novelty") == 0.0
+        # 第二个评估窗口：基线为首个窗口（计数 1），novelty=0 才有信息量。
+        assert captured[0].evidence.get("progress_novelty_baseline_windows") == 1
         assert det._plan_exec_channel("llm_output").detection_latched
 
     @pytest.mark.asyncio

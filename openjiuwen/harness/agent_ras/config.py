@@ -73,7 +73,15 @@ class LlmThinkingLoopConfig(BaseModel):
         description="L1/L2 near-window size, scan interval, and min detect length",
     )
     loop_repeat_threshold: int = Field(default=5, ge=2)
-    similar_clause_sim_threshold: float = Field(default=0.95, ge=0.0, le=1.0)
+    similar_clause_sim_threshold: float = Field(
+        default=0.95,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Kept for config compatibility; L2 similar_clauses now counts "
+            "byte-identical canonical clauses and does not use this threshold"
+        ),
+    )
     semantic_eval_chars: int = Field(
         default=10000, ge=1,
         description="Incremental chars since last L3 eval before next detection",
@@ -106,13 +114,23 @@ class LlmThinkingLoopConfig(BaseModel):
     # semantic_deadlock 防误判（semantic_deadlock 缺陷，2026-11）：
     # ① 置信度门控——判官置信度不足的死锁判定降级为仅观察（不软停、不恢复）；
     # ② 推进豁免——判官标死锁但程序化证据显示有推进（has_progress + novelty
-    #    双门控）时同样豁免，与 overthinking 豁免共享计数与上限约束。
+    #    双门控）时同样豁免，与 overthinking 豁免共享计数与上限约束；
+    # ③ 契约完整性兜底（bf337187）——判决缺失必填 has_progress 字段时不完整，
+    #    高置信也无法区分「确无推进」与「未观察」，降级为仅观察而非必杀。
     semantic_deadlock_min_confidence: float = Field(
         default=0.8, ge=0.0, le=1.0,
         description=(
             "Min L3 judge confidence for a semantic_deadlock verdict to "
             "trigger recovery; below this the verdict is observe-only. "
             "Verdicts without a parseable confidence value are not gated."
+        ),
+    )
+    semantic_deadlock_missing_progress_observe_only: bool = Field(
+        default=True,
+        description=(
+            "Downgrade semantic_deadlock verdicts whose mandatory has_progress "
+            "field is missing to observe-only instead of fail-closed recovery "
+            "(incomplete verdicts must not kill healthy sessions)"
         ),
     )
     semantic_deadlock_progress_exempt: bool = Field(
@@ -150,6 +168,11 @@ class RecoveryConfig(BaseModel):
 
     # LOW 警告时是否向用户推送可见 notice（steering 始终按 policy 执行）
     notify_user_on_warning: bool = True
+
+    # ⑥: 软停（Termination soft_stop_needs_continue）后允许的恢复续跑次数。
+    # AgentRASRail.before_invoke 桥接进 ctx.extra，react_agent 读取生效；
+    # 1 与历史硬编码 SOFT_STOP_MAX_CONTINUES 保持一致。
+    max_recovery_attempts: int = 1
 
 
 class RecoveryPolicyConfig(BaseModel):

@@ -3,11 +3,16 @@
 """Recovery operations: user-visible notice stream contract."""
 from __future__ import annotations
 
+import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from openjiuwen.harness.agent_ras.recovery.operations import emit_user_notice
+from openjiuwen.harness.agent_ras.recovery.operations import (
+    apply_recovery_abnormal,
+    emit_user_notice,
+)
+from openjiuwen.harness.agent_ras.recovery.state import PendingRecovery
 
 
 class TestEmitUserNotice:
@@ -54,3 +59,71 @@ class TestEmitUserNotice:
         ctx = MagicMock(session=session)
 
         await emit_user_notice(ctx, "hello")
+
+
+def _pending() -> PendingRecovery:
+    return PendingRecovery(
+        source="text_repetition",
+        recovery_profile="thinking_loop_text_rep",
+        chunk_type="llm_output",
+        mode="suffix_cycle",
+        count=4,
+        start_pos=96,
+        extra={"threshold": 4},
+    )
+
+
+class TestApplyRecoveryAbnormalTodoBrief:
+    """④: abnormal recovery steering injects the compact todo state."""
+
+    def _ctx(self, snapshot):
+        session = MagicMock()
+        if snapshot is not None:
+            session.get_state = MagicMock(return_value=snapshot)
+        else:
+            session.get_state = MagicMock(side_effect=RuntimeError("state down"))
+        return MagicMock(session=session)
+
+    @pytest.mark.asyncio
+    async def test_steering_contains_todo_summary(self):
+        todos = [
+            {"id": "t1", "content": "分析日志", "status": "completed"},
+            {"id": "t2", "content": "输出结论", "status": "in_progress"},
+            {"id": "t3", "content": "归档报告", "status": "pending"},
+        ]
+        content = json.dumps({"plan_id": "p1", "revision": 3, "todos": todos})
+        ctx = self._ctx({"exists": True, "content": content})
+
+        notice = await apply_recovery_abnormal(ctx, _pending(), locale="cn")
+
+        ctx.push_steering.assert_called_once()
+        steering = ctx.push_steering.call_args.args[0]
+        assert "任务状态" in steering
+        assert "[已完成] 分析日志" in steering
+        assert "[进行中] 输出结论" in steering
+        assert "[待办] 归档报告" in steering
+        assert notice
+
+    @pytest.mark.asyncio
+    async def test_missing_snapshot_omits_state_section(self):
+        ctx = self._ctx({"exists": False, "content": ""})
+        await apply_recovery_abnormal(ctx, _pending(), locale="cn")
+        steering = ctx.push_steering.call_args.args[0]
+        assert "任务状态" not in steering
+
+    @pytest.mark.asyncio
+    async def test_state_read_failure_is_swallowed(self):
+        ctx = self._ctx(None)
+        await apply_recovery_abnormal(ctx, _pending(), locale="cn")
+        steering = ctx.push_steering.call_args.args[0]
+        assert "任务状态" not in steering
+
+    @pytest.mark.asyncio
+    async def test_legacy_list_todo_format_supported(self):
+        content = json.dumps([
+            {"id": "a", "content": "检查磁盘", "status": "completed"},
+        ])
+        ctx = self._ctx({"exists": True, "content": content})
+        await apply_recovery_abnormal(ctx, _pending(), locale="en")
+        steering = ctx.push_steering.call_args.args[0]
+        assert "[done] 检查磁盘" in steering

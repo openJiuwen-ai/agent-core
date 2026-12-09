@@ -223,6 +223,10 @@ class openjiuwen.core.foundation.llm.model_clients.openai_model_client.OpenAIMod
 
 Inherits `BaseModelClient`, interfaces with OpenAI-compatible format APIs, uses `ModelClientConfig`'s api_key, api_base, timeout, verify_ssl, ssl_cert, etc.; implements `invoke`, `stream`, supports tool_calls, output_parser.
 
+Set `api_base` to a full base URL with an `http://` or `https://` scheme. The client appends `/v1` to host-only URLs, including hosts with a port. It preserves explicit base paths and strips a trailing `/chat/completions` before building the request URL.
+
+**Upgrade note:** If an existing `https://gateway.example/llm` configuration relied on the client requesting `/llm/v1/chat/completions`, update `api_base` to `https://gateway.example/llm/v1`. If the gateway serves `/llm/chat/completions`, keep `https://gateway.example/llm`.
+
 **Parameters**:
 
 * **model_config** (ModelRequestConfig): Model request parameters.

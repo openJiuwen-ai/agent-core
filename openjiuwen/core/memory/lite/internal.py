@@ -87,8 +87,8 @@ def list_memory_files(
     return sorted(set(files))
 
 
-async def build_file_entry(abs_path: str, workspace_dir: str) -> Dict[str, Any]:
-    """Build file entry for indexing."""
+def build_file_entry(abs_path: str, workspace_dir: str) -> Dict[str, Any]:
+    """Build file entry for indexing (blocking; call from a worker thread)."""
     stat = os.stat(abs_path)
     
     with open(abs_path, "r", encoding="utf-8", errors="replace") as f:

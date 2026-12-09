@@ -12,10 +12,45 @@ description: Recovery-side second opinion for LLM thinking-loop L3 first verdict
 
 调用方会提供：
 
-- `first_verdict`：首次检测的 `abnormal` / `primary_fault` / `confidence` / `rationale`
+- `first_verdict`：首次检测的 `abnormal` / `primary_fault` / `confidence` / `rationale`，
+  以及字面重复证据 `repetition_mode` / `repetition_count` / `repetition_threshold`
+- `progress_evidence`：程序化证据（可能为空对象）——
+  `first_verdict_has_progress` 是首判判官对推进的自述；`clause_novelty_ratio`
+  是检测器计算的**字面重复度**：本窗口子句中相对此前已评估窗口**从未逐字出现过**
+  的比例（0 = 大量子句逐字重现，1 = 措辞全部未见）。注意：它只衡量字面重复，
+  **不衡量推进**——语义死锁以「换说法重复同一批论点」为特征，该值天然偏高；
+  `novelty_note` 标明无历史基线（每模型调用的首个评估窗口）时该值恒为 1.0，
+  不携带任何信息。
 - `thinking_excerpt`：触发检测的增量思考/输出片段
 
-你应基于片段本身复核，而不是盲目复述首次结论。
+## 复核立场（对抗式，必读）
+
+你的职责是**推翻**首判，而不是确认首判。首判判官与你看到的是同一片段、
+用同一套标准，若你只是顺着首判思路再判一遍，复核就没有意义。你必须：
+
+1. **专门寻找首判可能遗漏的推进证据**：新引入的对象/信息、覆盖范围的扩大、
+   编号步骤的逐项推进、阶段性产出、收敛中的选项排除——只要找到明确推进证据，
+   即推翻首判（`abnormal: false` + `none`）。
+2. **正确解读程序化证据**：`clause_novelty_ratio` 接近 0（子句大量逐字重现）
+  时**支持**死锁判定；偏高时**不能**作为推翻首判的依据——语义死锁常换说法，
+  该值天然偏高，无历史基线时更不携带信息。推翻首判的唯一依据是你在节选中
+  **亲自找到**明确推进证据（第 1 条）；若首判自述
+  `first_verdict_has_progress: true` 却仍判死锁，属自相矛盾，应重点复核其
+  声称的推进能否在节选中印证。
+3. 长推理、审慎复核、可理解的重复强调（如排比修辞、逐项核对）不算异常。
+4. 只有在你**独立寻找推进证据失败**、且片段确为原地打转/崩坏时才确认异常。
+
+你应基于片段本身与程序化证据独立复核，而不是盲目复述首次结论。
+
+### 字面重复（text repetition）证据形态
+
+当 `repetition_mode` 为 `suffix_cycle`（同一后缀子串按周期反复出现）或
+`similar_clauses`（多个逐字相同的子句构成最大同文簇）时，输入片段来自字面
+重复检测窗口；`repetition_count` / `repetition_threshold` 给出命中次数与触发阈值。
+
+- 片段确为**同一文本反复**且推理无新信息、无推进 → `abnormal: true` + `semantic_deadlock`
+- 片段虽重复但每轮携带新对象 / 新结论（如逐项核对清单、按序推进的编号步骤）→
+  `abnormal: false` + `none`
 
 ## 故障类型（primary_fault）
 

@@ -30,7 +30,6 @@ description: 给修改 openjiuwen/harness（及被 spec 点名的 openjiuwen/cor
 | `openjiuwen/harness/schema/task.py` | `TaskPlan` / `TodoItem` / `TodoStatus` schema；`from_dict` 往返兼容被 S_06 依赖 | S_01 / S_05 / S_06 / S_09 |
 | `openjiuwen/harness/workspace/workspace.py` | workspace 布局中的 `todo` 目录 | S_01 |
 | `openjiuwen/harness/rails/task_planning_rail.py` | `TaskPlanningRail` 父类（guard 重置、todo_create 阻断等基线行为） | S_02 / S_09 |
-| `openjiuwen/harness/tools/filesystem.py`（`refresh_read_state_after_trusted_update`） | 宿主产物后处理（水印 / 署名头）原地改写文件后同步读取记录，jiuwenswarm `fire_artifact_hook` 在线程中调用；只刷新已有记录、保留读取覆盖范围、跳过沙箱记录 | S_02 |
 | `openjiuwen/harness/rails/agent_mode_rail.py` | `AgentModeRail` 父类：`DEFAULT_PLAN_MODE_ALLOWED_TOOLS` 基线、switch_mode 解析 | S_04 |
 | `openjiuwen/harness/tools/agent_mode_tools.py` | `_EXIT_PLAN_EMPTY_MSG` / `_EXIT_PLAN_WITH_CONTENT_PREFIX` 模板常量（S_04 N11 推导源）；`_register_task_tool` 基线行为 | S_04 |
 

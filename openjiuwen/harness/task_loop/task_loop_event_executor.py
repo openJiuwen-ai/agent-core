@@ -286,15 +286,16 @@ class TaskLoopEventExecutor(TaskExecutor):
                 last_chunk=True,
             )
         except Exception as exc:
+            err_text = str(exc).strip() or type(exc).__name__
             logger.error(
                 f"Task {task_id} execution failed: "
-                f"{exc}",
+                f"{err_text}",
                 exc_info=True,
             )
 
             # Mark failed in TaskPlan
             if self._get_plan_task(state, task_id):
-                state.task_plan.mark_cancelled(task_id, str(exc))
+                state.task_plan.mark_cancelled(task_id, err_text)
 
             # Fire AFTER_TASK_ITERATION on the failure path too, so per-round
             # cleanup rails run symmetrically with the success path. Carry an
@@ -303,7 +304,7 @@ class TaskLoopEventExecutor(TaskExecutor):
             if not after_fired:
                 iter_inputs.result = {
                     "result_type": "error",
-                    "error": str(exc),
+                    "error": err_text,
                 }
                 ctx.inputs = iter_inputs
                 ctx.exception = exc
@@ -322,7 +323,7 @@ class TaskLoopEventExecutor(TaskExecutor):
 
             payload = ControllerOutputPayload(
                 type=EventType.TASK_FAILED,
-                data=[TextDataFrame(text=str(exc))],
+                data=[TextDataFrame(text=err_text)],
                 metadata={"task_id": task_id},
             )
             yield ControllerOutputChunk(

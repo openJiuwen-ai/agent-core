@@ -48,6 +48,7 @@ obs_config = ObservabilityConfig(
     exporter="file",
     traces_dir="./traces_run_001",
     file_retention_days=7,          # optional, default 7
+    file_max_total_bytes=512 * 1024 * 1024,  # optional, default 512 MiB, <=0 disables
     sample_rate=1.0,
 )
 init_observability(obs_config)
@@ -115,6 +116,12 @@ Sample output:
 Trace files (`*.jsonl`) whose mtime predates `file_retention_days` are
 lazily deleted by the exporter itself (a sweep runs at most every 64
 exports). No manual cleanup is required.
+
+The total size of all `*.jsonl` files is also capped by
+`file_max_total_bytes` (default 512 MiB; `<=0` disables the cap). Once the
+budget is exceeded, the oldest files by mtime are removed first; the file
+for the current day is never pruned, so new spans are skipped (with a
+warning) if that single file alone is over budget.
 
 ### Access Langfuse UI
 

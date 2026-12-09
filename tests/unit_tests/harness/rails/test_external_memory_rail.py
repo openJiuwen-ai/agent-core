@@ -550,114 +550,13 @@ async def test_external_memory_prefetch_goes_to_prompt_attachment_not_system_sec
     assert "Memory context for: what did we decide?" in (items[0].content or "")
 
 
-class _SlowProvider(MockMemoryProvider):
-    def __init__(self) -> None:
-        super().__init__()
-        self.release = None
-
-    async def prefetch(self, query: str, **kwargs) -> str:
-        self.prefetch_calls.append({"query": query, "kwargs": kwargs})
-        if self.release is not None:
-            await self.release.wait()
-        return f"Memory context for: {query}"
-
-
-def _wired_rail(provider, **kwargs):
-    rail = ExternalMemoryRail(provider, **kwargs)
+def _wired_rail(provider):
+    rail = ExternalMemoryRail(provider)
     agent = MockAgent()
     rail._initialized = True
     rail.system_prompt_builder = MockPromptBuilder()
     rail.attachment_manager = agent.prompt_attachment_manager
     return rail, agent
-
-
-def _ctx(agent, query="what did we decide?"):
-    ctx = MockCallbackContext(MockInputs(query=query))
-    ctx.agent = agent
-    ctx.session = MockSession()
-    return ctx
-
-
-async def _attached(agent):
-    return await agent.prompt_attachment_manager.collect_for_session("sess1")
-
-
-@pytest.mark.asyncio
-async def test_resumed_invoke_reuses_prefetch_for_same_query():
-    provider = MockMemoryProvider()
-    rail, agent = _wired_rail(provider)
-
-    for _ in range(3):  # first invoke + two resumes
-        ctx = _ctx(agent)
-        await rail.before_invoke(ctx)
-        await rail.before_model_call(ctx)
-        await rail.before_model_call(ctx)
-
-    assert len(provider.prefetch_calls) == 1
-    assert len(await _attached(agent)) == 1
-
-
-@pytest.mark.asyncio
-async def test_slow_prefetch_does_not_block_model_call_and_attaches_later():
-    import asyncio
-    import time
-
-    provider = _SlowProvider()
-    provider.release = asyncio.Event()
-    rail, agent = _wired_rail(provider, prefetch_wait_seconds=0.05)
-    ctx = _ctx(agent)
-
-    await rail.before_invoke(ctx)
-    started = time.monotonic()
-    await rail.before_model_call(ctx)
-    assert time.monotonic() - started < 1.0
-    assert await _attached(agent) == []
-
-    provider.release.set()
-    for task in list(rail._prefetch_tasks.values()):
-        await task
-    await rail.before_model_call(ctx)
-    items = await _attached(agent)
-    assert len(items) == 1
-    assert "Memory context for: what did we decide?" in (items[0].content or "")
-    assert len(provider.prefetch_calls) == 1
-
-
-@pytest.mark.asyncio
-async def test_failed_prefetch_is_not_retried_every_call():
-    class _FailingProvider(MockMemoryProvider):
-        async def prefetch(self, query: str, **kwargs) -> str:
-            self.prefetch_calls.append({"query": query})
-            raise ConnectionError("offline")
-
-    provider = _FailingProvider()
-    rail, agent = _wired_rail(provider)
-    for _ in range(4):
-        ctx = _ctx(agent)
-        await rail.before_invoke(ctx)
-        await rail.before_model_call(ctx)
-
-    assert len(provider.prefetch_calls) == 1
-    assert await _attached(agent) == []
-
-
-@pytest.mark.asyncio
-async def test_default_waits_for_prefetch():
-    import asyncio
-
-    provider = _SlowProvider()
-    provider.release = asyncio.Event()
-    rail, agent = _wired_rail(provider)
-    ctx = _ctx(agent)
-
-    async def release_soon():
-        await asyncio.sleep(0.2)
-        provider.release.set()
-
-    releaser = asyncio.create_task(release_soon())
-    await rail.before_model_call(ctx)
-    await releaser
-    assert len(await _attached(agent)) == 1
 
 
 _WRAPPED = '你收到一条消息：\n{"timestamp": "2026-12-02 15:57:07", "content": "what did we decide?"}'
@@ -680,39 +579,62 @@ def _model_ctx(agent, last_user_text, raw_query=""):
 
 
 @pytest.mark.asyncio
-async def test_permission_resume_without_raw_query_reuses_first_prefetch(monkeypatch):
+async def test_permission_resume_reuses_first_search(monkeypatch):
     """点确认卡恢复：输入是 InteractiveInput，没有 raw_query，历史里只有包装后的用户消息。"""
     from openjiuwen.harness.rails.memory import external_memory_rail as module
 
-    warnings = []
-    monkeypatch.setattr(module.logger, "warning", lambda *args, **kwargs: warnings.append(args))
+    now = [1000.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
     provider = MockMemoryProvider()
     rail, agent = _wired_rail(provider)
     raw = "what did we decide?"
 
-    await rail.before_invoke(_invoke_ctx(agent, _WRAPPED, raw))
-    await rail.before_model_call(_model_ctx(agent, _WRAPPED, raw))
-    for _ in range(2):
-        await rail.before_invoke(_invoke_ctx(agent, InteractiveInput()))
-        await rail.before_model_call(_model_ctx(agent, _WRAPPED))
+    async def run(query, raw_query=""):
+        ctx = _invoke_ctx(agent, query, raw_query)
+        await rail.before_invoke(ctx)
+        await rail.before_model_call(_model_ctx(agent, _WRAPPED, raw_query))
+        items = await agent.prompt_attachment_manager.collect_for_session("sess1")
+        assert len(items) == 1 and raw in items[0].content
+        await _finish(rail, ctx, dict(_INTERRUPTED))
 
+    await run(_WRAPPED, raw)
+    for _ in range(3):
+        now[0] += 90
+        await run(InteractiveInput())
     assert [call["query"] for call in provider.prefetch_calls] == [raw]
-    assert len(await _attached(agent)) == 1
-    assert warnings == []
+
+    now[0] += 90  # 距首次检索超过 5 分钟：用原问题重新检索
+    await run(InteractiveInput())
+    assert [call["query"] for call in provider.prefetch_calls] == [raw, raw]
 
 
 @pytest.mark.asyncio
-async def test_new_user_message_after_resume_is_searched():
+async def test_resume_searches_original_query_when_first_search_was_cut_off():
     provider = MockMemoryProvider()
     rail, agent = _wired_rail(provider)
-    raw = "what did we decide?"
 
-    await rail.before_invoke(_invoke_ctx(agent, _WRAPPED, raw))
-    await rail.before_model_call(_model_ctx(agent, _WRAPPED, raw))
+    ctx = _invoke_ctx(agent, _WRAPPED, "what did we decide?")
+    await rail.before_invoke(ctx)
+    await _finish(rail, ctx, dict(_INTERRUPTED))
     await rail.before_invoke(_invoke_ctx(agent, InteractiveInput()))
-    await rail.before_model_call(_model_ctx(agent, "another question"))
+    await rail.before_model_call(_model_ctx(agent, _WRAPPED))
 
-    assert [call["query"] for call in provider.prefetch_calls] == [raw, "another question"]
+    assert [call["query"] for call in provider.prefetch_calls] == ["what did we decide?"]
+
+
+@pytest.mark.asyncio
+async def test_new_message_instead_of_resume_is_searched_and_synced_as_itself():
+    provider = MockMemoryProvider()
+    rail, agent = _wired_rail(provider)
+
+    for query, result in (("first", dict(_INTERRUPTED)), ("second", {"output": "done"})):
+        ctx = _invoke_ctx(agent, query, query)
+        await rail.before_invoke(ctx)
+        await rail.before_model_call(_model_ctx(agent, query, query))
+        await _finish(rail, ctx, result)
+
+    assert [call["query"] for call in provider.prefetch_calls] == ["first", "second"]
+    assert [c["user_msg"] for c in provider.sync_turn_calls] == ["second"]
 
 
 async def _finish(rail, ctx, result):

@@ -73,3 +73,21 @@ class TestMyFeature(IsolatedAsyncioTestCase):
 - Run all tests: `make test`
 - Run targeted test: `make test TESTFLAGS="tests/unit_tests/harness/test_deep_agent.py"`
 - `make check` runs linting; it does NOT run tests.
+
+## 异步阻塞门禁
+
+`openjiuwen/harness` 热路径新增同步阻塞调用会在测试阶段被拦截。`make test`
+会执行 `test_repository_gate_passes`，等价于：
+
+```bash
+python scripts/check_async_blocking.py
+```
+
+规则：`async def` 内直接 `open` / `Path.read_text` / `Path.write_text` /
+`gzip` / `requests` / `time.sleep` / `subprocess` 失败；放进 `asyncio.to_thread`
+或普通 `def` 内通过。存量调用记录在 `config/async_blocking_baseline.json`，
+刷新用 `python scripts/check_async_blocking.py --write-baseline`。
+
+注意：门禁只做静态 AST 检查。`async def` 回调里调用一个同步辅助函数（该函数
+内部再读文件）不会被识别，这类间接阻塞仍需在调用点用 `asyncio.to_thread`
+包住，并用线程断言的单测兜住。

@@ -47,12 +47,30 @@ from openjiuwen.harness.agent_ras.models import (
     Signal,
     SignalKind,
 )
+from openjiuwen.harness.agent_ras.window import stable_result_hash
 
 _TOOL_ARGUMENTS_MAX_LEN = 400
 # Session stash so streak survives AgentRASRail pop/rebuild across HITL ask/resume.
 _SESSION_HISTORIES_KEY = "__agent_ras_repeat_tool_histories__"
 # Must match openjiuwen.core.single_agent.interrupt.state.INTERRUPTION_KEY
 _INTERRUPTION_KEY = "__react_agent_interruption__"
+# 工具信封常用 "none" 表示"无此字段"，与 None 一样不算业务正文。
+_EMPTY_TEXT_PLACEHOLDERS = frozenset({"none"})
+
+
+def _business_text(value: Any) -> str:
+    """Canonical business text for a top-level result key.
+
+    ``None`` and the ``"none"`` placeholder count as absent: JSON tool
+    envelopes commonly carry ``content: null`` / ``error: null``, and
+    ``str(None)`` would otherwise look like real text and skip the payload
+    fallback.
+    """
+    if value is None:
+        return ""
+    text = value if isinstance(value, str) else str(value)
+    text = text.strip()
+    return "" if text.lower() in _EMPTY_TEXT_PLACEHOLDERS else text
 
 
 @dataclass
@@ -719,12 +737,28 @@ class RepeatToolCallDetector:
     @staticmethod
     def _normalize_result(result: Any) -> dict:
         if isinstance(result, dict):
-            return {
-                "content": str(result.get("content", "")).strip(),
-                "output": str(result.get("output", "")).strip(),
-                "error": str(result.get("error", "")).strip(),
+            content = _business_text(result.get("content"))
+            output = _business_text(result.get("output"))
+            error = _business_text(result.get("error"))
+            normalized = {
+                "content": content,
+                "output": output,
+                "error": error,
                 "status": str(result.get("status", "")),
             }
+            # 代理信封（invoke_tool）与原生 MCP 把正文放在 result/data 等键里，
+            # 此时四键视图恒为空。若仍只用四键，内容各异的结果会被折叠成同一
+            # 常量，检测器就退化为"只看调用次数"。仅在业务视图为空时回落到完整
+            # 载荷；已提供 content/output/error 的工具行为保持不变。
+            if not (content or output or error):
+                try:
+                    normalized["payload_hash"] = stable_result_hash(result)
+                except Exception:
+                    logger.warning(
+                        "RepeatToolCallDetector payload hash failed",
+                        exc_info=True,
+                    )
+            return normalized
         return {"raw": str(result)}
 
     @staticmethod

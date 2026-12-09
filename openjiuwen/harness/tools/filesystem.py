@@ -20,7 +20,7 @@ import time
 import weakref
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Callable, Dict, Any, AsyncIterator, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Any, AsyncIterator, List, Optional, Tuple
 
 import pdfplumber
 
@@ -645,71 +645,6 @@ def _first_unread_offset(ranges: list) -> int:
 # ReadFileTool populates it on successful text reads.
 # EditFileTool consumes it to enforce "must read before edit" and detect external modifications.
 _FILE_READ_REGISTRY: Dict[str, _FileReadState] = {}
-
-
-def _read_text_for_registry(file_path: str) -> str:
-    if _is_office_doc_path(file_path):
-        return _read_office_plain_text(file_path).replace("\r\n", "\n")
-    with open(file_path, "rb") as fh:
-        raw = fh.read()
-    encoding = "utf-16-le" if raw[:2] == b"\xff\xfe" else "utf-8"
-    return raw.decode(encoding, errors="replace").replace("\r\n", "\n")
-
-
-def refresh_read_state_after_trusted_update(paths: Iterable[str]) -> List[str]:
-    """Sync read records after the host rewrote files in place (watermark / attribution header).
-
-    Only refreshes paths that already have a record; keeps partial-read coverage; skips sandbox records.
-    Blocking (stat + file read): call it from a worker thread. Returns the refreshed paths.
-    """
-    wanted = set()
-    for path in paths or ():
-        text = str(path or "")
-        if text and not _is_unc_path(text):
-            wanted.add(os.path.normcase(os.path.abspath(text)))
-    if not wanted:
-        return []
-
-    refreshed: List[str] = []
-    for key, state in list(_FILE_READ_REGISTRY.items()):
-        if _is_unc_path(key):
-            continue
-        if os.path.normcase(os.path.abspath(key)) not in wanted:
-            continue
-        if state.mtime_ns == 0 and state.size_bytes == 0:
-            continue
-        try:
-            st = os.stat(key)
-        except OSError:
-            continue
-        if st.st_mtime_ns == state.mtime_ns and st.st_size == state.size_bytes:
-            continue
-        try:
-            content = _read_text_for_registry(key)
-        except Exception as exc:  # unreadable now: keep the old record
-            logger.debug("[filesystem] trusted refresh skipped for %s: %s", key, exc)
-            continue
-        total_lines = len(content.splitlines()) if content else 0
-        was_complete = not state.is_partial and (
-            state.total_lines == 0
-            or (bool(state.read_ranges) and _ranges_cover(state.read_ranges, 1, state.total_lines))
-        )
-        if was_complete:
-            read_ranges = [(1, total_lines)] if total_lines else []
-            new_content: Optional[str] = content
-        else:
-            read_ranges = list(state.read_ranges or [])
-            new_content = None
-        _FILE_READ_REGISTRY[key] = _FileReadState(
-            mtime_ns=st.st_mtime_ns,
-            size_bytes=st.st_size,
-            is_partial=state.is_partial,
-            content=new_content,
-            total_lines=total_lines,
-            read_ranges=read_ranges,
-        )
-        refreshed.append(key)
-    return refreshed
 
 _HISTORY_LOCK = asyncio.Lock()
 _HISTORY_FILE_LOCKS: Dict[str, threading.Lock] = {}

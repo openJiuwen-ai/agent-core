@@ -740,20 +740,80 @@ def generic_steer_text_for(anomaly: Anomaly, locale: str = "cn") -> str:
     return format_steering(body)
 
 
-def recovery_steering_on_abnormal(pending: PendingRecovery, locale: str = "cn") -> str:
-    """Steering injected after automatic recovery confirms an abnormal thinking loop."""
+def _append_plan_exec_context(
+    steering: str,
+    locale: str,
+    todo_summary: str,
+) -> str:
+    """Append material-reuse guidance (+ todo state) to plan-exec steering.
+
+    事故 bf337187 次生灾害：恢复 steering 后模型为「找回」已在上文中的小说
+    素材连跑 40+ 轮 fetch_webpage/bash/grep 全空返回，烧光续跑窗口。steering
+    必须显式告知素材已在上下文中、直接引用，勿重新抓取或复述。
+    """
+    if locale == "en":
+        guidance = (
+            "4. Use existing material: the source material and evidence you "
+            "already gathered are in the context — cite them directly. Do NOT "
+            "re-fetch pages, re-run searches, or re-read files to 'recover' "
+            "content you already have, and do not restate what is already "
+            "written."
+        )
+        state_header = (
+            "5. Task state (do not restate completed items; base only "
+            "your next action on it):\n"
+        )
+    else:
+        guidance = (
+            "4. 素材使用：所需素材与已得证据已在上下文中，直接引用即可；"
+            "禁止重新抓取网页、重新检索或重读文件来「找回」已有内容，"
+            "也不要复述已写出的内容。"
+        )
+        state_header = "5. 任务状态（勿复述已完成内容，只依据它输出下一步动作）：\n"
+    steering = f"{steering}\n{guidance}"
+    summary = (todo_summary or "").strip()
+    if summary:
+        steering = f"{steering}\n{state_header}{summary}"
+    return steering
+
+
+def recovery_steering_on_abnormal(
+    pending: PendingRecovery,
+    locale: str = "cn",
+    todo_summary: str = "",
+) -> str:
+    """Steering injected after automatic recovery confirms an abnormal thinking loop.
+
+    ``todo_summary`` (④): compact done/pending lines from the task-planning
+    todo snapshot. When non-empty it is appended to the text-repetition
+    recovery template as a task-state step — the model must continue from
+    the confirmed progress and output only the next action, not re-narrate
+    what is already done. Plan-exec steering additionally gets the
+    material-reuse guidance (bf337187) before the task state.
+    """
     profile = pending.recovery_profile
     if profile == "thinking_loop_plan_exec" or pending.source == "plan_execution_loop_lock":
         _, steering_key, _ = _plan_exec_message_keys(pending)
-        return format_steering(render(steering_key, locale))
-    return format_steering(
-        render(
-            "thinking_loop_lock_steering_recovery",
-            locale,
-            mode=pending.mode,
-            count=pending.count,
+        steering = _append_plan_exec_context(
+            render(steering_key, locale), locale, todo_summary,
         )
+        return format_steering(steering)
+    steering = render(
+        "thinking_loop_lock_steering_recovery",
+        locale,
+        mode=pending.mode,
+        count=pending.count,
     )
+    summary = (todo_summary or "").strip()
+    if summary:
+        header = (
+            "4. 任务状态（勿复述已完成内容，只依据它输出下一步动作）：\n"
+            if locale != "en"
+            else "4. Task state (do not restate completed items; base only "
+            "your next action on it):\n"
+        )
+        steering = f"{steering}\n{header}{summary}"
+    return format_steering(steering)
 
 
 def format_repeat_display(scanned_text: str, start_pos: int, max_len: int = 1200) -> str:
