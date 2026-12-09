@@ -1,6 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Skill path shortcuts must preserve canonical identity and live refresh."""
 
+import errno
 import os
 import stat
 from pathlib import Path
@@ -35,26 +36,85 @@ def test_plain_directory_requires_reliable_metadata(monkeypatch, platform, mode,
     assert SkillUseRail._is_plain_skill_directory(path) is expected
 
 
+class _ProbeFailingEntry:
+    """DirEntry stand-in whose no-follow metadata probe fails."""
+
+    def __init__(self, entry):
+        self._entry = entry
+        self.name = entry.name
+        self.path = entry.path
+
+    def is_dir(self, *, follow_symlinks=True):
+        if not follow_symlinks:
+            raise PermissionError("optional attributes probe failed")
+        return self._entry.is_dir()
+
+    def stat(self, *, follow_symlinks=True):
+        if not follow_symlinks:
+            raise PermissionError("optional attributes probe failed")
+        return self._entry.stat()
+
+
+def _fail_entry_probe(monkeypatch, root: Path, name: str) -> None:
+    original = os.scandir
+
+    class _Listing:
+        def __init__(self, path):
+            self._listing = original(path)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            self._listing.close()
+
+        def __iter__(self):
+            for entry in self._listing:
+                yield _ProbeFailingEntry(entry) if entry.name == name else entry
+
+    def scandir(path="."):
+        if Path(path) == root:
+            return _Listing(path)
+        return original(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+
+@pytest.mark.parametrize(
+    "platform,is_dir,attributes,expected",
+    [
+        ("nt", True, 0, True),
+        ("nt", True, 0x400, False),  # FILE_ATTRIBUTE_REPARSE_POINT
+        ("nt", True, None, False),
+        ("nt", False, 0, False),
+        ("posix", True, None, True),
+        ("posix", False, None, False),  # symlink or file: d_type is not a directory
+        ("unknown", True, None, False),
+    ],
+)
+def test_plain_entry_requires_reliable_metadata(monkeypatch, platform, is_dir, attributes, expected):
+    info = SimpleNamespace()
+    if attributes is not None:
+        info.st_file_attributes = attributes
+    entry = SimpleNamespace(is_dir=lambda follow_symlinks=True: is_dir, stat=lambda follow_symlinks=True: info)
+    monkeypatch.setattr(skill_module, "os", SimpleNamespace(name=platform))
+    assert SkillUseRail._is_plain_skill_entry(entry) is expected
+
+
 def test_signature_falls_back_when_directory_attributes_are_unavailable(tmp_path, monkeypatch):
     skill = tmp_path / "example"
     skill.mkdir()
     md = skill / "SKILL.md"
     md.write_text("skill", encoding="utf-8")
     expected = ((str(skill.resolve()), md.stat().st_mtime),)
-    original_lstat = Path.lstat
     original_resolve = Path.resolve
     resolved = []
-
-    def unavailable(path):
-        if path == skill:
-            raise PermissionError("optional attributes probe failed")
-        return original_lstat(path)
 
     def resolve(path, *args, **kwargs):
         resolved.append(path)
         return original_resolve(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "lstat", unavailable)
+    _fail_entry_probe(monkeypatch, tmp_path, "example")
     monkeypatch.setattr(Path, "resolve", resolve)
     rail = SkillUseRail(skills_dir=str(tmp_path))
     assert rail._build_skills_snapshot_signature() == expected
@@ -182,33 +242,44 @@ def test_signature_preserves_filesystem_errors(tmp_path, monkeypatch, operation)
     skill_md.write_text("skill", encoding="utf-8")
     rail = SkillUseRail(skills_dir=str(tmp_path))
     failure = OSError("signature probe failure")
-    method = "resolve" if operation == "resolve" else "stat"
-    original = getattr(Path, method)
-    file_stats = 0
-
-    def failing(path, *args, **kwargs):
-        nonlocal file_stats
-        if operation == "resolve" and path == skill:
-            raise failure
-        if operation == "mtime_stat" and path == skill_md:
-            file_stats += 1
-            if file_stats == 2:  # exists() succeeds; the explicit stat() fails.
-                raise failure
-        return original(path, *args, **kwargs)
 
     if operation == "resolve":
-        original_lstat = Path.lstat
+        original_resolve = Path.resolve
 
-        def unavailable_attributes(path):
+        def failing_resolve(path, *args, **kwargs):
             if path == skill:
-                raise OSError("directory attributes unavailable")
-            return original_lstat(path)
+                raise failure
+            return original_resolve(path, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "lstat", unavailable_attributes)
-    monkeypatch.setattr(Path, method, failing)
+        _fail_entry_probe(monkeypatch, tmp_path, "example")
+        monkeypatch.setattr(Path, "resolve", failing_resolve)
+    else:
+        original_stat = os.stat
+
+        def failing_stat(path, *args, **kwargs):
+            if Path(path) == skill_md:
+                raise failure
+            return original_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", failing_stat)
     with pytest.raises(OSError) as caught:
         rail._build_skills_snapshot_signature()
     assert caught.value is failure
+
+
+def test_signature_skips_skill_md_that_vanished(tmp_path, monkeypatch):
+    _make_skills(tmp_path, ["kept", "gone"])
+    gone_md = tmp_path / "gone" / "SKILL.md"
+    original_stat = os.stat
+
+    def stat(path, *args, **kwargs):
+        if Path(path) == gone_md:
+            raise FileNotFoundError(errno.ENOENT, "removed during scan", str(path))
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    signature = SkillUseRail(skills_dir=str(tmp_path))._build_skills_snapshot_signature()
+    assert [Path(key).name for key, _ in signature] == ["kept"]
 
 
 def _make_skills(root: Path, names) -> None:
@@ -221,14 +292,17 @@ def _make_skills(root: Path, names) -> None:
 
 
 def _record_is_dir(monkeypatch) -> list:
+    """Record the names whose SKILL.md the scan stats."""
     checked = []
-    original = Path.is_dir
+    original = os.stat
 
-    def is_dir(path):
-        checked.append(path.name)
-        return original(path)
+    def stat(path, *args, **kwargs):
+        candidate = Path(path)
+        if candidate.name == "SKILL.md":
+            checked.append(candidate.parent.name)
+        return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "is_dir", is_dir)
+    monkeypatch.setattr(os, "stat", stat)
     return checked
 
 
@@ -281,21 +355,21 @@ async def test_refresh_reuses_scan_without_resolving_plain_children(tmp_path, mo
     _make_skills(tmp_path, ["first", "second"])
     rail = SkillUseRail(skills_dir=str(tmp_path), include_tools=False)
     expected = rail._build_skills_snapshot_signature()
-    original_iterdir = Path.iterdir
+    original_scandir = os.scandir
     original_resolve = Path.resolve
     walks = []
     resolved = []
 
-    def iterdir(path):
-        if path == tmp_path:
+    def scandir(path="."):
+        if Path(path) == tmp_path:
             walks.append(path)
-        return original_iterdir(path)
+        return original_scandir(path)
 
     def resolve(path, *args, **kwargs):
         resolved.append(path)
         return original_resolve(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "iterdir", iterdir)
+    monkeypatch.setattr(os, "scandir", scandir)
     monkeypatch.setattr(Path, "resolve", resolve)
     if refresh == "before_invoke":
         await rail.before_invoke(AgentCallbackContext(agent=None, inputs=None, session=None))
