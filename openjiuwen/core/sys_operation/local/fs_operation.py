@@ -1427,12 +1427,17 @@ class FsOperation(BaseFsOperation):
     async def _read_head(file_path: pathlib.Path, head: int, encoding: str):
         """
         Read the first n lines of a file as a generator.
-        
+
+        Lines follow universal-newline (``readline``) semantics: only ``\\r\\n``,
+        ``\\r`` and ``\\n`` end a line and are normalized to ``\\n``. Other
+        ``str.splitlines`` separators (``\\f``, ``\\v``, ``\\x1c``-``\\x1e``,
+        ``\\x85``, ``\\u2028``, ``\\u2029``) do not.
+
         Args:
             file_path: Path to the file
             head: Number of lines to read from the start
             encoding: File encoding
-            
+
         Yields:
             Lines from the start of the file (with original line endings)
         """
@@ -1460,6 +1465,11 @@ class FsOperation(BaseFsOperation):
         the lines before ``start`` costs one executor round trip per chunk, not
         one per line, so a large ``start`` stays fast while memory stays
         proportional to the chunk size.
+
+        Lines follow universal-newline (``readline``) semantics: only ``\\r\\n``,
+        ``\\r`` and ``\\n`` end a line and are normalized to ``\\n``. Other
+        ``str.splitlines`` separators (``\\f``, ``\\v``, ``\\x1c``-``\\x1e``,
+        ``\\x85``, ``\\u2028``, ``\\u2029``) do not.
 
         Args:
             file_path: Path to the file
@@ -1518,8 +1528,8 @@ class FsOperation(BaseFsOperation):
                         current_line += 1
                         if current_line > end:
                             return
-                        if idx_n == idx_r + 1:
-                            idx_n = find("\n", pos)
+                        # The paired "\n" was at idx_r + 1 and is consumed.
+                        idx_n = find("\n", pos)
                         idx_r = find("\r", pos)
                     else:
                         # A lone "\r" ends the line by itself (a "\r" at the

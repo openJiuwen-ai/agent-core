@@ -1868,6 +1868,30 @@ class _OpenContext:
         return False
 
 
+def _open_line_double(lines):
+    """open() double for the text-mode head reader; mode must stay line-oriented."""
+
+    def _open(*args, **kwargs):
+        assert kwargs.get("mode") == "r", f"head must open text mode (got {kwargs.get('mode')!r})"
+        return _OpenContext(lines)
+
+    return _open
+
+
+def _open_binary_double(file_factory):
+    """open() double for the chunked line_range scanner; mode must stay binary.
+
+    ``file_factory`` builds a fresh file double per open, so each read starts
+    from the beginning of the file.
+    """
+
+    def _open(*args, **kwargs):
+        assert kwargs.get("mode") == "rb", f"scanner must open binary mode (got {kwargs.get('mode')!r})"
+        return _BinaryOpenContext(file_factory())
+
+    return _open
+
+
 class _ChunkedBinaryFile:
     """Binary file double that only serves bounded ``read(size)`` chunks.
 
@@ -1915,7 +1939,7 @@ async def test_head_streams_instead_of_loading_the_file(monkeypatch):
     monkeypatch.setattr(
         fs_operation_module.aiofiles,
         "open",
-        lambda *args, **kwargs: _OpenContext(lines),
+        _open_line_double(lines),
     )
 
     head = [line async for line in FsOperation._read_head(Path("unused.txt"), 2, "utf-8")]
@@ -1958,7 +1982,7 @@ async def test_line_range_matches_text_mode_semantics(monkeypatch):
     monkeypatch.setattr(
         fs_operation_module.aiofiles,
         "open",
-        lambda *args, **kwargs: _BinaryOpenContext(_ChunkedBinaryFile(data, tiny_chunk)),
+        _open_binary_double(lambda: _ChunkedBinaryFile(data, tiny_chunk)),
     )
 
     full = [line async for line in FsOperation._read_line_range(Path("unused.txt"), 1, 10**6, "utf-8")]
@@ -1987,7 +2011,7 @@ async def test_line_range_gbk_encoding_matches_text_mode(monkeypatch):
     monkeypatch.setattr(
         fs_operation_module.aiofiles,
         "open",
-        lambda *args, **kwargs: _BinaryOpenContext(_ChunkedBinaryFile(data, tiny_chunk)),
+        _open_binary_double(lambda: _ChunkedBinaryFile(data, tiny_chunk)),
     )
 
     selected = [line async for line in FsOperation._read_line_range(Path("unused.txt"), 2, 3, "gbk")]
@@ -2011,7 +2035,7 @@ async def test_line_range_large_start_reads_chunks_not_lines(monkeypatch):
     monkeypatch.setattr(
         fs_operation_module.aiofiles,
         "open",
-        lambda *args, **kwargs: _BinaryOpenContext(file_double),
+        _open_binary_double(lambda: file_double),
     )
 
     selected = [line async for line in FsOperation._read_line_range(Path("unused.txt"), 19995, 20000, "utf-8")]
@@ -2033,7 +2057,7 @@ async def test_line_range_invalid_encoding_raises_like_text_mode(monkeypatch):
     monkeypatch.setattr(
         fs_operation_module.aiofiles,
         "open",
-        lambda *args, **kwargs: _BinaryOpenContext(_ChunkedBinaryFile(data, chunk)),
+        _open_binary_double(lambda: _ChunkedBinaryFile(data, chunk)),
     )
 
     with pytest.raises(UnicodeDecodeError):
