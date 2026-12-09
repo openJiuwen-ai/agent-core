@@ -7,7 +7,9 @@ This module provides task management functionality for agent teams.
 """
 
 import json
+import os
 import shutil
+import tempfile
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
@@ -1230,17 +1232,29 @@ class TeamTaskManager:
                 get_workspace,
             )
 
+            workspace = get_workspace()
+            team_workspace = get_team_workspace()
             raw_roots = [
-                get_workspace(),
-                get_team_workspace(),
+                workspace,
+                team_workspace,
                 get_project_root(),
                 get_cwd(),
             ]
-        except Exception:
-            try:
-                raw_roots = [str(Path.cwd())]
-            except OSError:
-                raw_roots = []
+        except Exception as exc:
+            # The security boundary must not silently widen to the process
+            # cwd: fall back to managed plan storage only.
+            team_logger.warning(
+                "submit_plan could not read agent cwd roots (%s); plan sources "
+                "are limited to managed plan storage",
+                type(exc).__name__,
+            )
+            raw_roots = []
+
+        if raw_roots and raw_roots[0] is None and raw_roots[1] is None:
+            team_logger.warning(
+                "submit_plan found no agent workspace or team workspace; plan "
+                "sources also accept the project root and cwd defaults"
+            )
 
         roots: list[Path] = []
         for root in raw_roots + [plans_dir]:
@@ -1295,27 +1309,64 @@ class TeamTaskManager:
             raise FileNotFoundError(f"submit_plan plan_path does not exist or is not a file: {submitted_path}")
         return submitted_path
 
-    @staticmethod
-    def _discard_snapshot(target: Path) -> None:
-        """Best-effort removal of a partially written plan snapshot."""
+    def _discard_snapshot(self, target: Path) -> None:
+        """Best-effort removal of a partially written plan snapshot.
+
+        The removal only happens when the target still sits in the managed
+        plan directory; a redirected parent must not turn cleanup into an
+        outside-file unlink.
+        """
         try:
-            target.unlink(missing_ok=True)
-        except OSError:
+            plans_root = self.plans_dir.expanduser().resolve()
+            expected_target = plans_root / target.relative_to(self.plans_dir)
+            if target.parent.resolve() != expected_target.parent:
+                return
+            expected_target.unlink(missing_ok=True)
+        except (OSError, RuntimeError, ValueError):
             team_logger.warning("submit_plan failed to remove partial snapshot %s", target)
 
-    @staticmethod
-    def _snapshot_plan_source(source: Path, target: Path) -> None:
-        """Copy the plan source into managed storage through open handles.
+    def _snapshot_plan_source(self, source: Path, target: Path) -> None:
+        """Copy the plan source into managed storage without following links.
 
-        Opening the source once and copying from the handle avoids a second
-        path traversal in ``shutil.copyfile``. ``OSError`` propagates so the
-        caller can turn it into ``success=False`` before task state changes.
+        The write goes to a temp file in the resolved plan directory and is
+        then atomically renamed over the target, so a symlink pre-created at
+        the target path is replaced rather than followed. The target parent
+        must resolve inside the managed plan directory; a redirected directory
+        is rejected before anything is written. ``OSError`` propagates so the
+        caller can return ``success=False`` before task state changes.
         """
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if source == target.resolve():
+        plans_root = self.plans_dir.expanduser().resolve()
+        expected_target = plans_root / target.relative_to(self.plans_dir)
+        plans_root.mkdir(parents=True, exist_ok=True)
+        # Walk the directory chain without following links: an existing
+        # symlink/junction must not redirect the snapshot outside the managed
+        # plan directory, and missing components are created one level at a
+        # time so nothing is created through a link.
+        expected_parent = plans_root
+        for part in expected_target.parent.relative_to(plans_root).parts:
+            expected_parent = expected_parent / part
+            if expected_parent.is_symlink() or expected_parent.resolve() != expected_parent:
+                raise PermissionError(f"plan storage directory was redirected: {expected_parent}")
+            if expected_parent.exists():
+                if not expected_parent.is_dir():
+                    raise PermissionError(f"plan storage path is not a directory: {expected_parent}")
+            else:
+                expected_parent.mkdir()
+        if target.parent.resolve() != expected_parent:
+            raise PermissionError(f"plan storage directory was redirected: {target.parent}")
+        if source == expected_target:
             return
-        with open(source, "rb") as source_file, open(target, "wb") as target_file:
-            shutil.copyfileobj(source_file, target_file)
+        fd, temp_name = tempfile.mkstemp(prefix=".plan-", suffix=".tmp", dir=str(expected_parent))
+        try:
+            with os.fdopen(fd, "wb") as target_file, open(source, "rb") as source_file:
+                shutil.copyfileobj(source_file, target_file)
+            os.replace(temp_name, expected_target)
+        except BaseException:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+            raise
 
     async def _resolve_leader_member_name(self) -> str:
         if self.leader_member_name:
@@ -1540,7 +1591,8 @@ class TeamTaskManager:
         try:
             self._snapshot_plan_source(submitted_plan_path, member_plan_path)
         except (OSError, RuntimeError) as exc:
-            self._discard_snapshot(member_plan_path)
+            # The helper removes its own temp file and never writes through a
+            # redirected parent, so no target cleanup is needed here.
             return {
                 "success": False,
                 "task_id": task_id,

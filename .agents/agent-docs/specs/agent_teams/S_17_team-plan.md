@@ -118,7 +118,7 @@ Team-level plan 的顺序必须是：
 | 字段 | 必填 | 含义 |
 |---|---|---|
 | `task_id` | 是 | 成员准备执行的任务 ID。 |
-| `plan_path` | 是 | 成员已写好的 Markdown 计划文件路径；相对路径按 Core 当前 cwd 解析。 |
+| `plan_path` | 是 | 成员已写好的 Markdown 计划文件路径；相对路径按 Core 当前 cwd 解析，且必须位于 Agent workspace、团队共享工作区、项目根、cwd 或受管计划目录内，目录外路径拒绝。 |
 | `plan_id` | 否 | 成员计划版本 ID；不传时由 Core 生成。 |
 
 `submit_plan` 不允许接收 `plan` 正文参数，也不允许把计划正文塞进事件 payload。
@@ -130,17 +130,22 @@ Team-level plan 的顺序必须是：
 3. 校验任务状态是 `PENDING`，或已经由同一 member `CLAIMED`。
 4. 生成或清洗 `plan_id`。
 5. 拒绝重复 `plan_id`。
-6. 解析并校验 `plan_path` 指向真实文件。
+6. 解析并校验 `plan_path`：先 `expanduser()` / `resolve()` 归一化 `..` 与符号链接，再要求真实路径位于允许根（Agent workspace、团队共享工作区、项目根、cwd、受管计划目录）内；越界直接失败，不读取文件。
 7. 如果任务仍是 `PENDING`：
    - `scheduled` 模式不启动任务，返回 `status=pending` 的待调度结果；`PENDING(assignee)` 的启动由调度器负责，`submit_plan` 不写计划、不发 `TaskPlanRequestEvent`，成员收到开工交接后重新提交。`PENDING` 且 `assignee` 为空时返回失败，提示先由 Leader 分配负责人；成员不得在 `submit_plan` 中自行 claim。
+8. 将 Markdown 复制到受管快照路径：
+   - 目标目录必须位于受管计划目录内，逐级检查目录链未被符号链接/junction 重定向；
+   - 写入先落到同目录临时文件，再原子替换目标路径，避免跟随目标位置预置的符号链接；
+   - 复制失败返回失败并清理临时文件，任务状态保持原状；此步骤先于状态迁移，避免任务停在 `PLANNING` 且没有计划记录。
+9. 如果任务仍是 `PENDING`：
    - `autonomous` 模式按 `assignee` 分流：未分配时 `claim_task` 到当前 member；已分配给当前 member 时（预派、改派或依赖解除后的待开工态）走 `TaskDao.start_task` 进入 `PLANNING`。`claim_task` 的 CAS 只接受 `assignee IS NULL`，不能用于已分配任务。
    - `resume_pending` 是 scheduled 成员子任务恢复标记（F_128），由调度器 `start_task` 直接恢复 `IN_PROGRESS`，不在本流程内。
    - `IN_PROGRESS` 不再接受新的计划提交：计划闸在首次审批通过后关闭，此时写入的 `decision=pending` 计划无法被 `approve_plan` 决策；`submit_plan` 直接拒绝，避免成员误以为仍在等待审批。
-8. 将 Markdown 复制到受管快照路径。
-9. 更新 `plans/index.json`。
-10. 发布 `TaskPlanRequestEvent`。
-11. 给 Leader 发送 direct message，包含 `member_name`、`task_id`、`plan_id`、`member_plan_md`。
-12. 返回 `task_id`、`plan_id`、`status`、`member_plan_md`、`leader_message_id` 等结果。
+   - 状态迁移失败时删除已写入的快照并返回失败。
+10. 更新 `plans/index.json`。
+11. 发布 `TaskPlanRequestEvent`。
+12. 给 Leader 发送 direct message，包含 `member_name`、`task_id`、`plan_id`、`member_plan_md`。
+13. 返回 `task_id`、`plan_id`、`status`、`member_plan_md`、`leader_message_id` 等结果。
 
 ## Leader 审批契约
 

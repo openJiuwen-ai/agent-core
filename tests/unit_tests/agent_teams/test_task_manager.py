@@ -1882,6 +1882,141 @@ async def test_plan_mode_submit_plan_rejects_symlink_escape(db, message_bus, tmp
 
 @pytest.mark.asyncio
 @pytest.mark.level0
+async def test_plan_mode_submit_plan_replaces_target_symlink(db, message_bus, tmp_path, tmp_path_factory):
+    """A symlink pre-created at the snapshot path must be replaced, not followed."""
+    await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
+    await db.member.create_member(
+        member_name="member1",
+        team_name="plan_team",
+        display_name="member1",
+        agent_card=AgentCard().model_dump_json(),
+        status="BUSY",
+        mode=MemberMode.PLAN_MODE.value,
+    )
+    manager = TeamTaskManager(
+        team_name="plan_team",
+        member_name="member1",
+        db=db,
+        messager=message_bus,
+        plans_dir=tmp_path / "plans",
+        team_plan_id="plan_1",
+    )
+    created = await manager.add_graph(
+        [TaskGraphSpec(title="Plan task", content="Do work", task_id="preassigned", assignee="member1")]
+    )
+    assert created.ok
+
+    outside_dir = tmp_path_factory.mktemp("outside_target")
+    victim = outside_dir / "authorized_keys"
+    victim.write_text("original\n", encoding="utf-8")
+    target = tmp_path / "plans" / "plan_1" / "tasks" / "preassigned" / "plans" / "p1.md"
+    target.parent.mkdir(parents=True)
+    try:
+        target.symlink_to(victim)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation not permitted on this platform")
+
+    source = tmp_path / "member_plan.md"
+    source.write_text("1. safe plan\n", encoding="utf-8")
+
+    result = await manager.submit_plan("preassigned", plan_path=str(source), plan_id="p1")
+
+    assert result["success"] is True
+    victim_text = await asyncio.to_thread(victim.read_text, encoding="utf-8")
+    target_text = await asyncio.to_thread(target.read_text, encoding="utf-8")
+    assert victim_text == "original\n"
+    assert target_text == "1. safe plan\n"
+    assert not target.is_symlink()
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_plan_mode_submit_plan_rejects_redirected_storage_directory(db, message_bus, tmp_path, tmp_path_factory):
+    """A symlink on the plan storage path must not redirect writes outside."""
+    await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
+    await db.member.create_member(
+        member_name="member1",
+        team_name="plan_team",
+        display_name="member1",
+        agent_card=AgentCard().model_dump_json(),
+        status="BUSY",
+        mode=MemberMode.PLAN_MODE.value,
+    )
+    manager = TeamTaskManager(
+        team_name="plan_team",
+        member_name="member1",
+        db=db,
+        messager=message_bus,
+        plans_dir=tmp_path / "plans",
+        team_plan_id="plan_1",
+    )
+    created = await manager.add_graph(
+        [TaskGraphSpec(title="Plan task", content="Do work", task_id="preassigned", assignee="member1")]
+    )
+    assert created.ok
+
+    outside_dir = tmp_path_factory.mktemp("outside_redirect")
+    redirect = tmp_path / "plans" / "plan_1" / "tasks" / "preassigned"
+    redirect.parent.mkdir(parents=True)
+    try:
+        redirect.symlink_to(outside_dir, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation not permitted on this platform")
+
+    source = tmp_path / "member_plan.md"
+    source.write_text("1. safe plan\n", encoding="utf-8")
+
+    result = await manager.submit_plan("preassigned", plan_path=str(source))
+
+    assert result["success"] is False
+    assert "redirected" in result["message"]
+    assert not (outside_dir / "plans").exists()
+    assert (await manager.get("preassigned")).status == TaskStatus.PENDING.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_plan_mode_submit_plan_root_lookup_failure_fails_closed(db, message_bus, tmp_path, monkeypatch):
+    """If cwd roots cannot be read, only managed plan storage stays allowed."""
+    await db.team.create_team(team_name="plan_team", display_name="Plan Team", leader_member_name="leader")
+    await db.member.create_member(
+        member_name="member1",
+        team_name="plan_team",
+        display_name="member1",
+        agent_card=AgentCard().model_dump_json(),
+        status="BUSY",
+        mode=MemberMode.PLAN_MODE.value,
+    )
+    manager = TeamTaskManager(
+        team_name="plan_team",
+        member_name="member1",
+        db=db,
+        messager=message_bus,
+        plans_dir=tmp_path / "plans",
+        team_plan_id="plan_1",
+    )
+    created = await manager.add_graph(
+        [TaskGraphSpec(title="Plan task", content="Do work", task_id="preassigned", assignee="member1")]
+    )
+    assert created.ok
+
+    import openjiuwen.core.sys_operation.cwd as cwd_module
+
+    def boom():
+        raise RuntimeError("cwd state unavailable")
+
+    monkeypatch.setattr(cwd_module, "get_workspace", boom)
+    source = tmp_path / "member_plan.md"
+    source.write_text("1. safe plan\n", encoding="utf-8")
+
+    result = await manager.submit_plan("preassigned", plan_path=str(source))
+
+    assert result["success"] is False
+    assert "outside the allowed plan roots" in result["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
 async def test_in_progress_task_rejects_new_dependency(db, message_bus, tmp_path):
     """An IN_PROGRESS task is being executed, so it cannot gain a new prerequisite."""
     await db.team.create_team(team_name="dep_team", display_name="DT", leader_member_name="leader")
