@@ -1838,3 +1838,54 @@ class TestMemoryErrorAndSensitiveErrorLogging:
         assert "MemoryError" in str(exc_info.value)
         assert isinstance(exc_info.value.__cause__, MemoryError)
         assert mock_error.call_count == 2
+
+
+class TestDynamicToolNamesKwargDroppedAtEntry:
+    """_dynamic_tool_names is a callback-only kwarg (consumed by the observability
+    handler before the client call). The client entry must drop it so no provider
+    path — chat today, the Responses API mode later — can forward it as a request
+    parameter."""
+
+    @pytest.mark.asyncio
+    async def test_invoke_drops_dynamic_tool_names_before_request_build(self):
+        client = _make_client()
+        sdk_client = _mock_sdk_client(_response("ok"))
+
+        captured: dict = {}
+        original_build = client._build_request_params
+
+        def _spy(**kwargs):
+            captured.update(kwargs)
+            return original_build(**kwargs)
+
+        with (
+            patch.object(client, "_create_async_openai_client", return_value=sdk_client),
+            patch.object(client, "_build_request_params", side_effect=_spy),
+        ):
+            result = await client.invoke("hello", _dynamic_tool_names=["search_web"])
+
+        assert result.content == "ok"
+        assert "_dynamic_tool_names" not in captured
+        assert "_dynamic_tool_names" not in sdk_client.chat.completions.create.call_args.kwargs
+
+    @pytest.mark.asyncio
+    async def test_stream_drops_dynamic_tool_names_before_request_build(self):
+        client = _make_client()
+        sdk_client = _mock_sdk_client(_stream_response_with_finish("a"))
+
+        captured: dict = {}
+        original_build = client._build_request_params
+
+        def _spy(**kwargs):
+            captured.update(kwargs)
+            return original_build(**kwargs)
+
+        with (
+            patch.object(client, "_create_async_openai_client", return_value=sdk_client),
+            patch.object(client, "_build_request_params", side_effect=_spy),
+        ):
+            chunks = [chunk async for chunk in client.stream("hello", _dynamic_tool_names=["search_web"])]
+
+        assert [c.content for c in chunks] == ["a"]
+        assert "_dynamic_tool_names" not in captured
+        assert "_dynamic_tool_names" not in sdk_client.chat.completions.create.call_args.kwargs
