@@ -197,6 +197,15 @@ def clear_process_skill_index() -> None:
     _PROCESS_SKILL_INDEX.clear()
 
 
+def _is_provider_baseline_entry(item: Any) -> bool:
+    """Return whether a persisted baseline entry came from ``skill_meta_provider``."""
+    if not isinstance(item, dict):
+        return False
+    if not item.get("name"):
+        return False
+    return item.get("source") == "provider"
+
+
 def _catalog_name_and_description(yaml_data: Optional[dict]) -> Optional[tuple[str, str]]:
     """Return ``(name, description)`` from frontmatter, or None if not a valid skill.
 
@@ -1123,13 +1132,11 @@ class SkillUseRail(DeepAgentRail):
         baseline = state.get("baseline_skills", [])
         if not isinstance(baseline, list):
             return set()
-        return {
-            str(item["name"])
-            for item in baseline
-            if isinstance(item, dict)
-            and item.get("name")
-            and item.get("source") == "provider"
-        }
+        names: Set[str] = set()
+        for item in baseline:
+            if _is_provider_baseline_entry(item):
+                names.add(str(item["name"]))
+        return names
 
     def _load_session_state(self, session: Any) -> Optional[dict]:
         if session is None or not callable(getattr(session, "get_state", None)):
