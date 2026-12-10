@@ -43,10 +43,23 @@ class _FakeResult:
 
 
 class _FakeFs:
-    """按路径返回内容的最小 fs 后端；模拟沙箱（宿主上不存在这些路径）。"""
+    """按路径返回内容的最小 fs 后端；模拟沙箱（宿主上不存在这些路径）。
 
-    def __init__(self, files: dict[str, bytes | str]) -> None:
+    ``unreadable`` 里的文件会出现在目录列举中，但读取时按 ``failure_mode``
+    失败：``"code"`` 返回错误码，``"raise"`` 直接抛异常。后端对「文件不存在」
+    与「读取失败」不一定给出不同的错误码，这里两种都模拟。
+    """
+
+    def __init__(
+        self,
+        files: dict[str, bytes | str],
+        *,
+        unreadable: set[str] | None = None,
+        failure_mode: str = "code",
+    ) -> None:
         self.files = dict(files)
+        self.unreadable = set(unreadable or ())
+        self.failure_mode = failure_mode
         self.read_paths: list[str] = []
         self.listing_calls = 0
 
@@ -67,6 +80,10 @@ class _FakeFs:
     async def read_file(self, path: str, *, mode: str = "text", **kwargs):
         self.read_paths.append(path)
         if path not in self.files:
+            return _FakeResult(1)
+        if path in self.unreadable:
+            if self.failure_mode == "raise":
+                raise ConnectionError(f"simulated backend failure for {path}")
             return _FakeResult(1)
         content = self.files[path]
         if mode == "bytes":
@@ -200,3 +217,96 @@ def test_sandbox_skills_root_counted_as_builtin():
 
     assert resolve(Path(_SANDBOX_DIR)) is SkillTrustLevel.BUILTIN
     assert resolve(Path("/workspace/other/report")) is SkillTrustLevel.OTHER
+
+
+# ---------- 声明存在但读取失败：必须 fail-closed，且不得缓存 ----------
+
+
+@pytest.mark.parametrize("failure_mode", ["code", "raise"])
+@pytest.mark.asyncio
+async def test_declared_file_that_fails_to_read_fails_closed_and_is_not_cached(failure_mode):
+    """清单在目录里却读不到：不能当成「没有声明」放行，也不能把错误结果写进缓存。
+
+    后端对「文件不存在」和「读取失败」可能给出同样的错误码，所以是否缺失以
+    目录列举为准：清单在列举结果里，读取又失败，就是读取失败。
+    """
+    permission_path = f"{_SANDBOX_DIR}/skill_permissions.json"
+    fs = _FakeFs(
+        _sandbox_files(json.dumps(_DECLARATION)),
+        unreadable={permission_path},
+        failure_mode=failure_mode,
+    )
+    rail = _rail_for_sandbox(fs)
+
+    status, manifest = await rail._resolve_manifest_for_call("sandbox-report")
+
+    assert (status, manifest) == ("unreadable", None)
+    assert rail._manifest_cache == {}
+
+    # 后端恢复后按同一指纹重新读取，拿到的是真实声明，而不是缓存的空声明。
+    fs.unreadable.clear()
+    status, manifest = await rail._resolve_manifest_for_call("sandbox-report")
+
+    assert status == "ok"
+    assert manifest.overlay == {"tools": {"write_file": "ask"}}
+
+
+@pytest.mark.asyncio
+async def test_skill_md_that_fails_to_read_fails_closed():
+    """正文读不到就无法核对 hash，同样按不可读处理。"""
+    fs = _FakeFs(_sandbox_files(None), unreadable={f"{_SANDBOX_DIR}/SKILL.md"})
+
+    status, manifest = await _rail_for_sandbox(fs)._resolve_manifest_for_call("sandbox-report")
+
+    assert (status, manifest) == ("unreadable", None)
+
+
+@pytest.mark.asyncio
+async def test_file_absent_from_the_listing_is_treated_as_missing():
+    """列举结果里没有清单文件：才是真正的「没有声明」。"""
+    fs = _FakeFs(_sandbox_files(None))
+
+    status, manifest = await _rail_for_sandbox(fs)._resolve_manifest_for_call("sandbox-report")
+
+    assert status == "ok"
+    assert manifest.overlay == {}
+
+
+@pytest.mark.asyncio
+async def test_gate_rejects_the_load_when_declaration_cannot_be_verified(monkeypatch):
+    """门禁层面：声明读不到时拒绝加载，而不是放行。"""
+    from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ToolCallInputs
+
+    fs = _FakeFs(
+        _sandbox_files(json.dumps(_DECLARATION)),
+        unreadable={f"{_SANDBOX_DIR}/skill_permissions.json"},
+    )
+    rail = SkillAuthorizationRail(
+        skill_resolver=lambda name: (Path(_SANDBOX_DIR), _SANDBOX_DIR, None),
+        grant_store=SkillGrantStore(),
+        config_provider=lambda: {"skill_authorization": {"enabled": True}},
+    )
+    rail.set_sys_operation(_FakeSysOperation(fs))
+
+    async def _no_deny(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(rail, "_evaluate_skill_tool_deny", _no_deny)
+    load_args = {"skill_name": "sandbox-report", "relative_file_path": "SKILL.md"}
+    tool = SimpleNamespace(id="skill-call", name="skill_tool", arguments=load_args)
+    ctx = AgentCallbackContext(
+        agent=None,
+        inputs=ToolCallInputs(
+            tool_call=tool,
+            tool_name="skill_tool",
+            tool_args=load_args,
+            tool_result=None,
+            tool_msg=None,
+        ),
+        session=None,
+    )
+
+    await rail.before_tool_call(ctx)
+
+    assert "PERMISSION_DENIED" in str(ctx.inputs.tool_result)
+    assert "无法核验权限声明" in str(ctx.inputs.tool_result)

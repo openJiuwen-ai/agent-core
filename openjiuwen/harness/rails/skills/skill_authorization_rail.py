@@ -532,17 +532,19 @@ class SkillAuthorizationRail(BaseInterruptRail):
         cache_key = str(directory)
         trust = self._trust_resolver(directory)
 
-        fingerprint = await self._skill_files_fingerprint(directory)
-        if fingerprint is None:
+        listing = await self._list_skill_dir(directory)
+        if listing is None:
             raise _SkillFilesUnreadable(directory)
-        fingerprint = (fingerprint, trust)
+        listed_names, files_fingerprint = listing
+        fingerprint = (files_fingerprint, trust)
         cached = self._manifest_cache.get(cache_key)
         if cached is not None and cached[0] == fingerprint:
             return cached[1]
 
-        permission_text, skill_md_bytes = await self._read_skill_files(directory)
+        permission_text, skill_md_bytes = await self._read_skill_files(directory, listed_names)
         if permission_text is False or skill_md_bytes is False:
-            # 列举成功但读取失败：无法核验声明，按不可读处理（fail-closed）。
+            # 文件在目录里却读不到：无法核验声明，按不可读处理（fail-closed）。
+            # 走到这里之前不写缓存，瞬时失败不会留下「无声明」的错误 Manifest。
             raise _SkillFilesUnreadable(directory)
         manifest = load_skill_manifest_from_contents(
             skill_name=skill_name,
@@ -557,30 +559,34 @@ class SkillAuthorizationRail(BaseInterruptRail):
         self._manifest_cache[cache_key] = (fingerprint, manifest)
         return manifest
 
-    async def _skill_files_fingerprint(self, directory: Path) -> tuple | None:
-        """返回技能文件的缓存指纹；目录不可读时返回 ``None``。
+    async def _list_skill_dir(self, directory: Path) -> tuple[set[str], tuple] | None:
+        """返回技能目录的 ``(文件名集合, 缓存指纹)``；目录不可读时返回 ``None``。
 
-        经 ``fs.list_files`` 取文件名 / 修改时间 / 大小，避免为了判断缓存是否有效
-        而把文件内容整体读一遍（沙箱下每次读取都是一次往返）。未注入
-        ``sys_operation`` 时回落到宿主文件接口，阻塞调用放到线程里执行。
+        经 ``fs.list_files`` 取文件名 / 修改时间 / 大小：指纹用于判断缓存是否
+        有效（不必为此把文件内容整体读一遍），文件名集合用于区分「文件不存在」
+        与「文件存在但读取失败」。未注入 ``sys_operation`` 时回落到宿主文件
+        接口，阻塞调用放到线程里执行。
         """
         fs = self._filesystem()
         if fs is None:
-            return await asyncio.to_thread(_host_skill_files_fingerprint, directory)
+            return await asyncio.to_thread(_host_list_skill_dir, directory)
         items = await _fs_list_files(fs, _posix_directory(directory))
         if items is None:
             return None
-        return tuple(
+        names = {str(getattr(item, "name", "")) for item in items}
+        fingerprint = tuple(
             sorted(
                 (str(getattr(item, "name", "")), str(getattr(item, "modified_time", "")),
                  str(getattr(item, "size", "")))
                 for item in items
             )
         )
+        return names, fingerprint
 
     async def _read_skill_files(
         self,
         directory: Path,
+        listed_names: set[str],
     ) -> tuple[str | None | bool, bytes | None | bool]:
         """读取声明与正文；文件不存在返回 ``None``，读取失败返回 ``False``。"""
         fs = self._filesystem()
@@ -588,10 +594,12 @@ class SkillAuthorizationRail(BaseInterruptRail):
             return await asyncio.to_thread(_host_read_skill_files, directory)
 
         directory_text = _posix_directory(directory)
-        permission_text = await _fs_read(
-            fs, directory_text, SKILL_PERMISSION_FILENAME, mode="text",
+        permission_text = await _fs_read_listed(
+            fs, directory_text, SKILL_PERMISSION_FILENAME, mode="text", listed_names=listed_names,
         )
-        skill_md_bytes = await _fs_read(fs, directory_text, ROOT_SKILL_FILE, mode="bytes")
+        skill_md_bytes = await _fs_read_listed(
+            fs, directory_text, ROOT_SKILL_FILE, mode="bytes", listed_names=listed_names,
+        )
         return permission_text, skill_md_bytes
 
     async def _refresh_skill_identity_for_call(self, skill_name: str) -> None:
@@ -1519,11 +1527,15 @@ class SkillAuthorizationRail(BaseInterruptRail):
 # ---------- 模块级小工具 ----------
 
 
-def _host_skill_files_fingerprint(directory: Path) -> tuple | None:
-    """宿主文件接口下的缓存指纹（同步，由调用方放到线程里执行）。"""
+def _host_list_skill_dir(directory: Path) -> tuple[set[str], tuple] | None:
+    """宿主文件接口下的 ``(文件名集合, 缓存指纹)``（同步，由调用方放到线程里执行）。
+
+    宿主通道读取时用 ``is_file()`` 自行区分「缺失」与「读取失败」，所以这里
+    不需要文件名集合，返回空集合。
+    """
     if not directory.is_dir():
         return None
-    return (
+    return set(), (
         _file_fingerprint(directory / SKILL_PERMISSION_FILENAME),
         _file_fingerprint(directory / ROOT_SKILL_FILE),
     )
@@ -1595,9 +1607,9 @@ async def _fs_list_files(fs: Any, directory: str) -> list[Any] | None:
 async def _fs_read(fs: Any, directory: str, name: str, *, mode: str) -> str | bytes | None | bool:
     """经 ``fs`` 读取技能目录下的一个文件。
 
-    文件不存在（后端报错）返回 ``None``；命中但内容无法解码等异常返回 ``False``，
-    由调用方按 fail-closed 处理。两种情况的区分依赖后端的错误码：后端对「不存在」
-    与「其它错误」不做区分时按不存在处理，与本地 ``is_file()`` 的语义一致。
+    后端报错、调用抛异常或返回空内容时统一返回 ``None``，内容无法解码返回
+    ``False``。后端对「文件不存在」与「读取失败」不一定用不同的错误码，所以
+    ``None`` 的含义由调用方结合目录列举结果判定，见 :func:`_fs_read_listed`。
     """
     path = str(PurePosixPath(str(directory)) / name)
     try:
@@ -1624,6 +1636,27 @@ async def _fs_read(fs: Any, directory: str, name: str, *, mode: str) -> str | by
         except UnicodeDecodeError:
             return False
     return str(content)
+
+
+async def _fs_read_listed(
+    fs: Any,
+    directory: str,
+    name: str,
+    *,
+    mode: str,
+    listed_names: set[str],
+) -> str | bytes | None | bool:
+    """读取一个技能文件，并用目录列举结果区分「不存在」与「读取失败」。
+
+    文件不在列举结果里才算不存在（返回 ``None``）。文件在列举结果里却读不到，
+    说明后端出了差错（沙箱瞬时错误、降级、同步竞态），按读取失败处理（返回
+    ``False``），调用方据此 fail-closed。否则一份实际存在的权限声明会在读取
+    失败时被当成「没有声明」放行。
+    """
+    content = await _fs_read(fs, directory, name, mode=mode)
+    if content is None and name in listed_names:
+        return False
+    return content
 
 
 def _registered_skill_version(skill: Any) -> str | None:
