@@ -13,6 +13,7 @@ stall watchdog killed the stream).
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from openjiuwen.core.context_engine.base import ContextWindow
 from openjiuwen.core.foundation.llm import AssistantMessage, ToolCall, UserMessage
 from openjiuwen.core.foundation.llm.schema.message import UsageMetadata
 
@@ -73,7 +74,7 @@ def _mock_session():
 
 
 def _list_backed_context():
-    """Mock context whose messages live in a real list, so rollback and replay are observable."""
+    """Mock context whose messages live in a real list; window mutators run as in ContextEngine."""
     store = []
     context = MagicMock()
 
@@ -90,11 +91,11 @@ def _list_backed_context():
         del store[-size:]
         return popped
 
-    async def _window(*_args, **_kwargs):
-        return MagicMock(
-            get_messages=MagicMock(return_value=list(store)),
-            get_tools=MagicMock(return_value=None),
-        )
+    async def _window(*_args, window_mutators=None, **_kwargs):
+        window = ContextWindow(context_messages=list(store))
+        for mutator in window_mutators or []:
+            window = await mutator(context, window)
+        return window
 
     context.add_messages = AsyncMock(side_effect=_add)
     context.get_messages = MagicMock(side_effect=_get)
@@ -193,10 +194,10 @@ class TestEmptyNoToolTurn(unittest.IsolatedAsyncioTestCase):
         return result, mock_llm, session
 
     async def test_reasoning_only_retries_once_then_succeeds(self):
-        """首次 reasoning-only 空帧同轮重试一次；第二次有正文则成功。"""
-        agent, _, context = self._make_agent_with_mocks()
+        """首次 reasoning-only 空帧同轮重试一次；第二次有正文则成功。纠偏提示只进重试请求，不进上下文。"""
+        agent = _make_agent()
 
-        result, mock_llm, _ = await self._invoke(
+        result, mock_llm, store = await self._invoke_list_backed(
             agent,
             [_reasoning_only_empty(), _text_answer("recovered")],
         )
@@ -204,14 +205,15 @@ class TestEmptyNoToolTurn(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["result_type"], "answer")
         self.assertEqual(result["output"], "recovered")
         self.assertEqual(mock_llm.call_count, EMPTY_RESPONSE_MAX_RETRIES + 1)
-
-        added = [c[0][0] for c in context.add_messages.call_args_list if c[0]]
-        notice_idxs = [
-            i for i, msg in enumerate(added)
-            if isinstance(msg, UserMessage)
-            and EMPTY_RESPONSE_TAG in (msg.content or "")
-        ]
-        self.assertTrue(notice_idxs, "EMPTY_RESPONSE notice required before retry")
+        self.assertTrue(
+            any(EMPTY_RESPONSE_NOTICE in str(m.content or "") for m in mock_llm.call_history[1]),
+            "EMPTY_RESPONSE notice required in the retry request",
+        )
+        self.assertFalse(
+            [m for m in store if EMPTY_RESPONSE_TAG in str(m.content or "")],
+            "a recovered round must not keep the notice in context",
+        )
+        self.assertEqual(store[-1].content, "recovered")
 
     async def test_reasoning_only_exhausts_as_error(self):
         """连续空帧耗尽同轮预算后必须显式 error，不得静默空 answer。"""
@@ -238,8 +240,7 @@ class TestEmptyNoToolTurn(unittest.IsolatedAsyncioTestCase):
             and EMPTY_RESPONSE_TAG in (msg.content or "")
         ]
         self.assertFalse(assistant_idxs, "empty AssistantMessage must not be committed")
-        self.assertEqual(len(notice_idxs), EMPTY_RESPONSE_MAX_RETRIES, "one notice per retry")
-        self.assertEqual(added[notice_idxs[0]].content, EMPTY_RESPONSE_NOTICE)
+        self.assertFalse(notice_idxs, "the notice is per-call only, never committed")
 
     async def _invoke_list_backed(self, agent, responses):
         context, store = _list_backed_context()
@@ -251,7 +252,7 @@ class TestEmptyNoToolTurn(unittest.IsolatedAsyncioTestCase):
         return result, mock_llm, store
 
     async def test_retry_does_not_replay_failed_reasoning(self):
-        """重试请求里只有纠偏提示，没有上一次被截断的 reasoning（否则模型会照抄后再次截断）。"""
+        """重试请求里只有纠偏提示，没有上一次被截断的 reasoning；提示并入末尾用户消息，不产生连续 user。"""
         agent = _make_agent()
         cut = _reasoning_cut_by_message_end()
 
@@ -263,14 +264,20 @@ class TestEmptyNoToolTurn(unittest.IsolatedAsyncioTestCase):
             [m for m in retry_request if isinstance(m, AssistantMessage)],
             "failed reasoning-only turn must not be replayed on retry",
         )
-        self.assertTrue(
-            any(isinstance(m, UserMessage) and m.content == EMPTY_RESPONSE_NOTICE for m in retry_request)
+        self.assertIsInstance(retry_request[-1], UserMessage)
+        self.assertTrue(retry_request[-1].content.endswith(EMPTY_RESPONSE_NOTICE))
+        self.assertFalse(
+            any(
+                isinstance(a, UserMessage) and isinstance(b, UserMessage)
+                for a, b in zip(retry_request, retry_request[1:])
+            ),
+            "the notice must not add a second consecutive user message",
         )
         self.assertFalse(any(MESSAGE_END in str(getattr(m, "reasoning_content", "") or "") for m in store))
         self.assertEqual(store[-1].content, "证据清单")
 
     async def test_exhausted_round_leaves_no_failed_messages(self):
-        """耗尽后回滚纠偏提示：会话里只留用户问题，后续轮次不会回放失败内容。"""
+        """耗尽后会话里只留用户问题，后续轮次不会回放失败内容或纠偏提示。"""
         agent = _make_agent()
 
         result, mock_llm, store = await self._invoke_list_backed(
@@ -285,12 +292,12 @@ class TestEmptyNoToolTurn(unittest.IsolatedAsyncioTestCase):
         self.assertFalse([m for m in store if isinstance(m, AssistantMessage)])
         self.assertFalse(
             [m for m in store if isinstance(m, UserMessage) and EMPTY_RESPONSE_TAG in (m.content or "")],
-            "EMPTY_RESPONSE notices must be rolled back after exhaustion",
+            "EMPTY_RESPONSE notices must never reach context",
         )
         self.assertTrue(store, "the user's own query stays in context")
 
-    async def test_rollback_keeps_notice_buried_by_tool_turn(self):
-        """工具轮之后的纠偏提示已不在末尾，回滚不得误删工具结果之前的内容。"""
+    async def test_notice_after_tool_turn_is_its_own_message(self):
+        """工具轮之后的空帧：提示作为单独 user 消息只进重试请求，上下文里没有提示。"""
         agent = _make_agent(max_iterations=8)
 
         async def _fake_execute(ctx, tool_calls, session, context):
@@ -303,10 +310,9 @@ class TestEmptyNoToolTurn(unittest.IsolatedAsyncioTestCase):
         agent.context_engine = context_engine
         mock_llm = MockLLMModel()
         mock_llm.set_responses([
-            _reasoning_only_empty(),
             _tool_call_answer("bash"),
             _reasoning_only_empty(),
-            _reasoning_only_empty(),
+            _text_answer("done"),
         ])
         with patch.object(agent, "_get_llm", return_value=mock_llm), \
                 patch.object(agent, "_execute_tool_call", side_effect=_fake_execute), \
@@ -314,10 +320,44 @@ class TestEmptyNoToolTurn(unittest.IsolatedAsyncioTestCase):
                 patch.object(agent, "_after_execute_tool_call", return_value=None):
             result = await agent.invoke({"query": "work"}, session=_mock_session())
 
+        self.assertEqual(result["output"], "done")
+        retry_request = mock_llm.call_history[2]
+        self.assertIsInstance(retry_request[-1], UserMessage)
+        self.assertEqual(retry_request[-1].content, EMPTY_RESPONSE_NOTICE)
+        self.assertFalse([m for m in store if EMPTY_RESPONSE_TAG in str(m.content or "")])
+
+    async def test_empty_on_hard_limit_iteration_keeps_empty_response_error(self):
+        """max_iterations_hard_limit 小于 max_iterations 时，最后一轮空帧仍报空响应，不漂成 max-iterations。"""
+        agent = ReActAgent(card=AgentCard(name="hard-limit", description="hard limit"))
+        agent.configure(ReActAgentConfig(model_name="mock-model", max_iterations=5, max_iterations_hard_limit=1))
+        context_engine, _ = _mock_context_engine()
+        agent.context_engine = context_engine
+
+        result, mock_llm, _ = await self._invoke(agent, [_reasoning_only_empty(), _text_answer("never")])
+
+        self.assertEqual(result["result_type"], "error")
         self.assertEqual(result["output"], EMPTY_RESPONSE_MSG)
-        notices = [m for m in store if isinstance(m, UserMessage) and m.content == EMPTY_RESPONSE_NOTICE]
-        self.assertEqual(len(notices), 1, "first notice (before the tool turn) stays; trailing one is rolled back")
-        self.assertIsNot(store[-1], notices[0])
+        self.assertEqual(mock_llm.call_count, 1)
+
+    async def test_control_token_stripped_before_truncation_notice(self):
+        """截断重试分支看到的已是去掉控制符的消息（流事件和截断提示都不带控制符）。"""
+        agent, _, _ = self._make_agent_with_mocks(max_iterations=3)
+        cut = AssistantMessage(
+            content="部分正文" + MESSAGE_END,
+            finish_reason="length",
+            usage_metadata=_usage(output_tokens=4096),
+        )
+
+        result, _, session = await self._invoke(agent, [cut, _text_answer("continued")])
+
+        self.assertEqual(result["output"], "continued")
+        payloads = [
+            c[0][0].payload
+            for c in session.write_stream.call_args_list
+            if getattr(c[0][0], "type", None) == "truncation_retry"
+        ]
+        self.assertTrue(payloads)
+        self.assertFalse([p for p in payloads if MESSAGE_END in str(p.get("truncated_content", ""))])
 
     async def test_soft_stop_partial_is_still_committed(self):
         """soft-stop 续跑依赖已提交的部分 reasoning，行为不变。"""
