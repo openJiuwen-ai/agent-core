@@ -3,6 +3,7 @@
 """Enhanced BashTool with command semantics, smart truncation, and security."""
 from __future__ import annotations
 
+import inspect
 import os
 import pathlib
 import re
@@ -22,6 +23,7 @@ from openjiuwen.core.sys_operation import SysOperation
 from openjiuwen.harness.prompts.tools import build_tool_card
 from openjiuwen.harness.security.script_safety import check_script_invocation
 from openjiuwen.harness.tools.base_tool import ToolOutput
+from openjiuwen.harness.tools.shell.bash._background import is_pure_sleep_command
 from openjiuwen.harness.tools.shell.bash._output import (
     CommandOutput,
     render_partial_on_failure,
@@ -56,7 +58,7 @@ def _make_sudo_noninteractive(command: str) -> str:
 
 
 _VALID_SHELL_TYPES = frozenset({"auto", "cmd", "powershell", "bash", "sh"})
-_DEFAULT_TIMEOUT_SECONDS = 1800
+_DEFAULT_TIMEOUT_SECONDS = 120
 
 
 @dataclass(frozen=True)
@@ -70,6 +72,9 @@ class _BashInputs:
     max_output_chars: int
     shell_type: str
     description: str
+    task_id: str | None = None
+    stdout_path: str | None = None
+    stderr_path: str | None = None
 
 
 class BashTool(Tool):
@@ -89,7 +94,7 @@ class BashTool(Tool):
     ) -> None:
         card = build_tool_card("bash", "BashTool", language, agent_id=agent_id)
         # Bash enforces its input-dependent timeout internally. Exempt it from
-        # the generic per-tool deadline so explicit values above the 30-minute
+        # the generic per-tool deadline so explicit values above the 2-minute
         # default can still work up to the Bash hard limit.
         card.properties["resilience"] = {"timeout_s": None}
         super().__init__(card)
@@ -110,9 +115,9 @@ class BashTool(Tool):
         except (TypeError, ValueError):
             timeout = default
         try:
-            max_timeout = int(os.getenv("BASH_TOOL_MAX_TIMEOUT_SECONDS") or "3600")
+            max_timeout = int(os.getenv("BASH_TOOL_MAX_TIMEOUT_SECONDS") or "600")
         except ValueError:
-            max_timeout = 3600
+            max_timeout = 600
         max_timeout = max(1, max_timeout)
         return max(1, min(timeout, max_timeout))
 
@@ -151,6 +156,9 @@ class BashTool(Tool):
             max_output_chars=BashTool._resolve_max_output_chars(inputs.get("max_output_chars", 20000)),
             shell_type=shell_type,
             description=inputs.get("description", ""),
+            task_id=inputs.get("_task_id"),
+            stdout_path=inputs.get("_stdout_path"),
+            stderr_path=inputs.get("_stderr_path"),
         )
 
     # ── invoke ────────────────────────────────────────────────
@@ -199,11 +207,26 @@ class BashTool(Tool):
         # ── background execution ──────────────────────────────
         if p.run_in_background:
             res = await self._operation.shell().execute_cmd_background(
-                p.command, cwd=resolved_cwd, shell_type=p.shell_type,
+                p.command,
+                cwd=resolved_cwd,
+                shell_type=p.shell_type,
+                task_id=p.task_id,
+                stdout_path=p.stdout_path,
+                stderr_path=p.stderr_path,
             )
             if res.code != StatusCode.SUCCESS.code:
                 return ToolOutput(success=False, error=res.message)
-            return ToolOutput(success=True, data={"pid": res.data.pid, "status": "started"})
+            data = {"pid": res.data.pid, "status": "started"}
+            task_id = getattr(res.data, "task_id", None)
+            if task_id is not None:
+                data["task_id"] = task_id
+            stdout_path = getattr(res.data, "stdout_path", None)
+            if stdout_path is not None:
+                data["stdout_path"] = stdout_path
+            stderr_path = getattr(res.data, "stderr_path", None)
+            if stderr_path is not None:
+                data["stderr_path"] = stderr_path
+            return ToolOutput(success=True, data=data)
 
         # ── pre-execution: record explicit rm targets ─────────
         _session = get_current_session()
@@ -215,9 +238,63 @@ class BashTool(Tool):
                 await _record_rm_targets_before_deletion(_history_path, rm_targets, self._operation)
 
         # ── normal execution ──────────────────────────────────
-        res = await self._operation.shell().execute_cmd(
-            p.command, cwd=resolved_cwd, timeout=p.timeout, shell_type=p.shell_type,
+        shell = self._operation.shell()
+        sleep_excluded = is_pure_sleep_command(p.command)
+        fallback = None if sleep_excluded else getattr(
+            shell, "execute_cmd_with_background_fallback", None
         )
+        if fallback is not None and not inspect.iscoroutinefunction(fallback):
+            # Duck-typed stubs (e.g. MagicMock) auto-create any attribute;
+            # only a real coroutine implementation may be awaited.
+            fallback = None
+        if fallback is not None:
+            res = await fallback(
+                p.command,
+                cwd=resolved_cwd,
+                timeout=p.timeout,
+                shell_type=p.shell_type,
+                task_id=p.task_id,
+                stdout_path=p.stdout_path,
+                stderr_path=p.stderr_path,
+            )
+        else:
+            res = await shell.execute_cmd(
+                p.command, cwd=resolved_cwd, timeout=p.timeout, shell_type=p.shell_type,
+            )
+        if (
+            sleep_excluded
+            and res.code != StatusCode.SUCCESS.code
+            and "timeout" in str(getattr(res, "message", "")).lower()
+        ):
+            return ToolOutput(
+                success=False,
+                error=(
+                    f"Pure sleep command timed out after {p.timeout}s and was not "
+                    "moved to background."
+                ),
+            )
+        if (
+            res.code == StatusCode.SUCCESS.code
+            and res.data is not None
+            and getattr(res.data, "detached", False)
+        ):
+            data = {
+                "status": "running",
+                "timed_out": True,
+                "pid": res.data.pid,
+                "partial_stdout": res.data.stdout or "",
+                "partial_stderr": res.data.stderr or "",
+            }
+            task_id = getattr(res.data, "task_id", None)
+            if task_id is not None:
+                data["task_id"] = task_id
+            stdout_path = getattr(res.data, "stdout_path", None)
+            if stdout_path is not None:
+                data["stdout_path"] = stdout_path
+            stderr_path = getattr(res.data, "stderr_path", None)
+            if stderr_path is not None:
+                data["stderr_path"] = stderr_path
+            return ToolOutput(success=True, data=data)
         if res.code != StatusCode.SUCCESS.code:
             # A post-launch failure (e.g. timeout) still carries output collected
             # before the kill in res.data; surface it instead of dropping it.

@@ -3,7 +3,9 @@
 
 import os
 import shutil
+import sys
 import tempfile
+import time
 
 import pytest
 import pytest_asyncio
@@ -249,6 +251,46 @@ async def test_background_fast_fail_detected(sys_op):
     assert res.success is False
     assert res.error is not None
     assert res.data is None
+
+
+@pytest.mark.asyncio
+async def test_background_writes_output_to_files(sys_op, tmp_path):
+    script = tmp_path / "bg_script.py"
+    script.write_text(
+        "import sys, time\n"
+        "print('bg-out')\n"
+        "print('bg-err', file=sys.stderr)\n"
+        "time.sleep(0.05)\n",
+        encoding="utf-8",
+    )
+    stdout_path = tmp_path / "bg.stdout.log"
+    stderr_path = tmp_path / "bg.stderr.log"
+    shell_type = "cmd" if os.name == "nt" else "sh"
+    command = f'"{sys.executable}" "{script}"'
+
+    result = await sys_op.shell().execute_cmd_background(
+        command,
+        cwd=str(tmp_path),
+        grace=0.2,
+        shell_type=shell_type,
+        task_id="bg-test-task",
+        stdout_path=str(stdout_path),
+        stderr_path=str(stderr_path),
+    )
+
+    assert result.code == 0
+    assert result.data.task_id == "bg-test-task"
+    assert result.data.stdout_path == str(stdout_path)
+    assert result.data.stderr_path == str(stderr_path)
+
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if stdout_path.exists() and "bg-out" in stdout_path.read_text(encoding="utf-8", errors="replace"):
+            break
+        time.sleep(0.05)
+
+    assert "bg-out" in stdout_path.read_text(encoding="utf-8", errors="replace")
+    assert "bg-err" in stderr_path.read_text(encoding="utf-8", errors="replace")
 
 
 # ────────────────────────────────────────────────────────────
