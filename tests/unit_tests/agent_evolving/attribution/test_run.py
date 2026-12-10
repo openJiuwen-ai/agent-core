@@ -875,7 +875,7 @@ async def test_attribution_models_have_no_time_limit_and_the_callers_model_is_un
     assert client.timeout >= 30 * 24 * 3600 and client.use_shared_llm_http_client is False
     assert client.stream_first_chunk_timeout is None and client.stream_idle_timeout is None
     assert model.model_client_config.timeout == 360.0  # the host's model keeps its own limits
-    assert model.model_client_config.stream_idle_timeout == 60.0
+    assert model.model_client_config.stream_idle_timeout == 180.0
     double = object()
     assert without_time_limits(double) is double  # a test double passes through
 

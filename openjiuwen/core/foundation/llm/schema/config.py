@@ -157,7 +157,7 @@ class ModelClientConfig(BaseModel):
                     "role-only delta do not satisfy it. None disables it"
     )
     stream_idle_timeout: Optional[float] = Field(
-        default=60.0,
+        default=180.0,
         gt=0,
         description="Maximum seconds to wait between streaming chunks that carry model output; "
                     "framing-only chunks such as heartbeat deltas do not reset it. None disables it"
