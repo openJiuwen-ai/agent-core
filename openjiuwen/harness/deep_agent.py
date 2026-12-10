@@ -861,6 +861,8 @@ class DeepAgent(BaseAgent):
         _bind_inner_react_max_iterations(new_react_config, config.max_iterations)
         new_react_config.on_max_iterations = config.on_max_iterations
         new_react_config.max_iterations_hard_limit = config.max_iterations_hard_limit
+        new_react_config.stream_model_events = config.stream_model_events
+        new_react_config.interrupt_stream_on_steer = config.interrupt_stream_on_steer
         if config.context_engine_config is not None:
             new_react_config.context_engine_config = config.context_engine_config
         if config.kv_cache_affinity_config is not None:
@@ -1744,6 +1746,8 @@ class DeepAgent(BaseAgent):
         _bind_inner_react_max_iterations(react_config, cfg.max_iterations)
         react_config.on_max_iterations = cfg.on_max_iterations
         react_config.max_iterations_hard_limit = cfg.max_iterations_hard_limit
+        react_config.stream_model_events = cfg.stream_model_events
+        react_config.interrupt_stream_on_steer = cfg.interrupt_stream_on_steer
         if cfg.context_engine_config is not None:
             react_config.context_engine_config = cfg.context_engine_config
         if cfg.kv_cache_affinity_config is not None:

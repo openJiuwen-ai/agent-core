@@ -260,6 +260,12 @@ class DeepAgentConfig:
             workspace, hot-reload snapshot, hosted confirmation).
         parallel_tool_calls: Whether or not tool calls are executed in parallel
             (True for parallel, False for sequential)
+        stream_model_events: Pass typed model stream updates on to stream callers
+            as ``llm_stream_event`` frames (OpenAI Responses API models only).
+            Off by default; copied to the inner ReAct agent.
+        interrupt_stream_on_steer: Stop a streaming model answer as soon as a
+            user instruction (steer) arrives. Off by default; copied to the
+            inner ReAct agent.
     """
 
     model: Optional[Model] = None
@@ -344,6 +350,8 @@ class DeepAgentConfig:
     system_prompt_sections: tuple[PromptSection, ...] | None = None
     tool_call_timeouts: ToolCallTimeouts | dict = field(default_factory=ToolCallTimeouts)
     subagent_timeouts: dict[str, SubagentTimeouts] = field(default_factory=dict)
+    stream_model_events: bool = False
+    interrupt_stream_on_steer: bool = False
 
     def __post_init__(self) -> None:
         self.tool_call_timeouts = ToolCallTimeouts.model_validate(self.tool_call_timeouts)
