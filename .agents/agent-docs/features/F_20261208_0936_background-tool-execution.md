@@ -76,3 +76,9 @@ design_note: 依据跨仓开发稿《后台工具执行与会话通知详细设�
 - Web 实测发现自动转后台因阈值默认 `None` 且无入口而从不生效。新增 `ToolBackgroundConfig.allow_auto_background`（默认 `False`），阈值默认改为 10000 ms；只有本地 Bash / PowerShell 卡片开启该开关，其他工具即使开启 `allow_background` 也只支持显式后台。
 - 两个参数共同决定自动交接：开关关闭、阈值为 `None` 或非正数时一直前台等待。显式 `true` 不受开关影响；`false` 或不传仍服从 ADR-0005。命令 `timeout` 不晚于阈值时按硬超时处理。
 - Windows / Python 3.11：在原 Bash / PowerShell 实机夹具中校验卡片默认值及开关关闭时不计算前台阈值；同批 254 项定向回归通过、10 项跳过，仅排除工单 02 已确认的 Windows 基线失败 `test_timeout_returns_collected_output`。未重启 Web 测试实例验证。
+
+## 2026-12-10 PowerShell 后台参数统一
+
+- 统一 Bash 和 PowerShell 的模型调用参数为 `run_in_background`。PowerShell 未传新名时仍识别旧名 `background`，但不在 schema 中同时暴露两个开关。两者冲突时以新名为准，包括显式 `false`。
+- 受管交接、暂停启动检查、调用预算与仅返回 PID 的旧路径均按同一顺序读取参数。自动阈值、硬超时和权限契约不变。
+- Windows / Python 3.11：本地 PowerShell 新旧参数均验证了受管回执、通知和暂停启动；另验证模型 schema、参数冲突与兼容 PID 路径。后台运行、PowerShell、工具输入 schema 与调用超时定向回归共 86 项通过、5 项跳过。

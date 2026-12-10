@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-12-08 |
+| 最近一次修订日期 | 2026-12-10 |
 | 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
 
 ## 范围 / 边界
@@ -27,7 +27,7 @@ author_email: yangzequ1@huawei.com
 
 - `ToolCard.background` 是框架内部配置，不改变 `ToolInfo` 或模型的调用参数。旧卡片可省略此字段，默认值为 `allow_background=False`、`allow_auto_background=False`、`auto_background_after_ms=10000`、`excerpt_max_chars=4000`。本地 Bash / PowerShell 卡片同时开启 `allow_background` 与 `allow_auto_background`。
 - `AbilityManager.tool_registry` 按工具名称记录注册时的策略，只保存已成功注册且启用后台能力的卡片策略。卸载工具或用关闭后台能力的卡片替换时，`get_policy(name)` 返回 `None`；拒绝同名注册不影响旧策略。
-- 仅登记策略不会启动后台任务。原权限检查通过后，已登记的本地 Bash / PowerShell 还需挂载 `ToolRuntime` 且存在完成回调，才支持显式后台；自动转后台还要求 `allow_auto_background=True` 且 `auto_background_after_ms` 为正数。Bash 读取 `run_in_background`，PowerShell 读取 `background`；`true` 请求立即交接，`false` 或不传仍服从已启用的阈值。`allow_auto_background=False`、阈值为 `None` 或非正数时不自动转后台。命令硬超时不晚于阈值时按硬超时处理，不交接。兼容回执仅返回 PID 时不承诺通知。
+- 仅登记策略不会启动后台任务。原权限检查通过后，已登记的本地 Bash / PowerShell 还需挂载 `ToolRuntime` 且存在完成回调，才支持显式后台；自动转后台还要求 `allow_auto_background=True` 且 `auto_background_after_ms` 为正数。Bash 和 PowerShell 对模型都只公开 `run_in_background`。PowerShell 兼容旧名 `background`，仅在新参数缺省时读取旧名；`true` 请求立即交接，`false` 或不传仍服从已启用的阈值。`allow_auto_background=False`、阈值为 `None` 或非正数时不自动转后台。命令硬超时不晚于阈值时按硬超时处理，不交接。兼容回执仅返回 PID 时不承诺通知。
 - 显式请求在进程就绪后交接；自动路径从进程及管道就绪起等待。命令先完成时仍按原前台契约返回完整结果；到期仍在运行时在同一 `invoke()`、同一进程和原硬截止时间下交接，释放完整前台缓冲并保留已有输出尾部。回执关联原 `tool_call_id`，元数据包含 `background_task_id` 和 `background_pending=true`。受管进程始终不进入旧会话进程表。
 - 硬截止先到或与等待阈值重合时不交接，前台收到超时错误；交接后的超时则先清理进程再产生 `timed_out`。默认每会话最多 8 个后台任务，自动路径仅在交接时检查容量，超限只停止本次调用。交接前由当前 turn 的取消权回收；之后由 `cancel_task`、硬超时或 `terminate_session` 回收。回执和完成事件不附输出文件路径。
 - `mark_receipt_written(task_id)` 与执行终态、摘录收尾都发生后，完成回调只触发一次。`discard_receipt` 丢弃未写入回执的任务；取消与旧会话代次不通知。任务查询和控制只供框架调用。
