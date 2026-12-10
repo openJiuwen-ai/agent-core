@@ -2027,7 +2027,20 @@ class AbilityManager:
             if ctx.inputs.tool_name:
                 tool_call.name = ctx.inputs.tool_name
             if ctx.inputs.tool_args is not None:
-                tool_call.arguments = ctx.inputs.tool_args
+                # Rails may hand back a parsed dict; keep ``arguments`` a JSON
+                # string so the shared AssistantMessage is never poisoned with
+                # a dict that breaks context re-validation after a restart.
+                # Normalization is best-effort: a dict carrying non-serializable
+                # execution carriers (e.g. an ``InteractiveInput`` stashed for
+                # resume) is passed through untouched rather than failing the
+                # tool call -- those values never reach persisted context.
+                tool_args_value = ctx.inputs.tool_args
+                if isinstance(tool_args_value, dict):
+                    try:
+                        tool_args_value = json.dumps(tool_args_value, ensure_ascii=False)
+                    except (TypeError, ValueError):
+                        pass
+                tool_call.arguments = tool_args_value
 
         from openjiuwen.core.common.security.outbound import (
             OUTBOUND_PERMISSION_KEY,

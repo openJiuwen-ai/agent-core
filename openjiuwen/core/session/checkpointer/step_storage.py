@@ -16,6 +16,8 @@ write leaves the baseline untouched for the next round to cover.
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from pydantic import ValidationError
+
 from openjiuwen.core.common.logging import LogEventType, session_logger
 from openjiuwen.core.graph.store import create_serializer
 from openjiuwen.core.session.checkpointer.base import build_key_with_namespace, safe_agent_id
@@ -36,6 +38,12 @@ from openjiuwen.core.session.session import BaseSession
 
 SESSION_NAMESPACE_AGENT_STEP = "agent-step"
 SEQ_WIDTH = 20
+
+# Exceptions treated as data/decode corruption during replay: the record's
+# payload cannot be turned back into session state. Programming defects
+# (KeyError, AttributeError, ...) propagate so they are never silently
+# patched over by truncation.
+DECODE_ERRORS = (ValidationError, TypeError, ValueError)
 
 StepStatus = Literal["active", "resume_pending", "interrupted", "idle"]
 
@@ -144,7 +152,14 @@ class AgentStepStorage:
 
         A writer process restores from its in-memory baseline without touching
         the store at all. Any other process replays keys in order and truncates
-        from the first record that fails to deserialize.
+        from the first record that fails to deserialize. A record that
+        deserializes but cannot be decoded back into a valid state (e.g.
+        schema-invalid payloads) is treated as corrupt: the first failing
+        record is located by scanning prefixes and the records are truncated
+        from there, so the usable prefix is restored instead of discarding it,
+        and the pre-replay state (already restored from the blob by the
+        caller) stays in place when nothing replays. One bad record can
+        therefore never wedge the session for good.
         """
         ids = self._ids(session)
         if ids is None:
@@ -152,8 +167,22 @@ class AgentStepStorage:
         sid, aid = ids
         track = self._tracks.get((sid, aid))
         if track is not None and track.baseline is not None:
-            session.state().set_state(restore_full_state(track.baseline))
-            return
+            try:
+                session.state().set_state(restore_full_state(track.baseline))
+                return
+            except Exception as exc:
+                # The in-memory baseline cannot be decoded (e.g. state mutated
+                # into an invalid shape mid-run). Drop it and fall through to
+                # the on-disk records, which are guarded below.
+                self._tracks.pop((sid, aid), None)
+                session_logger.warning(
+                    "Agent step baseline undecodable, falling back to records",
+                    event_type=LogEventType.CHECKPOINT_ERROR,
+                    session_id=sid,
+                    agent_id=aid,
+                    error_message=str(exc),
+                    metadata={"storage_type": "persistence"},
+                )
 
         prefix = self._prefix(sid, aid)
         raw = await self._kv_store.get_by_prefix(prefix)
@@ -179,12 +208,51 @@ class AgentStepStorage:
                 )
                 break
 
-        context: dict = {}
-        state: dict = {}
-        for _, record in records:
-            context = apply_step_context(context, record.context)
-            state = apply_step_state(state, record.state, record.state_full)
-        session.state().set_state(restore_full_state({"context": context, "state": state}))
+        try:
+            context, state = self._replay(records)
+            session.state().set_state(restore_full_state({"context": context, "state": state}))
+        except DECODE_ERRORS as exc:
+            # The records unpickle but replay into an undecodable state. The
+            # corruption is attributable to the first record whose payload
+            # poisons the cumulative context, so keep every record before it:
+            # linear-scan prefixes to locate the first failing one, truncate
+            # only from there, and continue from the usable prefix. The blob
+            # restore already left a usable state in place before this call,
+            # which stays in charge when not even the first record replays.
+            usable = self._first_failing_prefix(records)
+            if usable == len(records):
+                # No prefix failed (e.g. the session state rejected a payload
+                # the codec itself decodes fine). Nothing to attribute: keep
+                # the records on disk and the blob state in place.
+                self._tracks.pop((sid, aid), None)
+                session_logger.error(
+                    "Agent step records corrupted outside replay, keeping blob state",
+                    event_type=LogEventType.CHECKPOINT_ERROR,
+                    session_id=sid,
+                    agent_id=aid,
+                    error_message=str(exc),
+                    metadata={"storage_type": "persistence", "records": len(records)},
+                )
+                return
+            doomed = exact[usable:]
+            await self._kv_store.batch_delete(doomed)
+            self._tracks.pop((sid, aid), None)
+            session_logger.error(
+                "Agent step records corrupted, truncating from index %s (keeping %s/%s)",
+                usable,
+                usable,
+                len(records),
+                event_type=LogEventType.CHECKPOINT_ERROR,
+                session_id=sid,
+                agent_id=aid,
+                error_message=str(exc),
+                metadata={"storage_type": "persistence", "deleted_keys": len(doomed)},
+            )
+            if usable == 0:
+                return
+            records = records[:usable]
+            context, state = self._replay(records)
+            session.state().set_state(restore_full_state({"context": context, "state": state}))
 
         if not records:
             self._tracks.pop((sid, aid), None)
@@ -338,6 +406,34 @@ class AgentStepStorage:
         if kind == "interrupt":
             return "interrupted"
         return "idle"
+
+    @staticmethod
+    def _replay(records: list[tuple[int, StepRecord]]) -> tuple[dict, dict]:
+        """Apply records in order into a fresh encoded context/state pair."""
+        context: dict = {}
+        state: dict = {}
+        for _, record in records:
+            context = apply_step_context(context, record.context)
+            state = apply_step_state(state, record.state, record.state_full)
+        return context, state
+
+    @classmethod
+    def _first_failing_prefix(cls, records: list[tuple[int, StepRecord]]) -> int:
+        """Return the count of leading records that replay and decode cleanly.
+
+        Linear scan from the shortest prefix: the first prefix whose replay or
+        ``restore_full_state`` decode fails marks the record that introduced
+        the corruption, so ``count - 1`` records are recoverable. The full
+        replay is retried (it failed once already in ``recover``), keeping the
+        helper independent of where the caller's attempt stopped.
+        """
+        for count in range(1, len(records) + 1):
+            try:
+                context, state = cls._replay(records[:count])
+                restore_full_state({"context": context, "state": state})
+            except DECODE_ERRORS:
+                return count - 1
+        return len(records)
 
     def _serialize(self, record: StepRecord) -> bytes:
         _, blob = self._serde.dumps_typed(record)
