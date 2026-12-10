@@ -28,24 +28,35 @@ Supported intent types (see ``IntentType`` for details):
 """
 import asyncio
 import json
+from typing import List
 from uuid import uuid4
-from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, List
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import logger
-from openjiuwen.core.context_engine import ContextEngine, ModelContext
-from openjiuwen.core.controller import DataFrame, TextDataFrame, FileDataFrame, JsonDataFrame, IntentType, TaskStatus, \
-    Task
+from openjiuwen.core.context_engine import ContextEngine
+from openjiuwen.core.controller import (
+    DataFrame,
+    FileDataFrame,
+    IntentType,
+    JsonDataFrame,
+    Task,
+    TaskStatus,
+    TextDataFrame,
+)
 from openjiuwen.core.controller.base import ControllerConfig
 from openjiuwen.core.controller.modules.event_handler import EventHandler, EventHandlerInput
 from openjiuwen.core.controller.modules.intent_toolkits import IntentToolkits
-from openjiuwen.core.controller.modules.task_manager import TaskManager, TaskFilter
+from openjiuwen.core.controller.modules.task_manager import TaskFilter, TaskManager
 from openjiuwen.core.controller.schema import Intent
-from openjiuwen.core.controller.schema.event import Event, InputEvent, TaskFailedEvent, TaskCompletionEvent, \
-    TaskInteractionEvent
-from openjiuwen.core.foundation.llm import SystemMessage, UserMessage, ToolMessage
+from openjiuwen.core.controller.schema.event import (
+    Event,
+    InputEvent,
+    TaskCompletionEvent,
+    TaskFailedEvent,
+    TaskInteractionEvent,
+)
+from openjiuwen.core.foundation.llm import SystemMessage, ToolMessage, UserMessage
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.single_agent.ability_manager import AbilityManager
 
@@ -377,14 +388,29 @@ class EventHandlerWithIntentRecognition(EventHandler):
             if old_tasks:
                 previous_events.extend(old_tasks[0].inputs or [])
                 context_id = old_tasks[0].context_id
-                context_ids.append(context_id)
+                if context_id:
+                    context_ids.append(context_id)
+        context_messages = {}
+        session_id = session.get_session_id()
+        for context_id in context_ids:
+            # Task.context_id stores the full pool key "<session_id>_<task_id>",
+            # while get_context expects the session-scoped short id and rebuilds
+            # the full key itself. The schema declares Optional[str], so tasks
+            # created by external or legacy paths may carry no context id:
+            # skip them instead of crashing the whole turn.
+            if not context_id:
+                continue
+            prefix = f"{session_id}_"
+            short_id = context_id
+            if short_id.startswith(prefix):
+                short_id = short_id[len(prefix):]
+            context = self._context_engine.get_context(short_id, session_id)
+            if context is None:
+                continue
+            context_messages[context_id] = context.get_messages()
         event: InputEvent = intent.event
-        event.input_data.append(
-            JsonDataFrame(data={
-                context_id: (await self._context_engine.get_context(context_id)).get_messages()
-                for context_id in context_ids
-            })
-        )
+        if context_messages:
+            event.input_data.append(JsonDataFrame(data=context_messages))
         previous_events.append(event)
         task = Task(
             session_id=session.get_session_id(),
