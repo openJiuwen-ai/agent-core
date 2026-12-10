@@ -327,11 +327,11 @@ def _gateway_nested_error_message(payload: Any) -> Optional[str]:
     return None
 
 
-def _strip_stream_control_tokens(text: Optional[str], field: str) -> Optional[str]:
-    """Drop leaked end-of-turn tokens from one stream delta (see control_tokens)."""
+def _strip_logged_control_tokens(text: Optional[str], field: str, source: str = "stream") -> Optional[str]:
+    """Drop leaked end-of-turn tokens from one stream delta or response (see control_tokens)."""
     if not contains_model_control_token(text):
         return text
-    llm_logger.warning("[OpenAIModelClient] leaked model control token stripped from stream field=%s", field)
+    llm_logger.warning("[OpenAIModelClient] leaked model control token stripped from %s field=%s", source, field)
     return strip_model_control_tokens(text)
 
 
@@ -399,8 +399,8 @@ def _parse_gateway_stream_line(line: str) -> Optional[AssistantMessageChunk]:
             ))
 
     return AssistantMessageChunk(
-        content=_strip_stream_control_tokens(content, "content") or "",
-        reasoning_content=_strip_stream_control_tokens(reasoning_content, "reasoning_content") or None,
+        content=_strip_logged_control_tokens(content, "content") or "",
+        reasoning_content=_strip_logged_control_tokens(reasoning_content, "reasoning_content") or None,
         tool_calls=tool_calls if tool_calls else None,
         finish_reason=finish_reason,
     )
@@ -2846,7 +2846,9 @@ class OpenAIModelClient(BaseModelClient):
                 )
                 tool_calls.append(tool_call)
 
-        reasoning_content = self._extract_reasoning_content(message)
+        reasoning_content = _strip_logged_control_tokens(
+            self._extract_reasoning_content(message), "reasoning_content", "response"
+        )
 
         # Build UsageMetadata, use returned data to populate UsageMetadata attribute fields as much as possible
         usage_metadata = None
@@ -2873,8 +2875,8 @@ class OpenAIModelClient(BaseModelClient):
                 total_cost=total_cost,
             )
 
-        # Get content
-        content = message.content or ""
+        # Get content (cleaned before the output parser sees it)
+        content = _strip_logged_control_tokens(message.content or "", "content", "response") or ""
 
         # Apply output parser (only parse content field)
         parser_content = None
@@ -3053,8 +3055,8 @@ class OpenAIModelClient(BaseModelClient):
         logprobs = self._normalize_logprobs(getattr(choice, 'logprobs', None))
 
         return AssistantMessageChunk(
-            content=_strip_stream_control_tokens(content, "content") or "",
-            reasoning_content=_strip_stream_control_tokens(reasoning_content, "reasoning_content") or None,
+            content=_strip_logged_control_tokens(content, "content") or "",
+            reasoning_content=_strip_logged_control_tokens(reasoning_content, "reasoning_content") or None,
             tool_calls=tool_calls if tool_calls else None,
             usage_metadata=usage_metadata,
             finish_reason=choice.finish_reason or "null",

@@ -2,7 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import json
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -467,31 +467,6 @@ class TestUtf8SafeInboundAssistantReply:
             },
             ensure_ascii=False,
         ).encode("utf-8")
-
-
-    def test_parse_stream_chunk_strips_leaked_control_token(self):
-        """openpangu via modelgw leaked ``<|message_end|>`` into reasoning (E-1207-0910-aafe)."""
-        client = _make_client()
-
-        class _Choice:
-            finish_reason = "stop"
-            delta = _Delta(content=None, reasoning_content="证据清单：\n-<|message_end|>", tool_calls=None)
-            logprobs = None
-            token_ids = None
-
-        class _Chunk:
-            choices = [_Choice()]
-            usage = None
-            id = "chatcmpl-test"
-            model = "openpangu-2.1-pro"
-            prompt_token_ids = None
-            system_fingerprint = None
-            service_tier = None
-
-        parsed = client._parse_stream_chunk(_Chunk())
-        assert parsed is not None
-        assert parsed.reasoning_content == "证据清单：\n-"
-        assert parsed.content == ""
 
 
 class TestParseGatewayStreamLine:
@@ -1728,6 +1703,58 @@ class TestExtractReasoningContent:
     def test_reasoning_details_text_empty_falls_back(self):
         delta = _Delta(reasoning_details=[{"text": ""}], reasoning_content="fallback")
         assert OpenAIModelClient._extract_reasoning_content(delta) == "fallback"
+
+
+class TestLeakedControlTokens:
+    """openpangu via modelgw leaked ``<|message_end|>`` into reasoning (E-1207-0910-aafe)."""
+
+    def test_parse_stream_chunk_strips_leaked_control_token(self):
+        """Stream chunks drop the leaked token."""
+        client = _make_client()
+
+        class _Choice:
+            finish_reason = "stop"
+            delta = _Delta(content=None, reasoning_content="证据清单：\n-<|message_end|>", tool_calls=None)
+            logprobs = None
+            token_ids = None
+
+        class _Chunk:
+            choices = [_Choice()]
+            usage = None
+            id = "chatcmpl-test"
+            model = "openpangu-2.1-pro"
+            prompt_token_ids = None
+            system_fingerprint = None
+            service_tier = None
+
+        parsed = client._parse_stream_chunk(_Chunk())
+        assert parsed is not None
+        assert parsed.reasoning_content == "证据清单：\n-"
+        assert parsed.content == ""
+
+    @pytest.mark.asyncio
+    async def test_parse_response_strips_before_output_parser(self):
+        """Non-stream responses drop the token too, before the output parser reads content."""
+        client = _make_client()
+        message = _Delta(
+            content='{"answer": 1}<|message_end|>',
+            reasoning_content="think<|message_end|>",
+            tool_calls=None,
+        )
+        response = _Delta(
+            choices=[_Delta(message=message, finish_reason="stop", logprobs=None)],
+            usage=None,
+            id="chatcmpl-test",
+            model="openpangu-2.1-pro",
+        )
+        parser = MagicMock()
+        parser.parse = AsyncMock(side_effect=lambda text: text)
+
+        parsed = await client._parse_response(response, parser)
+
+        assert parsed.content == '{"answer": 1}'
+        assert parsed.reasoning_content == "think"
+        parser.parse.assert_awaited_once_with('{"answer": 1}')
 
 
 class TestNormalizeMissingFinishReason:
