@@ -198,12 +198,21 @@ def clear_process_skill_index() -> None:
 
 
 def _is_provider_baseline_entry(item: Any) -> bool:
-    """Return whether a persisted baseline entry came from ``skill_meta_provider``."""
+    """Return whether a persisted baseline entry came from ``skill_meta_provider``.
+
+    Baselines written before this version marked provider entries with
+    ``remote: true`` instead of ``source``; ``schema_version`` did not change, so
+    an upgraded session still loads them. Both markers therefore count: reading
+    only the new one would make such an entry look host-scanned and serve its
+    sandbox directory after the name switched to a host-scanned skill.
+    """
     if not isinstance(item, dict):
         return False
     if not item.get("name"):
         return False
-    return item.get("source") == "provider"
+    if item.get("source") == "provider":
+        return True
+    return item.get("remote") is True
 
 
 def _catalog_name_and_description(yaml_data: Optional[dict]) -> Optional[tuple[str, str]]:

@@ -1523,3 +1523,59 @@ async def test_skill_switching_from_provider_to_host_scan_serves_current_object(
     assert served.description == "host skill"
     assert _posix(served).endswith("/skills/sandbox-report")
     assert not _posix(served).startswith("/workspace/")
+
+
+def _legacy_baseline(name: str, *, remote: bool, description: str = "persisted") -> Dict[str, Any]:
+    """A session state written before ``source`` existed (schema_version 1)."""
+    return {
+        "skill_use": {
+            "schema_version": 1,
+            "baseline_skills": [
+                {
+                    "name": name,
+                    "description": description,
+                    "directory": f"/workspace/skills/{name}",
+                    "remote": remote,
+                }
+            ],
+        }
+    }
+
+
+@pytest.mark.asyncio
+async def test_legacy_remote_baseline_entry_is_treated_as_provider(tmp_path: Path):
+    """A baseline written by the previous version marks provider entries with ``remote``.
+
+    The schema version did not change, so such a session is still loaded after the
+    upgrade. If only ``source`` counted, the entry would look host-scanned and its
+    sandbox directory would be served as the current skill once the name resolves
+    to a host-scanned one -- skill_tool would then read a path that is not there.
+    """
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+    _write_skill(skills_root, "sandbox-report", "host skill")
+
+    rail = SkillUseRail(skills_dir=str(skills_root), skill_mode="all", include_tools=False)
+    session = _SessionState("legacy-remote", _legacy_baseline("sandbox-report", remote=True))
+    await rail.before_invoke(AgentCallbackContext(agent=None, inputs=None, session=session))
+
+    served = _served_by_name(rail, session)["sandbox-report"]
+
+    assert served.description == "host skill"
+    assert not _posix(served).startswith("/workspace/")
+
+
+@pytest.mark.asyncio
+async def test_legacy_local_baseline_entry_still_keeps_the_baseline_object(tmp_path: Path):
+    """The legacy marker must not turn host-scanned entries into provider ones."""
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+    _write_skill(skills_root, "local-skill", "host skill")
+
+    rail = SkillUseRail(skills_dir=str(skills_root), skill_mode="all", include_tools=False)
+    session = _SessionState("legacy-local", _legacy_baseline("local-skill", remote=False))
+    await rail.before_invoke(AgentCallbackContext(agent=None, inputs=None, session=session))
+
+    served = _served_by_name(rail, session)["local-skill"]
+
+    assert served.description == "persisted"
