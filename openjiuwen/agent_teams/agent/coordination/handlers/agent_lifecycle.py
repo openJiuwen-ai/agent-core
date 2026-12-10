@@ -19,6 +19,7 @@ from openjiuwen.agent_teams.agent.coordination.event_bus import (
 from openjiuwen.agent_teams.agent.coordination.handlers.base import BaseCoordinationHandler
 from openjiuwen.agent_teams.debate import DebateRunState
 from openjiuwen.agent_teams.harness.interrupt_resume import build_approval_interactive_input
+from openjiuwen.agent_teams.rails.team_permission_rail import TeamApprovalOrchestrator
 from openjiuwen.agent_teams.schema.events import EventMessage, TeamEvent
 from openjiuwen.agent_teams.schema.team import TeamRole
 from openjiuwen.core.common.logging import team_logger
@@ -126,6 +127,13 @@ class AgentLifecycleHandler(BaseCoordinationHandler):
             payload.tool_call_id,
             payload.approved,
         )
+        backend = self._infra.team_backend
+        if backend is not None:
+            TeamApprovalOrchestrator.mark_resolved(
+                backend.team_name,
+                member_name,
+                payload.tool_call_id,
+            )
         await self._round.resume_interrupt(interactive_input)
 
     async def on_task_plan_response(self, event: EventMessage) -> None:
