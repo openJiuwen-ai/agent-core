@@ -49,9 +49,9 @@ class HuaweiCloudIamAuthConfig(BaseModel):
                 raise build_error(StatusCode.TOOL_MCP_AUTH_CONFIG_ERROR, reason=f"missing {name}")
         for name in ("access_key", "secret_key", "security_token", "project_id", "region_id"):
             item = value.get(name)
-            if item is not None and (
-                not isinstance(item, str) or any(c in item for c in "\r\n\0") or not item.isascii()
-            ):
+            if item is None:
+                continue
+            if not isinstance(item, str) or any(c in item for c in "\r\n\0") or not item.isascii():
                 raise build_error(StatusCode.TOOL_MCP_AUTH_CONFIG_ERROR, reason=f"invalid {name}")
         domains = value.get("allowed_domains")
         if value.get("require_trusted_domain") is not True or not isinstance(domains, list) or not domains:
@@ -63,14 +63,15 @@ class HuaweiCloudIamAuthConfig(BaseModel):
             ):
                 raise build_error(StatusCode.TOOL_MCP_AUTH_CONFIG_ERROR, reason="invalid trusted domain")
         v3 = value.get("v3_credential")
-        if v3 is not None and (not isinstance(v3, dict) or set(v3) != {
-            "access_key", "secret_key", "security_token"
-        } or any(
-            not isinstance(v3.get(name), str) or not v3[name].strip()
-            or not v3[name].isascii() or any(c in v3[name] for c in "\r\n\0")
-            for name in ("access_key", "secret_key", "security_token")
-        )):
-            raise build_error(StatusCode.TOOL_MCP_AUTH_CONFIG_ERROR, reason="invalid v3 credential")
+        if v3 is not None:
+            if not isinstance(v3, dict) or set(v3) != {
+                "access_key", "secret_key", "security_token"
+            } or any(
+                not isinstance(v3.get(name), str) or not v3[name].strip()
+                or not v3[name].isascii() or any(c in v3[name] for c in "\r\n\0")
+                for name in ("access_key", "secret_key", "security_token")
+            ):
+                raise build_error(StatusCode.TOOL_MCP_AUTH_CONFIG_ERROR, reason="invalid v3 credential")
         return {**value, "allowed_domains": [d.lower() for d in domains]}
 
     def ensure_target(self, url: httpx.URL) -> None:
@@ -82,7 +83,9 @@ class HuaweiCloudIamAuthConfig(BaseModel):
             is_ip = True
         except ValueError:
             is_ip = False
-        if is_ip or host == "localhost" or url.userinfo or not any(
+        if is_ip or host == "localhost" or url.userinfo:
+            raise build_error(StatusCode.TOOL_MCP_AUTH_CALL_FAILED, reason="target is outside trusted domains")
+        if not any(
             host == domain or host.endswith("." + domain) for domain in self.allowed_domains
         ):
             # URL 查询串可能含会话或凭据，异常仅记录原因。
