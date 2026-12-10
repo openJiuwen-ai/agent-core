@@ -529,14 +529,19 @@ class TeamHarness:
         if self._is_cycle_active():
             await self._native.pause()
 
-    async def resume(self, *, query: str | None = None) -> None:
+    async def resume(
+        self,
+        *,
+        query: str | None = None,
+        replay_query: bool = False,
+    ) -> None:
         """Continue a paused round in place, from its preserved context.
 
         A no-op when no run cycle is live. ``query`` drives a cold resume after
         the native was rebuilt (see :meth:`NativeHarness.resume`).
         """
         if self._is_cycle_active():
-            await self._native.resume(query=query)
+            await self._native.resume(query=query, replay_query=replay_query)
 
     @property
     def paused_query(self) -> Optional[str]:
@@ -544,6 +549,13 @@ class TeamHarness:
         if self._native is None:
             return None
         return self._native.paused_query
+
+    @property
+    def paused_needs_query_replay(self) -> bool:
+        """Whether resuming the paused round must re-append ``paused_query``."""
+        if self._native is None:
+            return False
+        return self._native.paused_needs_query_replay
 
     def _is_cycle_active(self) -> bool:
         """Return whether a run cycle is live (native started, not yet stopped).

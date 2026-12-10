@@ -105,6 +105,7 @@ class _CmdResume:
 
     ack: asyncio.Future
     query: str | None = None
+    replay_query: bool = False
 
 
 @dataclass(frozen=True, slots=True)

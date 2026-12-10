@@ -748,7 +748,12 @@ class StreamController:
         if harness is not None:
             await harness.pause()
 
-    async def resume_agent(self, *, query: str | None = None) -> None:
+    async def resume_agent(
+        self,
+        *,
+        query: str | None = None,
+        replay_query: bool = False,
+    ) -> None:
         """Continue a paused round in place, from its preserved context.
 
         ``query`` drives a cold resume (the harness was rebuilt and its context
@@ -756,7 +761,10 @@ class StreamController:
         """
         harness = self._resources.harness
         if harness is not None:
-            await harness.resume(query=query)
+            if replay_query:
+                await harness.resume(query=query, replay_query=True)
+            else:
+                await harness.resume(query=query)
 
     async def drain_agent_task(self) -> None:
         """Tear down the in-flight round during lifecycle stop / teardown.
