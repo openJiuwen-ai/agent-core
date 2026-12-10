@@ -2197,7 +2197,11 @@ class AbilityManager:
         )
         if isinstance(result, BackgroundLaunch):
             return result, ToolMessage(
-                content=f"started background job {result.task_id}",
+                content=(
+                    f"Started background job {result.task_id}. You will be notified automatically when it finishes. "
+                    "Do not poll the job, search for output files, or run sleep to wait. "
+                    "If the user asked for the task ID, report it now. If there is no other work, end this turn."
+                ),
                 tool_call_id=tool_call.id,
                 metadata={"background_task_id": result.task_id, "background_pending": True},
             )
