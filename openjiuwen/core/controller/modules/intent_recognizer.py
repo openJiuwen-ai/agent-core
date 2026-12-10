@@ -171,23 +171,58 @@ class IntentRecognizer:
         await context.add_messages(response)
 
         intents = []
-        while True:
-            if not response.tool_calls:
-                break
-            else:
-                for tool_call in response.tool_calls:
+        failed_rounds = 0
+        available_tools = ", ".join(
+            schema["function"]["name"]
+            for schema in toolkits.get_openai_tool_schemas()
+        )
+        while response.tool_calls:
+            # Tool calls come from the model: a hallucinated toolkit name or
+            # malformed JSON arguments must be reported back to the model
+            # (same contract as the ability manager) so it can retry, instead
+            # of crashing the whole turn. Internal handler bugs are NOT
+            # swallowed — they propagate to the caller.
+            any_failed = False
+            for tool_call in response.tool_calls:
+                try:
+                    arguments = json.loads(tool_call.arguments)
+                    if not isinstance(arguments, dict):
+                        raise ValueError("arguments must be a JSON object")
                     instance = getattr(toolkits, tool_call.name)
-                    intent, result = await instance(**json.loads(tool_call.arguments))
-                    intents.append(intent)
+                except (AttributeError, TypeError, ValueError) as exc:
+                    logger.warning(
+                        "Intent recognition tool call %s failed: %s", tool_call.name, exc,
+                    )
+                    any_failed = True
                     await context.add_messages(ToolMessage(
                         tool_call_id=tool_call.id,
-                        content=result
+                        content=(
+                            f"Error executing tool call {tool_call.name}: {exc}. "
+                            f"Available tools: {available_tools}."
+                        ),
                     ))
-                response = await model.invoke(
-                    messages=[self._system_message] + context.get_messages(size=max_message_len),
-                    tools=toolkits.get_openai_tool_schemas()
-                )
-                await context.add_messages(response)
+                    continue
+                intent, result = await instance(**arguments)
+                intents.append(intent)
+                await context.add_messages(ToolMessage(
+                    tool_call_id=tool_call.id,
+                    content=result,
+                ))
+            if any_failed:
+                failed_rounds += 1
+                if failed_rounds >= 3:
+                    logger.warning(
+                        "Intent recognition tool calls kept failing for %d rounds; "
+                        "stopping the retry loop", failed_rounds,
+                    )
+                    break
+            else:
+                failed_rounds = 0
+            response = await model.invoke(
+                messages=[self._system_message] + context.get_messages(size=max_message_len),
+                tools=toolkits.get_openai_tool_schemas()
+            )
+            await context.add_messages(response)
 
         return intents
 
