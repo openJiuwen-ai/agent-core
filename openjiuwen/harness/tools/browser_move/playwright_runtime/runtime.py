@@ -37,6 +37,7 @@ from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     AgentRail,
 )
+from openjiuwen.harness.browser_task_deadline import browser_task_budget_s, browser_task_type
 from openjiuwen.harness.rails._multimodal import (
     should_enable_read_image_multimodal,
 )
@@ -105,8 +106,6 @@ _BROWSER_ACTION_GROUP_RESULTS_KEY = "__browser_action_group_results__"
 _BROWSER_SKIP_TOOL_CALLS_KEY = "_skip_tool_calls"
 _BROWSER_TASK_DEADLINE_KEY = "__browser_task_deadline__"
 _BROWSER_INVOCATION_DEADLINE_KEY = "__browser_invocation_deadline__"
-_BROWSER_SIMPLE_TASK_DEADLINE_S = 240.0
-_BROWSER_COMPLEX_TASK_DEADLINE_S = 600.0
 _BROWSER_MODEL_RETRY_LIMIT = 1
 _BROWSER_MODEL_PROTOCOL_RETRY_LIMIT = 1
 _BROWSER_TASK_RESUME_LIMIT = 1
@@ -2842,14 +2841,17 @@ class BrowserRuntimeRail(AgentRail):
             raise
 
     async def _start_browser_invoke(self, ctx: AgentCallbackContext) -> None:
+        started_at = time.time()
         if isinstance(getattr(ctx, "extra", None), dict):
             ctx.extra[_BROWSER_LOG_CONTEXT_TOKEN_KEY] = set_browser_agent_log_context(True)
-            try:
-                timeout_s = max(1, int(self._runtime.service.guardrails.timeout_s))
-            except (TypeError, ValueError, AttributeError):
-                timeout_s = 600
-            ctx.extra.setdefault(_BROWSER_TASK_DEADLINE_KEY, time.monotonic() + timeout_s)
             run_context = self._browser_run_context(ctx)
+            shared_deadline = run_context.get("browser_query_deadline_at")
+            if shared_deadline:
+                remaining = max(0.0, float(shared_deadline) - time.time())
+            else:
+                query = getattr(getattr(ctx, "inputs", None), "query", "")
+                remaining = browser_task_budget_s(ctx.agent, browser_task_type(query))
+            ctx.extra.setdefault(_BROWSER_TASK_DEADLINE_KEY, time.monotonic() + remaining)
             if run_context.get("browser_resume") is True:
                 ctx.extra["_browser_resume_requested"] = True
         if ctx.steering_queue is None:
@@ -2871,7 +2873,7 @@ class BrowserRuntimeRail(AgentRail):
                 resume=bool(ctx.extra.get("_browser_resume_requested")),
                 original_goal=self._browser_run_context(ctx).get("browser_original_user_goal"),
             )
-            self._bind_shared_task_deadline(ctx, session, state)
+            self._bind_shared_task_deadline(ctx, session, state, started_at=started_at)
 
     def _bind_observation_recall(self, session: Any) -> None:
         if self._recall_tool is None:
@@ -4947,6 +4949,8 @@ class BrowserRuntimeRail(AgentRail):
         ctx: AgentCallbackContext,
         session: Any,
         state: Dict[str, Any],
+        *,
+        started_at: float | None = None,
     ) -> float:
         if session is None or not isinstance(state, dict) or not state:
             return 0.0
@@ -4956,16 +4960,12 @@ class BrowserRuntimeRail(AgentRail):
         budget_s = float(
             state.get("deadline_budget_s")
             or context_budget_s
-            or (
-                _BROWSER_COMPLEX_TASK_DEADLINE_S
-                if str(state.get("task_type") or "") == "complex"
-                else _BROWSER_SIMPLE_TASK_DEADLINE_S
-            )
+            or browser_task_budget_s(ctx.agent, state.get("task_type", "simple"))
         )
         now = time.time()
         context_started_at = float(shared_context.get("browser_query_started_at") or 0.0)
         context_deadline_at = float(shared_context.get("browser_query_deadline_at") or 0.0)
-        started_at = float(state.get("deadline_started_at") or context_started_at or now)
+        started_at = float(state.get("deadline_started_at") or context_started_at or started_at or now)
         deadline_at = float(state.get("deadline_at") or context_deadline_at or started_at + budget_s)
         if context_deadline_at:
             deadline_at = min(deadline_at, context_deadline_at)
@@ -5112,56 +5112,7 @@ class BrowserRuntimeRail(AgentRail):
 
     @staticmethod
     def _build_phase_state(task: str) -> Dict[str, Any]:
-        normalized = str(task or "").lower()
-        complex_tokens = (
-            "form",
-            "filter",
-            "sort",
-            "compare",
-            "book",
-            "checkout",
-            "register",
-            "login",
-            "purchase",
-            "choose",
-            "select",
-            "fill",
-            "submit",
-            "switch",
-            "cart",
-            "basket",
-            "add to cart",
-            # Buying/booking wording, so purchase flows get form and filtering budgets.
-            "buy",
-            "order",
-            "reserve",
-            "pay",
-            "\u8ba2",  # \u8ba2 (\u9884\u8ba2/\u8ba2\u9152\u5e97)
-            "\u4ed8\u6b3e",  # \u4ed8\u6b3e
-            "\u652f\u4ed8",  # \u652f\u4ed8
-            "\u4e70",  # \u4e70 (\u8d2d\u4e70 alone missed \u5e2e\u6211\u4e70)
-            "\u4e0b\u5355",  # \u4e0b\u5355
-            "\u8868\u5355",
-            "\u7b5b\u9009",
-            "\u6392\u5e8f",
-            "\u6bd4\u8f83",
-            "\u5bf9\u6bd4",
-            "\u9009\u62e9",
-            "\u586b\u5199",
-            "\u63d0\u4ea4",
-            "\u5207\u6362",
-            "\u8bbe\u7f6e",
-            "\u65e5\u671f",
-            "\u9884\u8ba2",
-            "\u767b\u5f55",
-            "\u6ce8\u518c",
-            "\u7ed3\u8d26",
-            "\u8d2d\u4e70",
-            "\u8d2d\u7269\u8f66",
-            "\u52a0\u8d2d",
-            "\u52a0\u5165\u8d2d\u7269\u8f66",
-        )
-        task_type = "complex" if any(token in normalized for token in complex_tokens) else "simple"
+        task_type = browser_task_type(task)
         phase_names = tuple(_BROWSER_PHASE_DEFINITIONS) if task_type == "complex" else ("navigation", "extraction")
         phases = {
             name: {

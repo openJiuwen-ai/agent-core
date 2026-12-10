@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import Future
 
 import pytest
 from filelock import FileLock
@@ -67,8 +68,10 @@ async def test_stuck_preparation_is_terminated_and_next_round_actually_reclaims(
                       "capacity._prepare_capacity_candidate = slow")
         worker = await ready_worker(tmp_path)
         stopped = False
+        # Cancel and stop are signalled after observing the child, not by the job deadline.
+        timeout = 0.3 if stop_kind == "deadline" else 60
         task = asyncio.create_task(capacity.run_capacity_maintenance(
-            tmp_path, limit_bytes=6000, timeout=0.3 if stop_kind == "deadline" else 3,
+            tmp_path, limit_bytes=6000, timeout=timeout,
             cancelled=lambda: stopped,
         ))
         try:
@@ -80,7 +83,7 @@ async def test_stuck_preparation_is_terminated_and_next_round_actually_reclaims(
                     pass
             began = time.monotonic()
             if stop_kind == "cancel":
-                task.cancel()
+                assert task.cancel(), "maintenance ended before external cancellation"
                 with pytest.raises(asyncio.CancelledError):
                     await task
             else:
@@ -101,6 +104,54 @@ async def test_stuck_preparation_is_terminated_and_next_round_actually_reclaims(
     assert new_pid != process.pid
     assert "New publication" in (root / "hot.md").read_text(encoding="utf-8")
     assert not list((tmp_path / "state").glob("context-capacity-*"))
+
+
+@pytest.mark.asyncio
+async def test_cancel_at_request_write_completion_propagates(tmp_path, monkeypatch):
+    worker = await ready_worker(tmp_path)
+    loop = asyncio.get_running_loop()
+    submit = loop.run_in_executor
+    accepted = []
+
+    def submit_and_cancel(executor, func, *args):
+        future = submit(executor, func, *args)
+        if executor is worker["io"] and not accepted:
+            # The first IO is the request write; cancel before the maintenance task resumes.
+            future.add_done_callback(lambda _: accepted.append(task.cancel()))
+        return future
+
+    try:
+        monkeypatch.setattr(loop, "run_in_executor", submit_and_cancel)
+        task = asyncio.create_task(capacity.run_capacity_maintenance(
+            tmp_path, limit_bytes=6000, timeout=3, cancelled=lambda: False,
+        ))
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert accepted == [True]
+        await until(lambda: worker["process"].poll() is not None and tmp_path not in capacity._CAPACITY_WORKERS)
+    finally:
+        await capacity._close_capacity_worker(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_cancel_at_reap_completion_propagates(tmp_path, monkeypatch):
+    completion = Future()
+    shield = asyncio.shield
+    accepted = []
+
+    def shield_and_cancel(awaitable):
+        future = shield(awaitable)
+        future.add_done_callback(lambda _: accepted.append(task.cancel()))
+        return future
+
+    monkeypatch.setattr(capacity, "_reap_worker", lambda *_: completion)
+    monkeypatch.setattr(asyncio, "shield", shield_and_cancel)
+    task = asyncio.create_task(capacity._stop_worker(tmp_path, {}))
+    asyncio.get_running_loop().call_soon(completion.set_result, None)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert accepted == [True]
+    assert completion.result() is None
 
 
 @pytest.mark.asyncio
@@ -290,23 +341,28 @@ async def test_warming_worker_does_not_busy_spin_or_exhaust_foreground_polling(t
 @pytest.mark.asyncio
 async def test_ready_worker_with_coarse_clock_short_reply_budget_can_recover(tmp_path, monkeypatch):
     _tree(tmp_path)
-    entered = tmp_path / "preparation-entered"
+    entered = tmp_path / "commit-entered"
     with monkeypatch.context() as patcher:
         inject_worker(patcher, tmp_path,
-                      "def blocked(*args):\n"
+                      "from openjiuwen.harness.personal_context import _capacity_commit\n"
+                      "capacity.COMMIT_LOCK_SECONDS = 10\n"
+                      "def blocked(plan, *, seconds, deadline, on_commit):\n"
                       f"    Path({str(entered)!r}).touch()\n"
+                      "    on_commit()\n"
                       "    time.sleep(60)\n"
-                      "capacity._prepare_capacity_candidate = blocked")
+                      "_capacity_commit.commit = blocked")
         worker = await ready_worker(tmp_path)
         try:
             patcher.setattr(asyncio.get_running_loop(), "_clock_resolution", 0.015625)
-            result = await asyncio.wait_for(
-                capacity.run_capacity_maintenance(
-                    tmp_path, limit_bytes=6000, timeout=0.04, cancelled=lambda: False,
-                ), timeout=0.7,
-            )
-            assert entered.exists()
-            assert result["status"] == "failed" and result["reason"] in {"time_budget", "worker_exited"}, result
+            # Only the parent's short reply budget should expire after commit_started.
+            patcher.setattr(capacity, "COMMIT_LOCK_SECONDS", 0.04)
+            async with asyncio.TaskGroup() as group:
+                task = group.create_task(capacity.run_capacity_maintenance(
+                    tmp_path, limit_bytes=6000, timeout=10, cancelled=lambda: False,
+                ))
+                await until(entered.exists, timeout=5)
+                result = await asyncio.wait_for(task, timeout=0.7)
+            assert result == {"status": "failed", "reason": "time_budget"}
             process = worker["process"]
             # Foreground timeout may precede asynchronous terminal cleanup.
             # Observe cleanup before the test's explicit close can cause it.
