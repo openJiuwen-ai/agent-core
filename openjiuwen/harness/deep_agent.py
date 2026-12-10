@@ -149,6 +149,7 @@ from openjiuwen.harness.schema.stop_condition import (
 )
 from openjiuwen.harness.security.factory import build_permission_interrupt_rail
 from openjiuwen.harness.security.permission_key import DEFAULT_KEY
+from openjiuwen.harness.stream_restart import AnswerStart
 from openjiuwen.harness.subagent_type import (
     canonical_subagent_key,
     normalize_subagent_type,
@@ -2568,13 +2569,19 @@ class DeepAgent(BaseAgent):
         return isinstance(invoke_inputs.query, InteractiveInput)
 
     @staticmethod
-    def _result_from_stream_chunk(chunk: Any, output_parts: List[str]) -> Optional[Dict[str, Any]]:
-        """Build an invoke-style result from emitted stream chunks."""
+    def _result_from_stream_chunk(
+        chunk: Any, output_parts: List[str], answer_start: AnswerStart,
+    ) -> Optional[Dict[str, Any]]:
+        """Build an invoke-style result from emitted stream chunks.
+
+        ``answer_start`` drops the text of a model answer that restarts from ``output_parts``.
+        """
         chunk_type = getattr(chunk, "type", None)
         payload = getattr(chunk, "payload", None)
         if isinstance(chunk, dict):
             chunk_type = chunk.get("type", chunk_type)
             payload = chunk.get("payload", payload)
+        answer_start.see(chunk_type, output_parts)
 
         if not isinstance(payload, dict):
             return None
@@ -4408,6 +4415,7 @@ class DeepAgent(BaseAgent):
             try:
                 stream_result: Optional[Dict[str, Any]] = None
                 stream_output_parts: List[str] = []
+                stream_answer_start = AnswerStart()
                 terminal_chunk = None
                 interrupted = False
                 async with ctx.lifecycle(
@@ -4436,7 +4444,9 @@ class DeepAgent(BaseAgent):
                             if mode in (BaseStreamMode.TRACE, BaseStreamMode.CUSTOM):
                                 yield mode, chunk
                                 continue
-                            chunk_result = self._result_from_stream_chunk(chunk, stream_output_parts)
+                            chunk_result = self._result_from_stream_chunk(
+                                chunk, stream_output_parts, stream_answer_start,
+                            )
                             if chunk_result is not None:
                                 stream_result = chunk_result
                                 terminal_chunk = chunk

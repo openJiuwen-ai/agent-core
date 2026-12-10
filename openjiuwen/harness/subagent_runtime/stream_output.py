@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from openjiuwen.harness.stream_restart import AnswerStart
+
 
 class TurnOutputAggregator:
     """Aggregate a subagent turn's final output from stream chunks."""
@@ -13,6 +15,8 @@ class TurnOutputAggregator:
     def __init__(self) -> None:
         self._parts: list[str] = []
         self._reasoning_parts: list[str] = []
+        # Drops the text of a model answer that restarts from the two lists above.
+        self._answer_start = AnswerStart()
         self._answer: str | None = None
         self._result_type: str | None = None
 
@@ -22,6 +26,7 @@ class TurnOutputAggregator:
         if isinstance(chunk, dict):
             chunk_type = chunk.get("type", chunk_type)
             payload = chunk.get("payload", payload)
+        self._answer_start.see(chunk_type, self._parts, self._reasoning_parts)
         if not isinstance(payload, dict):
             return
 

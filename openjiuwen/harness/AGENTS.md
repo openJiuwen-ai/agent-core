@@ -35,6 +35,7 @@ harness/
 ├── extension_binder.py    # 扩展绑定：plugin / agent-template → BuildContext（S_13）
 ├── subagent_lifecycle.py  # 子代理生命周期（S_18）
 ├── image_modality_probe.py# 图像模态探测（多模态开关）
+├── stream_restart.py      # AnswerStart：模型回答重启（llm_stream_restart）时，拼接文本的读取方丢弃已显示部分
 ├── cli/                   # 命令行表面：agent/ prompts/ rails/ storage/ ui/ + __main__
 ├── docs/                  # 文档迁移入口；实际资产在仓库根 .agents/agent-docs/
 ├── goal/                  # 目标与评估：manager / evaluation / schema / store（S_11）

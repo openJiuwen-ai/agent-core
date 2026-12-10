@@ -19,10 +19,12 @@ from openjiuwen.harness.cli.agent.factory import create_backend
 from openjiuwen.harness.cli.ui.renderer import (
     CHUNK_ANSWER,
     CHUNK_LLM_OUTPUT,
+    CHUNK_LLM_STREAM_RESTART,
     _extract_content,
     _write_terminal,
     render_stream,
 )
+from openjiuwen.harness.stream_restart import AnswerStart
 
 
 async def run_once(
@@ -77,20 +79,25 @@ async def _output_json(
     cfg: CLIConfig,
 ) -> int:
     """Collect all chunks and output a single JSON object."""
-    result_text = ""
+    result_parts: list[str] = []
     chunk_count = 0
     has_llm_output = False
+    # Drops the text of a model answer that restarts, as the text renderer does.
+    answer_start = AnswerStart()
     async for chunk in stream:
         chunk_count += 1
         chunk_type = getattr(chunk, "type", "")
+        answer_start.see(chunk_type, result_parts)
         if chunk_type == CHUNK_LLM_OUTPUT:
             has_llm_output = True
-            result_text += _extract_content(chunk)
+            result_parts.append(_extract_content(chunk))
+        elif chunk_type == CHUNK_LLM_STREAM_RESTART:
+            has_llm_output = bool(result_parts)
         elif chunk_type == CHUNK_ANSWER and not has_llm_output:
-            result_text += _extract_content(chunk)
+            result_parts.append(_extract_content(chunk))
 
     output = {
-        "result": result_text,
+        "result": "".join(result_parts),
         "chunks": chunk_count,
         "model": cfg.model,
     }
