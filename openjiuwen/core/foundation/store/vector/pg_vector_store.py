@@ -590,6 +590,7 @@ class PGVectorStore(BaseVectorStore):
             meta_dict = meta if isinstance(meta, dict) else (json.loads(meta) if meta else {})
             score = _normalize_distance_score(metric, float(raw_dist)) if raw_dist is not None else 0.0
             fields: Dict[str, Any] = {
+                **meta_dict,
                 "id": doc_id,
                 col_meta.primary_field: doc_id,
                 "text": content,
@@ -597,7 +598,6 @@ class PGVectorStore(BaseVectorStore):
                 "scope_id": scope_id,
                 "user_id": user_id,
                 "metadata": meta_dict,
-                **meta_dict,
             }
             results.append(VectorSearchResult(score=score, fields=fields))
         return results

@@ -159,8 +159,19 @@ async def test_pg_vector_store_isolates_per_collection_tables_and_heterogeneous_
 @pytest.mark.asyncio
 async def test_pg_vector_store_honors_custom_primary_and_vector_fields_and_normalizes_scores() -> None:
     # Cosine distance 0.5 -> normalized similarity (2.0 - 0.5) / 2.0 = 0.75 (matches Gauss/Milvus/Chroma)
+    # Include colliding keys in metadata to verify canonical column values always win over meta_dict
+    spoofed_meta = {
+        "id": "wrong-id-in-meta",
+        "mem_pk": "wrong-pk-in-meta",
+        "text": "wrong-text",
+        "content": "wrong-content",
+        "scope_id": "wrong-scope",
+        "user_id": "wrong-user",
+        "metadata": "wrong-meta",
+        "memory_type": "habit",
+    }
     engine = _FakeAsyncEngine(
-        rows=[("pk-1", "personal", "alice", "weekly running habit", {"memory_type": "habit"}, 0.5)]
+        rows=[("pk-1", "personal", "alice", "weekly running habit", spoofed_meta, 0.5)]
     )
     store = PGVectorStore(
         engine=engine,  # type: ignore[arg-type]
@@ -198,8 +209,14 @@ async def test_pg_vector_store_honors_custom_primary_and_vector_fields_and_norma
     )
     assert len(hits) == 1
     assert hits[0].score == pytest.approx(0.75)
+    assert hits[0].fields["id"] == "pk-1"
     assert hits[0].fields["mem_pk"] == "pk-1"
+    assert hits[0].fields["text"] == "weekly running habit"
     assert hits[0].fields["content"] == "weekly running habit"
+    assert hits[0].fields["scope_id"] == "personal"
+    assert hits[0].fields["user_id"] == "alice"
+    assert hits[0].fields["memory_type"] == "habit"
+    assert hits[0].fields["metadata"] == spoofed_meta
 
     # Mismatched vector_field in search must fail explicitly with STORE_VECTOR_SCHEMA_INVALID
     with pytest.raises(BaseError) as exc_info:
