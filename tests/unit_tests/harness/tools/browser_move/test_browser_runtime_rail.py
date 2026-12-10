@@ -34,6 +34,7 @@ from openjiuwen.harness.tools.browser_move.playwright_runtime.browser_capabiliti
 from openjiuwen.harness.tools.browser_move.playwright_runtime.browser_working_context import (
     BrowserWorkingContextStore,
 )
+from openjiuwen.harness.tools.browser_move.playwright_runtime.config import build_browser_guardrails
 from openjiuwen.harness.tools.browser_move.playwright_runtime.runtime import BrowserAgentRuntime, BrowserRuntimeRail
 from openjiuwen.harness.tools.browser_move.playwright_runtime.service import MAX_ITERATION_MESSAGE
 
@@ -2030,6 +2031,37 @@ def test_before_invoke_persists_current_query_for_continuation() -> None:
     _run(rail.before_invoke(ctx))
 
     assert session.get_state("__browser_subagent_last_task__") == "open example.com"
+
+
+@pytest.mark.parametrize(("worker_timeout", "simple_tier", "delegated", "expected"), [
+    (1800, None, None, 300),
+    (30, 900, None, 900),
+    (30, 900, 1080, 80),
+])
+def test_direct_rail_uses_query_deadline_not_worker_guardrails(
+    monkeypatch, worker_timeout, simple_tier, delegated, expected,
+):
+    monkeypatch.setenv("BROWSER_TIMEOUT_S", str(worker_timeout))
+    monkeypatch.setattr(runtime_module, "time", SimpleNamespace(time=lambda: 1000, monotonic=lambda: 50))
+    runtime = MagicMock(spec=BrowserAgentRuntime)
+    runtime.service = MagicMock()
+    runtime.service.guardrails = build_browser_guardrails()
+    assert runtime.service.guardrails.timeout_s == worker_timeout
+    runtime.service._progress_by_session = {}
+    session = _FakeSession()
+    ctx = AgentCallbackContext(agent=MagicMock(), session=session, inputs=InvokeInputs(query="Read the weather"))
+    ctx.agent.deep_config.subagent_timeouts = {"browser_agent": {"simple_task_timeout_s": simple_tier}}
+    if delegated is not None:
+        ctx.extra["run_context"] = {"browser_query_deadline_at": delegated}
+    deadlines = []
+
+    async def record_startup_budget():
+        deadlines.append(ctx.extra[runtime_module._BROWSER_TASK_DEADLINE_KEY])
+
+    runtime.ensure_runtime_ready = AsyncMock(side_effect=record_startup_budget)
+    _run(BrowserRuntimeRail(runtime).before_invoke(ctx))
+    assert deadlines == [50 + expected]
+    assert session.get_state(runtime_module._BROWSER_PHASE_STATE_KEY)["deadline_at"] == 1000 + expected
 
 
 def test_before_model_call_skips_dynamic_progress_without_attachment_manager() -> None:
