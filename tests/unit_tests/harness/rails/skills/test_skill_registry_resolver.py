@@ -1,7 +1,7 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""``build_skill_registry_resolver`` must not read sandbox skill paths on the host."""
+"""(Re)resolution of a skill's directory must not depend on host reachability."""
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,12 +11,12 @@ from openjiuwen.harness.rails.skills.skill_authorization_rail import (
 )
 
 
-def test_sandbox_skill_is_not_resolved_on_the_host(tmp_path: Path) -> None:
-    """A skill whose directory only exists in the sandbox stays unresolved.
+def test_sandbox_skill_resolves_from_the_registry_not_the_host(tmp_path: Path) -> None:
+    """A sandbox-only skill resolves to its registered directory, never to a host lookalike.
 
-    It must not fall back to a same-named local directory either: the host
-    cannot see the sandbox manifest, so treating the local one as the skill's
-    identity would authorize the wrong content.
+    Whether the files can be read is decided later, through ``sys_operation``: the
+    resolver must not fall back to a same-named local directory, because that would
+    authorize a different skill's content.
     """
     local_root = tmp_path / "skills"
     local_skill = local_root / "sandbox-only"
@@ -35,7 +35,11 @@ def test_sandbox_skill_is_not_resolved_on_the_host(tmp_path: Path) -> None:
         skill_dirs_provider=lambda: [str(local_root)],
     )
 
-    assert resolve("sandbox-only") is None
+    location = resolve("sandbox-only")
+
+    assert location is not None
+    assert str(location[0]) == str(Path("/workspace/skills/sandbox-only"))
+    assert str(location[0]) != str(local_skill)
 
 
 def test_host_skill_is_resolved_from_the_registry(tmp_path: Path) -> None:

@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Awaitable, Callable, Optional
 
 from openjiuwen.core.single_agent.interrupt.response import InterruptRequest
@@ -52,7 +52,7 @@ from openjiuwen.harness.security.skill_authorization import (
     get_skill_authorization_generation,
     get_skill_grant_store,
     is_skill_authorization_enabled,
-    load_skill_manifest,
+    load_skill_manifest_from_contents,
     reset_skill_authorization_context,
     setup_skill_authorization_context,
 )
@@ -126,14 +126,10 @@ def build_skill_registry_resolver(
             if directory is None:
                 return None
             path = Path(str(directory))
-            if not path.is_dir():
-                logger.info(
-                    "[skill_authorization] skill directory is not readable on the host "
-                    "skill=%s dir=%s；按无声明处理，不在宿主侧解析沙箱路径",
-                    skill_name,
-                    path,
-                )
-                return None
+            # 不再用宿主可达性判断技能来源：脑手分离下技能目录只在沙箱里，宿主的
+            # ``is_dir()`` 既可能误判（宿主恰好存在同名路径），也会把「读不到」当成
+            # 「没有权限声明」。位置由注册表给出，文件内容一律经 ``sys_operation``
+            # 读取（本地部署读宿主、脑手分离读沙箱），能否读取由调用方裁决。
             version = _registered_skill_version(skill)
             return path, str(path), version
 
@@ -360,6 +356,9 @@ class SkillAuthorizationRail(BaseInterruptRail):
         )
         self._scene_bypass = scene_bypass
         self._agent_scope_id = agent_scope_id
+        # 技能文件经 ``sys_operation`` 读取：本地部署路由宿主、脑手分离路由沙箱。
+        # 未注入时回落到宿主文件接口（独立使用 rail 或单测场景）。
+        self._sys_operation: Any = None
         # Skill 目录 -> ((permission 指纹, SKILL.md 指纹, trust), Manifest|None)；任一变化重校验。
         self._manifest_cache: dict[
             str,
@@ -374,6 +373,32 @@ class SkillAuthorizationRail(BaseInterruptRail):
         ] = {}
 
     # ---------- 基础设施 ----------
+
+    def init(self, agent) -> None:
+        """从 Agent 取 ``SysOperation``，让技能文件与 skill_tool 走同一读取通道。"""
+        if self._sys_operation is not None:
+            return
+        deep_config = getattr(agent, "deep_config", None)
+        sys_operation = getattr(deep_config, "sys_operation", None)
+        if sys_operation is not None:
+            self.set_sys_operation(sys_operation)
+
+    def set_sys_operation(self, sys_operation: Any) -> None:
+        """注入 ``SysOperation``（宿主装配与测试可显式设置）。"""
+        self._sys_operation = sys_operation
+        # 换通道后缓存的指纹不再可比，直接作废。
+        self._manifest_cache.clear()
+
+    def _filesystem(self) -> Any | None:
+        """返回技能文件读取使用的 ``fs``；未注入 ``SysOperation`` 时返回 ``None``。"""
+        sys_operation = self._sys_operation
+        if sys_operation is None:
+            return None
+        try:
+            return sys_operation.fs()
+        except Exception:  # noqa: BLE001 — 通道不可用时回落宿主接口
+            logger.warning("[skill_authorization] sys_operation.fs() unavailable", exc_info=True)
+            return None
 
     @property
     def store(self) -> SkillGrantStore:
@@ -489,32 +514,100 @@ class SkillAuthorizationRail(BaseInterruptRail):
         if token is not None:
             reset_skill_authorization_context(token)
 
-    # ---------- Manifest（mtime 缓存） ----------
+    # ---------- Manifest（文件指纹缓存） ----------
 
-    def _load_manifest_cached(self, location: SkillLocation, skill_name: str) -> SkillManifest | None:
+    async def _load_manifest_cached(
+        self,
+        location: SkillLocation,
+        skill_name: str,
+    ) -> SkillManifest | None:
+        """读取技能文件并生成 Manifest；目录整体不可读时抛 ``_SkillFilesUnreadable``。
+
+        ``skill_permissions.json`` 与 ``SKILL.md`` 一律经 ``sys_operation`` 读取，
+        因此脑手分离下读的是沙箱内的文件，本地部署读宿主文件，两条路径同一套逻辑。
+        """
         skill_dir, source, version = location
         directory = Path(skill_dir)
-        permission_file = directory / SKILL_PERMISSION_FILENAME
-        skill_md_file = directory / ROOT_SKILL_FILE
         cache_key = str(directory)
         trust = self._trust_resolver(directory)
-        fingerprint = (
-            _file_fingerprint(permission_file),
-            _file_fingerprint(skill_md_file),
-            trust,
-        )
+
+        fingerprint = await self._skill_files_fingerprint(directory)
+        if fingerprint is None:
+            raise _SkillFilesUnreadable(directory)
+        fingerprint = (fingerprint, trust)
         cached = self._manifest_cache.get(cache_key)
         if cached is not None and cached[0] == fingerprint:
             return cached[1]
-        manifest = load_skill_manifest(
-            skill_dir,
-            trust=trust,
-            source=source,
-            version=version,
+
+        permission_text, skill_md_bytes = await self._read_skill_files(directory)
+        if permission_text is False or skill_md_bytes is False:
+            # 列举成功但读取失败：无法核验声明，按不可读处理（fail-closed）。
+            raise _SkillFilesUnreadable(directory)
+        manifest = load_skill_manifest_from_contents(
             skill_name=skill_name,
+            source=str(source or directory),
+            version=version,
+            trust=trust,
+            permission_text=permission_text,
+            skill_md_hash=(
+                compute_skill_md_hash(skill_md_bytes) if skill_md_bytes is not None else ""
+            ),
         )
         self._manifest_cache[cache_key] = (fingerprint, manifest)
         return manifest
+
+    async def _skill_files_fingerprint(self, directory: Path) -> tuple | None:
+        """返回技能文件的缓存指纹；目录不可读时返回 ``None``。
+
+        经 ``fs.list_files`` 取文件名 / 修改时间 / 大小，避免为了判断缓存是否有效
+        而把文件内容整体读一遍（沙箱下每次读取都是一次往返）。
+        """
+        fs = self._filesystem()
+        if fs is None:
+            if not directory.is_dir():
+                return None
+            return (
+                _file_fingerprint(directory / SKILL_PERMISSION_FILENAME),
+                _file_fingerprint(directory / ROOT_SKILL_FILE),
+            )
+        items = await _fs_list_files(fs, _posix_directory(directory))
+        if items is None:
+            return None
+        return tuple(
+            sorted(
+                (str(getattr(item, "name", "")), str(getattr(item, "modified_time", "")),
+                 str(getattr(item, "size", "")))
+                for item in items
+            )
+        )
+
+    async def _read_skill_files(
+        self,
+        directory: Path,
+    ) -> tuple[str | None | bool, bytes | None | bool]:
+        """读取声明与正文；文件不存在返回 ``None``，读取失败返回 ``False``。"""
+        fs = self._filesystem()
+        if fs is None:
+            permission_path = directory / SKILL_PERMISSION_FILENAME
+            skill_md_path = directory / ROOT_SKILL_FILE
+            try:
+                permission_text = (
+                    permission_path.read_text(encoding="utf-8") if permission_path.is_file() else None
+                )
+                skill_md_bytes = skill_md_path.read_bytes() if skill_md_path.is_file() else None
+            except OSError as exc:
+                logger.warning(
+                    "[skill_authorization] manifest.read_failed dir=%s error=%s", directory, exc,
+                )
+                return False, False
+            return permission_text, skill_md_bytes
+
+        directory_text = _posix_directory(directory)
+        permission_text = await _fs_read(
+            fs, directory_text, SKILL_PERMISSION_FILENAME, mode="text",
+        )
+        skill_md_bytes = await _fs_read(fs, directory_text, ROOT_SKILL_FILE, mode="bytes")
+        return permission_text, skill_md_bytes
 
     async def _refresh_skill_identity_for_call(self, skill_name: str) -> None:
         """Refresh optional external identity without making loading depend on it."""
@@ -823,32 +916,45 @@ class SkillAuthorizationRail(BaseInterruptRail):
             return str(result.matched_rule or "tiered_policy")
         return None
 
-    def _resolve_manifest_for_call(
+    async def _resolve_manifest_for_call(
         self,
         skill_name: str,
-    ) -> SkillManifest | None:
+    ) -> tuple[str, SkillManifest | None]:
+        """解析本次加载的 Manifest。
+
+        返回 ``(status, manifest)``，``status`` 取值：
+
+        - ``registry_miss``：注册表里没有这个技能（加载本就不会成功），按无声明处理；
+        - ``unreadable``：技能在注册表里但文件读不到（沙箱不可达等），fail-closed；
+        - ``ok``：已按内容生成 Manifest（``None`` 表示无法授权，调用方按无声明放行）。
+        """
         if self._skill_resolver is None or not skill_name:
-            return None
+            return "registry_miss", None
         try:
             location = self._skill_resolver(skill_name)
         except Exception:  # noqa: BLE001
             logger.warning(
                 "[skill_authorization] skill resolve failed skill=%s", skill_name, exc_info=True,
             )
-            return None
+            return "registry_miss", None
         if location is None:
             logger.info(
                 "[skill_authorization] skill not in registry skill=%s（注册表未扫到或未注册，按无声明处理）",
                 skill_name,
             )
-            return None
+            return "registry_miss", None
         try:
-            return self._load_manifest_cached(location, skill_name)
+            return "ok", await self._load_manifest_cached(location, skill_name)
+        except _SkillFilesUnreadable:
+            logger.warning(
+                "[skill_authorization] skill files unreadable skill=%s", skill_name,
+            )
+            return "unreadable", None
         except Exception:  # noqa: BLE001 — Manifest 校验失败按不可授权处理（fail-closed）
             logger.warning(
                 "[skill_authorization] manifest load failed skill=%s", skill_name, exc_info=True,
             )
-            return None
+            return "ok", None
 
     @fail_closed_permission_callback
     async def before_tool_call(self, ctx: AgentCallbackContext) -> None:
@@ -897,8 +1003,23 @@ class SkillAuthorizationRail(BaseInterruptRail):
         # 2. 企业预置身份可能由其它会话刚同步；解析 Manifest 前只校准当前 Skill。
         await self._refresh_skill_identity_for_call(skill_name)
 
-        # 3. Manifest（mtime + trust 缓存）。无法解析时按无声明放行，不创建 Grant。
-        manifest = self._resolve_manifest_for_call(skill_name)
+        # 3. Manifest（文件指纹缓存，内容经 sys_operation 读取）。
+        #    技能在注册表里但文件读不到时无法核验声明，按 fail-closed 拒绝。
+        status, manifest = await self._resolve_manifest_for_call(skill_name)
+        if status == "unreadable":
+            if not self._claim_gate(ctx, authorization_generation):
+                return
+            logger.warning(
+                "[skill_authorization] %s.reject skill=%s session=%s reason=skill_files_unreadable",
+                self._gate_log_tag, skill_name, session_id,
+            )
+            self._apply_decision(ctx, tool_call, tool_name, self.reject(
+                tool_result=(
+                    "[PERMISSION_DENIED] 技能文件无法读取，无法核验权限声明，已拒绝加载 "
+                    f"(skill: {skill_name})"
+                ),
+            ))
+            return
         if manifest is None:
             if not self._claim_gate(ctx, authorization_generation):
                 return
@@ -1322,7 +1443,7 @@ class SkillAuthorizationRail(BaseInterruptRail):
             return
 
         # 正文加载成功：重新核验 Manifest 身份（含 permissions_hash / skill_md_hash）后激活。
-        manifest = self._resolve_manifest_for_call(event.skill_name)
+        status, manifest = await self._resolve_manifest_for_call(event.skill_name)
         if manifest is None or not manifest.authorizable:
             self.store.drop_pending(
                 session_id, agent_scope_id, event.skill_name, reason="manifest_mismatch",
@@ -1334,8 +1455,8 @@ class SkillAuthorizationRail(BaseInterruptRail):
             )
             return
         expected_md_hash = manifest.skill_md_hash
-        # dev-stable 无 active_skill_bodies 会话态：磁盘重读 SKILL.md 复核正文 hash。
-        body = self._read_skill_md_bytes(event.skill_name)
+        # dev-stable 无 active_skill_bodies 会话态：经 sys_operation 重读 SKILL.md 复核正文 hash。
+        body = await self._read_skill_md_bytes(event.skill_name)
         if expected_md_hash and (body is None or compute_skill_md_hash(body) != expected_md_hash):
             logger.warning(
                 "[skill_authorization] activate.rejected skill=%s reason=skill_md_hash_mismatch",
@@ -1377,8 +1498,8 @@ class SkillAuthorizationRail(BaseInterruptRail):
                 reason="skill_load_without_grant",
             )
 
-    def _read_skill_md_bytes(self, skill_name: str) -> bytes | None:
-        """磁盘重读 ``SKILL.md`` 正文（激活前 hash 复核）；无法定位或读取返回 ``None``。"""
+    async def _read_skill_md_bytes(self, skill_name: str) -> bytes | None:
+        """经 ``sys_operation`` 重读 ``SKILL.md`` 正文（激活前 hash 复核）；读取失败返回 ``None``。"""
         if self._skill_resolver is None or not skill_name:
             return None
         try:
@@ -1392,18 +1513,98 @@ class SkillAuthorizationRail(BaseInterruptRail):
             return None
         if location is None:
             return None
-        try:
-            return (Path(location[0]) / ROOT_SKILL_FILE).read_bytes()
-        except OSError:
+        directory = Path(location[0])
+        fs = self._filesystem()
+        if fs is None:
+            try:
+                return (directory / ROOT_SKILL_FILE).read_bytes()
+            except OSError:
+                logger.warning(
+                    "[skill_authorization] skill body read failed skill=%s dir=%s",
+                    skill_name,
+                    directory,
+                )
+                return None
+        content = await _fs_read(
+            fs, _posix_directory(directory), ROOT_SKILL_FILE, mode="bytes",
+        )
+        if not isinstance(content, bytes):
             logger.warning(
                 "[skill_authorization] skill body read failed skill=%s dir=%s",
                 skill_name,
-                location[0],
+                directory,
             )
             return None
+        return content
 
 
 # ---------- 模块级小工具 ----------
+
+
+class _SkillFilesUnreadable(Exception):
+    """技能目录整体不可读：无法核验权限声明，门禁按 fail-closed 拒绝加载。"""
+
+    def __init__(self, directory: Path) -> None:
+        super().__init__(f"skill directory is unreadable: {directory}")
+        self.directory = directory
+
+
+def _posix_directory(directory: Any) -> str:
+    """按 POSIX 规则给出技能目录字符串。
+
+    ``str(Path("/workspace/skills/x"))`` 在 Windows 上是 ``\\workspace\\skills\\x``，
+    发往沙箱后端会解析失败；技能路径统一按 ``/`` 拼接（与 ``skill_paths`` 一致），
+    Windows 宿主也接受 ``/``。
+    """
+    return str(PurePosixPath(str(directory).replace("\\", "/")))
+
+
+async def _fs_list_files(fs: Any, directory: str) -> list[Any] | None:
+    """列举目录下的文件；后端不可用时返回 ``None``。"""
+    try:
+        result = await fs.list_files(directory, recursive=False)
+    except Exception:  # noqa: BLE001 — 通道异常按不可读处理（fail-closed）
+        logger.warning(
+            "[skill_authorization] skill directory listing failed dir=%s", directory, exc_info=True,
+        )
+        return None
+    if int(getattr(result, "code", 0) or 0) != 0:
+        return None
+    data = getattr(result, "data", None)
+    return list(getattr(data, "list_items", None) or [])
+
+
+async def _fs_read(fs: Any, directory: str, name: str, *, mode: str) -> str | bytes | None | bool:
+    """经 ``fs`` 读取技能目录下的一个文件。
+
+    文件不存在（后端报错）返回 ``None``；命中但内容无法解码等异常返回 ``False``，
+    由调用方按 fail-closed 处理。两种情况的区分依赖后端的错误码：后端对「不存在」
+    与「其它错误」不做区分时按不存在处理，与本地 ``is_file()`` 的语义一致。
+    """
+    path = str(PurePosixPath(str(directory)) / name)
+    try:
+        result = await fs.read_file(path, mode=mode, only_read=True)
+    except Exception:  # noqa: BLE001
+        logger.debug("[skill_authorization] read skill file failed path=%s", path, exc_info=True)
+        return None
+    if int(getattr(result, "code", 0) or 0) != 0:
+        return None
+    content = getattr(getattr(result, "data", None), "content", None)
+    if content is None:
+        return None
+    if mode == "bytes":
+        if isinstance(content, bytes):
+            return content
+        try:
+            return str(content).encode("utf-8")
+        except (UnicodeError, ValueError):
+            return False
+    if isinstance(content, bytes):
+        try:
+            return content.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+    return str(content)
 
 
 def _registered_skill_version(skill: Any) -> str | None:
