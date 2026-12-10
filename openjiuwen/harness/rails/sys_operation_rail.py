@@ -49,6 +49,16 @@ class SysOperationRail(DeepAgentRail):
         self._enable_read_image_multimodal = enable_read_image_multimodal
         self._bash_deny_patterns = list(bash_deny_patterns or [])
 
+    def subagent_registration_key(self) -> tuple | SysOperationRail:
+        """Compare built-in options before init creates the tools."""
+        # Subclasses may have additional settings. Preserve their own equality.
+        if self.__class__ is not SysOperationRail:
+            return self
+        return (
+            self._with_code_tool, self._read_only,
+            self._enable_read_image_multimodal, tuple(self._bash_deny_patterns),
+        )
+
     def init(self, agent) -> None:
         lang = agent.system_prompt_builder.language
         agent_id = getattr(getattr(agent, "card", None), "id", None)

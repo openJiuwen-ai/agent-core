@@ -18,8 +18,8 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/__init__.py`、`openjiuwen/harness/factory.py`、`openjiuwen/harness/schema/config.py`、`openjiuwen/harness/extension_binder.py` |
-| 最近一次修订日期 | 2026-12-01 |
-| 关联 feature | [F_27 tool.register 启动登记](../features/F_27_tool-registration-event-bridge.md) |
+| 最近一次修订日期 | 2026-12-14 |
+| 关联 feature | [F_27 tool.register 启动登记](../../features/harness/F_27_tool-registration-event-bridge.md) |
 
 ## 范围 / 边界
 
@@ -47,7 +47,7 @@ author_email: yangzequ1@huawei.com
 
 ### Spec 调用级工具 owner 接缝（2026-09-28）
 
-`schema.BuildContext` 提供可选 `tool_owner_id`，默认 None。DeepAgentSpec.resolve_parts 在工具注册前将其传入 resolve_deep_agent_parts / DeepAgentConfig；未设置时继续由 DeepAgent 使用 Card.id。资格化发生在 AbilityManager.add_ability，不依赖 provider 的 tool_id 保留参数；stateless 工具保持共享 ID。此字段是运行构造句柄，不加入可序列化 DeepAgentSpec，也不改变 Card 身份。Persistent 的专用工厂通过同一 parts / Config 路径构造原生 DeepAgent；其独立包导出不增加 harness 顶层的 8 个符号。变更背景见 [Persistent F_01](../../persistent_agent/docs/features/F_01_spec-and-deep-agent-construction.md)。
+`schema.BuildContext` 提供可选 `tool_owner_id`，默认 None。DeepAgentSpec.resolve_parts 在工具注册前将其传入 resolve_deep_agent_parts / DeepAgentConfig；未设置时继续由 DeepAgent 使用 Card.id。资格化发生在 AbilityManager.add_ability，不依赖 provider 的 tool_id 保留参数；stateless 工具保持共享 ID。此字段是运行构造句柄，不加入可序列化 DeepAgentSpec，也不改变 Card 身份。Persistent 的专用工厂通过同一 parts / Config 路径构造原生 DeepAgent；其独立包导出不增加 harness 顶层的 8 个符号。变更背景见 [Persistent F_01](../../../../openjiuwen/harness/persistent_agent/docs/features/F_01_spec-and-deep-agent-construction.md)。
 
 公开表面：
 
@@ -176,7 +176,7 @@ def create_deep_agent(
 | `system_prompt` | 构造时 | 热重配时替换 | `_hot_reload_system_prompt` 重建 builder |
 | `tool_registration_mode` | 构造时 | 不清 | `legacy` 直接登记；`event` 将具体启动 Tool 放入 FIFO 队列，异步初始化时通过事件登记 |
 | `DeepAgentSpec.event_tool_types` / `DeepAgentParts.event_tool_instances` | 构造时 | 热重配时替换 | Spec 用 provider type allowlist 选中 concrete Tool；factory 用 live instance 子集表达同一边界 |
-| `subagent_registration_mode` / `event_subagent_configs` | 构造时 | 不清 | `legacy` 直接挂载；`event` 在父 Rail 初始化后通过 `agent.register` FIFO 登记完整配置 |
+| `subagent_registration_mode` / `event_subagent_configs` | 构造或重配时 | 按新声明更新 | `legacy` 直接挂载，`event` 在父 Rail 初始化后通过 `agent.register` 顺序登记。热重载见 [S_18](S_18_subagents-and-lifecycle.md#构建前的扩展事件) |
 | `enable_task_loop` | 构造时 | 不清 | `_setup_task_loop` 读它建 loop |
 | `max_iterations` | 构造时 | 不清 | 传给 `LoopCoordinator` 做轮次上限 |
 | `vision_model_config` / `audio_model_config` | 构造时（用户或 `from_env`） | 不清 | `is_vision_model_config_complete` 判定是否装配 vision 工具 |

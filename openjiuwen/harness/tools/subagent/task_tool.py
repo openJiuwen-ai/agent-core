@@ -231,6 +231,11 @@ class TaskTool(Tool):
         self._active_browser_queries: set[tuple[str, str]] = set()
         self.set_allowed_subagent_types(allowed_subagent_types)
 
+    @property
+    def allowed_subagent_types(self) -> frozenset[str] | None:
+        """Return the current dispatch allowlist, or None for all configured types."""
+        return self._allowed_subagent_types
+
     def set_allowed_subagent_types(
         self,
         allowed_subagent_types: Collection[str] | None,

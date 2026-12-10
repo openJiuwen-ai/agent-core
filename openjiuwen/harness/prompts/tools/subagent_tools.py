@@ -35,12 +35,14 @@ SUBAGENT_WAIT_DESCRIPTION: Dict[str, str] = {
 
 SUBAGENT_LIST_DESCRIPTION: Dict[str, str] = {
     "cn": (
-        "列出存活实例 live_subagents（别名 subagents）、已关闭实例 closed_subagents "
-        "以及各自数量。以本次返回为准，向存活实例发任务，恢复已关闭实例。"
+        "查询当前可派发的子代理类型时，以本次返回的 available_types 为准，按 subagent_spawn 和 task_tool 分组。"
+        "另列出容量、存活实例 live_subagents（别名 subagents）、已关闭实例 closed_subagents 及各自数量。"
+        "向存活实例发任务，恢复已关闭实例。"
     ),
     "en": (
-        "List live_subagents (alias subagents), closed_subagents and live_count/closed_count. Report "
-        "actual records; send_input to live, resume closed."
+        "Check available_types for the current subagent types grouped by subagent_spawn and task_tool. "
+        "Also list capacity, live_subagents (alias subagents), closed_subagents and live_count/closed_count. "
+        "Use send_input for live instances and resume for closed ones."
     ),
 }
 

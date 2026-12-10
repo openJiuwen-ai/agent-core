@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/resources/`、`openjiuwen/harness/extension_binder.py`、`openjiuwen/harness/schema/extension_spec.py`、`openjiuwen/harness/schema/deep_agent_spec.py`（Spec 部分） |
-| 最近一次修订日期 | 2026-12-03 |
+| 最近一次修订日期 | 2026-12-14 |
 | 关联 feature | F_22_agent-template-card-and-async-loader.md、B_20261203_1800_bilingual-persona.md |
 
 ## 范围 / 边界
@@ -29,6 +29,17 @@ author_email: yangzequ1@huawei.com
 文件 provider 不再声明独立的工厂能力版本常量；构造能力由实际调用和返回值校验体现，宿主不依赖该常量预检。
 运行句柄仅经 context 传递，不序列化进 manifest。JSON 的 file/class 声明不透传任意 params。
 Rail 绑定失败必须撤销该实例的部分初始化，不能只回滚已生成 ResourceRef 的前序资源。
+文件 Rail 用于 SubAgent 声明时，每次派发得到一个新实例：`harness.rail.file` 在实例未自带
+`fork_for_agent` 时为其补上，用同一个类和同一组参数重新构造。文件 Tool 仍是所有派发共用一个实例。
+
+`load_subagent_spec`（`subagent_register_handler` 的相对路径加载走这里）读取的 `.subagent.json`
+在 AgentTemplate 子模板格式之上多两条约定，AgentTemplate / Plugin 的 manifest 不受影响：
+
+- `rails` 条目除 `{"file", "class"}` 外可写 `{"type", "params"}` 引用已注册的 rail（如 `core.sys_operation`）；
+  `type` 未注册时加载报错，不静默跳过。
+- `skills` 不写入 `SubAgentSpec.skills`，而是生成一条 `core.package_skills` rail（`PackageSkillRail`）。
+  该 rail 在拿到 SubAgent 工作区后把各 skill 目录拷到 `<工作区>/package_skills/` 并从那里提供，
+  因为 SubAgent 的沙箱读不到包的安装目录。skill 目录名在同一声明内必须互不相同。
 
 本规约定义 harness 的扩展包机制：Plugin / AgentTemplate 的 manifest 加载、解析、
 绑定、回滚。`resources/` 5 文件 + `extension_binder.py` 是"平台包 → 运行中的 DeepAgent"
