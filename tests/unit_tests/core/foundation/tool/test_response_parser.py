@@ -4,8 +4,52 @@
 
 from openjiuwen.core.foundation.tool.service_api.response_parser import (
     JsonResponseParser,
+    ParserRegistry,
     TextResponseParser,
 )
+
+
+def test_registry_missing_content_type_sniffs_json_body():
+    """A JSON body from a server without Content-Type parses as JSON, not text."""
+    registry = ParserRegistry()
+    result = registry.parse({"Accept": "application/json"}, b'{"name": "test", "value": 123}', 200)
+    assert result == {"name": "test", "value": 123}
+
+
+def test_registry_missing_content_type_keeps_text_fallback():
+    """A non-JSON body without Content-Type stays plain text (previous behavior)."""
+    registry = ParserRegistry()
+    result = registry.parse({}, b"just plain text", 200)
+    assert result == "just plain text"
+
+
+def test_registry_missing_content_type_empty_body_stays_text():
+    """An empty body without Content-Type stays an empty string (previous behavior)."""
+    registry = ParserRegistry()
+    assert registry.parse({}, b"", 200) == ""
+
+
+def test_registry_missing_content_type_accept_inference_falls_back_to_text():
+    """Accept-inferred JSON parser failing on a non-JSON body falls back to text.
+
+    Without Content-Type the parser choice comes from the Accept header alone;
+    a body it cannot parse must degrade to the sniffing fallback instead of
+    raising out of ParserRegistry.parse.
+    """
+    registry = ParserRegistry()
+    assert registry.parse({"Accept": "application/json"}, b"ok", 200) == "ok"
+    assert registry.parse({"Accept": "application/json"}, b"<html>hi</html>", 200) == "<html>hi</html>"
+
+
+def test_registry_explicit_json_content_type_still_raises_on_bad_body():
+    """An explicit application/json Content-Type keeps raising on non-JSON bodies."""
+    registry = ParserRegistry()
+    try:
+        registry.parse({"Content-Type": "application/json"}, b"ok", 200)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("explicit JSON content type with bad body should raise ValueError")
 
 
 def test_standard_json_content_types():

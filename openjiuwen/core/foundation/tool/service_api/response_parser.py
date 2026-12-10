@@ -276,7 +276,7 @@ class ParserRegistry(metaclass=Singleton):
     def parse(self, response_headers: Dict[str, str], response_data: bytes, status_code: int) -> Optional[Any]:
         """Parse the HTTP response"""
         lower_headers = {k.lower(): v for k, v in response_headers.items()}
-        content_type = lower_headers.get('content-type', 'text/plain')
+        content_type = lower_headers.get('content-type', '')
         content_encoding = lower_headers.get('content-encoding', '')
 
         # Find appropriate parser
@@ -284,9 +284,35 @@ class ParserRegistry(metaclass=Singleton):
         parsed = False
         for parser in self._parsers:
             if parser.can_parse(content_type, status_code, **response_headers):
-                result = parser.parse(response_data, content_encoding, **response_headers)
-                parsed = True
+                try:
+                    result = parser.parse(response_data, content_encoding, **response_headers)
+                    parsed = True
+                except ValueError as exc:
+                    if content_type:
+                        raise
+                    # Without Content-Type the parser was chosen from the
+                    # Accept header alone; a body it cannot parse falls back
+                    # to body sniffing below instead of failing the call.
+                    logger.debug(
+                        "Parser %s chosen without Content-Type failed on body, falling back: %s",
+                        type(parser).__name__, exc,
+                    )
                 break  # Use first matching parser
+
+        if not parsed and not content_type:
+            # Server sent no Content-Type: sniff the body — JSON-shaped
+            # payloads parse as JSON, anything else stays plain text.
+            if response_data:
+                try:
+                    result = JsonResponseParser().parse(response_data, content_encoding, **response_headers)
+                    parsed = True
+                except ValueError as exc:
+                    logger.debug(
+                        "Body without Content-Type failed JSON sniffing, falling back to text: %s", exc,
+                    )
+            if not parsed:
+                result = TextResponseParser().parse(response_data, content_encoding, **response_headers)
+                parsed = True
 
         if not parsed:
             raise ValueError(f"not found response parser for {content_type}")
