@@ -25,6 +25,7 @@ EXPECTED_CLASSES = {
     "GitCodeFetchService",
     "LocalFilesFetchService",
     "ToutiaoReaderFetchService",
+    "BilibiliReaderFetchService",
     "ZhihuReaderFetchService",
     "RssFeedFetchService",
     "PersonalContextStatus",

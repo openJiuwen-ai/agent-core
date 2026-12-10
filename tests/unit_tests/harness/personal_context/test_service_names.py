@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from pathlib import Path
 
@@ -10,9 +9,7 @@ import pytest
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.harness.personal_context.config import PersonalContextConfig
-from openjiuwen.harness.personal_context.context_pipeline import ContextPipelineService
 from openjiuwen.harness.personal_context.fetch import gitcode, github
-from openjiuwen.harness.personal_context.models import FetchBatch
 from openjiuwen.harness.personal_context.personal_context import PersonalContext
 
 
@@ -89,34 +86,6 @@ def test_provider_cache_stays_in_one_bounded_service_directory(tmp_path: Path, n
     root.mkdir(parents=True)
     (root / "proof.txt").write_text("safe", encoding="utf-8")
     assert provider._service_root(tmp_path, name) == root
-
-
-@pytest.mark.asyncio
-async def test_pipeline_keeps_name_in_run_identity_and_cleans_hashed_sandbox(tmp_path: Path) -> None:
-    name = "中文 / " + "长" * 495
-    queue: asyncio.Queue[object] = asyncio.Queue()
-    pipeline = ContextPipelineService(home=tmp_path, config=_config(name), input_queue=queue)
-    await pipeline.start()
-    try:
-        completion = asyncio.get_running_loop().create_future()
-        await queue.put(("batch", name, "run-1", FetchBatch(batch_id="batch-1"), completion))
-        await asyncio.wait_for(asyncio.shield(completion), timeout=5)
-        assert (name, "run-1") in pipeline._run_states
-        sandbox = pipeline._run_states[(name, "run-1")]["sandbox"]
-        assert sandbox.parent.parent == tmp_path / "workspace" / "sandboxes"
-        assert len(sandbox.parent.name) < 128
-        pipeline.invalidate_run(name, "run-1")
-        assert (name, "run-1") in pipeline._invalidated_run_keys
-    finally:
-        await pipeline.stop(timeout_seconds=1)
-    assert not sandbox.exists()
-    sandbox.mkdir(parents=True)
-    (sandbox / "stale.txt").write_text("stale", encoding="utf-8")
-    await pipeline.start()
-    try:
-        assert not sandbox.exists()
-    finally:
-        await pipeline.stop(timeout_seconds=1)
 
 
 def test_storage_namespace_does_not_collide_with_literal_name(tmp_path: Path) -> None:

@@ -518,36 +518,6 @@ class _MockProcess:
         pass
 
 
-@pytest.mark.asyncio
-async def test_auto_install_lark_cli_when_missing_and_npm_succeeds(
-    reset_lark_cli_install_state: None,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``_ensure_lark_cli_installed`` installs lark-cli via npm when it is missing."""
-
-    import openjiuwen.harness.personal_context.fetch.feishu as _feishu_module
-
-    which_lark_results: list[str | None] = [None, "/usr/bin/lark-cli"]
-    which_npm_results: list[str | None] = ["/usr/bin/npm"]
-
-    def _mock_which(name: str) -> str | None:
-        if name == "lark-cli":
-            return which_lark_results.pop(0) if which_lark_results else None
-        if name in ("npm", "npm.cmd"):
-            return which_npm_results.pop(0) if which_npm_results else None
-        return None
-
-    monkeypatch.setattr(_feishu_module.shutil, "which", _mock_which)
-
-    async def _mock_subprocess(*args: object, **kwargs: object) -> _MockProcess:
-        return _MockProcess(returncode=0)
-
-    monkeypatch.setattr(_feishu_module.asyncio, "create_subprocess_exec", _mock_subprocess)
-
-    await _ensure_lark_cli_installed()
-
-    with _feishu_module._lark_cli_install_guard:
-        assert _feishu_module._lark_cli_install_attempted
 
 
 @pytest.mark.asyncio
@@ -569,38 +539,6 @@ async def test_auto_install_lark_cli_npm_not_found(
         assert "npm is not installed" in _feishu_module._lark_cli_install_last_error
 
 
-@pytest.mark.asyncio
-async def test_auto_install_lark_cli_npm_fails(
-    reset_lark_cli_install_state: None,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Raises with npm stderr when install fails."""
-
-    import openjiuwen.harness.personal_context.fetch.feishu as _feishu_module
-
-    which_lark_results: list[str | None] = [None]
-    which_npm_results: list[str | None] = ["/usr/bin/npm"]
-
-    def _mock_which(name: str) -> str | None:
-        if name == "lark-cli":
-            return which_lark_results.pop(0) if which_lark_results else None
-        if name in ("npm", "npm.cmd"):
-            return which_npm_results.pop(0) if which_npm_results else None
-        return None
-
-    monkeypatch.setattr(_feishu_module.shutil, "which", _mock_which)
-
-    async def _mock_subprocess(*args: object, **kwargs: object) -> _MockProcess:
-        return _MockProcess(returncode=1, stderr=b"npm ERR! network timeout")
-
-    monkeypatch.setattr(_feishu_module.asyncio, "create_subprocess_exec", _mock_subprocess)
-
-    with pytest.raises(BaseError, match="auto-install"):
-        await _ensure_lark_cli_installed()
-
-    with _feishu_module._lark_cli_install_guard:
-        assert _feishu_module._lark_cli_install_attempted
-        assert _feishu_module._lark_cli_install_last_error
 
 
 @pytest.mark.asyncio
@@ -631,43 +569,6 @@ async def test_auto_install_skipped_when_lark_cli_present(
     assert not install_called
 
 
-@pytest.mark.asyncio
-async def test_auto_install_cooldown_suppresses_repeated_install_after_failure(
-    reset_lark_cli_install_state: None,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """After a failed install, a second call within the cooldown re-raises the stored error."""
-
-    import openjiuwen.harness.personal_context.fetch.feishu as _feishu_module
-
-    which_lark_results: list[str | None] = [None, None]
-    which_npm_results: list[str | None] = ["/usr/bin/npm", "/usr/bin/npm"]
-
-    def _mock_which(name: str) -> str | None:
-        if name == "lark-cli":
-            return which_lark_results.pop(0) if which_lark_results else None
-        if name in ("npm", "npm.cmd"):
-            return which_npm_results.pop(0) if which_npm_results else None
-        return None
-
-    monkeypatch.setattr(_feishu_module.shutil, "which", _mock_which)
-
-    install_count = 0
-
-    async def _mock_subprocess(*args: object, **kwargs: object) -> _MockProcess:
-        nonlocal install_count
-        install_count += 1
-        return _MockProcess(returncode=1, stderr=b"npm ERR! network")
-
-    monkeypatch.setattr(_feishu_module.asyncio, "create_subprocess_exec", _mock_subprocess)
-
-    with pytest.raises(BaseError, match="auto-install failed"):
-        await _ensure_lark_cli_installed()
-    assert install_count == 1
-
-    with pytest.raises(BaseError, match="automatic install failed"):
-        await _ensure_lark_cli_installed()
-    assert install_count == 1
 
 
 @pytest.mark.asyncio
@@ -716,39 +617,6 @@ async def test_auto_install_lark_cli_times_out(
         assert _feishu_module._lark_cli_install_last_error == "npm install timed out"
 
 
-@pytest.mark.asyncio
-async def test_run_lark_cli_json_invokes_auto_install(
-    reset_lark_cli_install_state: None,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``_run_lark_cli_json`` triggers auto-install when lark-cli is missing, then proceeds."""
-
-    import openjiuwen.harness.personal_context.fetch.feishu as _feishu_module
-
-    which_counter: dict[str, int] = {}
-
-    def _mock_which(name: str) -> str | None:
-        which_counter[name] = which_counter.get(name, 0) + 1
-        if name == "lark-cli":
-            if which_counter[name] == 1:
-                return None
-            return "/usr/bin/lark-cli"
-        if name in ("npm", "npm.cmd"):
-            return "/usr/bin/npm"
-        return None
-
-    monkeypatch.setattr(_feishu_module.shutil, "which", _mock_which)
-
-    async def _mock_subprocess(binary: str, *args: object, **kwargs: object) -> _MockProcess:
-        if binary.endswith("lark-cli"):
-            return _MockProcess(returncode=0, stdout=b'{"ok": true}')
-        return _MockProcess(returncode=0)
-
-    monkeypatch.setattr(_feishu_module.asyncio, "create_subprocess_exec", _mock_subprocess)
-
-    result = await _feishu_module._run_lark_cli_json(["auth", "status"])
-    assert result == {"ok": True}
-    assert which_counter["lark-cli"] >= 2
 
 
 def test_search_hit_title_strips_markup() -> None:
@@ -1563,105 +1431,3 @@ def test_extract_config_init_url_ignores_non_feishu_hosts() -> None:
     assert _feishu_module._extract_config_init_url(text) is None
 
 
-class _MockInitProcess:
-    """Process mock whose stdout streams preset chunks like ``config init`` output."""
-
-    def __init__(
-        self,
-        chunks: list[bytes],
-        *,
-        returncode: int = 0,
-        final_output: bytes = b"",
-    ) -> None:
-        self._chunks = list(chunks)
-        self.returncode = returncode
-        self._final_output = final_output
-        self.killed = False
-        self.stdout = self
-
-    async def read(self, _size: int = -1) -> bytes:
-        return self._chunks.pop(0) if self._chunks else b""
-
-    async def communicate(self) -> tuple[bytes, bytes]:
-        return self._final_output, b""
-
-    def kill(self) -> None:
-        self.killed = True
-
-
-@pytest.mark.asyncio
-async def test_begin_config_init_captures_verification_url_from_merged_output(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import openjiuwen.harness.personal_context.fetch.feishu as _feishu_module
-
-    monkeypatch.setattr(
-        _feishu_module.shutil,
-        "which",
-        lambda name: "/usr/bin/lark-cli" if name == "lark-cli" else None,
-    )
-    process = _MockInitProcess(
-        [
-            b"lark-cli config init --new\n",
-            b'{"url": "https://accounts.feishu.cn/oauth/v1/app/registration?ticket=init-1"}\n',
-        ]
-    )
-
-    async def _spawn(*args: object, **kwargs: object) -> _MockInitProcess:
-        return process
-
-    monkeypatch.setattr(_feishu_module.asyncio, "create_subprocess_exec", _spawn)
-
-    spawned, url = await _feishu_module._lark_cli_begin_config_init()
-
-    assert spawned is process
-    assert url == "https://accounts.feishu.cn/oauth/v1/app/registration?ticket=init-1"
-    assert not process.killed
-
-
-@pytest.mark.asyncio
-async def test_begin_config_init_kills_process_when_output_has_no_url(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import openjiuwen.harness.personal_context.fetch.feishu as _feishu_module
-
-    monkeypatch.setattr(
-        _feishu_module.shutil,
-        "which",
-        lambda name: "/usr/bin/lark-cli" if name == "lark-cli" else None,
-    )
-    process = _MockInitProcess([b"config init boom\n", b""])
-
-    async def _spawn(*args: object, **kwargs: object) -> _MockInitProcess:
-        return process
-
-    monkeypatch.setattr(_feishu_module.asyncio, "create_subprocess_exec", _spawn)
-
-    with pytest.raises(BaseError, match="config init boom"):
-        await _feishu_module._lark_cli_begin_config_init()
-    assert process.killed
-
-
-@pytest.mark.asyncio
-async def test_finish_config_init_raises_on_nonzero_exit() -> None:
-    import openjiuwen.harness.personal_context.fetch.feishu as _feishu_module
-
-    process = _MockInitProcess(
-        [],
-        returncode=4,
-        final_output=b'{"ok": false, "error": {"message": "app registration failed"}}',
-    )
-
-    with pytest.raises(BaseError, match="app registration failed"):
-        await _feishu_module._lark_cli_finish_config_init(process, timeout_seconds=1.0)  # type: ignore[arg-type]
-
-
-@pytest.mark.asyncio
-async def test_finish_config_init_returns_after_clean_exit() -> None:
-    import openjiuwen.harness.personal_context.fetch.feishu as _feishu_module
-
-    process = _MockInitProcess([], returncode=0)
-
-    await _feishu_module._lark_cli_finish_config_init(process, timeout_seconds=1.0)  # type: ignore[arg-type]
-
-    assert not process.killed

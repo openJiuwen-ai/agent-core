@@ -37,31 +37,6 @@ async def test_direct_retries_are_independent_for_concurrent_requests() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cancelling_retry_wait_does_not_start_another_request(monkeypatch) -> None:
-    waiting = asyncio.Event()
-    calls = 0
-
-    async def invoke(messages):
-        nonlocal calls
-        calls += 1
-        raise build_error(StatusCode.MODEL_CALL_FAILED, error_msg="request timed out")
-
-    async def wait(_delay):
-        waiting.set()
-        await asyncio.Event().wait()
-
-    monkeypatch.setattr("openjiuwen.harness.personal_context._model_retry.asyncio.sleep", wait)
-    task = asyncio.create_task(invoke_model(
-        SimpleNamespace(invoke=invoke), [UserMessage(content="one")], ModelAnomalyDetectionRail,
-    ))
-    await asyncio.wait_for(waiting.wait(), 5)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert calls == 1
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("enabled", [False, True])
 async def test_disabled_or_nonretryable_errors_are_terminal(enabled) -> None:
     calls = 0

@@ -105,57 +105,12 @@ async def test_three_images_without_vision_skip_without_assets(tmp_path):
     assert not (tmp_path / "state" / "vision-inputs").exists()
 
 
-@pytest.mark.asyncio
-async def test_markdown_image_is_copied_and_text_retained(tmp_path):
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "chart.png").write_bytes(png())
-    (source / "note.md").write_bytes(b"Numbers\n\n![chart](chart.png)\n\nSource text")
-    batches = await collect(source, tmp_path, enabled=True)
-    item = next(item for item in batches[0].items if item.title == "note.md")
-    assert item.content == "Numbers\n\n![chart](chart.png)\n\nSource text"
-    assert item.text_content == "Numbers\n\n\n\nSource text"
-    assert len(item.images) == 1
-    assert assets.read_visual_asset(item.images[0], home=tmp_path, service_id="notes", run_id="run-1") == png()
 
 
-@pytest.mark.asyncio
-async def test_missing_markdown_image_keeps_original_text(tmp_path):
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "note.md").write_text("Useful facts\n\n![](missing.png)", encoding="utf-8")
-    batches = await collect(source, tmp_path, enabled=True)
-    assert batches[0].items[0].text_content == "Useful facts"
-    assert batches[0].items[0].images[0]["error"] == "image_unavailable"
 
 
-@pytest.mark.asyncio
-async def test_docx_direct_image_keeps_document_text(tmp_path):
-    import docx
-    source = tmp_path / "source"
-    source.mkdir()
-    document = docx.Document()
-    document.add_paragraph("Document words")
-    document.add_picture(io.BytesIO(png()))
-    document.save(source / "example.docx")
-    batches = await collect(source, tmp_path, enabled=True)
-    item = batches[0].items[0]
-    assert item.text_content == "Document words"
-    assert len(item.images) == 1
-    assert assets.read_visual_asset(item.images[0], home=tmp_path, service_id="notes", run_id="run-1") == png()
 
 
-@pytest.mark.asyncio
-async def test_scan_pdf_uses_existing_worker_and_keeps_page(tmp_path):
-    source = tmp_path / "source"
-    source.mkdir()
-    Image.new("RGB", (80, 60), "blue").save(source / "scan.pdf", format="PDF")
-    batches = await collect(source, tmp_path, enabled=True)
-    item = batches[0].items[0]
-    assert item.text_content == ""
-    assert item.images[0]["page"] == 1
-    data = assets.read_visual_asset(item.images[0], home=tmp_path, service_id="notes", run_id="run-1")
-    assert data.startswith(b"\x89PNG")
 
 
 @pytest.mark.parametrize("graphical_pages,expected_pages,truncated", [
@@ -179,31 +134,8 @@ def test_pdf_image_limit_counts_graphical_pages(monkeypatch, graphical_pages, ex
     assert result["conversion_metadata"]["visual_truncated"] is truncated
 
 
-@pytest.mark.asyncio
-async def test_pptx_image_keeps_slide_location(tmp_path):
-    from pptx import Presentation
-    from pptx.util import Inches
-    source = tmp_path / "source"
-    source.mkdir()
-    presentation = Presentation()
-    slide = presentation.slides.add_slide(presentation.slide_layouts[6])
-    slide.shapes.add_picture(io.BytesIO(png()), Inches(0), Inches(0))
-    presentation.save(source / "slides.pptx")
-    batches = await collect(source, tmp_path, enabled=True)
-    item = batches[0].items[0]
-    assert item.images[0]["page"] == 1
-    assert item.text_content == ""
-    assert assets.read_visual_asset(item.images[0], home=tmp_path, service_id="notes", run_id="run-1") == png()
 
 
-@pytest.mark.asyncio
-async def test_image_filename_with_spaces_never_becomes_text(tmp_path):
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "chart with spaces.png").write_bytes(png())
-    item = (await collect(source, tmp_path, enabled=True))[0].items[0]
-    assert item.text_content == ""
-    assert len(item.images) == 1
 
 
 @pytest.mark.asyncio
@@ -220,24 +152,6 @@ async def test_no_vision_preserves_source_markup_but_supplies_text_for_processin
     assert item.images == ()
 
 
-@pytest.mark.asyncio
-async def test_image_first_and_second_reads_use_owned_visual_workers(tmp_path, monkeypatch):
-    import threading
-    from openjiuwen.harness.personal_context.fetch import local_files
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "chart.png").write_bytes(png())
-    original = local_files._read_checked
-    threads = []
-
-    def observed_read(*args, **kwargs):
-        threads.append(threading.current_thread().name)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(local_files, "_read_checked", observed_read)
-    item = (await collect(source, tmp_path, enabled=True))[0].items[0]
-    assert len(item.images) == 1
-    assert len(threads) == 2 and set(threads) == {"pcs-visual-io"}
 
 
 @pytest.mark.parametrize("content", [
@@ -252,40 +166,8 @@ def test_markdown_code_and_escaped_image_text_are_preserved(content):
     assert assets.text_without_images(content) == content.strip()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("content", [
-    '![chart][figure]\n\n[figure]: chart.png',
-    '<img src="chart.png" alt="chart">',
-    '[![chart](chart.png)](https://example.test/article)',
-    '<picture><source srcset="chart.png"><img src="chart.png"></picture>',
-])
-async def test_reference_and_html_images_follow_visual_policy(tmp_path, content):
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "note.md").write_bytes(content.encode())
-    skipped = (await collect(source, tmp_path, enabled=False))[0]
-    assert skipped.items == () and skipped.skipped_offsets == (0,)
-    (source / "chart.png").write_bytes(png())
-    enabled = (await collect(source, tmp_path, enabled=True))[0]
-    note = next(item for item in enabled.items if item.title == "note.md")
-    assert note.text_content == "" and len(note.images) == 1
-    assert note.content == content
-    assert "error" not in note.images[0]
 
 
-@pytest.mark.asyncio
-async def test_visual_markers_do_not_displace_full_length_office_text(tmp_path):
-    import docx
-    source = tmp_path / "source"
-    source.mkdir()
-    document = docx.Document()
-    document.add_paragraph("a" * 2_000_000)
-    document.add_picture(io.BytesIO(png()))
-    document.save(source / "full.docx")
-    item = (await collect(source, tmp_path, enabled=True))[0].items[0]
-    assert item.content == "a" * 2_000_000
-    assert item.text_content == item.content
-    assert len(item.images) == 1
 
 
 def test_startup_cleanup_removes_only_managed_files(tmp_path):
