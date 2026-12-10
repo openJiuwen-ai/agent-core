@@ -58,7 +58,7 @@ class MoARail(DeepAgentRail):
         self._states: dict[str, MoAState] = {}
         self._skill_mount = (
             ConsultationSkillMount(config.consultation_skill_dir)
-            if config.mode in ("aggregator_on_demand", "jev_routed") else None
+            if config.allows_tool_consultation else None
         )
 
     @property
@@ -84,7 +84,7 @@ class MoARail(DeepAgentRail):
             raise AbortError(reason=str(exc), cause=exc) from exc
 
     def init(self, agent: Any) -> None:
-        if self._config.mode in ("aggregator_on_demand", "jev_routed"):
+        if self._config.allows_tool_consultation:
             existing = agent.ability_manager.get(CONSULT_TOOL)
             if existing is not None and (self._tool is None or existing is not self._tool.card):
                 raise build_error(
@@ -217,7 +217,11 @@ class MoARail(DeepAgentRail):
                 (str(message.content) for message in inputs.messages if getattr(message, "role", None) == "user"),
                 "",
             )
-        if self._config.mode == "verifier_routed" and state.reference_calls == 0:
+        if (
+            self._config.mode == "verifier_routed"
+            and not self._config.verifier.consultation_on_demand
+            and state.reference_calls == 0
+        ):
             await prepare_reference(self._config, state, list(inputs.messages), key, epoch=epoch)
         await deliver_history(state, ctx.context)
 
@@ -241,7 +245,7 @@ class MoARail(DeepAgentRail):
                 await prepare_reference(self._config, state, snapshot, target, epoch=epoch, evidence=evidence)
 
     async def after_model_call(self, ctx: AgentCallbackContext) -> None:
-        if self._config.mode not in ("aggregator_on_demand", "jev_routed"):
+        if not self._config.allows_tool_consultation:
             return
         state = active_moa.get()
         if (
@@ -276,7 +280,7 @@ class MoARail(DeepAgentRail):
                 state.proposals.invalidate("new_input")
 
     async def before_tool_call(self, ctx: AgentCallbackContext) -> None:
-        if self._config.mode not in ("aggregator_on_demand", "jev_routed"):
+        if not self._config.allows_tool_consultation:
             return
         inputs = ctx.inputs
         if not isinstance(inputs, ToolCallInputs) or inputs.tool_name != CONSULT_TOOL:
@@ -376,12 +380,16 @@ class MoARail(DeepAgentRail):
         stalled = state.previous_score is not None and score <= state.previous_score
         state.previous_score = score
         reason = "baseline" if previous is None else "stalled" if stalled else "progress"
+        target = None
+        if stalled and current_key is not None:
+            if routing.consultation_on_demand and (epoch, current_key) in state.active_consultations:
+                reason = "already_consulted"
+            else:
+                target = (current_key[0], current_key[1] + 1)
         agent_logger.info(
             "MoA verifier route: invoke=%s checkpoint=%s score=%s previous=%s action=%s reason=%s",
             state.invoke_id, len(state.steps), score, previous,
-            "consult" if stalled and current_key is not None else "continue", reason,
+            "consult" if target is not None else "continue", reason,
         )
-        if stalled and current_key is not None:
-            await prepare_reference(
-                self._config, state, messages, (current_key[0], current_key[1] + 1), epoch=epoch,
-            )
+        if target is not None:
+            await prepare_reference(self._config, state, messages, target, epoch=epoch)

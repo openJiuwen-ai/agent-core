@@ -33,12 +33,19 @@ class VerifierConfig:
     # For aggregator_on_demand: MoAConfig(..., verifier=VerifierConfig(max_reference_calls=3)).
     max_reference_calls: int | None = None
     max_verifier_calls: int | None = None
+    # Let the primary model act first and consult through the native tool.
+    consultation_on_demand: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         validate_positive_int("verifier interval", self.interval)
         validate_positive_int("verifier n_evaluations", self.n_evaluations)
         validate_optional_budget("max_reference_calls", self.max_reference_calls)
         validate_optional_budget("max_verifier_calls", self.max_verifier_calls)
+        if not isinstance(self.consultation_on_demand, bool):
+            raise build_error(
+                StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR,
+                error_msg="verifier consultation_on_demand must be a boolean",
+            )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -140,10 +147,13 @@ class MoAConfig:
         validate_positive_int("max_advice_chars", self.max_advice_chars)
         validate_positive_timeout("reference_timeout", self.reference_timeout)
         if self.consultation_skill_dir is not None:
-            if self.mode not in ("aggregator_on_demand", "jev_routed"):
+            if not self.allows_tool_consultation:
                 raise build_error(
                     StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR,
-                    error_msg="consultation_skill_dir requires aggregator_on_demand or jev_routed mode",
+                    error_msg=(
+                        "consultation_skill_dir requires aggregator_on_demand or jev_routed mode, "
+                        "or verifier_routed with consultation_on_demand enabled"
+                    ),
                 )
             if not isinstance(self.consultation_skill_dir, str) or not self.consultation_skill_dir.strip():
                 raise build_error(
@@ -165,3 +175,10 @@ class MoAConfig:
                     error_msg="consultation_skill_dir must be a consult-reference-models directory with SKILL.md",
                 )
             object.__setattr__(self, "consultation_skill_dir", str(directory))
+
+    @property
+    def allows_tool_consultation(self) -> bool:
+        """Whether to expose the native consultation tool and its Skill."""
+        return self.mode in ("aggregator_on_demand", "jev_routed") or (
+            self.mode == "verifier_routed" and self.verifier.consultation_on_demand
+        )
