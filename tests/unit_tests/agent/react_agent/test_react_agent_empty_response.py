@@ -27,6 +27,7 @@ from openjiuwen.core.single_agent.agents.react_agent import (
     SOFT_STOP_MAX_CONTINUES,
     SOFT_STOP_NEEDS_CONTINUE_KEY,
     SOFT_STOP_RECOVERY_FAILED_MSG,
+    log_llm_response,
 )
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 
@@ -679,6 +680,87 @@ class TestEmptyNoToolTurn(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["result_type"], "answer")
         self.assertEqual(result["output"], "ok after both budgets")
         self.assertEqual(calls["n"], 3)
+
+    async def test_empty_response_sets_code_and_forwards_in_stream(self):
+        """普通空响应（如 finish_reason=stop）在 invoke 与 stream 结果中均带 code=model_empty_response。"""
+        agent, _, _ = self._make_agent_with_mocks(max_iterations=3)
+
+        result, _, _ = await self._invoke(
+            agent,
+            [_reasoning_only_empty(), _reasoning_only_empty()],
+        )
+
+        self.assertEqual(result["result_type"], "error")
+        self.assertEqual(result["code"], "model_empty_response")
+
+        stream_session = _mock_session()
+        await agent._write_invoke_result_to_stream(result, stream_session)  # pylint: disable=protected-access
+        written = [
+            c[0][0]
+            for c in stream_session.write_stream.call_args_list
+            if getattr(c[0][0], "type", None) == "answer"
+        ]
+        self.assertTrue(written)
+        self.assertEqual(written[-1].payload.get("code"), "model_empty_response")
+
+    async def test_empty_response_moderation_finish_reason_omits_model_empty_code(self):
+        """sensitive / content_filter 审核拦截不写入 model_empty_response，避免覆盖审核码。"""
+        for reason in ("sensitive", "content_filter"):
+            agent, _, _ = self._make_agent_with_mocks(max_iterations=3)
+            blocked = AssistantMessage(
+                content="",
+                finish_reason=reason,
+                reasoning_content="",
+                usage_metadata=_usage(),
+            )
+            result, _, _ = await self._invoke(agent, [blocked, blocked])
+
+            self.assertEqual(result["result_type"], "error")
+            self.assertEqual(result["finish_reason"], reason)
+            self.assertNotIn("code", result)
+
+            stream_session = _mock_session()
+            await agent._write_invoke_result_to_stream(result, stream_session)  # pylint: disable=protected-access
+            written = [
+                c[0][0]
+                for c in stream_session.write_stream.call_args_list
+                if getattr(c[0][0], "type", None) == "answer"
+            ]
+            self.assertTrue(written)
+            self.assertNotIn("code", written[-1].payload)
+            self.assertEqual(written[-1].payload.get("finish_reason"), reason)
+
+    async def test_empty_response_logs_include_finish_reason(self):
+        """log_llm_response（敏感/非敏感）与同轮重试日志均记录 finish_reason。"""
+        msg = _reasoning_only_empty()
+        fake_log = MagicMock()
+        with patch(
+            "openjiuwen.core.single_agent.agents.react_agent.UserConfig.is_sensitive",
+            return_value=True,
+        ):
+            log_llm_response(fake_log, msg)
+        with patch(
+            "openjiuwen.core.single_agent.agents.react_agent.UserConfig.is_sensitive",
+            return_value=False,
+        ):
+            log_llm_response(fake_log, msg)
+
+        logged_lines = [call.args[0] for call in fake_log.info.call_args_list]
+        self.assertEqual(len(logged_lines), 2)
+        for line in logged_lines:
+            self.assertIn("finish_reason=stop", line)
+
+        agent, _, _ = self._make_agent_with_mocks(max_iterations=3)
+        with patch("openjiuwen.core.single_agent.agents.react_agent.logger") as mock_logger:
+            await self._invoke(agent, [_reasoning_only_empty(), _text_answer("ok")])
+
+        retry_infos = [
+            call.args[0] % call.args[1:]
+            for call in mock_logger.info.call_args_list
+            if call.args and "same-round retry=" in str(call.args[0])
+        ]
+        self.assertTrue(retry_infos)
+        self.assertTrue(any("finish_reason=stop" in line for line in retry_infos))
 
 
 if __name__ == "__main__":

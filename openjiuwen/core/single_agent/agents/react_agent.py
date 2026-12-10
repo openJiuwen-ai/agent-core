@@ -192,17 +192,20 @@ def log_llm_response(log: Any, ai_message: Any) -> None:
             f", tokens={{input={getattr(usage, 'input_tokens', '?')}, "
             f"output={getattr(usage, 'output_tokens', '?')}}}"
         )
+    finish_reason = getattr(ai_message, "finish_reason", None)
     if UserConfig.is_sensitive():
         tc_count = len(ai_message.tool_calls) if ai_message.tool_calls else 0
         log.info(
             f"[LLM] <<< response: "
             f"content_len={len(ai_message.content or '')}, "
-            f"tool_call_count={tc_count}{usage_str}"
+            f"tool_call_count={tc_count}, "
+            f"finish_reason={finish_reason}{usage_str}"
         )
     else:
         log.info(
             f"[LLM] <<< response: "
-            f"content={ai_message.content or ''}{usage_str}"
+            f"content={ai_message.content or ''}, "
+            f"finish_reason={finish_reason}{usage_str}"
         )
         if ai_message.tool_calls:
             for tc in ai_message.tool_calls:
@@ -3627,32 +3630,37 @@ class ReActAgent(BaseAgent):
                                         logger.info(
                                             "[ReActAgent] empty no-tool turn; "
                                             "same-round retry=%s/%s session_id=%s "
-                                            "iteration=%s reasoning_present=%s",
+                                            "iteration=%s finish_reason=%s reasoning_present=%s",
                                             _empty_response_retry_count,
                                             EMPTY_RESPONSE_MAX_RETRIES,
                                             session.get_session_id(),
                                             iteration + 1,
+                                            getattr(ai_message, "finish_reason", "null"),
                                             bool(reasoning),
                                         )
                                         continue
+                                    finish_reason = getattr(ai_message, "finish_reason", "null")
                                     logger.warning(
                                         "[ReActAgent] empty no-tool turn; retries exhausted "
                                         "session_id=%s iteration=%s finish_reason=%s "
                                         "reasoning_present=%s",
                                         session.get_session_id(),
                                         iteration + 1,
-                                        getattr(ai_message, "finish_reason", "null"),
+                                        finish_reason,
                                         bool(reasoning),
                                     )
                                     await self.context_engine.save_contexts(session)
                                     result = {
                                         "output": EMPTY_RESPONSE_MSG,
                                         "result_type": "error",
-                                        "finish_reason": getattr(
-                                            ai_message, "finish_reason", "null"
-                                        ),
+                                        "finish_reason": finish_reason,
                                         "reasoning_present": bool(reasoning),
                                     }
+                                    if (
+                                        str(finish_reason or "").strip().lower()
+                                        not in {"sensitive", "content_filter"}
+                                    ):
+                                        result["code"] = "model_empty_response"
                                 else:
                                     await self.context_engine.save_contexts(session)
                                     result = {
@@ -3841,6 +3849,8 @@ class ReActAgent(BaseAgent):
                 "result_type": result_type,
                 "finish_reason": result.get("finish_reason"),
             }
+            if result.get("code"):
+                payload["code"] = result["code"]
             if result.get("soft_stop_recovery_exhausted"):
                 payload["soft_stop_recovery_exhausted"] = True
             if result.get("error_origin_class"):
