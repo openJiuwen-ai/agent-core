@@ -41,6 +41,10 @@ if TYPE_CHECKING:
 
 def _build_mcp_register_config(data: McpRegisterInput) -> McpServerConfig:
     client_type = MCP_TRANSPORT_CLIENT_TYPES[data.transport]
+    # Agent-level allowlist: flows into McpServerConfig so AbilityManager.add()
+    # applies it; the shared registry strips it at storage (connection identity
+    # only), so it never leaks across agents.
+    allowed_tools = list(data.allowed_tools) if data.allowed_tools is not None else None
     if data.transport == "stdio":
         connection = data.connection
         params: dict[str, Any] = {
@@ -57,6 +61,7 @@ def _build_mcp_register_config(data: McpRegisterInput) -> McpServerConfig:
             client_type=client_type,
             params=params,
             include_image_content=data.include_image_content,
+            allowed_tools=allowed_tools,
         )
 
     connection = data.connection
@@ -66,6 +71,7 @@ def _build_mcp_register_config(data: McpRegisterInput) -> McpServerConfig:
         client_type=client_type,
         auth_headers=dict(connection.headers),
         include_image_content=data.include_image_content,
+        allowed_tools=allowed_tools,
     )
 
 
@@ -322,6 +328,11 @@ class McpService:
 
         A changed declaration reuses the same ``server_id``, so an older
         config with that id is replaced instead of keeping the first mount.
+        The replacement keeps the mounted agent's tool allowlist in force:
+        ``manager.remove`` drops the policy entry, and the incoming registry
+        config carries no allowlist (stripped at storage), so it is re-applied
+        on the replacement — otherwise a connection-identity change would
+        silently re-expose every tool (fail-open).
         """
 
         manager = self._ability_manager
@@ -329,11 +340,19 @@ class McpService:
             return False
         try:
             existing = self._published_config(config.server_id)
-            if existing is not None and not _same_config(existing, config):
-                manager.remove(config.server_name)
-                existing = None
+            preserved_allowlist = None
+            if existing is not None:
+                preserved_allowlist = _mounted_allowlist(manager, existing)
+                if not _same_config(existing, config):
+                    manager.remove(config.server_name)
+                    existing = None
             if existing is None:
-                manager.add(config)
+                mounted = config
+                if preserved_allowlist is not None:
+                    mounted = config.model_copy(
+                        update={"allowed_tools": sorted(preserved_allowlist)}
+                    )
+                manager.add(mounted)
             return self._published_config(config.server_id) is not None
         except Exception as error:
             # The connection is live; a publish failure only affects model visibility.
@@ -372,9 +391,33 @@ def _not_found_message(request: McpConnectInput) -> str:
 
 
 def _same_config(left: McpServerConfig, right: McpServerConfig) -> bool:
-    """Return whether two mounts carry the same declaration."""
+    """Return whether two mounts carry the same declaration.
 
-    return left.model_dump() == right.model_dump()
+    ``allowed_tools`` is excluded: it is a per-agent policy, not part of the
+    server's declaration identity, so an allowlist-only difference must not
+    trigger the remove/re-add replacement — each agent's
+    ``AbilityManager.add`` applies its own, and ``_publish`` preserves the
+    mounted policy across genuine replacements.
+    """
+
+    return left.model_dump(exclude={"allowed_tools"}) == right.model_dump(exclude={"allowed_tools"})
+
+
+def _mounted_allowlist(manager: Any, existing: McpServerConfig) -> Any:
+    """Return the allowlist currently in force for the mounted server.
+
+    Prefers the ability manager's policy table (covers both config-declared
+    allowlists and explicit ``set_mcp_tool_allowlist`` calls); falls back to
+    the mounted config's own field for managers that store but do not apply
+    it. ``None`` means unrestricted — nothing to preserve.
+    """
+
+    table = getattr(manager, "_mcp_tool_allowlists", None)
+    if isinstance(table, dict):
+        allowlist = table.get(existing.server_id)
+        if allowlist is not None:
+            return allowlist
+    return existing.allowed_tools
 
 
 def _select_tool(tools: Any, tool_name: str) -> Any | None:

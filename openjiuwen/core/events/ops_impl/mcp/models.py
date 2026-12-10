@@ -97,6 +97,7 @@ class McpRegisterSpec:
     transport: McpTransport
     connection: McpStdioSpec | McpHttpSpec
     include_image_content: bool = False
+    allowed_tools: tuple[str, ...] | None = None
     timeout_ms: int | None = None
 
 
@@ -108,6 +109,7 @@ class McpRegisterInput:
     transport: McpTransport
     connection: McpStdioSpec | McpHttpSpec
     include_image_content: bool = False
+    allowed_tools: tuple[str, ...] | None = None
     timeout_ms: int | None = None
 
 
@@ -253,6 +255,32 @@ def _prepare_http_spec(connection: object) -> McpHttpSpec:
     )
 
 
+def _normalize_allowed_tools(value: object) -> tuple[str, ...] | None:
+    """Normalize an ``allowed_tools`` declaration.
+
+    ``None`` keeps the unrestricted behavior. Any other value must be a
+    list, tuple, set, or frozenset of strings; names are stripped, blanks
+    dropped, and duplicates removed while preserving order. An all-blank
+    list normalizes to ``()`` — no tools exposed, matching the
+    ``McpServerConfig`` semantics.
+    """
+
+    if value is None:
+        return None
+    if isinstance(value, str) or not isinstance(value, (list, tuple, set, frozenset)):
+        raise TypeError(
+            "allowed_tools must be a list, tuple, set, or frozenset of tool names, or None"
+        )
+    names: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise TypeError("allowed_tools entries must be strings")
+        name = item.strip()
+        if name:
+            names.append(name)
+    return tuple(dict.fromkeys(names))
+
+
 def prepare_mcp_register_input(data: McpRegisterInput) -> McpRegisterInput:
     if not isinstance(data, McpRegisterInput):
         raise TypeError("mcp.register requires McpRegisterInput")
@@ -270,7 +298,12 @@ def prepare_mcp_register_input(data: McpRegisterInput) -> McpRegisterInput:
         if data.transport == "stdio"
         else _prepare_http_spec(data.connection)
     )
-    return replace(data, name=data.name.strip(), connection=connection)
+    return replace(
+        data,
+        name=data.name.strip(),
+        connection=connection,
+        allowed_tools=_normalize_allowed_tools(data.allowed_tools),
+    )
 
 
 def build_mcp_register_input(spec: McpRegisterSpec) -> McpRegisterInput:
@@ -282,6 +315,7 @@ def build_mcp_register_input(spec: McpRegisterSpec) -> McpRegisterInput:
             transport=spec.transport,
             connection=spec.connection,
             include_image_content=spec.include_image_content,
+            allowed_tools=spec.allowed_tools,
             timeout_ms=spec.timeout_ms,
         )
     )

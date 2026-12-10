@@ -1120,6 +1120,13 @@ class AbilityManager:
                         added=False,
                         reason="duplicate_mcp_server",
                     )
+                # Apply the config-level allowlist (McpServerConfig.allowed_tools)
+                # BEFORE mounting so a rejected server_id raises with no half-
+                # registered state: a failure here must not leave the server in
+                # _mcp_servers, otherwise a retry hits duplicate_mcp_server and
+                # skips the allowlist for good.
+                if _ability.allowed_tools is not None:
+                    self.set_mcp_tool_allowlist(_ability, _ability.allowed_tools)
                 self._mcp_servers[_ability.server_name] = _ability
                 self._mark_registry_changed()
                 return AddAbilityResult(
