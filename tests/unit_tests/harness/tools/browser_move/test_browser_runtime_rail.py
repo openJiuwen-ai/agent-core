@@ -706,7 +706,7 @@ def test_shared_deadline_bounds_each_invocation_without_forcing_a_resume() -> No
     session = _FakeSession()
 
     for task, expected_budget in (
-        ("Extract the title", 240.0),
+        ("Extract the title", 300.0),
         ("Compare two products", 600.0),
     ):
         state = BrowserRuntimeRail._build_phase_state(task)
