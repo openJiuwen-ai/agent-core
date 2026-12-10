@@ -14,6 +14,9 @@ and query parameters are applied before signing; stale IAM headers are replaced.
 Every target, including each redirect hop, must use HTTPS and match a trusted domain
 or its subdomain. Redirected requests are checked and signed again before sending.
 IP literals, localhost, and URLs with user information are rejected, and the transport's origin checks remain.
+The MCP SDK 1.30.0 transport follows redirects only within the same origin (scheme, host,
+and port) and without changing the request method. A trusted-domain entry does not permit
+cross-origin redirects. Configure the final endpoint URL directly when a redirect would cross origins.
 Unsupported descriptors, invalid credentials, and non-SSE transports fail explicitly.
 Missing IAM providers never result in anonymous requests. Static Header/Query authentication
 remains unchanged when `auth` is absent. There is no automatic credential refresh or new POST retry.

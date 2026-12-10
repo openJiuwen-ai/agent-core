@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 
 import httpx
 import pytest
+from mcp.shared._httpx_utils import request_within_origin
 
 from openjiuwen.core.foundation.tool import McpServerConfig
 from openjiuwen.core.common.exception.errors import BaseError
@@ -71,11 +72,12 @@ async def test_actual_http_requests_match_relay_vectors(algorithm, fixed_date):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("algorithm", ["SDK-HMAC-SHA256", "V11-HMAC-SHA256"])
-@pytest.mark.parametrize("status, method, location", [
-    (303, "GET", "/sse?b=2&a=one%20two"),
-    (307, "POST", "/messages?sessionId=fixture-session"),
+@pytest.mark.parametrize("method, status, location", [
+    ("GET", 307, "/sse?b=2&a=one%20two"),
+    ("POST", 307, "/messages?sessionId=fixture-session"),
+    ("POST", 303, "/sse?b=2&a=one%20two"),
 ])
-async def test_redirect_signatures_match_relay_vectors(algorithm, status, method, location, fixed_date, monkeypatch):
+async def test_sdk_redirect_policy_and_signatures(algorithm, method, status, location, fixed_date, monkeypatch):
     descriptor = {**iam_descriptor(), "algorithm": algorithm, "region_id": "cn-north-4"}
     provider = HuaweiCloudIamProvider(HuaweiCloudIamAuthConfig(**descriptor), {}, {})
     sent = []
@@ -92,11 +94,20 @@ async def test_redirect_signatures_match_relay_vectors(algorithm, status, method
         return original(**kwargs, transport=httpx.MockTransport(capture))
 
     monkeypatch.setattr(httpx, "AsyncClient", factory)
+    request_options = {"json": {"method": "tools/call"}} if method == "POST" else {}
     async with SseClient._create_iam_http_client(auth=provider) as client:
-        response = await client.post("https://mcp.cn-north-4.myhuaweicloud.com/entry", json={})
+        response = await request_within_origin(
+            client, method, "https://mcp.cn-north-4.myhuaweicloud.com/entry", **request_options)
+    if status == 303:
+        assert response.status_code == 303
+        assert len(sent) == 1
+        with pytest.raises(httpx.HTTPStatusError):
+            response.raise_for_status()
+        return
     assert response.status_code == 200
     assert len(sent) == 2
     assert sent[1].method == method
+    assert sent[1].content == sent[0].content
     assert sent[1].headers["Authorization"].endswith(SIGNATURES[algorithm, method])
     assert sent[1].headers["X-Security-Token"] == "fixture-token"
 

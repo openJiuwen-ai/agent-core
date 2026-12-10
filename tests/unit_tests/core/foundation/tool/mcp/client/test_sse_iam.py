@@ -110,8 +110,9 @@ async def test_native_sse_uses_iam_for_discovery_call_redirect_and_reconnect(htt
 @pytest.mark.asyncio
 @pytest.mark.parametrize("target", [
     "http://mcp.myhuaweicloud.com/sse", "https://evil.test/sse",
+    "https://other.myhuaweicloud.com/sse?b=2&a=one%20two",
 ])
-async def test_unsafe_get_redirect_is_blocked_before_sending(http_transport, caplog, target):
+async def test_cross_origin_get_redirect_is_blocked_before_sending(http_transport, target):
     http_transport["redirect_target"] = target
     client = SseClient(iam_config())
     try:
@@ -120,14 +121,16 @@ async def test_unsafe_get_redirect_is_blocked_before_sending(http_transport, cap
         await client.disconnect(timeout=2)
     assert len(http_transport["requests"]) == 1
     assert http_transport["requests"][0].url.path == "/redirect"
-    assert ("HTTPS" if target.startswith("http:") else "trusted domains") in caplog.text
+    assert isinstance(client._last_connect_error, ExceptionGroup)
+    assert client._last_connect_error.subgroup(httpx.HTTPStatusError) is not None
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("target", [
     "http://mcp.myhuaweicloud.com/messages", "https://evil.test/messages",
+    "https://other.myhuaweicloud.com/messages",
 ])
-async def test_unsafe_post_redirect_is_blocked_before_sending(http_transport, caplog, target):
+async def test_cross_origin_post_redirect_is_blocked_before_sending(http_transport, caplog, target):
     http_transport["post_redirect"] = target
     client = SseClient(iam_config())
     try:
@@ -138,23 +141,11 @@ async def test_unsafe_post_redirect_is_blocked_before_sending(http_transport, ca
     assert len(posts) == 1
     assert all(r.url.scheme == "https" and r.url.host == "mcp.myhuaweicloud.com"
                for r in http_transport["requests"])
-    assert ("HTTPS" if target.startswith("http:") else "trusted domains") in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_trusted_cross_host_redirect_is_signed(http_transport):
-    http_transport["redirect_target"] = "https://other.myhuaweicloud.com/sse?b=2&a=one%20two"
-    client = SseClient(iam_config())
-    try:
-        assert await client.connect(timeout=2)
-        assert (await client.list_tools())[0].name == "echo"
-    finally:
-        await client.disconnect(timeout=2)
-    redirected = http_transport["requests"][1]
-    assert redirected.url.host == "other.myhuaweicloud.com"
-    assert redirected.headers["Authorization"].endswith(
-        "07d2a75a5168ddec2bb7593845de5c6de0abfcad66d569f0460b947791b3cda4")
-    assert redirected.headers["X-Security-Token"] == "fixture-token"
+    errors = [record.exc_info[1] for record in caplog.records
+              if record.exc_info and isinstance(record.exc_info[1], httpx.HTTPStatusError)]
+    assert len(errors) == 1
+    assert errors[0].response.status_code == 307
+    assert errors[0].response.headers["location"] == target
 
 
 @pytest.mark.asyncio
