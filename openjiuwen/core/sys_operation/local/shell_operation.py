@@ -17,6 +17,7 @@ import pathlib
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import LogEventType, sys_operation_logger
 from openjiuwen.core.sys_operation.local.utils import OperationUtils, StreamEvent, StreamEventType
+from openjiuwen.core.sys_operation.local.output_encoding import decode_command_output
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.sys_operation.result.base_result import build_operation_error_result
 from openjiuwen.core.sys_operation.shell import BaseShellOperation, ShellType
@@ -72,14 +73,28 @@ def _untrack_shell_process(session_id: str | None, proc: asyncio.subprocess.Proc
 _MAX_CAPTURE_BYTES = 1_000_000
 
 
-def _read_capture(path: Optional[str], encoding: str = "utf-8") -> str:
+def _read_capture(
+        path: Optional[str],
+        encoding: Optional[str] = None,
+        max_bytes: Optional[int] = None,
+) -> str:
+    """Read a captured output file and decode it.
+
+    Without an explicit encoding the bytes go through the UTF-8-first
+    heuristic from output_encoding.decode_command_output — the same decoder
+    the PIPE path uses — so UTF-8 output is not mangled on hosts whose
+    locale is GBK/cp936.  max_bytes=None reads the whole capture (old-path
+    equivalence); a cap is only used for the partial preview of detached
+    commands.
+    """
     if not path:
         return ""
     try:
         with open(path, "rb") as handle:
-            return handle.read(_MAX_CAPTURE_BYTES).decode(encoding, errors="replace")
-    except (OSError, LookupError):
+            data = handle.read(max_bytes)
+    except OSError:
         return ""
+    return decode_command_output(data, encoding)
 
 
 def _cleanup_capture(
@@ -87,6 +102,10 @@ def _cleanup_capture(
         stderr_path: Optional[str],
         temp_dir: Optional[pathlib.Path],
 ) -> None:
+    if temp_dir is None:
+        # The capture paths were provided by the caller: they are not ours
+        # to delete (e.g. a host runtime may still need to read them).
+        return
     for path in (stdout_path, stderr_path):
         if not path:
             continue
@@ -94,11 +113,10 @@ def _cleanup_capture(
             os.remove(path)
         except OSError:
             pass
-    if temp_dir is not None:
-        try:
-            os.rmdir(temp_dir)
-        except OSError:
-            pass
+    try:
+        os.rmdir(temp_dir)
+    except OSError:
+        pass
 
 
 def _looks_like_powershell(command: str) -> bool:
@@ -673,7 +691,7 @@ class ShellOperation(BaseShellOperation):
                 stdout_path_local = stdout_path_local or str(temp_dir / f"{task_id}.stdout.log")
                 stderr_path_local = stderr_path_local or str(temp_dir / f"{task_id}.stderr.log")
 
-            capture_encoding = (options or {}).get("encoding") or self._detect_shell_encoding()
+            capture_encoding = (options or {}).get("encoding") or None
             exec_env = OperationUtils.prepare_environment(environment)
             is_tui, tui_warning = self._detect_and_mitigate_tui(command, exec_env)
             if is_tui and tui_warning:
@@ -699,9 +717,38 @@ class ShellOperation(BaseShellOperation):
             )
             track_sid = _track_shell_process(proc)
 
+            # Detect self-backgrounding commands (`python server.py &`): the
+            # shell exits while descendants keep running, which must be
+            # reported as detached instead of completed — or the daemon would
+            # be orphaned and its output files deleted.  Descendants are
+            # polled until the shell exits and accumulated as a union — MSYS2
+            # chains (bash shim → exec → real binary) and late-spawned
+            # daemons only appear after the first snapshot, so a single
+            # early snapshot misses them.  The loop ends as soon as the
+            # shell exits, so fast commands pay no latency.
+            loop = asyncio.get_event_loop()
+            wait_task = asyncio.ensure_future(
+                asyncio.wait_for(proc.wait(), timeout=timeout)
+            )
+            child_pids: set[int] = set()
+            try:
+                import psutil
+
+                shell_proc = psutil.Process(proc.pid)
+                poll_deadline = loop.time() + 2.0
+                while loop.time() < poll_deadline and proc.returncode is None:
+                    try:
+                        for child in shell_proc.children(recursive=True):
+                            child_pids.add(child.pid)
+                    except psutil.Error:
+                        break
+                    await asyncio.sleep(0.1)
+            except Exception:
+                pass
+
             completed = False
             try:
-                await asyncio.wait_for(proc.wait(), timeout=timeout)
+                await wait_task
                 completed = True
             except asyncio.TimeoutError:
                 completed = proc.returncode is not None
@@ -713,7 +760,19 @@ class ShellOperation(BaseShellOperation):
                     data=ExecuteCmdData(command=command, cwd=str(actual_cwd)),
                 )
 
-            if completed:
+            lingering_pid: Optional[int] = None
+            if completed and child_pids:
+                try:
+                    import psutil
+
+                    lingering_pid = next(
+                        (pid for pid in child_pids if psutil.pid_exists(pid)),
+                        None,
+                    )
+                except Exception:
+                    lingering_pid = None
+
+            if completed and lingering_pid is None:
                 stdout = _read_capture(stdout_path_local, capture_encoding)
                 stderr = _read_capture(stderr_path_local, capture_encoding)
                 exit_code = proc.returncode
@@ -739,11 +798,21 @@ class ShellOperation(BaseShellOperation):
                 ))
                 return success_result
 
-            partial_stdout = _read_capture(stdout_path_local, capture_encoding)
-            partial_stderr = _read_capture(stderr_path_local, capture_encoding)
+            partial_stdout = _read_capture(
+                stdout_path_local, capture_encoding, max_bytes=_MAX_CAPTURE_BYTES
+            )
+            partial_stderr = _read_capture(
+                stderr_path_local, capture_encoding, max_bytes=_MAX_CAPTURE_BYTES
+            )
+            result_pid = lingering_pid if lingering_pid is not None else proc.pid
+            message = (
+                f"Command timed out after {timeout} seconds and continues in background"
+                if lingering_pid is None
+                else "Command shell exited; its background descendants keep running detached"
+            )
             detached_result = ExecuteCmdResult(
                 code=StatusCode.SUCCESS.code,
-                message=f"Command timed out after {timeout} seconds and continues in background",
+                message=message,
                 data=ExecuteCmdData(
                     command=command,
                     cwd=str(actual_cwd),
@@ -751,7 +820,7 @@ class ShellOperation(BaseShellOperation):
                     stdout=partial_stdout,
                     stderr=partial_stderr,
                     task_id=task_id,
-                    pid=proc.pid,
+                    pid=result_pid,
                     stdout_path=stdout_path_local,
                     stderr_path=stderr_path_local,
                     detached=True,

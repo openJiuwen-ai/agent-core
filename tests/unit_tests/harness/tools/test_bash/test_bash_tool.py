@@ -4,7 +4,6 @@
 
 import os
 import shutil
-import signal
 import subprocess
 import tempfile
 import unittest
@@ -295,22 +294,54 @@ async def test_timeout_detaches_and_returns_partial_output(sys_op) -> None:
     assert res.data["task_id"]
     assert res.data["pid"] > 0
 
-    # Best-effort teardown without psutil (not in the CI UT environment):
-    # the detached process runs with start_new_session, so killing the
-    # process group takes the whole tree down on POSIX.
+    # Best-effort teardown of the detached process tree. psutil is a declared
+    # dependency now, so the group-identity and taskkill fallback tricks from
+    # earlier revisions are unnecessary: children(recursive=True) + kill
+    # works on both POSIX and Windows and never touches pytest's own group.
     try:
-        os.killpg(os.getpgid(res.data["pid"]), signal.SIGKILL)
-    except AttributeError:
-        # Windows: no killpg — taskkill the tree, or leave the short-lived
-        # sleep to finish on its own if that also fails.
-        subprocess.run(
-            ["taskkill", "/T", "/F", "/PID", str(res.data["pid"])],
-            capture_output=True,
-        )
-    except OSError:
+        import psutil
+
+        proc_obj = psutil.Process(res.data["pid"])
+        for child in reversed(proc_obj.children(recursive=True)):
+            child.kill()
+        proc_obj.kill()
+    except psutil.Error:
+        pass
+
+
+@pytest.mark.asyncio
+async def test_self_backgrounding_command_is_reported_as_detached(sys_op) -> None:
+    """`daemon &` exits the shell while the daemon keeps running: the
+    fallback must report detached (pid + output files kept) instead of a
+    completed success that orphans the daemon and deletes its output."""
+    tool = BashTool(sys_op)
+    res = await tool.invoke(
+        {
+            "command": 'python -c "import time; time.sleep(30)" & sleep 1; echo spawned',
+            "timeout": 10,
+            "shell_type": "bash",
+        }
+    )
+    try:
+        assert res.success is True
+        data = res.data
+        # the fallback reports the shell-exited-but-descendants-alive case
+        # with the same detached contract as a timeout: pid points at a live
+        # descendant, output files are kept for later reading
+        assert data.get("status") == "running"
+        assert data.get("timed_out") is True
+        assert data.get("pid") > 0
+        assert data.get("stdout_path")
+        assert "spawned" in (data.get("partial_stdout") or "")
+    finally:
         try:
-            os.kill(res.data["pid"], signal.SIGKILL)
-        except OSError:
+            import psutil
+
+            proc_obj = psutil.Process(res.data["pid"])
+            for child in reversed(proc_obj.children(recursive=True)):
+                child.kill()
+            proc_obj.kill()
+        except psutil.Error:
             pass
 
 
