@@ -11,8 +11,9 @@ The optional `v3_credential` is retained without automatic credential fallback.
 The native SSE client signs each GET and POST for its actual method and final URL,
 using `UNSIGNED-PAYLOAD`. The gateway must support this payload mode. User headers
 and query parameters are applied before signing; stale IAM headers are replaced.
-Every target must match a trusted domain or its subdomain. IP literals, localhost,
-and URLs with user information are rejected, and the transport's origin checks remain.
+Every target, including each redirect hop, must use HTTPS and match a trusted domain
+or its subdomain. Redirected requests are checked and signed again before sending.
+IP literals, localhost, and URLs with user information are rejected, and the transport's origin checks remain.
 Unsupported descriptors, invalid credentials, and non-SSE transports fail explicitly.
 Missing IAM providers never result in anonymous requests. Static Header/Query authentication
 remains unchanged when `auth` is absent. There is no automatic credential refresh or new POST retry.

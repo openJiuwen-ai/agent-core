@@ -153,7 +153,11 @@ class SseClient(McpClient):
             if self._iam_auth is not None and not isinstance(self._auth_provider, HuaweiCloudIamProvider):
                 raise build_error(StatusCode.TOOL_MCP_AUTH_CALL_FAILED, reason="IAM provider was not created")
             actual_timeout = self._resolve_timeout(timeout)
-            self._client = sse_client(self._server_path, timeout=actual_timeout, auth=self._auth_provider)
+            client_options = {}
+            if self._iam_auth is not None:
+                client_options["httpx_client_factory"] = self._create_iam_http_client
+            self._client = sse_client(self._server_path, timeout=actual_timeout,
+                                      auth=self._auth_provider, **client_options)
             self._read, self._write = await self._exit_stack.enter_async_context(self._client)
             self._session = await self._exit_stack.enter_async_context(ClientSession(
                 self._read, self._write, sampling_callback=None
@@ -177,6 +181,15 @@ class SseClient(McpClient):
             except Exception as cleanup_exc:
                 logger.debug("[SseClient] SSE connect cleanup failed: %r (ignored)", cleanup_exc)
             return False
+
+    @staticmethod
+    def _create_iam_http_client(headers=None, timeout=None, auth=None):
+        from mcp.shared._httpx_utils import create_mcp_http_client
+
+        client = create_mcp_http_client(headers=headers, timeout=timeout)
+        # Request hooks run before every redirect hop, unlike auth flows.
+        client.event_hooks["request"].append(auth.prepare_request)
+        return client
 
     async def _do_disconnect(self, *, timeout: float) -> bool:
         logger.debug("[SseClient] Disconnecting from %s", self._server_path)

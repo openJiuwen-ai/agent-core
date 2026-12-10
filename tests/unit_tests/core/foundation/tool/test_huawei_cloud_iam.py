@@ -9,6 +9,7 @@ from openjiuwen.core.foundation.tool import McpServerConfig
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.foundation.tool.auth import huawei_cloud_iam as iam
 from openjiuwen.core.foundation.tool.auth.huawei_cloud_iam import HuaweiCloudIamAuthConfig, HuaweiCloudIamProvider
+from openjiuwen.core.foundation.tool.mcp.client.sse_client import SseClient
 
 
 def iam_descriptor():
@@ -68,6 +69,38 @@ async def test_actual_http_requests_match_relay_vectors(algorithm, fixed_date):
         assert "fixture-sk" not in str(request.headers)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("algorithm", ["SDK-HMAC-SHA256", "V11-HMAC-SHA256"])
+@pytest.mark.parametrize("status, method, location", [
+    (303, "GET", "/sse?b=2&a=one%20two"),
+    (307, "POST", "/messages?sessionId=fixture-session"),
+])
+async def test_redirect_signatures_match_relay_vectors(algorithm, status, method, location, fixed_date, monkeypatch):
+    descriptor = {**iam_descriptor(), "algorithm": algorithm, "region_id": "cn-north-4"}
+    provider = HuaweiCloudIamProvider(HuaweiCloudIamAuthConfig(**descriptor), {}, {})
+    sent = []
+
+    def capture(request):
+        sent.append(request)
+        if len(sent) == 1:
+            return httpx.Response(status, headers={"location": location})
+        return httpx.Response(200)
+
+    original = httpx.AsyncClient
+
+    def factory(**kwargs):
+        return original(**kwargs, transport=httpx.MockTransport(capture))
+
+    monkeypatch.setattr(httpx, "AsyncClient", factory)
+    async with SseClient._create_iam_http_client(auth=provider) as client:
+        response = await client.post("https://mcp.cn-north-4.myhuaweicloud.com/entry", json={})
+    assert response.status_code == 200
+    assert len(sent) == 2
+    assert sent[1].method == method
+    assert sent[1].headers["Authorization"].endswith(SIGNATURES[algorithm, method])
+    assert sent[1].headers["X-Security-Token"] == "fixture-token"
+
+
 @pytest.mark.parametrize("changes", [
     {"kind": "unknown"}, {"algorithm": []}, {"algorithm": "unknown"},
     {"secret_key": ""}, {"security_token": "bad\r\nfixture-token"},
@@ -93,7 +126,7 @@ def test_other_transports_reject_descriptor(client_type):
 @pytest.mark.parametrize("target", [
     "https://myhuaweicloud.com.evil.test/messages", "https://evilmyhuaweicloud.com/messages",
     "https://evil.test/messages", "https://user:password@mcp.myhuaweicloud.com/messages",
-    "http://127.0.0.1/messages", "https://localhost/messages",
+    "https://127.0.0.1/messages", "https://localhost/messages",
 ])
 async def test_untrusted_target_never_reaches_transport(target):
     descriptor = {**iam_descriptor(), "allowed_domains": ["myhuaweicloud.com", "127.0.0.1", "localhost"]}
@@ -105,6 +138,27 @@ async def test_untrusted_target_never_reaches_transport(target):
     async with httpx.AsyncClient(auth=provider, transport=httpx.MockTransport(capture)) as client:
         with pytest.raises(BaseError, match="trusted domains"):
             await client.post(target)
+    assert sent == []
+
+
+def test_http_iam_config_is_rejected():
+    with pytest.raises(BaseError, match="HTTPS"):
+        McpServerConfig(server_name="iam", server_path="http://mcp.myhuaweicloud.com/sse",
+                        auth=iam_descriptor())
+
+
+@pytest.mark.asyncio
+async def test_http_iam_request_never_reaches_transport():
+    provider = HuaweiCloudIamProvider(HuaweiCloudIamAuthConfig(**iam_descriptor()), {}, {})
+    sent = []
+
+    def capture(request):
+        sent.append(request)
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(auth=provider, transport=httpx.MockTransport(capture)) as client:
+        with pytest.raises(BaseError, match="HTTPS"):
+            await client.get("http://mcp.myhuaweicloud.com/sse")
     assert sent == []
 
 

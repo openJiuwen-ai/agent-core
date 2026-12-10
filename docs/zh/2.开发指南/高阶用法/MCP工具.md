@@ -44,9 +44,10 @@ config = McpServerConfig(
 
 算法支持 `SDK-HMAC-SHA256` 和 `V11-HMAC-SHA256`，后者必须有 `region_id`。
 `project_id` 可选；`v3_credential` 仅保留配置，不执行自动降级。
-采用 `UNSIGNED-PAYLOAD`，请求体不入摘要，目标网关必须接受该模式。可信域逐请求
-强制检查，域名精确或子域匹配，拒绝 IP、localhost、带用户信息的 URL；底层同源
-校验继续生效。未知算法、缺凭据、其他传输类型携带此描述符会明确失败；没有成功
+采用 `UNSIGNED-PAYLOAD`，请求体不入摘要，目标网关必须接受该模式。目标地址及每一跳
+重定向地址均必须使用 HTTPS，并在发送前检查可信域、重新签名。域名精确或子域匹配，
+拒绝 IP、localhost、带用户信息的 URL；底层同源校验继续生效。
+未知算法、缺凭据、其他传输类型携带此描述符会明确失败；没有成功
 创建 IAM Provider 时不发送匿名请求。没有 auth 时仍按原有静态 Header/Query 鉴权。
 
 对象 repr 隐藏凭据，但 `model_dump()` 为内部配置传递保留原值，不能直接写入日志

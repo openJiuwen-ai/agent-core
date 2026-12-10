@@ -74,13 +74,15 @@ class HuaweiCloudIamAuthConfig(BaseModel):
         return {**value, "allowed_domains": [d.lower() for d in domains]}
 
     def ensure_target(self, url: httpx.URL) -> None:
+        if url.scheme != "https":
+            raise build_error(StatusCode.TOOL_MCP_AUTH_CALL_FAILED, reason="IAM target must use HTTPS")
         host = url.host.lower().rstrip(".")
         try:
             ipaddress.ip_address(host)
             is_ip = True
         except ValueError:
             is_ip = False
-        if is_ip or host == "localhost" or url.userinfo or url.scheme not in {"http", "https"} or not any(
+        if is_ip or host == "localhost" or url.userinfo or not any(
             host == domain or host.endswith("." + domain) for domain in self.allowed_domains
         ):
             # URL 查询串可能含会话或凭据，异常仅记录原因。
@@ -97,6 +99,10 @@ class HuaweiCloudIamProvider(httpx.Auth):
         self._query = dict(query)
 
     async def async_auth_flow(self, request: httpx.Request) -> AsyncGenerator[httpx.Request, httpx.Response]:
+        await self.prepare_request(request)
+        yield request
+
+    async def prepare_request(self, request: httpx.Request) -> None:
         config = self._config
         config.ensure_target(request.url)
         request.headers.update(self._headers)
@@ -139,4 +145,3 @@ class HuaweiCloudIamProvider(httpx.Auth):
         request.headers["Authorization"] = (
             f"{algorithm} {identity}, SignedHeaders={signed_headers}, Signature={signature}"
         )
-        yield request
