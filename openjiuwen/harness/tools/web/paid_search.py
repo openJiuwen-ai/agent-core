@@ -91,13 +91,14 @@ class WebPaidSearchTool(Tool):
     @staticmethod
     def _extract_bocha_urls(data: dict[str, Any], max_results: int) -> list[str]:
         """Extract result URLs from Bocha payloads."""
+        payload = data.get("data") or {}
         candidates: list[Any] = []
         for container in (
-            data.get("data", {}).get("webPages", {}).get("value"),
-            data.get("webPages", {}).get("value"),
-            data.get("data", {}).get("webPages"),
+            (payload.get("webPages") or {}).get("value"),
+            (data.get("webPages") or {}).get("value"),
+            payload.get("webPages"),
             data.get("webPages"),
-            data.get("data", {}).get("results"),
+            payload.get("results"),
             data.get("results"),
         ):
             if isinstance(container, list):
@@ -116,18 +117,19 @@ class WebPaidSearchTool(Tool):
     @staticmethod
     def _extract_bocha_answer(data: dict[str, Any]) -> str:
         """Extract summary/answer text from Bocha payloads."""
+        payload = data.get("data") or {}
         candidates = [
             data.get("summary"),
             data.get("answer"),
-            data.get("data", {}).get("summary"),
-            data.get("data", {}).get("answer"),
-            data.get("data", {}).get("message"),
+            payload.get("summary"),
+            payload.get("answer"),
+            payload.get("message"),
         ]
         for value in candidates:
             if isinstance(value, str) and value.strip():
                 return value.strip()
 
-        web_pages = data.get("data", {}).get("webPages", {})
+        web_pages = payload.get("webPages") or {}
         if isinstance(web_pages, dict):
             value = web_pages.get("value")
             if isinstance(value, list):
