@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import os
 import stat
 import time
@@ -125,6 +127,14 @@ _FRONTMATTER_READ_LIMIT = 65536
 # Survives SkillUseRail rebuilds across sessions so cold-start ④ does not
 # re-read every SKILL.md. Body stays lazy via SkillTool.
 _PROCESS_SKILL_INDEX: Dict[str, Tuple[float, Skill]] = {}
+
+# Errors pathlib's exists()/is_dir() report as "no such path"; any other OSError propagates.
+_MISSING_PATH_ERRNOS = (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP)
+_MISSING_PATH_WINERRORS = (21, 123, 1921)
+
+
+def _is_missing_path_error(exc: OSError) -> bool:
+    return exc.errno in _MISSING_PATH_ERRNOS or getattr(exc, "winerror", None) in _MISSING_PATH_WINERRORS
 
 
 def _read_local_frontmatter_prefix(
@@ -458,9 +468,14 @@ class SkillUseRail(DeepAgentRail):
         """Refresh managed skills immediately after skills_dir changes."""
         signature = await self._prepare_skills()
         await self._fetch_evolution_texts()
-        self._skills_snapshot_signature = (
-            signature if signature is not None else self._build_skills_snapshot_signature()
-        )
+        await self._record_skills_snapshot_signature(signature)
+
+    async def _record_skills_snapshot_signature(
+        self, signature: Optional[Tuple[Tuple[str, float], ...]] = None
+    ) -> None:
+        if signature is None:
+            signature = await asyncio.to_thread(self._build_skills_snapshot_signature)
+        self._skills_snapshot_signature = signature
 
     def clear_skills(self) -> None:
         """Clear loaded skills and the public rail-managed cache."""
@@ -583,7 +598,10 @@ class SkillUseRail(DeepAgentRail):
         cache_hits = 0
         cache_misses = 0
 
-        for item, key, update_at in self._iter_skill_candidates(roots, scan_counts):
+        # Off the event loop: the scan stats every candidate on each refresh.
+        candidates = await asyncio.to_thread(lambda: list(self._iter_skill_candidates(roots, scan_counts)))
+
+        for item, key, update_at in candidates:
             # Rejected metadata stays in the snapshot, but not the skill cache.
             signature_entries.append((key, update_at))
             discovered_keys.add(key)
@@ -837,9 +855,7 @@ class SkillUseRail(DeepAgentRail):
         _ = ctx
         signature = await self._prepare_skills()
         await self._fetch_evolution_texts()
-        self._skills_snapshot_signature = (
-            signature if signature is not None else self._build_skills_snapshot_signature()
-        )
+        await self._record_skills_snapshot_signature(signature)
 
     async def before_invoke(self, ctx: AgentCallbackContext) -> None:
         """Prepare skills before invoke.
@@ -929,7 +945,8 @@ class SkillUseRail(DeepAgentRail):
 
     async def _refresh_skill_prompt_if_changed(self, ctx: AgentCallbackContext) -> None:
         """Refresh skills when visible skill directories or SKILL.md mtimes changed."""
-        current_signature = self._build_skills_snapshot_signature()
+        # Off the event loop: one stat per SKILL.md, ~20ms for ~400 skills.
+        current_signature = await asyncio.to_thread(self._build_skills_snapshot_signature)
         if current_signature == self._skills_snapshot_signature:
             return
 
@@ -951,6 +968,27 @@ class SkillUseRail(DeepAgentRail):
         # Windows requires reparse-point metadata; unsupported platforms fall back.
         return os.name == "posix"
 
+    @staticmethod
+    def _is_plain_skill_entry(entry: os.DirEntry) -> bool:
+        """Same check as ``_is_plain_skill_directory`` from listing metadata.
+
+        On Windows ``DirEntry.stat(follow_symlinks=False)`` and on POSIX the
+        ``d_type`` behind ``is_dir(follow_symlinks=False)`` come with the
+        directory listing, so this costs no extra system call in the common case.
+        """
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                return False
+            if os.name == "posix":
+                return True
+            info = entry.stat(follow_symlinks=False)
+        except OSError:
+            return False
+        attributes = getattr(info, "st_file_attributes", None)
+        if attributes is None:
+            return False
+        return not bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
     def _iter_skill_candidates(
         self,
         roots: List[Path],
@@ -965,26 +1003,40 @@ class SkillUseRail(DeepAgentRail):
                 logger.debug("[SkillUseRail] skills_dir is not a directory, skipping: %s", root)
                 continue
 
-            for item in sorted(root.iterdir(), key=lambda p: p.name):
+            # scandir carries entry type (and reparse info on Windows) from the
+            # listing; each candidate then costs one stat of its SKILL.md.
+            with os.scandir(root) as listing:
+                entries = sorted(listing, key=lambda e: e.name)
+            for entry in entries:
                 # Name filter first: a disallowed entry costs no filesystem call.
-                if not self._is_skill_name_allowed(item.name):
+                if not self._is_skill_name_allowed(entry.name):
                     if scan_counts is not None:
                         scan_counts["skipped"] += 1
                     continue
-                if not item.is_dir():
+                try:
+                    is_dir = entry.is_dir()
+                except OSError as exc:
+                    if not _is_missing_path_error(exc):
+                        raise
+                    is_dir = False
+                if not is_dir:
                     continue
                 if scan_counts is not None:
                     scan_counts["scanned"] += 1
-                skill_md_path = item / "SKILL.md"
-                if not skill_md_path.exists():
+                try:
+                    skill_md_mtime = os.stat(os.path.join(entry.path, "SKILL.md")).st_mtime
+                except OSError as exc:
+                    if not _is_missing_path_error(exc):
+                        raise
                     continue
 
-                # Roots are resolved each scan; iterdir supplies the actual child name.
-                if self._is_plain_skill_directory(item):
+                # Roots are resolved each scan; the listing supplies the actual child name.
+                item = root / entry.name
+                if self._is_plain_skill_entry(entry):
                     key = str(item)
                 else:
                     key = str(item.resolve())
-                yield item, key, skill_md_path.stat().st_mtime
+                yield item, key, skill_md_mtime
 
     def _build_skills_snapshot_signature(self) -> Tuple[Tuple[str, float], ...]:
         """Build the same incremental-refresh signature used by _prepare_skills."""
@@ -1322,7 +1374,9 @@ class SkillUseRail(DeepAgentRail):
             The parsed front matter mapping, or None when the file has none.
         """
         try:
-            prefix = _read_local_frontmatter_prefix(path)
+            # Off the event loop: a cold catalog reads every SKILL.md, which on a
+            # slow disk stalls every session served by this process.
+            prefix = await asyncio.to_thread(_read_local_frontmatter_prefix, path)
             yaml_data = _parse_frontmatter_yaml(prefix)
             if yaml_data is not None:
                 return yaml_data

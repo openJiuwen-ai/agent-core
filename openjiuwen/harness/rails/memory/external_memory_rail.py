@@ -5,6 +5,7 @@
 import asyncio
 import json
 import time
+from collections import OrderedDict
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Dict, Optional
@@ -13,6 +14,7 @@ from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.tool.base import ToolCard
 from openjiuwen.core.foundation.tool.function.function import LocalFunction
 from openjiuwen.core.memory.external.provider import MemoryProvider
+from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, RunKind
 from openjiuwen.harness.prompts.prompt_attachment_manager import (
     PromptAttachmentKind,
@@ -28,6 +30,18 @@ _PREFETCH_TOKENS_KEY = "_external_memory_prefetch_tokens"
 
 _SYNC_BREAKER_THRESHOLD = 5
 _SYNC_BREAKER_COOLDOWN = 120.0
+_RESUME_REUSE_SECONDS = 300.0
+_INTERRUPTED_TURNS_MAX = 32
+
+
+@dataclass
+class _InterruptedTurn:
+    """A turn waiting for an interrupt resume, which carries no user text itself."""
+
+    query: str
+    background: bool
+    context: Optional[str] = None
+    searched_at: float = 0.0
 
 
 @dataclass
@@ -36,6 +50,16 @@ class _PrefetchState:
     # ContextVar assignment) so the outer invoke can cancel the request too.
     task: Optional[asyncio.Task] = None
     closed: bool = False
+    searched_at: float = 0.0
+    # Set only when this invoke resumes an interrupted turn.
+    turn: Optional[_InterruptedTurn] = None
+
+
+def _finished_prefetch_result(task: Optional[asyncio.Task]) -> Optional[str]:
+    """Result of a prefetch that already finished; None while pending or cancelled."""
+    if task is None or not task.done() or task.cancelled():
+        return None
+    return task.result()
 
 
 class ExternalMemoryRail(DeepAgentRail):
@@ -46,6 +70,8 @@ class ExternalMemoryRail(DeepAgentRail):
     timeout and retry twice in the background (after one and two seconds).
     Results, including empty results and exhausted retries, live for one invoke;
     pending requests are cancelled when that invoke finishes or is interrupted.
+    An interrupt resume continues the same turn: it reuses the turn's query and a
+    result up to five minutes old, and the finished turn is synced once.
     Explicit memory tools and sync_turn keep their existing behavior.
     """
 
@@ -88,6 +114,8 @@ class ExternalMemoryRail(DeepAgentRail):
             default=None,
         )
         self._pending_prefetch_tasks: set[asyncio.Task] = set()
+        # Session id -> interrupted turn
+        self._interrupted_turns: OrderedDict[str, _InterruptedTurn] = OrderedDict()
         # Serialized sync_turn + circuit breaker
         self._sync_task: Optional[asyncio.Task] = None
         self._sync_consecutive_failures: int = 0
@@ -116,6 +144,7 @@ class ExternalMemoryRail(DeepAgentRail):
                 # teardown. Still release every other resource below.
                 logger.warning("[ExternalMemoryRail] cancel prefetch task failed: %s", exc)
         self._pending_prefetch_tasks.clear()
+        self._interrupted_turns.clear()
         self._prefetch_state.set(None)
         # Unregister tools owned by this rail from the agent
         if hasattr(agent, "ability_manager"):
@@ -165,7 +194,7 @@ class ExternalMemoryRail(DeepAgentRail):
     async def before_invoke(self, ctx: AgentCallbackContext) -> None:
         # Restore a parent's prefetch task after a nested invoke finishes.
         tokens = ctx.extra.setdefault(_PREFETCH_TOKENS_KEY, {})
-        tokens[self] = self._prefetch_state.set(_PrefetchState())
+        tokens[self] = self._prefetch_state.set(_PrefetchState(turn=self._take_interrupted_turn(ctx)))
 
         if not self._initialized:
             try:
@@ -223,9 +252,17 @@ class ExternalMemoryRail(DeepAgentRail):
             return None
         task = state.task
         if task is None:
-            query = self._resolve_user_text_for_memory(ctx)
+            turn = state.turn
+            if (
+                turn is not None
+                and turn.context is not None
+                and time.monotonic() - turn.searched_at < _RESUME_REUSE_SECONDS
+            ):
+                return turn.context
+            query = turn.query if turn is not None else self._resolve_user_text_for_memory(ctx)
             if not query:
                 return None
+            state.searched_at = time.monotonic()
             task = asyncio.create_task(self._prefetch_with_retry(query))
             state.task = task
             self._pending_prefetch_tasks.add(task)
@@ -275,6 +312,34 @@ class ExternalMemoryRail(DeepAgentRail):
         else:
             self._prefetch_state.set(None)
 
+    def _session_key(self, ctx: AgentCallbackContext) -> str:
+        session = getattr(ctx, "session", None)
+        return str(session.get_session_id()) if session is not None else self._session_id
+
+    def _take_interrupted_turn(self, ctx: AgentCallbackContext) -> Optional[_InterruptedTurn]:
+        """Return the turn this invoke resumes; a new user message drops it."""
+        turn = self._interrupted_turns.pop(self._session_key(ctx), None)
+        return turn if isinstance(getattr(ctx.inputs, "query", None), InteractiveInput) else None
+
+    def _keep_interrupted_turn(self, ctx: AgentCallbackContext, state: Optional[_PrefetchState]) -> None:
+        turn = state.turn if state is not None else None
+        if turn is None:
+            if isinstance(getattr(ctx.inputs, "query", None), InteractiveInput):
+                return
+            query = self._resolve_user_text_for_memory(ctx)
+            if not query:
+                return
+            turn = _InterruptedTurn(query=query, background=self._is_background_run(ctx))
+        context = _finished_prefetch_result(state.task if state is not None else None)
+        if context is not None:
+            turn.context = context
+            turn.searched_at = state.searched_at
+        key = self._session_key(ctx)
+        self._interrupted_turns[key] = turn
+        self._interrupted_turns.move_to_end(key)
+        while len(self._interrupted_turns) > _INTERRUPTED_TURNS_MAX:
+            self._interrupted_turns.popitem(last=False)
+
     async def _clear_prefetch_attachment(self, ctx: AgentCallbackContext) -> None:
         if self.attachment_manager is None:
             return
@@ -284,10 +349,20 @@ class ExternalMemoryRail(DeepAgentRail):
             logger.warning("[ExternalMemoryRail] skip clearing prefetch prompt attachment: %s", exc)
 
     async def after_invoke(self, ctx: AgentCallbackContext) -> None:
+        state = self._prefetch_state.get()
         self._finish_prefetch(ctx)
         if not self._initialized:
             return
-        if self._is_background_run(ctx):
+        output = self._extract_assistant_output(ctx)
+        if not output:
+            self._keep_interrupted_turn(ctx, state)
+            return
+        turn = state.turn if state is not None else None
+        # A resume loses run_kind, so the turn remembers it.
+        if self._is_background_run(ctx) or (turn is not None and turn.background):
+            return
+        # Late or repeated resume: its turn is already finished or unknown.
+        if turn is None and isinstance(getattr(ctx.inputs, "query", None), InteractiveInput):
             return
 
         if self._sync_consecutive_failures >= _SYNC_BREAKER_THRESHOLD:
@@ -296,10 +371,8 @@ class ExternalMemoryRail(DeepAgentRail):
             self._sync_consecutive_failures = 0
 
         # Use a unified user text resolution method to ensure consistency between prefetch and sync_turn
-        query = self._resolve_user_text_for_memory(ctx)
-        output = self._extract_assistant_output(ctx)
-
-        if not query or not output:
+        query = turn.query if turn is not None else self._resolve_user_text_for_memory(ctx)
+        if not query:
             return
 
         # Serialize: wait for previous sync_turn to complete
