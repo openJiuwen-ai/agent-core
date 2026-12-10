@@ -7,9 +7,11 @@ import asyncio
 import hashlib
 import json
 import math
+import os
 import posixpath
 import time
 from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Mapping
 from urllib.parse import unquote, urlsplit, urlunsplit
@@ -331,6 +333,59 @@ def publish_with_usage(
             logger.warning("PersonalContext publication usage release failed (%s)", type(exc).__name__)
 
 
+def _record_visit(record: dict, session_id: str, day: date) -> None:
+    """Deduplicate business-date/session observations, independent of scheduling."""
+    cutoff = (day - timedelta(days=29)).isoformat()
+    visits = record.get("visits", {})
+    if not isinstance(visits, dict):
+        visits = {}
+    visits = {stamp: [key for key in ids if isinstance(key, str)] for stamp, ids in visits.items()
+              if isinstance(stamp, str) and cutoff <= stamp <= day.isoformat() and isinstance(ids, list)}
+    key = hashlib.sha256(session_id.encode()).hexdigest()
+    sessions = visits.setdefault(day.isoformat(), [])
+    if key not in sessions:
+        sessions.append(key)
+    record["visits"] = visits
+
+
+def record_read(
+    home: Path, path: str, *, allowed: Callable[[], bool],
+    markdown: str | None = None, session_id: str | None = None,
+    expected: os.stat_result | None = None,
+) -> None:
+    """Best-effort body access accounting, also shared by the delegated reader."""
+    if Path(path).name.casefold() == "description.md" or not allowed():
+        return
+    root = home / "workspace" / "context"
+    try:
+        def unchanged() -> bool:
+            current = (root / path).stat()
+            return expected is None or (
+                current.st_dev, current.st_ino, current.st_mtime_ns, current.st_size
+            ) == (expected.st_dev, expected.st_ino, expected.st_mtime_ns, expected.st_size)
+
+        if not unchanged():
+            return
+        fingerprint = _fingerprint(root, path, {}, markdown=markdown)
+        mtime = (root / path).stat().st_mtime
+        with usage_lock(home).acquire(timeout=0):
+            if not allowed() or not unchanged():
+                return
+            value = _load_usage(home)
+            record = value["pages"].get(path)
+            if record is None or not record["present"]:
+                record = _new_record(fingerprint, mtime, approximate=True)
+            elif record["fingerprint"] != fingerprint:
+                record.update(fingerprint=fingerprint, updated_at=mtime)
+            record["last_read_at"] = time.time()
+            if session_id:
+                _record_visit(record, session_id, datetime.now(timezone.utc).astimezone().date())
+            value["pages"][path] = record
+            _save_usage(home, value)
+    except Exception as exc:
+        logger.warning("PersonalContext read usage accounting failed (%s)", type(exc).__name__)
+
+
 def read_with_usage(home: Path, path: str, *, allowed: Callable[[], bool]) -> dict[str, object]:
     """Read a graph-compatible relative page and record only an authorized success."""
     from openjiuwen.harness.personal_context.context_graph import read_context_graph_page
@@ -350,22 +405,6 @@ def read_with_usage(home: Path, path: str, *, allowed: Callable[[], bool]) -> di
         _assert_path_chain_no_symlinks(root / path)
     result = read_context_graph_page(home, f"page:{path}")
     check_allowed()
-    if Path(path).name.casefold() != "description.md":
-        try:
-            # Read first. Busy or broken accounting only loses this usage event.
-            fingerprint = _fingerprint(root, path, {}, markdown=result["markdown"])
-            mtime = (root / path).stat().st_mtime
-            with usage_lock(home).acquire(timeout=0):
-                value = _load_usage(home)
-                record = value["pages"].get(path)
-                if record is None or not record["present"]:
-                    record = _new_record(fingerprint, mtime, approximate=True)
-                elif record["fingerprint"] != fingerprint:
-                    record.update(fingerprint=fingerprint, updated_at=mtime)
-                record["last_read_at"] = time.time()
-                value["pages"][path] = record
-                _save_usage(home, value)
-        except Exception as exc:
-            logger.warning("PersonalContext read usage accounting failed (%s)", type(exc).__name__)
+    record_read(home, path, allowed=allowed, markdown=result["markdown"])
     check_allowed()
     return result
