@@ -40,6 +40,7 @@ _STREAM_TIMEOUT_MARKERS = (
 # The last value is reused if there are more retries than entries.
 _DEFAULT_BACKOFF_SECONDS = (0.5, 1.0, 2.0)
 _DEFAULT_TRANSIENT_MAX_RETRIES = 3
+_DEFAULT_STREAM_INTERRUPT_MAX_RETRIES = 2
 _DEFAULT_TRANSIENT_BASE_DELAY_SECONDS = 2.0
 _MAX_RETRY_AFTER_SECONDS = 60.0
 _RETRYABLE_STATUS_CODES = frozenset({408, 409, 429})
@@ -318,9 +319,15 @@ class _ToolRound:
 class ModelAnomalyDetectionRail(DeepAgentRail):
     """Detect and handle selected model anomalies.
 
-    Handles four failure modes:
+    Handles five failure modes:
       - repeated output suffixes in reasoning/content streams
       - stream frame timeout errors raised by ``Model.stream``
+      - broken Responses streams (``ResponsesStreamInterruptedError``): retried up to
+        ``stream_interrupt_max_retries`` times with the ``backoff_seconds`` schedule, even
+        after part of the answer was shown (the agent tells callers to drop it). Its
+        counter is kept per session and starts again with each model call. Cancelled
+        streams and failures carrying a "don't retry" marker or a context-length message
+        are not retried.
       - transient provider failures (429, 408, 409, 5xx, connection drops)
       - consecutive identical tool-call/args loops (compact or bail out)
     """
@@ -341,10 +348,13 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
         tool_loop_compact: ToolLoopCompactConfig | Dict[str, Any] | None = None,
         transient_max_retries: int = _DEFAULT_TRANSIENT_MAX_RETRIES,
         transient_base_delay_seconds: float = _DEFAULT_TRANSIENT_BASE_DELAY_SECONDS,
+        stream_interrupt_max_retries: int = _DEFAULT_STREAM_INTERRUPT_MAX_RETRIES,
     ) -> None:
         super().__init__()
         if max_retries < 0:
             raise ValueError("max_retries must be >= 0")
+        if stream_interrupt_max_retries < 0:
+            raise ValueError("stream_interrupt_max_retries must be >= 0")
         if transient_max_retries < 0:
             raise ValueError("transient_max_retries must be >= 0")
         if transient_base_delay_seconds < 0:
@@ -385,11 +395,14 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
         self.repeat_retry_count = 0
         self.stream_timeout_retry_count = 0
         self.transient_retry_count = 0
+        self.stream_interrupt_max_retries = stream_interrupt_max_retries
 
         self._tool_loop_compact = self._normalize_tool_loop_compact_config(tool_loop_compact)
         # Per-session, per-invoke counters. Keyed by session id because the same
         # rail instance may be shared across concurrent sessions.
         self._tool_loop_compact_counts: Dict[str, int] = {}
+        # Broken-stream retries of each session's current model call, keyed the same way.
+        self._stream_interrupt_retry_counts: Dict[str, int] = {}
 
     @staticmethod
     def _normalize_tool_loop_compact_config(
@@ -420,13 +433,18 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
         self.repeat_retry_count = 0
         self.stream_timeout_retry_count = 0
         self.transient_retry_count = 0
+        self._stream_interrupt_retry_counts.pop(self._session_key(ctx), None)
         self._reset_tool_loop_compact_counter(ctx)
 
     async def after_invoke(self, ctx: AgentCallbackContext) -> None:
+        self._stream_interrupt_retry_counts.pop(self._session_key(ctx), None)
         self._reset_tool_loop_compact_counter(ctx)
 
     async def before_model_call(self, ctx: AgentCallbackContext) -> None:
         """Compact tool loops (if needed) and install a stream chunk inspector."""
+        if ctx.retry_attempt == 0:
+            # A new model call: its broken streams get their own retries.
+            self._stream_interrupt_retry_counts.pop(self._session_key(ctx), None)
         self._maybe_compact_or_bailout_tool_loop(ctx)
         ctx.extra[_MODEL_ANOMALY_STATE_KEY] = {
             "reasoning_content": "",
@@ -462,7 +480,11 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
             self._request_retry_or_reset(ctx, "stream_timeout")
             return
 
-        if ctx.extra.get(MODEL_VISIBLE_OUTPUT_EMITTED_KEY) and not self._is_broken_stream_before_answer_text(ctx):
+        if self._is_stream_interrupted_exception(ctx.exception):
+            self._request_stream_interrupt_retry(ctx)
+            return
+
+        if ctx.extra.get(MODEL_VISIBLE_OUTPUT_EMITTED_KEY):
             return
 
         decision = _classify_transient_failure(ctx.exception)
@@ -600,18 +622,37 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
         )
         ctx.request_retry(delay_seconds=delay)
 
-    @staticmethod
-    def _is_broken_stream_before_answer_text(ctx: AgentCallbackContext) -> bool:
-        """Whether a Responses stream broke after reasoning was shown but before any answer text.
+    def _request_stream_interrupt_retry(self, ctx: AgentCallbackContext) -> None:
+        """Retry a broken stream from the start, whatever it showed, up to ``stream_interrupt_max_retries``."""
+        if not _classify_transient_failure(ctx.exception).retryable:
+            return
+        key = self._session_key(ctx)
+        current = self._stream_interrupt_retry_counts.get(key, 0)
+        if current >= self.stream_interrupt_max_retries:
+            self._stream_interrupt_retry_counts.pop(key, None)
+            return
+        delay = self.backoff_delay(current)
+        self._stream_interrupt_retry_counts[key] = current + 1
+        logger.warning(
+            "[ModelAnomalyDetectionRail] retrying model call after broken stream reason=%s "
+            "(%d/%d) after %.2fs backoff",
+            self._stream_interrupted_reason(ctx.exception),
+            current + 1,
+            self.stream_interrupt_max_retries,
+            delay,
+        )
+        ctx.request_retry(delay_seconds=delay)
 
-        Reasoning models stream their reasoning first, so a broken stream is retried as long as
-        no answer text was shown; only the reasoning is shown again. Other failures keep the
-        visible-output rule.
-        """
-        if not any(isinstance(item, ResponsesStreamInterruptedError) for item in _exception_chain(ctx.exception)):
-            return False
-        state = ctx.extra.get(_MODEL_ANOMALY_STATE_KEY)
-        return isinstance(state, dict) and not state.get("content")
+    @staticmethod
+    def _stream_interrupted_reason(exc: Optional[BaseException]) -> Optional[str]:
+        """The reason of a broken Responses stream in the exception chain, or None."""
+        for item in _exception_chain(exc):
+            if isinstance(item, ResponsesStreamInterruptedError):
+                return item.reason
+        return None
+
+    def _is_stream_interrupted_exception(self, exc: Optional[BaseException]) -> bool:
+        return self._stream_interrupted_reason(exc) is not None
 
     @staticmethod
     def _is_repeat_exception(exc: Optional[BaseException]) -> bool:
@@ -625,7 +666,8 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
         return any(marker in message for marker in _STREAM_TIMEOUT_MARKERS)
 
     @staticmethod
-    def _tool_loop_compact_session_key(ctx: AgentCallbackContext) -> str:
+    def _session_key(ctx: AgentCallbackContext) -> str:
+        """The key of the per-session counters: the session id, or the session object's identity."""
         session = ctx.session
         if session is None:
             return ""
@@ -644,13 +686,13 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
 
     def _get_tool_loop_compact_count(self, ctx: AgentCallbackContext) -> int:
         return self._tool_loop_compact_counts.get(
-            self._tool_loop_compact_session_key(ctx), 0
+            self._session_key(ctx), 0
         )
 
     def _set_tool_loop_compact_count(
         self, ctx: AgentCallbackContext, count: int
     ) -> None:
-        key = self._tool_loop_compact_session_key(ctx)
+        key = self._session_key(ctx)
         if count <= 0:
             self._tool_loop_compact_counts.pop(key, None)
         else:
