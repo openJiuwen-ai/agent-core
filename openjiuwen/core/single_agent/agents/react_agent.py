@@ -219,6 +219,27 @@ def log_llm_response(log: Any, ai_message: Any) -> None:
 _TOOLCALL_PROGRESS_GRACE_S = 15.0
 _TOOLCALL_PROGRESS_INTERVAL_S = 30.0
 
+# --- abort markers (context-integrity placeholders) --------------------------
+# A turn that ends by cancellation or by an unexpected exception must not leave
+# the context ending on a bare UserMessage: providers that require strict
+# role alternation reject such a request. ``_sanitize_cancelled_turn_messages``
+# closes the turn with a synthetic AssistantMessage instead.
+#
+# That placeholder is a *context-integrity device*, never an answer. It must not
+# reach the model as quotable assistant prose: a resumed turn that sees it in its
+# own history treats it as something it already said, and echoes the raw English
+# error text back to the user (observed as a visible
+# "[Request failed with unexpected error]" in a chat bubble after an ask_user
+# resume). The neutralised wording below is what the model actually reads; the
+# persisted placeholder text is kept byte-identical for history compatibility.
+ABORT_MARKER_CANCELLED = "[Request cancelled by user]"
+ABORT_MARKER_UNEXPECTED = "[Request failed with unexpected error]"
+ABORT_MARKER_TEXTS = frozenset({ABORT_MARKER_CANCELLED, ABORT_MARKER_UNEXPECTED})
+ABORT_MARKER_META_KEY = "openjiuwen.abort_marker"
+# Model-visible replacement. Deliberately short, neutral, and free of any English
+# error/HTTP vocabulary the model could mistake for a message worth repeating.
+ABORT_MARKER_NEUTRAL_TEXT = "（上一轮未完成，未产生有效回复）"
+
 # --- soft-stop (Termination) bounded continue --------------------------------
 # Rails (e.g. Agent RAS thinking-loop abort) raise Termination mid-stream and
 # may tag details.soft_stop_needs_continue. When the partial has no content and
@@ -1719,6 +1740,11 @@ class ReActAgent(BaseAgent):
         ctx.inputs.messages = context_window.get_messages()
         ctx.inputs.tools = context_window.get_tools()
         ctx.inputs.messages = self._apply_image_input_policy(ctx.inputs.messages)
+        # Abort placeholders keep the context valid for the provider but are not
+        # answers. Rewrite them to neutral text so a resumed turn cannot quote the
+        # raw error marker back to the user. Runs after every rail has had its say
+        # and before the request is logged, so logs match what the model sees.
+        ctx.inputs.messages = self._neutralize_abort_markers(ctx.inputs.messages)
         self._last_model_tools = list(ctx.inputs.tools or [])
 
         log_llm_request(logger, ctx.inputs.messages, ctx.inputs.tools)
@@ -4116,10 +4142,67 @@ class ReActAgent(BaseAgent):
             i += 1
 
         if kept and isinstance(kept[-1], UserMessage):
+            # Tag the placeholder so _neutralize_abort_markers can identify it
+            # without inspecting the text, and so downstream consumers can tell
+            # a synthetic turn-closer from a real assistant reply.
             kept.append(
-                AssistantMessage(content=marker)
+                AssistantMessage(
+                    content=marker,
+                    metadata={ABORT_MARKER_META_KEY: True},
+                )
             )
         return kept
+
+    @staticmethod
+    def _neutralize_abort_markers(messages: List[Any]) -> List[Any]:
+        """Replace abort placeholders with neutral text before the model reads them.
+
+        The placeholder written by :meth:`_sanitize_cancelled_turn_messages` keeps
+        the context valid for providers that require strict role alternation, but
+        it is not an answer. Left verbatim it becomes quotable assistant prose: a
+        resumed turn sees the raw English error text in its own history and can
+        repeat it to the user.
+
+        This rewrites only the *model-visible* copy. Persisted history keeps the
+        original marker text, so existing snapshots stay readable and the tests
+        that assert on the persisted form remain valid.
+
+        Legacy messages written before the metadata tag existed are matched by
+        exact text, so already-polluted sessions are healed on their next call.
+        """
+        if not messages:
+            return messages
+        rewritten: List[Any] = []
+        neutralized = 0
+        for message in messages:
+            if not isinstance(message, AssistantMessage):
+                rewritten.append(message)
+                continue
+            metadata = getattr(message, "metadata", None)
+            tagged = isinstance(metadata, dict) and bool(metadata.get(ABORT_MARKER_META_KEY))
+            content = getattr(message, "content", None)
+            legacy = isinstance(content, str) and content.strip() in ABORT_MARKER_TEXTS
+            if not tagged and not legacy:
+                rewritten.append(message)
+                continue
+            # Rebuild rather than mutate: the caller may still hold the original
+            # list (preview paths, rails inspecting ctx.inputs.messages).
+            replacement_meta = dict(metadata) if isinstance(metadata, dict) else {}
+            replacement_meta[ABORT_MARKER_META_KEY] = True
+            rewritten.append(
+                AssistantMessage(
+                    content=ABORT_MARKER_NEUTRAL_TEXT,
+                    metadata=replacement_meta,
+                )
+            )
+            neutralized += 1
+        if not neutralized:
+            return messages
+        logger.debug(
+            "[ReActAgent] neutralized %d abort marker(s) before model call",
+            neutralized,
+        )
+        return rewritten
 
     @staticmethod
     def _iteration_observations_from_context(context: ModelContext) -> list[dict[str, Any]]:
