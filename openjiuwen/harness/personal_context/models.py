@@ -56,6 +56,23 @@ def _validate_capacity_maintenance(value: object) -> None:
             raise ValueError("invalid capacity maintenance count")
 
 
+def _validate_collection_coverage(value: object) -> None:
+    if not isinstance(value, dict) or set(value) - {"speech_configuration_required"} != {
+        "pending_items", "incomplete_lanes",
+    }:
+        raise ValueError("invalid collection coverage")
+    if "speech_configuration_required" in value and not isinstance(value["speech_configuration_required"], bool):
+        raise ValueError("invalid speech configuration state")
+    pending = value["pending_items"]
+    if isinstance(pending, bool) or not isinstance(pending, int) or pending < 0:
+        raise ValueError("invalid deferred item count")
+    lanes = value["incomplete_lanes"]
+    if not isinstance(lanes, list) or len(lanes) > 24 or any(
+        not isinstance(lane, str) or not re.fullmatch(r"[a-z_]{1,64}", lane) for lane in lanes
+    ):
+        raise ValueError("invalid incomplete lanes")
+
+
 def _validate_vision_processing(value: object) -> None:
     counts = {"images_total", "images_succeeded", "images_failed", "images_skipped"}
     if not isinstance(value, dict) or set(value) - {"text_succeeded_image_failed_items"} != counts | {"usage"}:
@@ -145,14 +162,17 @@ class PersonalContextStatus(BaseModel):
         cls,
         value: dict[str, dict[str, object]],
     ) -> dict[str, dict[str, object]]:
+        optional_fields = {"capacity_maintenance", "token_usage", "vision_processing", "collection_coverage"}
         for service_id, progress in value.items():
-            if not service_id or set(progress) - {"capacity_maintenance", "token_usage", "vision_processing"} not in (
+            if not service_id or set(progress) - optional_fields not in (
                 _FETCH_RUN_PROGRESS_FIELDS,
                 _FETCH_RUN_PROGRESS_FIELDS | _FETCH_RUN_RESULT_FIELDS,
             ):
                 raise ValueError("fetch run progress has an invalid shape")
             if "capacity_maintenance" in progress:
                 _validate_capacity_maintenance(progress["capacity_maintenance"])
+            if "collection_coverage" in progress:
+                _validate_collection_coverage(progress["collection_coverage"])
             if "vision_processing" in progress:
                 _validate_vision_processing(progress["vision_processing"])
             if progress["service_id"] != service_id:
@@ -236,8 +256,12 @@ class PersonalContextStatus(BaseModel):
                 if percent != 100:
                     raise ValueError("succeeded fetch run progress must be 100 percent")
             elif run_state == "partial_succeeded":
-                if completed == 0 or failed == 0 or completed + failed != total:
-                    raise ValueError("partial fetch run progress requires completed and failed items")
+                coverage = progress.get("collection_coverage", {})
+                deferred = coverage.get("pending_items") or coverage.get("incomplete_lanes")
+                partial_result = completed > 0 and (failed > 0 or deferred)
+                deferred_only = total == 0 and deferred
+                if completed + failed != total or not (partial_result or deferred_only):
+                    raise ValueError("partial fetch run progress requires mixed outcomes or deferred coverage")
                 if percent != 100:
                     raise ValueError("partial fetch run progress must be 100 percent")
             if run_state == "idle":
