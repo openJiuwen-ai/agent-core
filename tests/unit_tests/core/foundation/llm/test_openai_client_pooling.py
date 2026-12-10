@@ -58,10 +58,8 @@ def _mock_async_client() -> AsyncMock:
 @pytest.fixture(autouse=True)
 def _clear_client_cache():
     OpenAIModelClient._client_cache.clear()
-    OpenAIModelClient._client_cache_loops.clear()
     yield
     OpenAIModelClient._client_cache.clear()
-    OpenAIModelClient._client_cache_loops.clear()
 
 
 def test_sdk_client_is_created_with_max_retries_zero_even_when_config_sets_it():
@@ -134,16 +132,16 @@ class TestSharedClientPooling:
         client = model._client
 
         mock_async_client = _mock_async_client()
-        build_mock = MagicMock(return_value=mock_async_client)
+        replacement = _mock_async_client()
+        build_mock = MagicMock(side_effect=[mock_async_client, replacement])
         with patch.object(client, "_build_async_openai_client", build_mock):
             await model.invoke(messages=[UserMessage(content="hi")])
+            await OpenAIModelClient.aclose()
+            await model.invoke(messages=[UserMessage(content="hi again")])
 
-        assert OpenAIModelClient._client_cache
-
-        await OpenAIModelClient.aclose()
-
-        assert mock_async_client.close.call_count == 1
-        assert OpenAIModelClient._client_cache == {}
+        mock_async_client.close.assert_awaited_once()
+        replacement.chat.completions.create.assert_awaited_once()
+        assert build_mock.call_count == 2
 
 
 class TestAcloseConnections:
@@ -262,7 +260,7 @@ class TestCrossEventLoopPooling:
                         return r1.content, r2.content
 
                     assert asyncio.run(_two_turns()) == ("pong", "pong")
-                    assert OpenAIModelClient._client_cache == {}
+                    assert builds[-1].is_closed()
 
             assert len(builds) == 3
             assert len(requests_seen) == 6

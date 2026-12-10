@@ -54,10 +54,8 @@ def _mock_async_client() -> AsyncMock:
 @pytest.fixture(autouse=True)
 def _clear_client_cache():
     AnthropicModelClient._client_cache.clear()
-    AnthropicModelClient._client_cache_loops.clear()
     yield
     AnthropicModelClient._client_cache.clear()
-    AnthropicModelClient._client_cache_loops.clear()
 
 
 class TestSharedClientPooling:
@@ -95,16 +93,16 @@ class TestSharedClientPooling:
         client = model._client
 
         mock_async_client = _mock_async_client()
-        build_mock = MagicMock(return_value=mock_async_client)
+        replacement = _mock_async_client()
+        build_mock = MagicMock(side_effect=[mock_async_client, replacement])
         with patch.object(client, "_build_async_anthropic_client", build_mock):
             await model.invoke(messages=[UserMessage(content="hi")])
+            await AnthropicModelClient.aclose()
+            await model.invoke(messages=[UserMessage(content="hi again")])
 
-        assert AnthropicModelClient._client_cache
-
-        await AnthropicModelClient.aclose()
-
-        assert mock_async_client.close.call_count == 1
-        assert AnthropicModelClient._client_cache == {}
+        mock_async_client.close.assert_awaited_once()
+        replacement.messages.create.assert_awaited_once()
+        assert build_mock.call_count == 2
 
 
 class TestAcloseConnections:
@@ -265,7 +263,7 @@ class TestCrossEventLoopPooling:
                         return r1.content, r2.content
 
                     assert asyncio.run(_two_turns()) == ("pong", "pong")
-                    assert AnthropicModelClient._client_cache == {}
+                    assert builds[-1].is_closed()
 
             assert len(builds) == 3
             assert len(requests_seen) == 6

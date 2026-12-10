@@ -5,7 +5,6 @@ import asyncio
 import json
 import os
 import threading
-import weakref
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import (
@@ -71,13 +70,7 @@ from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import Requ
 from openjiuwen.core.foundation.llm.utils.request_sanitizer import json_arguments, sanitize_chat_request
 from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
 from openjiuwen.core.foundation.llm.utils.responses_utils import build_request_body
-from openjiuwen.core.foundation.llm.utils.shared_client_lifecycle import (
-    CacheEntryLoopMap,
-    LoopFinalizerMap,
-    aclose_all_shared_clients,
-    aclose_targeted_shared_clients,
-    get_or_build_shared_async_client,
-)
+from openjiuwen.core.foundation.llm.utils.shared_client_lifecycle import SharedAsyncClientPool
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.runner.callback import trigger
 from openjiuwen.core.runner.callback.events import LLMCallEvents
@@ -439,15 +432,11 @@ class OpenAIModelClient(BaseModelClient):
     _PROTECTED_HEADERS = PROTECTED_HEADERS
     _MODEL_PARAM_RULES: tuple[ModelParamRule, ...] = _DEFAULT_MODEL_PARAM_RULES
 
-    # Process-wide cache of long-lived ``AsyncOpenAI`` clients, bucketed by
-    # tenant/connection config so different api_key/api_base never share a
-    # client. Each cached client keeps its own httpx keep-alive connection pool
-    # alive, so cache hits reuse established connections (no per-request
-    # build/close). Shared across subclasses (OpenRouter/DashScope/DeepSeek) on
-    # purpose: one cache per process.
+    # Preserve clients acquired outside a running loop until their first use
+    # in a loop or explicit close. Cached transports otherwise belong to the
+    # event loop, with connection identities shared across subclasses.
     _client_cache: Dict[Tuple, "openai.AsyncOpenAI"] = {}
-    _client_cache_loops: CacheEntryLoopMap = {}
-    _loop_finalizers: LoopFinalizerMap = weakref.WeakKeyDictionary()
+    _loop_client_pool: SharedAsyncClientPool["openai.AsyncOpenAI"] = SharedAsyncClientPool("AsyncOpenAI client")
 
     def __init__(self, model_config: ModelRequestConfig, model_client_config: ModelClientConfig):
         super().__init__(model_config, model_client_config)
@@ -1192,9 +1181,9 @@ class OpenAIModelClient(BaseModelClient):
     def _create_async_openai_client(self, timeout: Optional[float] = None) -> "openai.AsyncOpenAI":
         """Acquire an ``AsyncOpenAI`` client for a request.
 
-        Default (shared) path returns a long-lived, cached client whose httpx
-        keep-alive pool reuses established connections. The caller MUST NOT close
-        it on the hot path.
+        Default (shared) path returns a long-lived client whose httpx keep-alive
+        pool reuses established connections on the current event loop. The
+        caller MUST NOT close it on the hot path.
 
         Emergency fallback path (``use_shared_llm_http_client=False``) builds a
         fresh per-request client that the caller owns and must close.
@@ -1208,14 +1197,9 @@ class OpenAIModelClient(BaseModelClient):
         if not self._use_shared_client():
             return self._build_async_openai_client(timeout=timeout)
 
-        # Shared path: build once per tenant/connection identity on the active
-        # event loop and reuse. Building is synchronous (no ``await``), so under
-        # a single-threaded asyncio event loop the lookup/build/set is atomic.
-        return get_or_build_shared_async_client(
+        return self._loop_client_pool.get(
             key=self._client_cache_key(),
-            client_cache=self._client_cache,
-            cache_loops=self._client_cache_loops,
-            loop_finalizers=self._loop_finalizers,
+            unbound_clients=self._client_cache,
             build_client=self._build_async_openai_client,
             on_created=lambda client: llm_logger.info(
                 "Created shared long-lived AsyncOpenAI client.",
@@ -1224,7 +1208,6 @@ class OpenAIModelClient(BaseModelClient):
                 max_retries=0,
                 metadata=_async_client_log_context(client),
             ),
-            client_label="AsyncOpenAI client",
         )
 
     def _build_async_openai_client(self, timeout: Optional[float] = None) -> "openai.AsyncOpenAI":
@@ -1280,11 +1263,7 @@ class OpenAIModelClient(BaseModelClient):
         hot path: it tears down the shared client that other in-flight calls
         rely on.
         """
-        await aclose_all_shared_clients(
-            client_cache=cls._client_cache,
-            cache_loops=cls._client_cache_loops,
-            client_label="AsyncOpenAI client",
-        )
+        await cls._loop_client_pool.aclose(cls._client_cache)
 
     @classmethod
     async def aclose_connections(cls, configs: Iterable[ModelClientConfig]) -> None:
@@ -1296,18 +1275,12 @@ class OpenAIModelClient(BaseModelClient):
         removed/changed), so unrelated cached clients (used by other components
         sharing this process-wide cache) are never disturbed.
 
-        Closing is immediate even if a call is in flight: a model the user
-        removed should stop consuming tokens at once. An in-flight request on a
-        closed client surfaces as a normal model-call failure. ModelAnomalyDetectionRail
-        may retry it when no user-visible output has been written.
+        Eviction is immediate. Closing occurs on each client's owner event loop
+        and may be deferred until a stopped loop resumes. In-flight requests on
+        a closed client surface as normal model-call failures.
         """
         keys = {cls.connection_key(cfg) for cfg in configs}
-        await aclose_targeted_shared_clients(
-            keys=keys,
-            client_cache=cls._client_cache,
-            cache_loops=cls._client_cache_loops,
-            client_label="AsyncOpenAI client",
-        )
+        await cls._loop_client_pool.aclose(cls._client_cache, keys)
 
     def _uses_responses_api(self) -> bool:
         """Whether this client talks to the OpenAI Responses endpoint (``/responses``)."""
