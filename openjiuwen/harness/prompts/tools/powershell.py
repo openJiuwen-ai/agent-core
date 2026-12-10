@@ -70,7 +70,7 @@ DESCRIPTION: Dict[str, str] = {
         " - `timeout` 单位为秒，默认 300，默认上限 3600\n"
         " - 尽量提供简洁清晰的 `description`\n"
         " - `max_output_chars` 控制前台输出；受管后台任务只返回有界摘录，不附文件路径\n"
-        " - 用 `background=true` 请求立即后台，不要追加 `&`。已启用的自动阈值同样适用于 false 或不传。"
+        " - 用 `run_in_background=true` 请求立即后台，不要追加 `&`。已启用的自动阈值同样适用于 false 或不传。"
         "只有带待完成任务 ID 的回执才对应完成通知，兼容路径只返回 PID\n"
         " - 不要用 PowerShell 去替代专用工具，除非用户明确要求："
         "文件搜索用 glob，不要用 `Get-ChildItem -Recurse`；内容搜索用 grep，"
@@ -172,7 +172,7 @@ DESCRIPTION: Dict[str, str] = {
         "be provided\n"
         " - `max_output_chars` controls foreground output. Managed background results "
         "include only a bounded excerpt without an output file path\n"
-        " - Request immediate background execution with `background=true`; do not append `&`. "
+        " - Request immediate background execution with `run_in_background=true`; do not append `&`. "
         "False or omission still follows any configured threshold. A pending task ID indicates "
         "a future notification; a legacy PID alone does not\n"
         " - Avoid using PowerShell for tasks that have dedicated tools unless "
@@ -223,7 +223,7 @@ POWERSHELL_PARAMS: Dict[str, Dict[str, str]] = {
             "defaults to workspace root; cannot escape sandbox"
         ),
     },
-    "background": {
+    "run_in_background": {
         "cn": "true 请求立即后台。false（默认）或不传仍服从已配置的自动转后台阈值；只有待完成的任务 ID 才对应完成通知。",
         "en": "True requests immediate background execution. False (default) or omission still follows "
               "any configured threshold. A pending task ID is required for completion notification.",
@@ -252,9 +252,9 @@ def get_powershell_input_params(language: str = "cn") -> Dict[str, Any]:
             "command": {"type": "string", "description": p["command"][lang]},
             "timeout": {"type": "integer", "description": p["timeout"][lang]},
             "workdir": {"type": "string", "description": p["workdir"][lang]},
-            "background": {
+            "run_in_background": {
                 "type": "boolean",
-                "description": p["background"][lang],
+                "description": p["run_in_background"][lang],
             },
             "max_output_chars": {
                 "type": "integer",

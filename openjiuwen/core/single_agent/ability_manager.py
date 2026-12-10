@@ -27,7 +27,9 @@ from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.foundation.tool import Tool
 from openjiuwen.core.foundation.tool import ToolCard, ToolExposure, ToolRegistry
 from openjiuwen.core.foundation.tool.base import render_tool_output
-from openjiuwen.core.foundation.tool.runtime import BackgroundLaunch, ToolExecutionContext, ToolRuntime
+from openjiuwen.core.foundation.tool.runtime import (
+    BackgroundLaunch, ToolExecutionContext, ToolRuntime, background_request_value,
+)
 from openjiuwen.core.foundation.tool.schema import ToolOutput
 from openjiuwen.core.foundation.llm.utils.request_sanitizer import EMPTY_TOOL_RESULT_TEXT
 from openjiuwen.core.foundation.tool.timeout import DEFAULT_TOOL_CALL_TIMEOUT, ToolCallTimeouts
@@ -2168,8 +2170,7 @@ class AbilityManager:
         if runtime is None or session is None or callback_context is None or not isinstance(inputs, dict):
             return None
         if callback_context.extra.get("_allow_background_launch") is False:
-            parameter = getattr(tool, "background_request_parameter", None)
-            if isinstance(parameter, str) and inputs.get(parameter):
+            if background_request_value(tool, inputs):
                 error = "Background execution is paused until a user message or interaction reply arrives."
                 return ToolOutput(success=False, error=error), ToolMessage(content=error, tool_call_id=tool_call.id)
             return None  # Automatic handoff is disabled; a foreground command is still allowed.

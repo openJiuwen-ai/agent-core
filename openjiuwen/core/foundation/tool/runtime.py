@@ -88,6 +88,15 @@ _current: ContextVar[tuple[ToolCard, asyncio.Task | None, _Invocation] | None] =
 )
 
 
+def background_request_value(tool: Tool, inputs: dict[str, Any]) -> object:
+    """Read the explicit flag, preferring the public name even when it is false."""
+    for attr in ("background_request_parameter", "background_request_alias"):
+        name = getattr(tool, attr, None)
+        if isinstance(name, str) and name in inputs:
+            return inputs[name]
+    return False
+
+
 def current_tool_execution(card: ToolCard) -> _Invocation | None:
     """Return the managed invocation only to its tool in its own task."""
     active = _current.get()
@@ -147,8 +156,7 @@ class ToolRuntime:
 
     @staticmethod
     def _foreground_wait(tool: Tool, policy: ToolBackgroundConfig, inputs: dict[str, Any]) -> float | None:
-        parameter = getattr(tool, "background_request_parameter", None)
-        if isinstance(parameter, str) and inputs.get(parameter) is True:
+        if background_request_value(tool, inputs) is True:
             return 0.0
         if not policy.allow_auto_background:
             return None

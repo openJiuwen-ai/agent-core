@@ -18,7 +18,7 @@ from typing import (
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import sys_operation_logger
 from openjiuwen.core.foundation.tool.base import Tool, ToolBackgroundConfig
-from openjiuwen.core.foundation.tool.runtime import current_tool_execution
+from openjiuwen.core.foundation.tool.runtime import background_request_value, current_tool_execution
 from openjiuwen.core.sys_operation import SysOperation
 from openjiuwen.core.sys_operation.managed_shell import managed_shell_scope, supports_managed_shell
 from openjiuwen.harness.prompts.tools import build_tool_card
@@ -56,7 +56,7 @@ class _PowerShellInputs:
     command: str
     timeout: int
     workdir: str
-    background: bool
+    run_in_background: bool
     max_output_chars: int
     description: str
 
@@ -64,7 +64,8 @@ class _PowerShellInputs:
 class PowerShellTool(Tool):
     """PowerShell command executor with truncation, permissions, and security checks."""
 
-    background_request_parameter = "background"
+    background_request_parameter = "run_in_background"
+    background_request_alias = "background"
 
     def __init__(
             self,
@@ -123,21 +124,20 @@ class PowerShellTool(Tool):
         max_chars = max(200, max_chars)
         return max(200, min(value, max_chars))
 
-    @staticmethod
-    def _parse_inputs(inputs: Dict[str, Any]) -> _PowerShellInputs:
+    def _parse_inputs(self, inputs: Dict[str, Any]) -> _PowerShellInputs:
         """Parse and clamp tool inputs."""
         return _PowerShellInputs(
             command=(inputs.get("command") or "").strip(),
-            timeout=PowerShellTool._resolve_timeout(inputs.get("timeout", 300)),
+            timeout=self._resolve_timeout(inputs.get("timeout", 300)),
             workdir=inputs.get("workdir", ""),
-            background=bool(inputs.get("background", False)),
-            max_output_chars=PowerShellTool._resolve_max_output_chars(inputs.get("max_output_chars", 20000)),
+            run_in_background=bool(background_request_value(self, inputs)),
+            max_output_chars=self._resolve_max_output_chars(inputs.get("max_output_chars", 20000)),
             description=inputs.get("description", ""),
         )
 
     def get_call_timeout(self, inputs: dict[str, Any], *, default_timeout: float) -> float:
         """Allow the foreground command budget plus process cleanup time."""
-        if inputs.get("background"):
+        if background_request_value(self, inputs):
             return default_timeout
         timeout = self._resolve_timeout(inputs.get("timeout", 300))
         return float(timeout + _CALL_TIMEOUT_GRACE_SECONDS)
@@ -181,7 +181,7 @@ class PowerShellTool(Tool):
             sys_operation_logger.debug("PowerShellTool: %s - %s", p.description, p.command)
 
         # Preserve the old PID-only contract when no managed execution is attached.
-        if p.background and execution is None:
+        if p.run_in_background and execution is None:
             res = await self._operation.shell().execute_cmd_background(
                 p.command,
                 cwd=resolved_cwd,
