@@ -18,6 +18,7 @@ import os
 import re
 import stat
 import tempfile
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -2543,6 +2544,25 @@ class PersonalContext:
 
             if maintenance_cancelled():
                 return committed_cursor
+            if not pipeline_work_enqueued.is_set():
+                from .context_guidance import try_refresh_guidance
+
+                guidance_stopped = threading.Event()
+                try:
+                    await asyncio.to_thread(
+                        try_refresh_guidance, self._home / "workspace" / "context", home=self._home,
+                        source_root=self._home / "workspace" / "source-meta", unchanged=True, published=True,
+                        max_subdirectories=self._config.max_subdirectories_per_directory,
+                        cancelled=lambda: guidance_stopped.is_set() or maintenance_cancelled(),
+                    )
+                except asyncio.CancelledError:
+                    # The source checkpoint is already durable. Presentation
+                    # cannot turn this round into an abort or repeated commit.
+                    return committed_cursor
+                except Exception as exc:
+                    logger.warning("PersonalContext root guidance deferred (%s)", type(exc).__name__)
+                finally:
+                    guidance_stopped.set()
             try:
                 from openjiuwen.harness.personal_context.context_capacity import run_capacity_maintenance
 

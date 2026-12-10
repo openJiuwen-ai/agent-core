@@ -355,8 +355,8 @@ def _snippet(text: str, query: str, query_terms: Sequence[str]) -> str:
     return f"{prefix}{collapsed[start:end]}{suffix}"
 
 
-def read_context_graph_page(home: Path, node_id: str) -> dict[str, object]:
-    """Read one published Markdown page selected by its graph node ID."""
+def context_page_path(home: Path, node_id: str) -> Path:
+    """Validate a published Markdown target without reading its body."""
 
     if not isinstance(node_id, str):
         _graph_error("PersonalContext graph page node ID is invalid")
@@ -381,7 +381,18 @@ def read_context_graph_page(home: Path, node_id: str) -> dict[str, object]:
         _graph_error("PersonalContext Context is not ready")
     if not _read_graph_text(context_root, description).strip():
         _graph_error("PersonalContext Context is not ready")
-    markdown = _read_graph_text(context_root, context_root.joinpath(*path.parts))
+    target = context_root.joinpath(*path.parts)
+    _check_graph_path(context_root, target)
+    if not target.is_file() or target.stat().st_size > _MAX_GRAPH_FILE_BYTES:
+        _graph_error("PersonalContext graph file is missing or exceeds the safety limit")
+    return target
+
+
+def read_context_graph_page(home: Path, node_id: str) -> dict[str, object]:
+    """Read one published Markdown page selected by its graph node ID."""
+    target = context_page_path(home, node_id)
+    relative = node_id.removeprefix("page:")
+    markdown = _read_graph_text(home / "workspace" / "context", target)
     title, _headings = _page_heading_fields(relative, markdown)
     return {
         "node_id": node_id,
@@ -409,10 +420,21 @@ def search_context_graph(home: Path, query: str) -> dict[str, object]:
                 "title": page[1],
                 "path": page[0],
                 "snippet": _snippet(page[2], query, query_terms),
+                "offset": _match_offset(page[2], query, query_terms),
             }
             for page in ranked[:_MAX_SEARCH_RESULTS]
         ]
     }
+
+
+def _match_offset(text: str, query: str, terms: Sequence[str]) -> int:
+    """Return a reliable line window near a literal query or indexed term."""
+    lines = text.splitlines()
+    for needles in ((query.casefold(),), tuple(terms)):
+        for index, line in enumerate(lines):
+            if any(needle and needle in line.casefold() for needle in needles):
+                return max(0, index - 3)
+    return 0
 
 
 __all__ = [
