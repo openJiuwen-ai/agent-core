@@ -23,6 +23,8 @@ from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.tool import Input, Output, Tool, ToolCard
 from openjiuwen.core.foundation.tool.base import render_payload_text
+from openjiuwen.core.foundation.tool.timeout import resolve_subagent_timeout
+from openjiuwen.core.session import get_current_session
 from openjiuwen.core.session.agent import Session, create_agent_session
 from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
 from openjiuwen.core.single_agent.rail.base import (
@@ -31,6 +33,7 @@ from openjiuwen.core.single_agent.rail.base import (
     current_usage_invocation_id,
     reset_usage_delegation,
 )
+from openjiuwen.harness.browser_task_deadline import browser_task_budget_s, browser_task_type
 from openjiuwen.harness.execution_subject import (
     ExecutionSubject,
     current_execution_subject,
@@ -42,7 +45,7 @@ from openjiuwen.harness.subagent_lifecycle import (
     cleanup_subagent_task_resources,
     prepare_subagent_task_resources,
 )
-from openjiuwen.harness.subagent_type import resolve_subagent_type_name
+from openjiuwen.harness.subagent_type import canonical_subagent_key, resolve_subagent_type_name
 from openjiuwen.harness.tools.base_tool import ToolOutput
 
 try:
@@ -53,8 +56,7 @@ except Exception:  # pragma: no cover - browser runtime is optional here
     browser_agent_log_info = None
 
 
-# Keep one delegation above the browser runtime's 540-second complex-task
-# slice so startup, state reconciliation, and final result assembly can finish.
+# Generic synchronous delegation fallback; browser queries have their own deadline.
 DEFAULT_SUBAGENT_TASK_TIMEOUT_S = 720.0
 EXECUTION_DEADLINE_STATE_KEY = "__subagent_execution_deadline_at__"
 BROWSER_PARENT_QUERY_STATE_KEY = "__browser_parent_user_query__"
@@ -91,8 +93,7 @@ _BROWSER_QUERY_STATE_KEY = "__browser_query_delegation_state__"
 # Last resume_context per cua sub-session, keyed by resume_task_id, so a
 # resumed delegation can carry the retained desktop context into its query.
 _CUA_DELEGATION_STATE_KEY = "__cua_delegation_state__"
-_BROWSER_SIMPLE_QUERY_BUDGET_S = 240.0
-_BROWSER_COMPLEX_QUERY_BUDGET_S = 600.0
+_BROWSER_RESULT_GRACE_S = 5.0
 _BROWSER_QUERY_RESUME_LIMIT = 1
 
 # Subagent types that support an explicit resume_task_id opt-in instead of a
@@ -242,12 +243,13 @@ class TaskTool(Tool):
 
     def get_call_timeout(self, inputs: dict, *, default_timeout: float) -> float:
         """Use the selected subagent type's whole-task deadline."""
-        from openjiuwen.core.foundation.tool.timeout import resolve_subagent_timeout
-
-        return resolve_subagent_timeout(
-            self.parent_agent, str(inputs.get("subagent_type", "")).strip(),
-            "task_timeout_s", default_timeout,
-        )
+        name = str(inputs.get("subagent_type", "")).strip()
+        if canonical_subagent_key(name) == "browseragent" and (
+            resolve_subagent_type_name(self.parent_agent, name, self._allowed_subagent_types) == "browser_agent"
+        ):
+            # Only the transport gets grace for cancellation cleanup and the retained result.
+            return self._browser_call_budget(inputs) + _BROWSER_RESULT_GRACE_S
+        return resolve_subagent_timeout(self.parent_agent, name, "task_timeout_s", default_timeout)
 
     @staticmethod
     def _build_sub_session_id(
@@ -333,33 +335,44 @@ class TaskTool(Tool):
         fallback = f"{parent_session_id}\x1f{str(task_description or '').strip()}"
         return f"fallback-{hashlib.sha256(fallback.encode('utf-8')).hexdigest()[:20]}"
 
-    @staticmethod
-    def _browser_query_budget(task_description: Any) -> float:
-        normalized = str(task_description or "").lower()
-        complex_tokens = (
-            "compare",
-            "filter",
-            "sort",
-            "form",
-            "checkout",
-            "cart",
-            "login",
-            "select",
-            "submit",
-            "比较",
-            "对比",
-            "筛选",
-            "排序",
-            "表单",
-            "购物车",
-            "登录",
-            "选择",
-            "提交",
-            "预订",
-        )
-        if any(token in normalized for token in complex_tokens):
-            return _BROWSER_COMPLEX_QUERY_BUDGET_S
-        return _BROWSER_SIMPLE_QUERY_BUDGET_S
+    def _browser_budget(self, tier: str) -> float:
+        budget = browser_task_budget_s(self.parent_agent, tier)
+        # Preserve explicit operator ceilings, not the generic card's implicit 720s default.
+        config = getattr(self.parent_agent, "deep_config", None)
+        overrides = getattr(getattr(config, "tool_call_timeouts", None), "tools", {})
+        if isinstance(overrides, dict) and "task_tool" in overrides:
+            ceiling = overrides.get("task_tool")
+            if ceiling is None:
+                from openjiuwen.core.single_agent.ability_manager import MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
+
+                return min(budget, MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT)
+        elif os.getenv(SUBAGENT_TASK_TIMEOUT_ENV):
+            ceiling = resolve_subagent_task_timeout_s()
+        else:
+            return budget
+        return min(budget, resolve_subagent_timeout(self.parent_agent, "browser_agent", "task_timeout_s", ceiling))
+
+    def _browser_call_budget(self, inputs: dict) -> float:
+        task = inputs.get("task_description")
+        resume_id = str(inputs.get("resume_task_id") or "").strip()
+        session = get_current_session()
+        if isinstance(session, Session):
+            query_id = self._browser_query_id(session.get_session_id(), task)
+            _, record = self._find_browser_query_record(self._load_browser_query_records(session), query_id, resume_id)
+            now = time.time()
+            if record and record.get("deadline_at"):
+                remaining = float(record["deadline_at"]) - now
+            else:
+                remaining = self._browser_budget(browser_task_type(task))
+            outer_deadline = session.get_state(EXECUTION_DEADLINE_STATE_KEY)
+            if isinstance(outer_deadline, (int, float)) and outer_deadline > 0:
+                remaining = min(remaining, outer_deadline - now)
+            return max(0.0, remaining)
+        elif resume_id:
+            # A caller outside the agent context cannot inspect the saved query here.
+            # invoke() still enforces the original absolute deadline from its explicit session.
+            return max(self._browser_budget(tier) for tier in ("simple", "complex"))
+        return self._browser_budget(browser_task_type(task))
 
     @staticmethod
     def _load_browser_query_records(parent_session: Session) -> dict[str, dict[str, Any]]:
@@ -603,7 +616,7 @@ class TaskTool(Tool):
                     reason="resume_task_id has no browser query state in this parent session",
                 )
             started_at = time.time()
-            budget_s = self._browser_query_budget(task_description)
+            budget_s = self._browser_budget(browser_task_type(task_description))
             outer_deadline = parent_session.get_state(EXECUTION_DEADLINE_STATE_KEY)
             deadline_at = started_at + budget_s
             if isinstance(outer_deadline, (int, float)) and outer_deadline > 0:
@@ -1080,12 +1093,7 @@ class TaskTool(Tool):
                         subagent_type=normalized_type,
                     )
                 remaining = None
-                if browser_query is not None:
-                    remaining = max(0.0, min(
-                        DEFAULT_SUBAGENT_TASK_TIMEOUT_S - 5.0,
-                        float(browser_query.record["deadline_at"]) - time.time() - 1.0,
-                    ))
-                elif normalized_type == "cua_agent":
+                if normalized_type == "cua_agent":
                     # Stop before the tool-call ceiling fires: a desktop run
                     # that ran out of time still has its session (and every
                     # snapshot/action so far) checkpointed under
@@ -1128,11 +1136,9 @@ class TaskTool(Tool):
                     raise
                 from openjiuwen.harness.tools.browser_move.playwright_runtime.runtime import BrowserRuntimeRail
 
-                expired = task_timeout is not None and task_timeout.expired()
                 failure = BrowserRuntimeRail.model_failure_details(exc)
-                reason = "task_deadline_exhausted" if expired else failure["code"]
                 result = BrowserRuntimeRail.interrupted_task_result(
-                    child_session, reason, failure=None if expired else failure,
+                    child_session, failure["code"], failure=failure,
                 )
                 return self._build_task_output(
                     result, normalized_type=normalized_type, sub_session_id=sub_session_id,
@@ -1302,7 +1308,10 @@ class TaskTool(Tool):
             parent_session=parent_session,
             browser_query=browser_query,
         )
-        outer_deadline = parent_session.get_state(EXECUTION_DEADLINE_STATE_KEY)
+        outer_deadline = (
+            browser_query.record["deadline_at"] if browser_query is not None
+            else parent_session.get_state(EXECUTION_DEADLINE_STATE_KEY)
+        )
         remaining = None
         if isinstance(outer_deadline, (int, float)) and outer_deadline > 0:
             remaining = max(0.0, outer_deadline - time.time())
