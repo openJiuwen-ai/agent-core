@@ -195,6 +195,7 @@ generated: true
 | [D-20261110-1903-team-goal-mode](active/D-20261110-1903-team-goal-mode/design.md) | Team Leader 与成员 Goal 模式设计方案 | in-development | alan_cheng | harness | 2026-11-10 |
 | [D-20261112-1120-goal-assessment-isolation](active/D-20261112-1120-goal-assessment-isolation/design.md) | Goal 独立评估的轨迹与执行上下文隔离 | in-development | alan_cheng | observability | 2026-11-12 |
 | [D-20261125-1725-team-prompt-event-identity](active/D-20261125-1725-team-prompt-event-identity/design.md) | Team 子 Agent Prompt 事件与复合身份恢复设计方案 | in-development | yangzequ | core | 2026-11-25 |
+| [D-20261129-1937-tool-undo](active/D-20261129-1937-tool-undo/design.md) | 工具操作撤销清单设计方案 | in-development | Song Haoran | harness | 2026-12-09 |
 
 ### 开发后 (archive)
 
