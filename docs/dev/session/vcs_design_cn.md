@@ -242,8 +242,7 @@ async def _restore_at_event(target):
 agent session 的 state（kv dict）与 context（messages 是 pydantic `BaseMessage`，可 `model_dump`）
 都能安全 JSON 化。vcs **全程仅 JSON**：记录类型用 pydantic 承载，免手写编解码、自带结构校验。
 
-pickle 只属于 workflow / graph 场景——`core/graph/store/serde.py` 的 `create_serializer("json")`
-故意抛错，因为图的 `channel_values` 含非 JSON 对象。vcs 不碰这条线。
+pickle 仍作为 workflow / graph 场景的默认序列化方式（以兼容图 `channel_values` 中可能携带的任意 Python 对象）；`core/graph/store/serde.py` 的 `create_serializer("json")` 也已开放为可选配置，适用于状态与通道值均 JSON 可序列化的可审计部署场景。vcs 本身则全程仅使用 JSON。
 
 ---
 
