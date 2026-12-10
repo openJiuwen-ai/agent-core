@@ -330,6 +330,18 @@ class TaskScheduler:
             session: Session object
             error_message: Error message to publish
         """
+        # The error may originate from a step *after* a terminal transition
+        # (e.g. the completion-event publish), in which case the task already
+        # reached its real outcome — rewriting it as FAILED would turn a
+        # completed task into a failure and drop the interaction event.
+        tasks = await self._task_manager.get_task(TaskFilter(task_id=task_id))
+        if tasks and tasks[0].status in (TaskStatus.COMPLETED, TaskStatus.INPUT_REQUIRED, TaskStatus.CANCELED):
+            logger.info(
+                f"Task {task_id} already reached terminal status {tasks[0].status}; "
+                "not overwriting it with FAILED"
+            )
+            return
+
         # Update task status to FAILED
         await self._task_manager.update_task_status(task_id, TaskStatus.FAILED, error_message=error_message)
 
