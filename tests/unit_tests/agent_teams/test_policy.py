@@ -103,9 +103,11 @@ def test_leader_policy_requires_blocking_user_decision_gate(language):
         assert "用户裁决闸" in policy
         assert "ask_user" in policy
         assert "默认 X" in policy
-        assert "blocked" in policy
+        assert "用户未回答时，相关实现任务一律不创建、不派发" in policy
+        assert 'update_task(status="cancelled")' in policy
     else:
         assert "User-decision gate" in policy
         assert "ask_user" in policy
         assert "default to X" in policy
-        assert "blocked" in policy
+        assert "If the user does not answer, do not create or dispatch" in policy
+        assert 'update_task(status="cancelled")' in policy
