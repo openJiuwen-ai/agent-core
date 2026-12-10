@@ -613,3 +613,14 @@ class TestLocalFunctionPublicIdentity:
         assert isinstance(f, LocalFunction)
         assert f.name == "doubler"
         assert f.func is body
+
+    def test_support_args_param_preserves_defaulted_positional_params(self):
+        import inspect
+        from openjiuwen.core.foundation.tool.function.function import support_args_param
+
+        def sample(a: int, b: int = 10, *args, flag: bool = False):
+            return (a, b, args, flag)
+
+        wrapped = support_args_param("args", inspect.signature(sample).parameters, sample)
+        assert wrapped(a=1, b=20, args=[30, 40], flag=True) == (1, 20, (30, 40), True)
+        assert wrapped(a=1, args=[30, 40]) == (1, 10, (30, 40), False)

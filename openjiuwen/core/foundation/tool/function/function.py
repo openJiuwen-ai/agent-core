@@ -25,15 +25,16 @@ def support_args_param(arg_param_name: str, parameters, func: Callable) -> Calla
                 if param.kind == inspect.Parameter.VAR_POSITIONAL:
                     used_params.add(param_name)
                     continue
-                if param_name in params_dict:
-                    if param.kind in (inspect.Parameter.POSITIONAL_ONLY,
-                                      inspect.Parameter.POSITIONAL_OR_KEYWORD):
+                if param.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                                  inspect.Parameter.POSITIONAL_OR_KEYWORD):
+                    if param_name in params_dict:
                         used_params.add(param_name)
-                        if param.default == inspect.Parameter.empty:
-                            positional_args.append(params_dict[param_name])
-                    elif param.kind is not inspect.Parameter.KEYWORD_ONLY:
-                        used_params.add(param_name)
-                        keyword_args[param_name] = params_dict[param_name]
+                        positional_args.append(params_dict[param_name])
+                    elif param.default != inspect.Parameter.empty:
+                        positional_args.append(param.default)
+                elif param_name in params_dict and param.kind is not inspect.Parameter.KEYWORD_ONLY:
+                    used_params.add(param_name)
+                    keyword_args[param_name] = params_dict[param_name]
             if len(used_params) < len(params_dict):
                 for param_name, param in params_dict.items():
                     if param_name not in used_params:
