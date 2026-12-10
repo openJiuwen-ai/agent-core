@@ -20,6 +20,7 @@ from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client im
 from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
 from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, SystemMessage, UserMessage
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
+from openjiuwen.core.foundation.llm.schema.stream_event import ModelStreamEvent, ModelStreamEventKind
 from openjiuwen.core.foundation.llm.schema.config import LLMApiMode
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.session.agent import Session
@@ -532,6 +533,33 @@ async def test_stream_context_overflow_replays_only_before_the_first_chunk(first
             assert requests[1]["messages"] is messages
             assert state.proposals.active.disabled_reason == "context_overflow"
     assert _MARKER in str(requests[0]["messages"])
+
+
+@pytest.mark.asyncio
+async def test_stream_context_overflow_after_typed_updates_alone_still_replays():
+    model = primary()
+    model.model_config.max_tokens = None
+    started = ModelStreamEvent(kind=ModelStreamEventKind.RESPONSE_STARTED, response_id="resp_1")
+    updates_only = AssistantMessageChunk(stream_events=[started])
+    requests = []
+
+    async def stream(messages, **kwargs):
+        requests.append(messages)
+        if len(requests) == 1:
+            yield updates_only
+            raise overflow_error()
+        yield AssistantMessageChunk(content="recovered")
+
+    model.stream = stream
+    messages = [UserMessage(content="task")]
+    with active_batch() as state:
+        chunks = [chunk async for chunk in ProposalModel(model).stream(messages)]
+        assert state.proposals.active.disabled_reason == "context_overflow"
+    # The updates showed no answer, so the original request was still asked.
+    assert [chunk.content for chunk in chunks] == ["", "recovered"]
+    assert chunks[0] is updates_only
+    assert len(requests) == 2
+    assert requests[1] is messages
 
 
 @pytest.mark.asyncio
