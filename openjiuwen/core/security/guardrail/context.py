@@ -176,7 +176,8 @@ class BertBinaryParser(ModelOutputParser):
                 logits = model_output["logits"]
                 if isinstance(logits, (list, tuple)) and len(logits) >= 2:
                     import math
-                    exp_logits = [math.exp(x) for x in logits]
+                    max_logit = max(logits)
+                    exp_logits = [math.exp(x - max_logit) for x in logits]
                     sum_exp = sum(exp_logits)
                     probs = [e / sum_exp for e in exp_logits] if sum_exp > 0 else [0.5, 0.5]
                     predicted_class = 1 if probs[1] > probs[0] else 0
