@@ -109,7 +109,10 @@ Browser 的完整工具、Rails、运行时与宿主接入统一见
 12. **取消必须停止执行者**：ReAct stream 消费者取消或 `aclose` 时取消并等待 producer；
     TaskTool 和 callback/session 包装器关闭内层生成器。清理任务 observer 后才释放占用。
     宿主可在 `run.context.extra.execution_deadline_at` 传入 epoch 秒；TaskTool 将其传给
-    Browser query 并限制调用剩余时长。未设置时保持原有任务预算。
+    Browser query 并限制调用剩余时长。Browser 默认简单/复杂任务分别为 300/600 秒；
+    父 agent 可按 `subagent_timeouts["browser_agent"]` 的 `simple_task_timeout_s` 和
+    `complex_task_timeout_s` 覆盖。首次派发固定绝对截止时间；启动、模型、动作、等待和定向续跑
+    共用它。外层调用仅额外留 5 秒交还结果，不给网页操作额外时间，其他类型不使用这两个字段。
     Browser TaskTool 持有显式 child Session，使超时可返回既有证据的 partial；取消保存已读结果
     后继续传播 CancelledError，不能继续网页动作。非 Browser 子代理仍沿用原有派发行为。
 13. **观察属于任务和来源**：沿用现有观察记录，保留 query、来源 URL、generation 和原文。

@@ -310,6 +310,11 @@ Use `build_runtime_settings(instance)` to resolve everything from environment va
 
 ## class openjiuwen.harness.tools.browser_move.playwright_runtime.config.BrowserRunGuardrails
 
+Whole-query deadlines are independent of individual tool timeouts. On the parent agent,
+`subagent_timeouts={"browser_agent": {"simple_task_timeout_s": 900, "complex_task_timeout_s": 1800}}`
+overrides the default 300 / 600 seconds. A focused resume uses the original absolute deadline;
+startup, inference and the time between calls all count. A shorter host deadline still wins.
+
 ```python
 @dataclass
 class BrowserRunGuardrails
