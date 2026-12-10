@@ -457,6 +457,21 @@ async def test_paid_invoke_bocha_success(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_paid_invoke_bocha_null_data_payload_is_tolerated(monkeypatch):
+    """A 200 response with ``"data": null`` must degrade to an empty answer, not crash."""
+    monkeypatch.setenv("BOCHA_API_KEY", "test-bocha-key")
+    body = json.dumps({"code": 200, "msg": None, "data": None}).encode("utf-8")
+    _patch_request(monkeypatch, lambda method, url, json_body: _resp(200, body))
+
+    tool = WebPaidSearchTool(language="cn")
+    result = await tool.invoke({"query": "test query", "provider": "bocha"})
+
+    # Empty payload degrades to the provider-failed path instead of crashing.
+    assert "no usable result payload" in result
+    assert "NoneType" not in result
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("provider", "key_env", "url_env", "official_url"),
     [
