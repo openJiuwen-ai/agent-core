@@ -613,3 +613,18 @@ class TestLocalFunctionPublicIdentity:
         assert isinstance(f, LocalFunction)
         assert f.name == "doubler"
         assert f.func is body
+
+    def test_schema_extractor_handles_self_referential_pydantic_model(self):
+        from typing import Optional
+        from pydantic import BaseModel
+        from openjiuwen.core.foundation.tool.utils.callable_schema_extractor import CallableSchemaExtractor
+
+        class TreeNode(BaseModel):
+            name: str
+            child: Optional["TreeNode"] = None
+
+        TreeNode.model_rebuild()
+        schema = CallableSchemaExtractor.get_base_model_schema(TreeNode)
+        assert schema["type"] == "object"
+        assert "name" in schema["properties"]
+        assert "child" in schema["properties"]
