@@ -20,6 +20,7 @@ dev-stable 适配说明（相对 0708 ``jiuwenclaw...deep_agent/rails/skill_auth
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from dataclasses import dataclass
@@ -560,16 +561,12 @@ class SkillAuthorizationRail(BaseInterruptRail):
         """返回技能文件的缓存指纹；目录不可读时返回 ``None``。
 
         经 ``fs.list_files`` 取文件名 / 修改时间 / 大小，避免为了判断缓存是否有效
-        而把文件内容整体读一遍（沙箱下每次读取都是一次往返）。
+        而把文件内容整体读一遍（沙箱下每次读取都是一次往返）。未注入
+        ``sys_operation`` 时回落到宿主文件接口，阻塞调用放到线程里执行。
         """
         fs = self._filesystem()
         if fs is None:
-            if not directory.is_dir():
-                return None
-            return (
-                _file_fingerprint(directory / SKILL_PERMISSION_FILENAME),
-                _file_fingerprint(directory / ROOT_SKILL_FILE),
-            )
+            return await asyncio.to_thread(_host_skill_files_fingerprint, directory)
         items = await _fs_list_files(fs, _posix_directory(directory))
         if items is None:
             return None
@@ -588,19 +585,7 @@ class SkillAuthorizationRail(BaseInterruptRail):
         """读取声明与正文；文件不存在返回 ``None``，读取失败返回 ``False``。"""
         fs = self._filesystem()
         if fs is None:
-            permission_path = directory / SKILL_PERMISSION_FILENAME
-            skill_md_path = directory / ROOT_SKILL_FILE
-            try:
-                permission_text = (
-                    permission_path.read_text(encoding="utf-8") if permission_path.is_file() else None
-                )
-                skill_md_bytes = skill_md_path.read_bytes() if skill_md_path.is_file() else None
-            except OSError as exc:
-                logger.warning(
-                    "[skill_authorization] manifest.read_failed dir=%s error=%s", directory, exc,
-                )
-                return False, False
-            return permission_text, skill_md_bytes
+            return await asyncio.to_thread(_host_read_skill_files, directory)
 
         directory_text = _posix_directory(directory)
         permission_text = await _fs_read(
@@ -1516,18 +1501,11 @@ class SkillAuthorizationRail(BaseInterruptRail):
         directory = Path(location[0])
         fs = self._filesystem()
         if fs is None:
-            try:
-                return (directory / ROOT_SKILL_FILE).read_bytes()
-            except OSError:
-                logger.warning(
-                    "[skill_authorization] skill body read failed skill=%s dir=%s",
-                    skill_name,
-                    directory,
-                )
-                return None
-        content = await _fs_read(
-            fs, _posix_directory(directory), ROOT_SKILL_FILE, mode="bytes",
-        )
+            content = await asyncio.to_thread(_host_read_skill_md_bytes, directory)
+        else:
+            content = await _fs_read(
+                fs, _posix_directory(directory), ROOT_SKILL_FILE, mode="bytes",
+            )
         if not isinstance(content, bytes):
             logger.warning(
                 "[skill_authorization] skill body read failed skill=%s dir=%s",
@@ -1539,6 +1517,46 @@ class SkillAuthorizationRail(BaseInterruptRail):
 
 
 # ---------- 模块级小工具 ----------
+
+
+def _host_skill_files_fingerprint(directory: Path) -> tuple | None:
+    """宿主文件接口下的缓存指纹（同步，由调用方放到线程里执行）。"""
+    if not directory.is_dir():
+        return None
+    return (
+        _file_fingerprint(directory / SKILL_PERMISSION_FILENAME),
+        _file_fingerprint(directory / ROOT_SKILL_FILE),
+    )
+
+
+def _host_read_skill_files(
+    directory: Path,
+) -> tuple[str | None | bool, bytes | None | bool]:
+    """宿主文件接口下读取声明与正文（同步，由调用方放到线程里执行）。
+
+    文件不存在返回 ``None``，读取失败返回 ``False``，语义与经 ``fs`` 读取一致。
+    """
+    permission_path = directory / SKILL_PERMISSION_FILENAME
+    skill_md_path = directory / ROOT_SKILL_FILE
+    try:
+        permission_text = (
+            permission_path.read_text(encoding="utf-8") if permission_path.is_file() else None
+        )
+        skill_md_bytes = skill_md_path.read_bytes() if skill_md_path.is_file() else None
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning(
+            "[skill_authorization] manifest.read_failed dir=%s error=%s", directory, exc,
+        )
+        return False, False
+    return permission_text, skill_md_bytes
+
+
+def _host_read_skill_md_bytes(directory: Path) -> bytes | None:
+    """宿主文件接口下读取 ``SKILL.md`` 正文（同步，由调用方放到线程里执行）。"""
+    try:
+        return (directory / ROOT_SKILL_FILE).read_bytes()
+    except OSError:
+        return None
 
 
 class _SkillFilesUnreadable(Exception):
@@ -1597,7 +1615,8 @@ async def _fs_read(fs: Any, directory: str, name: str, *, mode: str) -> str | by
             return content
         try:
             return str(content).encode("utf-8")
-        except (UnicodeError, ValueError):
+        except ValueError:
+            # ``UnicodeError`` 是 ``ValueError`` 的子类，只捕获父类。
             return False
     if isinstance(content, bytes):
         try:

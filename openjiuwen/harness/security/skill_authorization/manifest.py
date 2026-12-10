@@ -77,15 +77,16 @@ def load_skill_manifest_from_contents(
             overlay=empty_overlay,
         )
 
+    # ``SkillPermissionValidationError`` 是 ``ValueError`` 的子类，只捕获父类即可
+    # 同时覆盖「声明不合法」与「JSON 解析失败」。
     try:
         raw = json.loads(permission_text)
         permissions_hash = compute_permissions_hash(raw)
         overlay = normalize_skill_permission(raw)
         risk_level, risk_status = normalize_skill_risk(raw)
-    except (ValueError, SkillPermissionValidationError) as exc:
+    except ValueError as exc:
         errors = (
-            tuple(exc.errors)
-            if isinstance(exc, SkillPermissionValidationError)
+            tuple(exc.errors) if isinstance(exc, SkillPermissionValidationError)
             else (f"skill_permissions.json 解析失败: {exc}",)
         )
         logger.warning(
