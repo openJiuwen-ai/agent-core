@@ -1693,7 +1693,7 @@ async def test_rules_preserves_existing_context_and_builds_layered_source_naviga
         root_text = (context_root / "description.md").read_text(encoding="utf-8")
         assert root_text.count("<!-- personal-context:navigation:start -->") == 1
         assert root_text.count("<!-- personal-context:navigation:end -->") == 1
-        assert root_text.index("<!-- personal-context:navigation:start -->") < root_text.index(root_body)
+        assert root_text.index(root_body) < root_text.index("<!-- personal-context:navigation:start -->")
         assert "已有主题/description.md" in root_text
         assert root_body in root_text
 

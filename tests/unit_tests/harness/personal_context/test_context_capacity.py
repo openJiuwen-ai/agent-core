@@ -919,7 +919,12 @@ async def test_eviction_keeps_cursor_but_source_update_can_publish_again(tmp_pat
             if "useful facts" in page.read_text(encoding="utf-8")
         ]
         assert published
-        result = maintain_capacity(home, limit_bytes=1000, commit_candidate=commit_candidate)
+        # Structured guidance must fit below the reclaim target while the body
+        # alone still exceeds capacity, so this exercises deletion and dedup.
+        limit_bytes = 4096
+        assert (root / "description.md").stat().st_size <= limit_bytes * 3 // 5
+        assert sum(page.stat().st_size for page in published) > limit_bytes
+        result = maintain_capacity(home, limit_bytes=limit_bytes, commit_candidate=commit_candidate)
         removed = [page for page in published if not page.exists()]
         if commit_candidate is not None:
             assert result["status"] == "succeeded" and result["removed_count"] > 0, result
