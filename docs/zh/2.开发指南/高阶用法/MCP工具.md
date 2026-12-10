@@ -136,6 +136,7 @@ McpServerConfig 包含以下核心配置项：
 | `params` | dict | 额外参数（如 StdioServerParameters 的 command/args） |
 | `auth_headers` | dict | HTTP认证Header（仅SSE/StreamableHttp） |
 | `auth_query_params` | dict[str, str] | HTTP认证Query参数 |
+| `allowed_tools` | list[str] \| None | 工具白名单（见 4.7） |
 
 ### 4.1 基于 SSE 的远程服务对接
 
@@ -233,6 +234,34 @@ result = await client.call_tool("solve_flowsheet", {"sim": "Sim 1"}, timeout=300
 ```
 
 **建议**：对合法运行数分钟的工具（仿真求解、批处理、模型推理），将 `call_timeout` 设为覆盖预期时长——短工具保持默认快速失败，长工具按配置的预算等待，而不是被连接级 HTTP 超时掐断。
+
+### 4.7 工具白名单（allowed_tools）
+
+一个 MCP 服务器可能托管大量工具，全部注入上下文会占用 token 且扩大误调用面。`allowed_tools` 控制**哪些工具进入模型上下文**：
+
+- 填写**服务器上的底层工具名**（不带 `mcp_<server_name>_` 前缀）；
+- `None`（默认）：加载服务器列出的全部工具，行为与历史版本完全一致；
+- `[]`：一个工具都不加载；
+- 白名单外的工具既不会出现在模型可见的工具列表中，被调用时也会被直接拦截报错；
+- 配置了服务器上不存在的工具名会被静默忽略。
+
+```python
+mcp_config = McpServerConfig(
+    server_id="power-grid-server",
+    server_name="power-grid",
+    server_path="http://127.0.0.1:8001/mcp",
+    client_type="streamable-http",
+    allowed_tools=["get_node_voltage"],  # 服务器上有 10 个工具，只暴露这一个
+)
+```
+
+> 注意：`allowed_tools` 是 Agent 级（AbilityManager）过滤，工具仍会注册进全局资源注册表。
+> 注册表存储的配置会剥离该字段（只保留连接身份），因此多个 Agent 共享同一 `server_id`
+> 时可以各自配置不同的白名单、互不继承；仅 `allowed_tools` 不同的重复注册也不会触发
+> 配置一致性校验报错（连接参数不同仍会报错）。对已挂载的同名 server 重复 `add()` 时，
+> 挂载保持首个配置，但入参声明的白名单仍会生效——策略应用到已挂载 server 的
+> `server_id` 上（`server_id` 缺省时会重新生成，故按入参 id 落键将不可见），可用于
+> 收紧，且不会产生孤儿策略条目。
 
 ---
 
