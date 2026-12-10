@@ -110,6 +110,7 @@ class OpenAIAccountModelClient(BaseModelClient):
         session_id = kwargs.pop("session_id", None)
         kwargs.pop("request_purpose", None)
         kwargs.pop("context_operation_id", None)
+        kwargs.pop("_dynamic_tool_names", None)
 
         body = self._build_openai_account_request_body(
             messages=messages,
@@ -187,6 +188,7 @@ class OpenAIAccountModelClient(BaseModelClient):
         session_id = kwargs.pop("session_id", None)
         kwargs.pop("request_purpose", None)
         kwargs.pop("context_operation_id", None)
+        kwargs.pop("_dynamic_tool_names", None)
 
         body = self._build_openai_account_request_body(
             messages=messages,

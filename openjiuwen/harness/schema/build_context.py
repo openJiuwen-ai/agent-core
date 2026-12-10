@@ -36,6 +36,10 @@ class BuildContext:
         member_card_id: Resolved agent card id, used to namespace tool ids.
         project_dir: Resolved project root directory, when members are built
             against a code project (e.g. the ``lsp`` rail roots here).
+        request_metadata: Host-provided request metadata. Recognised key:
+            ``parent_session_id`` — the main-session id that requested the
+            team, stamped on the team root span as
+            ``openjiuwen.session.parent_id`` (read by the team runner).
         extras: Escape-hatch mapping for platform handles when subclassing is
             not convenient.
     """
@@ -46,6 +50,7 @@ class BuildContext:
     workspace: Optional["Workspace"] = None
     member_card_id: Optional[str] = None
     project_dir: Optional[str] = None
+    request_metadata: Optional[dict[str, Any]] = None
     extras: dict[str, Any] = field(default_factory=dict)
 
     def derive(self, **overrides: Any) -> "BuildContext":

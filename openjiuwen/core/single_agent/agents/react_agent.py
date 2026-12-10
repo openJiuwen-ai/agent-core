@@ -1837,6 +1837,17 @@ class ReActAgent(BaseAgent):
         if _max_tokens_override is not None:
             extra_kwargs["max_tokens"] = _max_tokens_override
 
+        # Observability: report registry abilities callable this round that the
+        # request's ``tools`` param does not declare (prompt-guided MCP
+        # connector tools / tools_search-invoke_tool flows). Callback-only
+        # kwarg; every model client filters it out of the provider request.
+        try:
+            extra_kwargs["_dynamic_tool_names"] = self.ability_manager.list_undeclared_tool_names(
+                ctx.inputs.tools,
+            )
+        except Exception:
+            logger.debug("Failed to collect undeclared registry tool names", exc_info=True)
+
         if not ctx.extra.get("_streaming"):
             try:
                 ai_message = await llm.invoke(

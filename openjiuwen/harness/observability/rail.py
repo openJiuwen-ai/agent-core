@@ -82,6 +82,7 @@ from openjiuwen.extensions.observability.semconv import (
     OJ_REQUEST_ID,
     OJ_RUN_ID,
     OJ_SESSION_ID,
+    OJ_SESSION_PARENT_ID,
     OJ_EXECUTION_SUBJECT_DISPLAY_NAME,
     OJ_EXECUTION_SUBJECT_ID,
     OJ_EXECUTION_SUBJECT_KIND,
@@ -1123,6 +1124,7 @@ class AgentObservabilityRail(DeepAgentRail):
             for key in (
                 GEN_AI_CONVERSATION_ID,
                 OJ_SESSION_ID,
+                OJ_SESSION_PARENT_ID,
                 OJ_REQUEST_ID,
                 OJ_RUN_ID,
                 OJ_TURN_ID,

@@ -1900,6 +1900,10 @@ class OpenAIModelClient(BaseModelClient):
         """
         tracer_record_data = kwargs.pop("tracer_record_data", None)
         request_custom_headers = kwargs.pop("custom_headers", None)
+        # Callback-only kwarg consumed by the observability handler before this call;
+        # drop it at the entry so provider paths (e.g. the Responses API mode) never
+        # forward it as a request parameter.
+        kwargs.pop("_dynamic_tool_names", None)
         params: Dict[str, Any] = {}
         async_client = None
         try:
@@ -2103,6 +2107,10 @@ class OpenAIModelClient(BaseModelClient):
         """
         tracer_record_data = kwargs.pop("tracer_record_data", None)
         request_custom_headers = kwargs.pop("custom_headers", None)
+        # Callback-only kwarg consumed by the observability handler before this call;
+        # drop it at the entry so provider paths (e.g. the Responses API mode) never
+        # forward it as a request parameter.
+        kwargs.pop("_dynamic_tool_names", None)
         params: Dict[str, Any] = {}
         async_client = None
         try:

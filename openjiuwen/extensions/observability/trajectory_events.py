@@ -14,6 +14,7 @@ from opentelemetry import context as otel_context
 from opentelemetry.trace import Span, SpanKind, Status, StatusCode, Tracer, set_span_in_context
 
 from openjiuwen.extensions.observability.semconv import (
+    GEN_AI_REQUEST_MODEL,
     OJ_REQUEST_ID,
     OJ_RUN_ID,
     OJ_SESSION_ID,
@@ -57,6 +58,7 @@ def emit_native_trajectory_event(
     payload: dict[str, Any],
     subject_sequence: int | None = None,
     sequence_epoch: str | None = None,
+    extra_attributes: dict[str, Any] | None = None,
 ) -> Span | None:
     """Emit one immutable v2 event using the parent's concrete owner."""
     if not parent_span.is_recording():
@@ -110,10 +112,13 @@ def emit_native_trajectory_event(
         OJ_EXECUTION_SUBJECT_KIND,
         OJ_EXECUTION_SUBJECT_PARENT_ID,
         OJ_EXECUTION_SUBJECT_SESSION_ID,
+        GEN_AI_REQUEST_MODEL,
     ):
         value = parent_span.attributes.get(routing_key)
         if value not in (None, ""):
             attributes[routing_key] = value
+    if extra_attributes:
+        attributes.update(extra_attributes)
     for key, value in attributes.items():
         span.set_attribute(key, value)
     span.set_status(Status(StatusCode.OK))
@@ -166,6 +171,7 @@ def emit_context_window_commit(
     llm_span: Span,
     messages: list[dict[str, Any]],
     request_purpose: str,
+    model: str | None = None,
 ) -> Span | None:
     """Emit one ended context.window.commit child span."""
     session_id = str(llm_span.attributes.get(OJ_SESSION_ID) or "")
@@ -206,6 +212,15 @@ def emit_context_window_commit(
             payload["correlation_kind"] = "compaction"
         else:
             payload["transition_kind"] = "compaction"
+    # The event fires from the provider's LLM_INPUT hook, before the span
+    # enrichment layer is guaranteed to have stamped gen_ai.request.model on
+    # the parent (the invoke hook may not carry the model). Stamp the model
+    # on the child so the commit event is self-contained for trace pipelines
+    # that analyse spans without joining back to the parent llm.call.
+    extra_attributes: dict[str, Any] | None = None
+    model_name = str(model or "").strip()
+    if model_name and model_name.lower() != "unknown" and not llm_span.attributes.get(GEN_AI_REQUEST_MODEL):
+        extra_attributes = {GEN_AI_REQUEST_MODEL: model_name}
     return emit_native_trajectory_event(
         tracer=tracer,
         parent_span=llm_span,
@@ -213,6 +228,7 @@ def emit_context_window_commit(
         payload=payload,
         subject_sequence=sequence,
         sequence_epoch=sequence_epoch,
+        extra_attributes=extra_attributes,
     )
 
 

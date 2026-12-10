@@ -1527,6 +1527,44 @@ class AbilityManager:
             or name in self._mcp_servers
         )
 
+    def list_undeclared_tool_names(self, declared_tools: Optional[List[Any]] = None) -> List[str]:
+        """Ability registry names callable this round but not declared in the
+        model request's ``tools`` param.
+
+        MCP connector tools registered in ``self._tools`` under a bare
+        model-facing key are excluded from ``list_tool_info`` when the
+        connector is not served by the resource manager, so the model may
+        call them legally via prompt guidance or the ``tools_search`` /
+        ``invoke_tool`` meta tools while the request's ``tools`` param never
+        declares them. Observability reports this registry face so trace
+        consumers can tell a legal undeclared call from a hallucinated
+        tool name.
+
+        ``declared_tools`` accepts the ToolInfo / dict items the model
+        request carries in ``tools``. A declared name may be a sanitized
+        alias of a raw registry key; the aliased raw key counts as declared.
+        """
+        declared = set()
+        for tool in declared_tools or []:
+            name = getattr(tool, "name", None)
+            if name is None and isinstance(tool, dict):
+                function = tool.get("function")
+                if isinstance(function, dict):
+                    name = function.get("name")
+                if name is None:
+                    name = tool.get("name")
+            if name:
+                declared.add(str(name))
+        declared.update(
+            raw
+            for llm_name, raw in self._llm_tool_aliases.items()
+            if llm_name in declared
+        )
+        registered = set(self._tools)
+        registered.update(self._workflows)
+        registered.update(self._agents)
+        return sorted(registered - declared)
+
     def _resolve_model_tool_call_names(self, tool_calls: List[ToolCall]) -> List[ToolCall]:
         """Resolve model-facing sanitized names back to raw registered keys.
 
