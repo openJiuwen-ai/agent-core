@@ -30,6 +30,13 @@ from openjiuwen.harness.tools.shell.bash._tool import BashTool
 from openjiuwen.harness.tools.shell.powershell._tool import PowerShellTool
 
 
+_EXPECTED_RECEIPT = (
+    "Started background job {task_id}. You will be notified automatically when it finishes. "
+    "Do not poll the job, search for output files, or run sleep to wait. "
+    "If the user asked for the task ID, report it now. If there is no other work, end this turn."
+)
+
+
 @pytest_asyncio.fixture
 async def background_call(monkeypatch, tmp_path, request):
     use_powershell = getattr(request, "param", None) == "powershell"
@@ -108,7 +115,7 @@ print('y' * 75000 + 'stderr-tail', file=sys.stderr, flush=True)
 """)
     task_id = result.data["background_task_id"]
     assert receipt.tool_call_id == "call-1"
-    assert receipt.content == f"started background job {task_id}"
+    assert receipt.role == "tool" and receipt.content == _EXPECTED_RECEIPT.format(task_id=task_id)
     assert receipt.metadata == {"background_task_id": task_id, "background_pending": True}
     await runtime.abort_turn(sid, "turn-1")
     assert [task.task_id for task in runtime.list_running_tasks(sid)] == [task_id]
@@ -324,6 +331,7 @@ exit {exit_code}
                                  auto_after_ms=None if explicit else 450)
     assert result.success, receipt.content
     task_id = result.data["background_task_id"]
+    assert receipt.content == _EXPECTED_RECEIPT.format(task_id=task_id)
     assert receipt.tool_call_id == "call-1"
     assert receipt.metadata == {"background_task_id": task_id, "background_pending": True}
     runtime.mark_receipt_written(task_id)
