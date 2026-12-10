@@ -173,6 +173,20 @@ class Checkpointer(ABC):
         """Mark a replayed run idle when this run does not write step records."""
         return None
 
+    def forget_agent_steps(self, session_id: str) -> None:
+        """Drop in-process agent-step baselines for ``session_id``.
+
+        Default: no-op. Persistence backends free the RSS-held baseline while
+        keeping durable step keys so a later ``recover`` can rebuild state.
+
+        Call only after the session run is idle (e.g. adapter idle eviction).
+        Backends must not drop tracks that are still ``active``,
+        ``resume_pending``, or ``interrupted``: otherwise
+        ``post_agent_execute`` may skip step-key cleanup and a later
+        ``recover`` can replay stale increments over a newer blob.
+        """
+        return None
+
 
 class Storage(ABC):
     @abstractmethod

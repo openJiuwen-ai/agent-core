@@ -139,6 +139,138 @@ async def test_failed_write_keeps_baseline_and_next_record_covers_both_rounds():
 
 
 @pytest.mark.asyncio
+async def test_forget_session_drops_memory_track_but_keeps_kv_for_recover():
+    kv = MockKVStore()
+    storage = AgentStepStorage(kv)
+    session = make_session("s1", "agent-1")
+    set_msgs(session, ["q", "a1"])
+    await storage.append(session, kind="step", iteration=0, query="q")
+    assert storage.has_records(session) is True
+    before = list(keys(kv, "s1"))
+
+    storage.forget_session("s1")
+
+    assert storage.has_records(session) is False
+    assert keys(kv, "s1") == before
+
+    rebuilt = make_session("s1", "agent-1")
+    await storage.recover(rebuilt)
+    assert contents(rebuilt) == ["q", "a1"]
+    assert storage.has_records(rebuilt) is True
+
+
+@pytest.mark.asyncio
+async def test_forget_session_force_false_keeps_busy_tracks_only():
+    kv = MockKVStore()
+    storage = AgentStepStorage(kv)
+
+    idle = make_session("s-idle", "agent-1")
+    set_msgs(idle, ["q"])
+    await storage.append(idle, kind="step", iteration=0, query="q")
+    await storage.end(idle, interrupted=False)
+    assert storage.status(idle) == "idle"
+
+    active = make_session("s-active", "agent-1")
+    storage.begin(active)
+    set_msgs(active, ["q"])
+    await storage.append(active, kind="step", iteration=0, query="q")
+    assert storage.status(active) == "active"
+
+    interrupted = make_session("s-int", "agent-1")
+    set_msgs(interrupted, ["q"])
+    await storage.end(interrupted, interrupted=True)
+    assert storage.status(interrupted) == "interrupted"
+
+    pending = make_session("s-pend", "agent-1")
+    set_msgs(pending, ["q"])
+    await storage.append(pending, kind="step", iteration=0, query="q")
+    # Recover into a fresh storage view so status becomes resume_pending.
+    pending_store = AgentStepStorage(kv)
+    pending_reader = make_session("s-pend", "agent-1")
+    await pending_store.recover(pending_reader)
+    assert pending_store.status(pending_reader) == "resume_pending"
+
+    storage.forget_session("s-idle", force=False)
+    storage.forget_session("s-active", force=False)
+    storage.forget_session("s-int", force=False)
+    pending_store.forget_session("s-pend", force=False)
+
+    assert storage.has_records(idle) is False
+    assert storage.has_records(active) is True
+    assert storage.status(active) == "active"
+    assert storage.has_records(interrupted) is True
+    assert storage.status(interrupted) == "interrupted"
+    assert pending_store.has_records(pending_reader) is True
+    assert pending_store.status(pending_reader) == "resume_pending"
+
+    # force=True (release path) still drops busy tracks after keys are gone.
+    storage.forget_session("s-active", force=True)
+    assert storage.has_records(active) is False
+
+
+@pytest.mark.asyncio
+async def test_lru_evicts_coldest_idle_track_and_keeps_kv():
+    kv = MockKVStore()
+    storage = AgentStepStorage(kv, track_max=2)
+
+    s1 = make_session("s1", "agent-1")
+    s2 = make_session("s2", "agent-1")
+    s3 = make_session("s3", "agent-1")
+    for session, text in ((s1, "a"), (s2, "b"), (s3, "c")):
+        set_msgs(session, [text])
+        await storage.append(session, kind="step", iteration=0, query=text)
+        await storage.end(session, interrupted=False)
+
+    assert len(storage._tracks) == 2
+    assert storage.has_records(s1) is False  # coldest idle evicted
+    assert storage.has_records(s2) is True
+    assert storage.has_records(s3) is True
+    assert keys(kv, "s1")  # durable keys remain
+
+    rebuilt = make_session("s1", "agent-1")
+    await storage.recover(rebuilt)
+    assert contents(rebuilt) == ["a"]
+    assert storage.has_records(rebuilt) is True
+    # recover makes s1 hot; overflow drops another cold idle (s2).
+    assert len(storage._tracks) == 2
+    assert storage.has_records(s2) is False
+
+
+@pytest.mark.asyncio
+async def test_lru_does_not_evict_busy_tracks_when_over_capacity():
+    kv = MockKVStore()
+    storage = AgentStepStorage(kv, track_max=1)
+
+    busy = make_session("busy", "agent-1")
+    storage.begin(busy)
+    set_msgs(busy, ["q"])
+    await storage.append(busy, kind="step", iteration=0, query="q")
+    assert storage.status(busy) == "active"
+
+    for i in range(3):
+        idle = make_session(f"idle-{i}", "agent-1")
+        set_msgs(idle, [f"z{i}"])
+        await storage.append(idle, kind="step", iteration=0, query=f"z{i}")
+        await storage.end(idle, interrupted=False)
+
+    assert storage.has_records(busy) is True
+    assert storage.status(busy) == "active"
+    assert list(storage._tracks) == [("busy", "agent-1")]
+
+
+@pytest.mark.asyncio
+async def test_lru_disabled_when_track_max_none():
+    kv = MockKVStore()
+    storage = AgentStepStorage(kv, track_max=None)
+    for i in range(5):
+        session = make_session(f"s{i}", "agent-1")
+        set_msgs(session, [str(i)])
+        await storage.append(session, kind="step", iteration=0, query=str(i))
+        await storage.end(session, interrupted=False)
+    assert len(storage._tracks) == 5
+
+
+@pytest.mark.asyncio
 async def test_recover_in_fresh_process_replays_and_continues_seq():
     kv = MockKVStore()
     writer = AgentStepStorage(kv)

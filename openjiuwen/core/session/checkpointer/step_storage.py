@@ -12,7 +12,16 @@ snapshot that was last written successfully. Diffs are always computed against
 that baseline, never against whatever happens to be on disk, so a writer
 process can keep appending without re-reading its own records, and a failed
 write leaves the baseline untouched for the next round to cover.
+
+In-memory tracks are a bounded LRU cache (see ``OPENJIUWEN_AGENT_STEP_TRACK_MAX``).
+Eviction drops only process memory; durable KV keys remain so ``recover`` can
+rebuild state. Busy tracks (``active`` / ``resume_pending`` / ``interrupted``)
+are never evicted by the LRU path.
 """
+from __future__ import annotations
+
+import os
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -35,7 +44,56 @@ from openjiuwen.core.session.session import BaseSession
 SESSION_NAMESPACE_AGENT_STEP = "agent-step"
 SEQ_WIDTH = 20
 
+# Primary env; swarm alias accepted for deploy convenience.
+_TRACK_MAX_ENV = "OPENJIUWEN_AGENT_STEP_TRACK_MAX"
+_TRACK_MAX_ENV_ALIAS = "JIUWENSWARM_AGENT_STEP_TRACK_MAX"
+_DEFAULT_TRACK_MAX = 128
+
 StepStatus = Literal["active", "resume_pending", "interrupted", "idle"]
+
+# Tracks in these states still need post_agent_execute to merge/clear KV.
+# Idle aging / LRU must not drop them or has_records() becomes False and cleanup is skipped.
+_BUSY_STEP_STATUSES = frozenset({"active", "resume_pending", "interrupted"})
+
+_UNSET = object()
+
+
+def _is_lru_evictable(track: _StepTrack) -> bool:
+    """Return whether LRU may drop this in-memory track.
+
+    Busy statuses are protected. A track with a baseline but no status yet is
+    also protected: ``append`` leaves status unset until ``end``, and evicting
+    in that window would recreate empty tracks or skip the final record.
+    """
+    if track.status in _BUSY_STEP_STATUSES:
+        return False
+    if track.status is None and track.baseline is not None:
+        return False
+    return True
+
+
+def _resolve_track_max() -> int | None:
+    """Return the track cap, or None when the LRU limit is disabled.
+
+    ``<= 0`` disables the cap. Missing / blank env uses ``_DEFAULT_TRACK_MAX``.
+    """
+    for name in (_TRACK_MAX_ENV, _TRACK_MAX_ENV_ALIAS):
+        raw = os.environ.get(name)
+        if raw is None or not str(raw).strip():
+            continue
+        try:
+            value = int(str(raw).strip())
+        except ValueError:
+            session_logger.warning(
+                "Ignoring non-numeric agent step track max",
+                event_type=LogEventType.CHECKPOINT_CLEAR,
+                metadata={"env": name, "value": raw, "storage_type": "persistence"},
+            )
+            continue
+        if value <= 0:
+            return None
+        return value
+    return _DEFAULT_TRACK_MAX
 
 
 @dataclass(frozen=True)
@@ -68,10 +126,15 @@ class _StepTrack:
 class AgentStepStorage:
     """Append, replay and clear agent step records on a ``BaseKVStore``."""
 
-    def __init__(self, kv_store):
+    def __init__(self, kv_store, *, track_max: Any = _UNSET):
         self._kv_store = kv_store
         self._serde = create_serializer("pickle")
-        self._tracks: dict[tuple[str, str], _StepTrack] = {}
+        # OrderedDict: coldest at the front, hottest at the end.
+        self._tracks: OrderedDict[tuple[str, str], _StepTrack] = OrderedDict()
+        if track_max is _UNSET:
+            self._track_max = _resolve_track_max()
+        else:
+            self._track_max = track_max
 
     # --- public API ---
 
@@ -95,7 +158,8 @@ class AgentStepStorage:
         if ids is None:
             return
         sid, aid = ids
-        track = self._tracks.setdefault((sid, aid), _StepTrack())
+        key = (sid, aid)
+        track = self._ensure_track(key)
         # Read the live state without copying it; the encoded snapshot and
         # the state copy below are all the baseline needs. Nothing awaits
         # between this read and the snapshot being built.
@@ -139,6 +203,8 @@ class AgentStepStorage:
         track.last_iteration = record_iteration
         track.last_query = record_query
         track.last_kind = kind
+        self._touch(key)
+        self._evict_overflow()
         session_logger.debug(
             "Agent step record appended",
             event_type=LogEventType.CHECKPOINT_SAVE,
@@ -158,27 +224,29 @@ class AgentStepStorage:
         if ids is None:
             return
         sid, aid = ids
-        track = self._tracks.get((sid, aid))
+        key = (sid, aid)
+        track = self._tracks.get(key)
         if track is not None and track.baseline is not None:
             session.state().set_state(restore_full_state(track.baseline))
+            self._touch(key)
             return
 
         prefix = self._prefix(sid, aid)
         raw = await self._kv_store.get_by_prefix(prefix)
         exact = sorted(
-            key for key in raw if key.startswith(prefix) and self._seq_of(key, prefix) is not None
+            key_ for key_ in raw if key_.startswith(prefix) and self._seq_of(key_, prefix) is not None
         )
 
         records: list[tuple[int, StepRecord]] = []
-        for index, key in enumerate(exact):
+        for index, store_key in enumerate(exact):
             try:
-                records.append((self._seq_of(key, prefix), self._deserialize(raw[key])))
+                records.append((self._seq_of(store_key, prefix), self._deserialize(raw[store_key])))
             except Exception as exc:
                 doomed = exact[index:]
                 await self._kv_store.batch_delete(doomed)
                 session_logger.warning(
                     "Agent step record unreadable, truncating from %s",
-                    key,
+                    store_key,
                     event_type=LogEventType.CHECKPOINT_ERROR,
                     session_id=sid,
                     agent_id=aid,
@@ -195,11 +263,11 @@ class AgentStepStorage:
         session.state().set_state(restore_full_state({"context": context, "state": state}))
 
         if not records:
-            self._tracks.pop((sid, aid), None)
+            self._tracks.pop(key, None)
             return
 
         last_seq, last = records[-1]
-        self._tracks[(sid, aid)] = _StepTrack(
+        self._tracks[key] = _StepTrack(
             baseline={"context": context, "state": state},
             next_seq=last_seq + 1,
             last_iteration=last.iteration,
@@ -208,6 +276,8 @@ class AgentStepStorage:
             status=self._status_for(last.kind),
             resume=StepResume(last.iteration, last.query) if last.kind == "step" else None,
         )
+        self._touch(key)
+        self._evict_overflow()
         session_logger.debug(
             "Agent step records replayed",
             event_type=LogEventType.CHECKPOINT_RESTORE,
@@ -239,9 +309,34 @@ class AgentStepStorage:
             metadata={"storage_type": "persistence", "deleted_keys": len(exact)},
         )
 
-    def forget_session(self, session_id: str) -> None:
-        """Drop in-process tracks of a whole session after a bulk key delete."""
+    def forget_session(self, session_id: str, *, force: bool = True) -> None:
+        """Drop in-process tracks of a whole session.
+
+        Args:
+            session_id: Session whose in-memory tracks should be dropped.
+            force: When True (default), drop every track — used after
+                ``release`` has already deleted durable keys. When False,
+                keep tracks whose status is still ``active`` /
+                ``resume_pending`` / ``interrupted`` so a later
+                ``post_agent_execute`` can still merge the blob and clear
+                step keys.
+        """
         for key in [k for k in self._tracks if k[0] == session_id]:
+            if not force:
+                track = self._tracks.get(key)
+                if track is not None and not _is_lru_evictable(track):
+                    session_logger.warning(
+                        "Skip forgetting in-flight agent step track",
+                        event_type=LogEventType.CHECKPOINT_CLEAR,
+                        session_id=session_id,
+                        agent_id=key[1],
+                        metadata={
+                            "storage_type": "persistence",
+                            "reason": "step_busy",
+                            "status": track.status,
+                        },
+                    )
+                    continue
             self._tracks.pop(key, None)
 
     def begin(self, session: BaseSession) -> StepResume | None:
@@ -249,10 +344,11 @@ class AgentStepStorage:
         ids = self._ids(session)
         if ids is None:
             return None
-        track = self._tracks.setdefault(ids, _StepTrack())
+        track = self._ensure_track(ids)
         resume = track.resume
         track.resume = None
         track.status = "active"
+        self._evict_overflow()
         return resume
 
     def peek_resume(self, session: BaseSession) -> StepResume | None:
@@ -276,7 +372,8 @@ class AgentStepStorage:
         if ids is None:
             return
         sid, aid = ids
-        track = self._tracks.setdefault((sid, aid), _StepTrack())
+        key = (sid, aid)
+        track = self._ensure_track(key)
         try:
             if interrupted:
                 if track.last_kind != "interrupt":
@@ -284,8 +381,13 @@ class AgentStepStorage:
             elif track.baseline is not None and track.last_kind != "final":
                 await self.append(session, kind="final")
         finally:
+            # append may have refreshed the same track object via _ensure_track.
+            track = self._tracks.get(key) or track
             track.status = "interrupted" if interrupted else "idle"
             track.resume = None
+            if key in self._tracks:
+                self._touch(key)
+            self._evict_overflow()
             session_logger.debug(
                 "Agent steps ended",
                 event_type=LogEventType.CHECKPOINT_SAVE,
@@ -318,6 +420,7 @@ class AgentStepStorage:
             return
         track.status = "idle"
         track.resume = None
+        self._touch(ids)
         session_logger.debug(
             "Agent steps settled without a new record",
             event_type=LogEventType.CHECKPOINT_CLEAR,
@@ -334,6 +437,56 @@ class AgentStepStorage:
         return track is not None and track.baseline is not None
 
     # --- internals ---
+
+    def _ensure_track(self, key: tuple[str, str]) -> _StepTrack:
+        track = self._tracks.get(key)
+        if track is None:
+            track = _StepTrack()
+            self._tracks[key] = track
+        else:
+            self._tracks.move_to_end(key)
+        return track
+
+    def _touch(self, key: tuple[str, str]) -> None:
+        if key in self._tracks:
+            self._tracks.move_to_end(key)
+
+    def _evict_overflow(self) -> None:
+        """Drop coldest non-busy tracks until ``len(_tracks) <= _track_max``."""
+        if self._track_max is None:
+            return
+        while len(self._tracks) > self._track_max:
+            victim: tuple[str, str] | None = None
+            for key, track in self._tracks.items():
+                if _is_lru_evictable(track):
+                    victim = key
+                    break
+            if victim is None:
+                session_logger.warning(
+                    "Agent step track cache over capacity with only busy tracks",
+                    event_type=LogEventType.CHECKPOINT_CLEAR,
+                    metadata={
+                        "storage_type": "persistence",
+                        "reason": "lru_all_busy",
+                        "tracks": len(self._tracks),
+                        "track_max": self._track_max,
+                    },
+                )
+                return
+            evicted = self._tracks.pop(victim, None)
+            session_logger.debug(
+                "Agent step track evicted by LRU",
+                event_type=LogEventType.CHECKPOINT_CLEAR,
+                session_id=victim[0],
+                agent_id=victim[1],
+                metadata={
+                    "storage_type": "persistence",
+                    "reason": "lru_overflow",
+                    "status": None if evicted is None else evicted.status,
+                    "tracks": len(self._tracks),
+                    "track_max": self._track_max,
+                },
+            )
 
     @staticmethod
     def _ids(session: BaseSession) -> tuple[str, str] | None:
