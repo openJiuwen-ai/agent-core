@@ -18,6 +18,7 @@ import asyncio
 import os
 from pathlib import Path
 
+from openjiuwen.core.common.logging import logger
 from openjiuwen.core.session.vcs import constants as const
 from openjiuwen.core.session.vcs.backend import decode_log_entry, encode_log_entry
 from openjiuwen.core.session.vcs.models import Commit, Head, LogEntry, Snapshot
@@ -61,11 +62,34 @@ class JsonlBackend:
 
     def _append_line(self, line: str) -> None:
         self._log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._repair_torn_tail()
         with open(self._log_path, "a", encoding="utf-8") as handle:
             handle.write(line + "\n")
             if self._fsync_policy == const.FSYNC_EACH:
                 handle.flush()
                 os.fsync(handle.fileno())
+
+    def _repair_torn_tail(self) -> None:
+        """Terminate an unterminated trailing line left by a mid-append crash.
+
+        A torn write leaves a partial line without a trailing newline.
+        Appending after it would glue new events onto the corrupt line, and
+        ``_read_log`` stops at the first bad line, turning one recoverable
+        torn write into permanent loss of every later event. Isolate the torn
+        tail as a single bad line so reads skip it and keep later events.
+        """
+        try:
+            size = self._log_path.stat().st_size
+        except OSError:
+            return
+        if size == 0:
+            return
+        with open(self._log_path, "rb") as handle:
+            handle.seek(size - 1)
+            last = handle.read(1)
+        if last != b"\n":
+            with open(self._log_path, "a", encoding="utf-8") as handle:
+                handle.write("\n")
 
     async def read_log(self, *, since_event_id: int = 0) -> list[LogEntry]:
         """Read entries with event_id > since; stop at the first corrupt line."""
@@ -82,7 +106,14 @@ class JsonlBackend:
                     continue
                 entry = decode_log_entry(line)
                 if entry is None:
-                    break
+                    # Each entry carries a CRC, so a bad line is a torn or
+                    # corrupted record. Skip it instead of dropping every
+                    # later event: the corrupt record is lost either way,
+                    # but later valid events stay readable.
+                    logger.warning(
+                        "jsonl WAL: skipping corrupt line in %s", self._log_path
+                    )
+                    continue
                 if entry.event_id > since_event_id:
                     entries.append(entry)
         return entries
@@ -169,7 +200,13 @@ class JsonlBackend:
                         continue
                     entry = decode_log_entry(line)
                     if entry is None:
-                        break
+                        # Same recovery semantics as _read_log: skip the
+                        # corrupt record and keep valid lines after it, so a
+                        # truncate cannot silently drop later events.
+                        logger.warning(
+                            "jsonl WAL: skipping corrupt line in %s", self._log_path
+                        )
+                        continue
                     if entry.event_id <= after_event_id:
                         kept.append(line)
             content = ("\n".join(kept) + "\n") if kept else ""
