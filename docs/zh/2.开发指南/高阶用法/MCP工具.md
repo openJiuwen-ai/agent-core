@@ -11,12 +11,46 @@ MCP（Model Context Protocol）是一种用于在AI智能体与外部工具/服�
 | **远程服务对接** | 通过 SSE/Streamable-HTTP 对接远程 MCP 服务 |
 | **OpenAPI 转换** | 将 OpenAPI 规范自动转换为 MCP 工具 |
 | **Playwright 支持** | 提供浏览器自动化 MCP 客户端 |
-| **认证机制** | 支持 Header/Query 参数认证 |
+| **认证机制** | 支持 Header/Query 参数认证，SSE 支持华为云 IAM 逐请求签名 |
 | **工具发现** | 自动列出并注册 MCP 服务器提供的所有工具 |
 | **生命周期管理** | MCP 服务器的添加、刷新、移除 |
 | **工具缓存** | 支持 `expiry_time` 过期机制，定时刷新工具列表 |
 
 ## 2. 环境准备与核心依赖
+
+### SSE 华为云 IAM
+
+将 IAM 描述符传入 `McpServerConfig.auth`，SDK 在 GET 建流与 POST 消息发送前按
+实际方法和最终 URL 重新签名，不复用一套静态签名头：
+
+```python
+from openjiuwen.core.foundation.tool import McpServerConfig
+
+config = McpServerConfig(
+    server_name="iam-sse",
+    server_path="https://mcp.cn-north-4.myhuaweicloud.com/sse",
+    client_type="sse",
+    auth={
+        "kind": "huawei_cloud_iam",
+        "algorithm": "SDK-HMAC-SHA256",
+        "access_key": "<temporary-ak>",
+        "secret_key": "<temporary-sk>",
+        "security_token": "<temporary-token>",
+        "allowed_domains": ["myhuaweicloud.com"],
+        "require_trusted_domain": True,
+    },
+)
+```
+
+算法支持 `SDK-HMAC-SHA256` 和 `V11-HMAC-SHA256`，后者必须有 `region_id`。
+`project_id` 可选；`v3_credential` 仅保留配置，不执行自动降级。
+采用 `UNSIGNED-PAYLOAD`，请求体不入摘要，目标网关必须接受该模式。可信域逐请求
+强制检查，域名精确或子域匹配，拒绝 IP、localhost、带用户信息的 URL；底层同源
+校验继续生效。未知算法、缺凭据、其他传输类型携带此描述符会明确失败；没有成功
+创建 IAM Provider 时不发送匿名请求。没有 auth 时仍按原有静态 Header/Query 鉴权。
+
+对象 repr 隐藏凭据，但 `model_dump()` 为内部配置传递保留原值，不能直接写入日志
+或对外返回。SDK 不自动刷新临时凭据，也不增加鉴权失败后的 POST 重试。
 
 ### 安装依赖
 
