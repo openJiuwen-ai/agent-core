@@ -90,3 +90,22 @@ def test_teammate_policy_omits_leader_collaboration_boundary():
     assert "协作机制选择" not in policy
     assert "涌现式" not in policy
     assert "顺序接力" not in policy
+
+
+@pytest.mark.level1
+@pytest.mark.parametrize("language", ["cn", "en"])
+def test_leader_policy_requires_blocking_user_decision_gate(language):
+    policy = _leader_policy(language)
+
+    # An unanswered question that changes scope / rows / schema / contract
+    # must stop the leader: no "default X and proceed" dispatch.
+    if language == "cn":
+        assert "用户裁决闸" in policy
+        assert "ask_user" in policy
+        assert "默认 X" in policy
+        assert "blocked" in policy
+    else:
+        assert "User-decision gate" in policy
+        assert "ask_user" in policy
+        assert "default to X" in policy
+        assert "blocked" in policy

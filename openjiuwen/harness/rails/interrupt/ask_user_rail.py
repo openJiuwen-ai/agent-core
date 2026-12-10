@@ -115,15 +115,30 @@ class AskUserRail(BaseInterruptRail):
 
     @staticmethod
     def _build_skipped_tool_result() -> str:
-        """Tool result for empty answers: tell the model the user did not answer."""
+        """Tool result for empty answers: tell the model the user did not answer.
+
+        Resolving (rather than re-pending) is mandatory: a re-asked frame reuses
+        the same request_id and the team sidecar's dedup swallows it. But the
+        guidance must not turn a missing answer into a licence to default --
+        when the answer gates scope or implementation, guessing is exactly the
+        failure mode this result must prevent.
+        """
         if resolve_language() == "cn":
             return (
-                "用户未提供回答（跳过、未选择或超时未答）。"
-                "请不要重复提问，基于现有信息继续推进任务。"
+                "用户未提供回答（跳过、未选择或超时未答）。不要重复发起同一个问题。\n"
+                "如果缺少该回答就无法确定任务范围、实现口径、数据结构或验收基准，"
+                "不要猜测或采用默认值继续；把相关任务标记为 blocked"
+                "（没有任务系统时明确告知用户缺答）并等待用户补充。\n"
+                "否则可以基于已确认的信息继续，并在结果中说明你采用的假设。"
             )
         return (
             "The user did not provide an answer (skipped, left unselected, or timed out). "
-            "Do not ask again; continue the task with the information already available."
+            "Do not ask the same question again.\n"
+            "If the missing answer is required to determine scope, implementation, data structure, "
+            "or acceptance criteria, do not guess or proceed with a default: mark the affected tasks "
+            "blocked (or tell the user the answer is missing when there is no task system) and wait "
+            "for the user.\n"
+            "Otherwise you may continue with confirmed information, and state the assumptions you used."
         )
 
     def _format_tool_result(self, tool_call: Optional[ToolCall], payload: AskUserPayload) -> str:

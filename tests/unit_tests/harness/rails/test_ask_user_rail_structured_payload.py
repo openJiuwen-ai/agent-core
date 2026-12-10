@@ -216,6 +216,10 @@ async def test_resume_with_empty_answers_resolves_as_skip():
     assert isinstance(decision, RejectResult)
     assert isinstance(decision.tool_result, str)
     assert "用户未提供回答" in decision.tool_result
+    # A missing answer must not authorise a default for a scope decision.
+    assert "不要猜测" in decision.tool_result
+    assert "blocked" in decision.tool_result
+    assert "基于现有信息继续推进任务" not in decision.tool_result
 
 
 @pytest.mark.asyncio
@@ -232,6 +236,10 @@ async def test_resume_with_empty_answers_english_skip_text(monkeypatch):
 
     assert isinstance(decision, RejectResult)
     assert "did not provide an answer" in decision.tool_result
+    # A missing answer must not authorise a default for a scope decision.
+    assert "do not guess" in decision.tool_result
+    assert "blocked" in decision.tool_result
+    assert "continue the task with the information already available" not in decision.tool_result
 
 
 @pytest.mark.asyncio
