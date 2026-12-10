@@ -172,6 +172,26 @@ def test_gateway_parser_accepts_token_text_and_reasoning():
     assert chunk.reasoning_content == "thinking-token"
 
 
+def test_gateway_parser_strips_leaked_message_end_token():
+    line = json.dumps({
+        "choices": [{"delta": {"reasoning_content": "step 3.<|message_end|>"}, "finish_reason": "stop"}]
+    })
+    chunk = _parse_gateway_stream_line(line)
+    assert chunk is not None
+    assert chunk.reasoning_content == "step 3."
+    assert chunk.finish_reason == "stop"
+
+
+def test_gateway_parser_drops_token_only_reasoning_delta():
+    line = json.dumps({
+        "choices": [{"delta": {"reasoning_content": "<|message_end|>"}, "finish_reason": "stop"}]
+    })
+    chunk = _parse_gateway_stream_line(line)
+    assert chunk is not None
+    assert chunk.reasoning_content is None
+    assert chunk.content == ""
+
+
 def test_gateway_parser_accepts_data_without_space():
     payload = json.dumps({
         "choices": [{"delta": {}, "finish_reason": "length"}]

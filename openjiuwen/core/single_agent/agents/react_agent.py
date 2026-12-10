@@ -37,6 +37,7 @@ except Exception:  # pragma: no cover - browser runtime is optional here
     browser_agent_log_info = None
 from openjiuwen.core.common.security.user_config import UserConfig
 from openjiuwen.core.context_engine import ContextEngine, ContextEngineConfig, ModelContext
+from openjiuwen.core.context_engine.base import ContextWindow
 from openjiuwen.core.context_engine.usage import (
     CacheAggregationKey,
     ContextCategory,
@@ -60,6 +61,10 @@ from openjiuwen.core.foundation.llm import (
     UserMessage,
 )
 from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ModelRequestConfig
+from openjiuwen.core.foundation.llm.utils.control_tokens import (
+    contains_model_control_token,
+    strip_model_control_tokens,
+)
 from openjiuwen.core.foundation.prompt import PromptTemplate
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.session import with_session
@@ -247,6 +252,19 @@ EMPTY_RESPONSE_MSG = "模型未返回有效内容（空响应），请重试或�
 # own retry (2026-11-18 E-1118-0853-3c4f: the 3rd call's empty turn used the
 # budget and recovered, the 5th call's empty turn then hard-failed).
 EMPTY_RESPONSE_MAX_RETRIES = 1
+# The empty turn itself is never committed to context: it is often cut
+# mid-thought by a leaked end-of-turn token (2026-12-07 E-1207-0910-aafe), and
+# replaying it fed that broken reasoning back to the model. The retry instead
+# carries this notice for that one model call only (see
+# _attach_empty_response_notice), so neither a recovered nor a failed round
+# leaves it in context or persisted history.
+EMPTY_RESPONSE_NOTICE = (
+    "[EMPTY_RESPONSE] The previous attempt had no content and no tool_calls "
+    "and was discarded. Reply now with user-visible content or a tool call; "
+    "do not end the turn inside your reasoning."
+)
+# ctx.extra flag: the next model call is an empty-response retry.
+EMPTY_RESPONSE_RETRY_KEY = "_empty_response_retry_pending"
 # Truncated streams (finish_reason == "length"): first a retry with a larger
 # budget, then persist-continuations across iterations. Real server-side
 # "length" cuts keep the historical unbounded-until-max_iterations behavior,
@@ -298,6 +316,49 @@ def _soft_stop_max_continues(ctx: AgentCallbackContext) -> int:
     except (TypeError, ValueError):
         return SOFT_STOP_MAX_CONTINUES
     return value if value >= 0 else SOFT_STOP_MAX_CONTINUES
+
+
+def _strip_leaked_control_tokens(ai_message: AssistantMessage, session_id: str, iteration: int) -> None:
+    """Remove leaked end-of-turn tokens before the message is judged or stored.
+
+    The model client already cleans each stream chunk and non-stream response;
+    this catches a token split across two stream chunks.
+    """
+    leaked = [
+        field for field in ("content", "reasoning_content")
+        if contains_model_control_token(getattr(ai_message, field, None))
+    ]
+    if not leaked:
+        return
+    for field in leaked:
+        setattr(ai_message, field, strip_model_control_tokens(getattr(ai_message, field)))
+    logger.warning(
+        "[ReActAgent] leaked model control token stripped session_id=%s iteration=%s "
+        "fields=%s finish_reason=%s has_tool_calls=%s content_empty=%s",
+        session_id,
+        iteration,
+        leaked,
+        getattr(ai_message, "finish_reason", "null"),
+        bool(ai_message.tool_calls),
+        not (ai_message.content or "").strip(),
+    )
+
+
+async def _attach_empty_response_notice(context: ModelContext, window: ContextWindow) -> ContextWindow:
+    """Window mutator: add EMPTY_RESPONSE_NOTICE to this model call only, never to context.
+
+    Folded into a trailing plain-text user message, because servers with strict
+    user/assistant alternation reject two user messages in a row; after a tool
+    result (or a multimodal user message) it goes in as its own user message.
+    """
+    del context
+    messages = list(window.context_messages)
+    last = messages[-1] if messages else None
+    if isinstance(last, UserMessage) and isinstance(last.content, str):
+        messages[-1] = last.model_copy(update={"content": f"{last.content}\n\n{EMPTY_RESPONSE_NOTICE}"})
+    else:
+        messages.append(UserMessage(content=EMPTY_RESPONSE_NOTICE))
+    return window.model_copy(update={"context_messages": messages})
 
 
 def _soft_stop_abs_start(text: str, window: str, start_pos: int) -> Optional[int]:
@@ -1174,6 +1235,13 @@ class ReActAgent(BaseAgent):
         if not isinstance(ai_message, AssistantMessage):
             return ai_message
 
+        # Before truncation handling, judging or storing sees the message.
+        _strip_leaked_control_tokens(
+            ai_message,
+            ctx.session.get_session_id() if ctx.session is not None else ctx.context.session_id(),
+            int(ctx.extra.get("_react_iteration", 0) or 0),
+        )
+
         log_llm_response(logger, ai_message)
 
         return ai_message
@@ -1189,6 +1257,9 @@ class ReActAgent(BaseAgent):
             "tools": ctx.inputs.tools if ctx.inputs.tools else None,
         }
 
+        window_mutators = []
+        if ctx.extra.get(EMPTY_RESPONSE_RETRY_KEY):
+            window_mutators.append(_attach_empty_response_notice)
         prompt_attachment_manager = getattr(self, "prompt_attachment_manager", None)
         make_window_mutator = getattr(prompt_attachment_manager, "make_window_mutator", None)
         if callable(make_window_mutator):
@@ -1197,9 +1268,9 @@ class ReActAgent(BaseAgent):
                 if ctx.session is not None
                 else ctx.context.session_id()
             )
-            context_window_kwargs["window_mutators"] = [
-                make_window_mutator(session_id)
-            ]
+            window_mutators.append(make_window_mutator(session_id))
+        if window_mutators:
+            context_window_kwargs["window_mutators"] = window_mutators
 
         return context_window_kwargs
 
@@ -3278,6 +3349,7 @@ class ReActAgent(BaseAgent):
                                 context,
                                 tools,
                             )
+                            ctx.extra.pop(EMPTY_RESPONSE_RETRY_KEY, None)
 
                             finish = ctx.consume_force_finish()
                             if finish:
@@ -3413,18 +3485,26 @@ class ReActAgent(BaseAgent):
                                     ))
                                     continue
 
-                            await context.add_messages(
-                                AssistantMessage(
-                                    content=ai_message.content,
-                                    metadata=ai_message.metadata,
-                                    tool_calls=ai_message.tool_calls,
-                                    reasoning_content=ai_message.reasoning_content,
-                                    usage_metadata=ai_message.usage_metadata,
-                                    finish_reason=ai_message.finish_reason,
-                                ),
-                                system_messages=ctx.extra.get("_active_system_messages") or [],
-                                tools=ctx.extra.get("_active_tools") or [],
+                            # An ordinary empty no-tool turn is not committed (see
+                            # EMPTY_RESPONSE_NOTICE); soft-stop partials still are.
+                            _discard_empty_turn = (
+                                not ai_message.tool_calls
+                                and not (ai_message.content or "").strip()
+                                and not ctx.extra.get(SOFT_STOP_NEEDS_CONTINUE_KEY)
                             )
+                            if not _discard_empty_turn:
+                                await context.add_messages(
+                                    AssistantMessage(
+                                        content=ai_message.content,
+                                        metadata=ai_message.metadata,
+                                        tool_calls=ai_message.tool_calls,
+                                        reasoning_content=ai_message.reasoning_content,
+                                        usage_metadata=ai_message.usage_metadata,
+                                        finish_reason=ai_message.finish_reason,
+                                    ),
+                                    system_messages=ctx.extra.get("_active_system_messages") or [],
+                                    tools=ctx.extra.get("_active_tools") or [],
+                                )
 
                             if not ai_message.tool_calls:
                                 content = (getattr(ai_message, "content", None) or "").strip()
@@ -3526,24 +3606,13 @@ class ReActAgent(BaseAgent):
                                 # falls into for-else as "Max iterations reached" and
                                 # loses EMPTY_RESPONSE / finish_reason / reasoning_present.
                                 if not content:
-                                    await context.add_messages(
-                                        UserMessage(
-                                            content=(
-                                                "[EMPTY_RESPONSE] The previous turn had "
-                                                "no content and no tool_calls. Reply "
-                                                "with user-visible content or a tool "
-                                                "call."
-                                            ),
-                                        )
-                                    )
-                                    has_next_iteration = (
-                                        iteration + 1 < self._config.max_iterations
-                                    )
+                                    has_next_iteration = iteration + 1 < iteration_limit
                                     if (
                                         _empty_response_retry_count < EMPTY_RESPONSE_MAX_RETRIES
                                         and has_next_iteration
                                     ):
                                         _empty_response_retry_count += 1
+                                        ctx.extra[EMPTY_RESPONSE_RETRY_KEY] = True
                                         logger.info(
                                             "[ReActAgent] empty no-tool turn; "
                                             "same-round retry=%s/%s session_id=%s "
@@ -3555,6 +3624,15 @@ class ReActAgent(BaseAgent):
                                             bool(reasoning),
                                         )
                                         continue
+                                    logger.warning(
+                                        "[ReActAgent] empty no-tool turn; retries exhausted "
+                                        "session_id=%s iteration=%s finish_reason=%s "
+                                        "reasoning_present=%s",
+                                        session.get_session_id(),
+                                        iteration + 1,
+                                        getattr(ai_message, "finish_reason", "null"),
+                                        bool(reasoning),
+                                    )
                                     await self.context_engine.save_contexts(session)
                                     result = {
                                         "output": EMPTY_RESPONSE_MSG,
