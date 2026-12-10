@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/subagents/`（9 文件）、`openjiuwen/harness/tools/cua/`、`openjiuwen/harness/subagent_lifecycle.py`、`openjiuwen/harness/manifest/harness_elements.py`（subagent 构建器） |
-| 最近一次修订日期 | 2026-12-08 |
+| 最近一次修订日期 | 2026-12-10 |
 | 关联 feature | F_05_browser-task-integrity、F_07_browser-jev-policy、F_08_browser-jev-handover、F_09_browser-runtime-phase-contract、F_10_browser-runtime-simplification、F_11_browser-p0-closure、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_14_browser-model-usage-summary、F_20_react-iteration-limit、F_21_cua-desktop-subagent |
 
 ## 范围 / 边界
@@ -112,7 +112,10 @@ Browser 的完整工具、Rails、运行时与宿主接入统一见
     Browser query 并限制调用剩余时长。Browser 默认简单/复杂任务分别为 300/600 秒；
     父 agent 可按 `subagent_timeouts["browser_agent"]` 的 `simple_task_timeout_s` 和
     `complex_task_timeout_s` 覆盖。首次派发固定绝对截止时间；启动、模型、动作、等待和定向续跑
-    共用它。外层调用仅额外留 5 秒交还结果，不给网页操作额外时间，其他类型不使用这两个字段。
+    共用它。仅外层可多留 5 秒交还结果；宿主显式设置的工具卡或工具调用上限仍包含这段时间
+    （最多预留 5 秒，不超过上限的一半）。工厂默认的 720 秒不限制浏览器长任务。兼容
+    `BrowserService.run_task` 的 guardrails 只管理 worker 调用，不与直接路径的分档时限取最小值。
+    其他类型不使用这两个字段。
     Browser TaskTool 持有显式 child Session，使超时可返回既有证据的 partial；取消保存已读结果
     后继续传播 CancelledError，不能继续网页动作。非 Browser 子代理仍沿用原有派发行为。
 13. **观察属于任务和来源**：沿用现有观察记录，保留 query、来源 URL、generation 和原文。
