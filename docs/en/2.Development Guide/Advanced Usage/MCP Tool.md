@@ -1,5 +1,29 @@
 # MCP Tool
 
+## Huawei Cloud IAM for SSE
+
+`McpServerConfig.auth` accepts a Huawei Cloud IAM descriptor with `kind="huawei_cloud_iam"`,
+`algorithm`, `access_key`, `secret_key`, `security_token`, `allowed_domains`, and
+`require_trusted_domain=True`. `project_id` is optional. Supported algorithms are
+`SDK-HMAC-SHA256` and `V11-HMAC-SHA256`; V11 additionally requires `region_id`.
+The optional `v3_credential` is retained without automatic credential fallback.
+
+The native SSE client signs each GET and POST for its actual method and final URL,
+using `UNSIGNED-PAYLOAD`. The gateway must support this payload mode. User headers
+and query parameters are applied before signing; stale IAM headers are replaced.
+Every target, including each redirect hop, must use HTTPS and match a trusted domain
+or its subdomain. Redirected requests are checked and signed again before sending.
+IP literals, localhost, and URLs with user information are rejected, and the transport's origin checks remain.
+The MCP SDK 1.30.0 transport follows redirects only within the same origin (scheme, host,
+and port) and without changing the request method. A trusted-domain entry does not permit
+cross-origin redirects. Configure the final endpoint URL directly when a redirect would cross origins.
+Unsupported descriptors, invalid credentials, and non-SSE transports fail explicitly.
+Missing IAM providers never result in anonymous requests. Static Header/Query authentication
+remains unchanged when `auth` is absent. There is no automatic credential refresh or new POST retry.
+
+Credential fields are hidden from object representations. `model_dump()` retains raw values
+for internal configuration transfer and must not be logged or returned to users without redaction.
+
 MCP (Model Context Protocol) is a protocol for communication between AI agents and external tools/services. The openjiuwen framework provides a complete MCP client implementation that supports multiple transport protocols, enabling agents to invoke any tool service conforming to the MCP protocol.
 
 ## 1. Core Capabilities

@@ -872,6 +872,8 @@ class StatusCode(Enum):
     # 3. mcp tool 182300 - 182399
     TOOL_MCP_CLIENT_NOT_SUPPORTED = (182300, "mcp client is not supported, card={card}")
     TOOL_MCP_EXECUTION_ERROR = (182301, "execute {method} failed, error='{reason}', card={card}")
+    TOOL_MCP_AUTH_CONFIG_ERROR = (182302, "MCP authentication config invalid, reason: {reason}")
+    TOOL_MCP_AUTH_CALL_FAILED = (182303, "MCP authentication failed, reason: {reason}")
 
     # 4. openapi tool 182400 - 182499
     TOOL_OPENAPI_CLIENT_EXECUTION_ERROR = (182400, "openapi client execute error, error='{reason}'")
