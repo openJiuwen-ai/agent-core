@@ -149,3 +149,167 @@ async def test_two_task_allowlists_share_server_identity_but_expose_different_to
     }
     assert "mcp_playwright-official_browser_pdf_save" not in core_visible
     assert "mcp_playwright-official_browser_pdf_save" in pdf_visible
+
+
+@pytest.mark.asyncio
+async def test_config_allowed_tools_filters_model_visible_tools_without_explicit_call() -> None:
+    """McpServerConfig.allowed_tools drives the allowlist on AbilityManager.add()."""
+    config = _server()
+    config = config.model_copy(update={"allowed_tools": ["browser_click", "browser_pdf_save"]})
+    manager = AbilityManager()
+    manager.add(config)
+
+    visible_names = await _visible_names(manager, _tool_infos())
+
+    assert visible_names == {
+        "mcp_playwright-official_browser_click",
+        "mcp_playwright-official_browser_pdf_save",
+    }
+
+
+@pytest.mark.asyncio
+async def test_config_allowed_tools_default_none_exposes_every_tool() -> None:
+    """Default allowed_tools=None preserves the legacy unrestricted behavior."""
+    config = _server()
+    assert config.allowed_tools is None
+    manager = AbilityManager()
+    manager.add(config)
+
+    visible_names = await _visible_names(manager, _tool_infos())
+
+    assert visible_names == {
+        "mcp_playwright-official_browser_click",
+        "mcp_playwright-official_browser_pdf_save",
+        "mcp_playwright-official_browser_mouse_click_xy",
+    }
+
+
+@pytest.mark.asyncio
+async def test_config_allowed_tools_empty_list_exposes_no_tools() -> None:
+    config = _server().model_copy(update={"allowed_tools": []})
+    manager = AbilityManager()
+    manager.add(config)
+
+    visible_names = await _visible_names(manager, _tool_infos())
+
+    assert visible_names == set()
+
+
+@pytest.mark.asyncio
+async def test_config_allowed_tools_rejects_disallowed_execution() -> None:
+    config = _server().model_copy(update={"allowed_tools": ["browser_click"]})
+    manager = AbilityManager()
+    manager.add(config)
+    tool_call = ToolCall(
+        id="blocked-call",
+        type="function",
+        name="mcp_playwright-official_browser_pdf_save",
+        arguments="{}",
+    )
+
+    with pytest.raises(AbilityExecutionError, match="browser_pdf_save.*not allowed"):
+        await manager._execute_single_tool_call(tool_call, MagicMock())
+
+
+@pytest.mark.asyncio
+async def test_config_allowed_tools_ignores_unknown_and_blank_names() -> None:
+    config = _server().model_copy(
+        update={"allowed_tools": ["browser_click", "  ", "no_such_tool", "browser_click"]}
+    )
+    manager = AbilityManager()
+    manager.add(config)
+
+    visible_names = await _visible_names(manager, _tool_infos())
+
+    assert visible_names == {"mcp_playwright-official_browser_click"}
+
+
+@pytest.mark.asyncio
+async def test_config_allowed_tools_rejection_leaves_no_partial_registration() -> None:
+    """A rejected server_id must fail the add atomically.
+
+    The allowlist is applied before the server is mounted, so an empty
+    server_id raises with no half-registered state — otherwise a retry would
+    hit duplicate_mcp_server and skip the allowlist for good.
+    """
+    config = _server().model_copy(
+        update={"server_id": "", "allowed_tools": ["browser_click"]}
+    )
+    manager = AbilityManager()
+
+    with pytest.raises(ValueError, match="server_id is required"):
+        manager.add(config)
+
+    assert manager._mcp_servers == {}
+    assert manager._mcp_tool_allowlists == {}
+
+    fixed = config.model_copy(update={"server_id": "playwright_official_stdio"})
+    manager.add(fixed)
+    assert manager.get(fixed.server_name) is fixed
+    assert manager._mcp_tool_allowlists[fixed.server_id] == frozenset({"browser_click"})
+
+
+@pytest.mark.asyncio
+async def test_duplicate_add_still_applies_config_allowed_tools() -> None:
+    """A re-declared server with ``allowed_tools`` must tighten the mounted one.
+
+    ``add`` returns duplicate_mcp_server and keeps the first mount, but the
+    policy table is keyed by server_id — silently skipping the incoming
+    allowlist would leave every tool exposed (fail-open).
+    """
+    config = _server()
+    manager = AbilityManager()
+    manager.add(config)
+
+    tightened = config.model_copy(update={"allowed_tools": ["browser_click"]})
+    result = manager.add(tightened)
+
+    assert result.added is False
+    assert result.reason == "duplicate_mcp_server"
+    assert manager.get(config.server_name) is config  # first mount stays
+    visible_names = await _visible_names(manager, _tool_infos())
+    assert visible_names == {"mcp_playwright-official_browser_click"}
+
+
+@pytest.mark.asyncio
+async def test_duplicate_add_with_other_server_id_keeps_mount_unrestricted() -> None:
+    """A duplicate carrying a different server_id never pollutes the mount.
+
+    The incoming policy is keyed to its own server_id, so the mounted server
+    (same name, different id) keeps its unrestricted view.
+    """
+    config = _server()
+    manager = AbilityManager()
+    manager.add(config)
+
+    other = McpServerConfig(
+        server_id="other-server",
+        server_name=config.server_name,
+        server_path=config.server_path,
+        client_type=config.client_type,
+        allowed_tools=["browser_click"],
+    )
+    result = manager.add(other)
+
+    assert result.added is False
+    visible_names = await _visible_names(manager, _tool_infos())
+    assert visible_names == {
+        "mcp_playwright-official_browser_click",
+        "mcp_playwright-official_browser_pdf_save",
+        "mcp_playwright-official_browser_mouse_click_xy",
+    }
+
+
+@pytest.mark.asyncio
+async def test_get_mcp_tool_allowlist_distinguishes_explicit_clear() -> None:
+    config = _server().model_copy(update={"allowed_tools": ["browser_click"]})
+    manager = AbilityManager()
+    manager.add(config)
+
+    assert manager.get_mcp_tool_allowlist(config.server_id) == frozenset({"browser_click"})
+
+    manager.set_mcp_tool_allowlist(config, None)
+    # An explicit clear reads as None (unrestricted), not as the config's
+    # stale allowed_tools — the property _publish relies on when preserving
+    # a policy across a remove/re-add replacement.
+    assert manager.get_mcp_tool_allowlist(config.server_id) is None

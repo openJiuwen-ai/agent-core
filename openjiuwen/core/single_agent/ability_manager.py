@@ -480,6 +480,21 @@ class AbilityManager:
         )
         self._mcp_tool_allowlists[server_id] = normalized_names
 
+    def get_mcp_tool_allowlist(self, server_id: str) -> Optional[frozenset]:
+        """Return the allowlist currently in force for one MCP server.
+
+        ``None`` means unrestricted — no policy registered, or one explicitly
+        cleared with ``set_mcp_tool_allowlist(..., None)``. The returned
+        frozenset may be empty, meaning no tools from the server are
+        permitted. Consumers that must preserve a policy across a
+        remove/re-add cycle read it here instead of a config field, so an
+        explicit clear is never mistaken for a stale declaration.
+        """
+        server_id = str(server_id or "").strip()
+        if not server_id:
+            return None
+        return self._mcp_tool_allowlists.get(server_id)
+
     @staticmethod
     def _render_tool_result(tool: Tool, tool_call: ToolCall, result: Any) -> str:
         """Render a tool result through the tool's own ``render_for_llm``.
@@ -1106,6 +1121,15 @@ class AbilityManager:
                 )
 
             elif isinstance(_ability, McpServerConfig):
+                # Apply the config-level allowlist (McpServerConfig.allowed_tools)
+                # BEFORE the duplicate check and the mount. The policy table is
+                # keyed by server_id, so applying it is safe even when this add
+                # is rejected as a duplicate — and required: silently skipping a
+                # re-declared allowlist would leave every tool exposed
+                # (fail-open). An invalid server_id still raises here with no
+                # half-registered state.
+                if _ability.allowed_tools is not None:
+                    self.set_mcp_tool_allowlist(_ability, _ability.allowed_tools)
                 existing = self._mcp_servers.get(_ability.server_name)
                 if existing is not None:
                     logger.warning(

@@ -53,7 +53,7 @@
 
 - `McpCallInput(server_id, tool, arguments, timeout_ms)` / `McpCallOutput(status, result, is_error, error)`
 - `McpConnectInput(server_id, package_id, server_name, timeout_ms)` / `McpConnectOutput(status, server_id, server_name, connected, agent_visible, tools, tool_count, error)`
-- `McpRegisterSpec(name, transport, connection, include_image_content, timeout_ms)` / `McpRegisterInput(...)` / `McpRegisterValue(server_id, server_name)`
+- `McpRegisterSpec(name, transport, connection, include_image_content, allowed_tools, timeout_ms)` / `McpRegisterInput(...)` / `McpRegisterValue(server_id, server_name)`；`allowed_tools` 为底层工具名元组（`None` 全量、`()` 全禁），归一化后随 `McpServerConfig.allowed_tools` 生效
 - `McpStdioSpec(command, args, cwd, env)`、`McpHttpSpec(url, headers)`：动态注册的纯数据声明，不携带 client 或原生配置
 - `McpConnectInput` 先按 `server_id` 定位，其次按 `package_id + server_name` 查包声明；`package_id` 由 `McpOpsFacade` 从 Handler 的 `package_metadata` 自动填充
 - `McpToolDescriptor(name, description, input_schema)`：由 `ResourceMgr.get_tool_infos` 返回的 `ToolInfo.parameters` 转换
@@ -97,6 +97,7 @@ async def call_audit_tool(ops: EventHandlerOps, path: str) -> object | None:
 | Agent 解析 | `runtime.resolve_agent(context)` → `agent.ability_manager`；`TeamAgent` 尚未绑定，team 模式下 `agent_visible=false` |
 | 服务来源 | `ResourceMgr` 已登记的服务、包声明，或 `mcp.register` 的动态声明；`mcp.connect` 查不到前两者即 `server_not_found` |
 | 模型工具面 | `mcp.connect` 发布后工具才进入 `list_tool_info()`；`mcp.call` 永不改变工具面 |
+| 工具白名单 | `McpServerConfig.allowed_tools`（Agent 级）在 `AbilityManager.add` 时生效（同名重复 add 返回 duplicate 但仍落实入参白名单，按 `server_id` 生效不污染其它挂载）：白名单外工具不进 `list_tool_info()`，Agent 侧执行被拒；`mcp.register` 的 `allowed_tools` 入参透传至该字段。`ToolMgr` 登记时剥离该字段（仅存连接身份），跨 Agent 复用配置不继承白名单；`_same_config` 比较亦排除该字段。连接身份变化触发 `mcp.connect` 的 remove/re-add 替换时，`_publish` 会保留并重设已挂载的白名单（经公开的 `get_mcp_tool_allowlist` 读取，显式清除不会被陈旧配置复活，不 fail-open）。`mcp.call` 是程序化直连入口，不受该白名单约束 |
 | 连接复用 | 两条链共用 `ResourceMgr` / `ToolMgr` / `MCPTool` / `McpClient`；不新建 `ResourceMgr` |
 | 重入 | `OpsCallGuard` 在 `ops.*` 入口按 Task 记录活跃能力，同名能力返回 `denied`，嵌套深度上限 8；直接 `trigger` 不受该 guard 约束 |
 
@@ -166,7 +167,7 @@ python -m pytest tests/unit_tests/core/events -q -o addopts=""
 - reload 删除声明时，已挂在 Agent 上的旧 `AbilityManager` 条目保留到该 Agent 销毁；同名服务再次 `mcp.connect` 时按新声明替换。
 - `TeamAgent` 尚未 bind `AgentRuntime`，team 模式下 `mcp.connect` 只返回工具描述。
 - `mcp.register` 的动态登记不进入包声明表，也不随插件 uninstall 自动清理。
-- 工具白名单能力已移除；若需要按插件限制可见工具，应在发布路径上重新引入，并与 `AbilityManager` 同源。
+- `mcp.register` 的 `allowed_tools` 入参已支持（Agent 级，随 `McpServerConfig.allowed_tools` 生效）；包声明 `mcp.json` 仍不携带该字段，需要按插件限制可见工具时应经发布路径显式调用 `set_mcp_tool_allowlist` 重新引入，并与 `AbilityManager` 同源。
 - 服务登记阶段的连接由平台 `add_mcp_server()` / `ToolMgr` 负责；若取消恰好发生在连接建立过程中，`ToolMgr` 无法确认连接成功，可能留下未关闭的半连接进程。
 - reload 删除声明或 uninstall 移除连接后，已绑定 Agent 的工具卡保留到 Agent 销毁，模型再次调用会因服务已移除而失败。
 - 结果返回 MCP 工具解包后的内容；多模态附件的统一表达留待与 `fs.*` 一并确定。

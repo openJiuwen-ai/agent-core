@@ -1685,7 +1685,12 @@ class DeepAgent(BaseAgent):
                 if result.is_err():
                     raise result.msg()
             else:
-                if existing_config.model_dump() != mcp_config.model_dump():
+                # Connection identity only: ``allowed_tools`` is a per-agent policy,
+                # so two agents may share one server_id with different allowlists.
+                if (
+                    existing_config.model_dump(exclude={"allowed_tools"})
+                    != mcp_config.model_dump(exclude={"allowed_tools"})
+                ):
                     raise build_error(
                         StatusCode.RESOURCE_MCP_SERVER_ADD_ERROR,
                         server_config=mcp_config,
