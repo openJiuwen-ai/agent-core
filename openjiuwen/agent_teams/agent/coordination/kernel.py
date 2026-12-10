@@ -589,7 +589,10 @@ class CoordinationKernel:
         from openjiuwen.agent_teams.runtime.metadata import merge_pending_resume
 
         try:
-            merge_pending_resume(session, team_name, {"query": harness.paused_query or ""})
+            payload: dict[str, Any] = {"query": harness.paused_query or ""}
+            if getattr(harness, "paused_needs_query_replay", False):
+                payload["replay_query"] = True
+            merge_pending_resume(session, team_name, payload)
         except Exception as e:
             team_logger.warning(
                 "[{}] failed to persist pending resume: {}",
@@ -909,6 +912,7 @@ class CoordinationKernel:
         )
         await self._host.stream_controller.resume_agent(
             query=str(pending.get("query") or ""),
+            replay_query=bool(pending.get("replay_query", False)),
         )
         self._clear_pending_resume()
 
