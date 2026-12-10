@@ -60,7 +60,8 @@ async def background_call(monkeypatch, tmp_path, request):
 
     call_count = 0
 
-    async def call(script, *, timeout=10, background=True, auto_after_ms=None):
+    async def call(script, *, timeout=10, background=True, auto_after_ms=None,
+                   background_key="run_in_background", allow_launch=True):
         nonlocal call_count
         call_count += 1
         tool.card.background.auto_background_after_ms = auto_after_ms
@@ -73,9 +74,11 @@ async def background_call(monkeypatch, tmp_path, request):
             inputs["command"] = subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
             inputs["shell_type"] = "cmd" if os.name == "nt" else "sh"
         if background is not None:
-            inputs["background" if use_powershell else "run_in_background"] = background
+            inputs[background_key] = background
         request = ToolCall(id="call-1", type="function", name=tool.card.name, arguments=json.dumps(inputs))
-        ctx = AgentCallbackContext(agent=agent, extra={"origin_turn_id": "turn-1"})
+        ctx = AgentCallbackContext(
+            agent=agent, extra={"origin_turn_id": "turn-1", "_allow_background_launch": allow_launch},
+        )
         [result] = await manager.execute(ctx, request, session, parallel_tool_calls=False)
         return result
 
@@ -287,11 +290,12 @@ async def test_hard_timeout_reports_after_output_and_cleanup(background_call, au
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("background_call", "explicit", "exit_code"),
-    [("powershell", True, 0), ("powershell", False, 7)],
+    ("background_call", "background_key", "explicit", "exit_code"),
+    [("powershell", "run_in_background", True, 0), ("powershell", "background", True, 0),
+     ("powershell", "run_in_background", False, 7)],
     indirect=["background_call"],
 )
-async def test_powershell_background_contract(background_call, tmp_path, explicit, exit_code):
+async def test_powershell_background_contract(background_call, tmp_path, background_key, explicit, exit_code):
     runtime, call, sid, check = background_call
     completed = asyncio.Queue()
     runtime.set_task_completed_callback(completed.put_nowait)
@@ -312,9 +316,12 @@ exit {exit_code}
         blocked, message = await call("Write-Warning 'blocked by the local fixture allowlist'")
         assert not blocked.success and "command not allowed by allowlist" in message.content
         assert not message.metadata and not runtime.list_running_tasks(sid)
+        paused, message = await call(command, background_key=background_key, allow_launch=False)
+        assert not paused.success and "Background execution is paused" in message.content
         assert not (tmp_path / "ps-runs").exists()
 
-    result, receipt = await call(command, background=explicit, auto_after_ms=None if explicit else 450)
+    result, receipt = await call(command, background=explicit, background_key=background_key,
+                                 auto_after_ms=None if explicit else 450)
     assert result.success, receipt.content
     task_id = result.data["background_task_id"]
     assert receipt.tool_call_id == "call-1"

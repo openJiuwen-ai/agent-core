@@ -40,9 +40,13 @@ async def test_invoke_forces_powershell_shell_type(monkeypatch) -> None:
     sys_op.shell.return_value = shell
 
     tool = PowerShellTool(sys_op, language="en")
-    assert tool.get_call_timeout({"timeout": 480}, default_timeout=300) == 510
+    properties = tool.card.tool_info().parameters["properties"]
+    assert properties["run_in_background"]["type"] == "boolean" and "background" not in properties
+    assert tool.get_call_timeout({"run_in_background": True, "timeout": 480}, default_timeout=300) == 300
     assert tool.get_call_timeout({"background": True}, default_timeout=300) == 300
-    res = await tool.invoke({"command": "Write-Output ok"})
+    flags = {"run_in_background": False, "background": True}
+    assert tool.get_call_timeout({"timeout": 480, **flags}, default_timeout=300) == 510
+    res = await tool.invoke({"command": "Write-Output ok", **flags})
 
     assert res.success is True
     shell.execute_cmd.assert_awaited_once()
