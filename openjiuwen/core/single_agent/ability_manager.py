@@ -24,7 +24,9 @@ from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm import ToolMessage, ToolCall
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.foundation.tool.execution_context import invoke_with_context
-from openjiuwen.core.foundation.tool.tool_runtime import BackgroundReceipt, ToolAdmissionFailure, ToolRegistry, ToolRuntime
+from openjiuwen.core.foundation.tool.tool_runtime import (
+    BackgroundReceipt, ToolAdmissionFailure, ToolRegistry, ToolRuntime,
+)
 from openjiuwen.core.foundation.tool import Tool
 from openjiuwen.core.foundation.tool import ToolCard
 from openjiuwen.core.foundation.tool import McpServerConfig
@@ -272,8 +274,9 @@ class AbilityManager:
 
     def runtime_for_session(self, session) -> ToolRuntime | None:
         runtime = self.tool_runtime
-        if (runtime is not None and runtime.turn_admitted and runtime.turn_id is not None
-                and runtime.session_id == self._session_label(session) and runtime.owns_current_execution()):
+        if runtime is None or not runtime.turn_admitted or runtime.turn_id is None:
+            return None
+        if runtime.session_id == self._session_label(session) and runtime.owns_current_execution():
             return runtime
         return None
 
@@ -2123,6 +2126,7 @@ class AbilityManager:
                 invoke_kwargs = self._build_tool_invoke_kwargs(
                     tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit
                 )
+
                 async def invoke(arguments):
                     nonlocal dispatched
                     dispatched = True
@@ -2131,12 +2135,14 @@ class AbilityManager:
 
                 runtime = self.runtime_for_session(session)
                 policy = self.tool_registry.get_policy(tool_name) if runtime is not None else None
-                if policy is not None and (policy.auto_background_after_ms is not None
-                                           or tool_args.get("run_in_background") or tool_args.get("background")):
+                requested = tool_args.get("run_in_background") or tool_args.get("background")
+                if policy is not None and (policy.auto_background_after_ms is not None or requested):
                     explicit_timeout = self._timeout_seconds_from_args(tool_args, include_nonpositive=True)
                     resolve_timeout = getattr(tool, "get_call_timeout", None)
                     tool_timeout = resolve_timeout(tool_args) if callable(resolve_timeout) else explicit_timeout
-                    hard_timeout = min(call_timeout, tool_timeout or call_timeout, MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT)
+                    hard_timeout = min(call_timeout, MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT)
+                    if tool_timeout is not None and tool_timeout > 0:
+                        hard_timeout = min(hard_timeout, tool_timeout)
                     dispatched = False
                     result = await runtime.execute(tool, tool_args, tool_call_id=tool_call.id, invoke=invoke,
                                                    hard_timeout=hard_timeout, explicit_timeout=explicit_timeout)

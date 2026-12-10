@@ -3221,8 +3221,9 @@ class DeepAgent(BaseAgent):
 
     def _wake_background_host(self) -> None:
         runtime = self._background_runtime
-        if (runtime is None or not runtime.follow_up.has_notices() or self._background_wakeup_pending
-                or self._background_wakeup_callback is None or self._event_manager.has_pending_user_work()
+        if runtime is None or not runtime.follow_up.has_notices() or self._background_wakeup_pending:
+            return
+        if (self._background_wakeup_callback is None or self._event_manager.has_pending_user_work()
                 or self._interaction_session.get_state(INTERRUPTION_KEY)):
             return
         self._background_wakeup_pending = True
@@ -3256,8 +3257,10 @@ class DeepAgent(BaseAgent):
         if not notices:
             return None
         request_id, self._background_request_id = self._background_request_id, None
-        return RoundWorkItem(kind="user", request_id=request_id, inputs={"query": notification_message(notices).content},
-                             is_follow_up=True, context={"reset_loop": False}, background_notices=notices)
+        return RoundWorkItem(
+            kind="user", request_id=request_id, inputs={"query": notification_message(notices).content},
+            is_follow_up=True, context={"reset_loop": False}, background_notices=notices,
+        )
 
     async def start(
         self,
@@ -3495,10 +3498,9 @@ class DeepAgent(BaseAgent):
         call does not obtain the lease, so an already-attached reader continues
         to receive goal progress (session switch / concurrent attach_goal).
         """
-        if background_request_id is not None and (
-            steal or not isinstance(background_request_id, str) or not background_request_id.strip()
-        ):
-            raise ValueError("A background reader requires a nonempty request ID and cannot steal a lease.")
+        if background_request_id is not None:
+            if steal or not isinstance(background_request_id, str) or not background_request_id.strip():
+                raise ValueError("A background reader requires a nonempty request ID and cannot steal a lease.")
         self._ensure_interaction_running()
 
         async with self._interaction_send_lock:
@@ -3788,8 +3790,9 @@ class DeepAgent(BaseAgent):
             self._background_dedicated_reader = False
             self._notify_work()
         runtime = self._background_runtime
-        if (runtime is not None and self._is_interaction_running() and runtime.follow_up.has_notices()
-                and not self._interaction_output.has_consumer()):
+        if runtime is None or not self._is_interaction_running():
+            return
+        if runtime.follow_up.has_notices() and not self._interaction_output.has_consumer():
             self._notify_work()
 
     async def detach_output(self, token: str, *, abort_active_round: bool) -> None:
@@ -4182,16 +4185,22 @@ class DeepAgent(BaseAgent):
                 )
             )
         finally:
-            if runtime is not None:
-                await runtime.end_turn(work.request_id or task_id)
-            steering_window.finish()
-            self._event_manager.mark_finished(work)
-            if session is not None:
-                emitted = await self._emit_round_boundary(session)
-                if not emitted:
-                    forwarded.set()
-            self._active_interaction_round = None
-            self._try_transition_interaction_phase(InteractionPhase.IDLE)
+            try:
+                if runtime is not None:
+                    await runtime.end_turn(work.request_id or task_id)
+            except Exception:
+                logger.exception("Failed to finalize background tools for request %s", work.request_id)
+            finally:
+                try:
+                    steering_window.finish()
+                    self._event_manager.mark_finished(work)
+                    if session is not None:
+                        emitted = await self._emit_round_boundary(session)
+                        if not emitted:
+                            forwarded.set()
+                finally:
+                    self._active_interaction_round = None
+                    self._try_transition_interaction_phase(InteractionPhase.IDLE)
 
     def _load_goal_record_locked(self) -> Optional[GoalRecord]:
         if self.goal_manager is None:

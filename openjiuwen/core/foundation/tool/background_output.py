@@ -8,7 +8,7 @@ import os
 import stat
 import tempfile
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,6 +31,8 @@ class ToolExecutionContext:
     stderr: bytearray = field(default_factory=bytearray)
     tails: dict[str, bytearray] = field(default_factory=dict)
     overflow: dict[str, BinaryIO] = field(default_factory=dict)
+    overflow_bytes: int = 0
+    spill_limited: set[str] = field(default_factory=set)
     spill_errors: set[str] = field(default_factory=set)
     release_foreground_process: Callable[[], bool] | None = None
     started: asyncio.Event | None = None
@@ -47,8 +49,9 @@ class ToolExecutionContext:
         self.close_spools()
         if len(self.stdout) + len(self.stderr) > self.max_bytes:
             self.truncated = True
-            del self.stdout[self.max_bytes :]
-            del self.stderr[self.max_bytes - len(self.stdout) :]
+            del self.stdout[self.max_bytes:]
+            stderr_limit = self.max_bytes - len(self.stdout)
+            del self.stderr[stderr_limit:]
 
     def append(self, channel: str, data: bytes) -> None:
         buf = self.stdout if channel == "stdout" else self.stderr
@@ -60,10 +63,15 @@ class ToolExecutionContext:
             self.truncated = True
             if not self.detached and channel not in self.spill_errors:
                 try:
-                    spool = self.overflow.get(channel)
-                    if spool is None:
-                        spool = self.overflow[channel] = tempfile.TemporaryFile()
-                    spool.write(data[remaining:])
+                    extra = memoryview(data)[remaining:]
+                    budget = self.max_bytes - self.overflow_bytes
+                    if len(extra) > budget:
+                        self.spill_limited.add(channel)
+                    if budget:
+                        spool = self.overflow.get(channel)
+                        if spool is None:
+                            spool = self.overflow[channel] = tempfile.TemporaryFile()
+                        self.overflow_bytes += spool.write(extra[:budget])
                 except OSError:
                     # Continue draining both pipes even if foreground overflow storage is full.
                     self.spill_errors.add(channel)
@@ -75,10 +83,12 @@ class ToolExecutionContext:
         if channel in self.spill_errors:
             return prefix + b"\n[output truncated: temporary storage unavailable]\n"
         spool = self.overflow.get(channel)
-        if spool is None:
-            return prefix
-        spool.seek(0)
-        return prefix + spool.read()
+        suffix = b""
+        if spool is not None:
+            spool.seek(0)
+            suffix = spool.read(self.max_bytes)
+        marker = _TRUNCATED if channel in self.spill_limited else b""
+        return prefix + suffix + marker if suffix or marker else prefix
 
     def close_spools(self) -> None:
         for spool in self.overflow.values():
@@ -98,6 +108,15 @@ current_execution: ContextVar[ToolExecutionContext | None] = ContextVar("managed
 _TRUNCATED = b"\n[output truncated]\n"
 
 
+@contextmanager
+def _open_output_fd(path, flags, mode, *, dir_fd=None):
+    fd = os.open(path, flags, mode, dir_fd=dir_fd)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def write_output(workspace: Path, task_id: str, text: str, limit: int, truncated: bool) -> None:
     """Create a new file beneath a trusted session workspace, without following links."""
     if not task_id or not all(c.isascii() and (c.isalnum() or c == "_") for c in task_id):
@@ -111,18 +130,17 @@ def write_output(workspace: Path, task_id: str, text: str, limit: int, truncated
     if os.open in os.supports_dir_fd:
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         with ExitStack() as stack:
-            parent = os.open(workspace, flags)
-            stack.callback(os.close, parent)
+            parent = stack.enter_context(_open_output_fd(workspace, flags, 0o700))
             for name in (".outputs", "bg_tasks"):
                 try:
                     os.mkdir(name, mode=0o700, dir_fd=parent)
                 except FileExistsError:
                     pass
-                parent = os.open(name, flags, dir_fd=parent)
-                stack.callback(os.close, parent)
-            fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+                parent = stack.enter_context(_open_output_fd(name, flags, 0o700, dir_fd=parent))
+            file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            fd = stack.enter_context(_open_output_fd(filename, file_flags, 0o600, dir_fd=parent))
             try:
-                with os.fdopen(fd, "wb") as stream:
+                with os.fdopen(fd, "wb", closefd=False) as stream:
                     stream.write(data)
             except OSError:
                 os.unlink(filename, dir_fd=parent)
@@ -136,10 +154,12 @@ def write_output(workspace: Path, task_id: str, text: str, limit: int, truncated
         if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise OSError("Invalid background output directory")
     target = directory / filename
-    stream = target.open("xb")
+    created = False
     try:
-        with stream:
+        with target.open("xb") as stream:
+            created = True
             stream.write(data)
     except OSError:
-        target.unlink(missing_ok=True)
+        if created:
+            target.unlink(missing_ok=True)
         raise

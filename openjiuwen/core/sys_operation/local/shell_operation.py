@@ -2,6 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
+from functools import partial
 import codecs
 import locale
 import os
@@ -364,7 +365,7 @@ def _track_shell_process(proc: asyncio.subprocess.Process) -> str | None:
     if sid:
         register_shell_process(sid, proc)
         if execution is not None:
-            execution.release_foreground_process = lambda: SHELL_PROCESS_REGISTRY.detach(sid, proc)
+            execution.release_foreground_process = partial(SHELL_PROCESS_REGISTRY.detach, sid, proc)
     return sid
 
 

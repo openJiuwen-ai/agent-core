@@ -2562,10 +2562,11 @@ class ReActAgent(BaseAgent):
                 await context.add_messages(tool_message, **add_kwargs)
                 if is_receipt:
                     receipts.append(tool_result.data["background_task_id"])
-                elif (runtime is not None and tool_result is not None and isinstance(tool_message.content, str)
-                      and not tool_message.metadata.get("tool_skipped")
-                      and not tool_message.metadata.get("background_pending")):
-                    eligible = True
+                elif runtime is not None and tool_result is not None and isinstance(tool_message.content, str):
+                    metadata = tool_message.metadata
+                    skipped = metadata.get("tool_skipped") or metadata.get("background_pending")
+                    if not skipped:
+                        eligible = True
             if skip_list:
                 await self._commit_sanitized_tool_messages(ctx, skip_list, context)
             multimodal_message = self._build_multimodal_tool_results_message(
@@ -2604,8 +2605,9 @@ class ReActAgent(BaseAgent):
             return
         if message is not None:
             runtime.bind_model_sources(message.metadata["notifications"])
-        if (message is not None and ctx.extra.get("_streaming") and runtime.turn_id == request_id
-                and runtime.owns_current_execution()):
+        if message is None or not ctx.extra.get("_streaming"):
+            return
+        if runtime.turn_id == request_id and runtime.owns_current_execution():
             try:
                 await ctx.session.write_stream(OutputSchema(
                     type="background_tool_notification", index=0,
@@ -3146,6 +3148,18 @@ class ReActAgent(BaseAgent):
 
                 hitl_state = self._hitl_handler.load(session)
                 interruption_state = hitl_state or self._load_interruption_state(session)
+                background = self.ability_manager.runtime_for_session(session)
+                if background is not None and background.system_claim and interruption_state is not None:
+                    # A pending question won admission after the scheduler claimed these results.
+                    # Only a genuine reply may enter the resume path.
+                    background.defer_system_turn()
+                    deferred = {"result_type": "background_turn_deferred", "output": ""}
+                    invoke_inputs.result = deferred
+                    if ctx.extra.get("_streaming"):
+                        await session.write_stream(OutputSchema(
+                            type="background_turn_deferred", index=0, payload={"request_id": background.turn_id},
+                        ))
+                    return deferred
                 if interruption_state is not None:
                     # Restore original query so MemoryRail.after_invoke writes the right UserMessage
                     ctx.extra["_original_query"] = interruption_state.original_query
@@ -3206,12 +3220,9 @@ class ReActAgent(BaseAgent):
                     )
 
                 start_iteration = 0
-                background = self.ability_manager.runtime_for_session(session)
                 if background is not None:
                     background.bind_model_sources()
                 if background is not None and background.system_claim:
-                    if interruption_state is not None:
-                        raise RuntimeError("Cannot deliver a background notification into a pending interaction.")
                     await self._deliver_background(
                         ctx, context, background, background.system_claim, background.follow_up,
                         system_messages=ctx.extra["_active_system_messages"], tools=ctx.extra["_active_tools"],

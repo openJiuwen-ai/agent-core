@@ -73,11 +73,14 @@ class BackgroundReceipt(ToolOutput):
 class ToolExecutionHandle(Protocol):
     """A timed foreground wait never cancels the underlying execution."""
 
-    async def wait(self, timeout: float | None = None) -> Any: ...
+    async def wait(self, timeout: float | None = None) -> Any:
+        ...
 
-    async def cancel(self) -> None: ...
+    async def cancel(self) -> None:
+        ...
 
-    def is_done(self) -> bool: ...
+    def is_done(self) -> bool:
+        ...
 
 
 @dataclass
@@ -139,8 +142,9 @@ class ToolTaskRecord:
 class BackgroundNoticeArbiter:
     """Serializes selective claims on the owning event loop. No I/O inside a transition."""
 
-    def __init__(self, runtime):
+    def __init__(self, runtime, records: dict[str, ToolTaskRecord]):
         self.runtime = runtime
+        self._records = records
         self.claims: dict[str, tuple[NoticeQueue, tuple[BackgroundNotice, ...]]] = {}
 
     def move_to_follow_up(self, limit: int | None = None) -> tuple[BackgroundNotice, ...]:
@@ -150,7 +154,7 @@ class BackgroundNoticeArbiter:
         return items
 
     def claim(self, queue: NoticeQueue, limit: int = 8) -> tuple[BackgroundNotice, ...]:
-        if self.runtime._closed:
+        if self.runtime.closed:
             return ()
         window = self.runtime.notice_window_tokens
         budget = min(32768, window // 4) if window else 32768
@@ -160,16 +164,17 @@ class BackgroundNoticeArbiter:
         claim_id = uuid4().hex
         claimed = tuple(replace(item, claim_id=claim_id) for item in items)
         for item in claimed:
-            record = self.runtime._records[item.task_id]
+            record = self._records[item.task_id]
             record.notice_status = "claimed"
             record.claim_id = claim_id
         self.claims[claim_id] = queue, claimed
         return claimed
 
     def owns(self, item: BackgroundNotice) -> bool:
-        record = self.runtime._records.get(item.task_id)
-        return bool(not self.runtime._closed and record and record.notice_status == "claimed"
-                    and record.claim_id == item.claim_id)
+        record = self._records.get(item.task_id)
+        if self.runtime.closed or record is None:
+            return False
+        return record.notice_status == "claimed" and record.claim_id == item.claim_id
 
     def settle(self, items, queue=None) -> tuple[BackgroundNotice, ...]:
         settled = []
@@ -177,7 +182,7 @@ class BackgroundNoticeArbiter:
         for item in items:
             if not self.owns(item):
                 continue
-            record = self.runtime._records[item.task_id]
+            record = self._records[item.task_id]
             if queue is not None and record.writing:
                 continue
             record.writing = False
@@ -199,7 +204,7 @@ class BackgroundNoticeArbiter:
             return ()
         queue, items = claim
         # A hook cannot retire a notification while its framework append is in flight.
-        idle = (n for n in items if self.owns(n) and not self.runtime._records[n.task_id].writing)
+        idle = (n for n in items if self.owns(n) and not self._records[n.task_id].writing)
         return self.settle(idle, queue if release else None)
 
 
@@ -225,7 +230,6 @@ class ToolRuntime:
     ):
         self.session_id = session_id
         self.generation = next(_generations)
-        self.arbiter = BackgroundNoticeArbiter(self)
         self.registry = registry
         self.steering = steering
         self.follow_up = follow_up
@@ -235,6 +239,7 @@ class ToolRuntime:
         self._max_running = max_running
         self._reserved_slots = 0
         self._max_system_turns = max_system_turns
+        # Consecutive autonomous turns since genuine input; a turn boundary alone does not reset the cap.
         self.system_depth = 0
         self.turn_admitted = True
         self.origin_invocation_id: str | None = None
@@ -244,6 +249,7 @@ class ToolRuntime:
         self._aborting_turn: str | None = None
         self.system_claim: tuple[BackgroundNotice, ...] = ()
         self._records: dict[str, ToolTaskRecord] = {}
+        self.arbiter = BackgroundNoticeArbiter(self, self._records)
         self._executions: set[asyncio.Task] = set()
         self._foreground: dict[asyncio.Task, str] = {}
         self._callbacks: set[asyncio.Task] = set()
@@ -252,6 +258,14 @@ class ToolRuntime:
         self.notice_window_tokens: int | None = None
         self._closed = False
         self.accepting = True
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def accepting_handoffs(self) -> bool:
+        return self.accepting and not self._closed
 
     def _broadcast(self, record: ToolTaskRecord) -> None:
         if self._on_state is None or self._closed:
@@ -326,6 +340,14 @@ class ToolRuntime:
         if notices:
             self.system_depth += 1
 
+    def defer_system_turn(self) -> None:
+        """Return an unstarted report to its queue without consuming a system-round allowance."""
+        if self.system_claim:
+            self.release(self.system_claim, self.follow_up)
+            self.system_claim = ()
+            self.system_depth = max(0, self.system_depth - 1)
+            self.reporting_sources = None
+
     def bind_model_sources(self, notifications=()) -> None:
         if self.reporting_sources is None:
             return
@@ -333,7 +355,9 @@ class ToolRuntime:
             sid, turn, existing = self.reporting_sources
             items = {item[0]: item for item in existing}
             for n in notifications:
-                items[n["task_id"]] = (n["task_id"], n["origin_request_id"], n["tool_call_id"], n.get("origin_invocation_id"))
+                items[n["task_id"]] = (
+                    n["task_id"], n["origin_request_id"], n["tool_call_id"], n.get("origin_invocation_id")
+                )
             self.reporting_sources = sid, turn, tuple(items.values())
         _model_sources.set(self.reporting_sources)
 
@@ -354,13 +378,8 @@ class ToolRuntime:
         if any(value is not None and not isinstance(value, bool) for value in flags):
             return ToolOutput(success=False, error="Background execution flags must be boolean.")
         immediate = True in flags
-        if (
-            self._closed
-            or not self.accepting
-            or not self.turn_id
-            or policy is None
-            or not tool.supports_background_execution()
-        ):
+        active_turn = self.accepting_handoffs and bool(self.turn_id)
+        if not active_turn or policy is None or not tool.supports_background_execution():
             if immediate:
                 return ToolOutput(success=False, error="Background execution is unavailable.")
             async with asyncio.timeout(hard_timeout):
@@ -377,7 +396,7 @@ class ToolRuntime:
             async with asyncio.timeout(hard_timeout):
                 return await invoke(arguments)
         if explicit_timeout is not None and explicit_timeout <= window:
-            return ToolOutput(success=False, error="Hard timeout does not exceed the foreground wait window.")
+            return ToolAdmissionFailure(success=False, error="Hard timeout does not exceed the foreground wait window.")
         error = self._capacity_error() if immediate else None
         if error:
             return ToolOutput(success=False, error=error)
@@ -425,13 +444,8 @@ class ToolRuntime:
                 finally:
                     started.cancel()
             error = self._capacity_error(owns_reservation=immediate)
-            if (
-                error
-                or self._closed
-                or not self.accepting
-                or self.turn_id != record.origin_request_id
-                or self._aborting_turn == record.origin_request_id
-            ):
+            origin_active = self.turn_id == record.origin_request_id and self._aborting_turn != record.origin_request_id
+            if error or not self.accepting_handoffs or not origin_active:
                 await handle.cancel()
                 if error and not immediate:
                     error += " The foreground call had started; check for partial side effects before retrying."
@@ -509,7 +523,9 @@ class ToolRuntime:
                     if policy.excerpt_mode == "tail":
                         excerpt = excerpt[-limit:]
                     else:
-                        excerpt = excerpt[: limit // 2] + excerpt[-(limit - limit // 2) :]
+                        head = limit // 2
+                        tail = limit - head
+                        excerpt = excerpt[:head] + excerpt[-tail:]
                 await self._store_output(record, text, policy.max_output_bytes, capture.truncated)
             except Exception as exc:  # noqa: BLE001 - rendering is a tool-provided extension point
                 record.output_file = None
@@ -613,7 +629,9 @@ class ToolRuntime:
             delay = min(5.0, delay * 2)
 
     def _queue_if_ready(self, record: ToolTaskRecord) -> None:
-        if record.receipt_written and record.notice and record.notice_status == "waiting" and not self._closed:
+        if self.closed or record.notice_status != "waiting":
+            return
+        if record.receipt_written and record.notice:
             record.notice_status = "queued"
             self.steering.put_nowait(record.notice)
             self._on_ready()
@@ -629,12 +647,11 @@ class ToolRuntime:
 
     @staticmethod
     def _written_ids(context) -> set[str]:
-        return {
-            task_id
-            for message in context.get_messages()
-            if message.metadata.get("message_origin") == BACKGROUND_ORIGIN
-            for task_id in message.metadata.get("background_task_ids", [])
-        }
+        written = set()
+        for message in context.get_messages():
+            if message.metadata.get("message_origin") == BACKGROUND_ORIGIN:
+                written.update(message.metadata.get("background_task_ids", ()))
+        return written
 
     async def _confirm_system_write(self, notices, message, context, kwargs):
         """Retain the accepted turn and its reader while the outcome of its append is unknown."""
@@ -708,7 +725,8 @@ class ToolRuntime:
             self._commit(n for n in notices if n.task_id in written)
             self.release(notices, queue)
             from openjiuwen.core.runner.callback.errors import AbortError
-            if isinstance(exc, Exception) and not isinstance(exc, AbortError) and all(n.task_id in written for n in notices):
+            append_error = isinstance(exc, Exception) and not isinstance(exc, AbortError)
+            if append_error and all(n.task_id in written for n in notices):
                 return notification_message(recovered + notices) if recovered else message
             raise
         self._commit(notices)
@@ -748,12 +766,13 @@ class ToolRuntime:
         """Interrupt this turn's foreground handles; receipt-confirmed jobs survive by default."""
         self.close_handoff(turn_id)
         handles = [CoroutineExecutionHandle(task) for task, owner in self._foreground.items() if owner == turn_id]
-        jobs = [
-            r.task_id
-            for r in self._records.values()
-            if r.origin_request_id == turn_id
-            and (cancel_background_tasks or (not r.receipt_written and r.receipt_context is None))
-        ]
+        jobs = []
+        for record in self._records.values():
+            if record.origin_request_id != turn_id:
+                continue
+            unconfirmed = not record.receipt_written and record.receipt_context is None
+            if cancel_background_tasks or unconfirmed:
+                jobs.append(record.task_id)
         await asyncio.gather(*(handle.cancel() for handle in handles), *(self.cancel_task(job) for job in jobs))
 
     async def end_turn(self, turn_id: str) -> None:

@@ -129,17 +129,91 @@ Request the agent to abort the current task loop gracefully.
 
 ### Background tools in an interaction session
 
-Before `start(session=...)`, register a host with `set_background_turn_wakeup_callback(callback)`. The callback receives the session ID. When pending user input and approval allow it, attach the sole output reader with `attach_output()`. Callbacks may be synchronous or asynchronous. Use `set_background_task_state_callback(callback)` for running and terminal snapshots. Use `set_background_output_dir_resolver(resolver)` to supply a workspace private to this session. If no directory is available or writing fails, the notification carries a bounded excerpt.
+On a `DeepAgent` instance, register the host callback before calling `await agent.start(session=session)`.
+The callback receives the session ID. When pending user input and approval allow it, call
+`stream = await agent.attach_output()`. If it returns `None`, retry when the session is eligible.
+
+For managed Shell calls the combined stdout/stderr prefix and temporary overflow each have a
+`max_output_bytes` budget. Pipes continue draining after both budgets are exhausted, and a
+foreground result carries a truncation marker for the affected channel.
 
 Configure `allow_background` and optional `auto_background_after_ms` on the tool card's `background` policy. LOCAL Bash accepts `run_in_background=true` and PowerShell accepts `background=true` for immediate handoff. False or omission still observes the configured foreground window. Explicit background requests without a managed runtime return a recoverable error. The receipt keeps the original tool call ID and carries a `background_task_id` and an optional `output_file`. Completion arrives as a framework-originated `UserMessage` at a legal tool-result boundary or in an independent system turn.
 
-Call `list_background_tasks()` for running tasks and `await cancel_background_task(task_id)` to cancel one task. Cancellation returns `cancelled`, `already_terminal`, or `not_found`. Jobs with committed receipts survive `cancel_round`. Stopping the interaction terminates its remaining jobs. Tasks are process-local.
+Jobs with committed receipts survive `cancel_round`. Stopping the interaction terminates its remaining jobs.
+Tasks are process-local.
 
-Hosts that route by request ID can register `set_background_turn_wakeup_callback(callback, require_request_id=True)`. After a wakeup, register the receiver for the system turn and call `await attach_output(background_request_id=request_id)`. A successful lease binds that ID from the first frame. The method returns `None` while user work, an existing reader, an active goal, or a pending interaction prevents admission. Retry when the session is eligible. A host with idle eviction can call `has_background_work()` to retain sessions with active executions or undelivered notices.
+### method set_background_turn_wakeup_callback
 
----
+```python
+def set_background_turn_wakeup_callback(
+    self, callback: Callable[[str], Any] | None, *,
+    require_request_id: bool = False, require_tool_admission: bool = False
+) -> None
+```
 
-Multi-client hosts can register the wakeup callback with `require_tool_admission=True`. In this mode a fresh user round needs a trusted, host-supplied `_background_tools_admitted=True` in its SDK input. The host sets it after checking the connection and session binding. Standalone callers retain the original default. An explicitly identified background reader closes after its granted round. Input queued after the grant runs on the next available reader. Background receipts whose context write is temporarily unverifiable are reconciled while the session is idle. A verified notification append can continue the same round when the writer raises after committing it.
+**Parameters** — A synchronous or asynchronous `callback(session_id)` signals pending work.
+Pass `None` to unregister it. With `require_request_id=True`, register the system turn's receiver before
+calling `await agent.attach_output(background_request_id=request_id)`. With `require_tool_admission=True`,
+the host must set `_background_tools_admitted=True` on each eligible user input.
+
+### method set_background_task_state_callback
+
+```python
+def set_background_task_state_callback(self, callback: Callable[[dict], Any] | None) -> None
+```
+
+**Parameters** — A synchronous or asynchronous callback receives running and terminal task snapshots.
+Pass `None` to stop observing.
+
+### method set_background_output_dir_resolver
+
+```python
+def set_background_output_dir_resolver(self, resolver: Callable[[str], Path | None]) -> None
+```
+
+**Parameters** — The synchronous resolver returns the private workspace for a session ID.
+If the workspace is unavailable or the write fails, the completion notice includes a bounded excerpt.
+
+### method list_background_tasks
+
+```python
+def list_background_tasks(self) -> list[dict]
+```
+
+**Returns** — Running task snapshots for this session.
+
+### method has_background_work
+
+```python
+def has_background_work(self) -> bool
+```
+
+**Returns** — True while executions or undelivered notices still need this session.
+
+### async method cancel_background_task
+
+```python
+async def cancel_background_task(self, task_id: str) -> str
+```
+
+**Parameters** — The task ID from the original launch receipt.
+**Returns** — `cancelled`, `already_terminal`, or `not_found`.
+
+### async method attach_output
+
+```python
+async def attach_output(
+    self, *, steal: bool = False, background_request_id: str | None = None
+) -> Optional[InteractionOutputStream]
+```
+
+**Parameters** — `steal` controls replacement of an ordinary reader. For a dedicated background
+reader, pass the nonempty ID already registered by the host and leave `steal=False`.
+
+**Returns** — `InteractionOutputStream | None`. Pending user work, an existing reader, an active goal or a pending interaction
+can prevent admission. The method then returns `None` immediately. The host can retry when the session becomes eligible.
+
+An explicitly identified background reader closes after its granted round. Input queued after the grant runs on the next available reader. Background receipts whose context write is temporarily unverifiable are reconciled while the session is idle. A verified notification append can continue the same round when the writer raises after committing it.
 
 Rails can use `AgentCallbackContext.has_pending_user_steering()`, `user_steering_pending_count()` and `drain_user_steering(limit)` for user input. `claim_background_notices(channel, limit)` returns a batch with ordered `items` and a `claim_id` for `steer` or `follow_up`. Confirm only after the context write, using `commit_background_notices(claim_id)`, or return the batch using `release_background_notices(claim_id)`. Unconsumed items can be moved with `move_background_notices_to_follow_up(limit)`. `has_pending_background_notices()` reports queued work.
 

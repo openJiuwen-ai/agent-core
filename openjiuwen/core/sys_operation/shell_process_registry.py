@@ -86,36 +86,30 @@ class ShellProcessRegistry:
             return True
 
     def kill_session(self, session_id: str) -> int:
-        sid = (session_id or "").strip()
-        if not sid:
-            return 0
-        with self._lock:
-            self._cancelled_sessions.add(sid)
-            procs = list(self._processes.pop(sid, set()))
-        killed = 0
-        for proc in procs:
-            if terminate_shell_process(proc):
-                killed += 1
-        return killed
+        return sum(terminate_shell_process(proc) for proc in self._take_processes(session_id))
+
+    async def kill_session_async(self, session_id: str) -> int:
+        return await _terminate_all_async(self._take_processes(session_id))
 
     def kill_session_tree(self, session_id: str) -> int:
         """Kill tracked shell processes for *session_id* and child session keys."""
+        return sum(terminate_shell_process(proc) for proc in self._take_processes(session_id, include_children=True))
+
+    async def kill_session_tree_async(self, session_id: str) -> int:
+        return await _terminate_all_async(self._take_processes(session_id, include_children=True))
+
+    def _take_processes(self, session_id: str, *, include_children: bool = False) -> list[ProcessHandle]:
         sid = (session_id or "").strip()
         if not sid:
-            return 0
-        prefix = f"{sid}_"
+            return []
         with self._lock:
-            matching_keys = [
-                key for key in list(self._processes)
-                if key == sid or key.startswith(prefix)
-            ]
+            if not include_children:
+                self._cancelled_sessions.add(sid)
+                return list(self._processes.pop(sid, ()))
+            prefix = f"{sid}_"
+            matching_keys = [key for key in self._processes if key == sid or key.startswith(prefix)]
             self._cancelled_sessions.update(matching_keys)
-            procs = [proc for key in matching_keys for proc in self._processes.pop(key)]
-        killed = 0
-        for proc in procs:
-            if terminate_shell_process(proc):
-                killed += 1
-        return killed
+            return [proc for key in matching_keys for proc in self._processes.pop(key)]
 
     def consume_cancelled(self, session_id: str) -> bool:
         sid = (session_id or "").strip()
@@ -140,8 +134,13 @@ def unregister_shell_process(session_id: str, proc: ProcessHandle) -> None:
 
 
 def kill_shell_processes_for_session(session_id: str) -> int:
-    """Kill all tracked shell processes for *session_id*."""
+    """Synchronously kill processes for one session. Use the async variant on an event loop."""
     return SHELL_PROCESS_REGISTRY.kill_session(session_id)
+
+
+async def kill_shell_processes_for_session_async(session_id: str) -> int:
+    """Kill processes owned by this session and yield while waiting for termination."""
+    return await SHELL_PROCESS_REGISTRY.kill_session_async(session_id)
 
 
 def kill_shell_processes_for_session_tree(session_id: str) -> int:
@@ -163,6 +162,31 @@ def terminate_windows_process_tree(pid: int) -> bool:
         return result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+async def kill_shell_processes_for_session_tree_async(session_id: str) -> int:
+    return await SHELL_PROCESS_REGISTRY.kill_session_tree_async(session_id)
+
+
+async def _terminate_all_async(procs: list[ProcessHandle]) -> int:
+    return sum(await asyncio.gather(*(terminate_shell_process_async(proc) for proc in procs)))
+
+
+async def terminate_shell_process_async(proc: ProcessHandle) -> bool:
+    if not isinstance(proc, asyncio.subprocess.Process):
+        return await asyncio.to_thread(terminate_shell_process, proc)
+    if os.name != "nt":
+        return terminate_shell_process(proc)
+    if proc.returncode is not None or proc.pid is None:
+        return False
+    from openjiuwen.core.sys_operation.local.utils import AsyncProcessHandler
+
+    if not await AsyncProcessHandler.kill_process_tree_windows(proc.pid):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            return False
+    return True
 
 
 def terminate_shell_process(proc: ProcessHandle) -> bool:

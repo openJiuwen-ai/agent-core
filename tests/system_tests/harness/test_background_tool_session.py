@@ -351,6 +351,16 @@ async def test_real_output_quota_stderr_and_start_rejection(tmp_path):
         assert len(result["excerpt"]) <= 4000 and result["excerpt"].endswith("finished stderr")
         output = (tmp_path / result["output_file"]).read_bytes()
         assert len(output) == 10 * 1024 * 1024 and output.endswith(b"[output truncated]\n")
+
+        shell.card.background.max_output_bytes = 32
+        shell.card.background.auto_background_after_ms = 3000
+        script.write_text("print('q' * 200)", encoding="utf-8")
+        foreground = await rt.execute(
+            shell, {"command": python_command(script), "max_output_chars": 0}, tool_call_id="foreground",
+            invoke=shell.invoke, hard_timeout=5, explicit_timeout=None,
+        )
+        assert foreground.success and "[output truncated]" in foreground.data["content"]
+        assert "q" * 64 in foreground.data["content"] and "q" * 65 not in foreground.data["content"]
     finally:
         await rt.terminate_session()
         Runner.resource_mgr.remove_sys_operation(sys_operation_id=sid)
@@ -584,7 +594,9 @@ async def test_idle_report_recovers_after_committed_append_raises(monkeypatch, l
     monkeypatch.setattr(SessionModelContext, "add_messages", write)
     monkeypatch.setattr(SessionModelContext, "get_messages", read)
     await Runner.start()
-    agent = create_deep_agent(model=_build_mock_model(model), tools=[slow], system_prompt="Test", enable_task_loop=False)
+    agent = create_deep_agent(
+        model=_build_mock_model(model), tools=[slow], system_prompt="Test", enable_task_loop=False
+    )
     wake = asyncio.Queue()
     agent.set_background_turn_wakeup_callback(wake.put_nowait, require_request_id=True)
     try:
@@ -616,7 +628,9 @@ async def test_rejected_timeout_cannot_deliver_ready_notification_in_foreground(
         create_text_response("C report"),
     ])
     await Runner.start()
-    agent = create_deep_agent(model=_build_mock_model(model), tools=[slow], system_prompt="Test", enable_task_loop=False)
+    agent = create_deep_agent(
+        model=_build_mock_model(model), tools=[slow], system_prompt="Test", enable_task_loop=False
+    )
     wake = asyncio.Queue()
     agent.set_background_turn_wakeup_callback(wake.put_nowait, require_request_id=True)
     original_stream = model.stream
@@ -642,5 +656,65 @@ async def test_rejected_timeout_cannot_deliver_ready_notification_in_foreground(
         assert slow.calls == 1
     finally:
         slow.release.set()
+        await agent.stop()
+        await Runner.stop()
+
+
+@pytest.mark.asyncio
+async def test_late_interrupt_defers_system_claim_without_resuming_card(monkeypatch):
+    slow, model = DelayedTool(), MockLLMModel()
+    model.set_responses([
+        create_tool_call_response("delayed", '{"background":true}', tool_call_id="bg"),
+        create_text_response("A done"),
+        create_text_response("C done"),
+    ])
+    await Runner.start()
+    agent = create_deep_agent(
+        model=_build_mock_model(model), tools=[slow], system_prompt="Test", enable_task_loop=False
+    )
+    wake = asyncio.Queue()
+    agent.set_background_turn_wakeup_callback(wake.put_nowait, require_request_id=True)
+    try:
+        await agent.start(session=create_agent_session(session_id=uuid4().hex, card=agent.card))
+        await asyncio.wait_for(await start_user(agent, "A"), 8)
+        slow.release.set()
+        await asyncio.wait_for(wake.get(), 5)
+        with monkeypatch.context() as patcher:
+            patcher.setattr(agent.react_agent, "_load_interruption_state", lambda session: object())
+            frames = await asyncio.wait_for(consume(await agent.attach_output(background_request_id="C")), 8)
+        assert any(getattr(c, "type", None) == "background_turn_deferred" for c in frames)
+        assert model.call_count == 2 and agent._background_runtime.system_depth == 0
+        await asyncio.wait_for(wake.get(), 5)
+        frames = await asyncio.wait_for(consume(await agent.attach_output(background_request_id="C")), 8)
+        assert sum(getattr(c, "type", None) == "background_tool_notification" for c in frames) == 1
+        assert slow.calls == 1 and model.call_count == 3
+    finally:
+        slow.release.set()
+        await agent.stop()
+        await Runner.stop()
+
+
+@pytest.mark.asyncio
+async def test_round_finalization_error_releases_session_for_next_input(monkeypatch):
+    await Runner.start()
+    model = MockLLMModel()
+    model.set_responses([create_text_response("first"), create_text_response("second")])
+    agent = create_deep_agent(model=_build_mock_model(model), system_prompt="Test", enable_task_loop=False)
+    original = ToolRuntime.end_turn
+
+    async def end_turn(runtime, turn_id):
+        await original(runtime, turn_id)
+        if turn_id == "A":
+            raise OSError("injected end_turn failure")
+
+    monkeypatch.setattr(ToolRuntime, "end_turn", end_turn)
+    try:
+        agent.set_background_turn_wakeup_callback(lambda sid: None)
+        await agent.start(session=create_agent_session(session_id="bg-" + uuid4().hex, card=agent.card))
+        for rid in ("A", "B"):
+            await asyncio.wait_for(await start_user(agent, rid), 5)
+        assert agent.active_round is None
+        assert model.call_count == 2
+    finally:
         await agent.stop()
         await Runner.stop()

@@ -205,7 +205,8 @@ class Tool(metaclass=_ToolMeta):
         """Return whether this tool may run concurrently with sibling tool calls."""
         return bool(getattr(self.card, "parallel_safe", True))
 
-    def render_for_llm(self, output: Output) -> str:
+    @staticmethod
+    def render_for_llm(output: Output) -> str:
         """Render a completed execution before generating a bounded notice."""
         data = getattr(output, "data", None)
         if isinstance(data, dict) and "content" in data:
@@ -214,7 +215,8 @@ class Tool(metaclass=_ToolMeta):
             return str(getattr(output, "error", "") or "")
         return str(output)
 
-    def supports_background_execution(self) -> bool:
+    @staticmethod
+    def supports_background_execution() -> bool:
         """An opted-in tool may narrow support for its current execution backend."""
         return True
 

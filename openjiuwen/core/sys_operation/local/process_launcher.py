@@ -10,8 +10,25 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
+from openjiuwen.core.common.logging import sys_operation_logger
+
 ProcessFactory = Callable[..., Awaitable[Process]]
 LaunchAdapter = Callable[..., Awaitable[Process]]
+_CANCEL_CLEANUP_TIMEOUT = 5.0
+_pending_cleanups: set[asyncio.Task] = set()
+
+
+async def _reap_cancelled_launch(pending: asyncio.Future) -> None:
+    from openjiuwen.core.sys_operation.shell_process_registry import terminate_shell_process_async
+
+    try:
+        process = await pending
+        await terminate_shell_process_async(process)
+        await asyncio.wait_for(process.communicate(), timeout=_CANCEL_CLEANUP_TIMEOUT)
+    except Exception:
+        sys_operation_logger.exception("Failed to finish cleanup of a cancelled shell launch")
+
+
 _adapter: ContextVar[LaunchAdapter | None] = ContextVar("local_process_launch_adapter", default=None)
 
 
@@ -39,9 +56,11 @@ async def create_process(factory: ProcessFactory, *args: Any, **kwargs: Any) -> 
     try:
         return await asyncio.shield(pending)
     except asyncio.CancelledError:
-        from openjiuwen.core.sys_operation.shell_process_registry import terminate_shell_process
-
-        process = await pending
-        terminate_shell_process(process)
-        await process.communicate()
+        cleanup = asyncio.create_task(_reap_cancelled_launch(pending))
+        _pending_cleanups.add(cleanup)
+        cleanup.add_done_callback(_pending_cleanups.discard)
+        # The factory can outlive the cancelled request. Leave an owner for its late Process.
+        _, unfinished = await asyncio.wait({cleanup}, timeout=_CANCEL_CLEANUP_TIMEOUT)
+        if unfinished:
+            sys_operation_logger.warning("Cancelled shell launch still pending; cleanup continues asynchronously")
         raise

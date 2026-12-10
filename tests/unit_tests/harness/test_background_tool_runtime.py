@@ -386,3 +386,20 @@ async def test_limited_claims_preserve_user_input_and_return_abandoned_claim_on_
         assert recovered == ids
     finally:
         await rt.terminate_session()
+
+
+def test_managed_foreground_spool_shares_quota_across_both_pipes():
+    from openjiuwen.core.foundation.tool.background_output import ToolExecutionContext
+
+    capture = ToolExecutionContext(8, 4)
+    try:
+        capture.append("stdout", b"abcdefghABCDEF")
+        capture.append("stderr", b"123456789")
+        assert capture.overflow_bytes == 8
+        assert capture.foreground_bytes("stdout") == b"abcdefghABCDEF"
+        assert capture.foreground_bytes("stderr") == b"12\n[output truncated]\n"
+        capture.detach()
+        capture.append("stdout", b"tail")
+        assert not capture.overflow and capture.shell_text(tail=True).startswith("abcdefghABCDEFtail"[-16:])
+    finally:
+        capture.close_spools()

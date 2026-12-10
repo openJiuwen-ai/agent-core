@@ -140,7 +140,7 @@ class AsyncProcessHandler:
         try:
             if os.name != "nt":
                 os.killpg(pid, signal.SIGKILL)
-            elif not await self._kill_process_tree_windows(pid):
+            elif not await self.kill_process_tree_windows(pid):
                 self._process.kill()
         except OSError:
             try:
@@ -167,7 +167,7 @@ class AsyncProcessHandler:
         return found or None
 
     @staticmethod
-    async def _kill_process_tree_windows(pid: int) -> bool:
+    async def kill_process_tree_windows(pid: int) -> bool:
         """``taskkill /T /F`` the tree rooted at *pid*.
 
         Returns ``True`` only when taskkill reported success (exit code 0), i.e.
@@ -280,7 +280,10 @@ class AsyncProcessHandler:
             await self._kill_process_tree()
             await _finish_readers(5)
             if execution is not None:
-                await self._process.wait()
+                try:
+                    await asyncio.wait_for(self._process.wait(), timeout=5)
+                except TimeoutError:
+                    sys_operation_logger.warning("Shell process %s still exiting after cancellation", self._process.pid)
                 execution.exit_code = self._process.returncode
             raise
         except asyncio.TimeoutError as ori_ex:

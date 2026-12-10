@@ -83,7 +83,7 @@ class PowerShellTool(Tool):
         return self._resolve_timeout(inputs.get("timeout", 300))
 
     def supports_background_execution(self) -> bool:
-        return self._operation.mode == OperationMode.LOCAL
+        return getattr(self._operation, "mode", None) == OperationMode.LOCAL
 
     @staticmethod
     def _resolve_timeout(raw_value: Any, default: int = 300) -> int:
