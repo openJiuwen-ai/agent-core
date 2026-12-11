@@ -10,7 +10,7 @@ import json
 import re
 import uuid
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Iterable, Mapping, Optional, Union
+from typing import TYPE_CHECKING, Any, Container, Iterable, Mapping, Optional, Union
 
 import httpx
 from pydantic import BaseModel
@@ -36,6 +36,7 @@ from openjiuwen.core.foundation.llm.utils.responses_items import (
     reasoning_texts,
     saved_items_value,
     saved_reply_items,
+    sealed_copy_key,
 )
 from openjiuwen.core.foundation.tool import ToolInfo
 
@@ -1836,6 +1837,10 @@ class _ReasoningReplay:
             answered, requested = _MODEL_VARIANT.sub("", answered), _MODEL_VARIANT.sub("", requested)
         return answered == requested or _SNAPSHOT_DATE.sub("", answered) == requested
 
+    def replayed_elsewhere(self, item: dict[str, Any]) -> list[dict[str, Any]]:
+        """What a reasoning item becomes when it goes to a model that didn't write it."""
+        return self._replayed([item], same_origin=False)
+
     def _replayed(self, reasoning: list[dict[str, Any]], *, same_origin: bool) -> list[dict[str, Any]]:
         replayed: list[dict[str, Any]] = []
         for item in reasoning:
@@ -1862,6 +1867,39 @@ class _ReasoningReplay:
             readable["id"] = saved_id if isinstance(saved_id, str) and saved_id else f"rs_{uuid.uuid4().hex}"
         readable.update({"summary": [], "content": [{"type": "reasoning_text", "text": text}]})
         return readable
+
+
+def body_with_readable_reasoning(
+    body: Mapping[str, Any],
+    rules: ResponsesEndpointRules,
+    refused: Optional[Container[str]] = None,
+) -> Optional[tuple[dict[str, Any], list[str]]]:
+    """``body`` with sealed reasoning copies in its input replaced by their readable text, and
+    the keys (:func:`sealed_copy_key`) of the copies it replaced.
+
+    For a server that refuses a sealed copy it would otherwise take, for example one saved under
+    another account. Every sealed copy is replaced, or, with ``refused``, those whose key is in
+    it. The text goes in the form it takes after a model switch on the ``rules`` row (see
+    :class:`_ReasoningReplay`), and a sealed item with no readable text is left out. Returns
+    None when the input holds no such copy.
+    """
+    items = body.get("input")
+    if not isinstance(items, list):
+        return None
+    replay = _ReasoningReplay(rules, origin=None)
+    readable: list[Any] = []
+    replaced: list[str] = []
+    for item in items:
+        if _is_sealed_input_item(item) and (refused is None or sealed_copy_key(item) in refused):
+            replaced.append(sealed_copy_key(item))
+            readable.extend(replay.replayed_elsewhere(item))
+        else:
+            readable.append(item)
+    return ({**body, "input": readable}, replaced) if replaced else None
+
+
+def _is_sealed_input_item(item: Any) -> bool:
+    return isinstance(item, Mapping) and item.get("type") == "reasoning" and is_sealed_reasoning(item)
 
 
 def _origin_key(origin: Any) -> Optional[tuple[str, str, str]]:

@@ -32,6 +32,7 @@ copy (:func:`body_without_sealed_reasoning`).
 from __future__ import annotations
 
 import copy
+import hashlib
 from typing import Any, Container, Iterable, Mapping, Optional
 from urllib.parse import urlparse
 
@@ -160,6 +161,15 @@ def reasoning_texts(item: Mapping[str, Any]) -> list[str]:
 def is_sealed_reasoning(item: Mapping[str, Any]) -> bool:
     """Whether a reasoning item holds a sealed copy, readable only by the model that wrote it."""
     return any(item.get(name) for name in _SEALED_FIELDS)
+
+
+def sealed_copy_key(item: Mapping[str, Any]) -> str:
+    """What a client remembers a refused sealed copy by: its item id, or, without one, a hash of the copy."""
+    item_id = str(item.get("id") or "").strip()
+    if item_id:
+        return item_id
+    sealed = "\n".join(str(item.get(name) or "") for name in _SEALED_FIELDS)
+    return "sha256:" + hashlib.sha256(sealed.encode("utf-8")).hexdigest()
 
 
 def body_without_sealed_reasoning(body: Any) -> Any:

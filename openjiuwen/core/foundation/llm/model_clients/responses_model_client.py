@@ -5,7 +5,7 @@
 
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Any, AsyncIterator, Iterable, List, Mapping, Optional, Tuple, Union
+from typing import Any, AsyncIterator, Container, Iterable, List, Mapping, Optional, Tuple, Union
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
@@ -25,6 +25,7 @@ from openjiuwen.core.foundation.llm.reasoning import (
 from openjiuwen.core.foundation.llm.schema.config import LLMApiMode, ModelClientConfig, ModelRequestConfig
 from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, BaseMessage
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
+from openjiuwen.core.foundation.llm.utils.endpoint_profiles import resolve_responses_rules
 from openjiuwen.core.foundation.llm.utils.openai_urls import is_openai_api_host
 from openjiuwen.core.foundation.llm.utils.provider_error import format_provider_exception
 from openjiuwen.core.foundation.llm.utils.provider_utils import (
@@ -55,6 +56,7 @@ from openjiuwen.core.foundation.llm.utils.responses_transport import (
 )
 from openjiuwen.core.foundation.llm.utils.responses_utils import (
     OpenAIAccountResponsesError,
+    body_with_readable_reasoning,
     build_request_body,
     expand_nested_extra_body,
 )
@@ -140,11 +142,18 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             retry_without_fields=TRIED_FIELDS,
             retry_without_disabled_reasoning=True,
             retry_without_reasoning_summary=True,
+            readable_reasoning=self._with_readable_reasoning,
         )
         # Set once this client has warned that KV-cache affinity is off.
         self._affinity_warning_logged = False
         # Settings this client has already warned it does not send.
         self._warned_settings: set[str] = set()
+
+    def _with_readable_reasoning(
+        self, body: Mapping[str, Any], refused: Optional[Container[str]] = None
+    ) -> Optional[tuple[dict[str, Any], list[str]]]:
+        """``body`` with its sealed reasoning copies (or the ``refused`` ones) sent as readable text."""
+        return body_with_readable_reasoning(body, resolve_responses_rules(self.model_client_config), refused)
 
     def _get_client_name(self) -> str:
         """Get client name."""
