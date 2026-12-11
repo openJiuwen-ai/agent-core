@@ -83,7 +83,12 @@ from openjiuwen.core.runner import Runner
 from openjiuwen.core.session import with_session
 from openjiuwen.core.session.agent import Session, create_agent_session
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
-from openjiuwen.core.session.stream.base import OutputSchema, StreamMode
+from openjiuwen.core.session.stream.base import (
+    BaseStreamMode,
+    OutputSchema,
+    StreamMode,
+    stream_mode_for_chunk,
+)
 from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
 from openjiuwen.core.single_agent.agents.react_agent import ReActAgent, ReActAgentConfig
 from openjiuwen.core.single_agent.base import BaseAgent
@@ -3792,7 +3797,6 @@ class DeepAgent(BaseAgent):
         self,
         ctx: AgentCallbackContext,
         session: Optional[Session],
-        stream_modes: Optional[List[StreamMode]],
     ) -> AsyncIterator[Any]:
         """Stream the outer task loop with per-token chunks.
 
@@ -3809,12 +3813,10 @@ class DeepAgent(BaseAgent):
         Args:
             ctx: Callback context with InvokeInputs.
             session: Current session.
-            stream_modes: Stream mode filters.
 
         Yields:
             OutputSchema chunks (llm_reasoning / llm_output / answer).
         """
-        _ = stream_modes
         if session is None:
             raise build_error(
                 StatusCode.DEEPAGENT_RUNTIME_ERROR,
@@ -3915,7 +3917,6 @@ class DeepAgent(BaseAgent):
         self,
         ctx: AgentCallbackContext,
         session: Optional[Session],
-        stream_modes: Optional[List[StreamMode]],
         *, host_iteration_limit: int | None = None,
     ) -> AsyncIterator[Any]:
         """Stream from inner ReActAgent exactly once."""
@@ -3957,7 +3958,7 @@ class DeepAgent(BaseAgent):
             # branch below retains its existing call and stream semantics.
             try:
                 async with aclosing(self._react_agent.stream(
-                    effective_inputs, session, stream_modes,
+                    effective_inputs, session, None,
                     _background_task_lifecycle=lifecycle,
                 )) as chunks:
                     async for chunk in chunks:
@@ -3970,7 +3971,7 @@ class DeepAgent(BaseAgent):
             return
 
         async with aclosing(self._react_agent.stream(
-            effective_inputs, session, stream_modes,
+            effective_inputs, session, None,
         )) as chunks:
             async for chunk in chunks:
                 yield chunk
@@ -4139,17 +4140,18 @@ class DeepAgent(BaseAgent):
         session: Optional[Session] = None,
         stream_modes: Optional[List[StreamMode]] = None,
     ) -> AsyncIterator[Any]:
-        """Stream in this task so rails finish only after delivered chunks."""
+        """Yield subscribed channels while the turn lifecycle consumes the complete stream."""
         resume = self._execution_scope()
-        chunks = self._stream_with_context(inputs, session, stream_modes)
+        chunks = self._stream_with_context(inputs, session)
         try:
             while True:
                 try:
                     with resume():
-                        chunk = await anext(chunks)
+                        mode, chunk = await anext(chunks)
                 except StopAsyncIteration:
                     return
-                yield chunk
+                if stream_modes is None or mode in stream_modes:
+                    yield chunk
         finally:
             with resume():
                 await chunks.aclose()
@@ -4158,8 +4160,7 @@ class DeepAgent(BaseAgent):
         self,
         inputs: Any,
         session: Optional[Session] = None,
-        stream_modes: Optional[List[StreamMode]] = None,
-    ) -> AsyncGenerator[Any, None]:
+    ) -> AsyncGenerator[tuple[BaseStreamMode | None, Any], None]:
         """Stream execute DeepAgent in single-round or task-loop mode."""
         await self._ensure_initialized()
         await self._drain_pending_harness_configs()
@@ -4215,13 +4216,18 @@ class DeepAgent(BaseAgent):
                         task_loop_enabled
                         and not self._is_resume_input(invoke_inputs)
                     ):
-                        chunks = self._run_task_loop_stream(ctx, session, stream_modes)
+                        chunks = self._run_task_loop_stream(ctx, session)
                     else:
                         chunks = self._run_single_round_stream(
-                            ctx, session, stream_modes, host_iteration_limit=host_iteration_limit,
+                            ctx, session, host_iteration_limit=host_iteration_limit,
                         )
                     async with aclosing(chunks):
                         async for chunk in chunks:
+                            # A trace or custom event can use the same type label as an answer or interrupt.
+                            mode = stream_mode_for_chunk(chunk)
+                            if mode in (BaseStreamMode.TRACE, BaseStreamMode.CUSTOM):
+                                yield mode, chunk
+                                continue
                             chunk_result = self._result_from_stream_chunk(chunk, stream_output_parts)
                             if chunk_result is not None:
                                 stream_result = chunk_result
@@ -4237,7 +4243,7 @@ class DeepAgent(BaseAgent):
                                         proposal_owner.suspend_work(proposal_binding.identity)
                                     stream_result = None
                                     terminal_chunk = None
-                                yield chunk
+                                yield mode, chunk
 
                     if stream_result is None and stream_output_parts and not interrupted:
                         stream_result = {
@@ -4259,7 +4265,7 @@ class DeepAgent(BaseAgent):
                         await session.post_run()
                 proposal_succeeded = True
                 if invoke_inputs.result is not None:
-                    yield self._finalized_answer_chunk(terminal_chunk, invoke_inputs.result)
+                    yield BaseStreamMode.OUTPUT, self._finalized_answer_chunk(terminal_chunk, invoke_inputs.result)
             finally:
                 if proposal_binding is not None:
                     proposal_result = invoke_inputs.result

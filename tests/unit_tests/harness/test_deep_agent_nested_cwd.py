@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from openjiuwen.core.session.agent import Session
+from openjiuwen.core.session.stream import BaseStreamMode, OutputSchema, TraceSchema
 from openjiuwen.core.sys_operation import cwd
 from openjiuwen.harness.schema.interaction import RoundWorkItem
 from openjiuwen.harness.tools.worktree.models import WorktreeSession
@@ -53,7 +54,10 @@ async def test_nested_call_restores_caller_on_error(tmp_path: Path, monkeypatch,
 
 
 @pytest.mark.asyncio
-async def test_nested_stream_keeps_caller_and_producer_directories_across_yields(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("stream_modes", [None, [BaseStreamMode.OUTPUT]], ids=["all-modes", "output-only"])
+async def test_nested_stream_keeps_caller_and_producer_directories_across_yields(
+    tmp_path: Path, monkeypatch, stream_modes: list[BaseStreamMode] | None,
+) -> None:
     root = tmp_path.resolve()
     child, _ = _agent_with_workspace(root / "child")
     caller, _ = _agent_with_workspace(root / "caller")
@@ -65,6 +69,9 @@ async def test_nested_stream_keeps_caller_and_producer_directories_across_yields
     set_current_session(caller_session)
     set_default_worktree_name("caller-name")
     cleanup = []
+    first = OutputSchema(type="progress", index=0, payload="first")
+    trace = TraceSchema(type="progress", payload="trace")
+    second = OutputSchema(type="progress", index=1, payload="second")
 
     async def produce(ctx, *args, **kwargs):
         try:
@@ -75,22 +82,28 @@ async def test_nested_stream_keeps_caller_and_producer_directories_across_yields
             await WorktreeRail().before_invoke(ctx)
             set_default_worktree_name("child-name")
             cwd.set_cwd(child_directory)
-            yield {"chunk": 1}
+            yield first
             assert cwd.get_cwd() == child_directory
             assert get_default_worktree_name() == "child-name"
-            yield {"chunk": 2}
+            yield trace
+            assert cwd.get_cwd() == child_directory
+            assert get_default_worktree_name() == "child-name"
+            yield second
         finally:
             cleanup.append((cwd.get_workspace(), cwd.get_cwd(), get_default_worktree_name()))
 
     monkeypatch.setattr(child, "_run_single_round_stream", produce)
-    stream = child.stream("work")
+    stream = child.stream("work", stream_modes=stream_modes)
     try:
-        assert await anext(stream) == {"chunk": 1}
+        assert await anext(stream) == first
         assert cwd.get_workspace() == str(root / "caller")
         assert get_current_session() is caller_session
         assert get_default_worktree_name() == "caller-name"
         cwd.set_cwd(caller_directory)
-        assert await anext(stream) == {"chunk": 2}
+        if stream_modes is None:
+            assert await anext(stream) == trace
+            assert cwd.get_cwd() == caller_directory
+        assert await anext(stream) == second
         assert cwd.get_cwd() == caller_directory
     finally:
         await stream.aclose()

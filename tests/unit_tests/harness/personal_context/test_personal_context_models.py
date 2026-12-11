@@ -250,6 +250,32 @@ def test_personal_context_status_accepts_terminal_item_failure_outcomes(
     assert progress["failed_items"] == failed_items
 
 
+@pytest.mark.parametrize("total,completed,failed,valid", [
+    (0, 0, 0, True),
+    (1, 1, 0, True),
+    (2, 1, 1, True),
+    (1, 0, 1, False),
+])
+@pytest.mark.parametrize("with_vision", [False, True])
+def test_partial_status_preserves_deferred_only_but_rejects_all_failed(total, completed, failed, valid, with_vision):
+    progress = {
+        "service_id": "UP", "run_state": "partial_succeeded", "progress_percent": 100,
+        "total_items": total, "completed_items": completed, "failed_items": failed,
+        "quarantined_items": 0, "item_errors": [], "omitted_item_errors": 0, "last_error": None,
+        "collection_coverage": {"pending_items": 1, "incomplete_lanes": []},
+    }
+    if with_vision:
+        progress["vision_processing"] = {
+            "images_total": 0, "images_succeeded": 0, "images_failed": 0, "images_skipped": 0,
+            "usage": {"input_tokens": 0, "output_tokens": 0, "unknown_calls": 0},
+        }
+    if valid:
+        assert PersonalContextStatus.validate_fetch_run_progress({"UP": progress})["UP"] == progress
+    else:
+        with pytest.raises(ValueError, match="partial fetch run"):
+            PersonalContextStatus.validate_fetch_run_progress({"UP": progress})
+
+
 def test_personal_context_status_rejects_inconsistent_item_failure_diagnostics():
     progress = {
         "service_id": "notes",

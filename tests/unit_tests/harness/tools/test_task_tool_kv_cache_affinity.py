@@ -230,7 +230,7 @@ async def test_affinity_disabled_browser_keeps_runtime_session_without_kvc() -> 
     assert set(subagent.inputs[0]) == {"query", "conversation_id", "run"}
     assert subagent.inputs[0]["query"] == "run task"
     normalized = DeepAgent(AgentCard(name="normalizer"))._normalize_inputs(subagent.inputs[0])
-    assert normalized.run_context.extra["browser_query_budget_s"] == 240.0
+    assert normalized.run_context.extra["browser_query_budget_s"] == 300.0
     assert normalized.run_context.extra["browser_resume"] is False
     assert re.fullmatch(
         r"parent_session_sub_browser_agent_[0-9a-f]{8}",

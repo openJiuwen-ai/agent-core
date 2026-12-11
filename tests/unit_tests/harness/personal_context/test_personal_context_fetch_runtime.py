@@ -429,7 +429,7 @@ def _gitcode_runtime_service() -> PersonalContextFetchServiceConfig:
     )
 
 
-def test_gitcode_provider_is_registered_in_the_exact_eight_provider_factory(tmp_path: Path) -> None:
+def test_gitcode_provider_is_registered_in_the_exact_nine_provider_factory(tmp_path: Path) -> None:
     assert set(personal_context_module._PROVIDER_TYPES) == {
         "local_files",
         "github",
@@ -438,6 +438,7 @@ def test_gitcode_provider_is_registered_in_the_exact_eight_provider_factory(tmp_
         "browser_bookmarks",
         "zhihu_reader",
         "toutiao_reader",
+        "bilibili",
         "rss_feed",
     }
 
@@ -4074,13 +4075,23 @@ def _terminal_history_record(run_id: str, **extra: object) -> dict[str, object]:
 
 
 @pytest.mark.asyncio
-async def test_retained_run_history_round_trips_optional_actual_profile(tmp_path):
+@pytest.mark.parametrize("with_vision,with_coverage", [(False, False), (True, False), (False, True), (True, True)])
+async def test_retained_run_history_round_trips_optional_actual_profile(tmp_path, with_vision, with_coverage):
     history_path = tmp_path / "state" / "run-history" / "notes.json"
     history_path.parent.mkdir(parents=True)
     legacy = _terminal_history_record("a" * 32)
     for field_name in ("failed_items", "quarantined_items", "item_errors", "omitted_item_errors"):
         legacy.pop(field_name)
     degraded = _terminal_history_record("b" * 32, actual_profile="balanced")
+    diagnostics = {}
+    if with_vision:
+        diagnostics["vision_processing"] = {
+            "images_total": 0, "images_succeeded": 0, "images_failed": 0, "images_skipped": 0,
+            "usage": {"input_tokens": 0, "output_tokens": 0, "unknown_calls": 0},
+        }
+    if with_coverage:
+        diagnostics["collection_coverage"] = {"pending_items": 0, "incomplete_lanes": []}
+    degraded.update(diagnostics)
     history_path.write_text(
         json.dumps({"schema_version": 1, "runs": [degraded, legacy]}, ensure_ascii=False),
         encoding="utf-8",
@@ -4092,11 +4103,17 @@ async def test_retained_run_history_round_trips_optional_actual_profile(tmp_path
     # Both the legacy shape (no actual_profile) and the degraded-fallback
     # shape stay readable; the field is optional on purpose.
     assert records[0]["actual_profile"] == "balanced"
+    for field_name, expected in diagnostics.items():
+        assert records[0][field_name] == expected
     assert "actual_profile" not in records[1]
     assert records[1]["failed_items"] == 0
     assert records[1]["quarantined_items"] == 0
     assert records[1]["item_errors"] == []
     assert records[1]["omitted_item_errors"] == 0
+
+    core._write_run_history("notes", records)
+    assert core._read_run_history("notes") == records
+    assert json.loads(history_path.read_text(encoding="utf-8"))["schema_version"] == (5 if with_coverage else 4)
 
     history_path.write_text(
         json.dumps(
