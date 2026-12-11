@@ -100,3 +100,16 @@ class TestTcpConnectorPoolIntegration:
         assert pool1.ref_count == 2  # 初始1 + 1次获取
         await manager.release_connector_pool(config=config)
         await manager.release_connector_pool(config=config)
+
+
+class TestConnectorPoolConfigPydanticV2:
+    def test_config_dict_preserves_frozen_and_forbid_extra(self):
+        from pydantic import ValidationError
+
+        assert ConnectorPoolConfig.model_config.get("frozen") is True
+        assert ConnectorPoolConfig.model_config.get("extra") == "forbid"
+        cfg = ConnectorPoolConfig(limit=50)
+        with pytest.raises(ValidationError):
+            cfg.limit = 100
+        with pytest.raises(ValidationError):
+            ConnectorPoolConfig(unknown_field=1)
