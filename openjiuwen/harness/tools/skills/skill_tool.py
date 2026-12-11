@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
@@ -18,7 +17,6 @@ from openjiuwen.harness.tools.skills.markdown_media import (
 )
 from openjiuwen.harness.tools.skills.skill_paths import (
     build_skill_file_path,
-    is_remote_skill,
     skill_directory_str,
 )
 from openjiuwen.harness.tools import ToolOutput
@@ -27,6 +25,10 @@ from openjiuwen.harness.tools import ToolOutput
 _TREE_MAX_DEPTH = 4
 _TREE_MAX_LINES = 200
 _MAX_NESTED_SKILL_NAMES = 50
+# Hard bound for the nested-skill walk; only reached by a backend that cannot
+# report canonical child paths, i.e. one where a symlink cycle looks like an
+# ever growing chain of real directories.
+_NESTED_MAX_DEPTH = 8
 _TREE_SKIP_DIR_NAMES: frozenset[str] = frozenset({
     "output",
     "temp",
@@ -34,8 +36,8 @@ _TREE_SKIP_DIR_NAMES: frozenset[str] = frozenset({
     "node_modules",
 })
 
-# Set as ``directory_tree_partial_errors`` when a remote skill root cannot be listed.
-_REMOTE_TREE_UNAVAILABLE_ERROR = "remote skill directory tree unavailable"
+# Set as ``directory_tree_partial_errors`` when a skill root cannot be listed.
+_SKILL_TREE_UNAVAILABLE_ERROR = "skill directory tree unavailable"
 
 SKILL_TOOL_MARKDOWN_IMAGES_HINT = (
     "Embedded figures in this skill are markdown links (paths/URLs) only; pixel data is not "
@@ -120,215 +122,46 @@ def _skill_tree_skip_name(name: str, *, is_dir: bool) -> bool:
     return False
 
 
-def _append_skill_ascii_tree_lines(
-    directory: Path,
-    prefix: str,
-    *,
-    max_depth: int,
-    dir_depth: int,
-    out: List[str],
-    max_lines: int,
-    visited: set[str],
-) -> bool:
-    """Append UTF-8 tree lines under ``directory``; return True if line budget exhausted."""
-    if dir_depth > max_depth or len(out) >= max_lines:
-        return len(out) >= max_lines
-    try:
-        dir_key = str(directory.resolve())
-    except OSError:
-        dir_key = str(directory)
-    if dir_key in visited:
-        return False
-    visited.add(dir_key)
-    try:
-        raw = sorted(directory.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
-    except OSError:
-        return False
-    children = [
-        p
-        for p in raw
-        if not _skill_tree_skip_name(p.name, is_dir=p.is_dir())
-    ]
-    for i, path in enumerate(children):
-        if len(out) >= max_lines:
-            return True
-        is_last = i == len(children) - 1
-        connector = "└── " if is_last else "├── "
-        child_prefix = "    " if is_last else "│   "
-        display = f"{path.name}/" if path.is_dir() else path.name
-        out.append(f"{prefix}{connector}{display}")
-        if path.is_dir() and _append_skill_ascii_tree_lines(
-            path,
-            prefix + child_prefix,
-            max_depth=max_depth,
-            dir_depth=dir_depth + 1,
-            out=out,
-            max_lines=max_lines,
-            visited=visited,
-        ):
-            return True
-    return False
-
-
-def _build_skill_directory_ascii_tree(
-    skill_root: Path,
-    *,
-    max_depth: int = _TREE_MAX_DEPTH,
-    max_lines: int = _TREE_MAX_LINES,
-) -> Tuple[List[str], bool, Optional[str]]:
-    """Build an ASCII directory tree for a skill root.
-
-    Returns ``(tree_blocks, truncated, error)``. ``tree_blocks`` is either empty
-    or a single-element list containing the full ASCII tree text.
-    """
-    try:
-        resolved = skill_root.resolve()
-    except OSError:
-        resolved = skill_root
-    if not resolved.exists():
-        return [], False, "skill directory does not exist"
-    if not resolved.is_dir():
-        return [], False, "skill path is not a directory"
-    root_name = resolved.name or "."
-    out: List[str] = [f"{root_name}/"]
-    cap = max(2, max_lines)
-    truncated = _append_skill_ascii_tree_lines(
-        resolved,
-        "",
-        max_depth=max_depth,
-        dir_depth=0,
-        out=out,
-        max_lines=cap,
-        visited=set(),
-    )
-    return ["\n".join(out)], truncated, None
-
-
-def _collect_nested_skill_names(
-    skill_root: Path,
-    *,
-    max_names: int = _MAX_NESTED_SKILL_NAMES,
-) -> Tuple[List[str], bool]:
-    """Collect relative paths of nested dirs that contain ``SKILL.md`` under ``skill_root``."""
-    try:
-        resolved = skill_root.resolve()
-    except OSError:
-        resolved = skill_root
-    if not resolved.is_dir():
-        return [], False
-
-    names: List[str] = []
-    truncated = False
-    visited: set[str] = set()
-
-    def _walk(directory: Path) -> None:
-        nonlocal truncated
-        if truncated:
-            return
-        if len(names) >= max_names:
-            truncated = True
-            return
-        try:
-            dir_key = str(directory.resolve())
-        except OSError:
-            dir_key = str(directory)
-        if dir_key in visited:
-            return
-        visited.add(dir_key)
-        try:
-            children = sorted(directory.iterdir(), key=lambda p: p.name.lower())
-        except OSError:
-            return
-        for child in children:
-            if truncated:
-                return
-            if len(names) >= max_names:
-                truncated = True
-                return
-            if not child.is_dir() or _skill_tree_skip_name(child.name, is_dir=True):
-                continue
-            try:
-                child_resolved = child.resolve()
-            except OSError:
-                child_resolved = child
-            try:
-                rel = str(child_resolved.relative_to(resolved)).replace("\\", "/")
-            except ValueError:
-                # Symlink/mount pointing outside the skill root.
-                continue
-            if rel in ("", "."):
-                # Symlink back to the skill root itself — not a nested skill.
-                continue
-            child_key = str(child_resolved)
-            if child_key in visited:
-                continue
-            if (child_resolved / "SKILL.md").is_file():
-                names.append(rel)
-                if len(names) >= max_names:
-                    truncated = True
-                    return
-            _walk(child_resolved)
-
-    _walk(resolved)
-    return names, truncated
-
-
-def _skill_layout_metadata(skill_directory: Path) -> Dict[str, Any]:
-    """Build default directory layout fields for a successful skill_tool result."""
-    meta: Dict[str, Any] = {}
-    tree, tree_truncated, tree_err = _build_skill_directory_ascii_tree(skill_directory)
-    if tree:
-        meta["directory_tree"] = tree
-        meta["directory_tree_truncated"] = tree_truncated
-    if tree_err:
-        meta["directory_tree_partial_errors"] = tree_err
-
-    nested_names, nested_truncated = _collect_nested_skill_names(skill_directory)
-    meta["discovered_skill_names"] = nested_names
-    meta["discovered_skill_names_truncated"] = nested_truncated
-    return meta
-
-
 def _result_code(result: Any) -> int:
     return int(getattr(result, "code", 0) or 0)
 
 
-# One remote directory listing: ``(dirs, files)``, each a list of ``(name, path)``.
-_RemoteDirListing = Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]
-# Directory path -> listing, or ``None`` when the sandbox could not list it.
-_RemoteDirCache = Dict[str, Optional[_RemoteDirListing]]
+# One skill directory listing: ``(dirs, files)``, each a list of ``(name, path)``.
+_SkillDirListing = Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]
+# Directory path -> listing, or ``None`` when the backend could not list it.
+_SkillDirCache = Dict[str, Optional[_SkillDirListing]]
 
 
-async def _list_remote_skill_dir(
+async def _list_skill_dir(
     fs: Any,
     directory: str,
-    cache: _RemoteDirCache,
-) -> Optional[_RemoteDirListing]:
-    """List one remote directory as ``(dirs, files)`` of ``(name, path)`` pairs.
+    cache: _SkillDirCache,
+) -> Optional[_SkillDirListing]:
+    """List one skill directory as ``(dirs, files)`` of ``(name, path)`` pairs.
 
     Results are memoized in ``cache`` so the tree walk and the nested-skill walk
-    share their round trips. Returns ``None`` when the sandbox could not list
-    the directory — the remote counterpart of a local ``OSError``.
+    share their round trips. Returns ``None`` when the backend could not list
+    the directory.
     """
     if directory in cache:
         return cache[directory]
-    listing: Optional[_RemoteDirListing] = None
+    listing: Optional[_SkillDirListing] = None
     try:
         dirs_res = await fs.list_directories(directory, recursive=False)
         files_res = await fs.list_files(directory, recursive=False)
         if _result_code(dirs_res) == 0 and _result_code(files_res) == 0:
             listing = (
-                _remote_listing_items(dirs_res, directory),
-                _remote_listing_items(files_res, directory),
+                _listing_items(dirs_res, directory),
+                _listing_items(files_res, directory),
             )
     except Exception as exc:
         # A failed listing must never break the skill load.
-        logger.debug(f"[SkillTool] remote directory listing failed for {directory}: {exc}")
+        logger.debug(f"[SkillTool] skill directory listing failed for {directory}: {exc}")
     cache[directory] = listing
     return listing
 
 
-def _remote_listing_items(result: Any, directory: str) -> List[Tuple[str, str]]:
+def _listing_items(result: Any, directory: str) -> List[Tuple[str, str]]:
     """Normalize a ``list_directories`` / ``list_files`` result into ``(name, path)`` pairs."""
     data = getattr(result, "data", None)
     items = getattr(data, "list_items", None) or []
@@ -339,15 +172,17 @@ def _remote_listing_items(result: Any, directory: str) -> List[Tuple[str, str]]:
             continue
         raw_path = str(getattr(item, "path", "") or "")
         if raw_path:
-            # The backend's own path is the documented contract.
-            path = str(PurePosixPath(raw_path))
+            # The backend's own path is the documented contract. A local Windows
+            # backend returns backslashes; normalise to POSIX so recursive walks
+            # keep every level POSIX (PurePosixPath treats ``\`` as a literal).
+            path = str(PurePosixPath(raw_path.replace("\\", "/")))
         else:
             path = str(PurePosixPath(directory) / name)
         pairs.append((name, path))
     return pairs
 
 
-async def _append_remote_skill_tree_lines(
+async def _append_skill_tree_lines(
     fs: Any,
     directory: str,
     prefix: str,
@@ -357,15 +192,15 @@ async def _append_remote_skill_tree_lines(
     out: List[str],
     max_lines: int,
     visited: set[str],
-    cache: _RemoteDirCache,
+    cache: _SkillDirCache,
 ) -> bool:
-    """Remote twin of ``_append_skill_ascii_tree_lines``; same order, limits and skips."""
+    """Append UTF-8 tree lines under a directory listed through ``fs``."""
     if dir_depth > max_depth or len(out) >= max_lines:
         return len(out) >= max_lines
     if directory in visited:
         return False
     visited.add(directory)
-    listing = await _list_remote_skill_dir(fs, directory, cache)
+    listing = await _list_skill_dir(fs, directory, cache)
     if listing is None:
         return False
     dirs, files = listing
@@ -387,7 +222,7 @@ async def _append_remote_skill_tree_lines(
         connector = "└── " if is_last else "├── "
         child_prefix = "    " if is_last else "│   "
         out.append(f"{prefix}{connector}{name + '/' if is_dir else name}")
-        if is_dir and await _append_remote_skill_tree_lines(
+        if is_dir and await _append_skill_tree_lines(
             fs,
             path,
             prefix + child_prefix,
@@ -402,30 +237,60 @@ async def _append_remote_skill_tree_lines(
     return False
 
 
-async def _collect_remote_nested_skill_names(
+def _listing_identity(directory: str, listing: _SkillDirListing) -> str:
+    """Return the real identity of a listed directory, derived from its children.
+
+    ``fs`` backends resolve *the queried path* before listing it, so the returned
+    child paths are canonical even when ``directory`` is still a symlink path.
+    Every child of one listing therefore shares the same parent — the resolved
+    directory — which collapses a symlink pointing back to an ancestor onto that
+    ancestor's identity and stops the walk.
+
+    Listings whose children disagree on a single parent (a backend that reports
+    paths unrelated to the queried path) fall back to ``directory`` itself, so a
+    backend that cannot canonicalize only relies on the depth bound.
+    """
+    parents = {
+        str(PurePosixPath(path).parent)
+        for _, path in [*listing[0], *listing[1]]
+    }
+    if len(parents) == 1:
+        return parents.pop()
+    return str(PurePosixPath(directory))
+
+
+async def _collect_nested_skill_names(
     fs: Any,
     root: str,
     *,
     max_names: int = _MAX_NESTED_SKILL_NAMES,
-    cache: _RemoteDirCache,
+    cache: _SkillDirCache,
 ) -> Tuple[List[str], bool]:
-    """Remote twin of ``_collect_nested_skill_names``: nested dirs holding ``SKILL.md``.
+    """Collect nested dirs holding ``SKILL.md`` under a directory listed through ``fs``.
 
-    Walks in the same pre-order as the host version (a parent nested skill is
+    Walks in the same pre-order as a local walk (a parent nested skill is
     listed before its own nested skills).
+
+    Symlink cycles are not collected and the walk is depth-bounded:
+    ``_listing_identity`` gives each visited directory its resolved identity, so
+    a link back to an ancestor is recognised and skipped, and
+    ``_NESTED_MAX_DEPTH`` caps any backend whose paths cannot be canonicalized.
     """
     names: List[str] = []
     truncated = False
     visited: set[str] = set()
 
-    async def _walk(directory: str, rel: str) -> None:
+    async def _walk(directory: str, rel: str, depth: int) -> None:
         nonlocal truncated
-        if truncated or directory in visited:
+        if truncated:
             return
-        visited.add(directory)
-        listing = await _list_remote_skill_dir(fs, directory, cache)
+        listing = await _list_skill_dir(fs, directory, cache)
         if listing is None:
             return
+        identity = _listing_identity(directory, listing)
+        if identity in visited:
+            return
+        visited.add(identity)
         dirs, files = listing
         # ``rel`` is empty for the skill root itself, which is not a nested skill.
         if rel and any(name == _ALLOWED_SKILL_FILE_NAME for name, _ in files):
@@ -433,38 +298,40 @@ async def _collect_remote_nested_skill_names(
             if len(names) >= max_names:
                 truncated = True
                 return
+        if depth >= _NESTED_MAX_DEPTH:
+            return
         for name, path in sorted(dirs, key=lambda entry: entry[0].lower()):
             if truncated:
                 return
             if _skill_tree_skip_name(name, is_dir=True):
                 continue
-            await _walk(path, f"{rel}/{name}" if rel else name)
+            await _walk(path, f"{rel}/{name}" if rel else name, depth + 1)
 
-    await _walk(root, "")
+    await _walk(root, "", 0)
     return names, truncated
 
 
-async def _remote_skill_layout_metadata(fs: Any, skill_directory: str) -> Dict[str, Any]:
-    """Build the same layout fields as ``_skill_layout_metadata`` for a remote skill.
+async def _skill_layout_metadata(fs: Any, skill_directory: str) -> Dict[str, Any]:
+    """Build directory layout fields for a successful skill_tool result.
 
-    The sandbox is listed through ``fs`` (``list_directories`` / ``list_files``)
-    with the same depth, line and name limits and skip rules as the local walk.
-    When the skill root cannot be listed the layout degrades instead of
-    failing: the tree is replaced by ``directory_tree_partial_errors`` and the
-    nested-skill list is empty.
+    The directory is listed through ``fs`` (``list_directories`` /
+    ``list_files``) with the depth, line and name limits and skip rules of the
+    skill layout. When the skill root cannot be listed the layout degrades
+    instead of failing: the tree is replaced by ``directory_tree_partial_errors``
+    and the nested-skill list is empty.
     """
     root = str(PurePosixPath(skill_directory))
-    cache: _RemoteDirCache = {}
+    cache: _SkillDirCache = {}
     meta: Dict[str, Any] = {}
 
-    if await _list_remote_skill_dir(fs, root, cache) is None:
-        meta["directory_tree_partial_errors"] = _REMOTE_TREE_UNAVAILABLE_ERROR
+    if await _list_skill_dir(fs, root, cache) is None:
+        meta["directory_tree_partial_errors"] = _SKILL_TREE_UNAVAILABLE_ERROR
         meta["discovered_skill_names"] = []
         meta["discovered_skill_names_truncated"] = False
         return meta
 
     out: List[str] = [f"{PurePosixPath(root).name or '.'}/"]
-    truncated = await _append_remote_skill_tree_lines(
+    truncated = await _append_skill_tree_lines(
         fs,
         root,
         "",
@@ -478,24 +345,33 @@ async def _remote_skill_layout_metadata(fs: Any, skill_directory: str) -> Dict[s
     meta["directory_tree"] = ["\n".join(out)]
     meta["directory_tree_truncated"] = truncated
 
-    nested_names, nested_truncated = await _collect_remote_nested_skill_names(fs, root, cache=cache)
+    nested_names, nested_truncated = await _collect_nested_skill_names(fs, root, cache=cache)
     meta["discovered_skill_names"] = nested_names
     meta["discovered_skill_names_truncated"] = nested_truncated
     return meta
 
 
-async def _warn_if_remote_skill_declares_permissions(fs: Any, skill_directory: str) -> None:
-    """Log a warning when a remote skill ships a permission declaration.
+async def _warn_if_sandbox_skill_declares_permissions(fs: Any, skill: Skill) -> None:
+    """Log a warning when a skill the host cannot read ships a permission declaration.
 
-    ``skill_permissions.json`` of a remote skill lives only in the sandbox and
-    cannot be resolved on the host, so dynamic authorization is unsupported for
-    it in this version. This is a log-only probe: the result handed to the model
-    and the load outcome are not changed.
+    ``skill_permissions.json`` of a sandbox-only skill lives only in the sandbox,
+    so the authorization gate cannot resolve it on the host and lets the load
+    through without an overlay. The declaration would otherwise be ignored
+    silently. Skills whose directory the host can read are skipped: the gate
+    parses their declaration itself. This is a log-only probe: the result handed
+    to the model and the load outcome are not changed.
     """
     # Imported lazily: the security package must not join the tools import chain.
     from openjiuwen.harness.security.skill_authorization import SKILL_PERMISSION_FILENAME
 
-    permission_path = str(PurePosixPath(skill_directory) / SKILL_PERMISSION_FILENAME)
+    try:
+        host_readable = Path(str(skill.directory)).is_dir()
+    except (OSError, ValueError):
+        # Unstatable on this host, or not a path this host can even represent.
+        host_readable = False
+    if host_readable:
+        return
+    permission_path = build_skill_file_path(skill, SKILL_PERMISSION_FILENAME)
     try:
         # The fs protocol has no ``exists``; a one-line read tells the file apart.
         result = await fs.read_file(permission_path, head=1, only_read=True)
@@ -504,9 +380,11 @@ async def _warn_if_remote_skill_declares_permissions(fs: Any, skill_directory: s
         return
     if _result_code(result) == 0:
         logger.warning(
-            "[SkillTool] remote skill declares permissions in "
-            f"{SKILL_PERMISSION_FILENAME} ({permission_path}); permission declarations "
-            "of remote skills are not supported in this version and were ignored"
+            "[SkillTool] sandbox skill '%s' declares permissions in %s (%s); the "
+            "declaration cannot be resolved on the host and was ignored",
+            skill.name,
+            SKILL_PERMISSION_FILENAME,
+            permission_path,
         )
 
 
@@ -646,8 +524,16 @@ class SkillTool(Tool):
             set_current_skill_name(skill.name, session=kwargs.get("session"))
 
             skill_directory = skill_directory_str(skill)
-            if is_remote_skill(skill):
-                await _warn_if_remote_skill_declares_permissions(fs, skill_directory)
+
+            # A sandbox-only skill cannot be authorized on the host; do not let a
+            # shipped permission declaration disappear without a trace. The probe
+            # is log-only and must never fail the load.
+            try:
+                await _warn_if_sandbox_skill_declares_permissions(fs, skill)
+            except Exception as exc:
+                logger.debug(
+                    f"[SkillTool] permission declaration probe failed for '{skill.name}': {exc}"
+                )
 
             data: Dict[str, Any] = {
                 "skill_directory": skill_directory,
@@ -662,15 +548,9 @@ class SkillTool(Tool):
                     enable_read_image_multimodal=self.enable_read_image_multimodal,
                 )
 
-            if is_remote_skill(skill):
-                # Remote layout is listed in the sandbox through awaited fs calls.
-                layout = await _remote_skill_layout_metadata(fs, skill_directory)
-            else:
-                # Local pathlib walks; offload so large skill trees do not block the event loop.
-                layout = await asyncio.to_thread(
-                    _skill_layout_metadata,
-                    Path(str(skill.directory)),
-                )
+            # Layout is listed through sys_operation fs calls: local in local
+            # deployment, the sandbox in brain-hand separation.
+            layout = await _skill_layout_metadata(fs, skill_directory)
             data.update(layout)
 
             # AbilityManager._build_tool_message_content short-circuits on data['content']

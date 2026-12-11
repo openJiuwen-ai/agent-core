@@ -207,6 +207,24 @@ def clear_process_skill_index() -> None:
     _PROCESS_SKILL_INDEX.clear()
 
 
+def _is_provider_baseline_entry(item: Any) -> bool:
+    """Return whether a persisted baseline entry came from ``skill_meta_provider``.
+
+    Baselines written before this version marked provider entries with
+    ``remote: true`` instead of ``source``; ``schema_version`` did not change, so
+    an upgraded session still loads them. Both markers therefore count: reading
+    only the new one would make such an entry look host-scanned and serve its
+    sandbox directory after the name switched to a host-scanned skill.
+    """
+    if not isinstance(item, dict):
+        return False
+    if not item.get("name"):
+        return False
+    if item.get("source") == "provider":
+        return True
+    return item.get("remote") is True
+
+
 def _catalog_name_and_description(yaml_data: Optional[dict]) -> Optional[tuple[str, str]]:
     """Return ``(name, description)`` from frontmatter, or None if not a valid skill.
 
@@ -397,11 +415,10 @@ class SkillUseRail(DeepAgentRail):
             disabled_skills: Optional deny-list of skill names. Supports str or List[str].
             evolution_store: Optional EvolutionStore for progressive disclosure experience text.
             multimodal_skill_mode: ``hint`` (default), ``attach``, or ``branch``.
-            skill_meta_provider: Optional callable returning metadata of remote skills,
-                i.e. skills whose SKILL.md lives only in the sandbox. Entries are
-                merged into ``skills`` on every refresh (always as ``remote=True``),
-                local skills win on a name clash, and a failing provider is treated
-                as an empty list.
+            skill_meta_provider: Optional callable returning metadata of skills whose
+                SKILL.md lives only in the sandbox. Entries are merged into
+                ``skills`` on every refresh, local skills win on a name clash,
+                and a failing provider is treated as an empty list.
         """
         super().__init__()
 
@@ -430,6 +447,12 @@ class SkillUseRail(DeepAgentRail):
         self._skill_cache: Dict[str, Skill] = {}
         self._skill_update_at: Dict[str, float] = {}
         self._skill_order: List[str] = []
+
+        # Names that came from ``skill_meta_provider`` in the last merge. Provider
+        # entries own their name, while their directory may live in a sandbox and
+        # need not end with that name, so enable/disable filtering keys them by
+        # ``skill.name`` instead of the directory's last segment.
+        self._provider_skill_names: Set[str] = set()
 
         # Cache evolution experience texts per skill name.
         self._evolution_texts: Dict[str, str] = {}
@@ -491,7 +514,7 @@ class SkillUseRail(DeepAgentRail):
 
         Directory names are filtered by enabled/disabled lists before any
         SKILL.md read; ``_filter_skills`` remains a safety net on the result.
-        Remote entries from ``skill_meta_provider`` are merged *before* that
+        Provider entries from ``skill_meta_provider`` are merged *before* that
         final filter so the enable/disable lists apply to them as well.
 
         Return the observed snapshot for the base signature algorithm, or None
@@ -504,7 +527,7 @@ class SkillUseRail(DeepAgentRail):
 
         signature = await self._refresh_skills_incrementally()
         self.skills = self._filter_skills(
-            self._merge_remote_skills(self._collect_skills_in_order())
+            self._merge_provider_skills(self._collect_skills_in_order())
         )
         # Subclasses may extend the signature with policy state or unfiltered
         # library entries. Only reuse a scan for the base signature algorithm.
@@ -515,20 +538,23 @@ class SkillUseRail(DeepAgentRail):
             return signature
         return None
 
-    def _merge_remote_skills(self, local_skills: List[Skill]) -> List[Skill]:
-        """Append remote skills from ``skill_meta_provider`` to the local scan result.
+    def _merge_provider_skills(self, local_skills: List[Skill]) -> List[Skill]:
+        """Append provider skills from ``skill_meta_provider`` to the scan result.
 
-        Provider entries are always treated as remote. Names already taken by a
-        local skill (or by an earlier remote entry) are skipped with a warning.
-        Remote entries never enter the local scan caches; they live only in the
-        returned list (and therefore in ``self.skills``).
+        Names already taken by a local skill (or by an earlier provider entry)
+        are skipped with a warning. Provider entries never enter the local scan
+        caches; they live only in the returned list (and therefore in
+        ``self.skills``).
         """
+        # The filter keys provider entries by name, so the set is rebuilt on
+        # every merge (including the empty cases below) instead of accumulating.
+        self._provider_skill_names = set()
         provider = self.skill_meta_provider
         if provider is None:
             return local_skills
 
         try:
-            remote_entries = provider() or []
+            provider_entries = provider() or []
         except Exception as exc:
             logger.warning(
                 f"[SkillUseRail] skill_meta_provider failed, treat as empty: {exc}"
@@ -537,23 +563,44 @@ class SkillUseRail(DeepAgentRail):
 
         merged = list(local_skills)
         seen_names = {skill.name for skill in merged}
-        for entry in remote_entries:
+        for entry in provider_entries:
             if not isinstance(entry, Skill) or not str(entry.name or "").strip():
                 logger.warning(
-                    "[SkillUseRail] skip invalid remote skill entry from skill_meta_provider: "
+                    "[SkillUseRail] skip invalid provider skill entry from skill_meta_provider: "
                     f"{entry!r}"
                 )
                 continue
             if entry.name in seen_names:
                 logger.warning(
                     f"[SkillUseRail] duplicate skill name detected: '{entry.name}'. "
-                    f"keep first loaded skill, skip remote entry '{entry.directory}'."
+                    f"keep first loaded skill, skip provider entry '{entry.directory}'."
                 )
                 continue
             seen_names.add(entry.name)
             # Copy so the rail owns its object and never mutates provider state.
-            merged.append(entry.model_copy(update={"remote": True}))
+            # ``directory`` is normalised here because a provider may build the
+            # entry without model validation, leaving a plain string whose
+            # ``.name`` would raise downstream.
+            merged.append(
+                entry.model_copy(update={"directory": Path(str(entry.directory))})
+            )
+            self._provider_skill_names.add(entry.name)
         return merged
+
+    def _filter_key(self, skill: Skill) -> str:
+        """Return the enable/disable key of ``skill``.
+
+        Scanned skills keep the historic directory-name key. Provider entries
+        use ``skill.name``, since the directory of a sandbox skill need not end
+        with the name the provider registered.
+        """
+        name = str(getattr(skill, "name", "") or "")
+        if name and name in self._provider_skill_names:
+            return name
+        directory = getattr(skill, "directory", None)
+        if directory is None:
+            return name
+        return Path(str(directory)).name
 
     def _is_skill_name_allowed(self, name: str) -> bool:
         """Return whether a skill directory/name should be loaded into the rail."""
@@ -727,14 +774,13 @@ class SkillUseRail(DeepAgentRail):
     def _filter_skills(self, skills: List[Skill]) -> List[Skill]:
         """Filter skills by enabled_skills and disabled_skills.
 
-        Local skills are keyed by directory name (the historic behaviour). A
-        remote skill has no host-side directory, so it is keyed by its name —
-        the same key ``skill_tool`` resolves it by.
+        Scanned skills are keyed by directory name (the historic behaviour);
+        provider entries are keyed by ``skill.name`` (see ``_filter_key``).
         """
         return [
             skill
             for skill in skills
-            if self._is_skill_name_allowed(skill.name if skill.remote else skill.directory.name)
+            if self._is_skill_name_allowed(self._filter_key(skill))
         ]
 
     def init(self, agent):
@@ -1077,22 +1123,28 @@ class SkillUseRail(DeepAgentRail):
         additions for the current session. Skills explicitly disabled/removed from
         the current enabled set are excluded so a ``skill_tool`` lookup fails with
         ``Skill not found``, consistent with the runtime removal notice.
+
+        The baseline object is served only for a skill that is host-scanned on
+        both sides (prompt-cache stability). Provider metadata is re-read on every
+        refresh and its directory is derived from the skills root, so a
+        provider-provided skill always serves the current object; that also covers
+        a skill that switches between provider and host-scanned with the same name.
         """
         baseline = self._load_session_baseline(session)
         if self._load_session_state(session) is None:
             return list(self.skills)
 
+        baseline_provider_names = self._load_session_baseline_provider_names(session)
         current_by_name = {skill.name: skill for skill in self.skills}
         merged: List[Skill] = []
         for skill in baseline:
-            if skill.name not in current_by_name:
+            current = current_by_name.get(skill.name)
+            if current is None:
                 continue
-            current = current_by_name[skill.name]
-            # Remote metadata is re-read from the provider on every refresh, and a
-            # skill may switch between remote and local with the same name. Serve
-            # the current object whenever either side is remote; only a skill that
-            # is local on both sides keeps the baseline object (prompt-cache stability).
-            merged.append(current if (current.remote or skill.remote) else skill)
+            if skill.name in self._provider_skill_names or skill.name in baseline_provider_names:
+                merged.append(current)
+            else:
+                merged.append(skill)
         known_names = {skill.name for skill in merged}
         merged.extend(skill for skill in self.skills if skill.name not in known_names)
         return merged
@@ -1121,17 +1173,33 @@ class SkillUseRail(DeepAgentRail):
         for item in baseline:
             if not isinstance(item, dict) or not item.get("name") or not item.get("directory"):
                 continue
-            # ``remote`` was added later; baselines written before that simply
-            # lack the key and load as local skills.
             skills.append(
                 Skill(
                     name=str(item["name"]),
                     description=str(item.get("description") or ""),
                     directory=Path(str(item["directory"])),
-                    remote=item.get("remote") is True,
                 )
             )
         return skills
+
+    def _load_session_baseline_provider_names(self, session: Any) -> Set[str]:
+        """Return the names of baseline entries that a provider supplied.
+
+        Provenance is persisted with the baseline because ``Skill`` carries no
+        source marker: a later refresh must still know that the entry was not
+        host-scanned. Baselines written before the marker existed have none.
+        """
+        state = self._load_session_state(session)
+        if state is None:
+            return set()
+        baseline = state.get("baseline_skills", [])
+        if not isinstance(baseline, list):
+            return set()
+        names: Set[str] = set()
+        for item in baseline:
+            if _is_provider_baseline_entry(item):
+                names.add(str(item["name"]))
+        return names
 
     def _load_session_state(self, session: Any) -> Optional[dict]:
         if session is None or not callable(getattr(session, "get_state", None)):
@@ -1152,17 +1220,22 @@ class SkillUseRail(DeepAgentRail):
                 self._SESSION_STATE_KEY: {
                     "schema_version": self._SESSION_STATE_SCHEMA_VERSION,
                     "baseline_skills": [
-                        {
-                            "name": skill.name,
-                            "description": skill.description,
-                            "directory": str(skill.directory),
-                            "remote": skill.remote,
-                        }
-                        for skill in skills
+                        self._baseline_skill_item(skill) for skill in skills
                     ],
                 }
             }
         )
+
+    def _baseline_skill_item(self, skill: Skill) -> Dict[str, str]:
+        """Serialise one baseline entry, tagging provider entries with their source."""
+        item: Dict[str, str] = {
+            "name": skill.name,
+            "description": skill.description,
+            "directory": str(skill.directory),
+        }
+        if skill.name in self._provider_skill_names:
+            item["source"] = "provider"
+        return item
 
     async def _update_runtime_skill_attachment(
         self,

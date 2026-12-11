@@ -32,6 +32,7 @@ from .grant_store import (
 )
 from .manifest import (
     load_skill_manifest,
+    load_skill_manifest_from_contents,
 )
 from .models import (
     GrantDecision,
@@ -98,6 +99,7 @@ __all__ = [
     "get_subagent_approval_registry",
     # Manifest
     "load_skill_manifest",
+    "load_skill_manifest_from_contents",
     # Grant store
     "SkillGrantStore",
     "get_skill_authorization_generation",

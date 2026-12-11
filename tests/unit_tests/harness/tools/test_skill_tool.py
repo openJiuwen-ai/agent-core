@@ -93,7 +93,7 @@ async def test_skill_tool(sys_op, temp_dir):
 
     skill_res = await skill_tool.invoke({"skill_name": "test_skill_1", "relative_file_path": ""})
     assert skill_res.success is True
-    assert _data_contains_str(skill_res.data, str(skill.directory))
+    assert _data_contains_str(skill_res.data, skill.directory.as_posix())
     assert _data_contains_str(skill_res.data, "skill body 1")
 
 @pytest.mark.asyncio
@@ -365,3 +365,186 @@ async def test_skill_tool_media_hint_content_keeps_directory_layout(sys_op, temp
     assert "## Directory layout" in model_text
     assert "designer/SKILL.md" in model_text
     assert SKILL_TOOL_MARKDOWN_IMAGES_HINT in model_text
+
+
+class _FakeFsItem:
+    def __init__(self, name: str, path: str):
+        self.name = name
+        self.path = path
+
+
+class _FakeFsResult:
+    def __init__(self, items):
+        self.code = 0
+        self.message = "ok"
+        self.data = SimpleNamespace(list_items=items)
+
+
+class _CanonicalizingFakeFs:
+    """Mimics a backend that resolves the queried path but reports its children.
+
+    A real fs backend resolves the requested directory before listing it, so a
+    symlink such as ``root/loop/back -> root`` lists ``root``'s children with
+    ``root``-relative paths. This stands in for that behaviour where symlinks
+    cannot be created (e.g. an unprivileged Windows run), so the cycle
+    regression is covered on every platform.
+    """
+
+    def __init__(self, tree, links):
+        self._tree = tree  # real path -> (dir names, file names)
+        self._links = links  # requested path -> real path it points at
+
+    async def list_directories(self, path, recursive=False):
+        _dirs, canonical = self._resolve(path)
+        return _FakeFsResult(
+            [_FakeFsItem(name, f"{canonical}/{name}") for name in self._tree[canonical][0]]
+        )
+
+    async def list_files(self, path, recursive=False):
+        _dirs, canonical = self._resolve(path)
+        return _FakeFsResult(
+            [_FakeFsItem(name, f"{canonical}/{name}") for name in self._tree[canonical][1]]
+        )
+
+    def _resolve(self, path):
+        canonical = self._links.get(path, path)
+        return self._tree[canonical], canonical
+
+
+@pytest.mark.asyncio
+async def test_collect_nested_skill_names_skips_symlink_cycle():
+    from openjiuwen.harness.tools.skills.skill_tool import _collect_nested_skill_names
+
+    root = "/skills/cyclic"
+    fs = _CanonicalizingFakeFs(
+        tree={
+            root: (["loop", "designer"], ["SKILL.md"]),
+            f"{root}/loop": (["back"], []),
+            f"{root}/designer": ([], ["SKILL.md"]),
+        },
+        links={f"{root}/loop/back": root},
+    )
+
+    names, truncated = await _collect_nested_skill_names(fs, root, cache={})
+
+    assert names == ["designer"]
+    assert truncated is False
+
+
+@pytest.mark.asyncio
+async def test_collect_nested_skill_names_is_depth_bounded_when_paths_not_canonical():
+    from openjiuwen.harness.tools.skills.skill_tool import (
+        _NESTED_MAX_DEPTH,
+        _collect_nested_skill_names,
+    )
+
+    root = "/skills/endless"
+
+    class _EndlessFs:
+        """Every listing reports fresh syntactic child paths: a cycle a backend
+        without canonical paths cannot expose, so only the depth bound stops it."""
+
+        async def list_directories(self, path, recursive=False):
+            return _FakeFsResult([_FakeFsItem("back", f"{path}/back")])
+
+        async def list_files(self, path, recursive=False):
+            return _FakeFsResult([_FakeFsItem("SKILL.md", f"{path}/SKILL.md")])
+
+    names, _truncated = await _collect_nested_skill_names(_EndlessFs(), root, cache={})
+
+    assert len(names) == _NESTED_MAX_DEPTH
+    assert names[0] == "back"
+
+
+class _ReadRecordingFs:
+    """fs double that serves ``SKILL.md`` and records every read, with an optional
+    ``skill_permissions.json``."""
+
+    def __init__(self, *, permission_declared: bool):
+        self._permission_declared = permission_declared
+        self.read_paths: list = []
+
+    async def read_file(self, path, **kwargs):
+        self.read_paths.append((path, kwargs))
+        if path.endswith("SKILL.md"):
+            return SimpleNamespace(code=0, message="ok", data=SimpleNamespace(content="---\nname: s\n---\nbody"))
+        if path.endswith("skill_permissions.json") and self._permission_declared:
+            return SimpleNamespace(code=0, message="ok", data=SimpleNamespace(content="{}"))
+        return SimpleNamespace(code=1, message="not found", data=None)
+
+    async def list_directories(self, path, recursive=False):
+        return _FakeFsResult([])
+
+    async def list_files(self, path, recursive=False):
+        return _FakeFsResult([])
+
+
+def _permission_warnings(monkeypatch) -> list:
+    """Capture ``logger.warning`` of skill_tool (its logger is not a stdlib Logger)."""
+    import importlib
+
+    module = importlib.import_module("openjiuwen.harness.tools.skills.skill_tool")
+    warnings: list = []
+    monkeypatch.setattr(module.logger, "warning", lambda message, *args, **kwargs: warnings.append(message % args if args else message))
+    return warnings
+
+
+@pytest.mark.asyncio
+async def test_skill_tool_warns_when_sandbox_skill_declares_permissions(monkeypatch):
+    """A skill the host cannot read cannot be authorized there: do not drop its
+    permission declaration silently."""
+    skill = Skill(
+        name="sandbox-report",
+        description="sandbox skill",
+        directory=Path("/definitely-not-on-this-host/skills/sandbox-report"),
+    )
+    fs = _ReadRecordingFs(permission_declared=True)
+    skill_tool = SkillTool(SimpleNamespace(fs=lambda: fs), lambda: [skill])
+    warnings = _permission_warnings(monkeypatch)
+
+    skill_res = await skill_tool.invoke({"skill_name": "sandbox-report"})
+
+    assert skill_res.success is True  # the probe is log-only
+    probe = [entry for entry in fs.read_paths if entry[0].endswith("/skill_permissions.json")]
+    assert probe == [
+        (
+            "/definitely-not-on-this-host/skills/sandbox-report/skill_permissions.json",
+            {"head": 1, "only_read": True},
+        )
+    ]
+    assert len(warnings) == 1
+    assert "sandbox-report" in warnings[0]
+    assert "skill_permissions.json" in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_skill_tool_skips_permission_probe_for_host_readable_skills(monkeypatch, tmp_path):
+    """The authorization gate resolves host-readable skills itself; no extra fs round trip."""
+    skill = _write_skill(tmp_path, "host-skill", "host skill", "body")
+    assert Path(str(skill.directory)).is_dir()
+    fs = _ReadRecordingFs(permission_declared=True)
+    skill_tool = SkillTool(SimpleNamespace(fs=lambda: fs), lambda: [skill])
+    warnings = _permission_warnings(monkeypatch)
+
+    skill_res = await skill_tool.invoke({"skill_name": "host-skill"})
+
+    assert skill_res.success is True
+    assert [entry[0] for entry in fs.read_paths] == [f"{Path(str(skill.directory)).as_posix()}/SKILL.md"]
+    assert warnings == []
+
+
+@pytest.mark.asyncio
+async def test_skill_tool_stays_silent_for_sandbox_skill_without_declaration(monkeypatch):
+    skill = Skill(
+        name="sandbox-report",
+        description="sandbox skill",
+        directory=Path("/definitely-not-on-this-host/skills/sandbox-report"),
+    )
+    fs = _ReadRecordingFs(permission_declared=False)
+    skill_tool = SkillTool(SimpleNamespace(fs=lambda: fs), lambda: [skill])
+    warnings = _permission_warnings(monkeypatch)
+
+    skill_res = await skill_tool.invoke({"skill_name": "sandbox-report"})
+
+    assert skill_res.success is True
+    assert warnings == []
