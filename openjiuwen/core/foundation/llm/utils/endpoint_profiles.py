@@ -1,6 +1,7 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any, Callable, Literal
 
@@ -343,6 +344,25 @@ def resolve_responses_rules(config: ModelClientConfig) -> ResponsesEndpointRules
         return CHATGPT_RESPONSES_RULES
     profile = ENDPOINT_PROFILES.get(key.replace("-", "_"))
     if profile is None or (profile.name == "openai" and not is_openai_api_host(config.api_base)):
+        return DEFAULT_RESPONSES_RULES
+    return profile.responses_rules
+
+
+def responses_rules_for_origin(origin: Any) -> ResponsesEndpointRules:
+    """The rules-table row of the endpoint a saved reply came from.
+
+    ``origin`` is the one saved with the reply's items (see ``responses_items``). The row is
+    picked as :func:`resolve_responses_rules` picks it for a config: ``openaiaccount`` is the
+    ChatGPT login, the ``openai`` row needs OpenAI's own API host, and any other provider key
+    gets its endpoint profile's row. Anything else gets the ``default`` row.
+    """
+    if not isinstance(origin, Mapping):
+        return DEFAULT_RESPONSES_RULES
+    key = str(origin.get("provider") or "").strip().lower()
+    if key == ProviderType.OpenAIAccount.value.lower():
+        return CHATGPT_RESPONSES_RULES
+    profile = ENDPOINT_PROFILES.get(key.replace("-", "_"))
+    if profile is None or (profile.name == "openai" and not is_openai_api_host(f"https://{origin.get('host')}")):
         return DEFAULT_RESPONSES_RULES
     return profile.responses_rules
 
