@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -21,7 +22,7 @@ def resolve_agent(context: SessionContext | None) -> Any | None:
         return None
     from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
 
-    return get_agent_runtime().get(str(context.session_id))
+    return get_agent_runtime().get(str(context.session_id), agent_id=context.agent_id)
 
 
 def resolve_sys_operation(agent: Any | None) -> Any | None:
@@ -40,6 +41,15 @@ def build_context(ops: EventHandlerOps) -> SessionContext:
     if base.cwd:
         return base
     return replace(base, cwd=_current_cwd())
+
+
+def live_cwd() -> str | None:
+    """Return a cwd only when the live task state has moved off the process root."""
+
+    from openjiuwen.core.sys_operation import cwd
+
+    current = cwd.get_cwd()
+    return current if current != os.getcwd() or cwd.get_workspace() is not None else None
 
 
 @contextmanager

@@ -704,14 +704,25 @@ class GraphMemory:
         if isinstance(extracted_declarations, list):
             extracted_list = []
             for extraction in extracted_declarations:
+                if not isinstance(extraction, dict):
+                    continue
                 name = extraction.pop("name", "")
                 if isinstance(name, str):
                     name = name.strip()
                 else:
                     name = ""
                 if name and name not in entity_names:
+                    type_id = next(
+                        (v for k, v in extraction.items() if isinstance(k, str) and "type" in k.casefold()), None
+                    )
+                    # LLMs may emit the type id as a numeric string or an arbitrary
+                    # value; EntityDeclaration.entity_type_id is an int field, so a
+                    # malformed value would raise ValidationError downstream.
+                    if isinstance(type_id, str) and type_id.isascii() and type_id.isdigit():
+                        type_id = int(type_id)
+                    if type_id is None or isinstance(type_id, bool) or not isinstance(type_id, int):
+                        continue
                     entity_names.add(name)
-                    type_id = next(v for k, v in extraction.items() if isinstance(k, str) and "type" in k.casefold())
                     extracted_list.append(dict(name=name, entity_type_id=type_id))
             extracted_declarations = extracted_list
         else:

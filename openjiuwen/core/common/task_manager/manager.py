@@ -2,6 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
+import contextlib
 from contextlib import asynccontextmanager
 from typing import (
     Any,
@@ -504,6 +505,17 @@ class TaskManager:
         Similar to asyncio.as_completed. Yields (task, result) tuples,
         with completed tasks yielded first.
 
+        The waiting work runs in a dedicated worker task and forwards each
+        finished task into a queue, so the generator never yields from
+        inside a cancel scope. When the consumer breaks out of the loop or
+        abandons the generator, finalization (aclose) may run in another
+        task; yielding inside a cancel scope would then raise
+        "Attempted to exit cancel scope in a different task" and leak the
+        subtasks. The worker is cancelled in ``finally`` on abandonment,
+        timeout, or error, and every task is forwarded exactly once: a
+        cancelled task is surfaced as ``(task, exception-or-None)`` instead
+        of tearing down the whole wait.
+
         Args:
             tasks: List of Task objects to wait on
             timeout: Optional timeout in seconds for all tasks
@@ -514,39 +526,52 @@ class TaskManager:
         if not tasks:
             return
 
-        result_queue: anyio.abc.Queue[Tuple[Task, Any]] = anyio.create_queue(len(tasks))
-        completed_count = 0
-        total_tasks = len(tasks)
+        queue: asyncio.Queue[tuple[Task, Any, float]] = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout if timeout is not None else None
 
-        async def wait_task(task: Task) -> None:
-            """Wait for a single task to complete and put result in queue."""
-            nonlocal completed_count
-            try:
-                result = await task.wait()
-                await result_queue.put((task, result))
-            except Exception as e:
-                await result_queue.put((task, e))
-            finally:
-                completed_count += 1
+        async def worker() -> None:
+            async with anyio.create_task_group() as tg:
+                async def wait_and_forward(task: Task) -> None:
+                    """Wait for one task and forward (task, result-or-exception) downstream."""
+                    try:
+                        result = await task.wait()
+                    except BaseException as e:
+                        # Cancellation is forwarded as a value so every task
+                        # produces exactly one item downstream.
+                        result = e
+                    queue.put_nowait((task, result, loop.time()))
 
-        tg = anyio.create_task_group()
-        for task in tasks:
-            tg.start_soon(wait_task, task)
-        tg.start()
+                for task in tasks:
+                    tg.start_soon(wait_and_forward, task)
 
+        worker_task = asyncio.create_task(worker())
         try:
-            while completed_count < total_tasks:
+            for _ in tasks:
                 try:
-                    if timeout is not None:
-                        with anyio.fail_after(timeout):
-                            result = await result_queue.get()
+                    if not queue.empty():
+                        task, result, completed_at = queue.get_nowait()
+                    elif deadline is not None:
+                        remaining = deadline - loop.time()
+                        if remaining <= 0:
+                            raise TimeoutError
+                        task, result, completed_at = await asyncio.wait_for(queue.get(), remaining)
                     else:
-                        result = await result_queue.get()
-                    yield result
-                except anyio.TimeoutError as e:
-                    raise TimeoutError(f"as_completed() timed out after {timeout} second(s)") from e
+                        task, result, completed_at = await queue.get()
+                    if deadline is not None and completed_at > deadline:
+                        raise TimeoutError
+                except TimeoutError as e:
+                    # asyncio.wait_for raises TimeoutError when no item
+                    # arrives in time; surface a plain TimeoutError with a
+                    # helpful message instead of leaking the pending waits.
+                    raise TimeoutError(
+                        f"as_completed() timed out after {timeout} second(s)"
+                    ) from e
+                yield task, result
         finally:
-            tg.cancel_scope.cancel()
+            worker_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker_task
 
     async def _trigger_event(self, event_type: str, task: Task) -> None:
         """Trigger an event through the callback framework."""

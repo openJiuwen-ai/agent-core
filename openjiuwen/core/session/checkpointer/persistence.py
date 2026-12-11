@@ -39,12 +39,6 @@ from openjiuwen.core.graph.store import (
     Serializer,
     Store,
 )
-from openjiuwen.core.session import (
-    BaseSession,
-    Checkpointer,
-    InteractiveInput,
-    NodeSession,
-)
 from openjiuwen.core.session.checkpointer import (
     build_key,
     build_key_with_namespace,
@@ -59,6 +53,10 @@ from openjiuwen.core.session.checkpointer import (
 from openjiuwen.core.session.checkpointer.base import safe_agent_id
 from openjiuwen.core.session.checkpointer.step_storage import AgentStepStorage, StepResume
 from openjiuwen.core.session.constants import FORCE_DEL_WORKFLOW_STATE_KEY
+from openjiuwen.core.session.checkpointer.base import Checkpointer
+from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
+from openjiuwen.core.session.internal.workflow import NodeSession
+from openjiuwen.core.session.session import BaseSession
 
 
 class BaseStorage(Storage, ABC):
@@ -1072,6 +1070,15 @@ class PersistenceCheckpointer(Checkpointer):
 
     def settle_agent_steps(self, session: BaseSession) -> None:
         self._step_storage.settle(session)
+
+    def forget_agent_steps(self, session_id: str) -> None:
+        """Drop idle in-memory step baselines without deleting durable KV records.
+
+        Refuses tracks that are still ``active`` / ``resume_pending`` /
+        ``interrupted`` so ``post_agent_execute`` can still observe
+        ``has_records`` and clear step keys after merging the blob.
+        """
+        self._step_storage.forget_session(session_id, force=False)
 
 
 def _enable_sqlite_wal(engine: AsyncEngine) -> None:

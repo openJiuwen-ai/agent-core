@@ -8,6 +8,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import math
 import os
 import time
 import uuid
@@ -23,6 +24,8 @@ from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.tool import Input, Output, Tool, ToolCard
 from openjiuwen.core.foundation.tool.base import render_payload_text
+from openjiuwen.core.foundation.tool.timeout import resolve_subagent_timeout
+from openjiuwen.core.session import get_current_session
 from openjiuwen.core.session.agent import Session, create_agent_session
 from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
 from openjiuwen.core.single_agent.rail.base import (
@@ -31,6 +34,7 @@ from openjiuwen.core.single_agent.rail.base import (
     current_usage_invocation_id,
     reset_usage_delegation,
 )
+from openjiuwen.harness.browser_task_deadline import browser_task_budget_s, browser_task_type
 from openjiuwen.harness.execution_subject import (
     ExecutionSubject,
     current_execution_subject,
@@ -42,6 +46,7 @@ from openjiuwen.harness.subagent_lifecycle import (
     cleanup_subagent_task_resources,
     prepare_subagent_task_resources,
 )
+from openjiuwen.harness.subagent_type import canonical_subagent_key, resolve_subagent_type_name
 from openjiuwen.harness.tools.base_tool import ToolOutput
 
 try:
@@ -52,8 +57,7 @@ except Exception:  # pragma: no cover - browser runtime is optional here
     browser_agent_log_info = None
 
 
-# Keep one delegation above the browser runtime's 540-second complex-task
-# slice so startup, state reconciliation, and final result assembly can finish.
+# Generic synchronous delegation fallback; browser queries have their own deadline.
 DEFAULT_SUBAGENT_TASK_TIMEOUT_S = 720.0
 EXECUTION_DEADLINE_STATE_KEY = "__subagent_execution_deadline_at__"
 BROWSER_PARENT_QUERY_STATE_KEY = "__browser_parent_user_query__"
@@ -90,8 +94,7 @@ _BROWSER_QUERY_STATE_KEY = "__browser_query_delegation_state__"
 # Last resume_context per cua sub-session, keyed by resume_task_id, so a
 # resumed delegation can carry the retained desktop context into its query.
 _CUA_DELEGATION_STATE_KEY = "__cua_delegation_state__"
-_BROWSER_SIMPLE_QUERY_BUDGET_S = 240.0
-_BROWSER_COMPLEX_QUERY_BUDGET_S = 600.0
+_BROWSER_RESULT_GRACE_S = 5.0
 _BROWSER_QUERY_RESUME_LIMIT = 1
 
 # Subagent types that support an explicit resume_task_id opt-in instead of a
@@ -239,6 +242,16 @@ class TaskTool(Tool):
             else frozenset(str(name).strip() for name in allowed_subagent_types if str(name).strip())
         )
 
+    def get_call_timeout(self, inputs: dict, *, default_timeout: float) -> float:
+        """Use the selected subagent type's whole-task deadline."""
+        name = str(inputs.get("subagent_type", "")).strip()
+        if canonical_subagent_key(name) == "browseragent" and (
+            resolve_subagent_type_name(self.parent_agent, name, self._allowed_subagent_types) == "browser_agent"
+        ):
+            ceiling = self._browser_transport_ceiling(default_timeout)
+            return min(self._browser_call_budget(inputs, ceiling) + _BROWSER_RESULT_GRACE_S, ceiling)
+        return resolve_subagent_timeout(self.parent_agent, name, "task_timeout_s", default_timeout)
+
     @staticmethod
     def _build_sub_session_id(
         parent_session_id: str,
@@ -323,33 +336,63 @@ class TaskTool(Tool):
         fallback = f"{parent_session_id}\x1f{str(task_description or '').strip()}"
         return f"fallback-{hashlib.sha256(fallback.encode('utf-8')).hexdigest()[:20]}"
 
-    @staticmethod
-    def _browser_query_budget(task_description: Any) -> float:
-        normalized = str(task_description or "").lower()
-        complex_tokens = (
-            "compare",
-            "filter",
-            "sort",
-            "form",
-            "checkout",
-            "cart",
-            "login",
-            "select",
-            "submit",
-            "比较",
-            "对比",
-            "筛选",
-            "排序",
-            "表单",
-            "购物车",
-            "登录",
-            "选择",
-            "提交",
-            "预订",
+    def _browser_transport_ceiling(self, default_timeout: float | None = None) -> float:
+        """Read the host's actual policy card without treating the factory fallback as a limit."""
+        from openjiuwen.core.single_agent.ability_manager import (
+            MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT,
+            AbilityManager,
         )
-        if any(token in normalized for token in complex_tokens):
-            return _BROWSER_COMPLEX_QUERY_BUDGET_S
-        return _BROWSER_SIMPLE_QUERY_BUDGET_S
+
+        manager = getattr(self.parent_agent, "ability_manager", None)
+        card = self.card
+        if isinstance(manager, AbilityManager):
+            registered = manager.get(card.name)
+            card = manager.get_tool_timeout_card(registered if isinstance(registered, ToolCard) else card)
+        config = getattr(self.parent_agent, "deep_config", None)
+        overrides = getattr(getattr(config, "tool_call_timeouts", None), "tools", {})
+        if not isinstance(manager, AbilityManager) and isinstance(overrides, dict) and "task_tool" in overrides:
+            ceiling = overrides.get("task_tool")
+        elif "call_timeout" in card.model_fields_set:
+            ceiling = card.call_timeout
+        elif os.getenv(SUBAGENT_TASK_TIMEOUT_ENV):
+            ceiling = resolve_subagent_task_timeout_s()
+        else:
+            ceiling = math.inf
+        if ceiling is None:
+            ceiling = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
+        if default_timeout is not None and default_timeout != AbilityManager.resolve_call_timeout(self.card):
+            ceiling = min(ceiling, default_timeout)
+        return ceiling
+
+    @staticmethod
+    def _browser_work_ceiling(transport_ceiling: float) -> float:
+        # Keep cleanup inside an explicit transport limit, even for sub-second calls.
+        return max(transport_ceiling - _BROWSER_RESULT_GRACE_S, transport_ceiling / 2)
+
+    def _browser_budget(self, tier: str, transport_ceiling: float) -> float:
+        return min(browser_task_budget_s(self.parent_agent, tier), self._browser_work_ceiling(transport_ceiling))
+
+    def _browser_call_budget(self, inputs: dict, transport_ceiling: float) -> float:
+        task = inputs.get("task_description")
+        resume_id = str(inputs.get("resume_task_id") or "").strip()
+        session = get_current_session()
+        if isinstance(session, Session):
+            query_id = self._browser_query_id(session.get_session_id(), task)
+            _, record = self._find_browser_query_record(self._load_browser_query_records(session), query_id, resume_id)
+            now = time.time()
+            if record and record.get("deadline_at"):
+                remaining = float(record["deadline_at"]) - now
+            else:
+                remaining = self._browser_budget(browser_task_type(task), transport_ceiling)
+            outer_deadline = session.get_state(EXECUTION_DEADLINE_STATE_KEY)
+            if isinstance(outer_deadline, (int, float)) and outer_deadline > 0:
+                remaining = min(remaining, outer_deadline - now)
+            return max(0.0, remaining)
+        elif resume_id:
+            # A caller outside the agent context cannot inspect the saved query here.
+            # invoke() still enforces the original absolute deadline from its explicit session.
+            return max(self._browser_budget(tier, transport_ceiling) for tier in ("simple", "complex"))
+        return self._browser_budget(browser_task_type(task), transport_ceiling)
 
     @staticmethod
     def _load_browser_query_records(parent_session: Session) -> dict[str, dict[str, Any]]:
@@ -523,7 +566,11 @@ class TaskTool(Tool):
                 StatusCode.TOOL_TASK_TOOL_INVOKED,
                 reason="Both 'subagent_type' and 'task' are required",
             )
-        normalized_type = str(subagent_type).strip()
+        normalized_type = resolve_subagent_type_name(
+            self.parent_agent,
+            subagent_type,
+            self._allowed_subagent_types,
+        )
         if self._allowed_subagent_types is not None and normalized_type not in self._allowed_subagent_types:
             raise build_error(
                 StatusCode.TOOL_TASK_TOOL_INVOKED,
@@ -589,7 +636,7 @@ class TaskTool(Tool):
                     reason="resume_task_id has no browser query state in this parent session",
                 )
             started_at = time.time()
-            budget_s = self._browser_query_budget(task_description)
+            budget_s = self._browser_budget(browser_task_type(task_description), self._browser_transport_ceiling())
             outer_deadline = parent_session.get_state(EXECUTION_DEADLINE_STATE_KEY)
             deadline_at = started_at + budget_s
             if isinstance(outer_deadline, (int, float)) and outer_deadline > 0:
@@ -618,6 +665,8 @@ class TaskTool(Tool):
         outer_deadline = parent_session.get_state(EXECUTION_DEADLINE_STATE_KEY)
         if isinstance(outer_deadline, (int, float)) and outer_deadline > 0:
             query.record["deadline_at"] = min(query.record["deadline_at"], outer_deadline)
+        invocation_ceiling = self._browser_work_ceiling(self._browser_transport_ceiling())
+        query.record["deadline_at"] = min(query.record["deadline_at"], time.time() + invocation_ceiling)
         return self._prepare_existing_browser_query(parent_session, query)
 
     def _prepare_existing_browser_query(
@@ -935,14 +984,17 @@ class TaskTool(Tool):
     def _cua_delegation_budget_s(self) -> float:
         """Seconds a cua delegation may run before it is returned as resumable.
 
-        Derived from the tool card's ``resilience.timeout_s`` (the ceiling the
+        Derived from the tool card's ``call_timeout`` (the ceiling the
         AbilityManager enforces) minus a margin, so this path always wins the
-        race against the hard timeout. Cards without the property (tests,
-        hand-built tools) fall back to the configured default ceiling.
+        race against the hard timeout. Per-type overrides and the None
+        hard-limit fallback follow the same rules as the outer invocation.
         """
-        properties = getattr(self.card, "properties", None)
-        resilience = properties.get("resilience") if isinstance(properties, dict) else None
-        ceiling = resilience.get("timeout_s") if isinstance(resilience, dict) else None
+        from openjiuwen.core.single_agent.ability_manager import AbilityManager
+
+        manager = getattr(self.parent_agent, "ability_manager", None)
+        if not isinstance(manager, AbilityManager):
+            manager = AbilityManager()
+        ceiling = manager.get_tool_call_timeout(self, {"subagent_type": "cua_agent"})
         if not isinstance(ceiling, (int, float)) or isinstance(ceiling, bool) or ceiling <= 0:
             ceiling = resolve_subagent_task_timeout_s()
         return max(float(ceiling) - _CUA_TIMEOUT_MARGIN_S, float(ceiling) * 0.5)
@@ -1063,12 +1115,7 @@ class TaskTool(Tool):
                         subagent_type=normalized_type,
                     )
                 remaining = None
-                if browser_query is not None:
-                    remaining = max(0.0, min(
-                        DEFAULT_SUBAGENT_TASK_TIMEOUT_S - 5.0,
-                        float(browser_query.record["deadline_at"]) - time.time() - 1.0,
-                    ))
-                elif normalized_type == "cua_agent":
+                if normalized_type == "cua_agent":
                     # Stop before the tool-call ceiling fires: a desktop run
                     # that ran out of time still has its session (and every
                     # snapshot/action so far) checkpointed under
@@ -1111,11 +1158,9 @@ class TaskTool(Tool):
                     raise
                 from openjiuwen.harness.tools.browser_move.playwright_runtime.runtime import BrowserRuntimeRail
 
-                expired = task_timeout is not None and task_timeout.expired()
                 failure = BrowserRuntimeRail.model_failure_details(exc)
-                reason = "task_deadline_exhausted" if expired else failure["code"]
                 result = BrowserRuntimeRail.interrupted_task_result(
-                    child_session, reason, failure=None if expired else failure,
+                    child_session, failure["code"], failure=failure,
                 )
                 return self._build_task_output(
                     result, normalized_type=normalized_type, sub_session_id=sub_session_id,
@@ -1285,7 +1330,10 @@ class TaskTool(Tool):
             parent_session=parent_session,
             browser_query=browser_query,
         )
-        outer_deadline = parent_session.get_state(EXECUTION_DEADLINE_STATE_KEY)
+        outer_deadline = (
+            browser_query.record["deadline_at"] if browser_query is not None
+            else parent_session.get_state(EXECUTION_DEADLINE_STATE_KEY)
+        )
         remaining = None
         if isinstance(outer_deadline, (int, float)) and outer_deadline > 0:
             remaining = max(0.0, outer_deadline - time.time())
@@ -1366,10 +1414,12 @@ def create_task_tool(
         agent_id=agent_id,
         options=ToolCardBuildOptions(format_args={"available_agents": available_agents}),
     )
-    card.properties = {
-        **(card.properties if isinstance(card.properties, dict) else {}),
-        "resilience": {"timeout_s": resolve_subagent_task_timeout_s()},
-    }
+    card.call_timeout = resolve_subagent_task_timeout_s()
+    if not (os.getenv(SUBAGENT_TASK_TIMEOUT_ENV) or "").strip():
+        # Keep 720s visible to generic callers and on the wire as a fallback, not
+        # an explicit host limit. Subsequent card assignments (even 720) are explicit.
+        card.properties.setdefault("resilience", {})["timeout_s"] = card.call_timeout
+        card.model_fields_set.discard("call_timeout")
 
     return [
         TaskTool(

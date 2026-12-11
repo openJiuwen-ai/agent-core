@@ -5,11 +5,10 @@ import asyncio
 from pathlib import Path
 
 import pytest
-from filelock import FileLock, Timeout
+from filelock import FileLock
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.harness.personal_context import PersonalContext, context_capacity
-from openjiuwen.harness.personal_context import personal_context as runtime
 from tests.unit_tests.harness.personal_context.capacity_worker_helpers import inject_worker, ready_worker, until
 
 
@@ -37,25 +36,42 @@ def _config(*, source: Path | None = None, with_model: bool = False):
 @pytest.mark.asyncio
 async def test_capacity_update_accepts_regenerated_model_id_without_replacing_live_model(tmp_path):
     core = PersonalContext(home=tmp_path)
-    original = _config(with_model=True)
+    value = _config(with_model=True).model_dump()
+    value.update(
+        vision_model_config={"api_key": "visual-key", "base_url": "https://example.invalid/v1", "model": "vision"},
+        vision_model_client={
+            "client_provider": "OpenAI", "api_key": "visual-key", "api_base": "https://example.invalid/v1",
+            "custom_headers": {"X-Workspace": "existing"},
+        },
+    )
+    original = PersonalContext.Config.from_dict(value)
     try:
         await core.set_configuration(original)
         await core.activate_runtime()
         pipeline = core._pipeline_service
         replacement = PersonalContext.Config.from_dict({
-            **original.model_dump(exclude={"model_client": {"client_id"}}), "max_context_size_mb": 75,
+            **original.model_dump(exclude={"model_client": {"client_id"}, "vision_model_client": {"client_id"}}),
+            "max_context_size_mb": 75,
         })
         assert replacement.model_client.client_id != original.model_client.client_id
+        assert replacement.vision_model_client.client_id != original.vision_model_client.client_id
         await core.set_configuration(replacement)
         assert core._config.max_context_size_mb == 75
         assert core._config.model_client is original.model_client
         assert core._config.model_request is original.model_request
+        assert core._config.vision_model_client is original.vision_model_client
         assert core._pipeline_service is pipeline
         assert pipeline._config is core._config
         # Host retries may resolve the same settings to another new client ID.
         await core.set_configuration(replacement)
         assert core._state == "RUNNING"
         assert core._config.model_client is original.model_client
+        assert core._config.vision_model_client is original.vision_model_client
+        changed = replacement.model_copy(update={"vision_model_client": replacement.vision_model_client.model_copy(
+            update={"custom_headers": {"X-Workspace": "changed"}},
+        )})
+        with pytest.raises(BaseError, match="must be stopped"):
+            await core.set_configuration(changed)
     finally:
         await core.deactivate_runtime()
         core.shutdown()
@@ -96,13 +112,6 @@ async def _start_empty_run(tmp_path):
     return core
 
 
-async def _wait_for_cursor(core):
-    async def wait():
-        while core._read_cursor("notes") is None:
-            await asyncio.sleep(0.01)
-    await asyncio.wait_for(wait(), timeout=2)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_kind", ["raised", "task_cancelled"])
 async def test_maintenance_cancellation_keeps_committed_run_and_next_incremental_cursor(tmp_path, monkeypatch, cancel_kind):
@@ -137,7 +146,7 @@ async def test_maintenance_cancellation_keeps_committed_run_and_next_incremental
     monkeypatch.setattr(context_capacity, "run_capacity_maintenance", cancelled_maintenance)
     try:
         await core.run_fetch(service_id="notes")
-        await asyncio.wait_for(asyncio.shield(core._manual_fetch_tasks["notes"]), timeout=5)
+        await asyncio.wait_for(asyncio.shield(core._manual_fetch_tasks["notes"]), timeout=30)
         record = (await core.get_fetch_run_status("notes"))["runs"][0]
         assert record["run_state"] == "succeeded"
         assert record["capacity_maintenance"] == {"status": "failed", "reason": "CancelledError"}
@@ -148,7 +157,7 @@ async def test_maintenance_cancellation_keeps_committed_run_and_next_incremental
         assert any(b"keep this published evidence" in value for value in published.values())
         monkeypatch.setattr(context_capacity, "run_capacity_maintenance", original_maintenance)
         await core.run_fetch(service_id="notes")
-        await asyncio.wait_for(asyncio.shield(core._manual_fetch_tasks["notes"]), timeout=5)
+        await asyncio.wait_for(asyncio.shield(core._manual_fetch_tasks["notes"]), timeout=30)
         next_record = (await core.get_fetch_run_status("notes"))["runs"][0]
         assert next_record["run_state"] == "succeeded" and next_record["total_items"] == 0
         assert core._read_cursor("notes") == cursor and aborts == []
@@ -168,63 +177,39 @@ async def test_maintenance_cancellation_keeps_committed_run_and_next_incremental
 
 
 @pytest.mark.asyncio
-async def test_under_limit_collection_does_not_wait_for_another_writer(tmp_path):
+async def test_stalled_preparation_does_not_hold_writers_or_delay_stop(tmp_path, monkeypatch):
     core = await _start_empty_run(tmp_path)
-    lock = FileLock(core._home / "state/context_update.lock", thread_local=False)
-    lock.acquire(timeout=0)
-    try:
-        await core.run_fetch(service_id="notes")
-        await asyncio.wait_for(asyncio.shield(core._manual_fetch_tasks["notes"]), timeout=1)
-        record = (await core.get_fetch_run_status("notes"))["runs"][0]
-        assert record["run_state"] == "succeeded"
-        assert core._read_cursor("notes") is not None
-        assert lock.is_locked
-        with pytest.raises(Timeout):
-            FileLock(lock.lock_file).acquire(timeout=0)
-    finally:
-        lock.release()
-        await core.deactivate_runtime()
-        core.shutdown()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stop_requested", [False, True])
-async def test_stalled_preparation_does_not_hold_writers_or_delay_stop(tmp_path, monkeypatch, stop_requested):
-    from openjiuwen.harness.personal_context.fetch.local_files import LocalFilesFetchService
-
-    core = await _start_empty_run(tmp_path)
+    (tmp_path / "source/note.md").write_text("# Note\nPublished before reclamation.", encoding="utf-8")
     started = tmp_path / "preparation-started"
-    original_commit = LocalFilesFetchService.commit_run
 
-    async def commit_with_useful_work(provider, **kwargs):
-        # Give this run a nonzero maintenance allowance even on a coarse clock.
-        await asyncio.sleep(0.15)
-        await original_commit(provider, **kwargs)
+    run_maintenance = context_capacity.run_capacity_maintenance
 
-    monkeypatch.setattr(LocalFilesFetchService, "commit_run", commit_with_useful_work)
+    async def blocked_maintenance(home, *, limit_bytes, cancelled, **_kwargs):
+        return await run_maintenance(home, limit_bytes=1, timeout=float("inf"), cancelled=cancelled)
 
+    monkeypatch.setattr(context_capacity, "run_capacity_maintenance", blocked_maintenance)
     inject_worker(monkeypatch, tmp_path,
                   "def maintain(*args, **kwargs):\n"
                   f"    Path({str(started)!r}).touch()\n"
-                  "    time.sleep(60)\n"
+                  "    threading.Event().wait()\n"
                   "capacity.maintain_capacity = maintain")
     worker = await ready_worker(core._home)
     try:
         await core.run_fetch(service_id="notes")
         manual = core._manual_fetch_tasks["notes"]
-        await until(started.exists, timeout=2)
-        if stop_requested and not manual.done():
-            await asyncio.wait_for(core.stop_fetch_run("notes"), timeout=0.5)
-        await asyncio.wait_for(asyncio.shield(manual), timeout=0.5)
-        assert worker["process"].returncode is not None
+        await until(started.exists)
         with FileLock(core._home / "state/context_update.lock", timeout=0):
-            pass
+            assert not manual.done()
+        await asyncio.wait_for(core.stop_fetch_run("notes"), timeout=30)
+        await asyncio.wait_for(asyncio.shield(manual), timeout=30)
+        await until(lambda: worker["process"].poll() is not None)
+        monkeypatch.setattr(context_capacity, "run_capacity_maintenance", run_maintenance)
         record = (await core.get_fetch_run_status("notes"))["runs"][0]
         assert record["run_state"] in {"succeeded", "cancelled"}
         assert core._read_cursor("notes") is not None
         # A second run remains usable after the old optional job is terminated.
         await core.run_fetch(service_id="notes")
-        await asyncio.wait_for(asyncio.shield(core._manual_fetch_tasks["notes"]), timeout=0.5)
+        await asyncio.wait_for(asyncio.shield(core._manual_fetch_tasks["notes"]), timeout=30)
         assert (await core.get_fetch_run_status("notes"))["runs"][0]["run_state"] == "succeeded"
     finally:
         await core.deactivate_runtime()

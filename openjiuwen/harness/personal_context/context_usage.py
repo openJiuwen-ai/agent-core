@@ -94,6 +94,10 @@ async def context_update_lock(
             logger.warning("PersonalContext capacity yield failed (%s)", type(exc).__name__)
         await _acquire_context_lock(lock, deadline, cancelled)
         try:
+            from ._publication import recover_publication
+            from .context_pipeline import _cancel_safe_to_thread
+
+            await _cancel_safe_to_thread(recover_publication, home)
             yield
         finally:
             lock.release()

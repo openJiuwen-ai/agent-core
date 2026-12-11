@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/subagents/`（9 文件）、`openjiuwen/harness/tools/cua/`、`openjiuwen/harness/subagent_lifecycle.py`、`openjiuwen/harness/manifest/harness_elements.py`（subagent 构建器） |
-| 最近一次修订日期 | 2026-11-02 |
+| 最近一次修订日期 | 2026-12-10 |
 | 关联 feature | F_05_browser-task-integrity、F_07_browser-jev-policy、F_08_browser-jev-handover、F_09_browser-runtime-phase-contract、F_10_browser-runtime-simplification、F_11_browser-p0-closure、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_14_browser-model-usage-summary、F_20_react-iteration-limit、F_21_cua-desktop-subagent |
 
 ## 范围 / 边界
@@ -74,6 +74,14 @@ Browser 的完整工具、Rails、运行时与宿主接入统一见
 6. **browser agent 约束**：`build_browser_agent_config` 经
    `_resolve_runtime_settings` 解析浏览器运行时；`_browser_model_with_temperature(model, temp)`
    设置浏览器模型温度；`_coerce_browser_instance` 归一实例形态。
+   `create_browser_agent` 保持稳定 `AgentCard.id` 用于 checkpoint，但默认给每个存活实例分配独立
+   `tool_owner_id`。固定 reader、batch、phase 和 recall 等有状态工具通过已有 AbilityManager 注册到该 owner，
+   不得被另一个成员或同会话重建的实例覆盖。调用方显式提供 owner 时保留其值，由调用方保证并发唯一性。
+   MCP 的 browser key/page binding 与工具 owner 各自保持原有职责；任务 prepare/cleanup 仍作用于本实例 Runtime。
+   即使多个外层任务复用同一代理，每个任务也独立申请同一 browser key 的执行权。invoke rail 复用外层申请。
+   当前任务完成 policy/MCP 清理后才交出执行权。等待取消和已过期的清理只影响各自的任务。
+   本实例有任务正在执行或仍在等待时，固定工具保留在 Runner 中。最后一个使用者退出后，只移除仍指向原对象的注册。
+   再次 prepare 只恢复 AbilityManager 已持有且全局已释放的原工具，遵守事件注册顺序和宿主显式移除的能力。
 7. **同步创建路径**：`create_*_agent(config, ...)` 是同步（复用 `create_deep_agent` 的
    同步构造，`S_01` 不变量 3）；`enable_subagent_runtime` 时才进 `S_10` 的异步控制面。
 8. **manifest 侧预设与 `subagents/` 预设同源**：`S_12` 的 `build_*_subagent` 是
@@ -101,7 +109,13 @@ Browser 的完整工具、Rails、运行时与宿主接入统一见
 12. **取消必须停止执行者**：ReAct stream 消费者取消或 `aclose` 时取消并等待 producer；
     TaskTool 和 callback/session 包装器关闭内层生成器。清理任务 observer 后才释放占用。
     宿主可在 `run.context.extra.execution_deadline_at` 传入 epoch 秒；TaskTool 将其传给
-    Browser query 并限制调用剩余时长。未设置时保持原有任务预算。
+    Browser query 并限制调用剩余时长。Browser 默认简单/复杂任务分别为 300/600 秒；
+    父 agent 可按 `subagent_timeouts["browser_agent"]` 的 `simple_task_timeout_s` 和
+    `complex_task_timeout_s` 覆盖。首次派发固定绝对截止时间；启动、模型、动作、等待和定向续跑
+    共用它。仅外层可多留 5 秒交还结果；宿主显式设置的工具卡或工具调用上限仍包含这段时间
+    （最多预留 5 秒，不超过上限的一半）。工厂默认的 720 秒不限制浏览器长任务。兼容
+    `BrowserService.run_task` 的 guardrails 只管理 worker 调用，不与直接路径的分档时限取最小值。
+    其他类型不使用这两个字段。
     Browser TaskTool 持有显式 child Session，使超时可返回既有证据的 partial；取消保存已读结果
     后继续传播 CancelledError，不能继续网页动作。非 Browser 子代理仍沿用原有派发行为。
 13. **观察属于任务和来源**：沿用现有观察记录，保留 query、来源 URL、generation 和原文。

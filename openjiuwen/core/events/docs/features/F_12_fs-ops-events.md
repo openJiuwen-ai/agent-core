@@ -24,7 +24,7 @@
 
 1. 提供 `fs.read` / `fs.write` / `fs.list` / `fs.stat` / `fs.exists` / `fs.ancestors` 六个内建事件，由 CORE 真实执行。
 2. 以 `ops.fs.*` 暴露能力，与 `tool.call` 的模型工具调用互不干扰。
-3. 后端按会话解析：由 `get_agent_runtime().get(session_id)` 取当前 Agent，用其 `deep_config.sys_operation` 执行；取不到时为 `denied`。
+3. 后端按调用身份解析：由 `get_agent_runtime().get(session_id, agent_id=agent_id)` 优先取当前 Agent；缺少 `agent_id` 时保留 session-only 的兼容回退。使用解析到的 Agent 的 `deep_config.sys_operation` 执行；取不到时为 `denied`。
 4. 六个动作共用一条路径解析规则：执行前用该 Agent 的 `cwd` / `project_root` / `workspace` 播种 `CwdState`，相对路径在事件内规范化为绝对路径后再交给后端，结束后恢复原值。
 5. 单次调用带超时预算（默认 30 秒、上限 10 分钟）；同名 `fs.*` 调用在 `ops.*` 入口不可自递归。
 

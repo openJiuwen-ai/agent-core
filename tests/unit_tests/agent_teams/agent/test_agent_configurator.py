@@ -190,3 +190,68 @@ def test_external_cli_allowlist_comes_from_the_blueprint_spec():
     assert isinstance(entries, tuple)
     assert [e.cli_agent for e in entries] == ["claude"]
     assert "external_cli_agents" not in TeamSpec.model_fields
+
+
+# --- reliability deferred build: publish targets the member extras ----------
+
+
+def test_reliability_pending_publishes_to_member_extras_not_the_shared_context(monkeypatch):
+    """The deferred build's publish lands in the member's decoupled extras.
+
+    The rail factory reads the member view on rebuild, so the reuse slot
+    must land there; the shared spec context must never carry a member's
+    components (cross-member pollution), and the pending plan retires
+    itself with the same write so a later rebuild reuses, not re-plans.
+    """
+    from openjiuwen.agent_teams.agent import agent_configurator as configurator_module
+    from openjiuwen.agent_teams.extensions.events import register_team_event_types
+    from openjiuwen.agent_teams.rails.team_context import TeamHandleKey
+    from openjiuwen.agent_teams.reliability.config import ReliabilityConfig
+    from openjiuwen.agent_teams.schema.blueprint import TeamAgentSpec
+    from openjiuwen.agent_teams.schema.build_context import BuildContext
+    from openjiuwen.agent_teams.schema.deep_agent_spec import DeepAgentSpec
+    from openjiuwen.agent_teams.schema.team import (
+        TeamRole,
+        TeamRuntimeContext,
+        TeamSpec,
+    )
+    from openjiuwen.core.events import ExtensionEventBus
+
+    captured = {}
+
+    def fake_build(**kwargs):
+        captured.update(kwargs)
+        rails: list = []
+        captured["rails"] = rails
+        return SimpleNamespace(workspace=None, sys_operation=None, model=None, add_rail=rails.append)
+
+    monkeypatch.setattr(configurator_module.TeamHarness, "build", fake_build)
+
+    bus = ExtensionEventBus()
+    register_team_event_types(bus)
+    shared_context = BuildContext()
+    shared_context.extras[TeamHandleKey.EXTENSION_BUS] = bus
+    spec = TeamAgentSpec(
+        team_name="rel_team",
+        agents={"leader": DeepAgentSpec()},
+        reliability=ReliabilityConfig(enabled=True, monitor_roles=["leader"]),
+        build_context=shared_context,
+    )
+    ctx = TeamRuntimeContext(
+        role=TeamRole.LEADER,
+        member_name="leader",
+        team_spec=TeamSpec(team_name="rel_team", display_name="rel_team", leader_member_name="leader"),
+    )
+    configurator = AgentConfigurator(AgentCard(name="test-agent", description="test"))
+    configurator.setup_agent(spec, ctx)
+
+    member_extras = captured["build_context"].extras
+    plan = member_extras[TeamHandleKey.RELIABILITY_PENDING]
+    components = object()
+    plan.publish(components)
+
+    # The write lands where the rail factory reads it, and retires the plan.
+    assert member_extras[TeamHandleKey.RELIABILITY_COMPONENTS] is components
+    assert TeamHandleKey.RELIABILITY_PENDING not in member_extras
+    # The shared spec context is never written — members never see each other's components.
+    assert TeamHandleKey.RELIABILITY_COMPONENTS not in shared_context.extras

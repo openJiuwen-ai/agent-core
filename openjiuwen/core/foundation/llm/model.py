@@ -11,6 +11,7 @@ from openjiuwen.core.foundation.llm.call_scope import LlmCallScope
 from openjiuwen.core.foundation.llm.model_clients import create_model_client
 from openjiuwen.core.foundation.llm.schema.message import BaseMessage, AssistantMessage, UserMessage
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
+from openjiuwen.core.foundation.llm.schema.reference_stream import ReferenceStreamContract
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.foundation.llm.schema.config import ModelRequestConfig, ModelClientConfig
 from openjiuwen.core.foundation.llm.output_parsers.output_parser import BaseOutputParser
@@ -122,6 +123,11 @@ class Model:
         """Resolve a stream timeout option from the client config."""
         return getattr(self.model_client_config, name, None) if self.model_client_config is not None else None
 
+    def supports_reference_streaming(self) -> bool:
+        """Whether this client implements the explicit reference-only invoke contract."""
+        capability = getattr(self._client, "supports_reference_streaming", None)
+        return bool(capability()) if callable(capability) else False
+
     async def invoke(
             self,
             messages: Union[str, List[BaseMessage], List[dict]],
@@ -134,6 +140,7 @@ class Model:
             model: str = None,
             output_parser: Optional[BaseOutputParser] = None,
             timeout: float = None,
+            reference_stream_contract: ReferenceStreamContract | None = None,
             **kwargs
     ) -> AssistantMessage:
         """Asynchronous LLM invocation
@@ -157,6 +164,14 @@ class Model:
             stamp_context_compression_model_kwargs,
         )
 
+        if reference_stream_contract is not None:
+            if (
+                not isinstance(reference_stream_contract, ReferenceStreamContract)
+                or not self.supports_reference_streaming()
+            ):
+                raise build_error(
+                    StatusCode.MODEL_CALL_FAILED, error_msg="Reference streaming is unsupported by this client",
+                )
         stamp_context_compression_model_kwargs(kwargs)
 
         # Identify this request for the whole callback chain (input event,
@@ -172,6 +187,8 @@ class Model:
             )
             succeeded = False
             try:
+                if reference_stream_contract is not None:
+                    kwargs["reference_stream_contract"] = reference_stream_contract
                 result = await self._client.invoke(
                     messages=messages,
                     stop=stop,
@@ -660,7 +677,8 @@ def init_model(
         max_tokens: Optional[int] = None,
         timeout: float = 60.0,
         max_retries: int = 3,
-        verify_ssl: bool = False,
+        verify_ssl: bool = True,
+        ssl_cert: str | None = None,
         custom_headers: Optional[dict[str, str]] = None,
         extra_body: Optional[dict] = None,
         reasoning_effort: Optional[str] = None,
@@ -678,7 +696,9 @@ def init_model(
         max_tokens: Maximum tokens to generate.
         timeout: Request timeout in seconds.
         max_retries: Maximum number of retries.
-        verify_ssl: Whether to verify SSL certificates.
+        verify_ssl: Whether to verify SSL certificates. Defaults to True, matching
+            ``ModelClientConfig``.
+        ssl_cert: Optional CA bundle path for verified HTTPS connections.
         custom_headers: Additional headers sent with each model request.
         extra_body: Extra JSON body fields (e.g. DeepSeek ``thinking``,
             OpenLux ``enable_thinking``). Prefer this over top-level kwargs.
@@ -698,6 +718,7 @@ def init_model(
         timeout=timeout,
         max_retries=max_retries,
         verify_ssl=verify_ssl,
+        ssl_cert=ssl_cert,
         custom_headers=custom_headers,
     )
     request_kwargs: dict = {}

@@ -1,7 +1,10 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 
+import asyncio
 import json
+import os
+import threading
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import (
@@ -115,6 +118,16 @@ DASHSCOPE_LANGUAGE_TYPE = frozenset({
 })
 _KV_ACTIONS = {"evict", "offload", "prefetch"}
 _KV_TARGETS = {"messages", "tools", "session"}
+
+_STREAM_STAGE_LLM_INPUT = "llm_input"
+_STREAM_STAGE_CLIENT_ACQUIRE = "client_acquire"
+_STREAM_STAGE_REQUEST = "request"
+_STREAM_STAGE_AFFINITY = "affinity_stream"
+_STREAM_STAGE_RESPONSE_STARTED = "response_started_callback"
+_STREAM_STAGE_READ = "stream_read"
+_STREAM_STAGE_FINALIZE = "finalize"
+_STREAM_STAGE_LLM_OUTPUT = "llm_output_callback"
+
 _OPENAI_EXTRA_BODY_EXTENSION_FIELDS = {
     "agent_hint",
     "cache_salt",
@@ -264,6 +277,20 @@ def _apply_openrouter_prompt_cache_control(
 
 def _format_exception_detail(exc: BaseException) -> str:
     return format_provider_exception(exc)
+
+
+def _async_client_log_context(client: object | None) -> dict[str, Any]:
+    """Identify the process, loop and client without logging connection credentials."""
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        loop_id = None
+    return {
+        "process_id": os.getpid(),
+        "thread_id": threading.get_ident(),
+        "event_loop_id": loop_id,
+        "client_id": id(client) if client is not None else None,
+    }
 
 
 def _first_text(*values: Any) -> Optional[str]:
@@ -1184,6 +1211,7 @@ class OpenAIModelClient(BaseModelClient):
                 event_type=LogEventType.LLM_CALL_START,
                 timeout=self.model_client_config.timeout,
                 max_retries=0,
+                metadata=_async_client_log_context(client),
             )
         return client
 
@@ -1892,6 +1920,9 @@ class OpenAIModelClient(BaseModelClient):
             await tracer_record_data(llm_params=params)
 
         async_client = None
+        sdk_client_used = False
+        failure_stage = _STREAM_STAGE_LLM_INPUT
+        output_emitted = False
         try:
             await trigger(
                 LLMCallEvents.LLM_INPUT,
@@ -1907,7 +1938,9 @@ class OpenAIModelClient(BaseModelClient):
                 stop=params.get("stop"),
                 is_stream=True)
 
+            failure_stage = _STREAM_STAGE_CLIENT_ACQUIRE
             async_client = self._create_async_openai_client(timeout=timeout)
+            failure_stage = _STREAM_STAGE_REQUEST
 
             # Per-request timeout override; cached shared client is never rebuilt
             # just to change the timeout.
@@ -1916,6 +1949,7 @@ class OpenAIModelClient(BaseModelClient):
 
             final_message = None
             if self._uses_affinity_gateway() and not output_parser:
+                failure_stage = _STREAM_STAGE_AFFINITY
                 async for parsed_chunk in self._iter_affinity_gateway_stream(
                         params,
                         timeout=timeout,
@@ -1928,20 +1962,24 @@ class OpenAIModelClient(BaseModelClient):
                         final_message = final_message + parsed_chunk
                     else:
                         final_message = parsed_chunk
+                    output_emitted = True
                     yield parsed_chunk
             else:
+                sdk_client_used = True
                 response_stream = await self._chat_request_fallback.call(
                     async_client.chat.completions.create,
                     params,
                     is_stream=True,
                 )
                 # The awaited create returns once the response headers arrive.
+                failure_stage = _STREAM_STAGE_RESPONSE_STARTED
                 await trigger(
                     LLMCallEvents.LLM_RESPONSE_STARTED,
                     model_name=params.get("model"),
                     model_provider=self.model_client_config.client_provider,
                     retry_count=self._sdk_retry_count(getattr(response_stream, "response", None)),
                 )
+                failure_stage = _STREAM_STAGE_READ
                 if output_parser:
                     async for parsed_result in self._astream_with_parser(response_stream, output_parser):
                         await trigger(
@@ -1952,6 +1990,7 @@ class OpenAIModelClient(BaseModelClient):
                             final_message = final_message + parsed_result
                         else:
                             final_message = parsed_result
+                        output_emitted = True
                         yield parsed_result
                 else:
                     async for chunk in response_stream:
@@ -1965,11 +2004,14 @@ class OpenAIModelClient(BaseModelClient):
                                 final_message = final_message + parsed_chunk
                             else:
                                 final_message = parsed_chunk
+                            output_emitted = True
                             yield parsed_chunk
 
+            failure_stage = _STREAM_STAGE_FINALIZE
             if tracer_record_data:
                 await tracer_record_data(llm_response=final_message)
 
+            failure_stage = _STREAM_STAGE_LLM_OUTPUT
             await trigger(
                 LLMCallEvents.LLM_OUTPUT,
                 model_name=params.get("model"),
@@ -1981,19 +2023,14 @@ class OpenAIModelClient(BaseModelClient):
                 tool_calls=final_message.tool_calls if final_message else None)
 
         except Exception as e:
-            # Many stream-layer exceptions (httpx.RemoteProtocolError,
-            # APIConnectionError wrappers, asyncio.CancelledError) return an
-            # empty str(), which leaves the error log unactionable. Always
-            # surface the exception type so the cause is identifiable.
+            # Keep the original traceback: transport, parsing and callbacks can
+            # all fail, including after output was emitted.
             error_detail = _format_exception_detail(e)
-            await trigger(
-                LLMCallEvents.LLM_CALL_ERROR,
-                model_name=params.get("model"),
-                model_provider=self.model_client_config.client_provider,
-                is_stream=True,
-                error=e,
-                error_message=error_detail if not str(e).strip() else None)
-            llm_logger.error(
+            diagnostic_context = _async_client_log_context(async_client if sdk_client_used else None)
+            diagnostic_context["stage"] = failure_stage
+            diagnostic_context["output_emitted"] = output_emitted
+            diagnostic_context["shared_client"] = sdk_client_used and self._use_shared_client()
+            llm_logger.exception(
                 "OpenAI API async stream error.",
                 event_type=LogEventType.LLM_CALL_ERROR,
                 model_name=params.get("model"),
@@ -2004,8 +2041,16 @@ class OpenAIModelClient(BaseModelClient):
                 top_p=params.get("top_p"),
                 max_tokens=params.get("max_tokens"),
                 is_stream=True,
-                exception=error_detail
+                exception=error_detail,
+                metadata=diagnostic_context,
             )
+            await trigger(
+                LLMCallEvents.LLM_CALL_ERROR,
+                model_name=params.get("model"),
+                model_provider=self.model_client_config.client_provider,
+                is_stream=True,
+                error=e,
+                error_message=error_detail if not str(e).strip() else None)
             if isinstance(e, ValidationError) and getattr(e, "details", None) == {"stage": "request_encoding"}:
                 raise
             raise build_error(

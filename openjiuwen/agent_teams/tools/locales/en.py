@@ -396,8 +396,9 @@ STRINGS: dict[str, str] = {
     "submit_plan.task_id": "Task ID to plan before execution",
     "submit_plan.plan_id": "Optional member plan ID; the system generates one when omitted. "
                            "The Leader uses this plan_id for review",
-    "submit_plan.plan_path": "Path to the member-authored Markdown plan file; the system copies "
-                             "it to a managed snapshot for Leader review",
+    "submit_plan.plan_path": "Path to the member-authored Markdown plan file. The file must satisfy the "
+    "member's effective local file policy or reside in managed plan storage. If the local policy is "
+    "unavailable, only managed sources are accepted. The system copies it to a managed snapshot for Leader review",
     # ===== approve_tool ========================================================
     # approve_tool._desc lives in descs/en/member/approve_tool.md
     "approve_tool.member_name": (
@@ -614,6 +615,7 @@ STRINGS: dict[str, str] = {
     "claim_task.upstream_note_hint": (
         "For an upstream task's full completion note, call `view_task(action='note', task_id=...)`."
     ),
+    "claim_task.unblocked_header": "This completion unblocked the following tasks (ready to start or claim):",
     # ===== member_complete_task ===============================================
     # member_complete_task._desc lives in descs/en/task/member_complete_task.md
     "member_complete_task.task_id": (

@@ -427,7 +427,7 @@ class TaskManager:
                         StatusCode.AGENT_CONTROLLER_TASK_PARAM_ERROR,
                         error_msg=f"{t.task_id} already exists!"
                     )
-                self.tasks[t.task_id] = t.model_copy()
+                self.tasks[t.task_id] = t.model_copy(deep=True)
 
                 # Update priority index
                 self._priority_index[t.priority].append(t.task_id)
@@ -735,6 +735,7 @@ class TaskManager:
             bool: Whether the update was successful
         """
         tasks = [task] if isinstance(task, Task) else task
+        updated_tasks: List[Task] = []
         async with self._lock:
             all_success = True
 
@@ -743,10 +744,14 @@ class TaskManager:
                     all_success = False
                     continue
 
+                updated_tasks.append(t)
                 old_task = self.tasks[t.task_id]
 
-                # Update task
-                self.tasks[t.task_id] = t
+                # Update task. Store a deep copy so later mutation of the
+                # caller's object cannot bypass the lock and corrupt internal
+                # state or the priority index (consistent with get_task and
+                # the other copy sites).
+                self.tasks[t.task_id] = t.model_copy(deep=True)
 
                 # Update priority index
                 # Always remove from old priority index first
@@ -783,7 +788,10 @@ class TaskManager:
                         if t.task_id in self._child_to_parent:
                             del self._child_to_parent[t.task_id]
 
-            return all_success
+        # Notify outside the lock when an update re-submits a task (e.g. resume
+        # intent), mirroring add_task / update_task_status behaviour.
+        self._notify_if_submitted(updated_tasks)
+        return all_success
 
     async def remove_task(
             self,

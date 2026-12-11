@@ -68,7 +68,7 @@
 
 `mcp.register` 的顺序是“校验纯数据声明 → 构造 `McpServerConfig` → `ResourceMgr.add_mcp_server` → `AbilityManager.add`”。返回 `server_id`，可直接用于 `mcp.call`。任一步失败时回滚本次登记的资源与能力。
 
-Agent 由 `get_agent_runtime().get(session_id)` 解析，`AbilityManager` 取自该 Agent；未绑定 Agent 时只返回工具描述，`agent_visible=false`。
+Agent 由 `get_agent_runtime().get(session_id, agent_id=agent_id)` 优先按调用身份解析，缺少 `agent_id` 时保留 session-only 的兼容回退；`AbilityManager` 取自该 Agent。未绑定 Agent 时只返回工具描述，`agent_visible=false`。
 
 ### 3.3 能力装配
 

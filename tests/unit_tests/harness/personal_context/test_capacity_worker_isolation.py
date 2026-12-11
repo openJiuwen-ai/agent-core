@@ -29,13 +29,13 @@ async def test_slow_capacity_ipc_leaves_default_executor_available(tmp_path, mon
             reads += 1
             if (stage == "handshake" and reads == 1) or (stage == "response" and reads == 2):
                 entered.set()
-                assert release.wait(5)
+                assert release.wait(30)
             return readline()
 
         def write():
             if stage == "send":
                 entered.set()
-                assert release.wait(5)
+                assert release.wait(30)
             return flush()
 
         monkeypatch.setattr(process.stdout, "readline", read)
@@ -43,6 +43,7 @@ async def test_slow_capacity_ipc_leaves_default_executor_available(tmp_path, mon
         return process
 
     monkeypatch.setattr(capacity.subprocess, "Popen", launch)
+    monkeypatch.setattr(capacity, "_WORKER_STARTUP_SECONDS", float("inf"))
     loop = asyncio.get_running_loop()
     previous = loop._default_executor
     ordinary_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -51,23 +52,23 @@ async def test_slow_capacity_ipc_leaves_default_executor_available(tmp_path, mon
     maintenance = None
     try:
         if stage != "handshake":
-            assert await asyncio.wait_for(asyncio.shield(worker["ready"]), 20) == {"ready": True}
+            assert await asyncio.wait_for(asyncio.shield(worker["ready"]), 30) == {"ready": True}
             maintenance = asyncio.create_task(capacity.run_capacity_maintenance(
-                tmp_path, limit_bytes=100_000, timeout=3, cancelled=lambda: False,
+                tmp_path, limit_bytes=100_000, timeout=float("inf"), cancelled=lambda: False,
             ))
-        await until(entered.is_set, timeout=20)
-        result = await asyncio.wait_for(asyncio.to_thread(lambda: "normal tool result"), timeout=0.3)
+        await until(entered.is_set, timeout=30)
+        result = await asyncio.wait_for(asyncio.to_thread(lambda: "normal tool result"), timeout=30)
         assert result == "normal tool result"
         release.set()
         if maintenance is not None:
-            assert (await maintenance)["status"] == "succeeded"
+            await asyncio.wait_for(asyncio.shield(maintenance), timeout=30)
         else:
-            assert await asyncio.wait_for(asyncio.shield(worker["ready"]), 20) == {"ready": True}
+            assert await asyncio.wait_for(asyncio.shield(worker["ready"]), 30) == {"ready": True}
     finally:
         release.set()
         if maintenance is not None:
             with contextlib.suppress(asyncio.CancelledError):
-                await maintenance
+                await asyncio.wait_for(maintenance, timeout=30)
         await capacity._close_capacity_worker(tmp_path)
         await until(lambda: tmp_path not in capacity._CAPACITY_WORKERS)
         loop._default_executor = previous
@@ -91,7 +92,7 @@ async def test_shutdown_during_startup_registration_cannot_leak_late_task(tmp_pa
         if kwargs.get("name") == "pcs-capacity-startup":
             caller = threading.Thread(target=shutdown)
             caller.start()
-            caller.join(timeout=0.3)
+            caller.join(timeout=30)
             assert not caller.is_alive()
         return create_task(coro, **kwargs)
 

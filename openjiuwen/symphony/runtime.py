@@ -149,11 +149,11 @@ class SymphonyRuntime:
         protocol = FingerprintProtocolConfig(configuration_signature=identity_hash)
         observer = getattr(model, "symphony_response_observer", None)
 
-        def fingerprint_service(provider, root, *, wait_for_lock=False):
+        def fingerprint_service(provider, root):
             return FingerprintService(
                 provider, root, llm=model, config=policy, protocol=protocol, model_response_observer=observer,
                 allow_metadata_fallback=self.config.retrieval.index_build.task.allow_fallback_tree,
-                wait_for_lock=wait_for_lock,
+                wait_for_lock=True,
             )
 
         fingerprint_root = self._storage.root / "cache" / "fingerprints"
@@ -168,7 +168,7 @@ class SymphonyRuntime:
             else:
                 provider, root = inventory, fingerprint_root
             inventories[kind] = provider
-            fingerprints[kind] = fingerprint_service(provider, root, wait_for_lock=kind == "expert")
+            fingerprints[kind] = fingerprint_service(provider, root)
         skill_sources = inventory.sources("skill")
         graph_storage = None
         graph_inventory = None
