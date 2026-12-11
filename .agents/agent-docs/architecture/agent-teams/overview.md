@@ -3,8 +3,11 @@ title: Agent Swarm（Agent Team）特性文档
 author: alan_cheng
 author_note: 按 Git 最早可追溯的文档新增提交署名；不代表代码 owner
 id: agent_swarm_overview
-type: D
+type: overview
+legacy_type: D
 modules:
+- agent-teams
+legacy_module_refs:
 - openjiuwen/agent_teams
 files: []
 author_email: chengshuo5@huawei.com
@@ -491,3 +494,8 @@ HITT 机制让人类不仅是旁观者，而是以正式成员身份参与团队
 | Workspace | 工作区，跨成员的文件共享与协同空间 |
 | Worktree | 工作树，每个成员独立的代码隔离空间 |
 | TaskBoard | 任务看板，团队共享的任务管理面板 |
+
+
+## 原稿来源
+
+本文从固定 develop 版本迁移，正文仅调整相对引用，原有业务描述与历史记录保留。完整原稿见 [固定 Git 版本](https://gitcode.com/openJiuwen/agent-core/blob/388467b6cfdb6e358ecae7240b78cb87220b58b2/.agents/agent-docs/designs/agent_teams/agent_swarm_overview.md)，Git 原稿的 SHA-256 为 `3e73bc6838859371337a2962d562559e106c009f4d2480ce0dac4d4e8fb3f99d`。

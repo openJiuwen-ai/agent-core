@@ -99,6 +99,11 @@ class PrefixCompactProcessorConfig(BaseModel):
             "streaming compaction is enabled."
         ),
     )
+    # Opt-in: use the streaming model API for the internal compression call.
+    # The chunk stream is aggregated into a single message so the compression
+    # result stays identical to the non-streaming path. Disabled by default so
+    # the existing non-streaming behavior is unchanged.
+    use_streaming: bool = Field(default=False)
 
     @model_validator(mode="before")
     @classmethod
@@ -173,6 +178,7 @@ class PrefixCompactProcessor(ContextProcessor):
         super().__init__(config)
         self._model: Model | None = None
         self._compression_executor: CompressionExecutor | None = None
+        self._use_streaming = getattr(config, "use_streaming", False)
         model_client = getattr(config, "model_client", None)
         model = getattr(config, "model", None)
         if model_client is not None and model is not None:
@@ -528,13 +534,46 @@ class PrefixCompactProcessor(ContextProcessor):
 
         invoke_kwargs, identity = self._build_compressor_affinity(context)
         try:
-            return await self._compression_executor.invoke(
-                request,
-                **invoke_kwargs,
+            streaming = self._use_streaming and not self._is_instruction_wrapped()
+            if streaming:
+                result = await self._compression_executor.invoke_stream(
+                    request,
+                    **invoke_kwargs,
+                )
+            else:
+                result = await self._compression_executor.invoke(
+                    request,
+                    **invoke_kwargs,
+                )
+            usage = getattr(result, "usage", None)
+            logger.info(
+                "[CompressionUsage] processor=%s streaming=%s path=%s model=%s "
+                "input_tokens=%s output_tokens=%s total_tokens=%s",
+                self.processor_type(),
+                self._use_streaming,
+                "stream" if streaming else "invoke",
+                getattr(usage, "model_name", None),
+                getattr(usage, "input_tokens", None),
+                getattr(usage, "output_tokens", None),
+                getattr(usage, "total_tokens", None),
             )
+            return result
         finally:
             if identity is not None:
                 await self._cleanup_compressor_cache(identity)
+
+    def _is_instruction_wrapped(self) -> bool:
+        """True when the model is wrapped for an explicit compaction draft.
+
+        The draft wrapper injects the per-call instructions and records model
+        failures in its ``invoke`` only; it forwards any other attribute to the
+        wrapped model unchanged. Streaming would therefore reach the provider
+        without the draft instructions and without the failure bookkeeping, so
+        drafts fall back to the non-streaming path to keep their semantics.
+        """
+        from openjiuwen.core.context_engine.compaction import _InstructionModel
+
+        return isinstance(self._model, _InstructionModel)
 
     def _build_compressor_affinity(
         self,

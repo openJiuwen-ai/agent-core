@@ -74,6 +74,7 @@ from openjiuwen.harness.personal_context.fetch.github import GitHubFetchService
 from openjiuwen.harness.personal_context.fetch.local_files import LocalFilesFetchService
 from openjiuwen.harness.personal_context.fetch.rss_feed import RssFeedFetchService
 from openjiuwen.harness.personal_context.fetch.toutiao_reader import ToutiaoReaderFetchService
+from openjiuwen.harness.personal_context.fetch.bilibili_reader import BilibiliReaderFetchService
 from openjiuwen.harness.personal_context.fetch.zhihu_reader import ZhihuReaderFetchService
 from openjiuwen.harness.personal_context.models import FetchBatch, PersonalContextStatus
 from openjiuwen.harness.personal_context.path_safety import service_storage_segment, validate_service_id
@@ -124,6 +125,7 @@ _PROVIDER_TYPES: dict[str, type[ContextFetchService]] = {
     "browser_bookmarks": BrowserBookmarksFetchService,
     "zhihu_reader": ZhihuReaderFetchService,
     "toutiao_reader": ToutiaoReaderFetchService,
+    "bilibili": BilibiliReaderFetchService,
     "rss_feed": RssFeedFetchService,
 }
 
@@ -473,6 +475,8 @@ class PersonalContext:
         self._home = Path(home).expanduser().resolve()
         self._model_factory = model_factory
         self._model_retry_factory = model_retry_factory
+        self._bilibili_audio_transcriber = None
+        self._bilibili_audio_configuration_key = None
         self._state = "CREATED"
         self._state_lock = asyncio.Lock()
         self._activation_task: asyncio.Task[None] | None = None
@@ -1911,10 +1915,22 @@ class PersonalContext:
             for task in pending:
                 task.add_done_callback(_consume_authorization_task)
 
+    def _set_bilibili_audio_transcriber(self, transcriber, configuration_key) -> None:
+        """Inject Host speech services without a dependency from Core to its Host."""
+        self._bilibili_audio_transcriber = transcriber
+        self._bilibili_audio_configuration_key = configuration_key
+        for provider in self._fetch_providers.values():
+            if isinstance(provider, BilibiliReaderFetchService):
+                provider.audio_transcriber = transcriber
+                provider.audio_configuration_key = configuration_key
+
     def _create_fetch_provider(self, config: PersonalContextFetchServiceConfig) -> ContextFetchService:
         provider_type = _PROVIDER_TYPES.get(config.provider)
         if provider_type is None:
             raise _error(StatusCode.CONTEXT_PROACTIVE_CONFIG_INVALID, "unsupported fetch provider")
+        if provider_type is BilibiliReaderFetchService:
+            return provider_type(config, home=self._home, audio_transcriber=self._bilibili_audio_transcriber,
+                                 audio_configuration_key=self._bilibili_audio_configuration_key)
         return provider_type(config, home=self._home)
 
     def _start_fetch_run_task(
@@ -2093,7 +2109,7 @@ class PersonalContext:
             if (
                 not isinstance(data, dict)
                 or set(data) != {"schema_version", "runs"}
-                or data["schema_version"] not in {1, 2, 3, 4}
+                or data["schema_version"] not in {1, 2, 3, 4, 5}
             ):
                 raise ValueError("invalid history schema")
             schema_version = data["schema_version"]
@@ -2110,7 +2126,9 @@ class PersonalContext:
                     record.setdefault("item_errors", [])
                     record.setdefault("omitted_item_errors", 0)
                 result_fields = {"created_node_count", "updated_node_count", "no_new_content"}
-                if not isinstance(record, dict) or set(record) - {"capacity_maintenance", "vision_processing"} not in (
+                if not isinstance(record, dict):
+                    raise ValueError("invalid history fields")
+                if set(record) - {"capacity_maintenance", "vision_processing", "collection_coverage"} not in (
                     required_fields,
                     required_fields | {"actual_profile"},
                     required_fields | result_fields,
@@ -2125,7 +2143,8 @@ class PersonalContext:
                 }:
                     raise ValueError("invalid history profile")
                 record_progress_fields = progress_fields | (
-                    (result_fields | {"capacity_maintenance", "vision_processing"}) & record.keys()
+                    (result_fields | {"capacity_maintenance", "vision_processing", "collection_coverage"})
+                    & record.keys()
                 )
                 PersonalContextStatus.validate_fetch_run_progress(
                     {service_id: {key: record[key] for key in record_progress_fields}}
@@ -2154,7 +2173,8 @@ class PersonalContext:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             history = [{key: value for key, value in record.items() if key != "token_usage"} for record in records]
-            encoded = json.dumps({"schema_version": 4, "runs": history}, ensure_ascii=False).encode("utf-8")
+            schema = 5 if any("collection_coverage" in record for record in history) else 4
+            encoded = json.dumps({"schema_version": schema, "runs": history}, ensure_ascii=False).encode("utf-8")
             if len(encoded) > 128 * 1024:
                 raise ValueError("history exceeds size limit")
             with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as handle:
@@ -2482,7 +2502,12 @@ class PersonalContext:
 
         def recovery_cursor() -> tuple[str, bytes]:
             pending = tuple(candidate for versions in organization_candidates.values() for candidate in versions)
-            cursor = record_pending_candidates(old_cursor, pending)
+            recovery = deepcopy(old_cursor) if old_cursor is not None else {}
+            if config.provider == "bilibili" and last_cursor is not None and "_bilibili" in last_cursor:
+                # A failed publication still needs the newly fetched historical
+                # candidates; the old feed checkpoint may no longer enumerate them.
+                recovery["_bilibili"] = deepcopy(last_cursor["_bilibili"])
+            cursor = record_pending_candidates(recovery, pending)
             _normalized, encoded = self._serialize_cursor(service_id, cursor)
             return f"state/cursors/{service_storage_segment(service_id)}.json", encoded
 
@@ -2532,6 +2557,15 @@ class PersonalContext:
             ensure_run_active()
             self._write_cursor(service_id, committed_cursor)
             commit_completed = True
+            if config.provider == "bilibili":
+                state = committed_cursor.get("_bilibili", {})
+                coverage = {"pending_items": state.get("pending_count", len(state.get("pending", {}))),
+                            "incomplete_lanes": list(dict.fromkeys(state.get("warnings", [])))[:24],
+                            "speech_configuration_required": bool(state.get("speech_configuration_required"))}
+                result = self._fetch_run_results.setdefault(service_id, {})
+                result["collection_coverage"] = coverage
+                if coverage["pending_items"] or coverage["incomplete_lanes"]:
+                    result["no_new_content"] = False
             # Maintenance follows the durable source checkpoint, including no-change
             # and retained partial rounds. A maintenance failure never rolls it back.
 
@@ -2644,6 +2678,10 @@ class PersonalContext:
                 if len(batch_candidates) != batch.attempted_count:
                     raise _fetch_error("provider batch does not match its prepared candidates")
                 batch_completed_candidates = [batch_candidates[offset] for offset in batch.skipped_offsets]
+                if config.provider == "bilibili":
+                    deferred_resources = pending_candidate_resources(batch.next_cursor)
+                    batch_completed_candidates = [candidate for candidate in batch_completed_candidates
+                                                  if _failure_resource_prefix(candidate) not in deferred_resources]
                 batch_failed_candidates: list[dict[str, object]] = []
                 for failure in batch.failures:
                     offset = cast(int, failure["offset"])
@@ -2744,7 +2782,10 @@ class PersonalContext:
             terminal_state = "succeeded"
             if failed_items:
                 terminal_state = "partial_succeeded" if completed_items else "failed"
-            self._fetch_run_progress[service_id] = _fetch_run_status(
+            coverage = self._fetch_run_results.get(service_id, {}).get("collection_coverage", {})
+            if terminal_state == "succeeded" and (coverage.get("pending_items") or coverage.get("incomplete_lanes")):
+                terminal_state = "partial_succeeded"
+            terminal_progress = _fetch_run_status(
                 service_id,
                 run_state=terminal_state,
                 total_items=total_items,
@@ -2755,6 +2796,9 @@ class PersonalContext:
                 omitted_item_errors=diagnostic_count - len(item_errors),
                 last_error=auxiliary_error if terminal_state != "failed" else None,
             )
+            if coverage:
+                terminal_progress["collection_coverage"] = coverage
+            self._fetch_run_progress[service_id] = terminal_progress
         except asyncio.CancelledError:
             if (service_id, run_id) in self._invalidated_fetch_runs:
                 await abort_run(discard_new_source_metadata=True)

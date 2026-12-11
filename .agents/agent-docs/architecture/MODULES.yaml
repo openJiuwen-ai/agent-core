@@ -1,0 +1,153 @@
+# 只定义逻辑模块、职责与父子关系；代码范围与文档关联由源文档 modules/files 维护，总索引自动展示。
+# 历史路径不据目录推断为逻辑模块，未核实的旧声明在总索引中保留并标为待映射。
+
+version: 1
+repository: agent-core
+imports:
+  jiuwenswarm: ../../../../jiuwenswarm/.agents/agent-docs/architecture/MODULES.yaml
+modules:
+  agent-foundation:
+    name: agent-foundation
+    description: Agent 构建与运行可复用的基础能力聚合：模型接入、执行控制、上下文、会话与运行消息；其中通用服务也由 Workflow、Harness 和检索等能力复用。
+    parent: null
+  agent-evolving:
+    name: agent-evolving
+    description: Agent 经验学习与演进能力。
+    parent: null
+  ttse:
+    name: ttse
+    description: 经验片段的检索、写入和容量策略。
+    parent: agent-evolving
+  external-harness:
+    name: external-harness
+    description: Claude Code、Codex 与 DSH 的外部 Provider 运行适配、能力声明和各自支持的恢复机制。
+    parent: null
+  agent-teams:
+    name: agent-teams
+    description: 团队成员、协作协议与多智能体运行控制。
+    parent: null
+  swarmflow:
+    name: swarmflow
+    description: 多智能体工作流脚本、算子、状态恢复与编排执行。
+    parent: agent-teams
+  context-engine:
+    name: context-engine
+    description: 模型上下文构造、压缩及其生命周期。
+    parent: agent-foundation
+  controller:
+    name: controller
+    description: ControllerAgent 的事件处理、任务调度和生命周期控制。
+    parent: agent-foundation
+  llm:
+    name: llm
+    description: 模型调用、模型组路由和调用观测契约。
+    parent: agent-foundation
+  message-queue:
+    name: message-queue
+    description: 运行时消息投递、队列终止及兼容语义。
+    parent: agent-foundation
+  session:
+    name: session
+    description: SDK 会话状态、身份和检查点持久化。
+    parent: agent-foundation
+  a2a:
+    name: a2a
+    description: Agent 间调用与身份传播的协议适配。
+    parent: null
+  observability:
+    name: observability
+    description: 运行轨迹与观测能力的逻辑聚合，包括现有 GenAI 观测栈和分别维护的 legacy-tracing 子域，以及观测数据的读取与导出。
+    parent: null
+  harness:
+    name: harness
+    description: 编码 Agent 的执行循环、基础能力装配及公共 Harness 协议和 Provider 基础设施。
+    parent: null
+  persistent-agent:
+    name: persistent-agent
+    description: 持久 Agent 的执行、上下文、确认和续做。
+    parent: harness
+  subagents:
+    name: subagents
+    description: 子代理的调度、工具入口、上下文和生命周期。
+    parent: harness
+  browser-automation:
+    name: browser-automation
+    description: 浏览器任务的执行、决策准入、移交和恢复。
+    parent: harness
+  single-agent:
+    name: single-agent
+    description: SDK 单 Agent 的构建、运行与能力管理。
+    parent: null
+  tooling:
+    name: tooling
+    description: 公共工具定义、调用与执行契约，供 Agent、Workflow 等能力复用。
+    parent: agent-foundation
+  mcp:
+    name: mcp
+    description: MCP 工具服务的连接、协议适配与传输安全。
+    parent: tooling
+  events:
+    name: events
+    description: 公共事件定义、发布与分发，供 Agent、Harness 和 Team 等能力复用。
+    parent: agent-foundation
+  runner-callback:
+    description: 通用异步回调注册、过滤、执行链与调用装饰能力。
+    name: runner-callback
+    parent: agent-foundation
+  system-operations:
+    description: 统一文件、命令与代码操作接口、操作资源与工具桥接、本地后端实现及本地/沙箱模式的执行分派；具体沙箱接入、隔离与 Provider 生命周期由 sandbox 承接。
+    name: system-operations
+    parent: agent-foundation
+  sandbox:
+    description: 具体沙箱执行环境的网关、启动器、隔离配置、注册与 Provider 接入适配；通过 system-operations 的统一操作契约承接执行，与其保持平级。
+    name: sandbox
+    parent: agent-foundation
+  workflow:
+    parent: null
+    description: SDK 工作流的构建、编排与执行，以及子工作流和流式输出契约。
+    name: workflow
+  retrieval:
+    parent: null
+    name: retrieval
+    description: 知识库构建与检索，包括文档处理、Embedding、向量存储、召回与重排等能力。
+  logging:
+    parent: agent-foundation
+    description: 公共日志接口、配置与输出管理，以及日志文件写入和滚动策略。
+    name: logging
+  common-security:
+    name: common-security
+    parent: agent-foundation
+    description: 通用 URL/代理、SSL、路径校验及加密等安全辅助能力。
+  extension-management:
+    name: extension-management
+    description: 公共扩展包的加载、注册、安装与启停编排，以及安装报告和运行生命周期管理。
+    parent: agent-foundation
+  resource-management:
+    parent: agent-foundation
+    description: 运行资源的注册、获取、移除与标签管理，覆盖模型、Agent、Team、Workflow、工具、Prompt 和系统操作等资源。
+    name: resource-management
+  legacy-tracing:
+    description: 基于 core.session.tracer 扩展接口的旧版 Workflow/Agent OpenTelemetry 集成，维护其独立 span 格式与生命周期。
+    parent: observability
+    name: legacy-tracing
+  symphony:
+    parent: null
+    description: 面向 Agent 应用的能力检索、能力编排与经验沉淀，包括能力指纹、分类树及动态图生命周期。
+    name: symphony
+  memory:
+    name: memory
+    description: SDK 长期记忆的配置、作用域、写入处理、检索与持久化管理；对应 LongTermMemory 等公共入口，Harness 和 Team 的记忆接入适配仍由各自模块维护。
+    parent: null
+  multi-agent:
+    name: multi-agent
+    description: SDK 多 Agent 的 BaseTeam、TeamCard、TeamConfig 及团队运行与事件驱动装配契约；与 agent-teams 的 Leader/Teammate 协作、任务消息和 SwarmFlow
+      编排独立维护。
+    parent: null
+  runner:
+    name: runner
+    description: SDK 公共执行门面、运行环境启动停止以及 Agent、Workflow 和 Team 的统一调用与流式执行接入；复用会话、回调、消息队列和资源管理，执行体内部状态与协议由相应模块维护。
+    parent: agent-foundation
+  rsi:
+    name: rsi
+    description: Harness 与程序、论文等产物的递归优化，包括任务与评估数据、诊断分析、候选优化、实验编排和产物发布；auto_harness 兼容入口归入此域，与 agent-evolving 的训练、经验和强化学习链路区分。
+    parent: null

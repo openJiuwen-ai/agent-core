@@ -136,6 +136,61 @@ class CompressionExecutor:
         self._model = model
         self._last_response = None
 
+    async def invoke_stream(
+        self,
+        request: CompressionRequest,
+        **model_invoke_kwargs: Any,
+    ) -> CompressionResult:
+        """Invoke the compression model over the streaming API.
+
+        The chunk stream is aggregated into a single message so that every
+        downstream consumer (usage accounting, snapshot extraction) keeps
+        working unchanged. Streaming keeps the connection alive while the
+        model is still generating, which matters for gateways that drop
+        idle non-streaming requests.
+        """
+        messages = self.build_messages(request)
+        kwargs: dict[str, Any] = {
+            "messages": messages,
+            "tools": request.tools,
+            **model_invoke_kwargs,
+        }
+        if request.output_parser is not None:
+            kwargs["output_parser"] = request.output_parser
+        try:
+            parts: list[str] = []
+            usage = None
+            finish_reason = None
+            async for chunk in self._model.stream(**kwargs):
+                content = getattr(chunk, "content", None)
+                if isinstance(content, str):
+                    if content:
+                        parts.append(content)
+                elif isinstance(content, list):
+                    for item in content:
+                        if isinstance(item, str):
+                            if item:
+                                parts.append(item)
+                        elif isinstance(item, dict):
+                            text = item.get("text")
+                            if isinstance(text, str) and text:
+                                parts.append(text)
+                chunk_usage = getattr(chunk, "usage_metadata", None)
+                if chunk_usage:
+                    usage = chunk_usage
+                reason = getattr(chunk, "finish_reason", None)
+                if reason and reason != "null":
+                    finish_reason = reason
+            response = AssistantMessage(
+                content="".join(parts),
+                usage_metadata=usage,
+                finish_reason=finish_reason or "stop",
+            )
+        except Exception as exc:
+            raise classify_compression_error(exc) from exc
+        self._last_response = response
+        return CompressionResult(response=response, usage=usage)
+
     async def invoke(
         self,
         request: CompressionRequest,
