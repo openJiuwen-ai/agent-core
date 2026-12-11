@@ -15,6 +15,7 @@ from openjiuwen.harness.tools.todo_store import TodoItems, snapshot_from_result
 
 from openjiuwen.harness.prompts.sections import SectionName
 from openjiuwen.core.runner import Runner
+from openjiuwen.core.session import InteractiveInput
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     ToolCallInputs,
@@ -408,6 +409,11 @@ class TaskPlanningRail(DeepAgentRail):
         因此 resume（InteractiveInput）、follow-up、计划续跑场景下的
         in-flight 任务不受影响；上一轮中止残留的任务由新请求真正调用
         todo_create 时整表覆盖自然清理（见 TodoCreateTool 的 guard）。
+
+        HITL 交互续跑（InteractiveInput 且 raw_inputs is None，即绑定挂起交互的应答）
+        在前端属于同一轮逻辑对话气泡，不能重置 _created_in_invoke，否则续跑后再次
+        todo_create 会整表替换任务 ID，导致左右任务列表不一致；raw_inputs 非空表示
+        未绑定任何挂起 ID 的首次新输入，仍视为新一轮交互并照常重置。
         """
         from openjiuwen.harness.tools.todo_store import reset_todo_binding
         reset_todo_binding()
@@ -415,10 +421,19 @@ class TaskPlanningRail(DeepAgentRail):
             return
         # Align todo.json with the last persisted step before anything reads it.
         await self._rollback_todo_for_step_resume(ctx)
+        query = getattr(getattr(ctx, "inputs", None), "query", None)
+        if isinstance(query, InteractiveInput) and query.raw_inputs is None:
+            return
+        session_id = ctx.session.get_session_id()
+        # Clean up any leftover per-session state from an abandoned prior interrupt.
+        self._todos_cache.pop(session_id, None)
+        self._tool_call_counts.pop(session_id, None)
+        self._pending_progress_reminder.pop(session_id, None)
+        self._pending_advance_reminder.pop(session_id, None)
         tool = self._find_todo_create_tool()
         if tool is None:
             return
-        tool.reset_invoke_marker(ctx.session.get_session_id())
+        tool.reset_invoke_marker(session_id)
 
     async def after_invoke(self, ctx: AgentCallbackContext) -> None:
         """Log token usage summary and clean up caches after agent invoke."""
@@ -429,6 +444,10 @@ class TaskPlanningRail(DeepAgentRail):
 
         if ctx.session is None:
             return
+        result = getattr(getattr(ctx, "inputs", None), "result", None)
+        if isinstance(result, dict) and result.get("result_type") == "interrupt":
+            return
+
         session_id = ctx.session.get_session_id()
 
         # Clean up todos cache
@@ -446,6 +465,9 @@ class TaskPlanningRail(DeepAgentRail):
         tool = self._find_todo_tool()
         if tool:
             tool.cleanup_session(session_id)
+        create_tool = self._find_todo_create_tool()
+        if create_tool is not None and create_tool is not tool:
+            create_tool.reset_invoke_marker(session_id)
 
     async def after_task_iteration(self, ctx: AgentCallbackContext) -> None:
         """Sync todo list from task_plan after each iteration."""
