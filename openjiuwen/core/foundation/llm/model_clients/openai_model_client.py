@@ -61,6 +61,7 @@ from openjiuwen.core.foundation.llm.utils.endpoint_profiles import (
     apply_message_transforms,
     model_requires_reasoning_content,
 )
+from openjiuwen.core.foundation.llm.utils.openai_urls import is_openai_api_host, normalize_openai_base_url
 from openjiuwen.core.foundation.llm.utils.provider_error import (
     format_provider_exception,
     summarize_provider_error_text,
@@ -309,23 +310,8 @@ def _should_omit_authorization(model_client_config: ModelClientConfig) -> bool:
     return False
 
 
-def _normalize_openai_base_url(api_base: str) -> str:
-    """Return an OpenAI SDK base_url without inventing a ``/v1`` suffix.
-
-    Caller-provided ``api_base`` is passed through after trimming whitespace
-    and a trailing slash. If the value is a full chat-completions URL, strip
-    that path so the SDK (or affinity HTTP client) can append endpoint paths.
-    """
-    base = str(api_base or "").strip().rstrip("/")
-    if not base:
-        return base
-    if base.endswith("/chat/completions"):
-        base = base[: -len("/chat/completions")].rstrip("/")
-    return base
-
-
 def _chat_completions_url(api_base: str) -> str:
-    return f"{_normalize_openai_base_url(api_base)}/chat/completions"
+    return f"{normalize_openai_base_url(api_base)}/chat/completions"
 
 
 def _resolved_api_key_for_config(model_client_config: ModelClientConfig) -> str:
@@ -503,7 +489,7 @@ class OpenAIModelClient(BaseModelClient):
         # a literal "EMPTY" key, without adding auth_mode/omit as extra fields.
         return (
             None if _should_omit_authorization(cfg) else cfg.api_key,
-            _normalize_openai_base_url(cfg.api_base),
+            normalize_openai_base_url(cfg.api_base),
             cfg.verify_ssl,
             cfg.ssl_cert,
         )
@@ -1254,7 +1240,7 @@ class OpenAIModelClient(BaseModelClient):
 
         return create_encoding_aware_openai_client(
             api_key=self._resolved_api_key(),
-            base_url=_normalize_openai_base_url(self.model_client_config.api_base),
+            base_url=normalize_openai_base_url(self.model_client_config.api_base),
             http_client=http_client,
             timeout=final_timeout,
             max_retries=0,
@@ -1414,6 +1400,16 @@ class OpenAIModelClient(BaseModelClient):
             request_fallback=self._responses_request_fallback,
         )
 
+    def _responses_access_token(self) -> Optional[str]:
+        """Bearer token for Responses requests; None sends no ``Authorization`` header, as Chat mode does."""
+        if _should_omit_authorization(self.model_client_config):
+            return None
+        return self.model_client_config.api_key
+
+    def _sends_responses_session_headers(self) -> bool:
+        """Whether ``session_id`` / ``x-client-request-id`` headers go out: only to OpenAI's own API hosts."""
+        return is_openai_api_host(self.model_client_config.api_base)
+
     async def _parse_responses_content(self, content: str, output_parser: BaseOutputParser) -> Any:
         try:
             return await output_parser.parse(content)
@@ -1484,9 +1480,9 @@ class OpenAIModelClient(BaseModelClient):
         try:
             response = await self._make_responses_transport(timeout=timeout).create_response(
                 body=body,
-                access_token=self._resolved_api_key(),
+                access_token=self._responses_access_token(),
                 model_name=str(body.get("model") or ""),
-                session_id=session_id,
+                session_id=session_id if self._sends_responses_session_headers() else None,
                 extra_headers=request_headers,
             )
         except Exception as exc:
@@ -1579,9 +1575,9 @@ class OpenAIModelClient(BaseModelClient):
         try:
             async for chunk in self._make_responses_transport(timeout=timeout).stream_response(
                 body=body,
-                access_token=self._resolved_api_key(),
+                access_token=self._responses_access_token(),
                 model_name=str(body.get("model") or ""),
-                session_id=session_id,
+                session_id=session_id if self._sends_responses_session_headers() else None,
                 extra_headers=request_headers,
             ):
                 await trigger(
