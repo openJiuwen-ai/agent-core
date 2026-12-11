@@ -60,7 +60,7 @@ class TestAutoLinkParser:
         parser = AutoLinkParser(routes=routes)
         result = await parser.parse("https://wechat.com/article", doc_id="id1")
         assert result == [doc]
-        mock_parser.parse.assert_awaited_once_with("https://wechat.com/article", doc_id="id1")
+        mock_parser.parse.assert_awaited_once_with("https://wechat.com/article", doc_id="id1", llm_client=None)
 
     @pytest.mark.asyncio
     async def test_parse_second_route_when_first_no_match(self):
@@ -75,7 +75,7 @@ class TestAutoLinkParser:
         parser = AutoLinkParser(routes=routes)
         result = await parser.parse("https://example.com/page", doc_id="id2")
         assert result == [doc]
-        web_parser.parse.assert_awaited_once_with("https://example.com/page", doc_id="id2")
+        web_parser.parse.assert_awaited_once_with("https://example.com/page", doc_id="id2", llm_client=None)
 
     @pytest.mark.asyncio
     async def test_parse_no_match_returns_empty(self):
@@ -101,3 +101,15 @@ class TestAutoLinkParser:
         assert len("http://a.b") == 10 and len("http://a.bc") == 11
         assert parser.supports("http://a.b") is False
         assert parser.supports("http://a.bc") is True
+
+    @pytest.mark.asyncio
+    async def test_parse_forwards_llm_client_to_child_parser(self):
+        """parse() forwards llm_client to the matching child parser (#2630)"""
+        doc = Document(id_="d4", text="parsed", metadata={})
+        child = AsyncMock()
+        child.parse = AsyncMock(return_value=[doc])
+        parser = AutoLinkParser(routes=[(lambda _: True, child)])
+        client = object()
+        result = await parser.parse("https://example.com", doc_id="id4", llm_client=client)
+        assert result == [doc]
+        child.parse.assert_awaited_once_with("https://example.com", doc_id="id4", llm_client=client)
