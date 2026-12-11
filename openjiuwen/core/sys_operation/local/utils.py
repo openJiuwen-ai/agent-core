@@ -263,6 +263,7 @@ class AsyncProcessHandler:
 
         try:
             if execution is not None and execution.started is not None:
+                execution.started_at = asyncio.get_running_loop().time()
                 execution.started.set()
                 if execution.ownership_decided is not None:
                     await execution.ownership_decided.wait()

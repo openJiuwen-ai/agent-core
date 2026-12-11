@@ -95,6 +95,43 @@ async def call(runtime, tool, args, call_id="original", hard=2):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hard_timeout", [0.06, 2.0])
+async def test_shell_launch_counts_against_hard_timeout_but_not_foreground_window(hard_timeout):
+    tool = Probe(window_ms=100)
+    tool.requires_shell_start = True
+    runtime = runtime_for(tool)
+    launches = 0
+
+    async def delayed_launch(inputs):
+        nonlocal launches
+        await asyncio.sleep(0.22)
+        launches += 1
+        capture = current_execution.get()
+        capture.started_at = asyncio.get_running_loop().time()
+        capture.started.set()
+        if capture.ownership_decided is not None:
+            await capture.ownership_decided.wait()
+        await asyncio.sleep(0)
+        return ToolOutput(success=True, data={"content": "short command"})
+
+    try:
+        result = await runtime.execute(
+            tool, {}, tool_call_id="launch", invoke=delayed_launch,
+            hard_timeout=hard_timeout, explicit_timeout=None,
+        )
+        assert not isinstance(result, BackgroundReceipt)
+        assert not runtime.list_running_tasks()
+        if hard_timeout < 0.22:
+            assert not result.success and "hard timeout" in result.error
+            assert launches == 0
+        else:
+            assert result.success and result.data["content"] == "short command"
+            assert launches == 1
+    finally:
+        await runtime.terminate_session()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("args", [{"run_in_background": True}, {"run_in_background": False}, {}])
 async def test_single_execution_and_dual_readiness(tmp_path, args):
     tool = Probe(window_ms=10)

@@ -36,6 +36,7 @@ class ToolExecutionContext:
     spill_errors: set[str] = field(default_factory=set)
     release_foreground_process: Callable[[], bool] | None = None
     started: asyncio.Event | None = None
+    started_at: float | None = None
     ownership_decided: asyncio.Event | None = None
 
     def detach(self) -> None:

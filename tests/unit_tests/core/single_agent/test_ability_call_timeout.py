@@ -11,11 +11,14 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import Any, Dict
+from unittest.mock import AsyncMock
 
 import pytest
 
 from openjiuwen.core.foundation.llm import ToolCall
 from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
+from openjiuwen.core.foundation.tool.background_notice import NoticeQueue
+from openjiuwen.core.foundation.tool.tool_runtime import ToolRuntime
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent import ability_manager as am_mod
 from openjiuwen.core.single_agent.ability_manager import AbilityManager
@@ -286,12 +289,22 @@ def test_default_timeout_used_when_no_resilience_property(monkeypatch) -> None:
     _run_async(_run())
 
 
-def test_fast_tool_unaffected_by_short_timeout() -> None:
+@pytest.mark.parametrize("attached", [False, True])
+def test_fast_tool_unaffected_by_short_timeout(monkeypatch, attached) -> None:
     async def _run():
         await Runner.start()
         am = AbilityManager(owner_id="to-4")
         # Short 0.2s budget but the tool returns in 0.01s → must succeed.
         tool = _make_fast_tool("quick", timeout_s=0.2, delay=0.01)
+        runtime = ToolRuntime(
+            "-", registry=am.tool_registry, steering=NoticeQueue(), follow_up=NoticeQueue(),
+            workspace=None, on_ready=lambda: None,
+        )
+        dispatch = AsyncMock(wraps=runtime.dispatch)
+        monkeypatch.setattr(runtime, "dispatch", dispatch)
+        if attached:
+            runtime.turn_id = "turn"
+            am.attach_tool_runtime(runtime)
         try:
             am.add_ability(tool.card, tool)
             tc = _tool_call("quick")
@@ -300,7 +313,9 @@ def test_fast_tool_unaffected_by_short_timeout() -> None:
                 timeout=2.0,
             )
             assert result == "quick:ok"
+            assert dispatch.await_count == int(attached)
         finally:
+            await runtime.terminate_session()
             am.remove_ability("quick")
             await Runner.stop()
 

@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
 
+from anyio import fail_after
+
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.tool.background_notice import (
     BACKGROUND_ORIGIN,
@@ -361,6 +363,35 @@ class ToolRuntime:
             self.reporting_sources = sid, turn, tuple(items.values())
         _model_sources.set(self.reporting_sources)
 
+    async def dispatch(
+        self,
+        tool: Tool,
+        inputs: Any,
+        *,
+        tool_name: str,
+        tool_call_id: str,
+        invoke: Callable[[Any], Awaitable],
+        inline_timeout: float,
+        hard_timeout: float,
+        explicit_timeout: Callable[[], float | None],
+    ):
+        """Route calls on an attached runtime while preserving ordinary tool deadlines."""
+        policy = self.registry.get_policy(tool_name)
+        requested = isinstance(inputs, dict) and (inputs.get("run_in_background") or inputs.get("background"))
+        if not isinstance(inputs, dict) or policy is None or (policy.auto_background_after_ms is None and not requested):
+            with fail_after(inline_timeout):
+                return await invoke(inputs)
+
+        declared_timeout = explicit_timeout()
+        resolve_timeout = getattr(tool, "get_call_timeout", None)
+        tool_timeout = resolve_timeout(inputs) if callable(resolve_timeout) else declared_timeout
+        if tool_timeout is not None and tool_timeout > 0:
+            hard_timeout = min(hard_timeout, tool_timeout)
+        return await self.execute(
+            tool, inputs, tool_call_id=tool_call_id, invoke=invoke,
+            hard_timeout=hard_timeout, explicit_timeout=declared_timeout,
+        )
+
     async def execute(
         self,
         tool: Tool,
@@ -426,16 +457,11 @@ class ToolRuntime:
             self._reserved_slots += 1
         try:
             start.set()
-            if not immediate:
-                try:
-                    return await handle.wait(window)
-                except TimeoutError:
-                    if handle.is_done():
-                        return task.result()
-            if capture.started is not None and not capture.started.is_set():
-                # A denied/invalid shell call or a launch failure must return
-                # its ordinary error, not a receipt promising a running job.
-                capture.ownership_decided = asyncio.Event()
+            if capture.started is not None:
+                # Keep launch covered by the hard deadline. Only the foreground
+                # handoff window starts when the Shell confirms its process.
+                if immediate:
+                    capture.ownership_decided = asyncio.Event()
                 started = asyncio.create_task(capture.started.wait())
                 try:
                     await asyncio.wait({started, task}, return_when=asyncio.FIRST_COMPLETED)
@@ -443,6 +469,14 @@ class ToolRuntime:
                         return task.result()
                 finally:
                     started.cancel()
+            if not immediate:
+                if capture.started_at is not None:
+                    window = max(0.0, capture.started_at + window - asyncio.get_running_loop().time())
+                try:
+                    return await handle.wait(window)
+                except TimeoutError:
+                    if handle.is_done():
+                        return task.result()
             error = self._capacity_error(owns_reservation=immediate)
             origin_active = self.turn_id == record.origin_request_id and self._aborting_turn != record.origin_request_id
             if error or not self.accepting_handoffs or not origin_active:

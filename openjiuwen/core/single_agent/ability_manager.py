@@ -2190,68 +2190,9 @@ class AbilityManager:
                     tool_call,
                     f"Tool instance not found in resource_mgr: {tool_id}",
                 )
-            # Derive the outer deadline from the arguments when the tool
-            # declares its own timeout (bash timeout=600 must survive past the
-            # 300s default); a card-level ``resilience.timeout_s`` still wins.
-            call_timeout = self._resolve_call_timeout_for_args(tool_card, tool_args)
-            # Global hard limit: even exempt tools (None) get a ceiling so they
-            # cannot hang the round indefinitely.
-            budget_is_hard_limit = call_timeout is None
-            if call_timeout is None:
-                call_timeout = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
-            try:
-                invoke_kwargs = self._build_tool_invoke_kwargs(
-                    tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit
-                )
-
-                async def invoke(arguments):
-                    nonlocal dispatched
-                    dispatched = True
-                    return await invoke_with_context(tool, arguments, session=session, tool_call_id=tool_call.id,
-                                                     tool_name=tool_name, **invoke_kwargs)
-
-                runtime = self.runtime_for_session(session)
-                policy = self.tool_registry.get_policy(tool_name) if runtime is not None else None
-                requested = tool_args.get("run_in_background") or tool_args.get("background")
-                if policy is not None and (policy.auto_background_after_ms is not None or requested):
-                    explicit_timeout = self._timeout_seconds_from_args(tool_args, include_nonpositive=True)
-                    resolve_timeout = getattr(tool, "get_call_timeout", None)
-                    tool_timeout = resolve_timeout(tool_args) if callable(resolve_timeout) else explicit_timeout
-                    hard_timeout = min(call_timeout, MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT)
-                    if tool_timeout is not None and tool_timeout > 0:
-                        hard_timeout = min(hard_timeout, tool_timeout)
-                    dispatched = False
-                    result = await runtime.execute(tool, tool_args, tool_call_id=tool_call.id, invoke=invoke,
-                                                   hard_timeout=hard_timeout, explicit_timeout=explicit_timeout)
-                else:
-                    with anyio.fail_after(self._resolve_outer_timeout(
-                            tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)):
-                        result = await invoke(tool_args)
-            except TimeoutError as e:
-                error_msg = self._describe_timeout_layer(tool_name, call_timeout, tool_args)
-                logger.warning(error_msg)
-                raise self._build_execution_error(
-                    tool_call,
-                    error_msg,
-                ) from e
-            except asyncio.CancelledError:
-                # Do not swallow cancellation; let outer scopes (e.g. DeepAgent
-                # round cancellation) propagate correctly through anyio CancelScope.
-                logger.warning("[AbilityManager] Task cancellation caught, re-raising CancelledError")
-                raise
-            except Exception as e:
-                client_timeout = self._wrapped_timeout_cause(tool, e)
-                if client_timeout is None:
-                    error_msg = f"Tool execution error: {e}"
-                else:
-                    error_msg = self._timeout_error_message(
-                        tool_name, invoke_kwargs.get("timeout", call_timeout), client_timeout
-                    )
-                logger.error(error_msg)
-                raise self._build_execution_error(
-                    tool_call,
-                    error_msg,
-                ) from e
+            result, dispatched = await self._invoke_tool_instance(
+                tool, tool_card, tool_name, tool_call, tool_args, session,
+            )
         elif tool_name in self._workflows:
             workflow_card = self._workflows[tool_name]
             workflow_id = workflow_card.id or workflow_card.name
@@ -2328,50 +2269,9 @@ class AbilityManager:
                     tool_call,
                     f"Ability not found in resource_mgr: {tool_name}.{_UNKNOWN_TOOL_NAME_HINT}",
                 )
-            # Resolve timeout from the tool's own card so non-idempotent
-            # tools are exempt on this path too (Layer 0 reads
-            # ``ToolCard.idempotent``); the name kwarg is no longer used.
-            # Arguments-declared timeouts raise the outer deadline here as well.
-            call_timeout = self._resolve_call_timeout_for_args(tool.card, tool_args)
-            # Global hard limit: even exempt tools (None) get a ceiling.
-            budget_is_hard_limit = call_timeout is None
-            if call_timeout is None:
-                call_timeout = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
-            try:
-                invoke_kwargs = self._build_tool_invoke_kwargs(
-                    tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit
-                )
-                with anyio.fail_after(
-                    self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
-                ):
-                    result = await invoke_with_context(
-                        tool, tool_args, session=session,
-                        tool_call_id=tool_call.id, tool_name=tool_name, **invoke_kwargs,
-                    )
-            except TimeoutError as e:
-                error_msg = self._describe_timeout_layer(tool_name, call_timeout, tool_args)
-                logger.warning(error_msg)
-                raise self._build_execution_error(
-                    tool_call,
-                    error_msg,
-                ) from e
-            except asyncio.CancelledError:
-                # Do not swallow cancellation; let outer scopes propagate correctly.
-                logger.warning("[AbilityManager] Task cancellation caught, re-raising CancelledError")
-                raise
-            except Exception as e:
-                client_timeout = self._wrapped_timeout_cause(tool, e)
-                if client_timeout is None:
-                    error_msg = f"Tool execution error: {e}"
-                else:
-                    error_msg = self._timeout_error_message(
-                        tool_name, invoke_kwargs.get("timeout", call_timeout), client_timeout
-                    )
-                logger.error(error_msg)
-                raise self._build_execution_error(
-                    tool_call,
-                    error_msg,
-                ) from e
+            result, dispatched = await self._invoke_tool_instance(
+                tool, tool.card, tool_name, tool_call, tool_args, session,
+            )
 
         # Build ToolMessage for successful execution.
         content = self._build_tool_message_content(result)
@@ -2386,6 +2286,59 @@ class AbilityManager:
                                          background_pending=True, output_file=result.data["output_file"])
 
         return result, tool_message
+
+    async def _invoke_tool_instance(
+        self, tool: Tool, tool_card: ToolCard, tool_name: str, tool_call: ToolCall, tool_args: Any, session: Session,
+    ) -> tuple[Any, bool]:
+        call_timeout = self._resolve_call_timeout_for_args(tool_card, tool_args)
+        budget_is_hard_limit = call_timeout is None
+        if call_timeout is None:
+            call_timeout = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
+        invoke_kwargs = self._build_tool_invoke_kwargs(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
+        inline_timeout = self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
+        dispatched = False
+
+        async def invoke(arguments):
+            nonlocal dispatched
+            dispatched = True
+            return await invoke_with_context(
+                tool, arguments, session=session, tool_call_id=tool_call.id, tool_name=tool_name, **invoke_kwargs,
+            )
+
+        try:
+            runtime = self.runtime_for_session(session)
+            if runtime is None:
+                with anyio.fail_after(inline_timeout):
+                    result = await invoke(tool_args)
+            else:
+                result = await runtime.dispatch(
+                    tool,
+                    tool_args,
+                    tool_name=tool_name,
+                    tool_call_id=tool_call.id,
+                    invoke=invoke,
+                    inline_timeout=inline_timeout,
+                    hard_timeout=min(call_timeout, MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT),
+                    explicit_timeout=lambda: self._timeout_seconds_from_args(tool_args, include_nonpositive=True),
+                )
+        except TimeoutError as e:
+            error_msg = self._describe_timeout_layer(tool_name, call_timeout, tool_args)
+            logger.warning(error_msg)
+            raise self._build_execution_error(tool_call, error_msg) from e
+        except asyncio.CancelledError:
+            logger.warning("[AbilityManager] Task cancellation caught, re-raising CancelledError")
+            raise
+        except Exception as e:
+            client_timeout = self._wrapped_timeout_cause(tool, e)
+            if client_timeout is None:
+                error_msg = f"Tool execution error: {e}"
+            else:
+                error_msg = self._timeout_error_message(
+                    tool_name, invoke_kwargs.get("timeout", call_timeout), client_timeout
+                )
+            logger.error(error_msg)
+            raise self._build_execution_error(tool_call, error_msg) from e
+        return result, dispatched
 
     def _is_tool_in_mcp_server(self, id_in_tool_card):
         mcp_server_id = [mcp_server.server_id for _, mcp_server in self._mcp_servers.items()]
