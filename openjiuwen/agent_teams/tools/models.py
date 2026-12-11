@@ -162,7 +162,7 @@ class TeamMeetingBase(SQLModel):
     team_name: str = Field(primary_key=True, foreign_key="team_info.team_name", ondelete="CASCADE")
     meeting_id: str = Field(primary_key=True)
     leader_member_name: str
-    addressed_members: str = Field(default="[]")
+    addressed_members: str = Field(default="[]", sa_type=_TEAM_LONG_TEXT)
     next_sequence: int = Field(default=0, sa_type=BigInteger)
     revision: int = Field(default=0, sa_type=BigInteger)
     status: str = Field(default=MeetingStatus.ACTIVE)
@@ -186,10 +186,13 @@ class TeamSpeechRequestBase(SQLModel):
     request_id: str = Field(primary_key=True)
     member_name: str
     source_message_id: str | None = Field(default=None, nullable=True)
-    content: str | None = Field(default=None, sa_type=Text)
-    speech_text: str = Field(nullable=False, sa_type=Text)
-    mentions: str = Field(default="[]", sa_type=Text)
-    routing: str = Field(default='{"kind":"group_chat","recipients":[],"protocol":"plain"}', sa_type=Text)
+    content: str | None = Field(default=None, sa_type=_TEAM_LONG_TEXT)
+    speech_text: str = Field(nullable=False, sa_type=_TEAM_LONG_TEXT)
+    mentions: str = Field(default="[]", sa_type=_TEAM_LONG_TEXT)
+    routing: str = Field(
+        default='{"kind":"group_chat","recipients":[],"protocol":"plain"}',
+        sa_type=_TEAM_LONG_TEXT,
+    )
     sequence: int = Field(sa_type=BigInteger)
     status: str = Field(default=SpeechRequestStatus.QUEUED)
     lease_token: str | None = Field(default=None)

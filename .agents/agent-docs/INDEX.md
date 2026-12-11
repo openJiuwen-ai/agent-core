@@ -326,6 +326,7 @@ legacy_module_anchors:
 | [B_20261204_0954_verification-off-leader-still-told-about-reviewers](bugfix/agent_teams/B_20261204_0954_verification-off-leader-still-told-about-reviewers.md) | B | 任务验证关闭后，Leader 与成员的准则和工具描述仍大段讲验证者 | alan_cheng | 无独立 D：沿用既有 capability 槽门控（编辑规则 2：能力关掉时文案跟着消失、gate 与工具同源），新增一个 gate 信号，无需独立设计。 |
 | [B_20261204_1057_external-leader-runs-incompatible-pool-model](bugfix/agent_teams/B_20261204_1057_external-leader-runs-incompatible-pool-model.md) | B | 三方 harness Leader 拿到协议不兼容的池模型，CLI 报模型不存在 | alan_cheng | 无独立 D：把成员侧既有的 CLI 协议过滤补到 Leader 的模型解析上，模型分配契约不变，无需独立设计。 |
 | [B_20261207_1449_reliability-deferred-build-defects](bugfix/agent_teams/B_20261207_1449_reliability-deferred-build-defects.md) | B | 可靠性延迟构建的发布目标 / 绑定时序 / 配置透传 / 输出校验 / 快照隔离 / 失败中止缺陷 | zhanglongmin | [D-20261125-1052-team-reliability-harness-events](designs/archive/D-20261125-1052-team-reliability-harness-events/design.md) |
+| [B_20261211_1651_meeting-mysql-longtext](bugfix/agent_teams/B_20261211_1651_meeting-mysql-longtext.md) | B | Widen meeting text columns on MySQL and MariaDB | Chu Phan Hien | 无独立 D：Targeted storage fix covered by the existing agent teams schema spec. |
 | [S_01_public-api-and-spec-flow](specs/agent_teams/S_01_public-api-and-spec-flow.md) | S | S_01 公开 API 表面与 Spec 流 | alan_cheng | — |
 | [S_02_team-agent-architecture](specs/agent_teams/S_02_team-agent-architecture.md) | S | TeamAgent 架构规约 | alan_cheng | — |
 | [S_03_coordination-protocol](specs/agent_teams/S_03_coordination-protocol.md) | S | Coordination Protocol | alan_cheng | — |

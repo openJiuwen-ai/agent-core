@@ -139,6 +139,26 @@ async def test_finish_publication_preserves_queued_text_after_lease_revoked(runt
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["group_chat", "multicast"])
+async def test_large_meeting_metadata_round_trips_through_queue(runtime, kind):
+    """Persist a list whose JSON representation exceeds the MySQL TEXT limit."""
+    names = tuple(f"member_{index:04d}_" + "x" * 160 for index in range(400))
+    assert len(json.dumps(names).encode("utf-8")) > 65_535
+    recipients = names if kind == "multicast" else ()
+    mentions = names if kind == "group_chat" else ()
+    route = MeetingRoute(kind, recipients)
+
+    meeting = runtime.meeting
+    queued = await meeting.for_member("speaker").enqueue_message(
+        "Queued body", speech_text="Spoken summary", route=route, mentions=mentions,
+    )
+    restored = await meeting.get_request(queued.request_id)
+
+    assert restored.route == route
+    assert restored.mentions == mentions
+
+
+@pytest.mark.asyncio
 async def test_direct_publication_retry_preserves_metadata(runtime):
     manager = runtime.manager
     manager.messager.publish.reset_mock()
