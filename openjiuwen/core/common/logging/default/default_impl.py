@@ -351,6 +351,18 @@ class DefaultLogger(DefaultStructuredLoggerMixin, LoggerProtocol):
         self._logger = logging.getLogger(log_type)
         self._setup_logger()
 
+    def _resolve_console_stream(self, output) -> Any:
+        """Resolve console output stream (stdout by default, stderr when configured or requested via env)."""
+        configured = self.config.get("console_stream")
+        if isinstance(configured, str) and configured.strip():
+            return sys.stderr if configured.strip().lower() == "stderr" else sys.stdout
+        if "stderr" in output and "console" not in output:
+            return sys.stderr
+        env_stream = os.environ.get("OPENJIUWEN_LOG_STREAM", "stdout")
+        if isinstance(env_stream, str) and env_stream.strip().lower() == "stderr":
+            return sys.stderr
+        return sys.stdout
+
     def _setup_logger(self) -> None:
         """
         Setup logger
@@ -381,8 +393,8 @@ class DefaultLogger(DefaultStructuredLoggerMixin, LoggerProtocol):
             self._logger.removeHandler(handler)
 
         # Add console handler
-        if "console" in output:
-            stream_handler = logging.StreamHandler(stream=sys.stdout)
+        if "console" in output or "stderr" in output:
+            stream_handler = logging.StreamHandler(stream=self._resolve_console_stream(output))
             stream_handler.addFilter(ContextFilter(self.log_type))
             stream_handler.setFormatter(self._get_formatter())
             self._logger.addHandler(stream_handler)

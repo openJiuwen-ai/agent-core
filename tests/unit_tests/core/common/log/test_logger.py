@@ -1057,3 +1057,26 @@ class TestLogDirectoryCreation:
 
         assert exc_info.value.code == StatusCode.COMMON_LOG_PATH_INVALID.code
         assert "common log_path is invalid" in exc_info.value.message.lower()
+
+    @staticmethod
+    def test_console_stream_supports_stderr_for_stdio_ipc(monkeypatch):
+        """Console logging defaults to stdout and supports stderr via config, output, or env var."""
+        monkeypatch.delenv("OPENJIUWEN_LOG_STREAM", raising=False)
+        base_cfg = {"output": ["console"], "level": logging.INFO, "log_file": "common.log"}
+
+        default_logger = DefaultLogger("test_stream_default", base_cfg)
+        stream_handlers = [h for h in default_logger._logger.handlers if isinstance(h, logging.StreamHandler)]
+        assert len(stream_handlers) == 1 and stream_handlers[0].stream is sys.stdout
+
+        stderr_cfg_logger = DefaultLogger("test_stream_cfg_stderr", {**base_cfg, "console_stream": "stderr"})
+        stream_handlers = [h for h in stderr_cfg_logger._logger.handlers if isinstance(h, logging.StreamHandler)]
+        assert len(stream_handlers) == 1 and stream_handlers[0].stream is sys.stderr
+
+        stderr_out_logger = DefaultLogger("test_stream_out_stderr", {**base_cfg, "output": ["stderr"]})
+        stream_handlers = [h for h in stderr_out_logger._logger.handlers if isinstance(h, logging.StreamHandler)]
+        assert len(stream_handlers) == 1 and stream_handlers[0].stream is sys.stderr
+
+        monkeypatch.setenv("OPENJIUWEN_LOG_STREAM", "stderr")
+        env_logger = DefaultLogger("test_stream_env_stderr", base_cfg)
+        stream_handlers = [h for h in env_logger._logger.handlers if isinstance(h, logging.StreamHandler)]
+        assert len(stream_handlers) == 1 and stream_handlers[0].stream is sys.stderr
