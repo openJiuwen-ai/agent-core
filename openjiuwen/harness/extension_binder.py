@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 from openjiuwen.core.foundation.tool import McpServerConfig, Tool, ToolCard
@@ -36,6 +37,9 @@ async def apply_extension_hot(
     - new resource -> bind and record a ref
 
     On failure, unapplies refs already bound in this call, then re-raises.
+    Cancellation counts as failure: the caller's task can be cancelled while a
+    later part (e.g. ``_bind_skill`` awaiting ``reload_skills``) is in flight,
+    and the parts bound before that await must not leak into the agent.
     """
     refs: list[ResourceRef] = []
     try:
@@ -55,7 +59,7 @@ async def apply_extension_hot(
             ensure_ref = await _ensure_subagent_rail_ready(agent)
             if ensure_ref is not None:
                 refs.append(ensure_ref)
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         await unapply_extension_hot(agent, refs)
         raise
     return refs
@@ -141,7 +145,7 @@ async def _bind_mcp(agent: DeepAgent, config: McpServerConfig) -> ResourceRef:
         mcps = list(deep_config.mcps or [])
         mcps.append(config)
         deep_config.mcps = mcps
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         await _unbind(agent, ref)
         raise
     return ref
@@ -267,7 +271,7 @@ async def _bind_skill(agent: DeepAgent, skill: ResolvedSkill) -> ResourceRef:
     target.clear_skills()
     try:
         await target.reload_skills()
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         target.skills_dir = previous_dirs
         target.enabled_skills = previous_enabled
         target.enable_cache = False
