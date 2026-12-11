@@ -12,7 +12,7 @@ author_email: chengshuo5@huawei.com
 
 # S_18 Harness 交互契约（HarnessProtocol / MemberRuntime）
 
-最近一次修订日期：2026-12-18
+最近一次修订日期：2026-12-30
 
 本 spec 定义 agent_teams harness 层的对外交互契约。阶段 1（NativeHarness 接管 task
 loop）的实现细节见 [[F_27_native-harness-task-loop]]；阶段 B（NativeHarness 收编
@@ -234,7 +234,11 @@ finally:
 
 外部 Turn 包含原生内部 round/续跑；protocol follow-up 保留独立 Turn，暂停不终结 Turn，
 恢复不添加用户消息。能力为 STEER、GRACEFUL_ABORT、FORCE_ABORT、PAUSE_RESUME、CHECKPOINT、
-PERSISTENT_SESSION。checkpoint schema=1 保存父上下文/DeepAgent 状态、暂停 query、Turn/message ID
+PERSISTENT_SESSION；可选宿主能力为 USER_INPUT、CHECKPOINT_SINK、MODEL_STREAM_OBSERVATION。宿主声明
+MODEL_STREAM_OBSERVATION 时，`agent.start` 之后才打开 `stream_model_events`（`_prepare` 可能重建内部
+ReAct agent），模型流 item（仅 Responses 模式的模型产生）与 restart 处理同 `DeepAgentHarness`，见 S_19
+与 `harness_providers/AGENTS.md` 不变量 13。
+checkpoint schema=1 保存父上下文/DeepAgent 状态、暂停 query、Turn/message ID
 及 queued receipt；仅在暂停/IDLE 安全边界导出。恢复时校验 scope/card/cwd，start 保持 IDLE，
 resume() 调用原生 cold resume；不能直接 send 覆盖尚未恢复的暂停 Turn。详见 F_98。
 BLOCK 背压遵循公共协议：stop 时消费者需继续排空事件。
