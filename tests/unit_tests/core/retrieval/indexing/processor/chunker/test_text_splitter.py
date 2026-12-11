@@ -117,6 +117,21 @@ class TestCharSplitter:
         assert all(chunk.metadata["source"] == "test" for chunk in chunks)
 
 
+    @staticmethod
+    def test_split_no_duplicate_tail_chunk():
+        """No extra trailing chunk once a chunk already covers the end of the text (#2631)"""
+        splitter = CharSplitter(chunk_size=5, chunk_overlap=2)
+        chunks = splitter.split(Document(id_="doc_1", text="ABCDE"))
+        assert [c.text for c in chunks] == ["ABCDE"]
+
+        chunks = splitter.split(Document(id_="doc_1", text="ABCDEFGH"))
+        assert [c.text for c in chunks] == ["ABCDE", "DEFGH"]
+
+        # A final chunk is still produced when it adds characters not covered before
+        chunks = splitter.split(Document(id_="doc_1", text="ABCDEF"))
+        assert [c.text for c in chunks] == ["ABCDE", "DEF"]
+
+
 class TestIndexSentenceSplitter:
     """Index sentence splitter tests"""
 
