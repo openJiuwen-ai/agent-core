@@ -14,6 +14,7 @@ exploration with zero deliverable progress before a reminder fires.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from openjiuwen.harness.rails.base import DeepAgentRail
@@ -42,6 +43,13 @@ _WARNING_TEXT = {"cn": _WARNING_CN, "en": _WARNING_EN}
 def _is_output_write(tool_name: str, tool_args: Any) -> bool:
     if tool_name not in _WRITE_TOOL_NAMES:
         return False
+    # The model's tool call arrives with ``arguments`` as the raw JSON string, so it has to be decoded first;
+    # otherwise no write is ever recognised and the counter below never resets.
+    if isinstance(tool_args, (str, bytes)):
+        try:
+            tool_args = json.loads(tool_args)
+        except (TypeError, ValueError):
+            return False
     file_path = ""
     if isinstance(tool_args, dict):
         file_path = str(tool_args.get("file_path") or "")

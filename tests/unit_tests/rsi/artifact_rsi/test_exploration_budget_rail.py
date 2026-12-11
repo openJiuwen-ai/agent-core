@@ -7,6 +7,7 @@ attempt's iteration budget before run.py ever gets written) this addresses.
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -41,6 +42,22 @@ def test_is_output_write_false_for_non_write_tool():
 def test_is_output_write_handles_object_args():
     args = SimpleNamespace(file_path="output/run.py")
     assert _is_output_write("edit_file", args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_json", [False, True])
+async def test_output_write_resets_consecutive_count(as_json):
+    # At runtime ``arguments`` is a raw JSON string, so both shapes must reset the count.
+    write = {"file_path": "output/run.py"}
+    steps = [("bash", {})] * 2 + [("write_file", json.dumps(write) if as_json else write)] + [("bash", {})] * 2
+    rail = ExplorationBudgetRail(threshold=3)
+    ctxs = [_push_ctx(name, args) for name, args in steps]
+    for ctx in ctxs:
+        await rail.after_tool_call(ctx)
+    assert not any(ctx.push_steering.called for ctx in ctxs)  # never 3 non-writes in a row
+    last = _push_ctx("bash", {})
+    await rail.after_tool_call(last)
+    last.push_steering.assert_called_once()
 
 
 @pytest.mark.asyncio
