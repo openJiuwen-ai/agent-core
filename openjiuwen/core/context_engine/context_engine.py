@@ -95,6 +95,10 @@ class ContextEngine:
         self._workspace = workspace
         self._sys_operation = sys_operation
         self._context_pool: Dict[str, ModelContext] = dict()
+        # Consecutive "noop" results of recover_from_model_exception per
+        # context. A context that repeatedly fails to shrink must not keep
+        # triggering futile compression+retry cycles.
+        self._recovery_noop_counts: Dict[str, int] = dict()
         from openjiuwen.core.context_engine.compaction import CompactionCoordinator
 
         self._compaction = CompactionCoordinator(self)
@@ -539,6 +543,18 @@ class ContextEngine:
         if not self.is_context_overflow_error(exception):
             return False
 
+        # A context whose recovery keeps returning "noop" cannot be shrunk;
+        # repeated retries only burn model calls. Give up after consecutive
+        # noops instead of looping forever.
+        noop_count = self._recovery_noop_counts.get(context_id, 0)
+        if noop_count >= 2:
+            context_engine_logger.warning(
+                "model context recovery gave up on context_id=%s after %s consecutive noop results",
+                context_id,
+                noop_count,
+            )
+            return False
+
         compression_kwargs = dict(kwargs)
         compression_kwargs.setdefault("compression_trigger", "model_context_overflow")
         result = await self.compress_context(
@@ -548,14 +564,55 @@ class ContextEngine:
         )
         result_code = result.get("result") if isinstance(result, dict) else result
         if result_code != "compressed":
-            context_engine_logger.info(
-                "model context recovery did not change context, result=%s",
+            self._recovery_noop_counts[context_id] = noop_count + 1
+            context_engine_logger.warning(
+                "model context recovery did not change context, result=%s, context_id=%s, "
+                "consecutive_noop=%s, %s",
                 result_code,
+                context_id,
+                noop_count + 1,
+                self._describe_recovery_noop_context(context_id, session),
             )
             return False
 
+        self._recovery_noop_counts.pop(context_id, None)
         context_engine_logger.info("model context recovery compressed context")
         return True
+
+    def _describe_recovery_noop_context(self, context_id: str, session: Session = None) -> str:
+        """Summarize token estimate and largest messages for a noop recovery.
+
+        Without this breakdown a context that cannot be compressed (e.g. one
+        oversized message) is impossible to diagnose from logs alone.
+        """
+        try:
+            resolved_session_id = (
+                session.get_session_id() if session else "default_session_id"
+            )
+            context = self.get_context(context_id=context_id, session_id=resolved_session_id)
+            messages = list(context.get_messages()) if context is not None else []
+            from openjiuwen.core.context_engine.usage.context_tokens import estimate_content_tokens
+
+            total_tokens = 0
+            sized: List[tuple[int, str, int, int]] = []
+            for index, message in enumerate(messages):
+                content = getattr(message, "content", "")
+                tokens = estimate_content_tokens(content)
+                total_tokens += tokens
+                sized.append((index, type(message).__name__, len(str(content)), tokens))
+            sized.sort(key=lambda item: item[3], reverse=True)
+            top = [
+                "index=%s role=%s chars=%s tokens=%s head=%r"
+                % (index, role, chars, tokens, str(messages[index].content)[:100])
+                for index, role, chars, tokens in sized[:3]
+            ]
+            return "estimated_tokens=%s messages=%s top_blocks=[%s]" % (
+                total_tokens,
+                len(messages),
+                "; ".join(top),
+            )
+        except Exception as error:
+            return "context summary unavailable: %s" % error
 
     @classmethod
     def is_context_overflow_error(cls, exception: Exception) -> bool:
