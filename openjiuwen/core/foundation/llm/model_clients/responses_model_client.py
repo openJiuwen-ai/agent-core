@@ -33,7 +33,7 @@ from openjiuwen.core.foundation.llm.utils.provider_utils import (
     should_omit_authorization,
 )
 from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
-from openjiuwen.core.foundation.llm.utils.responses_items import without_reply_items
+from openjiuwen.core.foundation.llm.utils.responses_items import body_without_sealed_reasoning, without_reply_items
 from openjiuwen.core.foundation.llm.utils.responses_plan import (
     ResponsesRequestPlan,
     request_origin,
@@ -583,8 +583,10 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             stop=stop,
             **kwargs,
         )
+        # Refusals remembered from earlier calls first, so the trace shows what is sent.
+        body = self._responses_request_fallback.apply_cached(body)
         if tracer_record_data:
-            await tracer_record_data(llm_params=body)
+            await tracer_record_data(llm_params=body_without_sealed_reasoning(body))
 
         await trigger(
             LLMCallEvents.LLM_INPUT,
@@ -680,8 +682,10 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             stop=stop,
             **kwargs,
         )
+        # Refusals remembered from earlier calls first, so the trace shows what is sent.
+        body = self._responses_request_fallback.apply_cached(body)
         if tracer_record_data:
-            await tracer_record_data(llm_params=body)
+            await tracer_record_data(llm_params=body_without_sealed_reasoning(body))
 
         await trigger(
             LLMCallEvents.LLM_INPUT,

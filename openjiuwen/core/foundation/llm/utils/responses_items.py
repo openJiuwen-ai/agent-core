@@ -25,7 +25,8 @@ and ``phase``: its text is the message's ``content``. A function-call item keeps
 
 Stores keep the items whole. A Chat request and the logs leave them out
 (:func:`without_reply_items`); exported traces show their count and types
-(:func:`reply_items_summary`).
+(:func:`reply_items_summary`), and recorded request bodies leave out each sealed
+copy (:func:`body_without_sealed_reasoning`).
 """
 
 from __future__ import annotations
@@ -159,6 +160,30 @@ def reasoning_texts(item: Mapping[str, Any]) -> list[str]:
 def is_sealed_reasoning(item: Mapping[str, Any]) -> bool:
     """Whether a reasoning item holds a sealed copy, readable only by the model that wrote it."""
     return any(item.get(name) for name in _SEALED_FIELDS)
+
+
+def body_without_sealed_reasoning(body: Any) -> Any:
+    """A Responses request body for traces: each input item's sealed copy cut down to its length.
+
+    Each field :func:`is_sealed_reasoning` reads (``encrypted_content``, and OpenRouter's
+    ``signature``) becomes ``"<N characters left out>"``. A body without one comes back as it
+    is; otherwise it is copied, so the body that is sent never changes.
+    """
+    if not isinstance(body, Mapping) or not isinstance(body.get("input"), list):
+        return body
+    items = body["input"]
+    kept = [_without_sealed_copy(item) for item in items]
+    if all(new is old for new, old in zip(kept, items)):
+        return body
+    return {**body, "input": kept}
+
+
+def _without_sealed_copy(item: Any) -> Any:
+    if not isinstance(item, Mapping):
+        return item
+    cut = {name: f"<{len(item[name])} characters left out>"
+           for name in _SEALED_FIELDS if isinstance(item.get(name), str)}
+    return {**item, **cut} if cut else item
 
 
 def _without_items(message: Any) -> Any:
