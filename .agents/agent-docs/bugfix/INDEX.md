@@ -81,10 +81,10 @@ generated: true
 | [B_20261104_2054_recovered-context-seed-and-execution-environment](agent_teams/B_20261104_2054_recovered-context-seed-and-execution-environment.md) | B | 冷恢复后成员策略 seed 与执行环境传递修复 | alan_cheng | 无独立 D：无独立 D；修复 F_20261104_1720_tool-execution-environment / F_20261104_1721_session-execution-settings 在冷恢复与远程调用路径上的遗漏。 |
 | [B_20261105_0911_swarmflow-thirdparty-trajectory](agent_teams/B_20261105_0911_swarmflow-thirdparty-trajectory.md) | B | Swarmflow 三方 Agent 轨迹未绑定成员身份 | wangcan103 | 无独立 D：小范围补齐既有 HarnessTrajectoryRecorder 的 Swarmflow 接线，不新增协议或公开 API。 |
 | [B_20261109_1731_preassigned-submit-plan-cas](agent_teams/B_20261109_1731_preassigned-submit-plan-cas.md) | B | 预派 PENDING 任务提交计划被 claim_task 的 CAS 拒绝，任务永久 pending | mulderlover | 无独立 D：缺陷修复，无独立设计；按现有 plan gate 状态机补齐已分配 PENDING 分支。 |
-| [B_20261117_1240_swarmflow-fork-round-boundary-attachment](agent_teams/B_20261117_1240_swarmflow-fork-round-boundary-attachment.md) | B | Swarmflow fork 轮数边界被运行时附件消息整体前移一轮 | chenchunzhou | [SDD-0014](../designs/active/SDD-0014-swarmflow-session-fork/design.md) |
+| [B_20261117_1240_swarmflow-fork-round-boundary-attachment](agent_teams/B_20261117_1240_swarmflow-fork-round-boundary-attachment.md) | B | Swarmflow fork 轮数边界被运行时附件消息整体前移一轮 | chenchunzhou | [SDD-0014](../feature-designs/archive/D_20260817_swarmflow-session-fork/design.md) |
 | [B_20261117_1626_directed-assignment-notice-dropped](agent_teams/B_20261117_1626_directed-assignment-notice-dropped.md) | B | 定向指派/改派的通知被接收端 pending 判据丢弃，新 owner 永不唤醒 | xiajing | 无独立 D：缺陷修复只改消费端投递判据，不新增契约与机制；依据见 S_03（TASK_CLAIMED 定向投递）与 jiuwenswarm 问题 |
 | [B_20261118_1142_shared-templates-name-leader-only-tools](agent_teams/B_20261118_1142_shared-templates-name-leader-only-tools.md) | B | 全员共享提示词模板点名 leader 专属工具误导 teammate | zhanglongmin | 无独立 D：日常文案修复，无独立设计文档；行为依据 F_76（提示词分层与渐进式披露）、F_122（framework 建队的 <team-policy> 投递）与 prompts/AGENTS.md 编辑规则 2。 |
-| [B_20261125_1733_team_stopped_approval_mail](agent_teams/B_20261125_1733_team_stopped_approval_mail.md) | B | 停止成员的审批回执阻塞持久化 Team 完成 | MaxMadMax | [D-20261125-1414-team-stopped-approval-recovery](../designs/active/D-20261125-1414-team-stopped-approval-recovery/design.md)<br>[D-20261126-1704-team-lifecycle-boundaries](../designs/active/D-20261126-1704-team-lifecycle-boundaries/design.md) |
+| [B_20261125_1733_team_stopped_approval_mail](agent_teams/B_20261125_1733_team_stopped_approval_mail.md) | B | 停止成员的审批回执阻塞持久化 Team 完成 | MaxMadMax | [D-20261125-1414-team-stopped-approval-recovery](../feature-designs/active/D_20261125_1414_team-stopped-approval-recovery/design.md)<br>[D-20261126-1704-team-lifecycle-boundaries](../feature-designs/active/D_20261126_1704_team-lifecycle-boundaries/design.md) |
 | [B_20261128_1130_framework-team-created-event](agent_teams/B_20261128_1130_framework-team-created-event.md) | B | framework 建队事件在订阅前发布被总线丢弃，插件漏收 team_created | zhanglongmin | 无独立 D：方案在缺陷分析对话中与用户逐点确认（三类事件一起补、顺序保持 spawned→created、持留仅由 framework 调用点激活），无独立 D。机制契约依据见 S_05（注册与拉起分离）、tools/AGENTS.md（TeamBackend 事件发布路径）与 extensions/AGENTS.md（监控桥 best-effort、不重放）。关联 issue：#2440。 |
 | [B_20261130_2058_leader-row-role-teammate](agent_teams/B_20261130_2058_leader-row-role-teammate.md) | B | build_team 注册 leader 行漏传 role，落库恒为 teammate，查询链全员误标 | zhanglongmin | 无独立 D：方案经对话逐点确认（定性为漏参 bug 而非设计约定、宿主侧消费面核实后再动手），无独立 D。机制契约依据见 tools/AGENTS.md（build_team 注册语义）、monitor/models.py 的 MemberInfo 契约。宿主侧（jiuwenswarm）已核实无需配套改动。关联 issue：#2459。 |
 | [B_20261201_1844_team-memory-background-close](harness/B_20261201_1844_team-memory-background-close.md) | B | 团队收尾与记忆后台写入解耦 | Wang Tao | 无独立 D：按已确认的缺陷修复方案调整 Team 清理，不新增持久化队列或抽取接口。 |
@@ -96,7 +96,7 @@ generated: true
 | [B_20261203_2125_external-leader-reply-never-committed](agent_teams/B_20261203_2125_external-leader-reply-never-committed.md) | B | 外部 Leader 的回复没有收尾 answer，宿主不提交最后一段回复 | alan_cheng | 无独立 D：补齐外部 Leader 与原生 Leader 相同的回合收尾输出，协议不变，无需独立设计。 |
 | [B_20261204_0954_verification-off-leader-still-told-about-reviewers](agent_teams/B_20261204_0954_verification-off-leader-still-told-about-reviewers.md) | B | 任务验证关闭后，Leader 与成员的准则和工具描述仍大段讲验证者 | alan_cheng | 无独立 D：沿用既有 capability 槽门控（编辑规则 2：能力关掉时文案跟着消失、gate 与工具同源），新增一个 gate 信号，无需独立设计。 |
 | [B_20261204_1057_external-leader-runs-incompatible-pool-model](agent_teams/B_20261204_1057_external-leader-runs-incompatible-pool-model.md) | B | 三方 harness Leader 拿到协议不兼容的池模型，CLI 报模型不存在 | alan_cheng | 无独立 D：把成员侧既有的 CLI 协议过滤补到 Leader 的模型解析上，模型分配契约不变，无需独立设计。 |
-| [B_20261207_1449_reliability-deferred-build-defects](agent_teams/B_20261207_1449_reliability-deferred-build-defects.md) | B | 可靠性延迟构建的发布目标 / 绑定时序 / 配置透传 / 输出校验 / 快照隔离 / 失败中止缺陷 | zhanglongmin | [D-20261125-1052-team-reliability-harness-events](../designs/archive/D-20261125-1052-team-reliability-harness-events/design.md) |
+| [B_20261207_1449_reliability-deferred-build-defects](agent_teams/B_20261207_1449_reliability-deferred-build-defects.md) | B | 可靠性延迟构建的发布目标 / 绑定时序 / 配置透传 / 输出校验 / 快照隔离 / 失败中止缺陷 | zhanglongmin | [D-20261125-1052-team-reliability-harness-events](../feature-designs/archive/D_20261125_1052_team-reliability-harness-events/design.md) |
 
 <a id="module-agent_teams-group_chat"></a>
 
@@ -146,7 +146,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
-| [B_20261125_1733_team_stopped_approval_mail](agent_teams/B_20261125_1733_team_stopped_approval_mail.md) | B | 停止成员的审批回执阻塞持久化 Team 完成 | MaxMadMax | [D-20261125-1414-team-stopped-approval-recovery](../designs/active/D-20261125-1414-team-stopped-approval-recovery/design.md)<br>[D-20261126-1704-team-lifecycle-boundaries](../designs/active/D-20261126-1704-team-lifecycle-boundaries/design.md) |
+| [B_20261125_1733_team_stopped_approval_mail](agent_teams/B_20261125_1733_team_stopped_approval_mail.md) | B | 停止成员的审批回执阻塞持久化 Team 完成 | MaxMadMax | [D-20261125-1414-team-stopped-approval-recovery](../feature-designs/active/D_20261125_1414_team-stopped-approval-recovery/design.md)<br>[D-20261126-1704-team-lifecycle-boundaries](../feature-designs/active/D_20261126_1704_team-lifecycle-boundaries/design.md) |
 
 <a id="module-core-common-security"></a>
 

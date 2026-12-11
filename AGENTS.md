@@ -122,7 +122,7 @@ Pass `COMMITS=N` to check recent commits instead.
 
 | 类型 | 用途 | 位置 |
 |---|---|---|
-| D | 开发前方案、取舍与真实评审/确认 | `designs/proposals/` → `active/` → `archive/`，保留 D/SDD 标识 |
+| D | 开发前方案、取舍与真实评审/确认 | `feature-designs/proposals/` → `active/` → `archive/`，保留 D/SDD 标识 |
 | F | 实际实施、开发决策、设计偏差、验证与遗留 | 新文件直接放 `features/F_YYYYMMDD_HHMM_<slug>.md`，不再分模块子目录 |
 | B | 故障现象、根因、修复决策与回归证据 | `bugfix/<module>/B_YYYYMMDD_HHMM_<slug>.md` |
 | S | 当前有效契约、接口、状态与不变量 | `specs/<module>/S_NN_<slug>.md`，沿用已有编号 |
@@ -155,3 +155,5 @@ M 固定使用 `architecture/<模块父链>/overview.md` 和 `architecture.md`�
 architecture/INDEX.md 仅导航实际存在的模块概览与架构文档，不为无文档模块生成空页面。
 生成与只读校验复用 `sync_documents.py`，保留 develop 的作者与邮箱规则。
 未迁移类型继续通过现有路径查阅，跨仓 imports 仅在实际引用外仓模块时读取。
+
+设计文档从 [.agents/agent-docs/feature-designs/INDEX.md](.agents/agent-docs/feature-designs/INDEX.md) 查阅，原 designs/ 保留历史引用入口。

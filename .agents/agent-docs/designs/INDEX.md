@@ -221,3 +221,5 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [SDD-0001](proposals/SDD-0001-sample-design/design.md) | 示例设计文档（脚手架自带，可删除） | draft | @your-handle | core | 2026-06-15 |
+
+[现行设计索引（按稳定 ID 查阅）](../feature-designs/INDEX.md)
