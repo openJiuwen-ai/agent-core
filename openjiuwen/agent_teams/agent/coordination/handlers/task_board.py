@@ -74,6 +74,102 @@ class TaskBoardHandler(BaseCoordinationHandler):
         {TeamEvent.TASK_CREATED, TeamEvent.TASK_UNBLOCKED, TeamEvent.TASK_RELEASED}
     )
 
+    def __init__(self, host, blueprint, infra, poll_ctrl) -> None:
+        super().__init__(host, blueprint, infra, poll_ctrl)
+        # Per-run-cycle dedup for review steers: live
+        # ``TASK_SUBMITTED_FOR_REVIEW`` and the startup replay share one
+        # key space so the same open ``(task_id, review_round)`` is not
+        # double-delivered between two ``INITIAL_POLL_TASK`` surveys
+        # (F_87). Cleared at the start of each ``on_initial_task_poll``
+        # — the same run-cycle boundary as ``team_completion.rearm()`` —
+        # so resume/recover that re-enqueues the survey can still replay
+        # an open IN_REVIEW after a prior live steer in this handler.
+        self._delivered_review_keys: set[tuple[str, int]] = set()
+
+    async def _lookup_review_round(self, task_id: str) -> int:
+        """Best-effort ``review_round`` for dedup keys (F_87).
+
+        Mirrors ``on_task_claimed`` title lookup: a DB glitch must not
+        abort the reviewer wake. Missing / failed reads fall back to 0.
+        """
+        try:
+            task = await self._infra.task_manager.get(task_id)
+        except Exception as exc:
+            team_logger.warning(
+                "[{}] review_round lookup failed for {}: {}",
+                self._blueprint.member_name,
+                task_id,
+                exc,
+            )
+            return 0
+        if task is None:
+            return 0
+        return int(getattr(task, "review_round", 0) or 0)
+
+    async def _deliver_review_request(
+        self,
+        *,
+        task_id: str,
+        author: str | None,
+        review_round: int = 0,
+    ) -> bool:
+        """Feed one ``task-review-request`` to the current member.
+
+        Returns ``False`` when this ``(task_id, review_round)`` was already
+        steered in the current run cycle (since the last
+        ``INITIAL_POLL_TASK``). Callers that already know the member is a
+        reviewer of ``task_id`` use this; identity checks stay at the call
+        site so the live event can still fall through to the board survey
+        for non-reviewers.
+        """
+        key = (task_id, int(review_round or 0))
+        if key in self._delivered_review_keys:
+            team_logger.debug(
+                "[{}] review request for {} round={} already delivered this run cycle",
+                self._blueprint.member_name,
+                task_id,
+                key[1],
+            )
+            return False
+        self._delivered_review_keys.add(key)
+        await self._poll.resume_polls()
+        content = render_event(
+            kind="task-review-request",
+            body=t(
+                "dispatcher.task_submitted_for_review_to_reviewer",
+                task_id=task_id,
+                author=author or "?",
+            ),
+            task_id=task_id,
+        )
+        team_logger.info(
+            "[{}] delivering review request for {} (round={})",
+            self._blueprint.member_name,
+            task_id,
+            key[1],
+        )
+        await self._round.deliver_input(content)
+        return True
+
+    async def _replay_pending_reviews(self, member_name: str) -> None:
+        """Re-steer open IN_REVIEW work this member must verify (F_87).
+
+        ``TASK_SUBMITTED_FOR_REVIEW`` is a one-shot transport event. After
+        cold_recover / remount it is gone, and ``_nudge_idle_agent`` only
+        surfaces claimable pending work plus ``assignee == self`` — never
+        "I am a reviewer of someone else's IN_REVIEW task". Without this
+        replay a reviewer that was down (or whose event was lost) sits
+        idle until a human催审 wakes it. Scheduled dispatch keeps its
+        own handoff path and overrides ``on_initial_task_poll`` to no-op.
+        """
+        pending = await self._infra.task_manager.get_review_tasks(member_name)
+        for task in pending:
+            await self._deliver_review_request(
+                task_id=task.task_id,
+                author=task.assignee,
+                review_round=int(getattr(task, "review_round", 0) or 0),
+            )
+
     async def on_task_claimed(self, event: EventMessage) -> None:
         """Directed assignment from another node.
 
@@ -300,22 +396,17 @@ class TaskBoardHandler(BaseCoordinationHandler):
         if member_name not in reviewers:
             await self.on_task_board_event(event)
             return
-        await self._poll.resume_polls()
-        content = render_event(
-            kind="task-review-request",
-            body=t(
-                "dispatcher.task_submitted_for_review_to_reviewer",
-                task_id=payload.task_id,
-                author=payload.member_name or "?",
-            ),
-            task_id=payload.task_id,
-        )
+        review_round = await self._lookup_review_round(payload.task_id)
         team_logger.info(
             "[{}] received TASK_SUBMITTED_FOR_REVIEW as reviewer, task_id={}",
             member_name,
             payload.task_id,
         )
-        await self._round.deliver_input(content)
+        await self._deliver_review_request(
+            task_id=payload.task_id,
+            author=payload.member_name,
+            review_round=review_round,
+        )
 
     async def on_task_revision_requested(self, event: EventMessage) -> None:
         """A reviewer failed the task; steer its author back to rework.
@@ -412,7 +503,7 @@ class TaskBoardHandler(BaseCoordinationHandler):
         await self._nudge_idle_agent(member_name)
 
     async def on_initial_task_poll(self, event: InnerEventMessage) -> None:
-        """First board survey after this member's runtime comes up (F_69).
+        """First board survey after this member's runtime comes up (F_69 / F_87).
 
         The symmetric counterpart of the startup mailbox sweep: that one
         picks up messages sent while the member was down, this one picks up
@@ -425,11 +516,24 @@ class TaskBoardHandler(BaseCoordinationHandler):
         plus tasks assigned to this member — and inherits its silence on an
         empty slice, so a member starting into a board with nothing for it
         never burns a round.
+
+        After the assignee survey, also re-steers open ``IN_REVIEW`` tasks
+        this member must verify (F_87). Reviewer identity is orthogonal to
+        assignee, so the board nudge never covers it; without the replay a
+        lost ``TASK_SUBMITTED_FOR_REVIEW`` leaves the reviewer idle forever.
+
+        Clears ``_delivered_review_keys`` first so each start/resume/
+        recover survey is a fresh run cycle (same boundary as
+        ``team_completion.rearm()``): a prior live steer in this handler
+        must not suppress the cold-recover replay while the task is still
+        ``IN_REVIEW``.
         """
         member_name = self._blueprint.member_name
         if not member_name or self._infra.task_manager is None:
             return
+        self._delivered_review_keys.clear()
         await self._nudge_idle_agent(member_name)
+        await self._replay_pending_reviews(member_name)
 
     async def _nudge_idle_agent(self, member_name: str, from_poll: bool = False) -> None:
         """Feed task context to an idle agent.
