@@ -61,8 +61,9 @@ class ResponsesExtensionConfig(BaseModel):
         reasoning_replay: ``"auto"`` (the default) sends each earlier reply's reasoning back with
             its tool calls, in the shape the endpoint takes, and asks reasoning requests for
             what later turns send back. ``"off"`` stops both; the rest of Responses mode stays:
-            a function call goes back with an ``id`` only when that is a real ``fc_`` item id.
-            YAML's bare ``on`` and ``off`` (read as true and false) mean ``"auto"`` and ``"off"``.
+            a function call goes back with an ``id`` only when that is a real ``fc_`` item id, and
+            a summary the client adds by default is retried without it when refused. YAML's bare
+            ``on`` and ``off`` (read as true and false) mean ``"auto"`` and ``"off"``.
     """
 
     model_config = {"extra": "forbid"}

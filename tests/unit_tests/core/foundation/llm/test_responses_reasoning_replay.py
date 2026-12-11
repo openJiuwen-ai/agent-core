@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.foundation.llm import (
     AssistantMessage,
     Model,
@@ -448,6 +449,7 @@ def test_the_chatgpt_login_asks_for_a_summary_with_an_explicit_effort_too():
 _LOGIN = {**_CHATGPT_BY_PROVIDER, "openai_account_auth_manager": _AccountLogin()}
 _BOTH_CLIENTS = [pytest.param(_OPENAI, id="api_key"), pytest.param(_LOGIN, id="chatgpt_login")]
 _BOTH_PATHS = [pytest.param(False, id="invoke"), pytest.param(True, id="stream")]
+_SUMMARY_REFUSAL = "Your organization must be verified to generate reasoning summaries."
 
 
 async def _answer(target: Any, messages: Any, *, stream: bool, **kwargs: Any) -> Any:
@@ -492,3 +494,221 @@ async def test_trace_frames_record_the_request_body_without_sealed_copies(fake_m
     assert [item.get(field) for item in sent if item.get("type") == "reasoning"] == ["gAAAA-sealed"]
     assert [item.get(field) for item in recorded if item.get("type") == "reasoning"] == ["<12 characters left out>"]
     assert history[0].metadata["responses_items"]["items"][0][field] == "gAAAA-sealed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", _BOTH_PATHS)
+@pytest.mark.parametrize("client", _BOTH_CLIENTS)
+async def test_trace_frames_record_the_body_with_remembered_refusals_applied(fake_model_server, client, stream):
+    """Once a refused summary is remembered, the trace shows the request without it, as it is sent."""
+    fake_model_server.add_error(400, _SUMMARY_REFUSAL)
+    model = Model(_config(client), ModelRequestConfig(model=_MODEL, reasoning=_HIGH))
+    await _answer(model._client, "hello", stream=stream)
+    traces = _Traces()
+
+    await _answer(model._client, "hello", stream=stream, tracer_record_data=traces.record)
+
+    assert "summary" not in fake_model_server.requests[-1].body["reasoning"]
+    assert traces.request_body()["reasoning"] == fake_model_server.requests[-1].body["reasoning"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", _BOTH_PATHS)
+@pytest.mark.parametrize("client", _BOTH_CLIENTS)
+@pytest.mark.parametrize("refusal", [
+    pytest.param({"message": _SUMMARY_REFUSAL}, id="text"),
+    pytest.param({"message": "Organization not verified.", "param": "reasoning.summary"}, id="param"),
+    # A router passes the provider's error on wrapped, without a param.
+    pytest.param({"message": "Provider returned error: Unsupported parameter: 'reasoning.summary'."},
+                 id="wrapped_text"),
+])
+async def test_a_refused_summary_is_retried_without_it_and_left_out_for_that_model_after(
+    fake_model_server, refusal, client, stream
+):
+    """OpenAI refuses summaries until the organisation is verified; the answer must still come."""
+    fake_model_server.add_error(400, **refusal)
+    fake_model_server.add_reply(text="First.")
+    fake_model_server.add_reply(text="Second.")
+    model = Model(_config(client), ModelRequestConfig(model=_MODEL, reasoning=_HIGH))
+
+    answers = [(await _answer(model, "hello", stream=stream)).content for _ in range(2)]
+
+    assert answers == ["First.", "Second."]
+    sent = [request.body["reasoning"] for request in fake_model_server.requests]
+    assert [reasoning.get("summary") for reasoning in sent] == ["auto", None, None]
+    assert {reasoning["effort"] for reasoning in sent} == {"high"}
+
+
+@pytest.mark.asyncio
+async def test_a_refused_summary_that_was_all_the_reasoning_leaves_no_empty_reasoning(fake_model_server):
+    """Thinking on with no effort sends only the summary; without it the request goes as before, with no ``{}``."""
+    fake_model_server.add_error(400, _SUMMARY_REFUSAL)
+    model = Model(_config(_OPENROUTER), ModelRequestConfig(model=f"openai/{_MODEL}", reasoning=_ON))
+
+    await model.invoke("hello")
+
+    assert [request.body.get("reasoning") for request in fake_model_server.requests] == [{"summary": "auto"}, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client", _BOTH_CLIENTS)
+async def test_a_summary_the_caller_set_is_sent_as_given_even_when_refused(fake_model_server, client):
+    """Only a summary agent-core added is retried or left out; the caller's own value fails as before."""
+    fake_model_server.add_error(400, _SUMMARY_REFUSAL)
+    fake_model_server.add_reply(text="First.")
+    fake_model_server.add_error(400, "Invalid value: 'concise'.", param="reasoning.summary")
+    model = Model(_config(client), ModelRequestConfig(model=_MODEL, reasoning=_HIGH))
+    await model.invoke("hello")
+
+    with pytest.raises(BaseError, match="concise"):
+        await model.invoke("hello", reasoning={"effort": "high", "summary": "concise"})
+
+    # The refusal of agent-core's summary is remembered, but the caller's value still went out, once.
+    assert [request.body["reasoning"].get("summary") for request in fake_model_server.requests] == [
+        "auto", None, "concise"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client", _BOTH_CLIENTS)
+async def test_a_caller_summary_left_after_a_refused_thinking_off_still_fails_as_given(fake_model_server, client):
+    """The thinking-off retry rebuilds ``reasoning``; the caller's summary in it stays theirs and is not retried."""
+    fake_model_server.add_error(400, "Unsupported value: 'none' is not supported with this model.",
+                                param="reasoning.effort", code="unsupported_value")
+    fake_model_server.add_error(400, "Invalid value: 'concise'.", param="reasoning.summary")
+    model = Model(_config(client), ModelRequestConfig(model=_MODEL))
+
+    with pytest.raises(BaseError, match="concise"):
+        await model.invoke("hello", reasoning={"effort": "none", "summary": "concise"})
+
+    assert [request.body.get("reasoning") for request in fake_model_server.requests] == [
+        {"effort": "none", "summary": "concise"}, {"summary": "concise"}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client", _BOTH_CLIENTS)
+async def test_a_refusal_whose_param_names_another_field_is_not_a_summary_refusal(fake_model_server, client):
+    """``param`` decides: an error about the effort that also speaks of summaries fails as given."""
+    fake_model_server.add_error(400, "This reasoning.effort value can't be used with a reasoning summary.",
+                                param="reasoning.effort")
+    model = Model(_config(client), ModelRequestConfig(model=_MODEL, reasoning=_HIGH))
+
+    with pytest.raises(BaseError, match="reasoning.effort value"):
+        await model.invoke("hello")
+
+    assert len(fake_model_server.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("refusals", "first_call"), [
+    pytest.param(("top_p", "summary"), [(True, True), (False, True), (False, False)], id="top_p_first"),
+    pytest.param(("summary", "top_p"), [(True, True), (True, False), (False, False)], id="summary_first"),
+])
+async def test_a_model_refusing_top_p_and_the_summary_settles_to_one_request(fake_model_server, refusals, first_call):
+    """Both refusals are remembered with the request that worked, so the next call takes one request."""
+    errors = {"top_p": "Unsupported parameter: 'top_p' is not supported with this model.",
+              "summary": "Your organization must be verified to generate reasoning summaries."}
+    for name in refusals:
+        fake_model_server.add_error(400, errors[name])
+    fake_model_server.add_reply(text="First.")
+    fake_model_server.add_reply(text="Second.")
+    model = Model(_config(_OPENAI), ModelRequestConfig(model=_MODEL, top_p=0.9, reasoning=_HIGH))
+
+    await model.invoke("hello")
+    await model.invoke("hello")
+
+    sent = [("top_p" in request.body, "summary" in request.body["reasoning"]) for request in fake_model_server.requests]
+    assert sent == [*first_call, (False, False)]
+
+
+class _WrappingTransport:
+    """A custom transport written before the summary retry existed: it wraps the built one, with the old keywords."""
+
+    def __init__(self, inner: Any, used: list[str]) -> None:
+        self._inner = inner
+        self._used = used
+
+    async def create_response(self, *, body, access_token, model_name=None, session_id=None, extra_headers=None,
+                              reply_origin=None):
+        self._used.append("create_response")
+        return await self._inner.create_response(
+            body=body, access_token=access_token, model_name=model_name, session_id=session_id,
+            extra_headers=extra_headers, reply_origin=reply_origin,
+        )
+
+    async def stream_response(self, *, body, access_token, model_name=None, session_id=None, extra_headers=None,
+                              reply_origin=None):
+        self._used.append("stream_response")
+        async for chunk in self._inner.stream_response(
+            body=body, access_token=access_token, model_name=model_name, session_id=session_id,
+            extra_headers=extra_headers, reply_origin=reply_origin,
+        ):
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+class _CallOverrides:
+    """``_create_response`` and ``_stream_response`` overrides written before the summary retry existed."""
+
+    async def _create_response(self, *, body, timeout, session_id, extra_headers):
+        self.used.append("_create_response")
+        return await super()._create_response(
+            body=body, timeout=timeout, session_id=session_id, extra_headers=extra_headers
+        )
+
+    async def _stream_response(self, *, body, timeout, session_id, extra_headers):
+        self.used.append("_stream_response")
+        async for chunk in super()._stream_response(
+            body=body, timeout=timeout, session_id=session_id, extra_headers=extra_headers
+        ):
+            yield chunk
+
+
+class _TransportOverride:
+    """A client that sends through a custom transport (see ``_WrappingTransport``)."""
+
+    def _make_responses_transport(self, *, timeout):
+        return _WrappingTransport(super()._make_responses_transport(timeout=timeout), self.used)
+
+
+class _BuilderOverride:
+    """A ``_build_responses_request_body`` override from before the summary retry; it rebuilds ``reasoning``."""
+
+    def _build_responses_request_body(self, *, messages, tools, temperature, top_p, model, max_tokens, stop, **kwargs):
+        self.used.append("_build_responses_request_body")
+        body = super()._build_responses_request_body(
+            messages=messages, tools=tools, temperature=temperature, top_p=top_p, model=model, max_tokens=max_tokens,
+            stop=stop, **kwargs,
+        )
+        body["reasoning"] = dict(body["reasoning"])
+        return body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", _BOTH_PATHS)
+@pytest.mark.parametrize("client", _BOTH_CLIENTS)
+@pytest.mark.parametrize(("customisation", "used"), [
+    pytest.param(_CallOverrides, ("_create_response", "_stream_response"), id="call_overrides"),
+    pytest.param(_TransportOverride, ("create_response", "stream_response"), id="custom_transport"),
+    pytest.param(_BuilderOverride, ("_build_responses_request_body",) * 2, id="builder_override"),
+])
+async def test_clients_customised_before_the_summary_retry_existed_still_work(
+    fake_model_server, customisation, used, client, stream
+):
+    """Customisations from before the retry get no new keyword, are still used, and the added summary still retries."""
+    fake_model_server.add_error(400, _SUMMARY_REFUSAL)
+    fake_model_server.add_reply(text="Sunny.")
+    client_class = OpenAIAccountModelClient if client is _LOGIN else ResponsesModelClient
+    customised = type("CustomisedClient", (customisation, client_class), {})(
+        ModelRequestConfig(model=_MODEL, reasoning=_HIGH), _config(client)
+    )
+    customised.used = []
+
+    reply = await _answer(customised, "hello", stream=stream)
+
+    assert reply.content == "Sunny."
+    assert customised.used == [used[int(stream)]]
+    assert [request.body["reasoning"].get("summary") for request in fake_model_server.requests] == ["auto", None]
