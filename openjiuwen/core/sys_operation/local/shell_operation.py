@@ -2,6 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
+from functools import partial
 import codecs
 import locale
 import os
@@ -26,6 +27,7 @@ from openjiuwen.core.sys_operation.result import (
     ExecuteCmdBackgroundData, ExecuteCmdBackgroundResult
 )
 from openjiuwen.core.sys_operation.shell_process_registry import (
+    SHELL_PROCESS_REGISTRY,
     register_shell_process,
     resolve_shell_session_id,
     unregister_shell_process,
@@ -354,13 +356,25 @@ def _rewrite_windows_stdin_waits(command: str, *, null_device: str = ">nul") -> 
 
 
 def _track_shell_process(proc: asyncio.subprocess.Process) -> str | None:
+    from openjiuwen.core.foundation.tool.background_output import current_execution
+
+    execution = current_execution.get()
+    if execution is not None and execution.detached:
+        return None
     sid = resolve_shell_session_id()
     if sid:
         register_shell_process(sid, proc)
+        if execution is not None:
+            execution.release_foreground_process = partial(SHELL_PROCESS_REGISTRY.detach, sid, proc)
     return sid
 
 
 def _untrack_shell_process(session_id: str | None, proc: asyncio.subprocess.Process) -> None:
+    from openjiuwen.core.foundation.tool.background_output import current_execution
+
+    execution = current_execution.get()
+    if execution is not None:
+        execution.release_foreground_process = None
     if session_id:
         unregister_shell_process(session_id, proc)
 
@@ -807,7 +821,8 @@ class ShellOperation(BaseShellOperation):
         subprocess_kw: dict[str, Any] = {}
         if os.name != "nt":
             _jw_start_new_session = os.getenv("JW_START_NEW_SESSION", "true").strip().lower()
-            if _jw_start_new_session not in ("0", "false", "no", "off"):
+            from openjiuwen.core.foundation.tool.background_output import current_execution
+            if current_execution.get() is not None or _jw_start_new_session not in ("0", "false", "no", "off"):
                 subprocess_kw["start_new_session"] = True
 
         stdout = asyncio.subprocess.PIPE

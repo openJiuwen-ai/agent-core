@@ -25,6 +25,9 @@ from openjiuwen.core.foundation.llm import ToolMessage, ToolCall
 from openjiuwen.core.foundation.llm.schema.tool_call import serialize_tool_call_arguments
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.foundation.tool.execution_context import invoke_with_context
+from openjiuwen.core.foundation.tool.tool_runtime import (
+    BackgroundReceipt, ToolAdmissionFailure, ToolRegistry, ToolRuntime,
+)
 from openjiuwen.core.foundation.tool import Tool
 from openjiuwen.core.foundation.tool import ToolCard
 from openjiuwen.core.foundation.tool import McpServerConfig
@@ -249,6 +252,8 @@ class AbilityManager:
 
     def __init__(self, owner_id: Optional[str] = None):
         self._tools: Dict[str, ToolCard] = {}
+        self.tool_registry = ToolRegistry(lambda name: self._tools.get(name))
+        self.tool_runtime: ToolRuntime | None = None
         self._workflows: Dict[str, WorkflowCard] = {}
         self._agents: Dict[str, AgentCard] = {}
         self._mcp_servers: Dict[str, McpServerConfig] = {}
@@ -264,6 +269,17 @@ class AbilityManager:
         # Owner agent id used to qualify stateful tool ids on registration so
         # each agent owns an exclusive resource-manager entry.
         self._owner_id: Optional[str] = owner_id
+
+    def attach_tool_runtime(self, runtime: ToolRuntime | None) -> None:
+        self.tool_runtime = runtime
+
+    def runtime_for_session(self, session) -> ToolRuntime | None:
+        runtime = self.tool_runtime
+        if runtime is None or not runtime.turn_admitted or runtime.turn_id is None:
+            return None
+        if runtime.session_id == self._session_label(session) and runtime.owns_current_execution():
+            return runtime
+        return None
 
     def set_owner_id(self, owner_id: Optional[str]) -> None:
         """Set the owner agent id used to qualify stateful tool ids."""
@@ -722,7 +738,7 @@ class AbilityManager:
         return value if value > 0 else None
 
     @staticmethod
-    def _timeout_seconds_from_args(tool_args: Any) -> Optional[float]:
+    def _timeout_seconds_from_args(tool_args: Any, *, include_nonpositive: bool = False) -> Optional[float]:
         """Read the caller-declared tool timeout from ``tool_args``, in seconds.
 
         Long-running tools (``bash`` / ``powershell`` / ``mcp_exec_command``)
@@ -741,13 +757,13 @@ class AbilityManager:
             if isinstance(raw_value, bool):
                 return None
             if isinstance(raw_value, (int, float)):
-                return float(raw_value) if raw_value > 0 else None
+                return float(raw_value) if raw_value > 0 or (include_nonpositive and raw_value <= 0) else None
             if isinstance(raw_value, str):
                 try:
                     parsed = float(raw_value.strip())
                 except ValueError:
                     return None
-                return parsed if parsed > 0 else None
+                return parsed if parsed > 0 or (include_nonpositive and parsed <= 0) else None
             return None
 
         for key in _TIMEOUT_ARG_KEYS_MS:
@@ -1748,6 +1764,8 @@ class AbilityManager:
                         content=_clip_tool_message_text(error_msg),
                         tool_call_id=tool_calls[i].id
                     )
+                if self.tool_runtime is not None:
+                    tool_message.metadata["tool_skipped"] = True
 
                 final_results.append((tool_result, tool_message))
                 continue
@@ -2022,7 +2040,10 @@ class AbilityManager:
             # empty turn and the UI as a blank tool result, which is
             # indistinguishable from a real no-output run and invites the model
             # to retry the same call. Always leave a readable reason behind.
-            return AbilityManager._answer_skipped_tool_call(ctx, tool_call)
+            result, message = AbilityManager._answer_skipped_tool_call(ctx, tool_call)
+            if self.tool_runtime is not None:
+                message.metadata["tool_skipped"] = True
+            return result, message
 
         # Rails may leave a mutable dict on ``tool_args`` (including
         # non-JSON side channels such as debate meta objects). The ToolCall
@@ -2155,6 +2176,8 @@ class AbilityManager:
                 logger.error(f"Tool '{tool_name}' got malformed arguments: {exc}")
                 raise self._build_execution_error(tool_call, str(exc)) from exc
 
+        # A runtime admission error still needs a paired tool reply, but cannot admit notifications.
+        dispatched = True
         # Check ability type and execute accordingly
         if tool_name in self._tools:
             # Execute Tool - get instance from Runner.resource_mgr
@@ -2167,51 +2190,9 @@ class AbilityManager:
                     tool_call,
                     f"Tool instance not found in resource_mgr: {tool_id}",
                 )
-            # Derive the outer deadline from the arguments when the tool
-            # declares its own timeout (bash timeout=600 must survive past the
-            # 300s default); a card-level ``resilience.timeout_s`` still wins.
-            call_timeout = self._resolve_call_timeout_for_args(tool_card, tool_args)
-            # Global hard limit: even exempt tools (None) get a ceiling so they
-            # cannot hang the round indefinitely.
-            budget_is_hard_limit = call_timeout is None
-            if call_timeout is None:
-                call_timeout = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
-            try:
-                invoke_kwargs = self._build_tool_invoke_kwargs(
-                    tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit
-                )
-                with anyio.fail_after(
-                    self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
-                ):
-                    result = await invoke_with_context(
-                        tool, tool_args, session=session,
-                        tool_call_id=tool_call.id, tool_name=tool_name, **invoke_kwargs,
-                    )
-            except TimeoutError as e:
-                error_msg = self._describe_timeout_layer(tool_name, call_timeout, tool_args)
-                logger.warning(error_msg)
-                raise self._build_execution_error(
-                    tool_call,
-                    error_msg,
-                ) from e
-            except asyncio.CancelledError:
-                # Do not swallow cancellation; let outer scopes (e.g. DeepAgent
-                # round cancellation) propagate correctly through anyio CancelScope.
-                logger.warning("[AbilityManager] Task cancellation caught, re-raising CancelledError")
-                raise
-            except Exception as e:
-                client_timeout = self._wrapped_timeout_cause(tool, e)
-                if client_timeout is None:
-                    error_msg = f"Tool execution error: {e}"
-                else:
-                    error_msg = self._timeout_error_message(
-                        tool_name, invoke_kwargs.get("timeout", call_timeout), client_timeout
-                    )
-                logger.error(error_msg)
-                raise self._build_execution_error(
-                    tool_call,
-                    error_msg,
-                ) from e
+            result, dispatched = await self._invoke_tool_instance(
+                tool, tool_card, tool_name, tool_call, tool_args, session,
+            )
         elif tool_name in self._workflows:
             workflow_card = self._workflows[tool_name]
             workflow_id = workflow_card.id or workflow_card.name
@@ -2288,50 +2269,9 @@ class AbilityManager:
                     tool_call,
                     f"Ability not found in resource_mgr: {tool_name}.{_UNKNOWN_TOOL_NAME_HINT}",
                 )
-            # Resolve timeout from the tool's own card so non-idempotent
-            # tools are exempt on this path too (Layer 0 reads
-            # ``ToolCard.idempotent``); the name kwarg is no longer used.
-            # Arguments-declared timeouts raise the outer deadline here as well.
-            call_timeout = self._resolve_call_timeout_for_args(tool.card, tool_args)
-            # Global hard limit: even exempt tools (None) get a ceiling.
-            budget_is_hard_limit = call_timeout is None
-            if call_timeout is None:
-                call_timeout = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
-            try:
-                invoke_kwargs = self._build_tool_invoke_kwargs(
-                    tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit
-                )
-                with anyio.fail_after(
-                    self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
-                ):
-                    result = await invoke_with_context(
-                        tool, tool_args, session=session,
-                        tool_call_id=tool_call.id, tool_name=tool_name, **invoke_kwargs,
-                    )
-            except TimeoutError as e:
-                error_msg = self._describe_timeout_layer(tool_name, call_timeout, tool_args)
-                logger.warning(error_msg)
-                raise self._build_execution_error(
-                    tool_call,
-                    error_msg,
-                ) from e
-            except asyncio.CancelledError:
-                # Do not swallow cancellation; let outer scopes propagate correctly.
-                logger.warning("[AbilityManager] Task cancellation caught, re-raising CancelledError")
-                raise
-            except Exception as e:
-                client_timeout = self._wrapped_timeout_cause(tool, e)
-                if client_timeout is None:
-                    error_msg = f"Tool execution error: {e}"
-                else:
-                    error_msg = self._timeout_error_message(
-                        tool_name, invoke_kwargs.get("timeout", call_timeout), client_timeout
-                    )
-                logger.error(error_msg)
-                raise self._build_execution_error(
-                    tool_call,
-                    error_msg,
-                ) from e
+            result, dispatched = await self._invoke_tool_instance(
+                tool, tool.card, tool_name, tool_call, tool_args, session,
+            )
 
         # Build ToolMessage for successful execution.
         content = self._build_tool_message_content(result)
@@ -2339,8 +2279,66 @@ class AbilityManager:
             content=content,
             tool_call_id=tool_call.id
         )
+        if not dispatched or isinstance(result, ToolAdmissionFailure):
+            tool_message.metadata["tool_skipped"] = True
+        if isinstance(result, BackgroundReceipt):
+            tool_message.metadata.update(background_task_id=result.data["background_task_id"],
+                                         background_pending=True, output_file=result.data["output_file"])
 
         return result, tool_message
+
+    async def _invoke_tool_instance(
+        self, tool: Tool, tool_card: ToolCard, tool_name: str, tool_call: ToolCall, tool_args: Any, session: Session,
+    ) -> tuple[Any, bool]:
+        call_timeout = self._resolve_call_timeout_for_args(tool_card, tool_args)
+        budget_is_hard_limit = call_timeout is None
+        if call_timeout is None:
+            call_timeout = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
+        invoke_kwargs = self._build_tool_invoke_kwargs(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
+        inline_timeout = self._resolve_outer_timeout(tool, call_timeout, budget_is_hard_limit=budget_is_hard_limit)
+        dispatched = False
+
+        async def invoke(arguments):
+            nonlocal dispatched
+            dispatched = True
+            return await invoke_with_context(
+                tool, arguments, session=session, tool_call_id=tool_call.id, tool_name=tool_name, **invoke_kwargs,
+            )
+
+        try:
+            runtime = self.runtime_for_session(session)
+            if runtime is None:
+                with anyio.fail_after(inline_timeout):
+                    result = await invoke(tool_args)
+            else:
+                result = await runtime.dispatch(
+                    tool,
+                    tool_args,
+                    tool_name=tool_name,
+                    tool_call_id=tool_call.id,
+                    invoke=invoke,
+                    inline_timeout=inline_timeout,
+                    hard_timeout=min(call_timeout, MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT),
+                    explicit_timeout=lambda: self._timeout_seconds_from_args(tool_args, include_nonpositive=True),
+                )
+        except TimeoutError as e:
+            error_msg = self._describe_timeout_layer(tool_name, call_timeout, tool_args)
+            logger.warning(error_msg)
+            raise self._build_execution_error(tool_call, error_msg) from e
+        except asyncio.CancelledError:
+            logger.warning("[AbilityManager] Task cancellation caught, re-raising CancelledError")
+            raise
+        except Exception as e:
+            client_timeout = self._wrapped_timeout_cause(tool, e)
+            if client_timeout is None:
+                error_msg = f"Tool execution error: {e}"
+            else:
+                error_msg = self._timeout_error_message(
+                    tool_name, invoke_kwargs.get("timeout", call_timeout), client_timeout
+                )
+            logger.error(error_msg)
+            raise self._build_execution_error(tool_call, error_msg) from e
+        return result, dispatched
 
     def _is_tool_in_mcp_server(self, id_in_tool_card):
         mcp_server_id = [mcp_server.server_id for _, mcp_server in self._mcp_servers.items()]

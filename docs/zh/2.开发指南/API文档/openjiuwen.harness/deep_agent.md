@@ -155,6 +155,20 @@ async def abort(
 
 ---
 
+### 长会话中的后台工具
+
+宿主在调用 `await agent.start(session=session)` 前注册 `set_background_turn_wakeup_callback(callback)`。回调收到会话 ID，宿主在用户输入和待答交互处理完毕后用 `stream = await agent.attach_output()` 接流。返回 `None` 表示未获得读端，可在会话可用时重试。回调可为同步或异步函数。使用 `set_background_task_state_callback(callback)` 接收进入运行和终态时的快照，使用 `set_background_output_dir_resolver(resolver)` 提供该会话可读的专属工作区。缺少目录或写盘失败时，完成通知仍携带受限摘录。
+
+受管 Shell 在前台等待期间，stdout 和 stderr 共用一份内存前缀配额与一份临时文件配额，每份为 `max_output_bytes`。两者用尽后继续排空管道，在相应的前台输出标记截断。
+
+在工具卡的 `background` 上设置 `allow_background` 和可选的 `auto_background_after_ms`。LOCAL Bash 的 `run_in_background=true` 和 PowerShell 的 `background=true` 请求立即交接。省略或传 false 仍服从已配置的前台窗口。未挂载运行时时，显式后台请求返回可恢复错误。启动回执关联原工具调用，包含 `background_task_id` 和可用的 `output_file`。完成结果通过框架来源的 `UserMessage` 投递，空闲时另开系统轮。
+
+需要按请求 ID 分流的宿主可注册 `set_background_turn_wakeup_callback(callback, require_request_id=True)`。收到唤醒后先登记该系统轮的接收者，再调用 `await attach_output(background_request_id=request_id)`。获得读端后，该轮从首帧起沿用传入的 ID。用户工作、现存读端、活动目标或待答交互占用会话时返回 `None`，宿主可在下一次准入时重试。若存在独立的空闲回收机制，可用 `has_background_work()` 检查执行和未投递通知，两者均结束后才回收会话。
+
+宿主调用 `list_background_tasks()` 获取运行中任务，或 `await cancel_background_task(task_id)` 单独取消，返回 `cancelled`、`already_terminal` 或 `not_found`。聊天 `cancel_round` 后已提交回执的后台任务仍可继续，`stop()` 清理该会话的存活执行。进程重启不恢复这些任务。
+
+---
+
 ### add_rail
 
 ```python

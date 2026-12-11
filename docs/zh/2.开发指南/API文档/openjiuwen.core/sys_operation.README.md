@@ -2,6 +2,8 @@
 
 `openjiuwen.core.sys_operation`是openJiuwen框架的系统操作模块，提供对底层系统资源的受控访问能力，包括文件系统操作、代码执行和Shell命令执行，支持本地和沙箱模式。
 
+要停止登记在某个会话 ID 下的本地 Shell 进程，协程调用 `await kill_shell_processes_for_session_async(session_id)`，同步代码调用 `kill_shell_processes_for_session(session_id)`。两者均返回成功发起终止的进程数。子会话按各自的 ID 单独登记。
+
 **Classes**：
 
 | CLASS | DESCRIPTION |

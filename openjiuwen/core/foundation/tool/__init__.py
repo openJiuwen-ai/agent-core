@@ -1,7 +1,7 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
-from openjiuwen.core.foundation.tool.base import Tool, ToolCard, Input, Output
+from openjiuwen.core.foundation.tool.base import Tool, ToolBackgroundConfig, ToolCard, Input, Output
 from openjiuwen.core.foundation.tool.function.function import LocalFunction
 from openjiuwen.core.foundation.tool.mcp.base import (
     MCPTool,
@@ -17,6 +17,7 @@ from openjiuwen.core.foundation.tool.schema import ToolInfo, ToolTimeoutResult
 from openjiuwen.core.foundation.tool.service_api.restful_api import RestfulApi, RestfulApiCard
 from openjiuwen.core.foundation.tool.tool import tool
 from openjiuwen.core.foundation.tool.form_handler.form_handler_manager import FormHandler, FormHandlerManager
+from openjiuwen.core.foundation.tool.tool_runtime import ToolExecutionHandle, ToolRegistry, ToolRuntime
 
 __all__ = [
     # constants/alias/func
@@ -30,6 +31,10 @@ __all__ = [
     "MCPTool",
     # for tool info/tool call
     "ToolCard",
+    "ToolBackgroundConfig",
+    "ToolExecutionHandle",
+    "ToolRegistry",
+    "ToolRuntime",
     "RestfulApiCard",
     "ToolInfo",
     "ToolTimeoutResult",

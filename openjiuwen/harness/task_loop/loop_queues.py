@@ -16,6 +16,8 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import List
 
+from openjiuwen.core.foundation.tool.background_notice import NoticeQueue
+
 
 @dataclass
 class LoopQueues:
@@ -28,11 +30,11 @@ class LoopQueues:
             drained by the outer task loop.
     """
 
-    steering: asyncio.Queue = field(
-        default_factory=asyncio.Queue
+    steering: NoticeQueue = field(
+        default_factory=NoticeQueue
     )
-    follow_up: asyncio.Queue = field(
-        default_factory=asyncio.Queue
+    follow_up: NoticeQueue = field(
+        default_factory=NoticeQueue
     )
 
     def push_steer(self, msg: str) -> None:

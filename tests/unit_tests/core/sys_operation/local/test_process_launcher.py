@@ -2,7 +2,8 @@
 """Host launch adapter preserves defaults and isolates concurrent tool tasks."""
 
 import asyncio
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -91,3 +92,56 @@ async def test_code_both_entries_stop_on_host_launch_failure(monkeypatch, stream
     assert "guard refused startup" in str(result)
     adapter.assert_awaited_once()
     direct.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancel_returns_before_delayed_factory_and_late_process_is_reaped(monkeypatch):
+    from openjiuwen.core.foundation.tool.background_output import ToolExecutionContext, current_execution
+    from openjiuwen.core.sys_operation.local import process_launcher
+    from openjiuwen.core.sys_operation import shell_process_registry
+
+    started, release, reaped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    proc = AsyncMock()
+    proc.communicate.side_effect = lambda: reaped.set()
+
+    async def launch():
+        started.set()
+        await release.wait()
+        return proc
+
+    terminate = AsyncMock(return_value=True)
+    monkeypatch.setattr(shell_process_registry, "terminate_shell_process_async", terminate)
+    monkeypatch.setattr(process_launcher, "_CANCEL_CLEANUP_TIMEOUT", 0.02)
+    token = current_execution.set(ToolExecutionContext(16, 4))
+    try:
+        task = asyncio.create_task(create_process(launch))
+        await asyncio.wait_for(started.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(task), 1)
+        terminate.assert_not_called()
+        release.set()
+        await asyncio.wait_for(reaped.wait(), 1)
+        terminate.assert_awaited_once_with(proc)
+    finally:
+        release.set()
+        current_execution.reset(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tree_killed", [False, True])
+async def test_windows_session_stop_awaits_tree_kill_before_child_fallback(monkeypatch, tree_killed):
+    from openjiuwen.core.sys_operation import shell_process_registry as registry
+    from openjiuwen.core.sys_operation.local.utils import AsyncProcessHandler
+
+    process = Mock(spec=asyncio.subprocess.Process)
+    process.pid, process.returncode = 42, None
+    tracked = registry.ShellProcessRegistry()
+    tracked.register("user_child", process)
+    monkeypatch.setattr(registry, "os", SimpleNamespace(name="nt"))
+    kill_tree = AsyncMock(return_value=tree_killed)
+    monkeypatch.setattr(AsyncProcessHandler, "kill_process_tree_windows", kill_tree)
+    assert await tracked.kill_session_tree_async("user") == 1
+    kill_tree.assert_awaited_once_with(42)
+    assert process.kill.call_count == int(not tree_killed)
+    assert await tracked.kill_session_tree_async("user") == 0

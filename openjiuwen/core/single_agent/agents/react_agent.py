@@ -68,6 +68,7 @@ from openjiuwen.core.foundation.llm.utils.control_tokens import (
 )
 from openjiuwen.core.foundation.prompt import PromptTemplate
 from openjiuwen.core.foundation.tool import ToolInfo
+from openjiuwen.core.foundation.tool.tool_runtime import BackgroundReceipt
 from openjiuwen.core.session import with_session
 from openjiuwen.core.session.agent import Session, create_agent_session
 from openjiuwen.core.session.checkpointer.step_storage import StepResume
@@ -2661,20 +2662,82 @@ class ReActAgent(BaseAgent):
             "system_messages": ctx.extra.get("_active_system_messages") or [],
             "tools": ctx.extra.get("_active_tools") or [],
         }
-        for tool_result, tool_message in results:
-            if tool_message is not None:
+        runtime = self.ability_manager.runtime_for_session(session)
+        if runtime is not None:
+            window = context.context_window_tokens()
+            if isinstance(window, int) and window > 0:
+                usage = getattr(getattr(ctx, "context_usage_report", None), "context_window", None)
+                used = getattr(usage, "input_tokens", None)
+                if not isinstance(used, int):
+                    used = getattr(usage, "local_estimated_input_tokens", None)
+                runtime.notice_window_tokens = min(window, max(1, window - used)) if isinstance(used, int) else window
+        receipts = []
+        eligible = False
+        try:
+            for tool_result, tool_message in results:
+                if tool_message is None:
+                    continue
+                is_receipt = runtime is not None and isinstance(tool_result, BackgroundReceipt)
+                if is_receipt:
+                    runtime.begin_receipt_write(tool_result.data["background_task_id"], context)
                 await context.add_messages(tool_message, **add_kwargs)
-
-        if skip_list:
-            await self._commit_sanitized_tool_messages(ctx, skip_list, context)
-
-        multimodal_message = self._build_multimodal_tool_results_message(
-            tool_result for tool_result, _ in results
-        )
-        if multimodal_message is not None:
-            await context.add_messages(multimodal_message, **add_kwargs)
+                if is_receipt:
+                    receipts.append(tool_result.data["background_task_id"])
+                elif runtime is not None and tool_result is not None and isinstance(tool_message.content, str):
+                    metadata = tool_message.metadata
+                    skipped = metadata.get("tool_skipped") or metadata.get("background_pending")
+                    if not skipped:
+                        eligible = True
+            if skip_list:
+                await self._commit_sanitized_tool_messages(ctx, skip_list, context)
+            multimodal_message = self._build_multimodal_tool_results_message(
+                tool_result for tool_result, _ in results
+            )
+            if multimodal_message is not None:
+                await context.add_messages(multimodal_message, **add_kwargs)
+            if runtime is not None and eligible and all(msg is not None for _, msg in results):
+                await self._deliver_background(ctx, context, runtime, ctx.claim_background_notices("steer").items,
+                                               runtime.steering, **add_kwargs)
+        finally:
+            if runtime is not None:
+                # A context processor may raise after appending the receipt. Reconcile
+                # only this batch; an uncommitted handoff is cancelled by end_turn.
+                for tool_result, _ in results:
+                    if isinstance(tool_result, BackgroundReceipt):
+                        task_id = tool_result.data["background_task_id"]
+                        if task_id in receipts:
+                            runtime.mark_receipt_written(task_id)
+                        else:
+                            await runtime.reconcile_receipt(task_id)
 
         return results
+
+    @staticmethod
+    async def _deliver_background(ctx, context, runtime, notices, queue, **kwargs):
+        request_id = runtime.turn_id
+        try:
+            message = await runtime.deliver(notices, queue, context, **kwargs)
+        except AbortError:
+            raise
+        except Exception:
+            if queue is not runtime.steering:
+                raise
+            logger.exception("Background notification context write failed during a foreground step")
+            return
+        if message is not None:
+            runtime.bind_model_sources(message.metadata["notifications"])
+        if message is None or not ctx.extra.get("_streaming"):
+            return
+        if runtime.turn_id == request_id and runtime.owns_current_execution():
+            try:
+                await ctx.session.write_stream(OutputSchema(
+                    type="background_tool_notification", index=0,
+                    payload={**message.metadata, "content": message.content, "request_id": request_id},
+                ))
+            except AbortError:
+                raise
+            except Exception:  # noqa: BLE001 - display is best effort once model context is committed
+                logger.exception("Failed to emit committed background notification on the output stream")
 
     async def _commit_sanitized_tool_messages(
             self,
@@ -3206,6 +3269,18 @@ class ReActAgent(BaseAgent):
 
                 hitl_state = self._hitl_handler.load(session)
                 interruption_state = hitl_state or self._load_interruption_state(session)
+                background = self.ability_manager.runtime_for_session(session)
+                if background is not None and background.system_claim and interruption_state is not None:
+                    # A pending question won admission after the scheduler claimed these results.
+                    # Only a genuine reply may enter the resume path.
+                    background.defer_system_turn()
+                    deferred = {"result_type": "background_turn_deferred", "output": ""}
+                    invoke_inputs.result = deferred
+                    if ctx.extra.get("_streaming"):
+                        await session.write_stream(OutputSchema(
+                            type="background_turn_deferred", index=0, payload={"request_id": background.turn_id},
+                        ))
+                    return deferred
                 if interruption_state is not None:
                     # Restore original query so MemoryRail.after_invoke writes the right UserMessage
                     ctx.extra["_original_query"] = interruption_state.original_query
@@ -3266,7 +3341,15 @@ class ReActAgent(BaseAgent):
                     )
 
                 start_iteration = 0
-                if interruption_state is not None:
+                if background is not None:
+                    background.bind_model_sources()
+                if background is not None and background.system_claim:
+                    await self._deliver_background(
+                        ctx, context, background, background.system_claim, background.follow_up,
+                        system_messages=ctx.extra["_active_system_messages"], tools=ctx.extra["_active_tools"],
+                    )
+                    background.system_claim = ()
+                elif interruption_state is not None:
                     is_tool_interruption = isinstance(interruption_state, ToolInterruptionState)
 
                     # Protocol-level resume signal (P2): emit an explicit marker
@@ -3383,7 +3466,7 @@ class ReActAgent(BaseAgent):
 
                         # Inject pending steering messages
                         # before the next model call.
-                        steering = ctx.drain_steering()
+                        steering = ctx.drain_user_steering()
                         if steering:
                             await self._admit_user_message(
                                 ctx,
@@ -3581,7 +3664,7 @@ class ReActAgent(BaseAgent):
                                     budget = _soft_stop_max_continues(ctx)
                                     if used < budget:
                                         ctx.extra[SOFT_STOP_CONTINUE_COUNT_KEY] = used + 1
-                                        if not ctx.has_pending_steering():
+                                        if not ctx.has_pending_user_steering():
                                             # Queue missing/stale or inject landed on
                                             # context only — force a steer into context.
                                             await context.add_messages(
@@ -3601,7 +3684,7 @@ class ReActAgent(BaseAgent):
                                             budget,
                                             session.get_session_id(),
                                             bool(reasoning),
-                                            ctx.has_pending_steering(),
+                                            ctx.has_pending_user_steering(),
                                         )
                                         continue
                                     await context.add_messages(

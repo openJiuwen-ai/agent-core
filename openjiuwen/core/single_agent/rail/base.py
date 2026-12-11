@@ -598,7 +598,53 @@ class AgentCallbackContext:
         window = getattr(self, "_steering_window", None)
         return window is not None and not window.current
 
-    def drain_steering(self) -> List[str]:
+    def drain_user_steering(self, limit: int | None = None) -> List[str]:
+        """Drain at most limit user entries, leaving runtime notices on the same channel."""
+        return self.drain_steering(limit)
+
+    def user_steering_pending_count(self) -> int:
+        if self._steering_queue is None or self._steering_window_is_stale():
+            return 0
+        return self._steering_queue.qsize()
+
+    def has_pending_user_steering(self) -> bool:
+        return self.has_pending_steering()
+
+    def _notice_runtime(self):
+        manager = getattr(self.agent, "ability_manager", None)
+        return manager.runtime_for_session(self.session) if manager and self.session else None
+
+    def claim_background_notices(self, channel: str, limit: int = 8):
+        """Claim an ordered batch. Confirm or release its ID after the append outcome is known."""
+        from openjiuwen.core.foundation.tool.background_notice import ClaimedBackgroundNotices
+        if channel not in ("steer", "follow_up"):
+            raise ValueError("Expected steer or follow_up")
+        runtime = self._notice_runtime()
+        if runtime is None:
+            return ClaimedBackgroundNotices()
+        queue = runtime.steering if channel == "steer" else runtime.follow_up
+        items = runtime.arbiter.claim(queue, limit)
+        return ClaimedBackgroundNotices(items, items[0].claim_id if items else None)
+
+    def commit_background_notices(self, claim_id: str):
+        """Confirm a claim after its context append has succeeded."""
+        runtime = self._notice_runtime()
+        return runtime.arbiter.by_id(claim_id, release=False) if runtime else ()
+
+    def release_background_notices(self, claim_id: str):
+        runtime = self._notice_runtime()
+        return runtime.arbiter.by_id(claim_id, release=True) if runtime else ()
+
+    def move_background_notices_to_follow_up(self, limit: int | None = None):
+        from openjiuwen.core.foundation.tool.background_notice import ClaimedBackgroundNotices
+        runtime = self._notice_runtime()
+        return ClaimedBackgroundNotices(runtime.arbiter.move_to_follow_up(limit) if runtime else ())
+
+    def has_pending_background_notices(self) -> bool:
+        runtime = self._notice_runtime()
+        return bool(runtime and (runtime.steering.has_notices() or runtime.follow_up.has_notices()))
+
+    def drain_steering(self, limit: int | None = None) -> List[str]:
         """Drain all pending steering messages.
 
         Returns:
@@ -608,7 +654,7 @@ class AgentCallbackContext:
         if self._steering_queue is None or self._steering_window_is_stale():
             return []
         msgs: List[str] = []
-        while not self._steering_queue.empty():
+        while not self._steering_queue.empty() and (limit is None or len(msgs) < limit):
             try:
                 msgs.append(
                     self._steering_queue.get_nowait()

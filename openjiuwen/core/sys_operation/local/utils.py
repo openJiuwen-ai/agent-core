@@ -6,6 +6,7 @@ import contextlib
 import os
 import shutil
 import signal
+import subprocess
 import tempfile
 from datetime import (
     datetime,
@@ -128,34 +129,18 @@ class AsyncProcessHandler:
                 return data.decode("latin-1", errors="replace")
 
     async def _kill_process_tree(self) -> None:
-        """Kill the subprocess and all its children.
+        """Kill the owned POSIX process group or run Windows taskkill asynchronously.
 
-        POSIX: killpg on the process group (requires ``start_new_session=True``
-        at spawn time for full process-tree coverage).
-
-        Windows: ``process.kill()`` is ``TerminateProcess`` on the *direct*
-        child only. Grandchildren survive as orphans: a builder that launches
-        ``officecli.exe`` would leave it running after the timeout, holding the
-        workbook files and burning CPU. Shell out to ``taskkill /T /F`` so the
-        whole tree goes down.
-
-        Async on purpose. Every caller sits on the event loop (the CancelledError
-        and timeout branches of ``invoke()`` and ``stream()``), and a synchronous
-        ``subprocess.run`` there would stall concurrent shell executions, stream
-        output and heartbeats for the whole tree-kill 闁?up to 10s when the tree
-        is large or the victim is blocked on a handle. In the CancelledError
-        branch it would also delay the outer ``anyio.fail_after`` cancellation.
+        Try the Windows tree kill while the parent PID is still alive. If the
+        tree cannot be killed, fall back to terminating the direct child.
         """
         pid = self._process.pid
         if pid is None:
             return
-        if os.name == "nt":
-            if await self._kill_process_tree_windows(pid):
-                return
         try:
             if os.name != "nt":
                 os.killpg(pid, signal.SIGKILL)
-            else:
+            elif not await self.kill_process_tree_windows(pid):
                 self._process.kill()
         except OSError:
             try:
@@ -182,7 +167,7 @@ class AsyncProcessHandler:
         return found or None
 
     @staticmethod
-    async def _kill_process_tree_windows(pid: int) -> bool:
+    async def kill_process_tree_windows(pid: int) -> bool:
         """``taskkill /T /F`` the tree rooted at *pid*.
 
         Returns ``True`` only when taskkill reported success (exit code 0), i.e.
@@ -204,6 +189,7 @@ class AsyncProcessHandler:
                 taskkill, "/PID", str(pid), "/T", "/F",
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except (OSError, ValueError):
             return False
@@ -236,8 +222,13 @@ class AsyncProcessHandler:
         # communicate()'s internally buffered data is lost when its wait_for is
         # cancelled (timeout or user cancel), so output written before the kill
         # would vanish. Reading into our own buffers keeps it recoverable.
-        stdout_buf = bytearray()
-        stderr_buf = bytearray()
+        from openjiuwen.core.foundation.tool.background_output import current_execution
+        execution = current_execution.get()
+        if execution is not None:
+            execution.has_shell_output = True
+            execution.encoding = self._encoding
+        stdout_buf = execution.stdout if execution is not None else bytearray()
+        stderr_buf = execution.stderr if execution is not None else bytearray()
 
         async def _drain(stream, buf: bytearray) -> None:
             if stream is None:
@@ -246,7 +237,10 @@ class AsyncProcessHandler:
                 chunk = await stream.read(65536)
                 if not chunk:
                     break
-                buf.extend(chunk)
+                if execution is None:
+                    buf.extend(chunk)
+                else:
+                    execution.append("stdout" if buf is stdout_buf else "stderr", chunk)
 
         readers = [
             asyncio.create_task(_drain(self._process.stdout, stdout_buf)),
@@ -254,6 +248,9 @@ class AsyncProcessHandler:
         ]
 
         def _decode(buf: bytearray) -> str:
+            if execution is not None and not execution.detached:
+                channel = "stdout" if buf is stdout_buf else "stderr"
+                return self._decode_output(execution.foreground_bytes(channel))
             return self._decode_output(buf)
 
         async def _finish_readers(grace: float) -> None:
@@ -265,6 +262,11 @@ class AsyncProcessHandler:
                         reader.cancel()
 
         try:
+            if execution is not None and execution.started is not None:
+                execution.started_at = asyncio.get_running_loop().time()
+                execution.started.set()
+                if execution.ownership_decided is not None:
+                    await execution.ownership_decided.wait()
             await asyncio.wait_for(self._process.wait(), timeout=self._overall_timeout)
         except asyncio.CancelledError:
             # WARNING: Do NOT swallow CancelledError here.
@@ -278,8 +280,16 @@ class AsyncProcessHandler:
             )
             await self._kill_process_tree()
             await _finish_readers(5)
+            if execution is not None:
+                try:
+                    await asyncio.wait_for(self._process.wait(), timeout=5)
+                except TimeoutError:
+                    sys_operation_logger.warning("Shell process %s still exiting after cancellation", self._process.pid)
+                execution.exit_code = self._process.returncode
             raise
         except asyncio.TimeoutError as ori_ex:
+            if execution is not None:
+                execution.timed_out = True
             sys_operation_logger.error("Get process result time out",
                                        event_type=LogEventType.SYS_OP_ERROR,
                                        error_message=f"Process timed out after {self._overall_timeout} seconds",

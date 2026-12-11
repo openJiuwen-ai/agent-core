@@ -288,13 +288,12 @@ BASH_PARAMS: Dict[str, Dict[str, str]] = {
     },
     "run_in_background": {
         "cn": (
-            "设为 true 以后台运行命令。"
-            "仅在不需要立即获取结果时使用，命令完成后会收到通知"
+            "会话启用后台执行时，true 返回任务 ID 并在完成时通知。"
+            "false 或省略仍受已配置的前台等待阈值约束。"
         ),
         "en": (
-            "Set to true to run this command in the background. "
-            "Only use this if you don't need the result immediately "
-            "and are OK being notified when the command completes later"
+            "In a background-enabled session, true returns a task ID and completion notice. "
+            "False or omission still observes the configured foreground wait limit."
         ),
     },
     "workdir": {

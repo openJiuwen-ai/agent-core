@@ -5,9 +5,9 @@ import inspect
 import asyncio
 from abc import ABCMeta, abstractmethod
 from functools import wraps
-from typing import Any, AsyncIterator, Dict, Type
+from typing import Any, AsyncIterator, Dict, Literal, Type
 from typing import TypeVar
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from openjiuwen.core.common import BaseCard
 from openjiuwen.core.common.exception.codes import StatusCode
@@ -20,7 +20,19 @@ Input = TypeVar('Input', contravariant=True)
 Output = TypeVar('Output', contravariant=True)
 
 
+class ToolBackgroundConfig(BaseModel):
+    """Developer policy for the background runtime; never part of the LLM schema."""
+
+    model_config = ConfigDict(validate_assignment=True)
+    allow_background: bool = False
+    auto_background_after_ms: int | None = Field(default=None, gt=0)
+    max_output_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
+    excerpt_max_chars: int = Field(default=4000, gt=0)
+    excerpt_mode: Literal["tail", "head_tail"] = "head_tail"
+
+
 class ToolCard(BaseCard):
+    background: ToolBackgroundConfig = Field(default_factory=ToolBackgroundConfig)
     input_params: Dict[str, Any] | Type[BaseModel] = Field(default_factory=dict)
     properties: Dict[str, Any] = Field(default_factory=dict)
     parallel_safe: bool = Field(
@@ -192,6 +204,21 @@ class Tool(metaclass=_ToolMeta):
     def is_parallel_safe(self) -> bool:
         """Return whether this tool may run concurrently with sibling tool calls."""
         return bool(getattr(self.card, "parallel_safe", True))
+
+    @staticmethod
+    def render_for_llm(output: Output) -> str:
+        """Render a completed execution before generating a bounded notice."""
+        data = getattr(output, "data", None)
+        if isinstance(data, dict) and "content" in data:
+            return str(data["content"] or "")
+        if getattr(output, "success", True) is False:
+            return str(getattr(output, "error", "") or "")
+        return str(output)
+
+    @staticmethod
+    def supports_background_execution() -> bool:
+        """An opted-in tool may narrow support for its current execution backend."""
+        return True
 
     @abstractmethod
     async def invoke(self, inputs: Input, **kwargs) -> Output:

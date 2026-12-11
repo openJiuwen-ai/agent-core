@@ -17,6 +17,7 @@ from typing import (
 )
 
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.foundation.tool.tool_runtime import bind_tool_round
 from openjiuwen.core.common.security.user_config import UserConfig
 from openjiuwen.core.controller.modules.task_scheduler import (
     TaskExecutor,
@@ -222,9 +223,8 @@ class TaskLoopEventExecutor(TaskExecutor):
         after_fired = False
         try:
             try:
-                result = await agent.react_agent.invoke(
-                    effective, session, _streaming=True
-                )
+                with bind_tool_round(task_id):
+                    result = await agent.react_agent.invoke(effective, session, _streaming=True)
             finally:
                 if steering_window is not None:
                     steering_window.finish()
