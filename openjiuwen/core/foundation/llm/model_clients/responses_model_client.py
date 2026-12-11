@@ -20,13 +20,11 @@ from openjiuwen.core.foundation.llm.reasoning import (
     REASONING_CONFIG_IGNORED,
     UNSET_REASONING,
     apply_reasoning_plan,
-    provider_key,
     resolve_reasoning_plan,
 )
-from openjiuwen.core.foundation.llm.schema.config import LLMApiMode, ModelClientConfig, ModelRequestConfig, ProviderType
+from openjiuwen.core.foundation.llm.schema.config import LLMApiMode, ModelClientConfig, ModelRequestConfig
 from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, BaseMessage
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
-from openjiuwen.core.foundation.llm.utils.endpoint_profiles import CHATGPT_RESPONSES_RULES, resolve_responses_rules
 from openjiuwen.core.foundation.llm.utils.openai_urls import is_openai_api_host
 from openjiuwen.core.foundation.llm.utils.provider_error import format_provider_exception
 from openjiuwen.core.foundation.llm.utils.provider_utils import (
@@ -35,18 +33,28 @@ from openjiuwen.core.foundation.llm.utils.provider_utils import (
     should_omit_authorization,
 )
 from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
-from openjiuwen.core.foundation.llm.utils.responses_items import reply_origin, without_reply_items
-from openjiuwen.core.foundation.llm.utils.responses_plan import resolve_request_plan
+from openjiuwen.core.foundation.llm.utils.responses_items import without_reply_items
+from openjiuwen.core.foundation.llm.utils.responses_plan import (
+    ResponsesRequestPlan,
+    request_origin,
+    resolve_request_plan,
+)
 from openjiuwen.core.foundation.llm.utils.responses_settings import (
     TRIED_FIELDS,
     choose_reasoning,
     take_chat_only_settings,
+    turns_thinking_off,
+    turns_thinking_on_without_effort,
 )
 from openjiuwen.core.foundation.llm.utils.responses_transport import (
     OpenAIAccountResponsesTransport,
     SharedResponsesClients,
 )
-from openjiuwen.core.foundation.llm.utils.responses_utils import OpenAIAccountResponsesError, build_request_body
+from openjiuwen.core.foundation.llm.utils.responses_utils import (
+    OpenAIAccountResponsesError,
+    build_request_body,
+    expand_nested_extra_body,
+)
 from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.runner.callback import trigger
@@ -57,6 +65,9 @@ from openjiuwen.core.runner.callback.events import LLMCallEvents
 # transport and keyed by ``connection_key``, with one client per event loop. ResponsesModelClient and
 # OpenAIModelClient both hold this one object, so either class's aclose/aclose_connections closes it.
 RESPONSES_CLIENT_CACHE = SharedResponsesClients()
+
+# What a request lists in ``include`` to get each reasoning item's sealed copy back.
+_SEALED_COPY_INCLUDE = "reasoning.encrypted_content"
 
 
 @dataclass(frozen=True)
@@ -285,6 +296,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
         extra_body = kwargs.pop("extra_body", None)
         tool_choice = kwargs.pop("tool_choice", "auto")
         parallel_tool_calls = kwargs.pop("parallel_tool_calls", True)
+        include_reasoning_set = "include_reasoning_encrypted_content" in kwargs
         include_reasoning = kwargs.pop(
             "include_reasoning_encrypted_content", defaults.include_reasoning_encrypted_content
         )
@@ -350,10 +362,37 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
         )
         if "reasoning" not in reasoning_params and defaults.reasoning is not None and reasoning_left_unset:
             reasoning = dict(defaults.reasoning)
+        plan = resolve_request_plan(self.model_client_config, model=final_model)
         # Body fields from the reasoning plan first; the model config and then the call override them.
         resolved_extra_body = dict(reasoning_params.get("extra_body") or {})
         resolved_extra_body.update(request_extra)
         resolved_extra_body.update(extra_body or {})
+        # A reasoning dict in an extra body replaces the planned one whole, so the asks follow what is sent.
+        sent_extra_body = expand_nested_extra_body(resolved_extra_body)
+        reasoning_in_extra_body = "reasoning" in sent_extra_body
+        sent_reasoning = sent_extra_body["reasoning"] if reasoning_in_extra_body else reasoning
+        thinking_on = turns_thinking_on_without_effort(planned_reasoning)
+        if sent_reasoning is None and thinking_on:
+            # Thinking on with the model's own effort sends no reasoning dict; the asks start one.
+            sent_reasoning = {}
+        if _asks_for_reasoning_items(plan, sent_reasoning, thinking_on=thinking_on):
+            # Ask for what later turns send back (design 5.4). A setting the caller made wins.
+            sent_reasoning = dict(sent_reasoning)
+            if "summary" not in sent_reasoning:
+                sent_reasoning["summary"] = "auto"
+            if final_model.lower().startswith(plan.rules.all_turns_models):
+                sent_reasoning.setdefault("context", "all_turns")
+            if reasoning_in_extra_body:
+                resolved_extra_body["reasoning"] = sent_reasoning
+            else:
+                reasoning = sent_reasoning
+            if not include_reasoning_set:
+                include_reasoning = True
+        caller_include = sent_extra_body.get("include")
+        # The caller's own include list (or tuple) would replace the ask for the sealed copy; it joins it instead.
+        joins_caller_include = isinstance(caller_include, (list, tuple)) and _SEALED_COPY_INCLUDE not in caller_include
+        if include_reasoning and plan.options.reasoning_replay != "off" and joins_caller_include:
+            resolved_extra_body["include"] = [*caller_include, _SEALED_COPY_INCLUDE]
 
         return build_request_body(
             model=final_model,
@@ -368,7 +407,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             tool_choice=tool_choice,
             parallel_tool_calls=parallel_tool_calls,
             extra_body=resolved_extra_body or None,
-            plan=resolve_request_plan(self.model_client_config, model=final_model),
+            plan=plan,
         )
 
     def _make_responses_transport(self, *, timeout: Optional[float]) -> OpenAIAccountResponsesTransport:
@@ -415,18 +454,8 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
         return is_openai_api_host(self.model_client_config.api_base)
 
     def _reply_origin(self, body: Mapping[str, Any]) -> dict[str, str]:
-        """Where the reply to ``body`` comes from, saved with its items (see ``responses_items``).
-
-        The provider is named as the rules row is picked, so the ChatGPT login is
-        ``openaiaccount`` whether it is set by provider or by auth mode.
-        """
-        config = self.model_client_config
-        chatgpt_login = resolve_responses_rules(config) is CHATGPT_RESPONSES_RULES
-        return reply_origin(
-            provider=ProviderType.OpenAIAccount.value.lower() if chatgpt_login else provider_key(config),
-            api_base=config.api_base,
-            model=str(body.get("model") or ""),
-        )
+        """Where the reply to ``body`` comes from, saved with its items (see ``request_origin``)."""
+        return request_origin(self.model_client_config, model=str(body.get("model") or ""))
 
     @staticmethod
     def _logger():
@@ -751,3 +780,16 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             is_stream=is_stream,
             exception=format_provider_exception(error),
         )
+
+
+def _asks_for_reasoning_items(plan: ResponsesRequestPlan, reasoning: Any, *, thinking_on: bool) -> bool:
+    """Whether a request asks for the reasoning items later turns send back.
+
+    Only a reasoning request does: a ``reasoning`` dict that doesn't turn thinking off, or thinking
+    on with no effort (``thinking_on``, which sends an empty dict). Thinking off (``effort:
+    "none"``, or a raw dict such as ``{"enabled": False}``) and no reasoning setting don't count.
+    The endpoint's row must take the asks, and ``reasoning_replay`` must not be ``"off"``.
+    """
+    if plan.options.reasoning_replay == "off" or not plan.rules.request_reasoning_items:
+        return False
+    return isinstance(reasoning, Mapping) and (bool(reasoning) or thinking_on) and not turns_thinking_off(reasoning)

@@ -2,7 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 from copy import deepcopy
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -24,16 +24,47 @@ class ResponsesEndpointRules(BaseModel):
     Each endpoint profile carries its row, and :func:`resolve_responses_rules` picks the row
     for a model config. A field arrives with the feature that reads it; the ``default`` row
     keeps today's requests.
+
+    Attributes:
+        reasoning_replay: How an earlier reply's reasoning goes back (design 5.4):
+
+            - ``"sealed"``: the saved reasoning item, whole, when it holds a sealed copy
+              (``encrypted_content`` or ``signature``) and came from the same provider, host
+              and model. Otherwise its readable text goes as a short assistant message
+              marked as earlier reasoning.
+            - ``"sealed_or_own_text"``: the same, but the model that wrote readable reasoning
+              with no sealed copy gets it back as a reasoning item holding the text.
+            - ``"sealed_or_text"``: the same, but the fallback is always a reasoning item
+              holding only the readable text.
+            - ``"text"``: always a reasoning item holding only the readable text; never a
+              sealed copy.
+            - ``"none"``: nothing (today's request).
+        request_reasoning_items: A reasoning request asks for a readable summary and the
+            sealed copy (``reasoning.summary``, ``include``), so later turns can send them back.
+        all_turns_models: Model name prefixes that document ``reasoning.context``; a reasoning
+            request to one of them sends ``"all_turns"``, so earlier turns' reasoning is used.
+        reasoning_item_ids: A reasoning item rebuilt from readable text carries an ``id``: the
+            saved one when it goes back to the model that wrote it, else a fresh ``rs_`` id.
+            Servers that read ``input`` with OpenAI's types (vLLM, SGLang) require one.
+        model_variants: A model name may end in a variant (OpenRouter's ``:free``, ``:nitro``, ...),
+            which is left out when the model that answered is compared with the one requested.
     """
 
     model_config = ConfigDict(frozen=True)
 
     name: str = "default"
+    reasoning_replay: Literal["sealed", "sealed_or_own_text", "sealed_or_text", "text", "none"] = "none"
+    request_reasoning_items: bool = False
+    all_turns_models: tuple[str, ...] = ()
+    reasoning_item_ids: bool = False
+    model_variants: bool = False
 
 
 DEFAULT_RESPONSES_RULES = ResponsesEndpointRules()
 # The ChatGPT-login backend has no endpoint profile of its own.
-CHATGPT_RESPONSES_RULES = ResponsesEndpointRules(name="chatgpt")
+CHATGPT_RESPONSES_RULES = ResponsesEndpointRules(
+    name="chatgpt", reasoning_replay="sealed", request_reasoning_items=True
+)
 
 
 class EndpointProfile(BaseModel):
@@ -68,23 +99,50 @@ MESSAGE_TRANSFORMS: dict[str, Callable[[list[dict]], list[dict]]] = {
 
 
 ENDPOINT_PROFILES: dict[str, EndpointProfile] = {
-    "openai": EndpointProfile(name="openai", responses_rules=ResponsesEndpointRules(name="openai")),
+    "openai": EndpointProfile(
+        name="openai",
+        responses_rules=ResponsesEndpointRules(
+            name="openai",
+            reasoning_replay="sealed",
+            request_reasoning_items=True,
+            # GPT-5.6 models default to "all_turns"; GPT-6.1 Sol supports it too.
+            all_turns_models=("gpt-5.6", "gpt-6.1-sol"),
+        ),
+    ),
     "openai_compatible": EndpointProfile(name="openai_compatible"),
-    "deepseek": EndpointProfile(name="deepseek", responses_rules=ResponsesEndpointRules(name="deepseek")),
-    "openrouter": EndpointProfile(name="openrouter", responses_rules=ResponsesEndpointRules(name="openrouter")),
+    "deepseek": EndpointProfile(
+        name="deepseek", responses_rules=ResponsesEndpointRules(name="deepseek", reasoning_replay="text")
+    ),
+    "openrouter": EndpointProfile(
+        name="openrouter",
+        # OpenRouter takes earlier items back unchanged, so a model's own readable reasoning goes as an item.
+        responses_rules=ResponsesEndpointRules(
+            name="openrouter", reasoning_replay="sealed_or_own_text", request_reasoning_items=True, model_variants=True
+        ),
+    ),
     "siliconflow": EndpointProfile(name="siliconflow"),
-    "dashscope": EndpointProfile(name="dashscope", responses_rules=ResponsesEndpointRules(name="dashscope")),
-    "moonshot": EndpointProfile(name="moonshot", responses_rules=ResponsesEndpointRules(name="moonshot")),
+    "dashscope": EndpointProfile(
+        name="dashscope",
+        responses_rules=ResponsesEndpointRules(name="dashscope", reasoning_replay="sealed_or_text"),
+    ),
+    "moonshot": EndpointProfile(
+        name="moonshot", responses_rules=ResponsesEndpointRules(name="moonshot", reasoning_replay="text")
+    ),
     "minimax": EndpointProfile(name="minimax"),
     "modelarts": EndpointProfile(name="modelarts"),
     "qianfan": EndpointProfile(name="qianfan"),
     "volcengine": EndpointProfile(name="volcengine"),
-    "zhipu": EndpointProfile(name="zhipu", responses_rules=ResponsesEndpointRules(name="zhipu")),
+    "zhipu": EndpointProfile(
+        name="zhipu", responses_rules=ResponsesEndpointRules(name="zhipu", reasoning_replay="text")
+    ),
     "mimo": EndpointProfile(name="mimo"),
     # Self-hosted vLLM/SGLang-style OpenAI-compatible gateways. These honor
     # enable_thinking / chat_template_kwargs instead of the official vendor
     # thinking controls, regardless of which model family they serve.
-    "vllm": EndpointProfile(name="vllm", responses_rules=ResponsesEndpointRules(name="vllm")),
+    "vllm": EndpointProfile(
+        name="vllm",
+        responses_rules=ResponsesEndpointRules(name="vllm", reasoning_replay="text", reasoning_item_ids=True),
+    ),
     "ollama": EndpointProfile(
         name="ollama",
         default_api_base="http://localhost:11434/v1",
@@ -93,7 +151,12 @@ ENDPOINT_PROFILES: dict[str, EndpointProfile] = {
         name="lmstudio",
         default_api_base="http://localhost:1234/v1",
     ),
-    "sglang": EndpointProfile(name="sglang", responses_rules=ResponsesEndpointRules(name="sglang")),
+    "sglang": EndpointProfile(
+        name="sglang",
+        responses_rules=ResponsesEndpointRules(
+            name="sglang", reasoning_replay="sealed_or_text", reasoning_item_ids=True
+        ),
+    ),
 }
 
 

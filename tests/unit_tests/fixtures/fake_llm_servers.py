@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, AsyncIterator, Literal, Optional, Union
 
 import httpx
@@ -193,6 +193,7 @@ class _Reply:
     error_message: str = ""
     text: str = ""
     reasoning: str = ""
+    sealed_reasoning: str = ""
     tool_calls: tuple[FakeToolCall, ...] = ()
     fault: Optional[StreamFault] = None
 
@@ -204,6 +205,8 @@ class FakeModelServer:
         self.requests: list[RecordedRequest] = []
         # Scripted faults that could not fire, one line each.
         self.unfired_faults: list[str] = []
+        # Send a Responses reply's sealed reasoning only when the request's ``include`` asks for it, as OpenAI does.
+        self.seal_only_when_asked = False
         self._replies: list[_Reply] = []
 
     def add_reply(
@@ -211,15 +214,26 @@ class FakeModelServer:
         *,
         text: str = "",
         reasoning: str = "",
+        sealed_reasoning: str = "",
         tool_calls: tuple[FakeToolCall, ...] | list[FakeToolCall] = (),
         fault: Optional[StreamFault] = None,
     ) -> None:
         """Queue the next answer.
 
         ``reasoning`` goes out as Chat ``reasoning_content`` (the DeepSeek
-        style) or as a Responses reasoning summary.
+        style) or as a Responses reasoning summary. ``sealed_reasoning`` is
+        the Responses reasoning item's ``encrypted_content``, in its done event;
+        without ``reasoning`` the item has no summary, as when none is asked for.
         """
-        self._replies.append(_Reply(text=text, reasoning=reasoning, tool_calls=tuple(tool_calls), fault=fault))
+        self._replies.append(
+            _Reply(
+                text=text,
+                reasoning=reasoning,
+                sealed_reasoning=sealed_reasoning,
+                tool_calls=tuple(tool_calls),
+                fault=fault,
+            )
+        )
 
     def add_error(self, status: int, message: str = "fake provider error") -> None:
         """Queue an HTTP error answer."""
@@ -258,6 +272,8 @@ class FakeModelServer:
         model = str(body.get("model") or "")
         number = len(self.requests)
         if path.endswith("/responses"):
+            if self.seal_only_when_asked and _SEALED_COPY_INCLUDE not in (body.get("include") or []):
+                reply = replace(reply, sealed_reasoning="")
             events = _responses_events(reply, model, number)
         elif body.get("stream"):
             include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
@@ -332,6 +348,9 @@ async def fake_model_server(monkeypatch) -> AsyncIterator[FakeModelServer]:
     yield server
     await reset_model_client_caches()
     server.assert_every_fault_fired()
+
+
+_SEALED_COPY_INCLUDE = "reasoning.encrypted_content"
 
 
 def _json_or_none(content: bytes) -> Any:
@@ -425,18 +444,20 @@ def _responses_events(reply: _Reply, model: str, number: int) -> list[bytes]:
         events.append({"type": "response.output_item.done", "output_index": index, "item": done})
         output.append(done)
 
-    if reply.reasoning:
+    if reply.reasoning or reply.sealed_reasoning:
         part = {"type": "summary_text", "text": reply.reasoning}
         item = {"id": f"rs_fake_{number}", "type": "reasoning", "summary": []}
+        sealed = {"encrypted_content": reply.sealed_reasoning} if reply.sealed_reasoning else {}
+        summary_events = [
+            {"type": "response.reasoning_summary_part.added", "summary_index": 0, "part": {**part, "text": ""}},
+            {"type": "response.reasoning_summary_text.delta", "summary_index": 0, "delta": reply.reasoning},
+            {"type": "response.reasoning_summary_text.done", "summary_index": 0, "text": reply.reasoning},
+            {"type": "response.reasoning_summary_part.done", "summary_index": 0, "part": part},
+        ]
         add_item(
             item,
-            [
-                {"type": "response.reasoning_summary_part.added", "summary_index": 0, "part": {**part, "text": ""}},
-                {"type": "response.reasoning_summary_text.delta", "summary_index": 0, "delta": reply.reasoning},
-                {"type": "response.reasoning_summary_text.done", "summary_index": 0, "text": reply.reasoning},
-                {"type": "response.reasoning_summary_part.done", "summary_index": 0, "part": part},
-            ],
-            {**item, "summary": [part]},
+            summary_events if reply.reasoning else [],
+            {**item, "summary": [part] if reply.reasoning else [], **sealed},
         )
     if reply.text:
         part = {"type": "output_text", "text": reply.text, "annotations": []}

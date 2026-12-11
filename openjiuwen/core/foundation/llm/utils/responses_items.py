@@ -31,7 +31,7 @@ Stores keep the items whole. A Chat request and the logs leave them out
 from __future__ import annotations
 
 import copy
-from typing import Any, Iterable, Mapping
+from typing import Any, Container, Iterable, Mapping, Optional
 from urllib.parse import urlparse
 
 from openjiuwen.core.foundation.llm.schema.message import BaseMessage
@@ -39,6 +39,8 @@ from openjiuwen.core.foundation.llm.schema.message import BaseMessage
 RESPONSES_ITEMS_KEY = "responses_items"
 RESPONSES_ITEMS_VERSION = 1
 
+# Fields of a reasoning item that hold a sealed copy: OpenAI's, and the one OpenRouter uses for some models.
+_SEALED_FIELDS = ("encrypted_content", "signature")
 # Fields a saved item keeps, by item type. Any other type is kept whole.
 _KEPT_FIELDS = {
     "message": ("role", "status", "phase"),
@@ -51,13 +53,25 @@ def saved_reply_items(
     *,
     origin: Mapping[str, str],
     reasoning_tokens: int,
+    text_streamed: Container[int] = (),
 ) -> dict[str, Any]:
-    """The ``responses_items`` value for a reply's output items (anything but a dict is skipped)."""
+    """The ``responses_items`` value for a reply's output items.
+
+    Anything but a dict is skipped, and so is a message item the reply got no text for: saved, it
+    would look like a message whose text was removed later, and the reasoning before it would be
+    dropped instead of going before the next item. A stream may send a message's text only as
+    deltas, so a message item without text of its own is kept when its place in ``items`` is in
+    ``text_streamed``.
+    """
     return {
         "version": RESPONSES_ITEMS_VERSION,
         "origin": dict(origin),
         "reasoning_tokens": reasoning_tokens,
-        "items": [_saved_item(item) for item in items if isinstance(item, dict)],
+        "items": [
+            _saved_item(item)
+            for place, item in enumerate(items)
+            if isinstance(item, dict) and (place in text_streamed or not _is_empty_message(item))
+        ],
     }
 
 
@@ -103,6 +117,50 @@ def reply_items_summary(metadata: Any) -> Any:
     return {**metadata, RESPONSES_ITEMS_KEY: summary}
 
 
+def saved_items_value(metadata: Any) -> Optional[Mapping[str, Any]]:
+    """The saved reply items in ``metadata`` when agent-core can read them (version 1 with an
+    ``items`` list), else None."""
+    if not isinstance(metadata, Mapping):
+        return None
+    saved = metadata.get(RESPONSES_ITEMS_KEY)
+    if not isinstance(saved, Mapping) or saved.get("version") != RESPONSES_ITEMS_VERSION:
+        return None
+    return saved if isinstance(saved.get("items"), list) else None
+
+
+def reasoning_texts(item: Mapping[str, Any]) -> list[str]:
+    """Readable reasoning of a reasoning item, one entry per non-empty part.
+
+    Some providers (DeepSeek and GLM, for example) send it as ``content[]`` ``reasoning_text``
+    parts, others as ``summary`` parts. An item with both usually holds the same reasoning twice,
+    or a summary of the raw text, so ``content`` is used when it has text, else ``summary``.
+    """
+    texts: list[str] = []
+    content = item.get("content")
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, Mapping) and part.get("type") == "reasoning_text" and part.get("text"):
+                texts.append(str(part.get("text")))
+
+    summary = item.get("summary")
+    if not texts and isinstance(summary, list):
+        for part in summary:
+            if isinstance(part, str) and part:
+                texts.append(part)
+            elif isinstance(part, Mapping) and part.get("text"):
+                texts.append(str(part.get("text")))
+
+    text = item.get("text")
+    if text:
+        texts.append(str(text))
+    return texts
+
+
+def is_sealed_reasoning(item: Mapping[str, Any]) -> bool:
+    """Whether a reasoning item holds a sealed copy, readable only by the model that wrote it."""
+    return any(item.get(name) for name in _SEALED_FIELDS)
+
+
 def _without_items(message: Any) -> Any:
     if isinstance(message, BaseMessage):
         metadata = message.metadata
@@ -116,6 +174,17 @@ def _without_items(message: Any) -> Any:
     if isinstance(message, dict):
         return {**message, "metadata": rest}
     return message.model_copy(update={"metadata": rest})
+
+
+def _is_empty_message(item: Mapping[str, Any]) -> bool:
+    """Whether an output item is a message with no text in any part (``output_text`` or ``refusal``)."""
+    if item.get("type") != "message":
+        return False
+    content = item.get("content")
+    if isinstance(content, str):
+        return not content
+    parts = content if isinstance(content, list) else []
+    return not any(isinstance(part, Mapping) and (part.get("text") or part.get("refusal")) for part in parts)
 
 
 def _saved_item(item: dict[str, Any]) -> dict[str, Any]:
