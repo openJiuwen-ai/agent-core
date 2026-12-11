@@ -61,6 +61,7 @@ from openjiuwen.core.runner.callback.framework import AsyncCallbackFramework
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.session.stream import OutputSchema
+from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
 from openjiuwen.core.single_agent.interrupt.response import InterruptKind
 from openjiuwen.core.single_agent.interrupt.state import (
     INTERRUPTION_KEY,
@@ -190,7 +191,6 @@ class NativeHarness(DeepAgent):
         agent_spec: "DeepAgentSpec",
         build_context: "BuildContext | None" = None,
         extra_rails: "list[AgentRail] | None" = None,
-        is_team_agent: bool = False,
     ) -> None:
         """Initialize a NativeHarness that configures itself from a spec.
 
@@ -207,9 +207,6 @@ class NativeHarness(DeepAgent):
             extra_rails: Additional rails not declared in ``agent_spec.rails``
                 (transitional team-side rails; folded into the spec later).
                 Mounted after the spec rails.
-            is_team_agent: Whether this harness is owned by ``TeamHarness``.
-                Standalone NativeHarness consumers keep the normal prompt event
-                path; team-owned harnesses render their member-local builder.
         """
         from openjiuwen.harness.factory import apply_deep_agent_parts
 
@@ -221,7 +218,6 @@ class NativeHarness(DeepAgent):
 
         self._agent_spec = agent_spec
         self._build_context = build_context
-        self._is_team_agent = is_team_agent
         self._extra_rails: list[AgentRail] = list(extra_rails) if extra_rails else []
         self._session: Session | None = None
         self.track_completed_turn_fork = False
@@ -278,15 +274,14 @@ class NativeHarness(DeepAgent):
         self.add_rail(self._snapshot_rail)
 
     def _wire_inner_react_agent(self, react_agent: Any) -> None:
-        """Apply harness-local prompt and usage identity to an inner agent."""
+        """Apply harness-local usage attribution to an inner agent."""
         react_agent.set_runtime_context(
-            is_team_agent=self._is_team_agent,
             usage_build_context=self._build_context,
             usage_agent_id=self.card.id,
         )
 
     def _create_react_agent(self) -> Any:
-        """Create an inner agent while preserving the harness mode contract."""
+        """Create an inner agent with harness-owned usage attribution."""
         react_agent = super()._create_react_agent()
         self._wire_inner_react_agent(react_agent)
         return react_agent
@@ -467,7 +462,7 @@ class NativeHarness(DeepAgent):
                 await self._setup_goal(self._session, self._goal_stop_config)
 
             self._st.supervisor_task = asyncio.create_task(
-                self._supervisor(),
+                self._supervisor(self._session),
                 name=f"native_harness_supervisor[{self.session_id}]",
             )
             self._forwarder_task = asyncio.create_task(
@@ -613,16 +608,17 @@ class NativeHarness(DeepAgent):
             Runner.resource_mgr.remove_sys_operation(sys_op.id)
 
     async def close_team_memory(self) -> None:
-        """Drain this responder's memory rails and return their runtime leases.
+        """Retire this responder's Rails; background cleanup returns their leases.
 
         Also used before replacing a terminated native; unlike dispose, this
         preserves sys_operation and other resources reused by the next cycle.
+        Pending memory writes never delay this caller or the next native.
         """
         from openjiuwen.harness.rails.memory.jiuwen_team_memory_rail import JiuwenTeamMemoryRail
 
         for rail in self.find_rails_by_type((JiuwenTeamMemoryRail,)):
             try:
-                await rail.aclose()
+                rail.close_in_background()
             except Exception:
                 logger.exception("[NativeHarness] closing team memory failed")
 
@@ -955,8 +951,11 @@ class NativeHarness(DeepAgent):
     # Supervisor main loop
     # ------------------------------------------------------------------
 
-    async def _supervisor(self) -> None:
+    async def _supervisor(self, session: Session) -> None:
         """Main supervisor coroutine; sole writer of HarnessInternalState."""
+        # This loop drives the inner ReActAgent directly, bypassing the
+        # AgentRuntime registration in DeepAgent.invoke().
+        self._bind_session_runtime(session)
         self._started_event.set()
         crashed_cmd: Any = None
         crash_exc: BaseException | None = None
@@ -976,6 +975,7 @@ class NativeHarness(DeepAgent):
             logger.exception("[NativeHarness] supervisor crashed; terminating")
             self._st.phase = HarnessState.TERMINATED
         finally:
+            get_agent_runtime().unbind(session.get_session_id(), self)
             # Resolve every ack that will otherwise never be answered, so no
             # external caller hangs forever. Covers the crashed command and
             # anything queued behind it (including commands queued after Stop).
@@ -1136,6 +1136,14 @@ class NativeHarness(DeepAgent):
                 # Keep one FIFO for all deferred inputs so different contexts
                 # cannot overtake same-context messages queued before them.
                 self._st.pending_queue.append(msg)
+        elif phase is HarnessState.PAUSING:
+            # A cooperative pause is armed: the round ends at its next
+            # model-call boundary. Do not steer into a round the user asked to
+            # stop — the queue would outlive that round's settle, and the
+            # pause branch returns before the steer rescue runs. Queue instead:
+            # the round ``resume()`` continues first, and the settle after it
+            # admits the input as a follow-up round.
+            self._st.pending_queue.append(msg)
         elif phase is HarnessState.PAUSED:
             # Warm/interrupt resume via send bypasses resume(); the spent
             # PAUSE mark must not survive into the resumed round, or a later
@@ -1456,6 +1464,33 @@ class NativeHarness(DeepAgent):
         if result_type == "interrupt" or coordinator.is_aborted:
             await self._transition(HarnessState.IDLE)
             return
+
+        # Rescue steers that landed after the ReAct loop's final queue check
+        # but before this settle: the mailbox already marked them read, so no
+        # poll would ever re-deliver them, and without this hand-off nothing
+        # else starts a round. Follow-ups get the same rescue via
+        # ``_drain_pending_follow_ups``; this closes the symmetric hole on
+        # the steering queue, where a team relay would otherwise stall with
+        # the stranded baton message consumed but never delivered.
+        # Appended after whatever already queued: the steer arrived later than
+        # any earlier deferred input, and the follow-up admission below keeps
+        # the queue's own FIFO within one batch.
+        rescued = self._rescue_unconsumed_steers()
+        if rescued:
+            logger.info(
+                "[NativeHarness] round_id=%s rescued %s unconsumed steer(s) into follow-up admission",
+                cmd.round_id,
+                len(rescued),
+            )
+            for item in rescued:
+                content = item.content if isinstance(item, SteeringInput) else str(item)
+                run_context = item.run_context if isinstance(item, SteeringInput) else None
+                self._st.pending_queue.append(InboxMessage(
+                    seq=self._st.next_seq(),
+                    content=content,
+                    immediate=False,
+                    run_context=run_context,
+                ))
 
         # Decision priority (matches _run_task_loop):
         #   follow-up (external immediate=False sends) > remaining task-plan task.
@@ -2051,6 +2086,19 @@ class NativeHarness(DeepAgent):
             return True
         return False
 
+    def _rescue_unconsumed_steers(self) -> list[str | SteeringInput]:
+        """Drain steers never delivered to a model call, oldest first.
+
+        Safe only on the supervisor task (round settle): ``_push_steer`` writes
+        from the same task, and the inner loop that drains the queue per model
+        call has already exited with the round. Used by ``_settle_round_done``
+        to hand late steers to the follow-up admission; the cooperative-pause
+        branch returns before that point, so steers queued under a pause stay
+        in the shared queue for the round ``resume()`` continues.
+        """
+        controller = self.loop_controller
+        return controller.drain_steering() if controller is not None else []
+
     def _drain_pending_follow_ups(self, session: Session) -> list[str] | None:
         """Drain every queued follow-up as the next round's batch of inputs.
 
@@ -2092,11 +2140,16 @@ class NativeHarness(DeepAgent):
         return batch
 
     def _drain_follow_ups_discard(self, session: Session) -> None:
-        """Drop all queued follow-ups (LoopQueues + state) on graceful stop."""
+        """Drop all queued follow-ups (LoopQueues + state) on graceful stop.
+
+        A steer stranded by the same stop is dropped with them: the user asked
+        to stop, so no unconsumed steering message may drive a later round.
+        """
         self._st.pending_queue.clear()
         controller = self.loop_controller
         if controller is not None:
             controller.drain_follow_up()
+            controller.drain_steering()
         st = self.load_state(session)
         if st.pending_follow_ups:
             st.pending_follow_ups.clear()

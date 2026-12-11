@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from itertools import islice
+import time
 from typing import TYPE_CHECKING, Any
 
 from openjiuwen.core.common.exception.codes import StatusCode
@@ -20,6 +21,10 @@ from openjiuwen.core.single_agent.rail.base import (
 )
 from openjiuwen.harness.moa.config import MoAConfig
 from openjiuwen.harness.moa.consultation import prepare_reference
+from openjiuwen.harness.moa.delivery import deliver_history
+from openjiuwen.harness.moa.evidence import (
+    MESSAGE_ID, REFERENCE_METADATA, build_jev_state, freeze_history, reference_metadata,
+)
 from openjiuwen.harness.moa.proposal import ProposalModel
 from openjiuwen.harness.moa.skill_mount import ConsultationSkillMount
 from openjiuwen.harness.moa.state import (
@@ -52,7 +57,8 @@ class MoARail(DeepAgentRail):
         self._tool: ConsultReferenceModels | None = None
         self._states: dict[str, MoAState] = {}
         self._skill_mount = (
-            ConsultationSkillMount(config.consultation_skill_dir) if config.mode == "aggregator_on_demand" else None
+            ConsultationSkillMount(config.consultation_skill_dir)
+            if config.mode in ("aggregator_on_demand", "jev_routed") else None
         )
 
     @property
@@ -78,7 +84,7 @@ class MoARail(DeepAgentRail):
             raise AbortError(reason=str(exc), cause=exc) from exc
 
     def init(self, agent: Any) -> None:
-        if self._config.mode == "aggregator_on_demand":
+        if self._config.mode in ("aggregator_on_demand", "jev_routed"):
             existing = agent.ability_manager.get(CONSULT_TOOL)
             if existing is not None and (self._tool is None or existing is not self._tool.card):
                 raise build_error(
@@ -118,7 +124,16 @@ class MoARail(DeepAgentRail):
             proposals=store if store is not None else ProposalStore(),
             work_binding=active_moa_work_binding.get(),
             owns_proposals=store is None,
+            persist_reference_proposals=self._config.persist_reference_proposals,
         )
+        if state.proposals.user_input is None:
+            run_context = getattr(ctx.inputs, "run_context", None)
+            raw_query = (getattr(run_context, "extra", None) or {}).get("raw_query")
+            query = getattr(ctx.inputs, "query", "")
+            if isinstance(raw_query, str):
+                state.proposals.user_input = raw_query
+            else:
+                state.proposals.user_input = query if isinstance(query, str) else ""
         ctx.extra["_moa_state"] = state
         ctx.extra["_moa_token"] = active_moa.set(state)
         session_id = self._session_id(ctx)
@@ -181,6 +196,15 @@ class MoARail(DeepAgentRail):
         state.active_key = key
         state.proposals.activate(key)
         state.context = ctx.context
+        if state.proposals.input_message_id is None:
+            for message in ctx.context.get_messages():
+                message_id = message.metadata.get(MESSAGE_ID)
+                if message.role != "user" or not message_id:
+                    continue
+                if message_id in state.proposals.previous_message_ids or message.metadata.get(REFERENCE_METADATA):
+                    continue
+                state.proposals.input_message_id = message_id
+                break
         # The callback context and ModelCallInputs are reused across @rail
         # retries. A response from an earlier attempt is not this attempt's
         # success signal.
@@ -195,18 +219,29 @@ class MoARail(DeepAgentRail):
             )
         if self._config.mode == "verifier_routed" and state.reference_calls == 0:
             await prepare_reference(self._config, state, list(inputs.messages), key, epoch=epoch)
+        await deliver_history(state, ctx.context)
 
     async def _route_jev(
         self, ctx: AgentCallbackContext, state: MoAState, messages: list[BaseMessage], target: TurnKey
     ) -> None:
         config = self._config.jev
         epoch = state.proposals.epoch
-        if config is not None and await decide_reference(config, state, messages, ctx.agent, ctx.session) is True:
+        if config is None:
+            return
+        started = time.monotonic()
+        snapshot = freeze_history(
+            messages, state.proposals, keep_non_text=self._config.reference_context_builder is not None,
+        )
+        evidence = build_jev_state(
+            snapshot, config.recent_messages, state.proposals.user_input or "",
+            input_message_id=state.proposals.input_message_id,
+        )
+        if await decide_reference(config, state, snapshot, evidence=evidence, started=started) is True:
             if state.accepts_result(epoch):
-                await prepare_reference(self._config, state, messages, target, epoch=epoch)
+                await prepare_reference(self._config, state, snapshot, target, epoch=epoch, evidence=evidence)
 
     async def after_model_call(self, ctx: AgentCallbackContext) -> None:
-        if self._config.mode != "aggregator_on_demand":
+        if self._config.mode not in ("aggregator_on_demand", "jev_routed"):
             return
         state = active_moa.get()
         if (
@@ -218,13 +253,22 @@ class MoARail(DeepAgentRail):
             return
         # These are the framework's final-window messages, before the
         # private ProposalModel copy; references never see earlier proposals.
-        state.baseline = list(ctx.inputs.messages)
+        state.baseline = freeze_history(
+            list(ctx.inputs.messages), state.proposals,
+            keep_non_text=self._config.reference_context_builder is not None,
+        )
 
     async def on_user_message(self, ctx: AgentCallbackContext) -> None:
         state = active_moa.get()
         if state is None or not state.accepts_result(state.proposals.epoch):
             return
         if isinstance(ctx.inputs, UserMessageInputs) and ctx.inputs.parts:
+            if not state.proposals.input_boundary_captured:
+                state.proposals.previous_message_ids = {
+                    message.metadata[MESSAGE_ID] for message in ctx.context.get_messages()
+                    if message.metadata.get(MESSAGE_ID)
+                }
+                state.proposals.input_boundary_captured = True
             origin = active_moa_input_origin.get()
             if ctx.inputs.source == "steering" or origin == "steering":
                 state.proposals.invalidate("steering")
@@ -232,7 +276,7 @@ class MoARail(DeepAgentRail):
                 state.proposals.invalidate("new_input")
 
     async def before_tool_call(self, ctx: AgentCallbackContext) -> None:
-        if self._config.mode != "aggregator_on_demand":
+        if self._config.mode not in ("aggregator_on_demand", "jev_routed"):
             return
         inputs = ctx.inputs
         if not isinstance(inputs, ToolCallInputs) or inputs.tool_name != CONSULT_TOOL:
@@ -252,6 +296,19 @@ class MoARail(DeepAgentRail):
                 )
                 break
 
+    async def after_tool_call(self, ctx: AgentCallbackContext) -> None:
+        """Keep proposal provenance on the ordinary tool result committed by ReAct."""
+        inputs = ctx.inputs
+        if not isinstance(inputs, ToolCallInputs) or inputs.tool_name != CONSULT_TOOL or inputs.tool_msg is None:
+            return
+        state = active_moa.get()
+        if state is None or not state.accepts_result(state.proposals.epoch):
+            return
+        data = getattr(inputs.tool_result, "data", None)
+        if state.persist_reference_proposals and isinstance(data, dict) and data.get("proposal_batch_id"):
+            inputs.tool_msg.metadata.update(reference_metadata(data["proposal_batch_id"]))
+            inputs.tool_msg.name = CONSULT_TOOL
+
     async def after_react_iteration(self, ctx: AgentCallbackContext) -> None:
         """Keep committed advice while routing fresh next-decision proposals."""
         state = active_moa.get()
@@ -262,7 +319,9 @@ class MoARail(DeepAgentRail):
         current_key = state.active_key
         if self._config.mode == "jev_routed":
             config = self._config.jev
-            if config is not None and current_key is not None and state.completed_turns % config.interval == 0:
+            if config is None or current_key is None:
+                return
+            if state.completed_turns % config.interval == 0 and (epoch, current_key) not in state.active_consultations:
                 get_messages = getattr(ctx.context, "get_messages", None)
                 messages = list(get_messages()) if callable(get_messages) else []
                 await self._route_jev(ctx, state, messages, (current_key[0], current_key[1] + 1))

@@ -298,7 +298,10 @@ STRINGS: dict[str, str] = {
     "submit_plan._desc": "在 plan_mode 任务执行前提交已写好的执行计划 Markdown 文件",
     "submit_plan.task_id": "执行前需要提交计划的任务 ID",
     "submit_plan.plan_id": "可选。成员计划 ID；不传时系统自动生成。Leader 后续用该 plan_id 审批",
-    "submit_plan.plan_path": "成员已经写好的 Markdown 计划文件路径；系统会复制为受管快照供 Leader 审批",
+    "submit_plan.plan_path": (
+        "成员已经写好的 Markdown 计划文件路径，须符合该成员生效的本地文件访问策略，或位于受管计划目录内。"
+        "本地文件策略不可用时只接受受管目录的文件；系统会复制为受管快照供 Leader 审批"
+    ),
     # ===== approve_tool ========================================================
     # approve_tool._desc lives in descs/cn/member/approve_tool.md
     "approve_tool.member_name": "发起该工具审批请求的成员 member_name（语义化 slug，不是显示名）",
@@ -449,6 +452,7 @@ STRINGS: dict[str, str] = {
     "claim_task.fields_ignored": "summary / note 仅在 status=completed 时生效，本次领取已忽略。",
     "claim_task.upstream_header": "上游交付（本任务的直接依赖）：",
     "claim_task.upstream_note_hint": "需要某个上游任务的详细完成说明时，用 `view_task(action='note', task_id=...)` 查看。",
+    "claim_task.unblocked_header": "本次完成解锁了以下任务（已可开始/认领）：",
     # ===== member_complete_task ===============================================
     # member_complete_task._desc lives in descs/cn/task/member_complete_task.md
     "member_complete_task.task_id": "要标记完成的任务 ID（必须是 leader 已经指派给你的任务）",

@@ -55,6 +55,15 @@ def _reset_agent_runtime():
     _BOUND.clear()
 
 
+@pytest.fixture(autouse=True)
+def _reset_cwd_state():
+    """Keep the per-task CWD binding isolated between tests."""
+
+    from openjiuwen.core.sys_operation import cwd
+
+    cwd.init_cwd(os.getcwd())
+
+
 class _FakeFs:
     """Filesystem backend over a real directory, returning real result models."""
 
@@ -89,6 +98,21 @@ class _FakeFs:
         return _listing(ListDirsResult, path, keep_directory=True)
 
 
+class _TaggedFs(_FakeFs):
+    """Filesystem backend that makes agent ownership visible in reads."""
+
+    def __init__(self, tag: str) -> None:
+        self.tag = tag
+
+    async def read_file(self, path: str, **kwargs) -> ReadFileResult:
+        del kwargs
+        return ReadFileResult(
+            code=0,
+            message="success",
+            data=ReadFileData(path=path, content=self.tag, mode="text"),
+        )
+
+
 class _FakeSysOperation:
     """Minimal ``SysOperation`` exposing a LOCAL filesystem backend."""
 
@@ -111,13 +135,17 @@ class _DeepConfig:
 
 
 class _Agent:
-    def __init__(self, operation: _FakeSysOperation | None, cwd: str) -> None:
-        self.card = AgentCard(id="fs-ops-agent")
+    def __init__(self, operation: _FakeSysOperation | None, cwd: str, agent_id: str = "fs-ops-agent") -> None:
+        self.card = AgentCard(id=agent_id)
         self.deep_config = _DeepConfig(operation, cwd)
 
 
-def _bind_agent(session: SessionContext, operation: _FakeSysOperation | None) -> None:
-    agent = _Agent(operation, session.cwd or "")
+def _bind_agent(
+    session: SessionContext,
+    operation: _FakeSysOperation | None,
+    agent_id: str = "fs-ops-agent",
+) -> None:
+    agent = _Agent(operation, session.cwd or "", agent_id=agent_id)
     get_agent_runtime().bind(session.session_id, agent)
     _BOUND.append((session.session_id, agent))
 
@@ -197,6 +225,30 @@ async def test_read_returns_file_content(tmp_path: Path) -> None:
 
     assert output.status is FsStatus.OK
     assert output.content == "hello"
+
+
+async def test_read_uses_agent_id_for_shared_session(tmp_path: Path) -> None:
+    first_root = tmp_path / "first"
+    second_root = tmp_path / "second"
+    first_root.mkdir()
+    second_root.mkdir()
+
+    bus = ExtensionEventBus()
+    first_session = SessionContext("shared-session", cwd=str(first_root), agent_id="first")
+    second_session = SessionContext("shared-session", cwd=str(second_root), agent_id="second")
+    _bind_agent(first_session, _FakeSysOperation(fs=_TaggedFs("first")), agent_id="first")
+    _bind_agent(second_session, _FakeSysOperation(fs=_TaggedFs("second")), agent_id="second")
+
+    builder = await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    first_ops = builder.build(None, first_session)
+    second_ops = builder.build(None, second_session)
+    first_output = await first_ops.fs.read(FsReadInput(path="value.txt"))
+    second_output = await second_ops.fs.read(FsReadInput(path="value.txt"))
+
+    assert first_output.status is FsStatus.OK
+    assert first_output.content == "first"
+    assert second_output.status is FsStatus.OK
+    assert second_output.content == "second"
 
 
 async def test_read_is_denied_without_backend(tmp_path: Path) -> None:
@@ -520,6 +572,78 @@ async def test_read_timeout_keeps_the_requested_mode(tmp_path: Path) -> None:
 
     assert output.status is FsStatus.TIMEOUT
     assert output.mode == "bytes"
+
+
+async def test_relative_paths_use_agent_cwd_without_session_cwd(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    (workspace / "notes").mkdir(parents=True)
+    target = workspace / "notes" / "alpha.txt"
+    target.write_text("workspace", encoding="utf-8")
+    bus = ExtensionEventBus()
+    session = SessionContext("session-fs")
+    agent = _Agent(_FakeSysOperation(), str(workspace))
+    get_agent_runtime().bind(session.session_id, agent)
+    _BOUND.append((session.session_id, agent))
+    builder = await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    assert isinstance(builder, EventHandlerOpsBuilder)
+    ops = builder.build(None, session)
+
+    first = await ops.fs.read(FsReadInput(path="notes/alpha.txt"))
+    second = await ops.fs.read(FsReadInput(path="notes/alpha.txt"))
+
+    for output in (first, second):
+        assert output.status is FsStatus.OK
+        assert output.content == "workspace"
+        assert Path(output.path).resolve() == target.resolve()
+
+
+async def test_relative_paths_keep_a_live_worktree_cwd(tmp_path: Path) -> None:
+    main_root = tmp_path / "main"
+    worktree = tmp_path / "worktree"
+    for root, marker in ((main_root, "main"), (worktree, "worktree")):
+        (root / "notes").mkdir(parents=True)
+        (root / "notes" / "alpha.txt").write_text(marker, encoding="utf-8")
+    from openjiuwen.core.sys_operation import cwd
+
+    cwd.init_cwd(str(main_root))
+    cwd.set_cwd(str(worktree))
+    cwd.set_original_cwd(str(worktree))
+    bus = ExtensionEventBus()
+    session = SessionContext("session-fs")
+    agent = _Agent(_FakeSysOperation(), str(main_root))
+    get_agent_runtime().bind(session.session_id, agent)
+    _BOUND.append((session.session_id, agent))
+    builder = await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    assert isinstance(builder, EventHandlerOpsBuilder)
+    ops = builder.build(None, session)
+
+    output = await ops.fs.read(FsReadInput(path="notes/alpha.txt"))
+
+    assert output.status is FsStatus.OK
+    assert output.content == "worktree"
+    assert Path(output.path).resolve() == (worktree / "notes" / "alpha.txt").resolve()
+    assert Path(cwd.get_cwd()).resolve() == worktree.resolve()
+
+
+async def test_absolute_paths_are_not_rebased_to_agent_cwd(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("explicit", encoding="utf-8")
+    bus = ExtensionEventBus()
+    session = SessionContext("session-fs")
+    agent = _Agent(_FakeSysOperation(), str(workspace))
+    get_agent_runtime().bind(session.session_id, agent)
+    _BOUND.append((session.session_id, agent))
+    builder = await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    assert isinstance(builder, EventHandlerOpsBuilder)
+    ops = builder.build(None, session)
+
+    output = await ops.fs.read(FsReadInput(path=str(outside)))
+
+    assert output.status is FsStatus.OK
+    assert output.content == "explicit"
+    assert Path(output.path).resolve() == outside.resolve()
 
 
 async def test_working_dir_restores_original_cwd(tmp_path: Path) -> None:

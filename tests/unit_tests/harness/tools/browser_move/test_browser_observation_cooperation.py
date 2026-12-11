@@ -415,7 +415,9 @@ async def test_task_tool_interruption_preserves_evidence_and_stops_producer(monk
     tool = TaskTool(ToolCard(name="task_tool"), SimpleNamespace(create_subagent=lambda *_a, **_kw: browser))
     monkeypatch.setattr(task_tool_module, "create_agent_session", lambda **_kw: child)
     if interruption == "deadline":
-        monkeypatch.setattr(task_tool_module, "DEFAULT_SUBAGENT_TASK_TIMEOUT_S", 5.05)
+        tool.parent_agent.deep_config = SimpleNamespace(
+            subagent_timeouts={"browser_agent": {"simple_task_timeout_s": 0.2}},
+        )
     parent = Session(session_id=f"interruption-{interruption}")
     if interruption == "outer_deadline":
         parent.update_state({task_tool_module.EXECUTION_DEADLINE_STATE_KEY: time.time() + 0.2})

@@ -183,6 +183,8 @@ class SubagentSessionManager:
                 if message is not None:
                     await self._transcript_handler(message)
 
+        from openjiuwen.core.foundation.tool.timeout import resolve_subagent_timeout
+
         instance = SubagentInstance(
             subagent_id=subagent_id,
             subagent_type=subagent_type,
@@ -193,7 +195,9 @@ class SubagentSessionManager:
             agent=subagent,
             session_factory=session_factory,
             running_semaphore=self._running_semaphore,
-            turn_timeout_s=self._config.turn_timeout_s,
+            turn_timeout_s=resolve_subagent_timeout(
+                self._parent_agent, subagent_type, "turn_timeout_s", self._config.turn_timeout_s,
+            ),
             include_parent_session_id=affinity_enabled(self._parent_agent),
             on_turn_start=on_turn_start,
             on_turn_finished=on_turn_finished,

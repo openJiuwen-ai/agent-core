@@ -9,6 +9,30 @@ from openjiuwen.core.foundation.llm.output_parsers.markdown_output_parser import
 
 pytestmark = pytest.mark.asyncio
 
+
+async def test_quoted_fence_and_invalid_closing_suffix_preserve_surrounding_prose() -> None:
+    parser = MarkdownOutputParser()
+    first = "> > ```python\n> > # Quoted code\n> > ```\n"
+    middle = "# Visible\n[link](https://example.org)\n"
+    last = "```python\n# Code\n```not-a-close\n# Still code\n```\n"
+    text = first + middle + last
+
+    def chunks():
+        for part in (first + middle, last.removesuffix("```\n"), "```\n"):
+            yield part
+
+    parsed = await parser.parse(text)
+    partials = [part async for part in parser.stream_parse(chunks())]
+    for result in (parsed, partials[-1]):
+        assert [item["title"] for item in result.headers] == ["Visible"]
+        assert [item["text"] for item in result.links] == ["link"]
+        assert [item["code"] for item in result.code_blocks] == [
+            "# Quoted code", "# Code\n```not-a-close\n# Still code",
+        ]
+        assert all(text[item.start_pos:item.end_pos] == item.raw for item in result.elements)
+    assert [item["title"] for item in partials[1].headers] == ["Visible"]
+    assert len(partials[1].code_blocks) == 1
+
 class TestMarkdownOutputParser:
     @pytest.fixture(autouse=True)
     def setUp(self):
@@ -106,6 +130,56 @@ And inline code: `print("test")` in the text.
         # 内联代码
         inline_block = next(block for block in result.code_blocks if block["language"] == "inline")
         self.assertEqual(inline_block["code"], 'print("test")')
+
+    @pytest.mark.parametrize('streaming', [False, True])
+    async def test_fenced_markdown_is_only_parsed_as_code(self, streaming):
+        code = (
+            '# Code comment\n'
+            'example = "[Literal](https://example.com/code)"\n'
+            'image = "![Literal image](https://example.com/inside.png)"\n'
+            '`literal inline code`\n'
+            '- Literal list item\n'
+            '| Literal table |'
+        )
+        fence = f'```python\n{code}\n```'
+        second_fence = '```text\n# Second code block\n```'
+        before = '# Visible heading\n- First item\n\n'
+        after = (
+            '\n- Second item\n\n'
+            '[Visible](https://example.com)\n'
+            '![Visible image](https://example.com/outside.png)\n'
+            '`visible inline code`\n'
+            '| Visible table |\n'
+        )
+        parts = [before, fence[:-3], fence[-3:], after, second_fence]
+        text = ''.join(parts)
+        if streaming:
+            results = [result async for result in self.parser.stream_parse(iter(parts))]
+            result = results[-1]
+        else:
+            result = await self.parser.parse(text)
+
+        assert result.raw_content == text
+        assert [header['title'] for header in result.headers] == ['Visible heading']
+        assert [link['text'] for link in result.links] == ['Visible']
+        assert [image['alt'] for image in result.images] == ['Visible image']
+        assert result.tables == ['| Visible table |']
+        assert result.lists == ['- First item', '- Second item']
+        assert [(block['language'], block['code']) for block in result.code_blocks] == [
+            ('python', code), ('inline', 'visible inline code'), ('text', '# Second code block'),
+        ]
+        spans = [(element.start_pos, element.end_pos) for element in result.elements]
+        assert spans == sorted(spans)
+        for element in result.elements:
+            assert text[element.start_pos:element.end_pos].rstrip() == element.raw
+
+    async def test_link_cannot_span_fenced_code(self):
+        link = '[Visible](https://example.com)'
+        text = f'Unmatched [ before the sample:\n```python\npass\n```\n{link}'
+        result = await self.parser.parse(text)
+
+        assert [item['raw'] for item in result.links] == [link]
+        assert result.elements[-1].start_pos == text.index(link)
 
     async def test_parse_tables(self):
         """测试解析表格"""

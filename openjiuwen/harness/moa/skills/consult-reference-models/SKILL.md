@@ -1,26 +1,40 @@
 ---
 name: consult-reference-models
-description: Seek independent candidate proposals for early approach selection, costly commitments, conflicting evidence, or stalled reasoning. Use when consult_reference_models is available and another perspective could materially change the next decision.
+description: Consult read-only reference models by default before committing to a consequential approach, task decomposition, or diagnosis once basic context is available, even when confident in the current plan. Also consult when evidence conflicts, reasoning stalls, or an important reasoning gap remains before delivery. Use when consult_reference_models is available.
 ---
 
 # Consult Reference Models
 
-## Purpose
+Reference models provide independent, read-only candidate proposals. You remain
+responsible for choosing the approach, verification, tool use, and completion.
 
-Reference models provide read-only candidate proposals. Identify the unresolved
-choice and how another proposal could change your next action. You remain
-responsible for choosing the approach, verifying claims, executing tools, and
-completing the task.
+## Asking a Specific Question
+
+The tool accepts an optional `question` string. Use `{}` to review the current
+task, or pass `{"question": "Which invariant should the next test verify?"}`
+for a focused consultation. The question narrows the consultation; it does not
+replace the user task. The configured context policy determines which history
+is provided. A UI `call_goal` label does not supply the consultation question.
 
 ## When to Consult
 
-- **Early direction:** The task has a consequential choice of approach,
-  decomposition, or diagnosis. With basic task context available, seek
-  alternatives before committing to extensive implementation. Do not wait for
-  a complete investigation or repeated failures.
-- **Reassessment:** New evidence conflicts with the current explanation,
-  competing approaches need comparison, or attempts no longer resolve the
-  central uncertainty. Consult to find a better hypothesis or next step.
+**Default to consulting before a consequential choice becomes costly to revise.**
+Use the checkpoints below once the goal, key constraints, and necessary facts
+are available. Gather only essential missing context; a complete investigation
+is not a prerequisite.
+
+- **Early direction:** A choice of implementation approach, task decomposition,
+  or diagnostic hypothesis could materially affect the outcome or rework cost.
+  Consult before substantial implementation or extended investigation along a
+  single hypothesis. Having a viable plan or confidence in it is not sufficient
+  reason to skip this checkpoint. Do not wait for failed attempts or an exhaustive
+  list of alternatives.
+- **Reassessment:** New evidence challenges the current explanation, or competing
+  approaches imply materially different next steps. Consult before committing
+  further to the current direction.
+- **Stalled reasoning:** Attempts no longer reduce the central uncertainty.
+  Seek a different hypothesis or discriminating next step; repeated failures are
+  not a prerequisite.
 - **Before delivery:** Available checks leave a consequential inference,
   alternative explanation, or overlooked risk unresolved. Seek a critique of
   the reasoning; still perform the required tests and factual checks yourself.
@@ -30,45 +44,9 @@ startup, after a fixed number of steps, or simply because a task is long.
 
 ## When to Continue Directly
 
-Continue with the primary model when the task is simple, the next action is
-clear, or available evidence already supports the decision. If a focused lookup
-or test can resolve the uncertainty, do that first. References cannot supply a
-missing user preference or authorization; use the normal clarification process.
-
-Avoid repeating a consultation when the question and evidence have not changed.
-
-## How to Call
-
-1. Check that the preceding conversation or observed tool results contain enough
-   of the goal, constraints, completed actions, and open decision for useful
-   proposals. Gather key missing facts only when needed.
-2. Complete at least one primary-model action turn, including its tool results,
-   before consulting. Reading this skill through `skill_tool` can be that turn;
-   do not add an otherwise useless action just to qualify.
-3. Call `consult_reference_models` with `{}` as the only tool call in that turn.
-
-The tool accepts no question or context arguments. References receive a bounded
-snapshot of the preceding conversation and observed tool results. Text first
-written alongside this tool call is not part of that snapshot. Do not manufacture
-a message or tool call just to pass a question to the references. Do not assume
-the full history, system instructions, or unread file and URL contents are
-available to references. They cannot execute tools.
-
-## How to Use the Result
-
-The receipt reports response status and counts, not correctness or guaranteed
-delivery. Available proposals are supplied temporarily to the next model
-request, subject to its context budget. Use only proposals actually visible in
-that request; do not assume they persist in conversation history.
-
-Compare their evidence and assumptions against the task and observed results.
-Resolve disagreements through reasoning and verification; agreement among
-models is not evidence by itself. Adopt useful parts and reject unsupported
-claims or actions already completed. You need not execute every proposal.
-
-Use partial results without retrying to collect every reference. If consultation
-fails or no proposal reaches the next request, continue using the existing
-context. Consult again only when new information creates a meaningful need and
-budget remains. Once the tool reports budget exhaustion, stop consulting for
-the rest of the current outer agent invocation, including its continuing
-task-loop turns.
+Continue directly for simple tasks, routine mechanical actions, or choices
+already resolved by sufficient evidence. If one focused lookup or test can
+resolve the central choice, do that first. A clear next operation does not by
+itself resolve a consequential choice of approach. For missing user preferences
+or authorization, use the normal clarification process; references cannot
+supply either.

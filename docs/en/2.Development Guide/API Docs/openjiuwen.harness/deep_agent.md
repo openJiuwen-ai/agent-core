@@ -63,7 +63,7 @@ Run the agent to completion on the given inputs and return the final result.
 async stream(
     inputs: dict,
     session: Session,
-    stream_modes: list[str] | None = None,
+    stream_modes: list[StreamMode] | None = None,
 ) -> AsyncIterator
 ```
 
@@ -73,7 +73,7 @@ Run the agent and yield intermediate streaming events.
 
 - **inputs** (dict): Input dictionary.
 - **session** (Session): The session instance.
-- **stream_modes** (list[str], optional): Stream mode filters. Default: `None`.
+- **stream_modes** (list[StreamMode], optional): Select native writer channels with `BaseStreamMode.OUTPUT`, `TRACE`, or `CUSTOM`. Both single-round and task-loop streams honor the selection. `None` yields all frames. An empty list yields none and the turn still runs to completion.
 
 **Returns**:
 

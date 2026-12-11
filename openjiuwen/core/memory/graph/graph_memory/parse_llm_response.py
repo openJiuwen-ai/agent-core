@@ -17,7 +17,8 @@ from openjiuwen.core.memory.graph.extraction.entity_type_definition import Entit
 from openjiuwen.core.memory.graph.extraction.extraction_models import EntityDeclaration
 
 MATCH_ISO_DATETIME = re.compile(
-    r"([0-9]{1,4})-([0-9]{1,2})-([0-9]{1,2})T([0-9]{1,2}):([0-9]{1,2}):([0-9]{1,2})(?:Z|\+([0-9]{1,2}):([0-9]{1,2}))?"
+    r"([0-9]{1,4})-([0-9]{1,2})-([0-9]{1,2})T([0-9]{1,2}):([0-9]{1,2}):([0-9]{1,2})"
+    r"(?:(Z|z)|([-+])([0-9]{1,2}):([0-9]{1,2}))?"
 )
 
 
@@ -30,12 +31,21 @@ def parse_iso(time_str: Optional[str]) -> tuple[int, int]:
             h, m, s = int(time_match.group(4)), int(time_match.group(5)), int(time_match.group(6))
             iso_str = f"{yyyy:04d}-{mm:02d}-{dd:02d}T{h:02d}:{m:02d}:{s:02d}"
             # manual align timezone offset as well
-            offset_h, offset_m = time_match.group(7), time_match.group(8)
+            zulu, sign, offset_h, offset_m = (
+                time_match.group(7),
+                time_match.group(8),
+                time_match.group(9),
+                time_match.group(10),
+            )
             if offset_h:
-                offset_str = f"+{int(offset_h):02d}"
+                offset_str = f"{sign}{int(offset_h):02d}"
                 if offset_m:
                     offset_str += f":{int(offset_m):02d}"
                 iso_str += offset_str
+            elif zulu:
+                # "Z" means UTC: make the offset explicit so the bare timestamp is not
+                # interpreted in the host's local timezone by iso2timestamp.
+                iso_str += "+00:00"
             return iso2timestamp(iso_str)
     return -1, 0
 

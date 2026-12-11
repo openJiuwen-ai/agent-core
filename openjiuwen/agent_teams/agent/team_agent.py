@@ -986,11 +986,16 @@ class TeamAgent(BaseAgent):
         handler = getattr(dispatcher, "reliability", None)
         if handler is None:
             return
+        from openjiuwen.agent_teams.reliability.pending_rail import PendingReliabilityRail
         from openjiuwen.agent_teams.reliability.rail import ReliabilityRail
 
-        for rail in harness.find_rails(ReliabilityRail):
-            rail.bind_local_sink(handler.handle_local_anomaly)
-            rail.bind_route_notice_source(handler.take_pending_route_notices)
+        # The pending rail is not a ReliabilityRail subclass (it becomes one
+        # after the deferred build), so it needs its own lookup; its binding
+        # methods cache until the build completes.
+        for rail_type in (ReliabilityRail, PendingReliabilityRail):
+            for rail in harness.find_rails(rail_type):
+                rail.bind_local_sink(handler.handle_local_anomaly)
+                rail.bind_route_notice_source(handler.take_pending_route_notices)
 
     def _resolve_agent_spec(
         self,

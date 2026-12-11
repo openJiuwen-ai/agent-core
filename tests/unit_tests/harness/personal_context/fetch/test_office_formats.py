@@ -224,7 +224,10 @@ def test_archive_limit_and_output_truncation(tmp_path):
 
 
 def test_office_formats_have_document_size_limits():
-    assert len(local_files._SUPPORTED_EXTENSIONS) == 37
+    assert len(local_files._SUPPORTED_EXTENSIONS) == 40
+    assert {".png", ".jpg", ".jpeg"} <= local_files._SUPPORTED_EXTENSIONS
+    for extension in (".png", ".jpg", ".jpeg"):
+        assert local_files._max_size(extension) == 8 * 1024 * 1024
     for extension in local_markdown.OFFICE_EXTENSIONS:
         assert local_files._max_size(extension) == 20 * 1024 * 1024
 

@@ -20,4 +20,4 @@ JiuwenSwarm 应用资料已迁往 swarm，以下链接指向当前维护位置�
 - [archive/team_plan_design.md](../../../../jiuwenclaw/.agents/agent-docs/designs/archive/team_plan_design.md)
 - [archive/team_worktree_isolation_agenttool_cn.md](../../../../jiuwenclaw/.agents/agent-docs/designs/archive/team_worktree_isolation_agenttool_cn.md)
 
-总体设计另见 [agent_teams/](agent_teams/)。
+总体设计另见 [agent_teams/](../architecture/agent-teams/overview.md)。

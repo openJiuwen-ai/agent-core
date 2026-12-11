@@ -3,8 +3,11 @@ title: AgentTeam 架构文档
 author: alan_cheng
 author_note: 按 Git 最早可追溯的文档新增提交署名；不代表代码 owner
 id: architecture_cn
-type: D
+type: architecture
+legacy_type: D
 modules:
+- agent-teams
+legacy_module_refs:
 - openjiuwen/agent_teams
 files: []
 author_email: chengshuo5@huawei.com
@@ -1546,3 +1549,8 @@ MonitorEvent / MonitorEventType
 ```
 
 > 已删除（不再是公开 API）：`create_agent_team` / `recover_agent_team` / `resume_persistent_team`。Cold-recover 的低层入口 `TeamAgent.recover_from_session(session, team_name, runtime_spec=spec)` + `await agent.recover_team()` 仅供运维脚本绕过 Runner 直接拿 leader 实例时使用，常规应用一律走 `Runner.run_agent_team_streaming(agent_team=spec, session=...)`。
+
+
+## 原稿来源
+
+本文从固定 develop 版本迁移，正文仅调整相对引用，原有业务描述与历史记录保留。完整原稿见 [固定 Git 版本](https://gitcode.com/openJiuwen/agent-core/blob/388467b6cfdb6e358ecae7240b78cb87220b58b2/.agents/agent-docs/designs/agent_teams/architecture_cn.md)，Git 原稿的 SHA-256 为 `cee4614913183bbc46725d7a7633bf42fd4e0f7cbe04a8092bf3a20f6265d34d`。
