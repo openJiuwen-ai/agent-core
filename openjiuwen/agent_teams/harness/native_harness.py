@@ -56,6 +56,7 @@ from openjiuwen.core.context_engine.context.cancellation import (
     CancellationCause,
     clear_cancellation_cause,
     mark_cancellation_cause,
+    resolve_cancellation_cause,
 )
 from openjiuwen.core.runner.callback.framework import AsyncCallbackFramework
 from openjiuwen.core.session.agent import Session
@@ -793,6 +794,18 @@ class NativeHarness(DeepAgent):
             # it so the next round inside the TTL window is not mislabeled
             # as user_pause.
             clear_cancellation_cause(self.session_id)
+        elif (
+            self._st.phase is HarnessState.IDLE
+            and self._session is not None
+            and any(
+                item.kind == InterruptKind.PERMISSION
+                for item in pending_interrupts(self._session.get_state(INTERRUPTION_KEY))
+            )
+        ):
+            # IDLE can still own a permission interrupt (the zombie state this
+            # path exists to clear): mark CANCEL so a following stop() drops
+            # the orphaned card instead of committing it into the checkpoint.
+            mark_cancellation_cause(self.session_id, CancellationCause.CANCEL)
         ack: asyncio.Future = asyncio.get_running_loop().create_future()
         await self._control.put(_CmdAbort(immediate=immediate, ack=ack))
         await ack
@@ -1724,10 +1737,36 @@ class NativeHarness(DeepAgent):
         after the supervisor exits; the forwarder then emits the ``_END``
         sentinel.
         """
+        cancelled = resolve_cancellation_cause(self.session_id) is CancellationCause.CANCEL
         active = self._st.active
         if active is not None:
             await self._hard_cancel_round(active)
             self._st.active = None
+        if cancelled and self._session is not None:
+            interruption = self._session.get_state(INTERRUPTION_KEY)
+            if any(item.kind == InterruptKind.PERMISSION for item in pending_interrupts(interruption)):
+                # The whole interrupted turn was cancelled. Clear it after the
+                # round stops writing state and before TeamHarness commits.
+                self._session.update_state({INTERRUPTION_KEY: None})
+                logger.debug(
+                    "[NativeHarness] cancelled stop cleared pending permission interrupt: session=%s",
+                    self.session_id,
+                )
+            elif interruption is not None:
+                # CANCEL reached but the pending card is not a permission one
+                # (ask_user / client_tool): left in place by design.
+                logger.debug(
+                    "[NativeHarness] cancelled stop kept non-permission interrupt: session=%s",
+                    self.session_id,
+                )
+        elif self._session is not None and self._session.get_state(INTERRUPTION_KEY) is not None:
+            # No live CANCEL mark (unmarked stop, PAUSE, or the mark's TTL
+            # expired before stop ran): the card survives. DEBUG both ways so
+            # a zombie after cancel is diagnosable from logs.
+            logger.debug(
+                "[NativeHarness] stop without CANCEL mark kept pending interrupt: session=%s",
+                self.session_id,
+            )
         self._st.paused_query = None
         await self._transition(HarnessState.TERMINATED)
         self._ack(cmd.ack, None)

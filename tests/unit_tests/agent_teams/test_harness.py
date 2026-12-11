@@ -25,10 +25,17 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import asyncio
 
 from openjiuwen.agent_teams.harness import TeamHarness
 from openjiuwen.agent_teams.harness import team_harness as harness_module
+from openjiuwen.agent_teams.harness.native_harness import HarnessState, NativeHarness, _CmdStop
 from openjiuwen.agent_teams.schema.team import TeamRole
+from openjiuwen.core.context_engine.context.cancellation import (
+    CancellationCause,
+    clear_cancellation_cause,
+    mark_cancellation_cause,
+)
 from openjiuwen.core.foundation.llm import AssistantMessage
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
@@ -442,6 +449,139 @@ def test_is_pending_interrupt_resume_valid_rejects_a_stale_single_permission_car
     current = InteractiveInput()
     current.answer("intr-new", {"approved": True})
     assert harness.is_pending_interrupt_resume_valid(current) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause", [CancellationCause.CANCEL, CancellationCause.PAUSE, None])
+async def test_team_stop_commits_permission_state_according_to_stop_cause(cause) -> None:
+    session_id = "team-stop-checkpoint-test"
+    interruption = _paused_state(call="old-card")
+    interruption.interrupted_tools["call"].interrupt_requests["call"] = InterruptRequest(
+        interrupt_id="old-card", interrupt_kind="permission",
+    )
+    state = {INTERRUPTION_KEY: interruption}
+    persisted = {}
+
+    async def commit():
+        persisted.update(state)
+
+    session = SimpleNamespace(get_state=state.get, update_state=state.update, commit=commit)
+    native = _stub_native()
+    native.state = HarnessState.IDLE
+    native.session_id = session_id
+    native._session = session
+    native._st = SimpleNamespace(active=None, paused_query=None)
+    native._transition = AsyncMock()
+
+    async def stop():
+        await NativeHarness._on_stop(native, _CmdStop(ack=asyncio.get_running_loop().create_future()))
+
+    native.stop = stop
+    harness = _make_harness(native)
+    harness._active_agent_session = session
+    if cause is not None:
+        mark_cancellation_cause(session_id, cause)
+    try:
+        await harness.stop()
+    finally:
+        clear_cancellation_cause(session_id)
+
+    assert persisted[INTERRUPTION_KEY] is (None if cause is CancellationCause.CANCEL else interruption)
+
+
+@pytest.mark.asyncio
+async def test_team_stop_cancel_keeps_non_permission_interrupt() -> None:
+    """CANCEL must not sweep an ask_user card — only permission cards die with the turn."""
+    session_id = "team-stop-non-permission-test"
+    interruption = _paused_state(call="ask-1")
+    interruption.interrupted_tools["call"].interrupt_requests["call"] = InterruptRequest(
+        interrupt_id="ask-1", interrupt_kind="ask_user",
+    )
+    state = {INTERRUPTION_KEY: interruption}
+    persisted = {}
+
+    async def commit():
+        persisted.update(state)
+
+    session = SimpleNamespace(get_state=state.get, update_state=state.update, commit=commit)
+    native = _stub_native()
+    native.state = HarnessState.IDLE
+    native.session_id = session_id
+    native._session = session
+    native._st = SimpleNamespace(active=None, paused_query=None)
+    native._transition = AsyncMock()
+
+    async def stop():
+        await NativeHarness._on_stop(native, _CmdStop(ack=asyncio.get_running_loop().create_future()))
+
+    native.stop = stop
+    harness = _make_harness(native)
+    harness._active_agent_session = session
+    mark_cancellation_cause(session_id, CancellationCause.CANCEL)
+    try:
+        await harness.stop()
+    finally:
+        clear_cancellation_cause(session_id)
+
+    assert persisted[INTERRUPTION_KEY] is interruption
+
+
+@pytest.mark.asyncio
+async def test_abort_marks_cancel_for_idle_permission_interrupt() -> None:
+    """IDLE + a pending permission card is the zombie state itself: abort must
+    mark CANCEL so the following stop() clears the orphaned card."""
+    session_id = "abort-idle-permission-test"
+    interruption = _paused_state(call="card-1")
+    interruption.interrupted_tools["call"].interrupt_requests["call"] = InterruptRequest(
+        interrupt_id="card-1", interrupt_kind="permission",
+    )
+    state = {INTERRUPTION_KEY: interruption}
+    persisted = {}
+
+    async def commit():
+        persisted.update(state)
+
+    session = SimpleNamespace(get_state=state.get, update_state=state.update, commit=commit)
+    native = _stub_native()
+    native.state = HarnessState.IDLE
+    native.session_id = session_id
+    native._session = session
+    native._st = SimpleNamespace(
+        active=None,
+        paused_query=None,
+        phase=HarnessState.IDLE,
+        supervisor_task=object(),
+    )
+    native._transition = AsyncMock()
+    native._control = asyncio.Queue()
+
+    async def stop():
+        await NativeHarness._on_stop(native, _CmdStop(ack=asyncio.get_running_loop().create_future()))
+
+    native.stop = stop
+    harness = _make_harness(native)
+    harness._active_agent_session = session
+
+    async def ack_commands() -> None:
+        # Stand-in for the supervisor: consume control commands and resolve
+        # their ack so the real abort() call can return.
+        while True:
+            cmd = await native._control.get()
+            ack = getattr(cmd, "ack", None)
+            if ack is not None and not ack.done():
+                ack.set_result(None)
+
+    responder = asyncio.create_task(ack_commands())
+    try:
+        await NativeHarness.abort(native)
+    finally:
+        responder.cancel()
+    try:
+        await harness.stop()
+    finally:
+        clear_cancellation_cause(session_id)
+
+    assert persisted[INTERRUPTION_KEY] is None
 
 
 def test_init_cwd_for_round_no_op_without_workspace() -> None:
