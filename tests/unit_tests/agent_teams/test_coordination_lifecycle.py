@@ -347,7 +347,18 @@ async def test_pause_records_nothing_when_no_round_was_suspended():
 
 @pytest.mark.asyncio
 @pytest.mark.level0
-async def test_resume_paused_round_cold_path_consumes_the_marker():
+@pytest.mark.parametrize(
+    "resume_fields, expected_replay_query",
+    [
+        ({}, False),
+        ({"replay_query": False}, False),
+        ({"replay_query": True}, True),
+    ],
+    ids=["legacy-marker", "no-replay", "replay-required"],
+)
+async def test_resume_paused_round_cold_path_consumes_the_marker(
+    resume_fields: dict[str, bool], expected_replay_query: bool,
+) -> None:
     """A rebuilt (IDLE) harness continues the round the marker recorded.
 
     This is what makes ``pause -> stop -> start`` behave like ``pause -> resume``.
@@ -356,12 +367,16 @@ async def test_resume_paused_round_cold_path_consumes_the_marker():
     host = _make_kernel_host()
     host.session_manager.team_session = session
     host.resources.harness.state = HarnessState.IDLE
-    merge_pending_resume(session, "test-team", {"query": "the original task"})
+    pending: dict[str, str | bool] = {"query": "the original task"}
+    pending.update(resume_fields)
+    merge_pending_resume(session, "test-team", pending)
     kernel = CoordinationKernel(host)
 
     await kernel.resume_paused_round()
 
-    host.stream_controller.resume_agent.assert_awaited_once_with(query="the original task", replay_query=False)
+    host.stream_controller.resume_agent.assert_awaited_once_with(
+        query="the original task", replay_query=expected_replay_query,
+    )
     assert read_pending_resume(session, "test-team") is None
 
 
