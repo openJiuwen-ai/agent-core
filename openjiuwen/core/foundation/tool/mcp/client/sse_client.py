@@ -15,6 +15,9 @@ from openjiuwen.core.foundation.tool.mcp.base import (
 from openjiuwen.core.foundation.tool.mcp.client.mcp_client import McpClient
 from openjiuwen.core.foundation.tool.mcp.client.reconnect import with_reconnect, mark_reconnect_applied
 from openjiuwen.core.runner.callback.events import ToolCallEvents
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.foundation.tool.auth.huawei_cloud_iam import HuaweiCloudIamProvider
 
 
 class SseClient(McpClient):
@@ -42,6 +45,7 @@ class SseClient(McpClient):
         self._auth_query_params = config.auth_query_params
         self._server_id = config.server_id
         self._auth_provider = None
+        self._iam_auth = config.auth.model_copy(deep=True) if config.auth is not None else None
 
         # Owner-task plumbing for serialized lifecycle ops.
         self._cmd_queue: Optional[Any] = None
@@ -135,18 +139,25 @@ class SseClient(McpClient):
             auth_result = await framework.trigger(
                 ToolCallEvents.TOOL_AUTH,
                 auth_config=ToolAuthConfig(
-                    auth_type=AuthType.HEADER_AND_QUERY,
+                    auth_type=AuthType.HUAWEI_CLOUD_IAM if self._iam_auth is not None else AuthType.HEADER_AND_QUERY,
                     config={
                         "auth_headers": self._auth_headers,
                         "auth_query_params": self._auth_query_params,
+                        **({"auth": self._iam_auth} if self._iam_auth is not None else {}),
                     },
                     tool_type=self._name,
                     tool_id=self._server_id
                 ),
             )
             self._auth_provider = self._extract_auth_provider(auth_result)
+            if self._iam_auth is not None and not isinstance(self._auth_provider, HuaweiCloudIamProvider):
+                raise build_error(StatusCode.TOOL_MCP_AUTH_CALL_FAILED, reason="IAM provider was not created")
             actual_timeout = self._resolve_timeout(timeout)
-            self._client = sse_client(self._server_path, timeout=actual_timeout, auth=self._auth_provider)
+            client_options = {}
+            if self._iam_auth is not None:
+                client_options["httpx_client_factory"] = self._create_iam_http_client
+            self._client = sse_client(self._server_path, timeout=actual_timeout,
+                                      auth=self._auth_provider, **client_options)
             self._read, self._write = await self._exit_stack.enter_async_context(self._client)
             self._session = await self._exit_stack.enter_async_context(ClientSession(
                 self._read, self._write, sampling_callback=None
@@ -170,6 +181,15 @@ class SseClient(McpClient):
             except Exception as cleanup_exc:
                 logger.debug("[SseClient] SSE connect cleanup failed: %r (ignored)", cleanup_exc)
             return False
+
+    @staticmethod
+    def _create_iam_http_client(headers=None, timeout=None, auth=None):
+        from mcp.shared._httpx_utils import create_mcp_http_client
+
+        client = create_mcp_http_client(headers=headers, timeout=timeout)
+        # Request hooks run before every redirect hop, unlike auth flows.
+        client.event_hooks["request"].append(auth.prepare_request)
+        return client
 
     async def _do_disconnect(self, *, timeout: float) -> bool:
         logger.debug("[SseClient] Disconnecting from %s", self._server_path)

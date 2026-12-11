@@ -37,6 +37,7 @@ except Exception:  # pragma: no cover - browser runtime is optional here
     browser_agent_log_info = None
 from openjiuwen.core.common.security.user_config import UserConfig
 from openjiuwen.core.context_engine import ContextEngine, ContextEngineConfig, ModelContext
+from openjiuwen.core.context_engine.base import ContextWindow
 from openjiuwen.core.context_engine.usage import (
     CacheAggregationKey,
     ContextCategory,
@@ -60,6 +61,10 @@ from openjiuwen.core.foundation.llm import (
     UserMessage,
 )
 from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ModelRequestConfig
+from openjiuwen.core.foundation.llm.utils.control_tokens import (
+    contains_model_control_token,
+    strip_model_control_tokens,
+)
 from openjiuwen.core.foundation.prompt import PromptTemplate
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.foundation.tool.tool_runtime import BackgroundReceipt
@@ -188,17 +193,20 @@ def log_llm_response(log: Any, ai_message: Any) -> None:
             f", tokens={{input={getattr(usage, 'input_tokens', '?')}, "
             f"output={getattr(usage, 'output_tokens', '?')}}}"
         )
+    finish_reason = getattr(ai_message, "finish_reason", None)
     if UserConfig.is_sensitive():
         tc_count = len(ai_message.tool_calls) if ai_message.tool_calls else 0
         log.info(
             f"[LLM] <<< response: "
             f"content_len={len(ai_message.content or '')}, "
-            f"tool_call_count={tc_count}{usage_str}"
+            f"tool_call_count={tc_count}, "
+            f"finish_reason={finish_reason}{usage_str}"
         )
     else:
         log.info(
             f"[LLM] <<< response: "
-            f"content={ai_message.content or ''}{usage_str}"
+            f"content={ai_message.content or ''}, "
+            f"finish_reason={finish_reason}{usage_str}"
         )
         if ai_message.tool_calls:
             for tc in ai_message.tool_calls:
@@ -219,6 +227,27 @@ def log_llm_response(log: Any, ai_message: Any) -> None:
 # Mirrors the contentless probe in foundation/llm/model.py.
 _TOOLCALL_PROGRESS_GRACE_S = 15.0
 _TOOLCALL_PROGRESS_INTERVAL_S = 30.0
+
+# --- abort markers (context-integrity placeholders) --------------------------
+# A turn that ends by cancellation or by an unexpected exception must not leave
+# the context ending on a bare UserMessage: providers that require strict
+# role alternation reject such a request. ``_sanitize_cancelled_turn_messages``
+# closes the turn with a synthetic AssistantMessage instead.
+#
+# That placeholder is a *context-integrity device*, never an answer. It must not
+# reach the model as quotable assistant prose: a resumed turn that sees it in its
+# own history treats it as something it already said, and echoes the raw English
+# error text back to the user (observed as a visible
+# "[Request failed with unexpected error]" in a chat bubble after an ask_user
+# resume). The neutralised wording below is what the model actually reads; the
+# persisted placeholder text is kept byte-identical for history compatibility.
+ABORT_MARKER_CANCELLED = "[Request cancelled by user]"
+ABORT_MARKER_UNEXPECTED = "[Request failed with unexpected error]"
+ABORT_MARKER_TEXTS = frozenset({ABORT_MARKER_CANCELLED, ABORT_MARKER_UNEXPECTED})
+ABORT_MARKER_META_KEY = "openjiuwen.abort_marker"
+# Model-visible replacement. Deliberately short, neutral, and free of any English
+# error/HTTP vocabulary the model could mistake for a message worth repeating.
+ABORT_MARKER_NEUTRAL_TEXT = "（上一轮未完成，未产生有效回复）"
 
 # --- soft-stop (Termination) bounded continue --------------------------------
 # Rails (e.g. Agent RAS thinking-loop abort) raise Termination mid-stream and
@@ -248,6 +277,19 @@ EMPTY_RESPONSE_MSG = "模型未返回有效内容（空响应），请重试或�
 # own retry (2026-11-18 E-1118-0853-3c4f: the 3rd call's empty turn used the
 # budget and recovered, the 5th call's empty turn then hard-failed).
 EMPTY_RESPONSE_MAX_RETRIES = 1
+# The empty turn itself is never committed to context: it is often cut
+# mid-thought by a leaked end-of-turn token (2026-12-07 E-1207-0910-aafe), and
+# replaying it fed that broken reasoning back to the model. The retry instead
+# carries this notice for that one model call only (see
+# _attach_empty_response_notice), so neither a recovered nor a failed round
+# leaves it in context or persisted history.
+EMPTY_RESPONSE_NOTICE = (
+    "[EMPTY_RESPONSE] The previous attempt had no content and no tool_calls "
+    "and was discarded. Reply now with user-visible content or a tool call; "
+    "do not end the turn inside your reasoning."
+)
+# ctx.extra flag: the next model call is an empty-response retry.
+EMPTY_RESPONSE_RETRY_KEY = "_empty_response_retry_pending"
 # Truncated streams (finish_reason == "length"): first a retry with a larger
 # budget, then persist-continuations across iterations. Real server-side
 # "length" cuts keep the historical unbounded-until-max_iterations behavior,
@@ -299,6 +341,49 @@ def _soft_stop_max_continues(ctx: AgentCallbackContext) -> int:
     except (TypeError, ValueError):
         return SOFT_STOP_MAX_CONTINUES
     return value if value >= 0 else SOFT_STOP_MAX_CONTINUES
+
+
+def _strip_leaked_control_tokens(ai_message: AssistantMessage, session_id: str, iteration: int) -> None:
+    """Remove leaked end-of-turn tokens before the message is judged or stored.
+
+    The model client already cleans each stream chunk and non-stream response;
+    this catches a token split across two stream chunks.
+    """
+    leaked = [
+        field for field in ("content", "reasoning_content")
+        if contains_model_control_token(getattr(ai_message, field, None))
+    ]
+    if not leaked:
+        return
+    for field in leaked:
+        setattr(ai_message, field, strip_model_control_tokens(getattr(ai_message, field)))
+    logger.warning(
+        "[ReActAgent] leaked model control token stripped session_id=%s iteration=%s "
+        "fields=%s finish_reason=%s has_tool_calls=%s content_empty=%s",
+        session_id,
+        iteration,
+        leaked,
+        getattr(ai_message, "finish_reason", "null"),
+        bool(ai_message.tool_calls),
+        not (ai_message.content or "").strip(),
+    )
+
+
+async def _attach_empty_response_notice(context: ModelContext, window: ContextWindow) -> ContextWindow:
+    """Window mutator: add EMPTY_RESPONSE_NOTICE to this model call only, never to context.
+
+    Folded into a trailing plain-text user message, because servers with strict
+    user/assistant alternation reject two user messages in a row; after a tool
+    result (or a multimodal user message) it goes in as its own user message.
+    """
+    del context
+    messages = list(window.context_messages)
+    last = messages[-1] if messages else None
+    if isinstance(last, UserMessage) and isinstance(last.content, str):
+        messages[-1] = last.model_copy(update={"content": f"{last.content}\n\n{EMPTY_RESPONSE_NOTICE}"})
+    else:
+        messages.append(UserMessage(content=EMPTY_RESPONSE_NOTICE))
+    return window.model_copy(update={"context_messages": messages})
 
 
 def _soft_stop_abs_start(text: str, window: str, start_pos: int) -> Optional[int]:
@@ -1175,6 +1260,13 @@ class ReActAgent(BaseAgent):
         if not isinstance(ai_message, AssistantMessage):
             return ai_message
 
+        # Before truncation handling, judging or storing sees the message.
+        _strip_leaked_control_tokens(
+            ai_message,
+            ctx.session.get_session_id() if ctx.session is not None else ctx.context.session_id(),
+            int(ctx.extra.get("_react_iteration", 0) or 0),
+        )
+
         log_llm_response(logger, ai_message)
 
         return ai_message
@@ -1190,6 +1282,9 @@ class ReActAgent(BaseAgent):
             "tools": ctx.inputs.tools if ctx.inputs.tools else None,
         }
 
+        window_mutators = []
+        if ctx.extra.get(EMPTY_RESPONSE_RETRY_KEY):
+            window_mutators.append(_attach_empty_response_notice)
         prompt_attachment_manager = getattr(self, "prompt_attachment_manager", None)
         make_window_mutator = getattr(prompt_attachment_manager, "make_window_mutator", None)
         if callable(make_window_mutator):
@@ -1198,9 +1293,9 @@ class ReActAgent(BaseAgent):
                 if ctx.session is not None
                 else ctx.context.session_id()
             )
-            context_window_kwargs["window_mutators"] = [
-                make_window_mutator(session_id)
-            ]
+            window_mutators.append(make_window_mutator(session_id))
+        if window_mutators:
+            context_window_kwargs["window_mutators"] = window_mutators
 
         return context_window_kwargs
 
@@ -1720,6 +1815,11 @@ class ReActAgent(BaseAgent):
         ctx.inputs.messages = context_window.get_messages()
         ctx.inputs.tools = context_window.get_tools()
         ctx.inputs.messages = self._apply_image_input_policy(ctx.inputs.messages)
+        # Abort placeholders keep the context valid for the provider but are not
+        # answers. Rewrite them to neutral text so a resumed turn cannot quote the
+        # raw error marker back to the user. Runs after every rail has had its say
+        # and before the request is logged, so logs match what the model sees.
+        ctx.inputs.messages = self._neutralize_abort_markers(ctx.inputs.messages)
         self._last_model_tools = list(ctx.inputs.tools or [])
 
         log_llm_request(logger, ctx.inputs.messages, ctx.inputs.tools)
@@ -1766,6 +1866,17 @@ class ReActAgent(BaseAgent):
         _max_tokens_override = ctx.extra.get("_max_tokens_override")
         if _max_tokens_override is not None:
             extra_kwargs["max_tokens"] = _max_tokens_override
+
+        # Observability: report registry abilities callable this round that the
+        # request's ``tools`` param does not declare (prompt-guided MCP
+        # connector tools / tools_search-invoke_tool flows). Callback-only
+        # kwarg; every model client filters it out of the provider request.
+        try:
+            extra_kwargs["_dynamic_tool_names"] = self.ability_manager.list_undeclared_tool_names(
+                ctx.inputs.tools,
+            )
+        except Exception:
+            logger.debug("Failed to collect undeclared registry tool names", exc_info=True)
 
         if not ctx.extra.get("_streaming"):
             try:
@@ -3361,6 +3472,7 @@ class ReActAgent(BaseAgent):
                                 context,
                                 tools,
                             )
+                            ctx.extra.pop(EMPTY_RESPONSE_RETRY_KEY, None)
 
                             finish = ctx.consume_force_finish()
                             if finish:
@@ -3496,18 +3608,26 @@ class ReActAgent(BaseAgent):
                                     ))
                                     continue
 
-                            await context.add_messages(
-                                AssistantMessage(
-                                    content=ai_message.content,
-                                    metadata=ai_message.metadata,
-                                    tool_calls=ai_message.tool_calls,
-                                    reasoning_content=ai_message.reasoning_content,
-                                    usage_metadata=ai_message.usage_metadata,
-                                    finish_reason=ai_message.finish_reason,
-                                ),
-                                system_messages=ctx.extra.get("_active_system_messages") or [],
-                                tools=ctx.extra.get("_active_tools") or [],
+                            # An ordinary empty no-tool turn is not committed (see
+                            # EMPTY_RESPONSE_NOTICE); soft-stop partials still are.
+                            _discard_empty_turn = (
+                                not ai_message.tool_calls
+                                and not (ai_message.content or "").strip()
+                                and not ctx.extra.get(SOFT_STOP_NEEDS_CONTINUE_KEY)
                             )
+                            if not _discard_empty_turn:
+                                await context.add_messages(
+                                    AssistantMessage(
+                                        content=ai_message.content,
+                                        metadata=ai_message.metadata,
+                                        tool_calls=ai_message.tool_calls,
+                                        reasoning_content=ai_message.reasoning_content,
+                                        usage_metadata=ai_message.usage_metadata,
+                                        finish_reason=ai_message.finish_reason,
+                                    ),
+                                    system_messages=ctx.extra.get("_active_system_messages") or [],
+                                    tools=ctx.extra.get("_active_tools") or [],
+                                )
 
                             if not ai_message.tool_calls:
                                 content = (getattr(ai_message, "content", None) or "").strip()
@@ -3609,44 +3729,47 @@ class ReActAgent(BaseAgent):
                                 # falls into for-else as "Max iterations reached" and
                                 # loses EMPTY_RESPONSE / finish_reason / reasoning_present.
                                 if not content:
-                                    await context.add_messages(
-                                        UserMessage(
-                                            content=(
-                                                "[EMPTY_RESPONSE] The previous turn had "
-                                                "no content and no tool_calls. Reply "
-                                                "with user-visible content or a tool "
-                                                "call."
-                                            ),
-                                        )
-                                    )
-                                    has_next_iteration = (
-                                        iteration + 1 < self._config.max_iterations
-                                    )
+                                    has_next_iteration = iteration + 1 < iteration_limit
                                     if (
                                         _empty_response_retry_count < EMPTY_RESPONSE_MAX_RETRIES
                                         and has_next_iteration
                                     ):
                                         _empty_response_retry_count += 1
+                                        ctx.extra[EMPTY_RESPONSE_RETRY_KEY] = True
                                         logger.info(
                                             "[ReActAgent] empty no-tool turn; "
                                             "same-round retry=%s/%s session_id=%s "
-                                            "iteration=%s reasoning_present=%s",
+                                            "iteration=%s finish_reason=%s reasoning_present=%s",
                                             _empty_response_retry_count,
                                             EMPTY_RESPONSE_MAX_RETRIES,
                                             session.get_session_id(),
                                             iteration + 1,
+                                            getattr(ai_message, "finish_reason", "null"),
                                             bool(reasoning),
                                         )
                                         continue
+                                    finish_reason = getattr(ai_message, "finish_reason", "null")
+                                    logger.warning(
+                                        "[ReActAgent] empty no-tool turn; retries exhausted "
+                                        "session_id=%s iteration=%s finish_reason=%s "
+                                        "reasoning_present=%s",
+                                        session.get_session_id(),
+                                        iteration + 1,
+                                        finish_reason,
+                                        bool(reasoning),
+                                    )
                                     await self.context_engine.save_contexts(session)
                                     result = {
                                         "output": EMPTY_RESPONSE_MSG,
                                         "result_type": "error",
-                                        "finish_reason": getattr(
-                                            ai_message, "finish_reason", "null"
-                                        ),
+                                        "finish_reason": finish_reason,
                                         "reasoning_present": bool(reasoning),
                                     }
+                                    if (
+                                        str(finish_reason or "").strip().lower()
+                                        not in {"sensitive", "content_filter"}
+                                    ):
+                                        result["code"] = "model_empty_response"
                                 else:
                                     await self.context_engine.save_contexts(session)
                                     result = {
@@ -3835,6 +3958,8 @@ class ReActAgent(BaseAgent):
                 "result_type": result_type,
                 "finish_reason": result.get("finish_reason"),
             }
+            if result.get("code"):
+                payload["code"] = result["code"]
             if result.get("soft_stop_recovery_exhausted"):
                 payload["soft_stop_recovery_exhausted"] = True
             if result.get("error_origin_class"):
@@ -4199,10 +4324,67 @@ class ReActAgent(BaseAgent):
             i += 1
 
         if kept and isinstance(kept[-1], UserMessage):
+            # Tag the placeholder so _neutralize_abort_markers can identify it
+            # without inspecting the text, and so downstream consumers can tell
+            # a synthetic turn-closer from a real assistant reply.
             kept.append(
-                AssistantMessage(content=marker)
+                AssistantMessage(
+                    content=marker,
+                    metadata={ABORT_MARKER_META_KEY: True},
+                )
             )
         return kept
+
+    @staticmethod
+    def _neutralize_abort_markers(messages: List[Any]) -> List[Any]:
+        """Replace abort placeholders with neutral text before the model reads them.
+
+        The placeholder written by :meth:`_sanitize_cancelled_turn_messages` keeps
+        the context valid for providers that require strict role alternation, but
+        it is not an answer. Left verbatim it becomes quotable assistant prose: a
+        resumed turn sees the raw English error text in its own history and can
+        repeat it to the user.
+
+        This rewrites only the *model-visible* copy. Persisted history keeps the
+        original marker text, so existing snapshots stay readable and the tests
+        that assert on the persisted form remain valid.
+
+        Legacy messages written before the metadata tag existed are matched by
+        exact text, so already-polluted sessions are healed on their next call.
+        """
+        if not messages:
+            return messages
+        rewritten: List[Any] = []
+        neutralized = 0
+        for message in messages:
+            if not isinstance(message, AssistantMessage):
+                rewritten.append(message)
+                continue
+            metadata = getattr(message, "metadata", None)
+            tagged = isinstance(metadata, dict) and bool(metadata.get(ABORT_MARKER_META_KEY))
+            content = getattr(message, "content", None)
+            legacy = isinstance(content, str) and content.strip() in ABORT_MARKER_TEXTS
+            if not tagged and not legacy:
+                rewritten.append(message)
+                continue
+            # Rebuild rather than mutate: the caller may still hold the original
+            # list (preview paths, rails inspecting ctx.inputs.messages).
+            replacement_meta = dict(metadata) if isinstance(metadata, dict) else {}
+            replacement_meta[ABORT_MARKER_META_KEY] = True
+            rewritten.append(
+                AssistantMessage(
+                    content=ABORT_MARKER_NEUTRAL_TEXT,
+                    metadata=replacement_meta,
+                )
+            )
+            neutralized += 1
+        if not neutralized:
+            return messages
+        logger.debug(
+            "[ReActAgent] neutralized %d abort marker(s) before model call",
+            neutralized,
+        )
+        return rewritten
 
     @staticmethod
     def _iteration_observations_from_context(context: ModelContext) -> list[dict[str, Any]]:

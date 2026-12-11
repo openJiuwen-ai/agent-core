@@ -53,7 +53,7 @@ def clear_team_span() -> None:
     clear_root_span()
 
 
-def get_or_create_team_span(team_name: str, tracer) -> Span | None:
+def get_or_create_team_span(team_name: str, tracer, parent_session_id: str = "") -> Span | None:
     if not team_name:
         return None
     span = get_bound_root_span()
@@ -70,6 +70,7 @@ def get_or_create_team_span(team_name: str, tracer) -> Span | None:
         LANGFUSE_TRACE_TAGS,
         OJ_AGENT_MODE,
         OJ_SESSION_ID,
+        OJ_SESSION_PARENT_ID,
         OJ_TEAM_ID,
         OJ_TEAM_NAME,
         OJ_TEAM_SESSION_ID,
@@ -89,6 +90,12 @@ def get_or_create_team_span(team_name: str, tracer) -> Span | None:
         span.set_attribute(LANGFUSE_SESSION_ID, session_id)
     span.set_attribute(LANGFUSE_TRACE_NAME, f"team.{team_name}")
     span.set_attribute(LANGFUSE_TRACE_TAGS, [team_name])
+    parent_session_id = str(parent_session_id or "").strip()
+    if parent_session_id:
+        # Host session lineage (e.g. relay handoff: the main conversation's
+        # engine session id). Lets the team trace be joined back to the
+        # main-session trace that requested the team.
+        span.set_attribute(OJ_SESSION_PARENT_ID, parent_session_id)
     set_root_span(span)
     team_logger.info(
         "otel: get_or_create_team_span CREATE new team span team_name={} "

@@ -42,6 +42,7 @@ from openjiuwen.core.foundation.llm.schema.message import (
     UserMessage,
 )
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
+from openjiuwen.core.foundation.llm.utils.control_tokens import strip_model_control_tokens
 from openjiuwen.core.foundation.llm.utf8_sanitize import (
     sanitize_utf8_text,
     sanitize_utf8_tree,
@@ -461,8 +462,14 @@ class BaseModelClient(ABC):
             normalized_messages: List[dict] = []
             for msg_dict in messages:
                 msg_copy = dict(msg_dict)
-                if msg_copy.get("role") == "assistant" and msg_copy.get("reasoning_content") is None:
-                    msg_copy["reasoning_content"] = ""
+                if msg_copy.get("role") == "assistant":
+                    if msg_copy.get("reasoning_content") is None:
+                        msg_copy["reasoning_content"] = ""
+                    # History persisted before leaks were stripped at generation
+                    # time may still carry end-of-turn tokens; never replay them.
+                    for key in ("content", "reasoning_content"):
+                        if key in msg_copy:
+                            msg_copy[key] = strip_model_control_tokens(msg_copy[key])
                 normalized_messages.append(msg_copy)
             return normalized_messages
 
@@ -507,7 +514,8 @@ class BaseModelClient(ABC):
             # payload (some OpenAI-compatible APIs require it even without tool_calls).
             if isinstance(msg, AssistantMessage):
                 rc = getattr(msg, "reasoning_content", None)
-                msg_dict["reasoning_content"] = "" if rc is None else rc
+                msg_dict["reasoning_content"] = "" if rc is None else strip_model_control_tokens(rc)
+                msg_dict["content"] = strip_model_control_tokens(msg_dict["content"])
 
             # Handle tool_call_id for ToolMessage
             if isinstance(msg, ToolMessage):
@@ -641,6 +649,7 @@ class BaseModelClient(ABC):
             "output_parser",
             "request_purpose",
             "context_operation_id",
+            "_dynamic_tool_names",
         }
 
         # Get all fields from model_config (including extra fields)

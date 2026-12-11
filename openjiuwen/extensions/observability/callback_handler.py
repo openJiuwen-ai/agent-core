@@ -119,6 +119,7 @@ from openjiuwen.extensions.observability.semconv import (
     OJ_REQUEST_PURPOSE,
     OJ_RUN_ID,
     OJ_SESSION_ID,
+    OJ_SESSION_PARENT_ID,
     OJ_STEP_ID,
     OJ_STEP_NUMBER,
     OJ_STREAM_KIND,
@@ -129,6 +130,7 @@ from openjiuwen.extensions.observability.semconv import (
     OJ_TRACE_SCHEMA_VERSION,
     OJ_TRAJECTORY_RECORD_KIND,
     OJ_TOOL_AUTHORITATIVE,
+    OJ_TOOL_DYNAMIC_DEFINITIONS,
     OJ_TOOL_RESOURCE_ID,
     OJ_TOOL_TYPE,
     OJ_TRACE_ROOT,
@@ -478,6 +480,22 @@ class OtelCallbackHandler:
             if state is None or not state.span.is_recording():
                 return
             messages = kwargs.get("messages")
+            # 模型回填不依赖 context-window 提交分支：无 messages 的边界输入、
+            # provider 重试导致 LLM_INPUT 再次触发（window 已提交）时，
+            # gen_ai.request.model 仍须回填，幂等由「属性已存在即跳过」保证。
+            model_name = str(kwargs.get("model_name") or "")
+            # G.CTL.03（pylint R0916）：控制语句内布尔条件不超过 3 个，
+            # 判定收敛到具名布尔量，if 只保留单一条件、回填条件可一眼读全。
+            should_backfill_model = (
+                state.span.is_recording()
+                and model_name
+                and model_name.lower() != "unknown"
+                and not state.span.attributes.get(GEN_AI_REQUEST_MODEL)
+            )
+            if should_backfill_model:
+                # The model client normalizes the request after the span
+                # opened; backfill so llm.call spans never lack the model.
+                state.span.set_attribute(GEN_AI_REQUEST_MODEL, model_name)
             if messages and not state.context_window_committed:
                 provider_messages = self._normalize_messages(messages)
                 if len(provider_messages) == len(state.message_occurrence_ids):
@@ -495,6 +513,7 @@ class OtelCallbackHandler:
                     llm_span=state.span,
                     messages=trajectory_messages,
                     request_purpose=state.request_purpose,
+                    model=model_name,
                 )
                 state.context_window_committed = True
         except Exception as exc:
@@ -1058,6 +1077,27 @@ class OtelCallbackHandler:
             # 即使本次调用未携带工具，也显式写入空数组，
             # 便于下游区分「未采集」与「模型请求确实没有工具」。
             span.set_attribute(GEN_AI_TOOL_DEFINITIONS, "[]")
+
+        # 注册面里本轮可执行、但请求 ``tools`` 参数未声明的能力
+        # （提示词指引的 MCP 连接器工具、tools_search/invoke_tool 元工具流）。
+        # 只有助手主链路会随 kwargs 携带 _dynamic_tool_names；属性缺失表示
+        # 「未上报」（如压缩链路调用），而不是「注册面为空」。
+        dynamic_tools = kwargs.get("_dynamic_tool_names")
+        if dynamic_tools is not None:
+            try:
+                serialized_dynamic = json.dumps(
+                    sorted({str(name) for name in dynamic_tools}),
+                    ensure_ascii=False,
+                )
+            except Exception:
+                serialized_dynamic = "[]"
+            # 注册面可能很大（全量连接器工具名）；与上方输入载荷一样走
+            # truncate 硬截断，属性体积有界，不随注册面无限膨胀。
+            dynamic_max_len = max(self._config.attribute_value_max_length * 10, 81920)
+            span.set_attribute(
+                OJ_TOOL_DYNAMIC_DEFINITIONS,
+                truncate(serialized_dynamic, dynamic_max_len),
+            )
 
         self._propagate_session_context(span, include_additive=True)
         subject_id = str(span.attributes.get(OJ_EXECUTION_SUBJECT_ID) or "")
@@ -2013,6 +2053,7 @@ class OtelCallbackHandler:
                 for key in (
                     GEN_AI_CONVERSATION_ID,
                     OJ_SESSION_ID,
+                    OJ_SESSION_PARENT_ID,
                     OJ_REQUEST_ID,
                     OJ_RUN_ID,
                     OJ_TURN_ID,
@@ -2068,6 +2109,7 @@ class OtelCallbackHandler:
             GEN_AI_AGENT_NAME,
             GEN_AI_AGENT_VERSION,
             OJ_SESSION_ID,
+            OJ_SESSION_PARENT_ID,
             OJ_INFERENCE_ID,
             OJ_REQUEST_ID,
             OJ_RUN_ID,

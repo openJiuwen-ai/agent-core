@@ -2,7 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import json
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -1705,6 +1705,58 @@ class TestExtractReasoningContent:
         assert OpenAIModelClient._extract_reasoning_content(delta) == "fallback"
 
 
+class TestLeakedControlTokens:
+    """openpangu via modelgw leaked ``<|message_end|>`` into reasoning (E-1207-0910-aafe)."""
+
+    def test_parse_stream_chunk_strips_leaked_control_token(self):
+        """Stream chunks drop the leaked token."""
+        client = _make_client()
+
+        class _Choice:
+            finish_reason = "stop"
+            delta = _Delta(content=None, reasoning_content="证据清单：\n-<|message_end|>", tool_calls=None)
+            logprobs = None
+            token_ids = None
+
+        class _Chunk:
+            choices = [_Choice()]
+            usage = None
+            id = "chatcmpl-test"
+            model = "openpangu-2.1-pro"
+            prompt_token_ids = None
+            system_fingerprint = None
+            service_tier = None
+
+        parsed = client._parse_stream_chunk(_Chunk())
+        assert parsed is not None
+        assert parsed.reasoning_content == "证据清单：\n-"
+        assert parsed.content == ""
+
+    @pytest.mark.asyncio
+    async def test_parse_response_strips_before_output_parser(self):
+        """Non-stream responses drop the token too, before the output parser reads content."""
+        client = _make_client()
+        message = _Delta(
+            content='{"answer": 1}<|message_end|>',
+            reasoning_content="think<|message_end|>",
+            tool_calls=None,
+        )
+        response = _Delta(
+            choices=[_Delta(message=message, finish_reason="stop", logprobs=None)],
+            usage=None,
+            id="chatcmpl-test",
+            model="openpangu-2.1-pro",
+        )
+        parser = MagicMock()
+        parser.parse = AsyncMock(side_effect=lambda text: text)
+
+        parsed = await client._parse_response(response, parser)
+
+        assert parsed.content == '{"answer": 1}'
+        assert parsed.reasoning_content == "think"
+        parser.parse.assert_awaited_once_with('{"answer": 1}')
+
+
 class TestNormalizeMissingFinishReason:
     """Gateway-cut normalization helpers (#6101): a stream ending without any
     finish_reason is normalized so downstream truncation machinery engages."""
@@ -1955,3 +2007,54 @@ class TestMemoryErrorAndSensitiveErrorLogging:
         assert "MemoryError" in str(exc_info.value)
         assert isinstance(exc_info.value.__cause__, MemoryError)
         assert mock_error.call_count == 2
+
+
+class TestDynamicToolNamesKwargDroppedAtEntry:
+    """_dynamic_tool_names is a callback-only kwarg (consumed by the observability
+    handler before the client call). The client entry must drop it so no provider
+    path — chat today, the Responses API mode later — can forward it as a request
+    parameter."""
+
+    @pytest.mark.asyncio
+    async def test_invoke_drops_dynamic_tool_names_before_request_build(self):
+        client = _make_client()
+        sdk_client = _mock_sdk_client(_response("ok"))
+
+        captured: dict = {}
+        original_build = client._build_request_params
+
+        def _spy(**kwargs):
+            captured.update(kwargs)
+            return original_build(**kwargs)
+
+        with (
+            patch.object(client, "_create_async_openai_client", return_value=sdk_client),
+            patch.object(client, "_build_request_params", side_effect=_spy),
+        ):
+            result = await client.invoke("hello", _dynamic_tool_names=["search_web"])
+
+        assert result.content == "ok"
+        assert "_dynamic_tool_names" not in captured
+        assert "_dynamic_tool_names" not in sdk_client.chat.completions.create.call_args.kwargs
+
+    @pytest.mark.asyncio
+    async def test_stream_drops_dynamic_tool_names_before_request_build(self):
+        client = _make_client()
+        sdk_client = _mock_sdk_client(_stream_response_with_finish("a"))
+
+        captured: dict = {}
+        original_build = client._build_request_params
+
+        def _spy(**kwargs):
+            captured.update(kwargs)
+            return original_build(**kwargs)
+
+        with (
+            patch.object(client, "_create_async_openai_client", return_value=sdk_client),
+            patch.object(client, "_build_request_params", side_effect=_spy),
+        ):
+            chunks = [chunk async for chunk in client.stream("hello", _dynamic_tool_names=["search_web"])]
+
+        assert [c.content for c in chunks] == ["a"]
+        assert "_dynamic_tool_names" not in captured
+        assert "_dynamic_tool_names" not in sdk_client.chat.completions.create.call_args.kwargs

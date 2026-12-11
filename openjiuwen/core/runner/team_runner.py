@@ -193,7 +193,7 @@ class _TeamRunnerMixin:
                         action.reason or "",
                     )
                     return None
-                self._maybe_attach_observability(activation.agent)
+                self._maybe_attach_observability(activation.agent, spec)
                 return await activation.agent.invoke(inputs, session=activation.session)
             finally:
                 self._maybe_finalize_trace(team_name_for_finally)
@@ -269,7 +269,7 @@ class _TeamRunnerMixin:
                 if stream_logger is not None:
                     stream_logger.feed(ready_chunk)
                 yield ready_chunk
-                self._maybe_attach_observability(activation.agent)
+                self._maybe_attach_observability(activation.agent, spec)
                 if background_task_controller is not None:
                     # Attach the embedder's pause/resume control surface to the
                     # leader brain; SwarmflowTool reads it to register run handles.
@@ -880,13 +880,18 @@ class _TeamRunnerMixin:
         await entry.interact_gate.close_and_drain()
 
     @staticmethod
-    def _maybe_attach_observability(agent: Any) -> None:
+    def _maybe_attach_observability(agent: Any, spec: Any = None) -> None:
         """Attach observability to a leader agent.
 
         Creates the team span so that callback handlers see the correct identity.
         Team span lifecycle (create / close) is owned by the runner:
         - Created here (before agent.invoke/stream)
         - Closed in _maybe_finalize_trace (runner's finally block)
+
+        ``spec`` (the resolved TeamAgentSpec) carries the handoff lineage:
+        ``spec.build_context.request_metadata['parent_session_id']`` is stamped
+        on the team root span as ``openjiuwen.session.parent_id`` so the team
+        trace can be joined back to the main-session trace that spawned it.
         """
         try:
             from openjiuwen.agent_teams.observability import (
@@ -922,7 +927,15 @@ class _TeamRunnerMixin:
                     )
                     from openjiuwen.agent_teams.observability.span_context import clear_team_span
                     clear_team_span()
-                get_or_create_team_span(team_name, get_tracer("openjiuwen.agent_teams.observability"))
+                request_metadata = getattr(getattr(spec, "build_context", None), "request_metadata", None)
+                parent_session_id = ""
+                if isinstance(request_metadata, dict):
+                    parent_session_id = str(request_metadata.get("parent_session_id") or "").strip()
+                get_or_create_team_span(
+                    team_name,
+                    get_tracer("openjiuwen.agent_teams.observability"),
+                    parent_session_id=parent_session_id,
+                )
         except Exception as exc:
             logger.debug("observability attach skipped: {}", exc)
 

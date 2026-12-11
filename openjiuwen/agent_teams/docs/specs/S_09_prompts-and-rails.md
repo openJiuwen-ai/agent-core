@@ -477,8 +477,10 @@ class TeamPermissionRail(PermissionInterruptRail):
 ```
 
 - `TeamApprovalOrchestrator` 实现 `RequestPermissionConfirmationHook`，注入到 `ToolPermissionHost.request_permission_confirmation`。
-- `handle_approval_request` 用 `message_manager.send_message(content=..., protocol="plain")` 发送审批请求给 leader，返回 `"interrupt"`。
+- `handle_approval_request` 用 `message_manager.send_message(content=..., protocol="plain")` 发送审批请求给 leader（正文含 `REQUIRED: call approve_tool(...)`；`send_message` 不解挂），返回 `"interrupt"`。
 - leader `approve_tool` 写 `protocol="json"` DB message 作为 fallback delivery；`MessageHandler._try_parse_approval_payload` 识别并 `resume_interrupt`。
+- **审批等待超时（F_86）**：默认 `timeout_seconds=120`（须明显短于团队 stall 看门狗 ~300s）。超时且未 `mark_resolved` 时，orchestrator 注入与 `approve_tool(approved=false)` 同构的 resume（json DB + `ToolApprovalResultEvent`，feedback=`approval timed out; denied by system`），并 plain 通知 leader。`timeout_seconds <= 0` 关闭超时。mailbox / event 承认审批时必须 `TeamApprovalOrchestrator.mark_resolved`；无 pending interrupt 时丢弃迟到 approval json，不喂模型。
+- **超时 resume 投递**：teammate 进程自发布的 `ToolApprovalResultEvent` 必须 stamp `sender_id=leader`（否则 `kernel._filter_self` 丢弃）；mailbox 在 pending interrupt 下 defer plain 后须 **continue 扫完本批**，不得因队头 plain 而 break 掉后面的 approval json。
 - `TeamPermissionRail` 的 `parse_confirm_payload` 对所有分支自动注入 `decided_by="leader"`。
 
 ## 数据结构
