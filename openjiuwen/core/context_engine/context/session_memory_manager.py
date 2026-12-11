@@ -974,9 +974,20 @@ class SessionMemoryManager:
 
     @staticmethod
     def _resolve_context_max(context: ModelContext) -> int:
+        # Size the trigger from the model that will actually be called: a
+        # model-level override bound to another model would inflate the budget
+        # and postpone compression past the real window of the called model.
+        call_model = getattr(context, "_active_call_model_name", None)
+        if not isinstance(call_model, str) or not call_model:
+            call_model = None
+        fallback_for_call = getattr(context, "_fallback_window_for_call", None)
         return ContextUtils.resolve_context_max(
-            model_name=getattr(context, "_model_name", None),
-            fallback_context_window_tokens=getattr(context, "_context_window_tokens", None),
+            model_name=call_model or getattr(context, "_model_name", None),
+            fallback_context_window_tokens=(
+                fallback_for_call(call_model)
+                if call_model is not None and callable(fallback_for_call)
+                else getattr(context, "_context_window_tokens", None)
+            ),
             model_context_window_tokens=getattr(context, "_model_context_window_tokens", None),
         )
 

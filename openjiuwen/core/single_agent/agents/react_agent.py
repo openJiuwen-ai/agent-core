@@ -1336,7 +1336,29 @@ class ReActAgent(BaseAgent):
         return {
             "system_messages": final_system,
             "tools": ctx.inputs.tools if ctx.inputs.tools else None,
+            **self._context_call_model_kwargs(),
         }
+
+    def _context_call_model_kwargs(self) -> dict:
+        """Identify the model that will actually serve this request.
+
+        The context engine is bound to one model, but a request can be served
+        by another (model switch, per-call model).  Without this name the
+        engine sizes compression from the bound model's window and can let
+        history exceed the real limit of the model actually being called.
+        """
+        llm = getattr(self, "_llm", None)
+        config = getattr(self, "_config", None)
+        for owner in (
+            getattr(llm, "model_client_config", None),
+            getattr(llm, "model_config", None),
+            getattr(self, "model_config_obj", None),
+            getattr(config, "model_client_config", None),
+        ):
+            model_name = getattr(owner, "model_name", None)
+            if isinstance(model_name, str) and model_name.strip():
+                return {"model_name": model_name.strip()}
+        return {}
 
     async def _sync_prompt_attachments(
         self,
