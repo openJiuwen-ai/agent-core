@@ -59,5 +59,5 @@ class AutoLinkParser(Parser):
         for pattern_or_callable, parser in self.routes:
             if _match_doc(pattern_or_callable, doc):
                 logger.debug("AutoLinkParser delegating to %s", type(parser).__name__)
-                return await parser.parse(doc, doc_id=doc_id, **kwargs)
+                return await parser.parse(doc, doc_id=doc_id, llm_client=llm_client, **kwargs)
         return []
