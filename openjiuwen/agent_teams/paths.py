@@ -53,6 +53,40 @@ def __getattr__(name: str) -> Path:
     raise AttributeError(name)
 
 
+def contained_join(root: Path, segment: str, *, what: str = "path") -> Path:
+    """拼接 ``root / segment`` 并校验结果仍位于 ``root`` 之内。
+
+    本模块的路径拼接契约：不可信片段（team_name/member_name 等来自
+    blueprint/spec 的标识符）拼接后必须过本校验。不收紧字符集口径（含
+    冒号/中文/空格的展示名照常放行），用 abspath+normpath 做包含性校验
+    （不 resolve，不改变正常名字的返回路径形态、不跟随符号链接），只挡
+    ``..``/绝对路径/盘符逃逸。
+
+    Args:
+        root: 基目录。
+        segment: 待拼接片段（可含 ``_workspace`` 等后缀，调用方已拼好）。
+        what: 语义名，仅用于异常消息（如 ``"team_name"``）。
+
+    Returns:
+        拼接后的路径（未 resolve，形态与直接 ``root / segment`` 一致）。
+
+    Raises:
+        ValueError: 越界逃逸（``..`` 上跳/绝对路径/跨盘符）。
+    """
+    candidate = root / segment
+    root_cmp = os.path.normcase(os.path.normpath(os.path.abspath(root)))
+    cand_cmp = os.path.normcase(os.path.normpath(os.path.abspath(candidate)))
+    try:
+        common = os.path.commonpath([root_cmp, cand_cmp])
+    except ValueError:  # 跨盘符（Windows）一律视为逃逸
+        common = ""
+    if common != root_cmp:
+        raise ValueError(
+            f"invalid {what}: escapes base dir: {segment!r}"
+        )
+    return candidate
+
+
 def team_home(team_name: str) -> Path:
     """Return the per-team root directory.
 
@@ -70,8 +104,14 @@ def team_home(team_name: str) -> Path:
 
     Returns:
         Absolute path to the team-named parent directory.
+
+    Raises:
+        ValueError: If ``team_name`` escapes the teams root
+            (``..`` / absolute path / drive-relative like ``C:``).
     """
-    return get_agent_teams_home() / team_name
+    # 防路径穿越：team_name 按设计契约可含冒号等展示字符，不收紧字符集；
+    # 只在拼接点做包含性校验，挡 ../绝对路径/盘符逃逸。
+    return contained_join(get_agent_teams_home(), team_name, what="team_name")
 
 
 def independent_member_workspace(member_name: str) -> Path:
@@ -86,8 +126,16 @@ def independent_member_workspace(member_name: str) -> Path:
 
     Returns:
         Absolute path to the independent workspace directory.
+
+    Raises:
+        ValueError: If ``member_name`` escapes the openjiuwen home root
+            (``..`` / absolute path / drive escape).
     """
-    return get_openjiuwen_home() / f"{member_name}_workspace"
+    # member_name 与 team_name 同属 blueprint/spec 不可信标识符，
+    # 走同一拼接点包含性校验（f 串后缀不影响越界判定）。
+    return contained_join(
+        get_openjiuwen_home(), f"{member_name}_workspace", what="member_name"
+    )
 
 
 def team_memory_dir(team_name: str) -> Path:

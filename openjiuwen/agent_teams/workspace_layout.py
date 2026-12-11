@@ -10,12 +10,28 @@ import os
 import shutil
 from pathlib import Path
 
-from openjiuwen.agent_teams.paths import independent_member_workspace, team_home
+from openjiuwen.agent_teams.paths import (
+    contained_join,
+    independent_member_workspace,
+    team_home,
+)
 
 
 def team_member_workspace_path(team_name: str, member_name: str) -> Path:
-    """Return the stable workspace path for one team member."""
-    return team_home(team_name) / "workspaces" / f"{member_name}_workspace"
+    """Return the stable workspace path for one team member.
+
+    Raises:
+        ValueError: If ``team_name`` escapes the teams root, or
+            ``member_name`` escapes the team's workspaces root
+            (``..`` / absolute path / drive escape).
+    """
+    # member_name 同属 blueprint/spec 不可信标识符，与 team_home 同一
+    # 拼接点包含性校验契约（详见 paths.contained_join）。
+    return contained_join(
+        team_home(team_name) / "workspaces",
+        f"{member_name}_workspace",
+        what="member_name",
+    )
 
 
 def ensure_team_member_workspace_link(team_name: str, member_name: str) -> str:

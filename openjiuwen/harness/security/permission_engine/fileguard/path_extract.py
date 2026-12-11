@@ -15,6 +15,8 @@ import shlex
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import raise_error
@@ -623,6 +625,59 @@ def _specs_for_tool(tool_name: str) -> list[FileToolSpec] | None:
     return lookup_file_tool_specs(tool_name)
 
 
+def _lookup_spec_arg(tool_args: Mapping[str, Any], arg_name: str) -> Any:
+    """按 spec 取参数值，支持 ``outer.inner`` 点分嵌套（如 inputs.video_path）。"""
+    value = tool_args.get(arg_name)
+    if value is None and "." in arg_name:
+        head, _, rest = arg_name.partition(".")
+        nested = tool_args.get(head)
+        if isinstance(nested, Mapping):
+            value = nested.get(rest)
+    return value
+
+
+_REMOTE_URL_SCHEME_RE = re.compile(
+    r"^(?:https?|wss?|ftps?|sftp)://", re.IGNORECASE
+)
+
+
+def _is_remote_url_value(raw: str) -> bool:
+    """spec 参数值是远程 URL（http(s)/ws(s)/ftp(s)/sftp），不构成本地文件访问。
+
+    媒体类工具的路径参数常与 URL 复用同一字段（如 ``image_path_or_url``），
+    远程 URL 跳过可避免对 ``cwd/https:/...`` 伪路径误触发审批。只认远程
+    scheme 白名单，不做任意 scheme 放行：
+
+    - ``file://`` 本身就是本地文件访问（如 ``model.py`` 声明支持
+      ``file://`` 前缀的本地文件路径），须剥前缀后照常进入 FileGuard
+      抽取，见 :func:`_file_url_to_local_path`；
+    - 单字母 scheme（``C://`` 这类 Windows 盘符写法）是合法的 Windows
+      绝对路径，不得判为 URL 跳过。
+    """
+    return _REMOTE_URL_SCHEME_RE.match(raw.strip()) is not None
+
+
+def _file_url_to_local_path(raw: str) -> str | None:
+    """把 ``file://`` URL 还原为本地路径字符串；非 ``file://`` 返回 None。
+
+    ``file:///tmp/a.png`` → ``/tmp/a.png``；Windows 下
+    ``file:///C:/Users/x`` → ``C:\\Users\\x``；带 host 的
+    ``file://host/share`` 还原为 UNC ``//host/share``。
+    """
+    text = raw.strip()
+    if not text.lower().startswith("file://"):
+        return None
+    try:
+        parsed = urlparse(text)
+        local = url2pathname(unquote(parsed.path))
+    except (ValueError, OSError):
+        # 解析失败时退化为简单剥前缀，仍按本地路径进入抽取（fail-closed）
+        return text[len("file://"):]
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        local = f"//{parsed.netloc}{local}"
+    return local
+
+
 def shell_type_for_file_access(tool_name: str, tool_args: Mapping[str, Any]) -> str:
     if tool_name in {"powershell", "core.powershell"}:
         return "powershell"
@@ -681,7 +736,7 @@ def extract_accesses_native(
     specs = _specs_for_tool(tool_name)
     if specs:
         for spec in specs:
-            raw = tool_args.get(spec.arg_name)
+            raw = _lookup_spec_arg(tool_args, spec.arg_name)
             if tool_name == "glob" and spec.arg_name == "path":
                 # Match GlobTool: omitted/empty path searches the agent CWD;
                 # relative paths also resolve against CWD, not the workspace.
@@ -694,6 +749,11 @@ def extract_accesses_native(
                         pass
                 continue
             if not isinstance(raw, str) or not raw.strip():
+                continue
+            file_local = _file_url_to_local_path(raw)
+            if file_local is not None:
+                raw = file_local
+            elif _is_remote_url_value(raw):
                 continue
             rp = _resolve_path_str(raw, workspace)
             if rp is None:

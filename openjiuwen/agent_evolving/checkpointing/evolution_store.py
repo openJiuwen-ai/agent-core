@@ -257,9 +257,13 @@ class EvolutionStore:
         *,
         subject_kind: Optional[str] = None,
     ) -> Optional[Path]:
-        candidates = [base / name for base in self._base_dirs]
-        if create:
-            candidates = [candidate for candidate in candidates if self._is_safe_skill_destination(candidate)]
+        # 基目录包含性校验对读/写同样生效（原仅 create=True 分支校验，
+        # ``../`` 名称在读路径可逃逸基目录）。
+        candidates = [
+            candidate
+            for candidate in (base / name for base in self._base_dirs)
+            if self._is_safe_skill_destination(candidate)
+        ]
         if subject_kind is not None:
             normalized_kind = self._normalize_subject_kind(subject_kind)
             for candidate in candidates:
