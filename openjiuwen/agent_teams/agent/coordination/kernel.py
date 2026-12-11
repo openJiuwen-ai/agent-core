@@ -288,19 +288,24 @@ class CoordinationKernel:
                     query=host.state.pending_user_query or "",
                 )
 
-        # On recovery, receive notifications before snapshotting the roster.
-        # A teammate can become READY during that read. The event bus queues
-        # its notification until dispatch starts below, after the seed.
-        if recovering_team and not self._event_bus.is_running:
-            team_name = host.team_name
-            if team_name and infra.messager and not self._subscribed_topics:
-                await self.subscribe_transport(team_name)
+        team_name = host.team_name
+        needs_transport = infra.messager is not None and not self._subscribed_topics
+        recovering_before_dispatch = recovering_team and not self._event_bus.is_running
+        # Receive recovery notifications while the roster snapshot is being read.
+        if team_name and needs_transport and recovering_before_dispatch:
+            await self.subscribe_transport(team_name)
 
         # Re-baseline the leader's member activity view before reporting
         # READY: that first status update is what can produce this cycle's
         # team-idle edge, so it must be evaluated against the roster the
         # database actually holds. No-op for every other role.
         await host.seed_member_registry()
+        if team_name and needs_transport:
+            if not self._subscribed_topics:
+                await self.subscribe_transport(team_name)
+            # Subscribe before reading meeting state, and finish the read before reporting READY.
+            if infra.team_backend is not None:
+                await infra.team_backend.get_meeting()
         harness = resources.harness
         approval_startup = harness.pending_approval_startup() if isinstance(harness, TeamHarness) else None
         if approval_startup is None:
@@ -319,18 +324,10 @@ class CoordinationKernel:
                 raise RuntimeError("CoordinationKernel.start() requires setup() before start()")
             if approval_startup is None:
                 await self._event_bus.start(wake_callback=self._build_wake_callback())
-        if infra.messager:
-            team_name = host.team_name
-            if team_name and not self._subscribed_topics:
-                await self.subscribe_transport(team_name)
-            # Publish build-time events ``build_team`` buffered because the
-            # framework bootstrapper runs before these subscriptions exist.
-            # The buffer lives on the backend, so a mid-``start`` failure that
-            # skipped this flush is retried by the next start — recovery
-            # included. No-op for leader mode (events already published) and
-            # for an empty buffer.
-            if infra.team_backend:
-                await infra.team_backend.flush_pending_build_events()
+        if infra.messager and infra.team_backend:
+            # Flush build events after transport is ready, including events parked
+            # on the backend by an earlier startup attempt.
+            await infra.team_backend.flush_pending_build_events()
         await self._event_bus.enqueue(InnerEventMessage(event_type=InnerEventType.REFRESH_TEAM_CONTEXT))
         # Re-arm the team-completion rising-edge guard on every start (cold
         # start / resume / recover) so each run cycle evaluates completion
@@ -777,6 +774,10 @@ class CoordinationKernel:
 
         await messager.register_direct_message_handler(_enqueue_transport)
         for topic in TeamTopic:
+            if topic == TeamTopic.MEETING_QUEUE:
+                # Host audio consumers may subscribe via MeetingCoordinator.queue_topic;
+                # agent runtimes do not process queue wakes.
+                continue
             topic_str = topic.build(session_id, team_name)
             self._subscribed_topics.append(topic_str)
             await messager.subscribe(topic_str, _filter_self)

@@ -14,6 +14,7 @@ import pytest_asyncio
 from sqlalchemy import create_engine, inspect
 from sqlalchemy.dialects import mysql as mysql_dialects
 from sqlalchemy.dialects import sqlite as sqlite_dialects
+from sqlalchemy.dialects.mysql.mariadb import MariaDBDialect
 from sqlalchemy.exc import OperationalError, SAWarning
 
 from openjiuwen.agent_teams.context import (
@@ -49,9 +50,11 @@ from openjiuwen.agent_teams.tools.models import (
     Team,
     TeamMember,
     TeamSessionSettings,
+    _get_meeting_model,
     _get_message_model,
     _get_message_read_status_model,
     _get_review_vote_model,
+    _get_speech_request_model,
     _get_task_dependency_model,
     _get_task_model,
     _sanitize_session_id_for_table,
@@ -357,6 +360,20 @@ class TestTeamDatabaseInit:
             for name in columns:
                 rendered = str(table.c[name].type.compile(dialect=dialect)).upper()
                 assert "LONGTEXT" in rendered, f"{table.name}.{name} -> {rendered}"
+
+    @pytest.mark.level0
+    @pytest.mark.parametrize(
+        ("dialect_factory", "expected"),
+        [(mysql_dialects.dialect, "LONGTEXT"), (MariaDBDialect, "LONGTEXT"), (sqlite_dialects.dialect, "TEXT")],
+    )
+    def test_meeting_columns_compile_to_long_text(self, dialect_factory, expected):
+        dialect = dialect_factory()
+        meeting = _get_meeting_model("meeting_ddl").__table__
+        speech = _get_speech_request_model("meeting_ddl").__table__
+        for column in (
+            meeting.c.addressed_members, speech.c.content, speech.c.speech_text, speech.c.mentions, speech.c.routing,
+        ):
+            assert column.type.compile(dialect=dialect) == expected
 
     @pytest.mark.level0
     def test_widen_text_columns_mysql_issues_modify_longtext(self):
