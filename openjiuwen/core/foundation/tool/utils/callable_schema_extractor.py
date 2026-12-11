@@ -1,6 +1,7 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
+import copy
 import inspect
 import re
 from enum import Enum
@@ -137,7 +138,7 @@ class CallableSchemaExtractor:
                         if ref_key in definitions:
                             if ref_key in visited:
                                 return {"type": "object"}
-                            ref_schema = definitions[ref_key].copy()
+                            ref_schema = copy.deepcopy(definitions[ref_key])
                             return expand_all_refs(ref_schema, definitions, visited | {ref_key})
                     return schema_part
 
