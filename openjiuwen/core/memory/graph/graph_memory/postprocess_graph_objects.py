@@ -173,7 +173,16 @@ async def parse_relation_uuids_to_remove(
             dedupe_relation = (
                 parse_json(getattr(result, "content"), output_schema=state.prompting.schema_relation_merge) or {}
             )
-            state.to_remove.extend(parse_relation_merging(dedupe_relation, relation, current_relations))
+            for matched in parse_relation_merging(dedupe_relation, relation, current_relations):
+                # Mirror the dual-write contract used by the entity-merge path:
+                # the matched uuid goes to the DB deletion set, and the matched
+                # Relation object goes to the to_remove buffer that drives the
+                # endpoint reference cleanup downstream.
+                matched_uuid = (
+                    matched.get("uuid", "ERROR") if isinstance(matched, dict) else getattr(matched, "uuid", "ERROR")
+                )
+                state.mem_update.removed_relation.add(matched_uuid)
+                state.to_remove.append(matched)
         except Exception as e:
             memory_logger.info("Graph Memory: Failed to parse relation uuids to remove: %s", e)
 
