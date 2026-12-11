@@ -189,6 +189,21 @@ def is_announcement(item: Any) -> bool:
     return isinstance(item, Mapping) and item.get("type") == ANNOUNCEMENT_TYPE
 
 
+def without_announcements(body: Mapping[str, Any]) -> dict[str, Any]:
+    """``body`` with every announced tool moved to the end of the top-level list, in input order.
+
+    The ``additional_tools`` items leave the input. A body without them comes back as it is.
+    """
+    inputs = body.get("input") if isinstance(body.get("input"), list) else []
+    items = [item for item in inputs if is_announcement(item)]
+    if not items:
+        return dict(body)
+    folded = dict(body)
+    folded["input"] = [item for item in inputs if not is_announcement(item)]
+    folded["tools"] = list(body.get("tools") or []) + [tool for item in items for tool in _announced_tools(item)]
+    return folded
+
+
 def _saved_replies(messages: Any) -> Iterator[tuple[int, Mapping[str, Any]]]:
     """(position, saved items) for each message of ``messages`` that holds saved reply items."""
     if not isinstance(messages, list):
