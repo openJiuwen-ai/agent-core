@@ -118,7 +118,7 @@ mailbox poll 重试。普通消息仍走下述原路径。
   文案的逻辑收在 i18n 一处**，`external/format.py` 复用同一函数。**模板消息不带 reply-hint**：
   框架指令的正确响应是调工具，不是回信。
 
-### `TaskBoardHandler`（15 个事件，无状态）
+### `TaskBoardHandler`（15 个事件，仅持 `_delivered_review_keys`）
 
 按"事件指向谁"分成三组：
 
@@ -156,11 +156,20 @@ mailbox poll 重试。普通消息仍走下述原路径。
   **leader 的板子不压**：它读的是快照之间的差异（哪个任务出现、哪个动了）来决定重规划还是
   收尾，压掉就等于删掉它要看的信号。
 
-**`on_initial_task_poll`（inner，F_69）** 是 C 组的一次性入口：成员 runtime 起来时由
+**`on_initial_task_poll`（inner，F_69 / F_87）** 是 C 组的一次性入口：成员 runtime 起来时由
 `kernel.enqueue_initial_task_poll()` 投一次，对称于首启邮箱 sweep —— 那条收停机期间来的
 **消息**，这条收停机期间指派来的**活**（`TASK_CLAIMED` 是瞬时事件，`UNSTARTED` 的成员根本
 收不到）。空片静默不烧轮次。**刻意不挂在周期 `POLL_TASK` 上**：挂上去就变成 teammate 每 30s
 重扫一次没变化的板。
+
+板巡视之后还有一步 **F_87 review replay**：`get_review_tasks(self)` 取出本成员待审的
+`IN_REVIEW`，经 `_deliver_review_request` 投与 live `TASK_SUBMITTED_FOR_REVIEW` 同构的
+`task-review-request`。原因：reviewer 身份正交于 assignee，C 组板片从不覆盖"别人的活等我验"；
+而 submit 事件同样是瞬时 transport，cold_recover / remount 后不会重放。
+`_delivered_review_keys` 按 `(task_id, review_round)` 在两次 `INITIAL_POLL_TASK`
+之间对 live 与 replay 去重；每次 poll 入口清空（run-cycle 复位，对齐
+`team_completion.rearm()`），避免 resume/recover 吞掉仍待审的回放。
+调度子类仍覆写整段 `on_initial_task_poll` 为 no-op（handoff 走邮箱）。
 
 ### `StaleTaskHandler`（1 个事件，持 4 个私有记账容器）
 

@@ -384,3 +384,187 @@ async def test_scheduled_startup_survey_defers_to_the_scheduler(db, bus):
     scheduled = ScheduledTaskBoardHandler(host, blueprint, infra, poll)
     await scheduled.on_initial_task_poll(tick)
     assert host.delivered == []
+
+
+async def _seed_in_review(db, bus, *, task_id: str, author: str, reviewer: str) -> None:
+    """Author completes a reviewed task so it lands IN_REVIEW for ``reviewer``."""
+    author_infra = _infra(db, bus, author)
+    graph = await author_infra.task_manager.add_graph(
+        [
+            TaskGraphSpec(
+                title="needs review",
+                content="c",
+                task_id=task_id,
+                assignee=author,
+                reviewer=(reviewer,),
+            )
+        ]
+    )
+    assert graph.ok
+    await author_infra.task_manager.start_task(task_id)
+    completed = await author_infra.task_manager.complete(task_id)
+    assert completed.ok
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_startup_survey_replays_in_review_for_reviewer(db, bus):
+    """A reviewer remounting after a lost submit event still gets the steer (F_87).
+
+    ``TASK_SUBMITTED_FOR_REVIEW`` is one-shot transport. The assignee board
+    survey never covers reviewer identity, so without the replay the
+    reviewer sits idle with an open IN_REVIEW task.
+    """
+    await _seed_in_review(db, bus, task_id="r1", author="dev-1", reviewer="rev-1")
+
+    host, poll = FakeHost(), FakePoll()
+    blueprint = _blueprint("rev-1", TeamRole.TEAMMATE)
+    infra = _infra(db, bus, "rev-1")
+    handler = TaskBoardHandler(host, blueprint, infra, poll)
+    await handler.on_initial_task_poll(InnerEventMessage(event_type=InnerEventType.INITIAL_POLL_TASK))
+
+    assert len(host.delivered) == 1
+    assert "r1" in host.delivered[0]
+    assert "task-review-request" in host.delivered[0] or "review" in host.delivered[0].lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_live_review_request_is_idempotent_within_run_cycle(db, bus):
+    """The same open review round is delivered at most once between surveys."""
+    await _seed_in_review(db, bus, task_id="r2", author="dev-1", reviewer="rev-1")
+
+    host, poll = FakeHost(), FakePoll()
+    blueprint = _blueprint("rev-1", TeamRole.TEAMMATE)
+    infra = _infra(db, bus, "rev-1")
+    handler = TaskBoardHandler(host, blueprint, infra, poll)
+    event = EventMessage.from_event(
+        TaskSubmittedForReviewEvent(
+            team_name=TEAM,
+            task_id="r2",
+            member_name="dev-1",
+            reviewer=["rev-1"],
+        )
+    )
+
+    await handler.on_task_submitted_for_review(event)
+    await handler.on_task_submitted_for_review(event)
+
+    assert len(host.delivered) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_startup_survey_does_not_replay_review_to_author(db, bus):
+    """Author of an IN_REVIEW task is not woken as its own reviewer."""
+    await _seed_in_review(db, bus, task_id="r3", author="dev-1", reviewer="rev-1")
+
+    host, poll = FakeHost(), FakePoll()
+    blueprint = _blueprint("dev-1", TeamRole.TEAMMATE)
+    infra = _infra(db, bus, "dev-1")
+    handler = TaskBoardHandler(host, blueprint, infra, poll)
+    await handler.on_initial_task_poll(InnerEventMessage(event_type=InnerEventType.INITIAL_POLL_TASK))
+
+    # Author may still see an assignee board nudge (pre-existing F_69), but
+    # must not receive a reviewer-targeted task-review-request.
+    for payload in host.delivered:
+        assert "task-review-request" not in payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_scheduled_startup_skips_in_review_replay(db, bus):
+    """Scheduled dispatch keeps review handoff on the scheduler mailbox path."""
+    await _seed_in_review(db, bus, task_id="r4", author="dev-1", reviewer="rev-1")
+
+    host, poll = FakeHost(), FakePoll()
+    blueprint = _blueprint("rev-1", TeamRole.TEAMMATE)
+    infra = _infra(db, bus, "rev-1")
+    handler = ScheduledTaskBoardHandler(host, blueprint, infra, poll)
+    await handler.on_initial_task_poll(InnerEventMessage(event_type=InnerEventType.INITIAL_POLL_TASK))
+
+    assert host.delivered == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_startup_survey_replays_after_prior_live_steer(db, bus):
+    """INITIAL_POLL_TASK re-arms dedup so resume/recover can still replay.
+
+    Live steer then stop/continue re-enqueues the startup survey on the
+    same handler instance; clearing keys at poll entry prevents the prior
+    live delivery from swallowing the cold-recover replay (F_87).
+    """
+    await _seed_in_review(db, bus, task_id="r5", author="dev-1", reviewer="rev-1")
+
+    host, poll = FakeHost(), FakePoll()
+    blueprint = _blueprint("rev-1", TeamRole.TEAMMATE)
+    infra = _infra(db, bus, "rev-1")
+    handler = TaskBoardHandler(host, blueprint, infra, poll)
+
+    event = EventMessage.from_event(
+        TaskSubmittedForReviewEvent(
+            team_name=TEAM,
+            task_id="r5",
+            member_name="dev-1",
+            reviewer=["rev-1"],
+        )
+    )
+    await handler.on_task_submitted_for_review(event)
+    assert len(host.delivered) == 1
+
+    await handler.on_initial_task_poll(InnerEventMessage(event_type=InnerEventType.INITIAL_POLL_TASK))
+    assert len(host.delivered) == 2
+    assert "task-review-request" in host.delivered[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_live_submit_dedups_after_startup_replay(db, bus):
+    """Within one run cycle, a live submit after the startup survey is not doubled."""
+    await _seed_in_review(db, bus, task_id="r6", author="dev-1", reviewer="rev-1")
+
+    host, poll = FakeHost(), FakePoll()
+    blueprint = _blueprint("rev-1", TeamRole.TEAMMATE)
+    infra = _infra(db, bus, "rev-1")
+    handler = TaskBoardHandler(host, blueprint, infra, poll)
+
+    await handler.on_initial_task_poll(InnerEventMessage(event_type=InnerEventType.INITIAL_POLL_TASK))
+    assert len(host.delivered) == 1
+
+    event = EventMessage.from_event(
+        TaskSubmittedForReviewEvent(
+            team_name=TEAM,
+            task_id="r6",
+            member_name="dev-1",
+            reviewer=["rev-1"],
+        )
+    )
+    await handler.on_task_submitted_for_review(event)
+    assert len(host.delivered) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_live_submit_still_delivers_when_review_round_lookup_fails(db, bus):
+    """DB lookup for review_round is best-effort; wake must not be aborted."""
+    await _seed_in_review(db, bus, task_id="r7", author="dev-1", reviewer="rev-1")
+
+    host, poll = FakeHost(), FakePoll()
+    blueprint = _blueprint("rev-1", TeamRole.TEAMMATE)
+    infra = _infra(db, bus, "rev-1")
+    handler = TaskBoardHandler(host, blueprint, infra, poll)
+    infra.task_manager.get = AsyncMock(side_effect=RuntimeError("db down"))
+
+    event = EventMessage.from_event(
+        TaskSubmittedForReviewEvent(
+            team_name=TEAM,
+            task_id="r7",
+            member_name="dev-1",
+            reviewer=["rev-1"],
+        )
+    )
+    await handler.on_task_submitted_for_review(event)
+
+    assert len(host.delivered) == 1
+    assert "task-review-request" in host.delivered[0]
