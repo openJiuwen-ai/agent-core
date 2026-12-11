@@ -7,6 +7,7 @@ from openjiuwen.harness_providers.native.harness import (
     ADAPTER_VERSION,
     INTERACTIVE_INPUT_METADATA_KIND,
     PROVIDER_NAME,
+    STREAM_RESTART_EVENT_TYPE,
     AgentFactory,
     DeepAgentHarness,
 )
@@ -19,4 +20,5 @@ __all__ = [
     "INTERACTIVE_INPUT_METADATA_KIND",
     "NativeHarnessProvider",
     "PROVIDER_NAME",
+    "STREAM_RESTART_EVENT_TYPE",
 ]
