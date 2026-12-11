@@ -90,6 +90,23 @@ def _compressor(use_streaming: bool, chunks):
     return compressor
 
 
+def _draft_compressor(use_streaming: bool, instructions: str):
+    """Build a compressor whose model is wrapped for an explicit compaction draft.
+
+    The wrapped model is returned too, so a test can assert on what the
+    provider actually received.
+    """
+    from openjiuwen.core.context_engine.compaction import _InstructionModel
+
+    compressor = _compressor(use_streaming, [])
+    failures: list = []
+    raw = compressor._compression_executor._model
+    wrapped = _InstructionModel(raw, instructions, failures)
+    compressor._model = wrapped
+    compressor._compression_executor.rebind_model(wrapped)
+    return compressor, raw, failures
+
+
 @pytest.mark.asyncio
 async def test_streaming_flag_uses_the_stream_api():
     compressor = _compressor(
@@ -115,6 +132,33 @@ async def test_streaming_disabled_keeps_the_invoke_api():
 
     compressor._compression_executor._model.invoke.assert_awaited_once()
     compressor._compression_executor._model.stream.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_compaction_draft_falls_back_to_the_non_streaming_path():
+    """The draft wrapper injects instructions in ``invoke`` only.
+
+    Streaming would reach the provider without them, so a draft must keep
+    using the non-streaming path even when ``use_streaming`` is on.
+    """
+    compressor, raw, _ = _draft_compressor(True, "keep the error handling code")
+
+    await compressor._invoke_compression(context=MagicMock(), request=_request())
+
+    raw.invoke.assert_awaited_once()
+    raw.stream.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_compaction_draft_still_receives_its_instructions():
+    """The fallback must not lose the draft requirements."""
+    compressor, raw, failures = _draft_compressor(True, "keep the error handling code")
+
+    await compressor._invoke_compression(context=MagicMock(), request=_request())
+
+    sent = raw.invoke.await_args.kwargs["messages"]
+    assert any("keep the error handling code" in str(message.content) for message in sent)
+    assert failures == []
 
 
 @pytest.mark.asyncio
