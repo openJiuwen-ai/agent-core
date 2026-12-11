@@ -17,7 +17,6 @@
         {
           "arguments": "{\"city\": \"Paris\"}",
           "call_id": "call_1",
-          "id": "call_1",
           "name": "get_weather",
           "type": "function_call"
         },

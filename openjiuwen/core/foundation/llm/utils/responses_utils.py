@@ -40,6 +40,8 @@ _MAX_ERROR_METADATA_CHARS = 500
 # Caps for the error raised on a stream event that is not valid JSON.
 _MAX_GARBLED_EVENT_MESSAGE_CHARS = 500
 _MAX_GARBLED_EVENT_SAMPLE_CHARS = 200
+# A function_call item id OpenAI accepts starts with "fc".
+_FUNCTION_CALL_ITEM_ID_PREFIX = "fc_"
 
 
 class OpenAIAccountResponsesError(Exception):
@@ -1651,31 +1653,50 @@ def _tool_result_item(message: dict[str, Any], output: str) -> Optional[dict[str
 
 
 def _response_input_tool_call(tool_call: Any, *, fallback_index: int) -> dict[str, Any]:
+    """A ``function_call`` input item for a tool call of an earlier reply.
+
+    The item ``id`` is optional, and OpenAI refuses one that doesn't start with ``fc``, so it
+    goes only when the tool call holds a real ``fc_`` item id (a history from Chat mode, or built
+    by hand, has only the call id).
+    """
     if isinstance(tool_call, ToolCall):
         call_id = tool_call.id or f"call_{uuid.uuid4().hex}"
-        return {
-            "type": "function_call",
-            "id": tool_call.response_item_id or call_id,
-            "call_id": call_id,
-            "name": tool_call.name,
-            "arguments": _json_argument_string(tool_call.arguments),
-        }
+        return _function_call_item(
+            item_id=_function_call_item_id(tool_call.response_item_id, call_id),
+            call_id=call_id,
+            name=tool_call.name,
+            arguments=_json_argument_string(tool_call.arguments),
+        )
 
     if isinstance(tool_call, dict):
         function = _dict_or_empty(tool_call.get("function"))
         arguments = tool_call.get("arguments") or function.get("arguments") or "{}"
         name = tool_call.get("name") or function.get("name") or ""
         call_id = tool_call.get("call_id") or tool_call.get("id") or f"call_{fallback_index}"
-        item_id = tool_call.get("response_item_id") or tool_call.get("id") or call_id
-        return {
-            "type": "function_call",
-            "id": str(item_id),
-            "call_id": str(call_id),
-            "name": str(name),
-            "arguments": _json_argument_string(arguments),
-        }
+        return _function_call_item(
+            item_id=_function_call_item_id(tool_call.get("response_item_id"), tool_call.get("id"), call_id),
+            call_id=str(call_id),
+            name=str(name),
+            arguments=_json_argument_string(arguments),
+        )
 
     raise OpenAIAccountResponsesError(f"Unsupported tool call type: {type(tool_call).__name__}")
+
+
+def _function_call_item_id(*candidates: Any) -> Optional[str]:
+    """The first candidate that is a real ``fc_`` item id, or None."""
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate.startswith(_FUNCTION_CALL_ITEM_ID_PREFIX):
+            return candidate
+    return None
+
+
+def _function_call_item(*, item_id: Optional[str], call_id: str, name: str, arguments: str) -> dict[str, Any]:
+    item: dict[str, Any] = {"type": "function_call"}
+    if item_id is not None:
+        item["id"] = item_id
+    item.update({"call_id": call_id, "name": name, "arguments": arguments})
+    return item
 
 
 def _responses_tool_choice(tool_choice: Any) -> Any:
