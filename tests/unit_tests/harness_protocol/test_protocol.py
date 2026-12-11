@@ -51,6 +51,8 @@ from openjiuwen.harness_protocol import (
     ModelSelection,
     InteractionCancelReason,
     InteractionResponseStatus,
+    ItemEventKind,
+    ItemLifecycleEvent,
     McpServerConfig,
     McpTransport,
     MessageRole,
@@ -828,6 +830,40 @@ def test_model_request_event_round_trips_and_is_required_retention() -> None:
     assert harness_event_from_dict(wire) == event
     assert event_retention(event.event) is EventRetention.REQUIRED
     assert HostCapability.MODEL_REQUEST_OBSERVATION.value == "model_request_observation"
+
+
+def test_model_stream_observation_is_an_optional_capability_carried_by_item_events() -> None:
+    assert HostCapability.MODEL_STREAM_OBSERVATION.value == "model_stream_observation"
+    card = HarnessCard(
+        name="stream-harness",
+        implementation_version="1.0.0",
+        optional_host_capabilities=frozenset({HostCapability.MODEL_STREAM_OBSERVATION}),
+    )
+    # Optional: a host without it starts as before.
+    card.validate_host(protocol_version=PROTOCOL_VERSION, capabilities=frozenset())
+    card.validate_host(
+        protocol_version=PROTOCOL_VERSION,
+        capabilities=frozenset({HostCapability.MODEL_STREAM_OBSERVATION}),
+    )
+    event = HarnessEvent(
+        sequence=4,
+        timestamp=12.5,
+        event=ItemLifecycleEvent(
+            kind=ItemEventKind.UPDATED,
+            item_type="function_call",
+            data={"arguments_delta": '{"city": "Pa'},
+        ),
+        host_session_id="team-session-1",
+        agent_id="member-a",
+        turn_id="turn-1",
+        item_id="fc_1",
+    )
+
+    wire = harness_event_to_dict(event)
+    json.dumps(wire)
+
+    assert harness_event_from_dict(wire) == event
+    assert event_retention(event.event) is EventRetention.REQUIRED
 
 
 def test_model_request_event_validates_timing_status_and_turn_scope() -> None:
