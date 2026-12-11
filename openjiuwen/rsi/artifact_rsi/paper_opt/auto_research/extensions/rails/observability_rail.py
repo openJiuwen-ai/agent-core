@@ -48,6 +48,11 @@ class ObservabilityRail(DeepAgentRail):
         self._header_written = False
         self._last_agent: tuple[str, str, str] | None = None
         self._last_messages: list[dict[str, Any]] = []
+        # Fingerprint of the previous request that was actually sent (final
+        # window), used to explain prompt-cache misses; see _request_fields.
+        self._last_request_keys: list[str] | None = None
+        self._last_system_digest: str | None = None
+        self._last_tools_digest: str | None = None
         self._model_started: dict[int, tuple[float, str]] = {}
         self._tool_started: dict[int, tuple[float, str]] = {}
         self._task_started: dict[int, float] = {}
@@ -123,7 +128,44 @@ class ObservabilityRail(DeepAgentRail):
             "response": sanitize_for_trace(_response_preview(inputs)),
             "usage": usage,
         }
+        hit_rate = _cache_hit_rate(usage)
+        if hit_rate is not None:
+            extra["cache_hit_rate"] = hit_rate
+        extra["request"] = self._request_fields(inputs)
         self._emit("model_call_end", ctx, extra=extra)
+
+    def _request_fields(self, inputs: Any) -> dict[str, Any]:
+        """Fingerprint the request that was actually sent and diff it with the last one.
+
+        ``before_model_call`` only sees a preview (the system prompt is built
+        before this call's rails run, and attachment/window projection has not
+        happened yet), so it cannot explain cache misses. By ``after_model_call``
+        ``inputs.messages`` / ``inputs.tools`` hold the final window. Only
+        digests are stored, never message text.
+        """
+        messages = list(getattr(inputs, "messages", None) or [])
+        keys = [_full_message_key(message) for message in messages]
+        system_digest = digest_text("\n".join(_leading_system_keys(messages, keys)))
+        tools_digest = _tools_digest(getattr(inputs, "tools", None))
+        previous = self._last_request_keys
+        if previous is None:
+            change, match_len = "first", 0
+        else:
+            match_len = _common_prefix_len(previous, keys)
+            change = "append" if match_len == len(previous) else "replace"
+        fields = {
+            "message_count": len(keys),
+            "system_digest": system_digest,
+            "tools_digest": tools_digest,
+            "change": change,
+            "prefix_match_len": match_len,
+            "system_changed": previous is not None and system_digest != self._last_system_digest,
+            "tools_changed": previous is not None and tools_digest != self._last_tools_digest,
+        }
+        self._last_request_keys = keys
+        self._last_system_digest = system_digest
+        self._last_tools_digest = tools_digest
+        return fields
 
     async def on_model_exception(self, ctx) -> None:
         self._saw_error = True
@@ -335,6 +377,88 @@ def _message_key(message: dict[str, Any]) -> str:
     return f"{message.get('role')}\0{content}"
 
 
+def _json_default(value: Any) -> Any:
+    dump = getattr(value, "model_dump", None)
+    if callable(dump):
+        try:
+            return dump()
+        except Exception:  # noqa: BLE001 — fall back to repr for fingerprinting only
+            pass
+    return str(value)
+
+
+def _field(message: Any, name: str) -> Any:
+    if isinstance(message, dict):
+        return message.get(name)
+    return getattr(message, name, None)
+
+
+def _full_message_key(message: Any) -> str:
+    """Everything that reaches the provider for one message, as a stable string.
+
+    Unlike ``_message_key`` this includes tool calls / tool_call_id: two
+    assistant messages with empty content but different tool calls are
+    different bytes on the wire and must not share a cache prefix.
+    """
+    payload = {
+        "role": _field(message, "role"),
+        "content": _field(message, "content"),
+        "name": _field(message, "name"),
+        "tool_calls": _field(message, "tool_calls"),
+        "tool_call_id": _field(message, "tool_call_id"),
+    }
+    return json.dumps(payload, ensure_ascii=False, default=_json_default, sort_keys=True)
+
+
+def _is_system(message: Any) -> bool:
+    role = _field(message, "role")
+    return str(getattr(role, "value", role)) == "system"
+
+
+def _leading_system_keys(messages: list[Any], keys: list[str]) -> list[str]:
+    leading: list[str] = []
+    for message, key in zip(messages, keys):
+        if not _is_system(message):
+            break
+        leading.append(key)
+    return leading
+
+
+def _tools_digest(tools: Any) -> str:
+    items = []
+    for tool in list(tools or []):
+        items.append(
+            {
+                "name": _field(tool, "name"),
+                "description": _field(tool, "description"),
+                "parameters": _field(tool, "parameters"),
+            }
+        )
+    return digest_text(json.dumps(items, ensure_ascii=False, default=_json_default, sort_keys=True))
+
+
+def _common_prefix_len(previous: list[str], current: list[str]) -> int:
+    length = 0
+    for left, right in zip(previous, current):
+        if left != right:
+            break
+        length += 1
+    return length
+
+
+def _cache_hit_rate(usage: dict[str, Any]) -> float | None:
+    """Per-call hit share of input tokens; None when the provider did not report it."""
+    hit = usage.get("cache_read_tokens")
+    total = usage.get("input_tokens", usage.get("prompt_tokens"))
+    try:
+        hit_value, total_value = int(hit), int(total)
+    except (TypeError, ValueError):
+        return None
+    if total_value <= 0 or hit_value < 0:
+        return None
+    return round(hit_value / total_value, 4)
+
+
 def _context_delta(
     previous: list[dict[str, Any]], current: list[dict[str, Any]]
 ) -> dict[str, Any]:
@@ -399,6 +523,9 @@ def _token_usage(inputs: Any) -> dict[str, Any]:
         "input_tokens",
         "output_tokens",
         "cache_read_tokens",
+        "cache_miss_tokens",
+        "cache_write_tokens",
+        "cache_status",
         "prompt_cache_hit_tokens",
         "cache_hit",
     )
