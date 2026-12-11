@@ -374,8 +374,8 @@ async def test_leader_wakes_once_after_all_successful_invites_report_or_fail() -
     wake = AsyncMock(return_value=True)
     rail._debate.bind_leader_wakeup(wake)
     calls = (
-        ToolCall(id="call-a", type="function", name="send_message", arguments=json.dumps({"to": "member-a"})),
-        ToolCall(id="call-b", type="function", name="send_message", arguments=json.dumps({"to": "member-b"})),
+        ToolCall(id="call-a", type="function", name="send_message", arguments=json.dumps({"to": "member-a", "debate_invite": True})),
+        ToolCall(id="call-b", type="function", name="send_message", arguments=json.dumps({"to": "member-b", "debate_invite": True})),
     )
 
     await rail.after_model_call(_model_context(*calls))
@@ -560,7 +560,7 @@ async def test_partial_multicast_tracks_only_members_that_received_the_invite() 
         id="call-a",
         type="function",
         name="send_message",
-        arguments=json.dumps({"to": ["member-a", "missing"]}),
+        arguments=json.dumps({"to": ["member-a", "missing"], "debate_invite": True}),
     )
 
     await rail.after_model_call(_model_context(call))
@@ -661,7 +661,7 @@ async def test_new_rail_resets_local_unfinished_state_but_preserves_finalized_le
         id="new-call",
         type="function",
         name="send_message",
-        arguments=json.dumps({"to": "member-a"}),
+        arguments=json.dumps({"to": "member-a", "debate_invite": True}),
     )
     await leader_rail.after_model_call(_model_context(new_invite))
 
@@ -692,7 +692,7 @@ async def test_leader_tracks_only_teammates_that_can_tag_final_reports() -> None
         id="call-a",
         type="function",
         name="send_message",
-        arguments=json.dumps({"to": "*"}),
+        arguments=json.dumps({"to": "*", "debate_invite": True}),
     )
 
     await rail.after_model_call(_model_context(call))
@@ -736,13 +736,13 @@ async def test_leader_does_not_replace_an_active_debate_round() -> None:
         id="call-a",
         type="function",
         name="send_message",
-        arguments=json.dumps({"to": "member-a"}),
+        arguments=json.dumps({"to": "member-a", "debate_invite": True}),
     )
     second = ToolCall(
         id="call-b",
         type="function",
         name="send_message",
-        arguments=json.dumps({"to": "member-b"}),
+        arguments=json.dumps({"to": "member-b", "debate_invite": True}),
     )
 
     await rail.after_model_call(_model_context(first))
@@ -762,7 +762,7 @@ async def test_leader_does_not_reopen_a_finalized_round_from_internal_summary() 
         id="call-a",
         type="function",
         name="send_message",
-        arguments=json.dumps({"to": "member-a"}),
+        arguments=json.dumps({"to": "member-a", "debate_invite": True}),
     )
     await rail.after_model_call(_model_context(first))
     invite = _context(to="member-a", result=ToolOutput(success=True))
@@ -776,10 +776,50 @@ async def test_leader_does_not_reopen_a_finalized_round_from_internal_summary() 
         id="call-b",
         type="function",
         name="send_message",
-        arguments=json.dumps({"to": "member-b"}),
+        arguments=json.dumps({"to": "member-b", "debate_invite": True}),
     )
     await rail.after_model_call(_model_context(second))
 
+    assert rail._debate.round_id == round_id
+    assert set(rail._debate.invitation_calls) == {"call-a"}
+
+
+@pytest.mark.asyncio
+async def test_leader_create_task_after_finalized_does_not_clear_latch() -> None:
+    """Post-wrap-up create_task is the debate→task handoff; keep finalized.
+
+    Without the latch, abandon_round would reset finalized and a later
+    debate_invite on an empty board could begin_round a phantom round.
+    """
+    rail = _rail(role=TeamRole.LEADER)
+    wake = AsyncMock(return_value=True)
+    rail._debate.bind_leader_wakeup(wake)
+    first = ToolCall(
+        id="call-a",
+        type="function",
+        name="send_message",
+        arguments=json.dumps({"to": "member-a", "debate_invite": True}),
+    )
+    await rail.after_model_call(_model_context(first))
+    invite = _context(to="member-a", result=ToolOutput(success=True))
+    invite.inputs.tool_call.id = "call-a"
+    await rail.after_tool_call(invite)
+    round_id = rail._debate.round_id
+    await rail._debate.capture_report(round_id, "member-a", "report A")
+    assert rail._debate.finalized is True
+
+    await rail.before_tool_call(_context(tool_name="create_task", to="member-a"))
+
+    assert rail._debate.finalized is True
+    assert rail._debate.round_id == round_id
+
+    reopen = ToolCall(
+        id="call-b",
+        type="function",
+        name="send_message",
+        arguments=json.dumps({"to": "member-b", "debate_invite": True}),
+    )
+    await rail.after_model_call(_model_context(reopen))
     assert rail._debate.round_id == round_id
     assert set(rail._debate.invitation_calls) == {"call-a"}
 
@@ -793,7 +833,7 @@ async def test_leader_settles_registered_invitation_skipped_by_another_rail() ->
         id="call-a",
         type="function",
         name="send_message",
-        arguments=json.dumps({"to": "member-a"}),
+        arguments=json.dumps({"to": "member-a", "debate_invite": True}),
     )
     await rail.after_model_call(_model_context(call))
     skipped = _context(to="member-a")
@@ -986,7 +1026,7 @@ async def _start_leader_round(rail: DebateRoundCapRail, call_id: str = "call-a")
         id=call_id,
         type="function",
         name="send_message",
-        arguments=json.dumps({"to": "member-a"}),
+        arguments=json.dumps({"to": "member-a", "debate_invite": True}),
     )
     await rail.after_model_call(_model_context(call))
     invite = _context(to="member-a", result=ToolOutput(success=True))

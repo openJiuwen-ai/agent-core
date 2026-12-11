@@ -150,6 +150,7 @@ class TeamAgent(BaseAgent):
             execution_updater=self._update_execution,
             wake_mailbox_callback=self._wake_mailbox_if_interrupt_cleared,
             request_completion_poll_callback=self._request_completion_poll,
+            flush_pending_board_survey_callback=self._flush_pending_board_survey,
         )
         self._coordination = CoordinationKernel(self)
 
@@ -1210,6 +1211,13 @@ class TeamAgent(BaseAgent):
         await self._coordination.enqueue(
             InnerEventMessage(event_type=InnerEventType.POLL_TASK),
         )
+
+    async def _flush_pending_board_survey(self) -> None:
+        """Flush a board survey deferred while this member was BUSY (F_85)."""
+        dispatcher = self._coordination.dispatcher
+        if dispatcher is None:
+            return
+        await dispatcher.task_board.flush_pending_board_survey()
 
     def _member_name(self) -> Optional[str]:
         return self._configurator.member_name

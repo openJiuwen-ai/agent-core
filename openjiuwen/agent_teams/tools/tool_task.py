@@ -1024,6 +1024,18 @@ class ClaimTaskTool(TeamTool):
             complete_result = await self.task_manager.complete(task_id=task_id)
             if not complete_result.ok:
                 return ToolOutput(success=False, error=complete_result.reason)
+            noop = bool(complete_result.data and complete_result.data.get("noop"))
+            if noop:
+                return ToolOutput(
+                    success=True,
+                    data={
+                        "task_id": task_id,
+                        "noop": True,
+                        "status": (complete_result.data or {}).get("status", task.status),
+                        "message": complete_result.reason
+                        or (complete_result.data or {}).get("message", ""),
+                    },
+                )
             # A reviewer-carrying task enters IN_REVIEW instead of completing.
             settled = await self.task_manager.get(task_id)
             to_status = (
@@ -1049,7 +1061,9 @@ class ClaimTaskTool(TeamTool):
         """Map claim_task result with behavior guidance on completion."""
         if not output.success:
             return output.error or "Task not found"
-        d = output.data
+        d = output.data or {}
+        if d.get("noop"):
+            return d.get("message") or f"Task #{d.get('task_id')} already settled; nothing to complete"
         sc = d["status_change"]
         result = f"Task #{d['task_id']} {sc['from']} → {sc['to']}"
         if sc["to"] == TaskStatus.COMPLETED.value:
@@ -1128,6 +1142,16 @@ class MemberCompleteTaskTool(TeamTool):
             return ToolOutput(success=False, error=f"Internal error: {e}")
         if not result.ok:
             return ToolOutput(success=False, error=result.reason)
+        if result.data and result.data.get("noop"):
+            return ToolOutput(
+                success=True,
+                data={
+                    "task_id": task_id,
+                    "noop": True,
+                    "status": result.data.get("status", task.status),
+                    "message": result.reason or result.data.get("message", ""),
+                },
+            )
 
         # The task carries reviewers -> it entered the verify gate (IN_REVIEW)
         # rather than completing. Report the true outcome so the author knows a
@@ -1148,7 +1172,9 @@ class MemberCompleteTaskTool(TeamTool):
     def map_result(self, output: ToolOutput) -> str:
         if not output.success:
             return output.error or "Failed to complete task"
-        d = output.data
+        d = output.data or {}
+        if d.get("noop"):
+            return d.get("message") or f"Task #{d.get('task_id')} already settled; nothing to complete"
         if d.get("status") == "in_review":
             line = f"Task #{d['task_id']} submitted for review — awaiting a reviewer's verdict"
         else:
