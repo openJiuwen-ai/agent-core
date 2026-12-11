@@ -217,12 +217,9 @@ class MoARail(DeepAgentRail):
                 (str(message.content) for message in inputs.messages if getattr(message, "role", None) == "user"),
                 "",
             )
-        if (
-            self._config.mode == "verifier_routed"
-            and not self._config.verifier.consultation_on_demand
-            and not self._config.verifier.skip_initial_consultation
-            and state.reference_calls == 0
-        ):
+        verifier = self._config.verifier
+        skip_initial_consultation = verifier.consultation_on_demand or verifier.skip_initial_consultation
+        if self._config.mode == "verifier_routed" and not skip_initial_consultation and state.reference_calls == 0:
             await prepare_reference(self._config, state, list(inputs.messages), key, epoch=epoch)
         await deliver_history(state, ctx.context)
 
