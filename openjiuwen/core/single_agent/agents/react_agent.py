@@ -2389,15 +2389,16 @@ class ReActAgent(BaseAgent):
 
     @staticmethod
     def _has_reported_input_tokens(usage: UsageMetadata | None) -> bool:
-        return usage is not None and "input_tokens" in usage.model_fields_set and usage.input_tokens >= 0
+        # Adapters normalize missing input counts to zero. Only positive counts are unambiguous.
+        return usage is not None and usage.input_tokens > 0
 
     async def _report_model_response(
         self, ctx: AgentCallbackContext, context_window: ContextWindow, message: AssistantMessage,
     ) -> None:
-        usage = message.usage_metadata
+        usage = getattr(message, "usage_metadata", None)
         try:
             self._raise_for_model_response_error(message, configured_output_limit=self._has_configured_output_limit())
-        except Exception:
+        except BaseError:
             if self._has_reported_input_tokens(usage):
                 await self._emit_context_usage(ctx, context_window, phase="post_call", usage_metadata=usage)
             raise

@@ -6,8 +6,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.context_engine import CacheAggregationKey, ContextEngineConfig, ContextWindow, RequestKVCacheUsage
 from openjiuwen.core.foundation.llm import AssistantMessage, SystemMessage, UsageMetadata, UserMessage
+from openjiuwen.core.foundation.llm.model_clients.base_model_client import BaseModelClient
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.session.agent_team import create_agent_team_session
@@ -196,6 +198,28 @@ async def test_railed_model_call_reports_usage_only_after_success(failure) -> No
     assert len(usage_events) == 1
     assert usage_events[0].payload["phase"] == "post_call"
     assert usage_events[0].payload["sequence"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt_tokens", [None, 0, 20])
+async def test_failed_response_reports_only_unambiguous_input_usage(prompt_tokens: int | None) -> None:
+    agent = ReActAgent(AgentCard(name="failed-response")).configure(ReActAgentConfig())
+    agent._emit_context_usage = AsyncMock()
+    raw_usage = {"completion_tokens": 1}
+    if prompt_tokens is not None:
+        raw_usage["prompt_tokens"] = prompt_tokens
+    usage = BaseModelClient.parse_openai_usage_metadata(raw_usage, model_name="test")
+    response = AssistantMessage(content="model unavailable", finish_reason="error", usage_metadata=usage)
+    ctx = MagicMock()
+    window = MagicMock()
+
+    with pytest.raises(BaseError, match="model unavailable"):
+        await agent._report_model_response(ctx, window, response)
+
+    if prompt_tokens:
+        agent._emit_context_usage.assert_awaited_once_with(ctx, window, phase="post_call", usage_metadata=usage)
+    else:
+        agent._emit_context_usage.assert_not_awaited()
 
 
 @pytest.mark.asyncio
