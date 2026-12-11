@@ -13,6 +13,7 @@ class CompressionErrorKind(str, Enum):
     RATE_LIMIT = "rate_limit"
     AUTHENTICATION = "authentication"
     TIMEOUT = "timeout"
+    GATEWAY_TIMEOUT = "gateway_timeout"
     SERVER_UNSTABLE = "server_unstable"
     API_REQUEST_ERROR = "api_request_error"
     UNKNOWN = "unknown"
@@ -54,17 +55,20 @@ _CONTEXT_OVERFLOW_MARKERS = (
 _RATE_LIMIT_MARKERS = ("rate_limit", "rate limit", "too many requests", "429")
 _AUTHENTICATION_MARKERS = ("authentication", "unauthorized", "invalid api key", "api key invalid", "401", "403")
 _TIMEOUT_MARKERS = ("timeout", "timed out", "read timeout", "connect timeout")
+# 504 means the gateway gave up waiting, usually because the compression prompt
+# is too large for the upstream to finish in time. Retrying it unchanged only
+# burns the whole compression budget, so it gets its own fast-fail kind instead
+# of joining the transient server-unstable family.
+_GATEWAY_TIMEOUT_MARKERS = ("gateway timeout", "gateway_timeout", "504")
 _SERVER_UNSTABLE_MARKERS = (
     "internal server error",
     "service unavailable",
     "bad gateway",
-    "gateway timeout",
     "overloaded",
     "temporarily unavailable",
     "500",
     "502",
     "503",
-    "504",
 )
 _API_REQUEST_MARKERS = ("bad request", "invalid request", "400")
 
@@ -253,9 +257,11 @@ def _classify_compression_error_kind(error: BaseException, message: str) -> Comp
         return CompressionErrorKind.RATE_LIMIT
     if _contains_any(normalized, _AUTHENTICATION_MARKERS) or status_code in {401, 403}:
         return CompressionErrorKind.AUTHENTICATION
+    if status_code == 504 or _contains_any(normalized, _GATEWAY_TIMEOUT_MARKERS):
+        return CompressionErrorKind.GATEWAY_TIMEOUT
     if isinstance(error, TimeoutError) or _contains_any(normalized, _TIMEOUT_MARKERS):
         return CompressionErrorKind.TIMEOUT
-    if _contains_any(normalized, _SERVER_UNSTABLE_MARKERS) or status_code in {500, 502, 503, 504}:
+    if _contains_any(normalized, _SERVER_UNSTABLE_MARKERS) or status_code in {500, 502, 503}:
         return CompressionErrorKind.SERVER_UNSTABLE
     if _contains_any(normalized, _API_REQUEST_MARKERS) or status_code == 400:
         return CompressionErrorKind.API_REQUEST_ERROR
@@ -305,6 +311,24 @@ def _extract_status_code(error: BaseException) -> int | None:
             code = _coerce_status_code(getattr(response, "status_code", None))
             if code is not None:
                 return code
+        for attr in ("params", "details"):
+            container = getattr(current, attr, None)
+            if not isinstance(container, dict):
+                continue
+            code = _coerce_status_code(container.get("status_code"))
+            if code is not None:
+                return code
+            # Aggregated routing errors carry per-deployment codes in a
+            # "failures" list with no top-level status_code; without this the
+            # 504 is misread as a transient failure and retried.
+            failures = container.get("failures")
+            if isinstance(failures, list):
+                for failure in failures:
+                    if not isinstance(failure, dict):
+                        continue
+                    code = _coerce_status_code(failure.get("status_code"))
+                    if code is not None:
+                        return code
         current = getattr(current, "cause", None) or getattr(current, "__cause__", None)
     return None
 
