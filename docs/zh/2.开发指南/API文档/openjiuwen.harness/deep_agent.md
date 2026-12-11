@@ -86,9 +86,9 @@ async def stream(
 |---|---|---|
 | `inputs` | `Any` | 用户输入，格式同 `invoke` |
 | `session` | `Optional[Session]` | 会话实例。任务循环模式下必填 |
-| `stream_modes` | `Optional[List[StreamMode]]` | 流模式过滤器 |
+| `stream_modes` | `Optional[List[StreamMode]]` | 按 `BaseStreamMode.OUTPUT`、`TRACE`、`CUSTOM` 选择原生 writer 通道，单轮与任务循环均生效。`None` 返回全部帧，空列表不返回帧，回合仍执行收尾。 |
 
-**返回值**: `AsyncIterator[Any]` — `OutputSchema` 数据块（`llm_reasoning` / `llm_output` / `answer`）。
+**返回值**: `AsyncIterator[Any]`，按所选通道返回 `OutputSchema`、`TraceSchema` 或 `CustomSchema`。例如 `llm_output` 和 `answer` 属于 `OUTPUT` 通道。
 
 ---
 

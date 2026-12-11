@@ -79,7 +79,7 @@ from openjiuwen.core.session.agent import Session, create_agent_session
 from openjiuwen.core.session.checkpointer.step_storage import StepResume
 from openjiuwen.core.session.interaction.base import AgentInterrupt
 from openjiuwen.core.session.stream import OutputSchema
-from openjiuwen.core.session.stream.base import StreamMode
+from openjiuwen.core.session.stream.base import StreamMode, stream_mode_for_chunk
 from openjiuwen.core.single_agent.base import BaseAgent
 from openjiuwen.core.single_agent.interrupt.exception import ToolInterruptException
 from openjiuwen.core.single_agent.interrupt.handler import ResumeContext, ToolInterruptHandler
@@ -4025,10 +4025,10 @@ class ReActAgent(BaseAgent):
         Args:
             inputs: User input
             session: Session object (if None, auto create)
-            stream_modes: Stream output modes (optional)
+            stream_modes: Native writer channels to yield. None yields all frames, [] yields none.
 
         Yields:
-            OutputSchema objects from stream_iterator
+            Session writer envelopes for the selected channels.
         """
         # Auto-create session when not provided
         need_cleanup = False
@@ -4062,7 +4062,8 @@ class ReActAgent(BaseAgent):
             )
         ) as chunks:
             async for chunk in chunks:
-                yield chunk
+                if stream_modes is None or stream_mode_for_chunk(chunk) in stream_modes:
+                    yield chunk
 
     @with_session()
     async def _inner_stream(self, session, inputs, need_cleanup, _background_task_lifecycle=None):
