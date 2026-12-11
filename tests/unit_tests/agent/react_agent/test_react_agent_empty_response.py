@@ -407,6 +407,65 @@ class TestEmptyNoToolTurn(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["output"], "ok")
         self.assertEqual(mock_llm.call_count, 2)
 
+    async def test_symbol_only_content_is_a_valid_answer(self):
+        """emoji / 数学符号等符号字符属于有效终答，不得按空响应重试。"""
+        agent = _make_agent()
+        symbol_only = AssistantMessage(
+            content="👍",
+            finish_reason="stop",
+            usage_metadata=_usage(output_tokens=3),
+        )
+
+        result, mock_llm, _ = await self._invoke_list_backed(
+            agent, [symbol_only, _text_answer("unexpected retry")]
+        )
+
+        self.assertEqual(result["result_type"], "answer")
+        self.assertEqual(result["output"], "👍")
+        self.assertEqual(mock_llm.call_count, 1)
+
+    async def test_punctuation_only_content_counts_as_empty(self):
+        """正文只有标点等同空回复，走空响应重试而非直接 answer。"""
+        agent = _make_agent()
+        punctuation_only = AssistantMessage(
+            content=":\n",
+            finish_reason="stop",
+            reasoning_content="",
+            usage_metadata=_usage(output_tokens=1370),
+        )
+
+        result, mock_llm, store = await self._invoke_list_backed(
+            agent, [punctuation_only, _text_answer("20 个随机名字已生成")]
+        )
+
+        self.assertEqual(result["result_type"], "answer")
+        self.assertEqual(result["output"], "20 个随机名字已生成")
+        self.assertEqual(mock_llm.call_count, 2)
+        self.assertTrue(
+            any(EMPTY_RESPONSE_NOTICE in str(m.content or "") for m in mock_llm.call_history[1]),
+            "punctuation-only 终答必须触发 EMPTY_RESPONSE 纠偏",
+        )
+        self.assertFalse(
+            [m for m in store if isinstance(m, AssistantMessage) and (m.content or "").strip() == ":"]
+        )
+
+    async def test_punctuation_only_content_exhausts_as_error(self):
+        """连续纯标点终答耗尽重试后必须显式 error，不得静默判成功。"""
+        agent, _, _ = self._make_agent_with_mocks(max_iterations=5)
+        punctuation_only = AssistantMessage(
+            content="：",
+            finish_reason="stop",
+            usage_metadata=_usage(output_tokens=1370),
+        )
+
+        result, mock_llm, _ = await self._invoke(
+            agent, [punctuation_only, punctuation_only]
+        )
+
+        self.assertEqual(result["result_type"], "error")
+        self.assertEqual(result["output"], EMPTY_RESPONSE_MSG)
+        self.assertEqual(mock_llm.call_count, EMPTY_RESPONSE_MAX_RETRIES + 1)
+
     async def test_empty_on_last_iteration_keeps_empty_response_error(self):
         """最后一格 iteration 空帧不得 continue 漂成 max-iterations。
 
