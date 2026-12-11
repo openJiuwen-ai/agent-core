@@ -61,7 +61,7 @@ from openjiuwen.core.foundation.llm.utils.endpoint_profiles import (
     apply_message_transforms,
     model_requires_reasoning_content,
 )
-from openjiuwen.core.foundation.llm.utils.openai_urls import normalize_openai_base_url
+from openjiuwen.core.foundation.llm.utils.openai_urls import is_openai_api_host, normalize_openai_base_url
 from openjiuwen.core.foundation.llm.utils.provider_error import (
     format_provider_exception,
     summarize_provider_error_text,
@@ -1400,6 +1400,16 @@ class OpenAIModelClient(BaseModelClient):
             request_fallback=self._responses_request_fallback,
         )
 
+    def _responses_access_token(self) -> Optional[str]:
+        """Bearer token for Responses requests; None sends no ``Authorization`` header, as Chat mode does."""
+        if _should_omit_authorization(self.model_client_config):
+            return None
+        return self.model_client_config.api_key
+
+    def _sends_responses_session_headers(self) -> bool:
+        """Whether ``session_id`` / ``x-client-request-id`` headers go out: only to OpenAI's own API hosts."""
+        return is_openai_api_host(self.model_client_config.api_base)
+
     async def _parse_responses_content(self, content: str, output_parser: BaseOutputParser) -> Any:
         try:
             return await output_parser.parse(content)
@@ -1470,9 +1480,9 @@ class OpenAIModelClient(BaseModelClient):
         try:
             response = await self._make_responses_transport(timeout=timeout).create_response(
                 body=body,
-                access_token=self._resolved_api_key(),
+                access_token=self._responses_access_token(),
                 model_name=str(body.get("model") or ""),
-                session_id=session_id,
+                session_id=session_id if self._sends_responses_session_headers() else None,
                 extra_headers=request_headers,
             )
         except Exception as exc:
@@ -1565,9 +1575,9 @@ class OpenAIModelClient(BaseModelClient):
         try:
             async for chunk in self._make_responses_transport(timeout=timeout).stream_response(
                 body=body,
-                access_token=self._resolved_api_key(),
+                access_token=self._responses_access_token(),
                 model_name=str(body.get("model") or ""),
-                session_id=session_id,
+                session_id=session_id if self._sends_responses_session_headers() else None,
                 extra_headers=request_headers,
             ):
                 await trigger(
