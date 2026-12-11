@@ -12,11 +12,11 @@ from openjiuwen.core.foundation.llm.model_clients.openai_model_client import (
     OpenAIModelClient,
     _chat_completions_url,
     _format_exception_detail,
-    _normalize_openai_base_url,
     _parse_gateway_stream_line,
     _should_omit_authorization,
 )
 from openjiuwen.core.foundation.llm.schema.config import LLMAuthMode, ModelClientConfig, ModelRequestConfig
+from openjiuwen.core.foundation.llm.utils.openai_urls import normalize_openai_base_url
 
 
 class _Obj:
@@ -51,7 +51,7 @@ def _affinity_client(api_base: str = "https://example.test") -> OpenAIModelClien
     ],
 )
 def test_normalize_openai_base_url(api_base, expected):
-    assert _normalize_openai_base_url(api_base) == expected
+    assert normalize_openai_base_url(api_base) == expected
     assert _chat_completions_url(api_base) == f"{expected}/chat/completions"
 
 
