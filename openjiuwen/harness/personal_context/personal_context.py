@@ -2429,6 +2429,7 @@ class PersonalContext:
         completed_items = 0
         failed_items = 0
         total_items = 0
+        material_pending_resources: frozenset[str] | None = None
         prepared_candidates: tuple[dict[str, object], ...] = ()
         completed_batches: list[FetchBatch] = []
         completed_candidates: list[dict[str, object]] = []
@@ -2469,6 +2470,18 @@ class PersonalContext:
             outcome = self._publication_plans.get((service_id, run_id), {}).get("outcome")
             if isinstance(outcome, dict):
                 accept_organization_outcome(outcome)
+
+        def bilibili_pending_resources(
+            cursor: dict[str, object] | None, material_resources: frozenset[str] | None,
+        ) -> set[str]:
+            resources = pending_candidate_resources(cursor)
+            if material_resources is not None:
+                resources.update(material_resources)
+            else:
+                state = (cursor or {}).get("_bilibili", {})
+                resources.update(_failure_resource_prefix(value["candidate"])
+                                 for value in state.get("pending", {}).values() if not value.get("organization_only"))
+            return resources
 
         def build_committed_cursor(
             cursor: dict[str, object] | None,
@@ -2559,7 +2572,8 @@ class PersonalContext:
             commit_completed = True
             if config.provider == "bilibili":
                 state = committed_cursor.get("_bilibili", {})
-                coverage = {"pending_items": state.get("pending_count", len(state.get("pending", {}))),
+                coverage = {"pending_items": len(bilibili_pending_resources(committed_cursor,
+                                                                           material_pending_resources)),
                             "incomplete_lanes": list(dict.fromkeys(state.get("warnings", [])))[:24],
                             "speech_configuration_required": bool(state.get("speech_configuration_required"))}
                 result = self._fetch_run_results.setdefault(service_id, {})
@@ -2678,8 +2692,12 @@ class PersonalContext:
                 if len(batch_candidates) != batch.attempted_count:
                     raise _fetch_error("provider batch does not match its prepared candidates")
                 batch_completed_candidates = [batch_candidates[offset] for offset in batch.skipped_offsets]
+                batch_material_resources = (
+                    provider.pending_material_resources if isinstance(provider, BilibiliReaderFetchService) else None
+                )
+                deferred_resources: set[str] = set()
                 if config.provider == "bilibili":
-                    deferred_resources = pending_candidate_resources(batch.next_cursor)
+                    deferred_resources = bilibili_pending_resources(batch.next_cursor, batch_material_resources)
                     batch_completed_candidates = [candidate for candidate in batch_completed_candidates
                                                   if _failure_resource_prefix(candidate) not in deferred_resources]
                 batch_failed_candidates: list[dict[str, object]] = []
@@ -2707,9 +2725,22 @@ class PersonalContext:
                         force_logical_ids.add(raw_item.logical_id)
                 completed_candidates.extend(batch_completed_candidates)
                 failed_candidates.extend(batch_failed_candidates)
-                completed_items += len(batch.skipped_offsets)
-                failed_items += len(batch.failures)
+                completed_items += len(batch_completed_candidates)
+                deferred_count = len(batch.skipped_offsets) - len(batch_completed_candidates)
+                failed_items += len(batch.failures) + deferred_count
+                if deferred_count:
+                    organization_errors.extend(
+                        {"item_ref": f"item-{batch_start + offset + 1}",
+                         "code": StatusCode.CONTEXT_PROACTIVE_FETCH_EXECUTION_ERROR.code,
+                         "message": "Bilibili source material is pending; automatic retry is retained",
+                         "failed_at": failed_at}
+                        for offset in batch.skipped_offsets
+                        if _failure_resource_prefix(batch_candidates[offset]) in deferred_resources
+                    )
                 last_cursor = dict(batch.next_cursor) if batch.next_cursor is not None else None
+                # Advance coverage only with the cursor accepted by Core. A later
+                # batch cancelled during submit must not change retained results.
+                material_pending_resources = batch_material_resources
                 completed_batches.append(batch)
                 self._fetch_run_progress[service_id] = _fetch_run_status(
                     service_id,
