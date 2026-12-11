@@ -346,6 +346,8 @@ class openjiuwen.core.foundation.llm.model_clients.responses_model_client.Respon
 
 类型不是 `function` 的工具（`web_search`、`mcp` 等）按原样发出；是否可用取决于 provider。
 
+在 OpenAI 自己的 API、ChatGPT 登录与 Kimi 上，任务中途新增的函数工具放入 `additional_tools` 输入项，而不是顶层 `tools` 列表，因此提示已缓存的开头保持不变。每次回复的 `responses_items` 会记录工具的发送方式（`tool_layout`）。移除或修改工具、新增其他类型的工具，或历史与记录不再相符时，完整列表重新放在顶层发送。被拒绝的输入项与上文被拒绝的 Chat 字段一样重试，只是把这些工具放在顶层。设置 `extensions.responses.announce_tools: "off"` 可关闭此行为。
+
 工具图片（见工具 API 文档“工具结果中的图片”）在接受它的端点（OpenAI、ChatGPT 登录、OpenRouter、DeepSeek、Kimi、Qwen 与 MiniMax）上放入对应调用的 `function_call_output`，在其他端点上放在工具结果之后的用户消息中。每张图片发送前先按 provider 的限制调整（OpenAI 与 ChatGPT 登录还缩小到最长边 1750 像素）：缩小、转为 PNG，无法发送时替换为一条简短说明。provider 拒绝把图片放在工具结果中时，请求会把图片放在用户消息中再发送一次，此后客户端对该模型记住这一点。`extensions.responses.tool_image_placement`（默认 `"auto"`，或 `"inside"`、`"separate"`）按模型设置放置方式。
 
 工具返回的文件与视频（见工具 API 文档“工具结果中的文件、音频与视频”）在 provider 文档说明支持的地方放入对应调用的 `function_call_output`：OpenAI 与 ChatGPT 登录上为 OpenAI 所列的文件类型，OpenRouter 上为 PDF，MiniMax 上为视频。用户消息中，文件在 OpenAI、ChatGPT 登录、OpenRouter 与 GLM 上发送，音频在 OpenRouter、`qwen3.8-omni-flash` 与 `gpt-6.3-astra` 上发送，视频在 OpenRouter、MiniMax 与 `qwen3.8-omni-flash`（只接收视频链接）上发送。工具返回的音频（以及其他端点上的视频）按同样方式，放入紧跟工具结果之后的一条用户消息。在其他地方，以及文件无法读取、为空或超过 provider 的限制时，模型改为得到文件的文本或一条简短说明。若 provider 在请求打开时即拒绝工具返回的音频或视频（OpenRouter 对不接收它们的模型，OpenAI 以 `audio_too_large`），请求会把这些片段改为说明再发送一次，此后客户端记住这一点。ChatGPT 登录在响应流中报告 `audio_too_large`，因此在该登录上错误会直接抛出。Kimi 只接收 base64 图片，以链接给出的图片替换为一条说明。
