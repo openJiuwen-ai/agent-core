@@ -443,3 +443,52 @@ def test_the_chatgpt_login_asks_for_a_summary_with_an_explicit_effort_too():
         # Thinking on with no effort keeps the summary the login asks for by default.
         assert enabled["reasoning"] == {"summary": "auto"}
         assert explicit["include"] == default["include"] == enabled["include"] == _INCLUDE
+
+
+_LOGIN = {**_CHATGPT_BY_PROVIDER, "openai_account_auth_manager": _AccountLogin()}
+_BOTH_CLIENTS = [pytest.param(_OPENAI, id="api_key"), pytest.param(_LOGIN, id="chatgpt_login")]
+_BOTH_PATHS = [pytest.param(False, id="invoke"), pytest.param(True, id="stream")]
+
+
+async def _answer(target: Any, messages: Any, *, stream: bool, **kwargs: Any) -> Any:
+    """One call through a ``Model`` or its client, by invoke or by stream (the chunks added up)."""
+    if not stream:
+        return await target.invoke(messages, **kwargs)
+    reply = None
+    async for chunk in target.stream(messages, **kwargs):
+        reply = chunk if reply is None else reply + chunk
+    return reply
+
+
+class _Traces:
+    def __init__(self) -> None:
+        self.frames: list[dict] = []
+
+    async def record(self, **data: Any) -> None:
+        self.frames.append(data)
+
+    def request_body(self) -> dict[str, Any]:
+        return next(data["llm_params"] for data in self.frames if "llm_params" in data)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", _BOTH_PATHS)
+@pytest.mark.parametrize("client", _BOTH_CLIENTS)
+@pytest.mark.parametrize("field", ["encrypted_content", "signature"])
+async def test_trace_frames_record_the_request_body_without_sealed_copies(fake_model_server, field, client, stream):
+    """OpenRouter keeps some models' sealed copy in ``signature``; neither field reaches a trace whole."""
+    reasoning = {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Plan."}],
+                 field: "gAAAA-sealed"}
+    history = [_reply(reasoning, _call(), origin=request_origin(_config(client), model=_MODEL)),
+               ToolMessage(content="Sunny.", tool_call_id="call_1")]
+    model = Model(_config(client), ModelRequestConfig(model=_MODEL))
+    traces = _Traces()
+
+    await _answer(model._client, [UserMessage(content="Weather?"), *history], stream=stream,
+                  tracer_record_data=traces.record)
+
+    sent = fake_model_server.requests[0].body["input"]
+    recorded = traces.request_body()["input"]
+    assert [item.get(field) for item in sent if item.get("type") == "reasoning"] == ["gAAAA-sealed"]
+    assert [item.get(field) for item in recorded if item.get("type") == "reasoning"] == ["<12 characters left out>"]
+    assert history[0].metadata["responses_items"]["items"][0][field] == "gAAAA-sealed"
