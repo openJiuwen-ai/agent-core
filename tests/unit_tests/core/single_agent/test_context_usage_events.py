@@ -129,7 +129,8 @@ async def test_react_agent_emits_one_post_context_usage_event() -> None:
 
 
 @pytest.mark.asyncio
-async def test_railed_model_call_does_not_emit_pre_call_usage_event() -> None:
+@pytest.mark.parametrize("failure", [None, "invoke", "stream"])
+async def test_railed_model_call_reports_usage_only_after_success(failure) -> None:
     agent = ReActAgent(AgentCard(name="usage-call-agent")).configure(
         ReActAgentConfig(
             model_name="deepseek-chat",
@@ -170,6 +171,19 @@ async def test_railed_model_call_does_not_emit_pre_call_usage_event() -> None:
         session=session,
         context=context,
     )
+
+    if failure:
+        async def failing_stream(**kwargs):
+            raise RuntimeError("model unavailable")
+            yield
+
+        fake_llm.invoke.side_effect = RuntimeError("model unavailable")
+        fake_llm.stream = failing_stream
+        ctx.extra["_streaming"] = failure == "stream"
+        with pytest.raises(RuntimeError, match="model unavailable"):
+            await agent._railed_model_call(ctx)
+        assert all(call.args[0].type != "context.usage" for call in session.write_stream.await_args_list)
+        return
 
     result = await agent._railed_model_call(ctx)
 
