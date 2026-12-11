@@ -99,6 +99,9 @@ class ContextEngine:
         # context. A context that repeatedly fails to shrink must not keep
         # triggering futile compression+retry cycles.
         self._recovery_noop_counts: Dict[str, int] = dict()
+        # Message count recorded at the last noop, so a context that grew since
+        # then gets a fresh recovery attempt instead of staying tripped forever.
+        self._recovery_noop_message_counts: Dict[str, int] = dict()
         from openjiuwen.core.context_engine.compaction import CompactionCoordinator
 
         self._compaction = CompactionCoordinator(self)
@@ -546,7 +549,22 @@ class ContextEngine:
         # A context whose recovery keeps returning "noop" cannot be shrunk;
         # repeated retries only burn model calls. Give up after consecutive
         # noops instead of looping forever.
-        noop_count = self._recovery_noop_counts.get(context_id, 0)
+        # Key by the same session+id pool key the rest of this class uses;
+        # keying by context_id alone mixes contexts from different sessions.
+        pool_key = self._recovery_pool_key(context_id, session)
+        message_count = self._recovery_message_count(context_id, session)
+        noop_count = self._recovery_noop_counts.get(pool_key, 0)
+        if (
+            noop_count
+            and message_count is not None
+            and message_count != self._recovery_noop_message_counts.get(pool_key)
+        ):
+            # The context changed since the last noop, so it may be compressible
+            # again. Without this reset a tripped breaker would disable recovery
+            # for this context for the rest of the process lifetime.
+            self._recovery_noop_counts.pop(pool_key, None)
+            self._recovery_noop_message_counts.pop(pool_key, None)
+            noop_count = 0
         if noop_count >= 2:
             context_engine_logger.warning(
                 "model context recovery gave up on context_id=%s after %s consecutive noop results",
@@ -564,7 +582,9 @@ class ContextEngine:
         )
         result_code = result.get("result") if isinstance(result, dict) else result
         if result_code != "compressed":
-            self._recovery_noop_counts[context_id] = noop_count + 1
+            self._recovery_noop_counts[pool_key] = noop_count + 1
+            if message_count is not None:
+                self._recovery_noop_message_counts[pool_key] = message_count
             context_engine_logger.warning(
                 "model context recovery did not change context, result=%s, context_id=%s, "
                 "consecutive_noop=%s, %s",
@@ -575,9 +595,26 @@ class ContextEngine:
             )
             return False
 
-        self._recovery_noop_counts.pop(context_id, None)
+        self._recovery_noop_counts.pop(pool_key, None)
+        self._recovery_noop_message_counts.pop(pool_key, None)
         context_engine_logger.info("model context recovery compressed context")
         return True
+
+    def _recovery_pool_key(self, context_id: str, session: Session = None) -> str:
+        """Pool key shared with ``get_context``: every context is session-scoped."""
+        resolved_session_id = session.get_session_id() if session else "default_session_id"
+        return f"{resolved_session_id}_{context_id}"
+
+    def _recovery_message_count(self, context_id: str, session: Session = None) -> int | None:
+        """Current message count for the context, or None when it cannot be read."""
+        try:
+            resolved_session_id = session.get_session_id() if session else "default_session_id"
+            context = self.get_context(context_id=context_id, session_id=resolved_session_id)
+            if context is None:
+                return None
+            return len(list(context.get_messages()))
+        except Exception:
+            return None
 
     def _describe_recovery_noop_context(self, context_id: str, session: Session = None) -> str:
         """Summarize token estimate and largest messages for a noop recovery.
