@@ -386,7 +386,7 @@ async def execute_code(
 
 - 构造子进程命令：`python` 默认 `python3 -c <code>`，`force_file` 时落地临时 `.py`；`javascript` 默认 `node -e <code>`，`force_file` 时落地临时 `.js`；
 - 为 `python` 注入 `PYTHONIOENCODING=utf-8` / `PYTHONUTF8=1`，为 `javascript` 注入 `NODE_DISABLE_COLORS=1`；
-- 代码首行命中 `excluded_commands` 模式时预路由本地；否则走 sandbox，`fallback_on_failure=True` 时回退本地。
+- 代码首行命中 `excluded_code` 模式时预路由本地（独立于 `excluded_commands`，默认未配置则不预路由，防止模型写一行命中模式的首行让整段代码以宿主身份执行）；否则走 sandbox，`fallback_on_failure=True` 时回退本地。
 
 ### async execute_code_stream
 
@@ -562,6 +562,6 @@ async def retire_jiuwenbox_service(base_url: str) -> list[str]
 
 **生命周期钩子**：`launcher_config.extra_params["lifecycle_hook"]` 可传入 `Callable[[str, dict], None]`，在沙箱创建/删除/重建事件中回调；创建时捕获的钩子缓存于类级 `_lifecycle_hooks`，使 `delete_jiuwenbox_sandbox` 在未显式传入钩子时仍能触发删除事件。
 
-**排除模式预路由与本地回退**：`launcher_config.extra_params["excluded_commands"]`（fnmatch 模式列表）使命中的命令/代码首行**预路由到本地**执行，绕过远端沙箱；`extra_params["fallback_on_failure"]=True` 时，远端执行失败回退本地 `subprocess`。本地执行结果经 `_wrap_shell_local_result` / `_wrap_code_local_result` 包装为与远端一致的结果对象，`exit_code=124` 表示超时。
+**排除模式预路由与本地回退**：`launcher_config.extra_params["excluded_commands"]`（fnmatch 模式列表，须首词锚定，`*` 开头的模式不参与匹配）使命中的命令**预路由到本地**执行，绕过远端沙箱；代码预路由走独立的 `excluded_code` 键（默认未配置则关闭）。预路由命令**原样执行**，宿主必须保证模式可信且不覆盖不可信输入；`extra_params["fallback_on_failure"]=True` 时，远端执行失败回退本地 `subprocess`。本地执行结果经 `_wrap_shell_local_result` / `_wrap_code_local_result` 包装为与远端一致的结果对象，`exit_code=124` 表示超时。
 
 **并发重建锁**：类级 `_recreate_lock`（懒初始化的 `asyncio.Lock`）串行化并发的沙箱重建操作，避免重复创建；`_idle_timeout_cache` 按 `base_url` 去重 PUT `/api/v1/timeout` 请求。

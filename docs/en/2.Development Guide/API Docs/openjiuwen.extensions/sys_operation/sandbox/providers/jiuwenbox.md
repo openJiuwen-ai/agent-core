@@ -52,12 +52,13 @@ If the JiuwenBox service uses Bearer authentication, set `JIUWENBOX_API_TOKEN`. 
 | `policy` | dict | Security policy sent when creating or recreating a sandbox. |
 | `policy_mode` | str | Policy mode used when creating or recreating a sandbox. |
 | `idle_check_interval` | int | JiuwenBox server idle-check interval; `idle_ttl_seconds` supplies the idle timeout. |
-| `excluded_commands` | List[str] | Uses `fnmatch` against shell commands or the first line of code. Matches execute on the SDK host. |
+| `excluded_commands` | List[str] | Uses `fnmatch` against shell commands. Only head-anchored patterns participate (patterns starting with `*` are ignored). Matches execute on the SDK host as-is. |
+| `excluded_code` | List[str] | Uses `fnmatch` against the first line of code for local pre-routing. Independent of `excluded_commands`; unset by default (code pre-routing disabled). |
 | `fallback_on_failure` | bool | Runs on the SDK host if the sandbox execution pipeline fails. Default: `False`. |
 | `preserve_files_upload` | List[dict] | Files or directories re-uploaded after recreation. Each entry contains `host_path` and `sandbox_path`; directories may set `kind="directory"`. |
 | `lifecycle_hook` | Callable[[str, dict], None] | Synchronous callback receiving an event name and a shallow copy of its context. |
 
-> **Security warning:** `excluded_commands` and `fallback_on_failure=True` execute commands or code on the SDK host and therefore bypass sandbox isolation. Enable them only in controlled environments where this behavior is explicitly acceptable.
+> **Security warning:** `excluded_commands`, `excluded_code` and `fallback_on_failure=True` execute commands or code on the SDK host and therefore bypass sandbox isolation. Pre-routed commands run **as-is** — patterns must be head-anchored and must never match untrusted input. Enable them only in controlled environments where this behavior is explicitly acceptable.
 
 When a missing sandbox produces the recognized HTTP 404 response, the provider automatically recreates it and retries. `JIUWENBOX_SANDBOX_RECREATE_RETRIES` controls the number of recreation retries. The default is `3`; set it to `0` to disable retries.
 

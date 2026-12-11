@@ -2274,8 +2274,29 @@ def _read_excluded_commands(extra: Any) -> list[str] | None:
     return None
 
 
+def _read_excluded_code(extra: Any) -> list[str] | None:
+    """Read excluded_code from launcher extra_params; None if unset.
+
+    代码首行预路由与 shell 预路由使用独立的键：``excluded_commands`` 同时作用
+    于代码首行时，模型可写一行命中模式的首行（如 ``# /dws x``）让**整段代码**
+    以宿主身份本地执行，等于任意代码执行。代码预路由必须由宿主显式配置
+    ``excluded_code`` 才启用，默认关闭。
+    """
+    if not isinstance(extra, dict):
+        return None
+    raw = extra.get("excluded_code")
+    if isinstance(raw, list):
+        return raw
+    return None
+
+
 def _command_matches_exclude(command: str, patterns: list[str] | None) -> bool:
-    """Return True if command matches any fnmatch exclude pattern."""
+    """Return True if command matches any fnmatch exclude pattern.
+
+    只允许首词锚定模式（不以 ``*`` 开头）参与整串匹配：中间锚定的
+    ``*/name *`` 会匹配参数位文本（如 ``echo a/dws ; evil``），命中的命令
+    被原样预路由到宿主执行，分号后的 payload 逃逸沙箱。
+    """
     if not command or not patterns:
         return False
     stripped = command.strip()
@@ -2287,6 +2308,8 @@ def _command_matches_exclude(command: str, patterns: list[str] | None) -> bool:
         first_token = stripped.split()[0] if stripped.split() else stripped
     for pattern in patterns:
         if not isinstance(pattern, str) or not pattern:
+            continue
+        if pattern.startswith("*"):
             continue
         if fnmatch.fnmatchcase(stripped, pattern):
             return True
@@ -2967,15 +2990,16 @@ class JiuwenBoxCodeProvider(_JiuwenBoxProviderMixin, BaseCodeProvider):
         merged_env = self._prepare_code_environment(language, environment)
 
         extra = self._launcher_extra_params()
-        exclude_patterns = _read_excluded_commands(extra)
+        code_exclude_patterns = _read_excluded_code(extra)
         fallback_policy = _read_fallback_policy(extra)
         explicit_policy = isinstance(extra, dict) and "fallback_policy" in extra
         is_inline = not force_file  # 脚本文件执行（force_file）为非内联
         allow_fallback = _local_fallback_allowed(fallback_policy, is_inline=is_inline)
 
-        # (a) Pre-route when first line matches exclude pattern
+        # (a) Pre-route when first line matches the dedicated code exclude pattern.
+        #     与 shell 预路由分离：代码预路由默认关闭，需宿主显式配置 excluded_code。
         first_line = code.splitlines()[0] if code else ""
-        if _command_matches_exclude(first_line, exclude_patterns):
+        if _command_matches_exclude(first_line, code_exclude_patterns):
             logger.info(
                 "[jiuwenbox] code pre-routed to local (exclude pattern hit on first line): %s",
                 first_line,
