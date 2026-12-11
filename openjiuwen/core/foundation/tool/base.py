@@ -87,7 +87,7 @@ class ToolBackgroundConfig(BaseModel):
     allow_background: bool = False
     # Automatic handoff needs both switches; a missing or non-positive threshold disables it.
     allow_auto_background: bool = False
-    auto_background_after_ms: int | None = 10_000
+    auto_background_after_ms: int | None = 120_000
     excerpt_max_chars: int = 4000
 
 
