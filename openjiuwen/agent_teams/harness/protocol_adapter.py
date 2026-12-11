@@ -53,6 +53,7 @@ from openjiuwen.harness_providers.native.harness import (
     _ObservationRail,
     _TurnState,
     _append_context_prompt,
+    enable_model_stream_events,
 )
 
 _CONTROL_CHUNK = "native_protocol.control"
@@ -89,7 +90,11 @@ class NativeHarnessProtocolAdapter(DeepAgentHarness):
             HarnessCapability.CHECKPOINT,
             HarnessCapability.PERSISTENT_SESSION,
         }),
-        optional_host_capabilities=frozenset({HostCapability.USER_INPUT, HostCapability.CHECKPOINT_SINK}),
+        optional_host_capabilities=frozenset({
+            HostCapability.USER_INPUT,
+            HostCapability.CHECKPOINT_SINK,
+            HostCapability.MODEL_STREAM_OBSERVATION,
+        }),
     )
 
     def __init__(
@@ -207,6 +212,9 @@ class NativeHarnessProtocolAdapter(DeepAgentHarness):
         await agent.subscribe(on_state=self._on_native_state, on_round=self._on_native_round)
         # NativeHarness.start owns _prepare, including manifest loading.
         await agent.start(session=session)
+        if self._host_declares(HostCapability.MODEL_STREAM_OBSERVATION):
+            # _prepare may rebuild the inner ReAct agent, so the option is set once it is done.
+            enable_model_stream_events(agent)
         if restored is not None:
             agent.loop_coordinator.load_state(restored.deepagent.get("stop_condition_state"))
         self._native_outputs = agent.outputs()

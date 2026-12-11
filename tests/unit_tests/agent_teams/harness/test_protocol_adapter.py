@@ -439,3 +439,86 @@ async def test_new_policy_ignores_checkpoint_and_query_mismatch_is_rejected(adap
                 assert not rebuilt._agent_session.get_state("context")
         finally:
             await rebuilt.stop()
+
+
+def _stream_frames():
+    """The frames a streaming ReAct agent writes for an answer cut once, then restarted."""
+    from openjiuwen.core.foundation.llm import ModelStreamEvent, ModelStreamEventKind as Kind
+    from openjiuwen.core.session.stream import OutputSchema
+    from openjiuwen.core.single_agent.agents._model_stream import stream_event_frame, stream_restart_frame
+
+    def update(kind, **fields):
+        return stream_event_frame(ModelStreamEvent(kind=kind, **fields), index=0)
+
+    def text(content):
+        return OutputSchema(type="llm_output", index=0, payload={"content": content, "result_type": "answer"})
+
+    message = {"item_id": "msg_1", "item_type": "message", "output_index": 0}
+    return [
+        update(Kind.RESPONSE_STARTED, response_id="resp_1"),
+        update(Kind.ITEM_STARTED, **message),
+        update(Kind.TEXT_DELTA, **message, delta="Sun"),
+        text("Sun"),
+        update(Kind.STREAM_INTERRUPTED, reason="connection_lost", open_item_ids=["msg_1"]),
+        stream_restart_frame("connection_lost", 1),
+        update(Kind.ITEM_STARTED, **message),
+        update(Kind.TEXT_DELTA, **message, delta="Sunny."),
+        text("Sunny."),
+        update(Kind.ITEM_DONE, **message, status="completed"),
+        update(Kind.RESPONSE_DONE, response_id="resp_2", status="completed"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observed", [True, False], ids=["observed", "not_observed"])
+async def test_model_stream_observation_is_wired_after_native_start(monkeypatch, observed):
+    from openjiuwen.harness_protocol import HostCapability, ItemLifecycleEvent, ProviderEvent, json_value_to_builtin
+
+    def resolve_parts(self, context=None):
+        return make_spec(self.card).resolve_parts(context)
+
+    monkeypatch.setattr(DeepAgentSpec, "resolve_parts", resolve_parts)
+    await Runner.start()
+    card = AgentCard(id="stream-native", name="stream-native")
+    adapter = create_native_harness_protocol(AgentTemplateSpec(agent_card=card))
+    capabilities = frozenset({HostCapability.MODEL_STREAM_OBSERVATION}) if observed else frozenset()
+    await adapter.start(HarnessContext(system_prompt="", agent_name="native", agent_id="native",
+                                       host_session_id="protocol-stream-test", host_capabilities=capabilities))
+    try:
+        native = adapter.native_harness
+        # Set once NativeHarness.start has prepared the inner ReAct agent, on both configs.
+        assert native.deep_config.stream_model_events is observed
+        assert native.react_agent.config.stream_model_events is observed
+        fake = await start_harness(native, answer_output="Sunny.")
+        invoke = fake.invoke
+
+        async def streaming_invoke(inputs, session, **kwargs):
+            for frame in _stream_frames():
+                await session.write_stream(frame)
+            return await invoke(inputs, session, **kwargs)
+
+        fake.invoke = streaming_invoke
+        receipt = await adapter.send(HarnessInput(content="weather"))
+        events = await asyncio.wait_for(collect(adapter, receipt.turn_id), 4)
+    finally:
+        await adapter.stop()
+        await Runner.stop()
+
+    items = []
+    for e in events:
+        if isinstance(e.event, ItemLifecycleEvent):
+            items.append((e.event.kind.value, e.item_id, json_value_to_builtin(e.event.data).get("status")))
+    providers = [e.event for e in events if isinstance(e.event, ProviderEvent)]
+    restarts = [event for event in providers if event.event_type == "llm_stream_restart"]
+    assert [(event.provider, json_value_to_builtin(event.payload)["reason"]) for event in restarts] == [
+        ("native_v2", "connection_lost")
+    ]
+    texts = []
+    for message in events[-1].event.result.messages:
+        texts.extend(block.content for block in message.content if block.kind == "text")
+    assert texts == ["Sunny."]
+    if observed:
+        assert items == [("started", "msg_1", None), ("completed", "msg_1", "interrupted"),
+                         ("started", "msg_1#2", None), ("completed", "msg_1#2", "completed")]
+    else:
+        assert items == []
