@@ -61,6 +61,7 @@ from openjiuwen.core.foundation.llm import (
     Model,
     SystemMessage,
     ToolMessage,
+    UsageMetadata,
     UserMessage,
 )
 from openjiuwen.core.foundation.llm.schema.config import (
@@ -2221,24 +2222,11 @@ class ReActAgent(BaseAgent):
                 if image_input_present and self._is_image_input_unsupported_error(exc):
                     ai_message = self._build_image_input_unsupported_message()
                     ctx.extra["_last_image_unsupported"] = True
-                else:
-                    await self._emit_context_usage(
-                        ctx,
-                        context_window,
-                        phase="post_call",
-                    )
-                    raise
+                    ctx.inputs.response = ai_message
+                    return ai_message
+                raise
             ctx.inputs.response = ai_message
-            await self._emit_context_usage(
-                ctx,
-                context_window,
-                phase="post_call",
-                usage_metadata=getattr(ai_message, "usage_metadata", None),
-            )
-            self._raise_for_model_response_error(
-                ai_message,
-                configured_output_limit=self._has_configured_output_limit(),
-            )
+            await self._report_model_response(ctx, context_window, ai_message)
             return ai_message
 
         # Streaming path: accumulate chunks via __add__, write to session in real-time
@@ -2317,15 +2305,13 @@ class ReActAgent(BaseAgent):
                         )
                         chunk_index += 1
         except Exception as exc:
+            usage = getattr(accumulated_chunk, "usage_metadata", None)
+            if self._has_reported_input_tokens(usage):
+                await self._emit_context_usage(ctx, context_window, phase="post_call", usage_metadata=usage)
             if image_input_present and self._is_image_input_unsupported_error(exc):
                 ai_message = self._build_image_input_unsupported_message()
                 ctx.inputs.response = ai_message
                 ctx.extra["_last_image_unsupported"] = True
-                await self._emit_context_usage(
-                    ctx,
-                    context_window,
-                    phase="post_call",
-                )
                 await session.write_stream(
                     OutputSchema(
                         type="llm_output",
@@ -2334,11 +2320,6 @@ class ReActAgent(BaseAgent):
                     )
                 )
                 return ai_message
-            await self._emit_context_usage(
-                ctx,
-                context_window,
-                phase="post_call",
-            )
             raise
 
         if accumulated_chunk is None:
@@ -2356,16 +2337,7 @@ class ReActAgent(BaseAgent):
                 logprobs=accumulated_chunk.logprobs,
             )
         ctx.inputs.response = ai_message
-        await self._emit_context_usage(
-            ctx,
-            context_window,
-            phase="post_call",
-            usage_metadata=ai_message.usage_metadata,
-        )
-        self._raise_for_model_response_error(
-            ai_message,
-            configured_output_limit=self._has_configured_output_limit(),
-        )
+        await self._report_model_response(ctx, context_window, ai_message)
         if ai_message.usage_metadata:
             perf_metrics = {}
             call_latency = (time.monotonic() - call_start_time) * 1000
@@ -2418,6 +2390,23 @@ class ReActAgent(BaseAgent):
         if isinstance(model_config, dict):
             return model_config.get("max_tokens") is not None
         return getattr(model_config, "max_tokens", None) is not None
+
+    @staticmethod
+    def _has_reported_input_tokens(usage: UsageMetadata | None) -> bool:
+        # Adapters normalize missing input counts to zero. Only positive counts are unambiguous.
+        return usage is not None and usage.input_tokens > 0
+
+    async def _report_model_response(
+        self, ctx: AgentCallbackContext, context_window: ContextWindow, message: AssistantMessage,
+    ) -> None:
+        usage = getattr(message, "usage_metadata", None)
+        try:
+            self._raise_for_model_response_error(message, configured_output_limit=self._has_configured_output_limit())
+        except BaseError:
+            if self._has_reported_input_tokens(usage):
+                await self._emit_context_usage(ctx, context_window, phase="post_call", usage_metadata=usage)
+            raise
+        await self._emit_context_usage(ctx, context_window, phase="post_call", usage_metadata=usage)
 
     @staticmethod
     def _raise_for_model_response_error(
