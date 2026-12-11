@@ -1676,6 +1676,16 @@ class DeepAgent(BaseAgent):
             chunk_type = chunk.get("type", chunk_type)
             payload = chunk.get("payload", payload)
 
+        if chunk_type == "__interaction__":
+            interrupt_id = payload.get("id") if isinstance(payload, dict) else getattr(payload, "id", None)
+            interrupt_result: Dict[str, Any] = {
+                "result_type": "interrupt",
+                "state": [chunk],
+            }
+            if interrupt_id is not None:
+                interrupt_result["interrupt_ids"] = [interrupt_id]
+            return interrupt_result
+
         if not isinstance(payload, dict):
             return None
 
@@ -1695,6 +1705,29 @@ class DeepAgent(BaseAgent):
                 else:
                     result = None
         return result
+
+    @staticmethod
+    def _merge_stream_result(
+        current: Optional[Dict[str, Any]],
+        chunk_result: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Merge stream chunk results while preserving parallel interrupt chunks."""
+        if chunk_result is None:
+            return current
+        if (
+            current is not None
+            and current.get("result_type") == "interrupt"
+            and chunk_result.get("result_type") == "interrupt"
+        ):
+            state = list(current.get("state") or [])
+            state.extend(chunk_result.get("state") or [])
+            current["state"] = state
+            if "interrupt_ids" in chunk_result:
+                ids = list(current.get("interrupt_ids") or [])
+                ids.extend(chunk_result["interrupt_ids"])
+                current["interrupt_ids"] = ids
+            return current
+        return chunk_result
 
     def add_rail(self, rail: AgentRail) -> "DeepAgent":
         """Synchronously queue a rail for registration.
@@ -2662,6 +2695,12 @@ class DeepAgent(BaseAgent):
         async def _stream_process() -> None:
             try:
                 async for result in self._run_task_loop(ctx, session):
+                    if (
+                        isinstance(result, dict)
+                        and result.get("result_type") == "interrupt"
+                        and isinstance(ctx.inputs, InvokeInputs)
+                    ):
+                        ctx.inputs.result = result
                     await self._write_round_result_to_stream(result, session)
             except Exception as e:
                 logger.error(f"Task loop stream error: {e}", exc_info=True)
@@ -2824,8 +2863,9 @@ class DeepAgent(BaseAgent):
                         chunk_result = self._result_from_stream_chunk(
                             chunk, stream_output_parts
                         )
-                        if chunk_result is not None:
-                            stream_result = chunk_result
+                        stream_result = self._merge_stream_result(
+                            stream_result, chunk_result
+                        )
                         yield chunk
                 else:
                     async for chunk in self._run_single_round_stream(
@@ -2834,15 +2874,20 @@ class DeepAgent(BaseAgent):
                         chunk_result = self._result_from_stream_chunk(
                             chunk, stream_output_parts
                         )
-                        if chunk_result is not None:
-                            stream_result = chunk_result
+                        stream_result = self._merge_stream_result(
+                            stream_result, chunk_result
+                        )
                         yield chunk
 
-                if stream_result is None and stream_output_parts:
-                    stream_result = {
-                        "output": "".join(stream_output_parts),
-                        "result_type": "answer",
-                    }
+                if stream_result is None:
+                    existing_result = invoke_inputs.result
+                    if isinstance(existing_result, dict) and existing_result.get("result_type") == "interrupt":
+                        stream_result = existing_result
+                    elif stream_output_parts:
+                        stream_result = {
+                            "output": "".join(stream_output_parts),
+                            "result_type": "answer",
+                        }
                 if stream_result is not None:
                     invoke_inputs.result = stream_result
 

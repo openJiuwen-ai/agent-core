@@ -16,6 +16,7 @@ import inspect
 import json
 import re
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, Optional, Tuple, Union
@@ -290,6 +291,15 @@ EMPTY_RESPONSE_NOTICE = (
 )
 # ctx.extra flag: the next model call is an empty-response retry.
 EMPTY_RESPONSE_RETRY_KEY = "_empty_response_retry_pending"
+
+
+def _has_semantic_text(text: object) -> bool:
+    """正文是否含可读内容：除标点、空白和控制字符外的字符均算内容。
+
+    空响应判定的不变量：只有不含任何可读字符（如只剩「:」）才按空响应处理，
+    不得以空结果静默收尾；emoji、数学符号等短答仍是有效终答。
+    """
+    return any(unicodedata.category(ch)[0] not in "PZC" for ch in str(text or ""))
 # Truncated streams (finish_reason == "length"): first a retry with a larger
 # budget, then persist-continuations across iterations. Real server-side
 # "length" cuts keep the historical unbounded-until-max_iterations behavior,
@@ -3610,9 +3620,11 @@ class ReActAgent(BaseAgent):
 
                             # An ordinary empty no-tool turn is not committed (see
                             # EMPTY_RESPONSE_NOTICE); soft-stop partials still are.
+                            # "Empty" means no semantic text: punctuation-only output
+                            # (e.g. ":") is not a valid answer either.
                             _discard_empty_turn = (
                                 not ai_message.tool_calls
-                                and not (ai_message.content or "").strip()
+                                and not _has_semantic_text(ai_message.content)
                                 and not ctx.extra.get(SOFT_STOP_NEEDS_CONTINUE_KEY)
                             )
                             if not _discard_empty_turn:
@@ -3728,7 +3740,9 @@ class ReActAgent(BaseAgent):
                                 # another for-loop iteration remains — otherwise continue
                                 # falls into for-else as "Max iterations reached" and
                                 # loses EMPTY_RESPONSE / finish_reason / reasoning_present.
-                                if not content:
+                                # 空响应判定同样按「无语义字符」：纯标点终答
+                                # （如「:」）不得当作有效 answer 直接收尾。
+                                if not _has_semantic_text(content):
                                     has_next_iteration = iteration + 1 < iteration_limit
                                     if (
                                         _empty_response_retry_count < EMPTY_RESPONSE_MAX_RETRIES

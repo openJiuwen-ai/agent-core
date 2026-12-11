@@ -13,7 +13,7 @@ import openjiuwen.harness.security.skill_authorization as skill_authorization
 from openjiuwen.harness.security.skill_authorization import models as core_models
 
 PACKAGE_PREFIX = "openjiuwen.harness.security.skill_authorization"
-EXPECTED_PACKAGE_ALL_COUNT = 40
+EXPECTED_PACKAGE_ALL_COUNT = 41
 
 # Symbols imported by jiuwenclaw directly from the submodule path even though
 # they are not part of the package-level ``__all__``.

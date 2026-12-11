@@ -22,6 +22,7 @@ from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import AgentError
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm import ToolMessage, ToolCall
+from openjiuwen.core.foundation.llm.schema.tool_call import serialize_tool_call_arguments
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.foundation.tool.execution_context import invoke_with_context
 from openjiuwen.core.foundation.tool.tool_runtime import (
@@ -2044,24 +2045,28 @@ class AbilityManager:
                 message.metadata["tool_skipped"] = True
             return result, message
 
+        # Rails may leave a mutable dict on ``tool_args`` (including
+        # non-JSON side channels such as debate meta objects). The ToolCall
+        # object is shared with session history / checkpoint, so
+        # ``arguments`` must stay a JSON string. Keep the runtime dict on
+        # ``inputs.tool_args`` and pass it into execute as an override.
+        runtime_tool_args: Any = None
         if isinstance(ctx.inputs, ToolCallInputs):
             if ctx.inputs.tool_name:
                 tool_call.name = ctx.inputs.tool_name
             if ctx.inputs.tool_args is not None:
-                # Rails may hand back a parsed dict; keep ``arguments`` a JSON
-                # string so the shared AssistantMessage is never poisoned with
-                # a dict that breaks context re-validation after a restart.
-                # Normalization is best-effort: a dict carrying non-serializable
-                # execution carriers (e.g. an ``InteractiveInput`` stashed for
-                # resume) is passed through untouched rather than failing the
-                # tool call -- those values never reach persisted context.
-                tool_args_value = ctx.inputs.tool_args
-                if isinstance(tool_args_value, dict):
-                    try:
-                        tool_args_value = json.dumps(tool_args_value, ensure_ascii=False)
-                    except (TypeError, ValueError):
-                        pass
-                tool_call.arguments = tool_args_value
+                # Rails / interrupt resume may hand back a parsed dict (incl.
+                # non-JSON carriers such as InteractiveInput) or a bare
+                # InteractiveInput for workflow resume. Persist only a
+                # JSON-safe string on the shared ToolCall; keep the runtime
+                # value for execute via preparsed_tool_args.
+                runtime_tool_args = ctx.inputs.tool_args
+                if isinstance(runtime_tool_args, dict):
+                    tool_call.arguments = serialize_tool_call_arguments(runtime_tool_args)
+                elif isinstance(runtime_tool_args, str):
+                    tool_call.arguments = runtime_tool_args
+                # else: leave existing str arguments for history; carrier
+                # travels only through preparsed_tool_args.
 
         from openjiuwen.core.common.security.outbound import (
             OUTBOUND_PERMISSION_KEY,
@@ -2075,12 +2080,21 @@ class AbilityManager:
                 tool_call=tool_call,
                 session=session,
                 tag=tag,
+                preparsed_tool_args=(
+                    runtime_tool_args
+                    if runtime_tool_args is not None
+                    and not isinstance(runtime_tool_args, str)
+                    else None
+                ),
             )
 
         if isinstance(ctx.inputs, ToolCallInputs):
             ctx.inputs.tool_call = tool_call
             ctx.inputs.tool_name = tool_call.name
-            ctx.inputs.tool_args = tool_call.arguments
+            if runtime_tool_args is not None and not isinstance(runtime_tool_args, str):
+                ctx.inputs.tool_args = runtime_tool_args
+            else:
+                ctx.inputs.tool_args = tool_call.arguments
             ctx.inputs.tool_result = result
             ctx.inputs.tool_msg = tool_msg
 
@@ -2127,8 +2141,13 @@ class AbilityManager:
             tool_call_id=tool_call.id,
         )
 
-    async def _execute_single_tool_call(self, tool_call: ToolCall, session: Session,
-                                        tag=None) -> Tuple[Any, ToolMessage]:
+    async def _execute_single_tool_call(
+            self,
+            tool_call: ToolCall,
+            session: Session,
+            tag=None,
+            preparsed_tool_args: Any = None,
+    ) -> Tuple[Any, ToolMessage]:
         tool_name = tool_call.name
 
         mcp_tool_scope = self._resolve_mcp_tool_scope(tool_name)
@@ -2141,14 +2160,21 @@ class AbilityManager:
                     f"MCP tool '{underlying_tool_name}' is not allowed for server '{mcp_server_id}'",
                 )
 
-        # Parse arguments
-        try:
-            tool_args, repaired_arguments = self._parse_tool_arguments_with_repair(tool_call.arguments)
-            if repaired_arguments is not None:
-                tool_call.arguments = repaired_arguments
-        except ValueError as exc:
-            logger.error(f"Tool '{tool_name}' got malformed arguments: {exc}")
-            raise self._build_execution_error(tool_call, str(exc)) from exc
+        # Prefer rail-provided runtime args (dict with side channels, or a
+        # bare InteractiveInput for workflow resume). These are intentionally
+        # omitted / not stringified into the persisted ToolCall.arguments.
+        if preparsed_tool_args is not None:
+            tool_args = preparsed_tool_args
+        else:
+            try:
+                tool_args, repaired_arguments = self._parse_tool_arguments_with_repair(
+                    tool_call.arguments
+                )
+                if repaired_arguments is not None:
+                    tool_call.arguments = repaired_arguments
+            except ValueError as exc:
+                logger.error(f"Tool '{tool_name}' got malformed arguments: {exc}")
+                raise self._build_execution_error(tool_call, str(exc)) from exc
 
         # A runtime admission error still needs a paired tool reply, but cannot admit notifications.
         dispatched = True

@@ -515,14 +515,26 @@ class ToolInterruptHandler:
 
     @staticmethod
     def _build_sub_agent_resume_tool_call(tool_call: ToolCall, user_input: Any) -> ToolCall:
-        """Build tool call for sub-agent resume with proper user input."""
+        """Build tool call for sub-agent resume with proper user input.
+
+        Keep a runtime dict (``query`` may be ``InteractiveInput``) on
+        ``tool_call.arguments`` so ``AbilityManager`` can hand the object
+        through ``preparsed_tool_args``. Do not ``serialize`` here:
+        ``default=str`` would turn ``InteractiveInput`` into a dead repr
+        and break sub-agent resume. Persistence stays on the ability /
+        codec boundary, which writes only the JSON-safe subset.
+        """
         try:
             args = json.loads(tool_call.arguments) if isinstance(tool_call.arguments, str) else tool_call.arguments
         except (json.JSONDecodeError, TypeError):
             args = {}
 
-        args["query"] = user_input
+        if not isinstance(args, dict):
+            args = {}
+        else:
+            args = dict(args)
 
+        args["query"] = user_input
         tool_call.arguments = args
         return tool_call
 
