@@ -21,7 +21,7 @@ from typing import (
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import sys_operation_logger
 from openjiuwen.core.foundation.tool.base import Tool
-from openjiuwen.core.sys_operation import SysOperation
+from openjiuwen.core.sys_operation import OperationMode, SysOperation
 from openjiuwen.harness.prompts.tools import build_tool_card
 from openjiuwen.harness.tools.base_tool import ToolOutput
 from openjiuwen.harness.tools.shell.background import BackgroundShellOutput
@@ -270,7 +270,7 @@ class BashTool(Tool):
         # ── pre-execution: record explicit rm targets ─────────
         _session = get_current_session()
         _history_path: Optional[str] = None
-        if _session is not None:
+        if _session is not None and self._operation.mode == OperationMode.LOCAL:
             _history_path = self._build_history_path(_session)
             rm_targets = _parse_rm_targets(p.command)
             if rm_targets:
@@ -364,7 +364,7 @@ class BashTool(Tool):
         # ── pre-execution: record explicit rm targets ─────────
         _session = get_current_session()
         _history_path: Optional[str] = None
-        if _session is not None:
+        if _session is not None and self._operation.mode == OperationMode.LOCAL:
             _history_path = self._build_history_path(_session)
             rm_targets = _parse_rm_targets(p.command)
             if rm_targets:

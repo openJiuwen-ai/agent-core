@@ -10,10 +10,15 @@ import json
 import os
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.session import with_session
+from openjiuwen.core.sys_operation import LocalWorkConfig, OperationMode, SysOperation, SysOperationCard
+from openjiuwen.harness.tools import BashTool, EditFileTool, PowerShellTool, ReadFileTool, WriteFileTool
 from openjiuwen.harness.tools.filesystem import (
     MAX_HISTORY_PER_FILE,
     _append_op_history,
@@ -31,6 +36,72 @@ from openjiuwen.harness.tools.filesystem import (
 def _load(path: str) -> dict:
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+@pytest.fixture
+def history_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWENSWARM_DATA_DIR", str(tmp_path))
+    return tmp_path / ".agent_history" / "file_ops_default_history-test.json"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [OperationMode.LOCAL, OperationMode.SANDBOX])
+@with_session(SimpleNamespace(agent_id=lambda: None, get_session_id=lambda: "history-test"))
+async def test_file_tools_only_track_local_history(mode, tmp_path, history_file):
+    local_fs = SysOperation(
+        SysOperationCard(id="history_test", work_config=LocalWorkConfig())
+    ).fs()
+    operation = SimpleNamespace(mode=mode, fs=lambda: local_fs)
+    file = tmp_path / "draft.txt"
+    path = str(file)
+
+    assert (await WriteFileTool(operation).invoke({"file_path": path, "content": "Draft"})).success
+    assert (await ReadFileTool(operation).invoke({"file_path": path})).success
+    assert (await EditFileTool(operation).invoke({
+        "file_path": path, "old_string": "Draft", "new_string": "Final",
+    })).success
+    assert file.read_text() == "Final"
+
+    if mode is OperationMode.LOCAL:
+        entries = _load(str(history_file))[path]
+        assert [entry["action"] for entry in entries] == ["write", "edit"]
+        assert [entry["new_content"] for entry in entries] == ["Draft", "Final"]
+    else:
+        assert not history_file.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [OperationMode.LOCAL, OperationMode.SANDBOX])
+@pytest.mark.parametrize("tool_type", [BashTool, PowerShellTool])
+@pytest.mark.parametrize("entry_point", ["invoke", "stream"])
+@with_session(SimpleNamespace(agent_id=lambda: None, get_session_id=lambda: "history-test"))
+async def test_shell_tools_only_scan_local_history(mode, tool_type, entry_point, tmp_path, history_file):
+    path = str(tmp_path / "old-draft.txt")
+    await _append_op_history(str(history_file), path, "write", None, "Draft")
+
+    async def execute_cmd(*args, **kwargs):
+        return SimpleNamespace(
+            code=StatusCode.SUCCESS.code, data=SimpleNamespace(stdout="ok", stderr="", exit_code=0),
+        )
+
+    async def execute_cmd_stream(*args, **kwargs):
+        yield SimpleNamespace(
+            code=StatusCode.SUCCESS.code,
+            data=SimpleNamespace(text="ok", type="stdout", exit_code=0, chunk_index=0),
+        )
+
+    shell = SimpleNamespace(execute_cmd=execute_cmd, execute_cmd_stream=execute_cmd_stream)
+    tool = tool_type(SimpleNamespace(mode=mode, shell=lambda: shell))
+    inputs = {"command": "echo ok"}
+    if entry_point == "invoke":
+        assert (await tool.invoke(inputs)).success
+    else:
+        outputs = [output async for output in tool.stream(inputs)]
+        assert outputs
+        assert all(output.success for output in outputs)
+
+    expected_actions = ["write", "delete"] if mode is OperationMode.LOCAL else ["write"]
+    assert [entry["action"] for entry in _load(str(history_file))[path]] == expected_actions
 
 
 # ---------------------------------------------------------------------------
