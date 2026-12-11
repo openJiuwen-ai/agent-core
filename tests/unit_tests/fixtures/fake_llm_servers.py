@@ -191,6 +191,7 @@ async def faulty_stream(events: list[bytes], fault: Optional[StreamFault]) -> As
 class _Reply:
     status: int = 200
     error_message: str = ""
+    error_fields: tuple[tuple[str, str], ...] = ()
     text: str = ""
     reasoning: str = ""
     sealed_reasoning: str = ""
@@ -235,9 +236,12 @@ class FakeModelServer:
             )
         )
 
-    def add_error(self, status: int, message: str = "fake provider error") -> None:
-        """Queue an HTTP error answer."""
-        self._replies.append(_Reply(status=status, error_message=message))
+    def add_error(
+        self, status: int, message: str = "fake provider error", *, param: str = "", code: str = ""
+    ) -> None:
+        """Queue an HTTP error answer; ``param`` and ``code`` go in the error object when given."""
+        fields = tuple((name, value) for name, value in (("param", param), ("code", code)) if value)
+        self._replies.append(_Reply(status=status, error_message=message, error_fields=fields))
 
     def transport(self) -> httpx.MockTransport:
         """An httpx transport that sends requests to this server, for explicit transport hooks."""
@@ -265,7 +269,7 @@ class FakeModelServer:
 
         reply = self._replies.pop(0) if self._replies else _Reply(text="ok")
         if reply.status != 200:
-            error = {"message": reply.error_message, "type": "invalid_request_error"}
+            error = {"message": reply.error_message, "type": "invalid_request_error", **dict(reply.error_fields)}
             return httpx.Response(reply.status, json={"error": error})
 
         body = body if isinstance(body, dict) else {}
