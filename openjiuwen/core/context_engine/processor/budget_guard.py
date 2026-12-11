@@ -76,6 +76,25 @@ def effective_context_budget(
     if model_budget is not None:
         candidates.append(model_budget)
 
+    # The compressor may run on a different (usually smaller) model than the
+    # request being compressed. Its own window is a hard cap for that call, so
+    # it must not be dropped just because the request model is known.
+    compressor_model = _model_name(model_config)
+    if compressor_model and compressor_model != call_model:
+        compressor_budget = _positive_int(
+            ContextUtils.resolve_context_max(
+                model_name=compressor_model,
+                fallback_context_window_tokens=None,
+                model_context_window_tokens=(
+                    model_context_window_tokens
+                    if isinstance(model_context_window_tokens, dict)
+                    else None
+                ),
+            )
+        )
+        if compressor_budget is not None:
+            candidates.append(compressor_budget)
+
     return min(candidates) if candidates else resolved_model_budget
 
 

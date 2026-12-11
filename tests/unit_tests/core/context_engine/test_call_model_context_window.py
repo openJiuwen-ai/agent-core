@@ -91,3 +91,34 @@ def test_react_agent_omits_model_name_when_unknown():
     agent = ReActAgent.__new__(ReActAgent)
 
     assert agent._context_call_model_kwargs() == {}
+
+
+def test_context_window_tokens_follows_last_call_model():
+    """The public accessor must report the window of the call being served."""
+    context = _context()
+    assert context.context_window_tokens() == BOUND_WINDOW
+
+    context._remember_call_model({"model_name": SMALLER_MODEL})
+
+    assert context.context_window_tokens() == DEFAULT_WINDOW
+
+
+def test_rebound_engine_ignores_stale_call_model():
+    """A call model recorded under another binding must not outrank the binding."""
+    context = _context()
+    context._remember_call_model({"model_name": SMALLER_MODEL})
+    assert context._resolve_context_model_name({}) == SMALLER_MODEL
+
+    # Engine rebound to a different model: the recorded call model is stale.
+    context._model_name = "other-model"
+
+    assert context._resolve_context_model_name({}) == "other-model"
+
+
+def test_budget_guard_keeps_compressor_model_window():
+    """The compressor's own (smaller) window must stay a candidate."""
+    context = _context(model_context_window_tokens={SMALLER_MODEL: 64000})
+    context._remember_call_model({"model_name": "another-model"})
+    model_config = SimpleNamespace(model_name=SMALLER_MODEL)
+
+    assert effective_context_budget(context, model_config=model_config) == 64000

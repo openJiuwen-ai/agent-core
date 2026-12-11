@@ -86,6 +86,9 @@ class SessionModelContext(ModelContext):
         # Model that will serve the request being prepared, when the caller
         # knows it (it may differ from the engine-bound ``_model_name``).
         self._active_call_model_name: Optional[str] = None
+        # Engine-bound model name at the time the active call model was recorded.
+        # A later rebind makes the recorded value stale and it must not win.
+        self._active_call_model_bound_model: Optional[str] = None
         self._model_context_window_tokens = ContextUtils.build_model_context_window_tokens(
             config.model_context_window_tokens,
             enable_openrouter_model_context_window_tokens=config.enable_openrouter_model_context_window_tokens,
@@ -179,11 +182,8 @@ class SessionModelContext(ModelContext):
         )
 
     def context_window_tokens(self) -> int:
-        return ContextUtils.resolve_context_max(
-            model_name=self._model_name,
-            fallback_context_window_tokens=self._context_window_tokens,
-            model_context_window_tokens=self._model_context_window_tokens,
-        )
+        """Window of the request being served, honouring the last call model."""
+        return self._context_max_for_call({})
 
     def has_processors(self) -> bool:
         """Whether this context has any processors."""
@@ -281,7 +281,14 @@ class SessionModelContext(ModelContext):
             return False
 
         self._default_window_size = config.default_window_message_num
+        # The explicit global window is part of the binding too; leaving the old
+        # value behind would size the rebound context with the previous model's
+        # setting.
+        self._global_context_window_tokens = config.context_window_tokens
         self._context_window_tokens = next_context_window_tokens
+        # A call model recorded under the previous binding is stale now.
+        self._active_call_model_name = None
+        self._active_call_model_bound_model = None
         self._model_context_window_tokens_override = next_model_context_window_tokens_override
         self._model_name = config.model_name
         self._model_context_window_tokens = next_model_context_window_tokens
@@ -467,9 +474,20 @@ class SessionModelContext(ModelContext):
         model_name = kwargs.get("model_name")
         if isinstance(model_name, str) and model_name.strip():
             self._active_call_model_name = model_name.strip()
+            self._active_call_model_bound_model = self._model_name
 
     def _resolve_context_model_name(self, kwargs: dict) -> Optional[str]:
-        return kwargs.get("model_name") or self._active_call_model_name or self._model_name
+        explicit = kwargs.get("model_name")
+        if explicit:
+            return explicit
+        # A recorded call model only describes the current engine binding; after
+        # the engine is rebound to another model it is stale and must not win.
+        if (
+            self._active_call_model_name
+            and self._active_call_model_bound_model == self._model_name
+        ):
+            return self._active_call_model_name
+        return self._model_name
 
     def _fallback_window_for_call(self, model_name: Optional[str]) -> Optional[int]:
         """Return the window override that legitimately applies to this call.
