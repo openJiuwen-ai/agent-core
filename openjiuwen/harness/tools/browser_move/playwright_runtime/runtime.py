@@ -13,7 +13,10 @@ import json
 import re
 import time
 from collections import deque
-from typing import Any, Dict, Iterable, Optional
+from collections.abc import Collection
+from contextlib import AbstractContextManager, AsyncExitStack
+from contextvars import ContextVar
+from typing import Any, Callable, Dict, Iterable, Optional
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urljoin, urlsplit
 from weakref import WeakSet
 
@@ -34,6 +37,7 @@ from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     AgentRail,
 )
+from openjiuwen.harness.browser_task_deadline import browser_task_budget_s, browser_task_type
 from openjiuwen.harness.rails._multimodal import (
     should_enable_read_image_multimodal,
 )
@@ -102,8 +106,6 @@ _BROWSER_ACTION_GROUP_RESULTS_KEY = "__browser_action_group_results__"
 _BROWSER_SKIP_TOOL_CALLS_KEY = "_skip_tool_calls"
 _BROWSER_TASK_DEADLINE_KEY = "__browser_task_deadline__"
 _BROWSER_INVOCATION_DEADLINE_KEY = "__browser_invocation_deadline__"
-_BROWSER_SIMPLE_TASK_DEADLINE_S = 240.0
-_BROWSER_COMPLEX_TASK_DEADLINE_S = 600.0
 _BROWSER_MODEL_RETRY_LIMIT = 1
 _BROWSER_MODEL_PROTOCOL_RETRY_LIMIT = 1
 _BROWSER_TASK_RESUME_LIMIT = 1
@@ -131,6 +133,8 @@ _BROWSER_RUNTIME_TOOL_NAMES = frozenset(
     }
 )
 _ACTIVE_BROWSER_RUNTIMES: WeakSet[Any] = WeakSet()
+# Child stream/finalizer tasks inherit their owner's turn without retaining finished runtimes.
+_BROWSER_TASK_TURNS: ContextVar[Collection[AsyncExitStack]] = ContextVar("browser_task_turns", default=())
 _BROWSER_PROGRESS_TAG_RE = re.compile(
     r"<browser_progress>\s*(\{.*?\})\s*</browser_progress>",
     re.DOTALL | re.IGNORECASE,
@@ -429,6 +433,8 @@ def _copy_non_none_values(
 
 class BrowserAgentRuntime:
     """Runtime kernel for browser lifecycle and deterministic helper actions."""
+
+    task_tool_scope: Callable[[], AbstractContextManager[None]] | None = None
 
     def __init__(
         self,
@@ -1576,27 +1582,43 @@ class BrowserAgentRuntime:
             # stays conservative; cancellation still propagates.
             logger.debug("Browser capability enrichment unavailable: %s", type(exc).__name__)
 
-    async def acquire_task_resources(self) -> None:
-        """Acquire one task reference before invoking a reusable subagent."""
-        if getattr(self, "_task_turn", None) is not None:
-            return
+    async def prepare_task_resources(self) -> None:
+        """Claim a fresh browser turn for one outer task, including when the agent is reused."""
         from .service_registry import BROWSER_SERVICE_REGISTRY
 
-        turn = BROWSER_SERVICE_REGISTRY.task_turn(self._service.lifecycle_identity)
-        await turn.__aenter__()
-        self._task_turn = turn
-        _ACTIVE_BROWSER_RUNTIMES.add(self)
-        try:
+        # A new task may inherit its parent's context. Its finally must not release
+        # that parent's turn if it is cancelled while waiting for the same browser.
+        previous = getattr(self, "_task_turn", None)
+        owned = WeakSet(turn for turn in _BROWSER_TASK_TURNS.get() if turn is not previous)
+        _BROWSER_TASK_TURNS.set(owned)
+        async with AsyncExitStack() as resources:
+            if self.task_tool_scope is not None:
+                resources.enter_context(self.task_tool_scope())
+            await resources.enter_async_context(BROWSER_SERVICE_REGISTRY.task_turn(self._service.lifecycle_identity))
             self._service.acquire_task_binding()
-        except BaseException:
-            self._task_turn = None
-            await turn.__aexit__(None, None, None)
-            raise
+            resources.push_async_callback(self._release_task_binding)
+            policy = getattr(self, "decision_policy", None)
+            if policy is not None:
+                resources.push_async_callback(policy.release_task_resources)
+            _ACTIVE_BROWSER_RUNTIMES.add(self)
+            self._task_turn = resources.pop_all()
+            owned.add(self._task_turn)
+
+    async def acquire_task_resources(self) -> None:
+        """Reuse an enclosing preparation when the invoke rail runs in its context."""
+        if not self.task_resources_acquired:
+            await self.prepare_task_resources()
 
     @property
     def task_resources_acquired(self) -> bool:
-        """Whether this task owns the shared browser's execution turn."""
-        return getattr(self, "_task_turn", None) is not None
+        """Whether the current invocation owns this runtime's active browser turn."""
+        turn = getattr(self, "_task_turn", None)
+        return turn is not None and turn in _BROWSER_TASK_TURNS.get()
+
+    async def cleanup_task_resources(self) -> None:
+        """Release only a turn that this task successfully prepared."""
+        if self.task_resources_acquired:
+            await self.release_task_resources()
 
     async def ensure_started(self) -> None:
         await self.ensure_runtime_ready()
@@ -2661,18 +2683,19 @@ class BrowserAgentRuntime:
             _ACTIVE_BROWSER_RUNTIMES.discard(self)
 
     async def release_task_resources(self) -> None:
-        """Release task bindings while preserving Chrome and its profile."""
-        try:
-            fully_released = await self._service.release_task_binding()
-            if fully_released:
-                self._advance_page_generation()
-                self._last_observed_url = ""
-                self._ensure_semantic_state_tracker().reset()
-        finally:
-            turn = getattr(self, "_task_turn", None)
-            self._task_turn = None
-            if turn is not None:
-                await turn.__aexit__(None, None, None)
+        """Release an acquired turn or a standalone runtime's implicit service binding."""
+        turn = getattr(self, "_task_turn", None)
+        if turn is None:
+            await self._release_task_binding()
+            return
+        self._task_turn = None
+        await turn.aclose()
+
+    async def _release_task_binding(self) -> None:
+        if await self._service.release_task_binding():
+            self._advance_page_generation()
+            self._last_observed_url = ""
+            self._ensure_semantic_state_tracker().reset()
 
     async def reset(self) -> None:
         """Release the current browser and restart lazily on the next task."""
@@ -2818,14 +2841,17 @@ class BrowserRuntimeRail(AgentRail):
             raise
 
     async def _start_browser_invoke(self, ctx: AgentCallbackContext) -> None:
+        started_at = time.time()
         if isinstance(getattr(ctx, "extra", None), dict):
             ctx.extra[_BROWSER_LOG_CONTEXT_TOKEN_KEY] = set_browser_agent_log_context(True)
-            try:
-                timeout_s = max(1, int(self._runtime.service.guardrails.timeout_s))
-            except (TypeError, ValueError, AttributeError):
-                timeout_s = 600
-            ctx.extra.setdefault(_BROWSER_TASK_DEADLINE_KEY, time.monotonic() + timeout_s)
             run_context = self._browser_run_context(ctx)
+            shared_deadline = run_context.get("browser_query_deadline_at")
+            if shared_deadline:
+                remaining = max(0.0, float(shared_deadline) - time.time())
+            else:
+                query = getattr(getattr(ctx, "inputs", None), "query", "")
+                remaining = browser_task_budget_s(ctx.agent, browser_task_type(query))
+            ctx.extra.setdefault(_BROWSER_TASK_DEADLINE_KEY, time.monotonic() + remaining)
             if run_context.get("browser_resume") is True:
                 ctx.extra["_browser_resume_requested"] = True
         if ctx.steering_queue is None:
@@ -2847,7 +2873,7 @@ class BrowserRuntimeRail(AgentRail):
                 resume=bool(ctx.extra.get("_browser_resume_requested")),
                 original_goal=self._browser_run_context(ctx).get("browser_original_user_goal"),
             )
-            self._bind_shared_task_deadline(ctx, session, state)
+            self._bind_shared_task_deadline(ctx, session, state, started_at=started_at)
 
     def _bind_observation_recall(self, session: Any) -> None:
         if self._recall_tool is None:
@@ -4923,6 +4949,8 @@ class BrowserRuntimeRail(AgentRail):
         ctx: AgentCallbackContext,
         session: Any,
         state: Dict[str, Any],
+        *,
+        started_at: float | None = None,
     ) -> float:
         if session is None or not isinstance(state, dict) or not state:
             return 0.0
@@ -4932,16 +4960,12 @@ class BrowserRuntimeRail(AgentRail):
         budget_s = float(
             state.get("deadline_budget_s")
             or context_budget_s
-            or (
-                _BROWSER_COMPLEX_TASK_DEADLINE_S
-                if str(state.get("task_type") or "") == "complex"
-                else _BROWSER_SIMPLE_TASK_DEADLINE_S
-            )
+            or browser_task_budget_s(ctx.agent, state.get("task_type", "simple"))
         )
         now = time.time()
         context_started_at = float(shared_context.get("browser_query_started_at") or 0.0)
         context_deadline_at = float(shared_context.get("browser_query_deadline_at") or 0.0)
-        started_at = float(state.get("deadline_started_at") or context_started_at or now)
+        started_at = float(state.get("deadline_started_at") or context_started_at or started_at or now)
         deadline_at = float(state.get("deadline_at") or context_deadline_at or started_at + budget_s)
         if context_deadline_at:
             deadline_at = min(deadline_at, context_deadline_at)
@@ -5088,56 +5112,7 @@ class BrowserRuntimeRail(AgentRail):
 
     @staticmethod
     def _build_phase_state(task: str) -> Dict[str, Any]:
-        normalized = str(task or "").lower()
-        complex_tokens = (
-            "form",
-            "filter",
-            "sort",
-            "compare",
-            "book",
-            "checkout",
-            "register",
-            "login",
-            "purchase",
-            "choose",
-            "select",
-            "fill",
-            "submit",
-            "switch",
-            "cart",
-            "basket",
-            "add to cart",
-            # Buying/booking wording, so purchase flows get form and filtering budgets.
-            "buy",
-            "order",
-            "reserve",
-            "pay",
-            "\u8ba2",  # \u8ba2 (\u9884\u8ba2/\u8ba2\u9152\u5e97)
-            "\u4ed8\u6b3e",  # \u4ed8\u6b3e
-            "\u652f\u4ed8",  # \u652f\u4ed8
-            "\u4e70",  # \u4e70 (\u8d2d\u4e70 alone missed \u5e2e\u6211\u4e70)
-            "\u4e0b\u5355",  # \u4e0b\u5355
-            "\u8868\u5355",
-            "\u7b5b\u9009",
-            "\u6392\u5e8f",
-            "\u6bd4\u8f83",
-            "\u5bf9\u6bd4",
-            "\u9009\u62e9",
-            "\u586b\u5199",
-            "\u63d0\u4ea4",
-            "\u5207\u6362",
-            "\u8bbe\u7f6e",
-            "\u65e5\u671f",
-            "\u9884\u8ba2",
-            "\u767b\u5f55",
-            "\u6ce8\u518c",
-            "\u7ed3\u8d26",
-            "\u8d2d\u4e70",
-            "\u8d2d\u7269\u8f66",
-            "\u52a0\u8d2d",
-            "\u52a0\u5165\u8d2d\u7269\u8f66",
-        )
-        task_type = "complex" if any(token in normalized for token in complex_tokens) else "simple"
+        task_type = browser_task_type(task)
         phase_names = tuple(_BROWSER_PHASE_DEFINITIONS) if task_type == "complex" else ("navigation", "extraction")
         phases = {
             name: {

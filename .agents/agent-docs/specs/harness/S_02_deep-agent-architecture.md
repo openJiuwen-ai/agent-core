@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/deep_agent.py`、`openjiuwen/harness/schema/interaction.py`、`openjiuwen/harness/schema/state.py`、`openjiuwen/harness/schema/agent_mode.py` |
-| 最近一次修订日期 | 2026-09-28 |
+| 最近一次修订日期 | 2026-12-10 |
 | 关联 feature | `F_04_authoritative-terminal-stream.md`、`F_06_opt-in-stream-task-lifecycle.md` |
 
 ## 范围 / 边界
@@ -95,6 +95,8 @@ author_email: yangzequ1@huawei.com
     partial/blocked 不是传输异常，TaskTool 保留其 evidence、retryable 和恢复字段；没有结构化
     结果的执行错误仍走框架异常路径。
 16. `DeepAgentConfig.stream_task_lifecycle` 是可选运行时句柄，默认 None，默认构造不启用新分支。Persistent 构造在配置应用前注入独立管理器；单轮 stream 将 scope 传给 ReAct，取消 / 提前关闭必须等待登记的后台生产者及其 Session 收尾退出，abort 也只收敛此管理器的任务。仅启用的流在回调 / Session 包装器内显式传递 aclose，普通流保留旧路径。此接缝不替代外部工具进程收敛或宿主业务取消确认。
+17. 单轮和任务循环的公开 `stream_modes` 按框架 writer 的 envelope 类型选择输出。
+    `None` 保留全部帧，空列表不交付帧。选择影响调用方收到的帧，回合内仍须处理完整输出、交互和最终结果。
 
 ## 接口契约
 

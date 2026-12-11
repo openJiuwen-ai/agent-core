@@ -55,7 +55,7 @@ async def test_task_loop_stream_aclose_releases_subagent_controls() -> None:
     session = _HangSession()
     ctx = MagicMock()
 
-    agen = agent._run_task_loop_stream(ctx, session, None)
+    agen = agent._run_task_loop_stream(ctx, session)
     assert await agen.__anext__() == "chunk"
     # Background _stream_process is still running; aclose must release controls.
     await agen.aclose()

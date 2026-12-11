@@ -23,6 +23,7 @@ from openjiuwen.core.sys_operation import SysOperation
 from openjiuwen.core.sys_operation.managed_shell import managed_shell_scope, supports_managed_shell
 from openjiuwen.harness.prompts.tools import build_tool_card
 from openjiuwen.harness.tools.base_tool import ToolOutput
+from openjiuwen.harness.tools.shell.background import BackgroundShellOutput
 from openjiuwen.harness.tools.shell.powershell._output import (
     CommandOutput,
     render_partial_on_failure,
@@ -189,7 +190,8 @@ class PowerShellTool(Tool):
             )
             if res.code != StatusCode.SUCCESS.code:
                 return ToolOutput(success=False, error=res.message)
-            return ToolOutput(success=True, data={"pid": res.data.pid, "status": "started"})
+            return BackgroundShellOutput(success=True, data={"pid": res.data.pid, "status": "started"},
+                                         ownership_receipt=getattr(res.data, "ownership_receipt", None))
 
         # ── pre-execution: record explicit Remove-Item targets ────
         _session = get_current_session()

@@ -272,8 +272,9 @@ class ResponsesStreamParser:
 
     def __init__(self, *, model_name: str = "") -> None:
         self._model_name = model_name
-        # Response item id -> (tool call id, arguments emitted so far).
-        self._streamed_calls: dict[str, tuple[str, str]] = {}
+        # Response item id -> (tool call id, arguments emitted so far, call index).
+        self._streamed_calls: dict[str, tuple[str, str, int]] = {}
+        self._next_tool_call_index = 0
         # Whether a function call was emitted, so the terminal event can report
         # ``tool_calls`` as Chat Completions does.
         self._has_function_call = False
@@ -324,10 +325,12 @@ class ResponsesStreamParser:
             # Without an item id the deltas cannot be attributed; the done
             # event will deliver the whole call instead.
             return None
-        tool_call = _tool_call_from_response_item(item, index=0)
+        call_index = self._next_tool_call_index
+        self._next_tool_call_index += 1
+        tool_call = _tool_call_from_response_item(item, index=call_index)
         initial_arguments = _json_argument_string(item.get("arguments") or "")
         tool_call.arguments = initial_arguments
-        self._streamed_calls[item_id] = (tool_call.id or "", initial_arguments)
+        self._streamed_calls[item_id] = (tool_call.id or "", initial_arguments, call_index)
         self._has_function_call = True
         return AssistantMessageChunk(content="", tool_calls=[tool_call], finish_reason="null")
 
@@ -337,8 +340,8 @@ class ResponsesStreamParser:
         streamed = self._streamed_calls.get(item_id)
         if streamed is None or not delta:
             return None
-        call_id, emitted_arguments = streamed
-        self._streamed_calls[item_id] = (call_id, emitted_arguments + delta)
+        call_id, emitted_arguments, call_index = streamed
+        self._streamed_calls[item_id] = (call_id, emitted_arguments + delta, call_index)
         return AssistantMessageChunk(
             content="",
             tool_calls=[
@@ -347,7 +350,7 @@ class ResponsesStreamParser:
                     type="function",
                     name="",
                     arguments=delta,
-                    index=0,
+                    index=call_index,
                     response_item_id=item_id,
                 ),
             ],
@@ -359,11 +362,11 @@ class ResponsesStreamParser:
         if not isinstance(item, dict) or item.get("type") != "function_call":
             return None
 
-        tool_call = _tool_call_from_response_item(item, index=0)
         item_id = str(item.get("id") or "").strip()
         streamed = self._streamed_calls.pop(item_id, None)
         if streamed is not None:
-            _, emitted_arguments = streamed
+            _, emitted_arguments, call_index = streamed
+            tool_call = _tool_call_from_response_item(item, index=call_index)
             if not tool_call.arguments.startswith(emitted_arguments):
                 # The streamed fragments are already concatenated downstream
                 # and cannot be retracted; keep them rather than duplicate.
@@ -375,12 +378,22 @@ class ResponsesStreamParser:
                 remainder = ""
             else:
                 remainder = tool_call.arguments[len(emitted_arguments):]
-            tool_call.name = ""
-            tool_call.arguments = remainder
+            if remainder:
+                tool_call.name = ""
+                tool_call.arguments = remainder
+                tool_calls: Optional[list[ToolCall]] = [tool_call]
+            else:
+                # Omit empty tool_calls so deferred done events do not append ghost calls in __add__.
+                tool_calls = None
+        else:
+            call_index = self._next_tool_call_index
+            self._next_tool_call_index += 1
+            tool_calls = [_tool_call_from_response_item(item, index=call_index)]
+
         self._has_function_call = True
         return AssistantMessageChunk(
             content="",
-            tool_calls=[tool_call],
+            tool_calls=tool_calls,
             finish_reason="tool_calls",
         )
 

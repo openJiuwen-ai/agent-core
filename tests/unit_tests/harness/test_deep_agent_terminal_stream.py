@@ -19,7 +19,7 @@ from openjiuwen.core.foundation.llm import AssistantMessage
 from openjiuwen.core.foundation.tool import ToolCard
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.session.agent import Session
-from openjiuwen.core.session.stream.base import OutputSchema
+from openjiuwen.core.session.stream.base import BaseStreamMode, OutputSchema
 from openjiuwen.core.single_agent.rail.base import AgentRail, reset_termination_reason
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.harness.deep_agent import DeepAgent
@@ -94,7 +94,8 @@ def make_agent(inner):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("envelope", ["dict", "schema"])
 @pytest.mark.parametrize("explicit_session", [False, True])
-async def test_terminal_is_finalized_once_before_delivery(monkeypatch, envelope, explicit_session):
+@pytest.mark.parametrize("stream_modes", [None, [BaseStreamMode.OUTPUT]], ids=["default", "output"])
+async def test_terminal_is_finalized_once_before_delivery(monkeypatch, envelope, explicit_session, stream_modes):
     inner = AnswerInner(envelope)
     agent = make_agent(inner)
     rail = FinalizingRail()
@@ -110,7 +111,7 @@ async def test_terminal_is_finalized_once_before_delivery(monkeypatch, envelope,
     monkeypatch.setattr(agent, "save_state", save)
     session = Session(session_id="explicit") if explicit_session else None
     chunks = []
-    async for chunk in agent.stream({"query": "read", "conversation_id": "implicit"}, session):
+    async for chunk in agent.stream({"query": "read", "conversation_id": "implicit"}, session, stream_modes):
         chunk_type = chunk.get("type") if isinstance(chunk, dict) else chunk.type
         if chunk_type == "llm_output":
             assert not rail.finished

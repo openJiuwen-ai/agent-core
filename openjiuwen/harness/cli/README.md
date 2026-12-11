@@ -109,10 +109,15 @@ python -m openjiuwen.harness.cli run "What is 2+2?"
 | `model` | `OPENJIUWEN_MODEL` | 模型名称 | `gpt-4o` |
 | `provider` | `OPENJIUWEN_PROVIDER` | LLM 提供商 | `OpenAI` |
 | `apiBase` | `OPENJIUWEN_API_BASE` | API 基础地址 | `https://api.openai.com/v1` |
+| `sslCert` | `OPENJIUWEN_SSL_CERT` | 模型 HTTPS 连接使用的额外 PEM CA 证书束 | 系统信任库 |
 | `maxTokens` | `OPENJIUWEN_MAX_TOKENS` | 最大 token 数 | `8192` |
 | `maxIterations` | `OPENJIUWEN_MAX_ITERATIONS` | 最大迭代次数 | `30` |
 | `serverUrl` | `OPENJIUWEN_SERVER_URL` | 远程 Agent Server 地址 | — |
 | `workspace` | `OPENJIUWEN_WORKSPACE` | 工作空间目录 | `~/.openjiuwen/workspace` |
+
+### 私有 CA
+
+本地 CLI 和通过 CLI 创建模型的 auto-harness 默认校验证书和主机名。内部模型端点使用私有 CA 时，将签发端点证书的 CA 证书束放到受控目录，并在启动前设置 `SAFE_CERT_DIR`（目录）以及 `OPENJIUWEN_SSL_CERT`（该目录内的 PEM 文件）。也可在 `settings.json` 中写入 `sslCert`，环境变量优先。公开 CA 仍使用系统信任库。连接远程 Agent Server 时，模型连接的证书由服务端配置。SDK 的 `init_model` 和新版 `ReActAgentConfig.configure_model_client` 可用 `ssl_cert` 配置同一信任路径。旧版 ReAct Agent 使用独立客户端配置，仍沿用既有校验行为。
 
 ### 配置优先级
 

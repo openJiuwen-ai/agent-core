@@ -1232,3 +1232,67 @@ class TestOpenAIResponsesApiKeyMode:
         ):
             with pytest.raises(BaseError):
                 await client.invoke("hello")
+
+
+@pytest.mark.asyncio
+async def test_stream_error_after_output_logs_original_traceback_context() -> None:
+    client = _make_client()
+    sdk_client = MagicMock()
+    output = AssistantMessageChunk(content="4")
+
+    async def failing_stream():
+        yield object()
+        raise RuntimeError("Event loop is closed")
+
+    chunks = []
+    with (
+        patch.object(client, "_create_async_openai_client", return_value=sdk_client),
+        patch.object(client._chat_request_fallback, "call", new_callable=AsyncMock) as call,
+        patch.object(client, "_parse_stream_chunk", return_value=output),
+        patch("openjiuwen.core.foundation.llm.model_clients.openai_model_client.trigger", new_callable=AsyncMock),
+        patch("openjiuwen.core.foundation.llm.model_clients.openai_model_client.llm_logger") as log,
+    ):
+        call.return_value = failing_stream()
+        with pytest.raises(BaseError) as raised:
+            async for chunk in client.stream(messages=[UserMessage(content="1 + 3")]):
+                chunks.append(chunk)
+
+    assert chunks == [output]
+    assert isinstance(raised.value.__cause__, RuntimeError)
+    log.exception.assert_called_once()
+    context = log.exception.call_args.kwargs["metadata"]
+    assert context["stage"] == "stream_read"
+    assert context["output_emitted"] is True
+    assert context["shared_client"] is True
+    assert context["client_id"] == id(sdk_client)
+    assert context["event_loop_id"] is not None
+
+
+@pytest.mark.asyncio
+async def test_affinity_stream_error_does_not_report_unused_sdk_client() -> None:
+    client = _make_client()
+    sdk_client = MagicMock()
+    output = AssistantMessageChunk(content="4")
+
+    async def failing_affinity_stream():
+        yield output
+        raise RuntimeError("Event loop is closed")
+
+    chunks = []
+    with (
+        patch.object(client, "_uses_affinity_gateway", return_value=True),
+        patch.object(client, "_create_async_openai_client", return_value=sdk_client),
+        patch.object(client, "_iter_affinity_gateway_stream", return_value=failing_affinity_stream()),
+        patch("openjiuwen.core.foundation.llm.model_clients.openai_model_client.trigger", new_callable=AsyncMock),
+        patch("openjiuwen.core.foundation.llm.model_clients.openai_model_client.llm_logger") as log,
+    ):
+        with pytest.raises(BaseError):
+            async for chunk in client.stream(messages=[UserMessage(content="1 + 3")]):
+                chunks.append(chunk)
+
+    assert chunks == [output]
+    context = log.exception.call_args.kwargs["metadata"]
+    assert context["stage"] == "affinity_stream"
+    assert context["output_emitted"] is True
+    assert context["shared_client"] is False
+    assert context["client_id"] is None
