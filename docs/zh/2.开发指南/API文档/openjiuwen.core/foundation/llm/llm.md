@@ -285,6 +285,8 @@ class openjiuwen.core.foundation.llm.model_clients.responses_model_client.Respon
 
 每次回复都会在 `metadata["responses_items"]` 中保存模型返回的输出项（`invoke` 返回的消息上，以及 `stream` 的结束块上）。Chat Completions 请求与模型日志不包含该值。
 
+之后的请求会把每条较早回复的推理发回，放在它所引出的工具调用或文本之前。密封副本（`encrypted_content`）只发给生成它的模型；其他情况下以端点接受的形式发送可读文本，未知是否接收推理的服务端不会收到任何内容。发往 OpenAI、ChatGPT 登录或 OpenRouter 的推理请求还会请求可读摘要与密封副本，调用方自行设置的 `reasoning.summary` 保持不变。provider 拒绝客户端添加的摘要，或拒绝某个密封副本（例如在另一个账号下保存的副本）时，请求会去掉它（密封副本改为可读文本）再发送一次，此后客户端对该模型记住这一点。token 计数会计入发回的推理。设置 `extensions.responses.reasoning_replay: "off"` 会停止发回推理及上述请求。
+
 为 Chat Completions 编写的设置会被转换：
 
 * **思考开关**（`thinking`、`enable_thinking`、`reasoning_effort` 等）转换为 `reasoning`。调用优先于模型配置；在两者内部，`reasoning` 字典优先于开关，开关优先于 `ReasoningConfig`。
