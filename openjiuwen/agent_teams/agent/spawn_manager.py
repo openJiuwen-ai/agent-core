@@ -697,14 +697,18 @@ class SpawnManager:
             team_logger.error("Failed to publish restart event for {}: {}", member_name, e)
 
     async def shutdown_all_handles(self) -> None:
-        # Route through cleanup_teammate so chunk forwarders are
-        # detached the same way as the single-member teardown path —
-        # otherwise inprocess observers would leak across team shutdowns.
-        for member_name in list(self.spawned_handles.keys()):
-            try:
-                await self.cleanup_teammate(member_name)
-            except Exception as e:
-                team_logger.error("Error shutting down teammate {}: {}", member_name, e)
+        # Route through cleanup_teammate concurrently so chunk forwarders are
+        # detached the same way as the single-member teardown path without
+        # serializing one teammate's teardown behind another.
+        member_names = list(self.spawned_handles.keys())
+        if member_names:
+            results = await asyncio.gather(
+                *(self.cleanup_teammate(name) for name in member_names),
+                return_exceptions=True,
+            )
+            for member_name, result in zip(member_names, results):
+                if isinstance(result, Exception):
+                    team_logger.error("Error shutting down teammate {}: {}", member_name, result)
         self.spawned_handles.clear()
 
     async def cancel_recovery_tasks(self) -> None:

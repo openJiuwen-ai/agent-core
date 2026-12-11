@@ -58,6 +58,8 @@ class MemberHandler(BaseCoordinationHandler):
         TeamEvent.MEMBER_EXECUTION_CHANGED: "on_member_event",
         TeamEvent.MEMBER_SHUTDOWN: "on_member_event",
         TeamEvent.MEMBER_CANCELED: "on_member_event",
+        TeamEvent.MEMBER_PAUSED: "on_member_event",
+        TeamEvent.MEMBER_RESUMED: "on_member_event",
     }
     TEAM_CONTEXT_EVENTS: ClassVar[frozenset[str]] = frozenset(
         {
@@ -116,6 +118,24 @@ class MemberHandler(BaseCoordinationHandler):
             return
         if event.event_type == TeamEvent.MEMBER_CANCELED:
             await self._round.cancel_agent()
+            return
+        if event.event_type == TeamEvent.MEMBER_PAUSED:
+            await self._poll.pause_polls()
+            pause_fn = getattr(self._round, "pause_agent", None)
+            if callable(pause_fn):
+                await pause_fn()
+            return
+        if event.event_type == TeamEvent.MEMBER_RESUMED:
+            await self._poll.resume_polls()
+            harness = getattr(self._round, "harness", None)
+            resume_fn = getattr(self._round, "resume_agent", None)
+            query = getattr(payload, "query", None)
+            if query:
+                # NativeHarness._on_send performs warm-resume + steer when PAUSED,
+                # and cold-starts a round when IDLE.
+                await self._round.deliver_input(query)
+            elif harness is not None and getattr(harness, "state", None) is HarnessState.PAUSED and callable(resume_fn):
+                await resume_fn()
             return
         if event.event_type == TeamEvent.MEMBER_SHUTDOWN and getattr(payload, "force", False):
             team_logger.info("[{}] forced shutdown; tearing down without a final round", member_name)

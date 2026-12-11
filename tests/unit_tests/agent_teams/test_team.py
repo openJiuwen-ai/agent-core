@@ -903,6 +903,38 @@ async def _seed_member(db: TeamDatabase, member_name: str, status: str) -> None:
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.level0
+@pytest.mark.parametrize("role", [TeamRole.LEADER, TeamRole.TEAMMATE])
+async def test_member_round_control_rejects_leader(agent_team, db, message_bus, role):
+    """The team leader is not a valid target, even with a legacy teammate row."""
+    await db.member.create_member(
+        member_name="leader1", team_name=agent_team.team_name, display_name="Leader",
+        agent_card=AgentCard().model_dump_json(), status=MemberStatus.BUSY.value,
+        mode=MemberMode.BUILD_MODE.value, role=role.value,
+    )
+    results = [
+        await agent_team.pause_member("leader1"),
+        await agent_team.resume_member("leader1"),
+        await agent_team.resume_member("leader1", query="continue"),
+    ]
+    for result in results:
+        assert not result.ok
+        assert "unsupported_runtime" in result.reason
+    message_bus.publish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_leader_can_control_teammate_round(agent_team, db, message_bus):
+    """Check the target role independently of the caller's role."""
+    await _seed_member(db, "member1", MemberStatus.BUSY.value)
+    assert (await agent_team.pause_member("member1")).ok
+    assert (await agent_team.resume_member("member1", query="continue")).ok
+    events = [call.kwargs["message"].event_type for call in message_bus.publish.await_args_list]
+    assert events == [TeamEvent.MEMBER_PAUSED, TeamEvent.MEMBER_RESUMED]
+
+
 async def _drain_one_task(agent_team: TeamBackend) -> None:
     """Add a single task and drive it to a terminal (completed) status."""
     task = await agent_team.task_manager.add(title="T", content="c")

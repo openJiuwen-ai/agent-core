@@ -40,6 +40,8 @@ from openjiuwen.agent_teams.schema.events import (
     EventMessage,
     MeetingStateChangedEvent,
     MemberCanceledEvent,
+    MemberPausedEvent,
+    MemberResumedEvent,
     MemberShutdownEvent,
     MemberSpawnedEvent,
     TeamCleanedEvent,
@@ -1881,6 +1883,69 @@ class TeamBackend:
 
         team_logger.info(f"Cancel request sent to member {member_name}")
         return True
+
+    async def _validate_member_round_control(self, member_name: str, action: str) -> MemberOpResult:
+        """Validate the target before publishing a teammate-only control event."""
+        from openjiuwen.agent_teams.schema.status import MEMBER_DEPARTED_STATUSES
+        from openjiuwen.agent_teams.tools.member_options import get_member_cli_agent
+
+        member_data = await self.db.member.get_member(member_name, self.team_name)
+        if not member_data:
+            return MemberOpResult.fail(f"Member {member_name} not found in team {self.team_name}")
+        if get_member_cli_agent(member_data) or member_name in self._external_cli_specs:
+            return MemberOpResult.fail(
+                f"unsupported_runtime: external third-party member '{member_name}' does not support {action}"
+            )
+        if MemberStatus(member_data.status) in MEMBER_DEPARTED_STATUSES:
+            return MemberOpResult.fail(f"Member {member_name} has departed")
+        # Older teams may have persisted the leader with the default teammate role.
+        if member_data.role == TeamRole.LEADER.value or member_name == await self.resolve_leader_member_name():
+            return MemberOpResult.fail("unsupported_runtime: leader pause/resume requires team-level control")
+        return MemberOpResult.success()
+
+    async def pause_member(self, member_name: str, *, reason: str = "user_paused") -> MemberOpResult:
+        """Pause a single native teammate's in-flight round without affecting peers."""
+        validation = await self._validate_member_round_control(member_name, "pause")
+        if not validation.ok:
+            return validation
+
+        try:
+            await self.messager.publish(
+                topic_id=TeamTopic.TEAM.build(get_session_id(), self.team_name),
+                message=EventMessage.from_event(
+                    MemberPausedEvent(
+                        team_name=self.team_name,
+                        member_name=member_name,
+                        reason=reason,
+                    )
+                ),
+            )
+        except Exception as e:
+            team_logger.error(f"Failed to publish member paused event for {member_name}: {e}")
+            return MemberOpResult.fail(f"Failed to pause member {member_name}: {e}")
+        return MemberOpResult.success()
+
+    async def resume_member(self, member_name: str, *, query: Optional[str] = None) -> MemberOpResult:
+        """Resume a single paused native teammate's round."""
+        validation = await self._validate_member_round_control(member_name, "resume")
+        if not validation.ok:
+            return validation
+
+        try:
+            await self.messager.publish(
+                topic_id=TeamTopic.TEAM.build(get_session_id(), self.team_name),
+                message=EventMessage.from_event(
+                    MemberResumedEvent(
+                        team_name=self.team_name,
+                        member_name=member_name,
+                        query=query,
+                    )
+                ),
+            )
+        except Exception as e:
+            team_logger.error(f"Failed to publish member resumed event for {member_name}: {e}")
+            return MemberOpResult.fail(f"Failed to resume member {member_name}: {e}")
+        return MemberOpResult.success()
 
     async def clean_team(self) -> bool:
         """Clean up team (Team.cleanup)
