@@ -16,6 +16,16 @@ from openjiuwen.core.foundation.llm import (
 )
 
 
+@pytest.mark.parametrize("value", [None, 45.0, 180.0])
+def test_model_client_stream_idle_timeout_default_and_overrides(value):
+    options = {"client_provider": ProviderType.OpenAI, "api_key": "sk-test", "api_base": "https://api.openai.com/v1"}
+    default = ModelClientConfig(**options)
+    configured = ModelClientConfig(**options, stream_idle_timeout=value)
+
+    assert default.stream_idle_timeout == 180.0
+    assert configured.stream_idle_timeout == value
+
+
 def _build_model_with_stream(
         stream_fn,
         *,
