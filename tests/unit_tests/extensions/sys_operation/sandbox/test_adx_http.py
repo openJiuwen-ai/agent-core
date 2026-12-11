@@ -908,3 +908,114 @@ def test_environment_name_follows_the_agent_key(monkeypatch):
     assert first.startswith("tools-")
     assert second.startswith("tools-")
     assert first != second
+
+
+def test_trace_headers_propagate_the_active_context(monkeypatch):
+    from opentelemetry import propagate
+
+    from openjiuwen.extensions.sys_operation.sandbox.providers import adx
+
+    trace_id = "6a945399111141118111111111111111"
+    monkeypatch.setenv("TRACEPARENT", "00-" + "f" * 32 + "-" + "f" * 16 + "-01")
+    monkeypatch.setattr(
+        propagate,
+        "inject",
+        lambda carrier, context=None: carrier.update(
+            {
+                "traceparent": f"00-{trace_id}-{'b' * 16}-01",
+                "tracestate": "vendor=value",
+            }
+        ),
+    )
+
+    headers = adx._trace_headers()
+
+    assert headers["traceparent"] == f"00-{trace_id}-{'b' * 16}-01"
+    assert headers["tracestate"] == "vendor=value"
+    # ADX only keeps the caller trace id when the mirror is 32-hex.
+    assert headers["X-Trace-Id"] == trace_id
+
+
+def test_trace_headers_fall_back_to_the_process_traceparent(monkeypatch):
+    from opentelemetry import propagate
+
+    from openjiuwen.extensions.sys_operation.sandbox.providers import adx
+
+    monkeypatch.setattr(propagate, "inject", lambda carrier, context=None: None)
+    monkeypatch.setenv("TRACEPARENT", "00-" + "a" * 32 + "-" + "c" * 16 + "-01")
+    monkeypatch.setenv("TRACESTATE", "vendor=value")
+
+    headers = adx._trace_headers()
+
+    assert headers == {
+        "traceparent": "00-" + "a" * 32 + "-" + "c" * 16 + "-01",
+        "tracestate": "vendor=value",
+        "X-Trace-Id": "a" * 32,
+    }
+
+
+def test_trace_headers_are_empty_without_a_context(monkeypatch):
+    from opentelemetry import propagate
+
+    from openjiuwen.extensions.sys_operation.sandbox.providers import adx
+
+    monkeypatch.setattr(propagate, "inject", lambda carrier, context=None: None)
+    monkeypatch.delenv("TRACEPARENT", raising=False)
+    monkeypatch.delenv("TRACESTATE", raising=False)
+
+    assert adx._trace_headers() == {}
+
+
+def test_trace_headers_ignore_an_oversized_traceparent(monkeypatch):
+    from opentelemetry import propagate
+
+    from openjiuwen.extensions.sys_operation.sandbox.providers import adx
+
+    oversized = "00-" + "a" * 32 + "-" + "c" * 16 + "-01-" + "x" * 600
+    monkeypatch.setattr(
+        propagate,
+        "inject",
+        lambda carrier, context=None: carrier.update({"traceparent": oversized}),
+    )
+    monkeypatch.delenv("TRACEPARENT", raising=False)
+
+    assert adx._trace_headers() == {}
+
+
+def test_adx_request_carries_trace_headers(monkeypatch):
+    from openjiuwen.extensions.sys_operation.sandbox.providers import adx
+
+    captured = {}
+
+    class _Response:
+        status = 200
+
+        def read(self):
+            return b"{}"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(request, timeout=30):
+        captured["headers"] = request.header_items()
+        return _Response()
+
+    traceparent = "00-" + "a" * 32 + "-" + "c" * 16 + "-01"
+    monkeypatch.setattr(
+        adx,
+        "_trace_headers",
+        lambda: {
+            "traceparent": traceparent,
+            "X-Trace-Id": "a" * 32,
+        },
+    )
+    monkeypatch.setattr(adx.urllib.request, "urlopen", fake_urlopen)
+
+    adx._adx_request("GET", "http://adx.test/api/instances", timeout=1)
+
+    headers = {key.lower(): value for key, value in captured["headers"]}
+    assert headers["traceparent"] == traceparent
+    assert headers["x-trace-id"] == "a" * 32

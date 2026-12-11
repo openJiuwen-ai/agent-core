@@ -673,6 +673,44 @@ def _decode_mgmt_data(body: Any) -> dict[str, Any]:
     raise RuntimeError("ADX management response has no data")
 
 
+_TRACE_HEADER_KEYS = ("traceparent", "tracestate", "X-Trace-Id")
+_TRACEPARENT_MAX_LEN = 512
+
+
+def _trace_headers() -> dict[str, str]:
+    """Propagate the current W3C trace context to ADX control-plane calls.
+
+    ADX starts a new root span when neither ``traceparent`` nor a correlation
+    id is supplied, which hides tool traffic from the caller trace. The active
+    OpenTelemetry context wins; the process ``TRACEPARENT`` written by the
+    Gateway sandbox launch is the fallback. A missing capability or a failed
+    injection must never affect the business request.
+    """
+    try:
+        from opentelemetry import propagate
+
+        carrier: dict[str, str] = {}
+        propagate.inject(carrier)
+    except Exception:  # noqa: BLE001 - tracing must not break the caller
+        carrier = {}
+    traceparent = str(carrier.get("traceparent") or "").strip()
+    if not traceparent:
+        traceparent = os.environ.get("TRACEPARENT", "").strip()
+        tracestate = os.environ.get("TRACESTATE", "").strip()
+        if not traceparent:
+            return {}
+        carrier = {"traceparent": traceparent}
+        if tracestate:
+            carrier["tracestate"] = tracestate
+    if len(traceparent) > _TRACEPARENT_MAX_LEN:
+        return {}
+    parts = traceparent.split("-")
+    # ADX only derives the same trace id from a 32-hex correlation value.
+    if len(parts) == 4 and len(parts[1]) == 32:
+        carrier["X-Trace-Id"] = parts[1]
+    return {key: value for key, value in carrier.items() if key in _TRACE_HEADER_KEYS}
+
+
 def _adx_request(
     method: str,
     url: str,
@@ -686,6 +724,8 @@ def _adx_request(
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         req_headers["Content-Type"] = "application/json"
+    # Caller-supplied headers are applied last and keep precedence.
+    req_headers.update(_trace_headers())
     logger.info(
         "[adx] request method=%s url=%s timeout=%s action=%s",
         method,
@@ -1248,7 +1288,7 @@ class _AdxProviderMixin:
         query = urllib.parse.urlencode({"path": path, "type": "file"}, quote_via=urllib.parse.quote)
         quoted = urllib.parse.quote(environment_id, safe="")
         url = URL(f"{self._base_url()}{_ADX_INVOKE}/{quoted}/{action}?{query}", encoded=True)
-        headers = {"Accept-Encoding": "identity", **self._auth_headers}
+        headers = {"Accept-Encoding": "identity", **_trace_headers(), **self._auth_headers}
         if size is not None:
             headers.update({"Content-Type": "application/octet-stream", "Content-Length": str(size)})
         timeout = self._request_timeout()
