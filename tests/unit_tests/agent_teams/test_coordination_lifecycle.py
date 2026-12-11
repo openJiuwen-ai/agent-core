@@ -361,7 +361,7 @@ async def test_resume_paused_round_cold_path_consumes_the_marker():
 
     await kernel.resume_paused_round()
 
-    host.stream_controller.resume_agent.assert_awaited_once_with(query="the original task")
+    host.stream_controller.resume_agent.assert_awaited_once_with(query="the original task", replay_query=False)
     assert read_pending_resume(session, "test-team") is None
 
 
