@@ -220,6 +220,7 @@ class MoARail(DeepAgentRail):
         if (
             self._config.mode == "verifier_routed"
             and not self._config.verifier.consultation_on_demand
+            and not self._config.verifier.skip_initial_consultation
             and state.reference_calls == 0
         ):
             await prepare_reference(self._config, state, list(inputs.messages), key, epoch=epoch)

@@ -35,6 +35,8 @@ class VerifierConfig:
     max_verifier_calls: int | None = None
     # Let the primary model act first and consult through the native tool.
     consultation_on_demand: bool = field(default=False, kw_only=True)
+    # Suppress the initial automatic consultation even when the native tool is unavailable.
+    skip_initial_consultation: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         validate_positive_int("verifier interval", self.interval)
@@ -45,6 +47,11 @@ class VerifierConfig:
             raise build_error(
                 StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR,
                 error_msg="verifier consultation_on_demand must be a boolean",
+            )
+        if not isinstance(self.skip_initial_consultation, bool):
+            raise build_error(
+                StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR,
+                error_msg="verifier skip_initial_consultation must be a boolean",
             )
 
 
