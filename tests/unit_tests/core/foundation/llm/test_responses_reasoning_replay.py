@@ -5,6 +5,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
+import pickle
+import sys
+import threading
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -27,6 +32,7 @@ from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client im
 from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
 from openjiuwen.core.foundation.llm.schema.config import ReasoningConfig
 from openjiuwen.core.foundation.llm.utils import responses_utils
+from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
 from openjiuwen.core.foundation.llm.utils.responses_items import saved_reply_items
 from openjiuwen.core.foundation.llm.utils.responses_plan import request_origin, resolve_request_plan
 from openjiuwen.core.foundation.llm.utils.responses_utils import convert_messages
@@ -462,6 +468,272 @@ async def _answer(target: Any, messages: Any, *, stream: bool, **kwargs: Any) ->
     return reply
 
 
+_SIGNATURE_REFUSAL = "messages.1.content.0: Invalid `signature` in `thinking` block"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", _BOTH_PATHS)
+@pytest.mark.parametrize("client", _BOTH_CLIENTS)
+@pytest.mark.parametrize("refusal", ["code", "signature_text"])
+async def test_a_refused_sealed_copy_is_sent_once_more_as_its_readable_text(fake_model_server, refusal, client, stream):
+    """A copy saved under another account looks like this model's own; once refused, its readable text goes."""
+    if refusal == "code":
+        fake_model_server.refuse_foreign_sealed_copies = True
+    else:
+        fake_model_server.add_error(400, _SIGNATURE_REFUSAL)
+    fake_model_server.add_reply(text="Sunny.")
+    origin = request_origin(_config(client), model=_MODEL)
+    history = [_reply(_sealed("Plan.", "sealed-elsewhere"), _call(), origin=origin),
+               ToolMessage(content="Sunny.", tool_call_id="call_1")]
+    model = Model(_config(client), ModelRequestConfig(model=_MODEL))
+
+    reply = await _answer(model, [UserMessage(content="Weather?"), *history], stream=stream)
+
+    refused, retried = (request.body["input"] for request in fake_model_server.requests)
+    assert _reasoning_and_calls(refused)[0] == _sealed("Plan.", "sealed-elsewhere")
+    assert _reasoning_and_calls(retried)[0] == _earlier_reasoning("Plan.")
+    assert reply.content == "Sunny."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", _BOTH_PATHS)
+async def test_a_refused_signature_is_sent_once_more_as_its_readable_text(fake_model_server, stream):
+    """OpenRouter keeps its Anthropic models' sealed copy in ``signature``; a refused one goes as text too."""
+    fake_model_server.add_error(400, _SIGNATURE_REFUSAL)
+    fake_model_server.add_reply(text="Sunny.")
+    model_name = "anthropic/claude-haiku-4.5"
+    signed = {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Plan."}],
+              "signature": "sig-elsewhere"}
+    history = [UserMessage(content="Weather?"),
+               _reply(signed, _call(), origin=request_origin(_config(_OPENROUTER), model=model_name)),
+               ToolMessage(content="Sunny.", tool_call_id="call_1")]
+    model = Model(_config(_OPENROUTER), ModelRequestConfig(model=model_name))
+
+    reply = await _answer(model, history, stream=stream)
+
+    refused, retried = (request.body["input"] for request in fake_model_server.requests)
+    assert _reasoning_and_calls(refused)[0] == signed
+    assert _reasoning_and_calls(retried)[0] == _earlier_reasoning("Plan.")
+    assert reply.content == "Sunny."
+
+
+def _sent_reasoning(request: Any) -> list[str]:
+    """A request's reasoning as sent: each sealed copy, and each earlier-reasoning message's text."""
+    items = _reasoning_and_calls(request.body["input"])
+    return [item.get("encrypted_content") or item["content"][0]["text"] for item in items
+            if item.get("type") == "reasoning" or item.get("role") == "assistant"]
+
+
+async def _tool_loop(model: Model, messages: list, *, rounds: int, stream: bool = False) -> Any:
+    """Answer ``rounds`` times, adding each reply and a result for each of its tool calls."""
+    reply = None
+    for _ in range(rounds):
+        reply = await _answer(model, messages, stream=stream)
+        messages.append(reply)
+        messages.extend(ToolMessage(content="Sunny.", tool_call_id=call.id) for call in reply.tool_calls or [])
+    return reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", _BOTH_PATHS)
+@pytest.mark.parametrize("client", _BOTH_CLIENTS)
+async def test_a_refused_sealed_copy_goes_as_text_up_front_from_then_on(fake_model_server, client, stream):
+    """Remembered once the retry works: each later request goes once, and copies written since go whole."""
+    fake_model_server.refuse_foreign_sealed_copies = True
+    fake_model_server.add_reply(reasoning="Now Rome.", sealed_reasoning="sealed-own-2",
+                                tool_calls=[FakeToolCall("get_weather", {"city": "Rome"}, call_id="call_2")])
+    fake_model_server.add_reply(reasoning="Now Tokyo.", sealed_reasoning="sealed-own-3",
+                                tool_calls=[FakeToolCall("get_weather", {"city": "Tokyo"}, call_id="call_3")])
+    fake_model_server.add_reply(text="Sunny everywhere.")
+    origin = request_origin(_config(client), model=_MODEL)
+    messages = [UserMessage(content="Weather?"), _reply(_sealed("Paris first.", "sealed-elsewhere"), _call(),
+                                                        origin=origin),
+                ToolMessage(content="Sunny.", tool_call_id="call_1")]
+    model = Model(_config(client), ModelRequestConfig(model=_MODEL))
+
+    reply = await _tool_loop(model, messages, rounds=3, stream=stream)
+
+    assert reply.content == "Sunny everywhere."
+    paris = "[Earlier reasoning]\nParis first."
+    assert [_sent_reasoning(request) for request in fake_model_server.requests] == [
+        ["sealed-elsewhere"], [paris], [paris, "sealed-own-2"], [paris, "sealed-own-2", "sealed-own-3"],
+    ]
+
+
+_OLD_1, _OLD_2 = "[Earlier reasoning]\nParis first.", "[Earlier reasoning]\nRome next."
+_OWN_1, _OWN_2 = "[Earlier reasoning]\nTokyo then.", "[Earlier reasoning]\nOslo last."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client", _BOTH_CLIENTS)
+@pytest.mark.parametrize(("refusal", "moved_first", "sent"), [
+    # A history moved from another account: its older copies are refused, the copies written since are this one's.
+    # The ChatGPT login named the newest copy it couldn't read, so one refusal catches the older ones too.
+    pytest.param("names_the_newest", True, [
+        [], ["sealed-old-1", "sealed-old-2", "sealed-own-1"], [_OLD_1, _OLD_2, _OWN_1],
+        [_OLD_1, _OLD_2, "sealed-own-1", "sealed-own-2"],
+    ], id="moved_history_newest_named"),
+    # Named first, an older copy leaves the newer ones it can't read to a refusal each.
+    pytest.param("names_the_oldest", True, [
+        [], ["sealed-old-1", "sealed-old-2", "sealed-own-1"], [_OLD_1, _OLD_2, _OWN_1],
+        [_OLD_1, "sealed-old-2", "sealed-own-1", "sealed-own-2"], [_OLD_1, _OLD_2, _OWN_1, _OWN_2],
+    ], id="moved_history_oldest_named"),
+    pytest.param("names_none", True, [
+        [], ["sealed-old-1", "sealed-old-2", "sealed-own-1"], [_OLD_1, _OLD_2, _OWN_1],
+        [_OLD_1, _OLD_2, _OWN_1, "sealed-own-2"],
+    ], id="moved_history_none_named"),
+    # Copies before the named one are remembered, whoever wrote them.
+    pytest.param("names_the_newest", False, [
+        [], ["sealed-own-1", "sealed-old-1", "sealed-old-2"], [_OWN_1, _OLD_1, _OLD_2],
+        [_OWN_1, _OLD_1, _OLD_2, "sealed-own-2"],
+    ], id="own_copy_before_the_named_one"),
+])
+async def test_a_refusal_has_the_copy_it_names_and_the_copies_before_it_remembered(
+    fake_model_server, refusal, moved_first, sent, client
+):
+    """The copies after the named one, in a moved history this account's own, still go whole."""
+    fake_model_server.add_reply(reasoning="Tokyo then.", sealed_reasoning="sealed-own-1",
+                                tool_calls=[FakeToolCall("get_weather", {"city": "Tokyo"}, call_id="call_3")])
+    if refusal == "names_none":
+        fake_model_server.add_error(400, "Encrypted content could not be decrypted or parsed.")
+    else:
+        fake_model_server.refuse_foreign_sealed_copies = True
+        fake_model_server.name_the_oldest_foreign_copy = refusal == "names_the_oldest"
+    fake_model_server.add_reply(reasoning="Oslo last.", sealed_reasoning="sealed-own-2",
+                                tool_calls=[FakeToolCall("get_weather", {"city": "Oslo"}, call_id="call_4")])
+    fake_model_server.add_reply(text="Sunny everywhere.")
+    model = Model(_config(client), ModelRequestConfig(model=_MODEL))
+    own = [UserMessage(content="Weather?")]
+    await _tool_loop(model, own, rounds=1)
+    origin = request_origin(_config(client), model=_MODEL)
+    moved = [
+        _reply(_sealed("Paris first.", "sealed-old-1", item_id="rs_old_1"), _call("call_1"), origin=origin),
+        ToolMessage(content="Sunny.", tool_call_id="call_1"),
+        _reply(_sealed("Rome next.", "sealed-old-2", item_id="rs_old_2"), _call("call_2"), origin=origin,
+               call_ids=("call_2",)),
+        ToolMessage(content="Sunny.", tool_call_id="call_2"),
+    ]
+    messages = [own[0], *(moved + own[1:] if moved_first else own[1:] + moved)]
+
+    reply = await _tool_loop(model, messages, rounds=2)
+
+    assert reply.content == "Sunny everywhere."
+    assert [_sent_reasoning(request) for request in fake_model_server.requests] == sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client", _BOTH_CLIENTS)
+async def test_after_a_refused_summary_and_sealed_copy_the_copies_written_since_go_whole(fake_model_server, client):
+    """Without summaries a copy sent as text is left out; the copies written since must not be."""
+    fake_model_server.refuse_foreign_sealed_copies = True
+    fake_model_server.add_error(400, _SUMMARY_REFUSAL)
+    fake_model_server.add_reply(sealed_reasoning="sealed-own-2",
+                                tool_calls=[FakeToolCall("get_weather", {"city": "Rome"}, call_id="call_2")])
+    fake_model_server.add_reply(text="Sunny in both.")
+    origin = request_origin(_config(client), model=_MODEL)
+    messages = [UserMessage(content="Weather?"), _reply(_sealed("", "sealed-elsewhere"), _call(), origin=origin),
+                ToolMessage(content="Sunny.", tool_call_id="call_1")]
+    model = Model(_config(client), ModelRequestConfig(model=_MODEL, reasoning=_HIGH))
+
+    await _tool_loop(model, messages, rounds=2)
+
+    sent = [("summary" in request.body["reasoning"], _sent_reasoning(request))
+            for request in fake_model_server.requests]
+    assert sent == [(True, ["sealed-elsewhere"]), (True, []), (False, []), (False, ["sealed-own-2"])]
+
+
+class _SealedCopyRefusal(Exception):
+    status_code = 400
+    body = {"error": {"code": "invalid_encrypted_content", "message": "Encrypted content could not be verified."}}
+
+
+def _copies_as_text(params: dict[str, Any], refused: Any) -> Any:
+    """Stands in for the clients' text builder; ``params["copies"]`` names the sealed copies a body carries."""
+    replaced = [key for key in params["copies"] if refused is None or key in refused]
+    kept = [key for key in params["copies"] if key not in replaced]
+    return ({**params, "copies": kept}, replaced) if replaced else None
+
+
+async def _refuse_sealed_copies(**params: Any) -> str:
+    if params["copies"]:
+        raise _SealedCopyRefusal()
+    return "ok"
+
+
+def test_threads_sharing_a_client_send_its_remembered_copies_as_text_at_once():
+    """Threads may share a client, each with its own event loop: one reads the memory while another writes it."""
+    fallback = RequestParameterFallback("OpenAI", "OpenAI Responses", readable_reasoning=_copies_as_text)
+    copies = [f"rs_{number}" for number in range(64)]
+
+    asyncio.run(fallback.call(_refuse_sealed_copies, {"model": _MODEL, "copies": copies}, is_stream=False))
+    errors: list[BaseException] = []
+
+    def send(own: list[str]) -> None:
+        try:
+            for _ in range(1000):
+                assert fallback.apply_cached({"model": _MODEL, "copies": own})["copies"] == []
+        except BaseException as exc:  # noqa: BLE001  (reported below)
+            errors.append(exc)
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-5)
+    try:
+        threads = [threading.Thread(target=send, args=(copies[start::2],)) for start in (0, 1)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        sys.setswitchinterval(interval)
+    assert errors == []
+
+
+@pytest.mark.parametrize("client", [
+    pytest.param({"client_provider": "OpenAI", "api_base": "https://api.openai.com/v1"}, id="openai_chat"),
+    pytest.param({"client_provider": "OpenAI", "api_base": "https://api.openai.com/v1", "api_mode": "responses"},
+                 id="openai_responses"),
+    pytest.param({"client_provider": "Anthropic", "api_base": "https://api.anthropic.com"}, id="anthropic"),
+])
+def test_a_model_whose_client_remembers_refusals_can_be_deep_copied(client):
+    """The prompt-tune tools deep-copy an agent's model calls, so the memory's lock must not stop a copy."""
+    model = Model(ModelClientConfig(api_key="mock-api-key", verify_ssl=False, **client),
+                  ModelRequestConfig(model=_MODEL))
+
+    copied = copy.deepcopy(model)
+
+    assert copied is not model
+    assert copied.model_client_config == model.model_client_config
+
+
+@pytest.mark.parametrize("copy_fallback", [pytest.param(copy.deepcopy, id="deep_copy"),
+                                           pytest.param(lambda kept: pickle.loads(pickle.dumps(kept)), id="pickle")])
+def test_a_copied_request_fallback_keeps_a_memory_of_its_own(copy_fallback):
+    """A copy starts with what the original remembered; what either learns later stays its own."""
+    fallback = RequestParameterFallback("OpenAI", "OpenAI Responses", readable_reasoning=_copies_as_text)
+    asyncio.run(fallback.call(_refuse_sealed_copies, {"model": _MODEL, "copies": ["rs_1"]}, is_stream=False))
+
+    copied = copy_fallback(fallback)
+    asyncio.run(copied.call(_refuse_sealed_copies, {"model": _MODEL, "copies": ["rs_2"]}, is_stream=False))
+
+    both = {"model": _MODEL, "copies": ["rs_1", "rs_2"]}
+    assert copied.apply_cached(both)["copies"] == []
+    assert fallback.apply_cached(both)["copies"] == ["rs_2"]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_ask_for_sealed_copies_is_not_retried_as_text(fake_model_server):
+    """Only a sealed copy the request sent back is replaced; a refused ``include`` fails as before."""
+    fake_model_server.add_error(400, "The include value reasoning.encrypted_content is not supported.")
+    history = [_reply(_sealed("Plan."), _call(), origin=_SAVED_ON_OPENAI),
+               ToolMessage(content="Sunny.", tool_call_id="call_1")]
+    model = Model(_config(_OPENAI), ModelRequestConfig(model=_MODEL))
+
+    with pytest.raises(BaseError, match="include value"):
+        await model.invoke([UserMessage(content="Weather?"), *history])
+
+    assert len(fake_model_server.requests) == 1
+
+
 class _Traces:
     def __init__(self) -> None:
         self.frames: list[dict] = []
@@ -510,6 +782,26 @@ async def test_trace_frames_record_the_body_with_remembered_refusals_applied(fak
 
     assert "summary" not in fake_model_server.requests[-1].body["reasoning"]
     assert traces.request_body()["reasoning"] == fake_model_server.requests[-1].body["reasoning"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", _BOTH_PATHS)
+@pytest.mark.parametrize("client", _BOTH_CLIENTS)
+async def test_trace_frames_record_a_remembered_refused_copy_as_the_text_sent(fake_model_server, client, stream):
+    """The refused copy is replaced before the trace, so the trace shows the request as it goes."""
+    fake_model_server.refuse_foreign_sealed_copies = True
+    origin = request_origin(_config(client), model=_MODEL)
+    history = [UserMessage(content="Weather?"), _reply(_sealed("Plan.", "sealed-elsewhere"), _call(), origin=origin),
+               ToolMessage(content="Sunny.", tool_call_id="call_1")]
+    model = Model(_config(client), ModelRequestConfig(model=_MODEL))
+    await _answer(model._client, history, stream=stream)
+    traces = _Traces()
+
+    await _answer(model._client, history, stream=stream, tracer_record_data=traces.record)
+
+    assert len(fake_model_server.requests) == 3
+    assert _sent_reasoning(fake_model_server.requests[-1]) == ["[Earlier reasoning]\nPlan."]
+    assert traces.request_body()["input"] == fake_model_server.requests[-1].body["input"]
 
 
 @pytest.mark.asyncio
