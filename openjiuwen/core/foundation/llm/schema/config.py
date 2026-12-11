@@ -56,9 +56,26 @@ class ResponsesExtensionConfig(BaseModel):
     block refuses a key it doesn't know when the config is built, so a misspelt switch can't
     be ignored silently. The cost: a config that sets a switch only a newer agent-core knows
     fails the same way. An empty block (``None``) sets no switch.
+
+    Attributes:
+        reasoning_replay: ``"auto"`` (the default) sends each earlier reply's reasoning back with
+            its tool calls, in the shape the endpoint takes, and asks reasoning requests for
+            what later turns send back. ``"off"`` stops both; the rest of Responses mode stays:
+            a function call goes back with an ``id`` only when that is a real ``fc_`` item id.
+            YAML's bare ``on`` and ``off`` (read as true and false) mean ``"auto"`` and ``"off"``.
     """
 
     model_config = {"extra": "forbid"}
+
+    reasoning_replay: Literal["auto", "off"] = "auto"
+
+    @field_validator("reasoning_replay", mode="before")
+    @classmethod
+    def _yaml_switch(cls, value: Any) -> Any:
+        # YAML reads an unquoted on/off as a boolean.
+        if isinstance(value, bool):
+            return "auto" if value else "off"
+        return value
 
 
 class LLMExtensionsConfig(BaseModel):
