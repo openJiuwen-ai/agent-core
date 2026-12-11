@@ -330,15 +330,16 @@ def _evaluate_bin_op(node: ast.BinOp, runtime: dict) -> Any:
     elif isinstance(node.op, ast.Sub):
         return left - right
     elif isinstance(node.op, ast.Mult):
-        # Prevent creating excessively large data structures (e.g., [0] * 10000000000)
-        if isinstance(left, (list, tuple)) and isinstance(right, int) and right > 0:
+        # Prevent creating excessively large data structures (e.g., [0] * 10000000000 or "a" * 10000000000)
+        seq_types = (list, tuple, str, bytes, bytearray)
+        if isinstance(left, seq_types) and isinstance(right, int) and not isinstance(right, bool) and right > 0:
             if len(left) * right > MAX_COLLECTION_SIZE:
                 raise build_error(
                     StatusCode.EXPRESSION_EVAL_ERROR,
                     error_msg=f"operation would create collection exceeding "
                               f"maximum size of {MAX_COLLECTION_SIZE}"
                 )
-        elif isinstance(right, (list, tuple)) and isinstance(left, int) and left > 0:
+        elif isinstance(right, seq_types) and isinstance(left, int) and not isinstance(left, bool) and left > 0:
             if len(right) * left > MAX_COLLECTION_SIZE:
                 raise build_error(
                     StatusCode.EXPRESSION_EVAL_ERROR,
@@ -362,6 +363,11 @@ def _evaluate_bin_op(node: ast.BinOp, runtime: dict) -> Any:
     elif isinstance(node.op, ast.FloorDiv):
         return left // right
     elif isinstance(node.op, ast.LShift):
+        if isinstance(left, int) and isinstance(right, int) and right > 1000:
+            raise build_error(
+                StatusCode.EXPRESSION_EVAL_ERROR,
+                error_msg="shift count too large in left-shift operation"
+            )
         return left << right
     elif isinstance(node.op, ast.RShift):
         return left >> right
