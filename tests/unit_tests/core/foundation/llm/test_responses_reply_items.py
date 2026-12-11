@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 
 import httpx
@@ -375,3 +376,36 @@ def test_traces_show_only_the_version_and_count_of_a_value_they_do_not_know(save
     metadata = {"responses_items": saved, "transient": True}
 
     assert reply_items_summary(metadata) == {"responses_items": summary, "transient": True}
+
+
+_LOOKUP = {"type": "function", "name": "lookup_code", "description": "Stock code.", "parameters": {"type": "object"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("client", "noted"), [
+    pytest.param({"client_provider": "OpenAI", "api_key": "mock-api-key", "api_base": "https://api.openai.com/v1"},
+                 True, id="openai"),
+    pytest.param(_CLIENTS[1].values[0], True, id="chatgpt_login"),
+    pytest.param(_CLIENTS[0].values[0], False, id="self_hosted"),
+])
+async def test_reply_saves_how_its_request_sent_tools(fake_model_server, client, noted, stream):
+    """Where tools may be announced mid-task, the reply notes its request's tools; the next request builds on it."""
+    fake_model_server.add_reply(text="Hi")
+    model = Model(
+        ModelClientConfig(api_mode="responses", verify_ssl=False, **client),
+        ModelRequestConfig(model=_MODEL),
+    )
+
+    if stream:
+        chunks = [chunk async for chunk in model.stream("Hello.", tools=[_LOOKUP])]
+        reply = _merged(chunks)
+        assert [bool(chunk.metadata) for chunk in chunks] == [False] * (len(chunks) - 1) + [True]
+    else:
+        reply = await model.invoke("Hello.", tools=[_LOOKUP])
+
+    digest = hashlib.sha256(
+        json.dumps([_LOOKUP], sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    note = {"top": ["lookup_code"], "announced": [], "count": 1, "digest": digest}
+    assert reply.metadata["responses_items"].get("tool_layout") == (note if noted else None)

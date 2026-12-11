@@ -91,6 +91,11 @@ class ResponsesEndpointRules(BaseModel):
             Servers that read ``input`` with OpenAI's types (vLLM, SGLang) require one.
         model_variants: A model name may end in a variant (OpenRouter's ``:free``, ``:nitro``, ...),
             which is left out when the model that answered is compared with the one requested.
+        announces_tools: A function tool added mid-task is announced with an ``additional_tools`` input
+            item where it first appeared, so the top-level tool list and the cached start of the request
+            stay the same. Only where the provider takes the item (documented by OpenAI and Kimi, used by
+            OpenAI's Codex client on the ChatGPT login): DeepSeek drops unknown items silently, and vLLM
+            moves the tools into the top-level list.
         tool_result_images: A tool's images go inside its ``function_call_output``, rather than in a
             user message after it.
         image_limits: The limits tool images are fitted to; None sends them as they are.
@@ -121,6 +126,7 @@ class ResponsesEndpointRules(BaseModel):
     all_turns_models: tuple[str, ...] = ()
     reasoning_item_ids: bool = False
     model_variants: bool = False
+    announces_tools: bool = False
     tool_result_images: bool = False
     image_limits: ImageLimits | None = None
     attachment_limits: AttachmentLimits | None = None
@@ -214,6 +220,7 @@ DEFAULT_RESPONSES_RULES = ResponsesEndpointRules()
 # for images and files: user audio for gpt-6.3-astra in the audio_url shape, which it took live on 14 Dec 2026.
 CHATGPT_RESPONSES_RULES = ResponsesEndpointRules(
     name="chatgpt",
+    announces_tools=True,
     reasoning_replay="sealed",
     request_reasoning_items=True,
     tool_result_images=True,
@@ -266,6 +273,7 @@ ENDPOINT_PROFILES: dict[str, EndpointProfile] = {
             request_reasoning_items=True,
             # GPT-5.6 models default to "all_turns"; GPT-6.1 Sol supports it too.
             all_turns_models=("gpt-5.6", "gpt-6.1-sol"),
+            announces_tools=True,
             tool_result_images=True,
             image_limits=_OPENAI_IMAGE_LIMITS,
             attachment_limits=_OPENAI_ATTACHMENT_LIMITS,
@@ -317,6 +325,7 @@ ENDPOINT_PROFILES: dict[str, EndpointProfile] = {
         name="moonshot",
         responses_rules=ResponsesEndpointRules(
             name="moonshot",
+            announces_tools=True,
             reasoning_replay="text",
             tool_result_images=True,
             image_limits=_MOONSHOT_IMAGE_LIMITS,

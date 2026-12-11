@@ -46,6 +46,15 @@ class ResponsesRequestPlan:
     file_budget: Optional[RequestBudget] = field(default=None, compare=False)
     video_budget: Optional[RequestBudget] = field(default=None, compare=False)
 
+    @property
+    def announces_tools(self) -> bool:
+        """Whether a tool added mid-task is announced in place.
+
+        The rules row must allow it and the option must not be off. A plan without an origin
+        matches no saved reply, so it announces nothing.
+        """
+        return self.origin is not None and self.rules.announces_tools and self.options.announce_tools != "off"
+
 
 def resolve_request_plan(config: ModelClientConfig, *, model: str) -> ResponsesRequestPlan:
     """The plan for one request with ``config`` to ``model``.

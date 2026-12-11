@@ -23,6 +23,9 @@ and ``phase``: its text is the message's ``content``. A function-call item keeps
 ``call_id``, ``name`` and ``status``: its arguments and item id are on the message's
 ``ToolCall``. The value is plain JSON, so it survives every message store.
 
+Where a request may announce tools added mid-task, the value also holds ``tool_layout``: a short
+note on how that request sent its tools (see :mod:`responses_tool_layout`).
+
 Stores keep the items whole. A Chat request and the logs leave them out
 (:func:`without_reply_items`); exported traces show their count and types
 (:func:`reply_items_summary`), and recorded request bodies leave out each sealed
