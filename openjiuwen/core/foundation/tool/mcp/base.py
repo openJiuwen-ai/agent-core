@@ -1,7 +1,7 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 import uuid
-from typing import Any, AsyncIterator, Dict, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
 
 from pydantic import Field, BaseModel
 
@@ -148,6 +148,15 @@ class McpServerConfig(BaseModel):
         description=(
             "Bridge image content blocks into multimodal tool-result data instead of a text placeholder. "
             "Opt-in for servers whose images the model must see (e.g. cua-driver screenshots)."
+        ),
+    )
+    allowed_tools: Optional[List[str]] = Field(
+        default=None,
+        description=(
+            "Underlying MCP tool names (before the mcp_<server_name>_ model-facing prefix) "
+            "that may be exposed to the model and invoked. None (default) exposes every tool "
+            "the server lists; an empty list exposes none. Names not present on the server "
+            "are ignored."
         ),
     )
 

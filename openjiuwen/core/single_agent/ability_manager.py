@@ -480,6 +480,21 @@ class AbilityManager:
         )
         self._mcp_tool_allowlists[server_id] = normalized_names
 
+    def get_mcp_tool_allowlist(self, server_id: str) -> Optional[frozenset]:
+        """Return the allowlist currently in force for one MCP server.
+
+        ``None`` means unrestricted — no policy registered, or one explicitly
+        cleared with ``set_mcp_tool_allowlist(..., None)``. The returned
+        frozenset may be empty, meaning no tools from the server are
+        permitted. Consumers that must preserve a policy across a
+        remove/re-add cycle read it here instead of a config field, so an
+        explicit clear is never mistaken for a stale declaration.
+        """
+        server_id = str(server_id or "").strip()
+        if not server_id:
+            return None
+        return self._mcp_tool_allowlists.get(server_id)
+
     @staticmethod
     def _render_tool_result(tool: Tool, tool_call: ToolCall, result: Any) -> str:
         """Render a tool result through the tool's own ``render_for_llm``.
@@ -1108,6 +1123,16 @@ class AbilityManager:
             elif isinstance(_ability, McpServerConfig):
                 existing = self._mcp_servers.get(_ability.server_name)
                 if existing is not None:
+                    # Apply the re-declared allowlist to the MOUNTED server.
+                    # ``server_id`` defaults to a fresh uuid, so a re-declared
+                    # server usually carries a new id: keying the policy by the
+                    # incoming id would write it where no mount reads it —
+                    # silently dropping the user's declaration (fail-open) and
+                    # leaving an orphaned entry. Keying by the mounted id
+                    # honors the tightening on every duplicate path (plugin
+                    # binding, re-configure, explicit re-add).
+                    if _ability.allowed_tools is not None:
+                        self.set_mcp_tool_allowlist(existing, _ability.allowed_tools)
                     logger.warning(
                         f"Duplicate MCP server ability detected: "
                         f"name='{_ability.server_name}', "
@@ -1120,6 +1145,12 @@ class AbilityManager:
                         added=False,
                         reason="duplicate_mcp_server",
                     )
+                # First mount: apply the allowlist before mutating state so an
+                # invalid server_id raises with no half-registered state (a
+                # retry would otherwise hit the duplicate branch above and
+                # skip the allowlist for good).
+                if _ability.allowed_tools is not None:
+                    self.set_mcp_tool_allowlist(_ability, _ability.allowed_tools)
                 self._mcp_servers[_ability.server_name] = _ability
                 self._mark_registry_changed()
                 return AddAbilityResult(
