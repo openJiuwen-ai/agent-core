@@ -2,6 +2,10 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Tests for AnthropicModelClient shared/cached AsyncAnthropic client lifecycle."""
 
+import asyncio
+import http.server
+import json
+import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -89,16 +93,16 @@ class TestSharedClientPooling:
         client = model._client
 
         mock_async_client = _mock_async_client()
-        build_mock = MagicMock(return_value=mock_async_client)
+        replacement = _mock_async_client()
+        build_mock = MagicMock(side_effect=[mock_async_client, replacement])
         with patch.object(client, "_build_async_anthropic_client", build_mock):
             await model.invoke(messages=[UserMessage(content="hi")])
+            await AnthropicModelClient.aclose()
+            await model.invoke(messages=[UserMessage(content="hi again")])
 
-        assert AnthropicModelClient._client_cache
-
-        await AnthropicModelClient.aclose()
-
-        assert mock_async_client.close.call_count == 1
-        assert AnthropicModelClient._client_cache == {}
+        mock_async_client.close.assert_awaited_once()
+        replacement.messages.create.assert_awaited_once()
+        assert build_mock.call_count == 2
 
 
 class TestAcloseConnections:
@@ -196,3 +200,100 @@ class TestSdkHttpClientBinding:
                 assert limits.keepalive_expiry == 60.0
         finally:
             await sdk_client.close()
+
+
+class TestCrossEventLoopPooling:
+    def test_sequential_asyncio_run_reuses_within_loop_and_rebuilds_across_loops(self, monkeypatch):
+        monkeypatch.setenv("NO_PROXY", "*")
+        body = json.dumps(
+            {
+                "id": "msg_pool",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-4",
+                "content": [{"type": "text", "text": "pong"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 4, "output_tokens": 1},
+            }
+        ).encode("utf-8")
+        requests_seen = []
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                requests_seen.append(1)
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            model = Model(
+                model_client_config=ModelClientConfig(
+                    client_provider=ProviderType.Anthropic,
+                    api_key="sk-ant",
+                    api_base=f"http://127.0.0.1:{srv.server_address[1]}",
+                    verify_ssl=False,
+                    use_shared_llm_http_client=True,
+                ),
+                model_config=ModelRequestConfig(model="claude-opus-4"),
+            )
+            orig_build = model._client._build_async_anthropic_client
+            builds = []
+
+            def counting_build(timeout=None):
+                c = orig_build(timeout=timeout)
+                builds.append(c)
+                return c
+
+            with patch.object(model._client, "_build_async_anthropic_client", side_effect=counting_build):
+                for _ in range(3):
+                    async def _two_turns():
+                        r1 = await model.invoke(messages=[UserMessage(content="hi")])
+                        r2 = await model.invoke(messages=[UserMessage(content="hi2")])
+                        return r1.content, r2.content
+
+                    assert asyncio.run(_two_turns()) == ("pong", "pong")
+                    assert builds[-1].is_closed()
+
+            assert len(builds) == 3
+            assert len(requests_seen) == 6
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_manual_loop_closed_without_shutdown_asyncgens_still_evicts_stale_client(self):
+        model = _make_model(use_shared=True)
+        client = model._client
+        built = []
+
+        def fake_build(timeout=None):
+            mc = _mock_async_client()
+            built.append(mc)
+            return mc
+
+        with patch.object(client, "_build_async_anthropic_client", side_effect=fake_build):
+            loop1 = asyncio.new_event_loop()
+            try:
+                loop1.run_until_complete(model.invoke(messages=[UserMessage(content="hi")]))
+            finally:
+                loop1.close()
+
+            loop2 = asyncio.new_event_loop()
+            try:
+                loop2.run_until_complete(model.invoke(messages=[UserMessage(content="hi2")]))
+                loop2.run_until_complete(AnthropicModelClient.aclose())
+            finally:
+                loop2.close()
+
+        assert len(built) == 2
+        assert built[0] is not built[1]

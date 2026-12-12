@@ -188,6 +188,7 @@ generated: true
 | [B_20261116_1708_symphony-temperature-fallback](core_runtime/B_20261116_1708_symphony-temperature-fallback.md) | B | Symphony 构图在模型拒绝温度参数后恢复 | lin-xiaoyu | 无独立 D：按已确认的发布线补丁方案扩展已有请求参数回退。 |
 | [B_20261203_1653_empty-text-provider-boundary](core_runtime/B_20261203_1653_empty-text-provider-boundary.md) | B | 模型请求空文本过滤与工具空结果语义保护 | zmingh | 无独立 D：修复已有消息内容与工具结果契约，无独立设计。 |
 | [B_20261204_1124_affinity-stream-usage](core_runtime/B_20261204_1124_affinity-stream-usage.md) | B | 亲和模式流式响应丢失 usage | MengHan18 | 无独立 D：修复现有 usage 传播契约；用户方案位于工作区 docs_design/D-bug/D3-261204一体机算力亲和usage/02方案/一体机亲和模式usage修复方案.md，未注册独立 D 标识。 |
+| [B_20261210_1741_shared-client-loop-ownership](core_runtime/B_20261210_1741_shared-client-loop-ownership.md) | B | 多个事件循环共用 LLM 连接配置时的连接池回收 | wangjianyu | 无独立 D：修复 OpenAI 和 Anthropic 共享异步客户端的生命周期。 |
 
 <a id="module-core-foundation-llm-model_clients"></a>
 
