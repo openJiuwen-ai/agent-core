@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""SFT training executor used by the online scheduler.
+"""SFT training executor used by the online training runner.
 
 Operational defaults target the veRL 0.8.0 SFT trainer. ``SFT_VERL_SAVE_FREQ``
 accepts either an integer step interval or ``after_each_epoch``; use an integer
@@ -33,12 +33,12 @@ from openjiuwen.agent_evolving.agent_rl.online.backends.sft.rollouter import (
 from openjiuwen.agent_evolving.agent_rl.online.backends.sft.sft_data_formatter import write_sft_parquet
 from openjiuwen.agent_evolving.agent_rl.online.backends.sft.supervisor_client import SupervisorClient
 from openjiuwen.agent_evolving.agent_rl.online.core.training_process import ManagedTrainingProcess
-from openjiuwen.agent_evolving.agent_rl.storage.lora_repo import LoRAPublishRequest
 from openjiuwen.agent_evolving.agent_rl.online.training_runner import TrainingArtifact
+from openjiuwen.agent_evolving.agent_rl.storage.lora_repo import LoRAPublishRequest
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 
-logger = logging.getLogger("online_rl.scheduler")
+logger = logging.getLogger("online_rl.backends.sft")
 
 
 class SFTTrainingExecutor:
@@ -245,6 +245,17 @@ class SFTTrainingExecutor:
                 self._stop_requested = False
 
     @staticmethod
+    def _liger_available() -> bool:
+        """Return whether verl's optional ``use_liger`` path can actually run.
+
+        ``verl`` imports ``liger_kernel`` only when ``model.use_liger`` is true,
+        so a static ``True`` default turns a missing optional dependency into a
+        training-startup ImportError. Probe instead and keep the env override.
+        """
+
+        return importlib.util.find_spec("liger_kernel") is not None
+
+    @staticmethod
     def _verl_config_group_exists(*parts: str) -> bool:
         spec = importlib.util.find_spec("verl")
         if spec is None or not spec.submodule_search_locations or not parts:
@@ -335,7 +346,7 @@ class SFTTrainingExecutor:
                 "trust_remote_code": True,
                 "enable_gradient_checkpointing": True,
                 "use_remove_padding": True,
-                "use_liger": self._env_bool("SFT_VERL_USE_LIGER", True),
+                "use_liger": self._env_bool("SFT_VERL_USE_LIGER", self._liger_available()),
                 "override_config": {
                     "attn_implementation": os.getenv("SFT_VERL_ATTN_IMPLEMENTATION", "flash_attention_2"),
                 },
@@ -401,7 +412,6 @@ class SFTTrainingExecutor:
                 "_target_": "verl.trainer.config.CheckpointConfig",
                 "save_contents": ["model", "optimizer", "extra"],
                 "load_contents": ["model", "optimizer", "extra"],
-                "mbridge_config": {},
             },
             "trainer": {
                 "default_local_dir": str(output_dir),
@@ -479,7 +489,50 @@ class SFTTrainingExecutor:
         adapter_dir = target_dir / "lora_adapter"
         if not self._is_publishable_lora_dir(adapter_dir):
             raise FileNotFoundError(f"SFT veRL merger did not create a PEFT adapter: {adapter_dir}")
+        self._restore_lora_scaling(adapter_dir)
         return adapter_dir
+
+    @staticmethod
+    def _restore_lora_scaling(adapter_dir: Path) -> None:
+        """Write the trained LoRA scaling into the exported adapter config.
+
+        Some verl model mergers export ``lora_alpha`` as 0 because they have no
+        ``lora_train_meta.json`` to read; newer ones write that metadata and
+        read it back. A zero alpha makes the adapter a no-op at inference.
+
+        The alpha is re-read from the same ``SFT_VERL_LORA_*`` environment
+        variables the training config was built from, so the artifact matches
+        what was trained as long as both are derived from those settings.
+        """
+
+        config_path = adapter_dir / "adapter_config.json"
+        try:
+            payload = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"unreadable LoRA adapter config: {config_path}: {exc}") from exc
+        if "r" not in payload:
+            # No scaling information at all: not an adapter this function knows
+            # how to repair, and not the zero-alpha case it targets.
+            return
+        try:
+            rank = int(payload["r"] or 0)
+            alpha = int(payload.get("lora_alpha") or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid LoRA scaling in {config_path}: {exc}") from exc
+        if rank <= 0:
+            # A zero rank exports an adapter that is a no-op at inference, the
+            # same failure the alpha repair below exists to prevent. It is not
+            # something to fix silently.
+            raise ValueError(f"LoRA adapter has rank {rank} in {config_path}")
+        if alpha > 0:
+            return
+        payload["lora_alpha"] = SFTTrainingExecutor._env_int("SFT_VERL_LORA_ALPHA", rank)
+        config_path.write_text(json.dumps(payload, ensure_ascii=False, indent=4), encoding="utf-8")
+        logger.warning(
+            "LoRA adapter had lora_alpha=0 (verl merger default); restored lora_alpha=%s: %s",
+            payload["lora_alpha"],
+            config_path,
+        )
 
     def _torchrun_distributed_args(self) -> list[str]:
         nnodes = self._env_int("SFT_VERL_NNODES", 1)

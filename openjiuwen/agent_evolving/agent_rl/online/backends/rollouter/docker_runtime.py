@@ -220,15 +220,18 @@ def host_conda_command_prefix(mounts: list[str]) -> str:
     if not env_bool("SFT_DOCKER_USE_HOST_CONDA", True):
         return ""
     configured_root = os.getenv("SFT_DOCKER_CONDA_ROOT", "").strip()
-    conda_root = Path(configured_root or "/data1/lll/miniconda3").resolve()
+    if not configured_root:
+        # No default: the host conda location is deployment-specific, and a
+        # guess would only fail later with a confusing mount error.
+        logger.warning(
+            "SFT docker rollout skipped host conda: SFT_DOCKER_CONDA_ROOT is not set"
+        )
+        return ""
+    conda_root = Path(configured_root).resolve()
     conda_env = os.getenv("SFT_DOCKER_CONDA_ENV", "openjiuwen-rl").strip() or "openjiuwen-rl"
     conda_sh = conda_root / "etc" / "profile.d" / "conda.sh"
     if not conda_sh.exists():
-        if configured_root:
-            logger.warning("SFT docker rollout configured host conda not found: %s", conda_sh)
-        else:
-            logger.warning("SFT docker rollout host conda not found: %s", conda_sh)
-            return ""
+        logger.warning("SFT docker rollout configured host conda not found: %s", conda_sh)
         # Keep explicit SFT_DOCKER_CONDA_ROOT visible in generated commands for
         # CI/remote checks even when this host cannot validate that filesystem.
     mounts.extend(["-v", f"{conda_root}:{conda_root}:ro"])

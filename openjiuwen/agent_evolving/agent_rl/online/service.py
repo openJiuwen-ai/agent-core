@@ -395,8 +395,13 @@ def _sft_training_min_pending_score_from_env() -> float | None:
     return value
 
 
-def build_app_from_config(config: Any) -> FastAPI:  # pylint: disable=too-many-locals
-    """Assemble production RL Service dependencies from static config."""
+def build_app_from_config(config: Any, *, tmp_root: str = "") -> FastAPI:  # pylint: disable=too-many-locals
+    """Assemble production RL Service dependencies from static config.
+
+    ``tmp_root`` is the parent directory for per-Run scratch space. Empty keeps
+    the training executor's own default, so callers that do not care about the
+    location do not have to supply one.
+    """
 
     import httpx
     from redis.asyncio import from_url as redis_from_url
@@ -484,6 +489,7 @@ def build_app_from_config(config: Any) -> FastAPI:  # pylint: disable=too-many-l
         active_policy=lora_client.active_policy,
         pending_min_score=pending_min_score,
         auto_activate_lora=auto_activate_lora,
+        tmp_root=tmp_root,
     )
 
     async def close_resources() -> None:
@@ -530,6 +536,11 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description="OpenJiuwen online-RL Service")
     parser.add_argument("--config", default=os.environ.get("RL_SERVICE_CONFIG", ""))
+    parser.add_argument(
+        "--tmp-root",
+        default="",
+        help="Parent directory for per-Run scratch space; empty keeps the training executor default.",
+    )
     args = parser.parse_args()
     if not args.config:
         parser.error("--config or RL_SERVICE_CONFIG is required")
@@ -540,7 +551,12 @@ def main() -> None:
         backup_count=config.log_backup_count,
         level=config.log_level,
     )
-    uvicorn.run(build_app_from_config(config), host=config.listen_host, port=config.listen_port, log_config=None)
+    uvicorn.run(
+        build_app_from_config(config, tmp_root=args.tmp_root),
+        host=config.listen_host,
+        port=config.listen_port,
+        log_config=None,
+    )
 
 
 if __name__ == "__main__":

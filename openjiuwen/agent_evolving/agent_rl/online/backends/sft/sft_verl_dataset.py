@@ -16,7 +16,64 @@ from omegaconf import DictConfig, ListConfig
 from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizer, ProcessorMixin
 from verl.utils.dataset.dataset_utils import DatasetPadMode
-from verl.utils.tokenizer import normalize_token_ids
+
+# This module is copied into the run directory and loaded on its own by the
+# training process, so it must not import from the rest of ``openjiuwen``:
+# doing so would drag the whole package (and its dependency tree) into an
+# environment that only needs verl and transformers.
+#
+# The fallback below is semantically equivalent to verl 0.9's
+# ``verl/utils/tokenizer/tokenizer.py:normalize_token_ids`` (not byte-for-byte:
+# the union syntax, the unused enumerate index and the exception name differ);
+# see ``test_sft_primitives.py`` for the equivalence check.
+#
+# This is the one place outside ``verl_compat`` that carries a version check.
+# It has to: the file is copied on its own into the run directory and loaded by
+# an interpreter that may not have this package, so it cannot import the compat
+# layer.
+try:
+    from verl.utils.tokenizer import normalize_token_ids
+except ImportError:  # verl < 0.9
+
+    def normalize_token_ids(tokenized_output: Any) -> list[int]:
+        """Normalize tokenizer outputs into a flat ``list[int]``.
+
+        Handles the transformers 4/5 difference where
+        ``apply_chat_template(tokenize=True)`` may return either ``list[int]``
+        or a ``BatchEncoding``/mapping with ``input_ids``.
+        """
+
+        token_ids = tokenized_output
+        if isinstance(tokenized_output, dict):
+            if "input_ids" in tokenized_output:
+                token_ids = tokenized_output["input_ids"]
+        elif hasattr(tokenized_output, "input_ids"):
+            token_ids = tokenized_output.input_ids
+
+        if hasattr(token_ids, "tolist"):
+            token_ids = token_ids.tolist()
+
+        if isinstance(token_ids, tuple):
+            token_ids = list(token_ids)
+
+        if isinstance(token_ids, list) and len(token_ids) == 1 and isinstance(token_ids[0], (list, tuple)):
+            token_ids = list(token_ids[0])
+
+        if not isinstance(token_ids, list):
+            raise TypeError(f"token_ids must be list-like token ids, got {type(token_ids).__name__}: {token_ids!r}")
+
+        normalized_ids = []
+        for token_id in token_ids:
+            if hasattr(token_id, "item"):
+                token_id = token_id.item()
+            try:
+                normalized_ids.append(int(token_id))
+            except (TypeError, ValueError) as exc:
+                raise TypeError(
+                    f"token_id must be int-convertible, got {type(token_id).__name__}: {token_id!r}"
+                ) from exc
+        return normalized_ids
+
 
 try:
     from jinja2.exceptions import TemplateError as _JinjaTemplateError

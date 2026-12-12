@@ -290,7 +290,6 @@ openjiuwen/agent_evolving/agent_rl/online/judge/ lideyang
 openjiuwen/agent_evolving/agent_rl/online/lora_client.py lideyang
 openjiuwen/agent_evolving/agent_rl/online/lora_runtime.py lideyang
 openjiuwen/agent_evolving/agent_rl/online/rail/ lideyang
-openjiuwen/agent_evolving/agent_rl/online/scheduler/ lideyang
 openjiuwen/agent_evolving/agent_rl/online/service.py lideyang
 openjiuwen/agent_evolving/agent_rl/online/task_registry.py lideyang
 openjiuwen/agent_evolving/agent_rl/online/training_process.py lideyang
