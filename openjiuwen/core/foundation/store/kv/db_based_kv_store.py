@@ -4,6 +4,7 @@
 import asyncio
 import base64
 import json
+import math
 import time
 from typing import (
     Dict,
@@ -39,6 +40,24 @@ from openjiuwen.core.foundation.store.base_kv_store import (
 
 EXCLUSIVE_EXPIRY_KEY = "exclusive_expiry"
 EXCLUSIVE_VALUE_KEY = "exclusive_value"
+
+
+def _blocks_exclusive_takeover(stored_expiry: object, now: float) -> bool:
+    """Whether a stored value blocks an exclusive_set takeover of the key.
+
+    A key last written via plain set() carries no valid envelope, and
+    json.loads also parses the non-standard NaN/Infinity constants into
+    floats: those values mean "refuse takeover" rather than "expired and
+    free". A finite, non-bool expiry still in the future means the
+    exclusive lock is held and the takeover is refused. Huge ints stay on
+    the plain comparison (always in the future, refused) so the conversion
+    cannot overflow.
+    """
+    if isinstance(stored_expiry, bool) or not isinstance(stored_expiry, (int, float)):
+        return True
+    if isinstance(stored_expiry, float) and not math.isfinite(stored_expiry):
+        return True
+    return stored_expiry > now
 
 
 class Base(DeclarativeBase):
@@ -138,10 +157,18 @@ class DbBasedKVStore(BaseKVStore):
                 if row is not None:
                     try:
                         data = json.loads(row.value)
-                        old_expire = data.get(EXCLUSIVE_EXPIRY_KEY)
-                        if old_expire is None or old_expire > now:
-                            return False
                     except json.JSONDecodeError:
+                        return False
+                    if not isinstance(data, dict):
+                        # The key was last written via set() with a plain JSON
+                        # scalar/array: it holds no exclusive-expiry envelope.
+                        return False
+                    old_expire = data.get(EXCLUSIVE_EXPIRY_KEY)
+                    if _blocks_exclusive_takeover(old_expire, now):
+                        # The stored expiry is missing, not a number, or not
+                        # finite (no valid envelope), or the exclusive lock is
+                        # still held: refuse the takeover instead of raising
+                        # on the comparison.
                         return False
                 expire_at = now + expiry if expiry else None
                 encoded_value = self._encode_value(value)
