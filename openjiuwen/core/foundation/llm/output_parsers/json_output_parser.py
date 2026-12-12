@@ -12,6 +12,9 @@ from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessage
 from openjiuwen.core.common.logging import llm_logger, LogEventType
 
 
+_JSON_FENCE = re.compile(r"```json\r?\n(.*?)```", re.DOTALL)
+
+
 class JsonOutputParser(BaseOutputParser):
     """
     JsonOutputParser
@@ -47,7 +50,7 @@ class JsonOutputParser(BaseOutputParser):
         if not text:
             return None
 
-        match = re.search(r"```json\n(.*?)```", text, re.DOTALL)
+        match = _JSON_FENCE.search(text)
         if match:
             json_str = match.group(1).strip()
         else:
@@ -120,7 +123,7 @@ class JsonOutputParser(BaseOutputParser):
                     )
                 continue
 
-            match = re.search(r"```json\n(.*?)```", buffer, re.DOTALL)
+            match = _JSON_FENCE.search(buffer)
             if match:
                 json_str = match.group(1).strip()
                 try:
@@ -198,7 +201,7 @@ class JsonOutputParser(BaseOutputParser):
                     buffer = ""
 
         if buffer.strip():
-            match = re.search(r"```json\n(.*?)```", buffer, re.DOTALL)
+            match = _JSON_FENCE.search(buffer)
             if match:
                 json_str = match.group(1).strip()
             else:
