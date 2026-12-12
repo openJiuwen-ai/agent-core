@@ -2310,12 +2310,37 @@ def _command_matches_exclude(command: str, patterns: list[str] | None) -> bool:
         if not isinstance(pattern, str) or not pattern:
             continue
         if pattern.startswith("*"):
+            _warn_wildcard_pattern_skipped(pattern)
             continue
         if fnmatch.fnmatchcase(stripped, pattern):
             return True
         if fnmatch.fnmatchcase(first_token, pattern):
             return True
     return False
+
+
+_WILDCARD_PATTERNS_WARNED: set[str] = set()
+
+
+def _warn_wildcard_pattern_skipped(pattern: str) -> None:
+    """中间锚定的 ``*`` 模式被忽略时告警一次：宿主可能误以为它在生效。"""
+    if pattern in _WILDCARD_PATTERNS_WARNED:
+        return
+    _WILDCARD_PATTERNS_WARNED.add(pattern)
+    logger.warning(
+        "[jiuwenbox] excluded pattern %r starts with '*' and is ignored "
+        "(middle-anchored patterns match argument text and cause sandbox escapes); "
+        "use a first-word anchored pattern like 'name *' instead",
+        pattern,
+    )
+
+
+# 预路由把整条命令原样交给宿主 shell：命中模式之外的部分（``dws ; evil`` 的
+# 分号段、重定向目标）也会以宿主身份执行。含分隔符/重定向/命令替换/子表达式
+# 的命令不做预路由，留在沙箱内（宿主侧 hook 渲染后的连接器命令走专用通道，
+# 不经过预路由，不受此限制）。括号覆盖 bash 子 shell 与 PowerShell ``$()``/
+# 裸 ``(...)`` 子表达式；宁可多拦（留沙箱）也不放过。
+_PRE_ROUTE_METACHAR_RE = re.compile(r"[|;&<>()\n\r`]|\$\(")
 
 
 # ---------------------------------------------------------------------------
@@ -2355,6 +2380,25 @@ def _is_inline_shell_command(command: str) -> bool:
 def _local_fallback_allowed(policy: str, *, is_inline: bool) -> bool:
     """策略裁决：``always`` 全回落；``inline_only`` 仅内联脚本回落；``never`` 不回落。"""
     return policy == "always" or (policy == "inline_only" and is_inline)
+
+
+def _read_allow_metachar(extra: Any) -> bool:
+    """Read excluded_commands_allow_metachar from launcher extra_params.
+
+    显式 opt-in：命中 exclude 但含 shell 元字符的命令默认不预路由（留在
+    沙箱，本地回落同样禁用）。预路由把整条命令原样交给宿主 shell，元字符
+    之外的模式 payload 会以宿主身份执行；仅当部署确认 exclude 模式覆盖的
+    命令可信、且无 hook 渲染通道时才置 ``true`` 恢复旧的整条预路由行为。
+    布尔或字符串 ``true`` 均可。
+    """
+    if not isinstance(extra, dict):
+        return False
+    value = extra.get("excluded_commands_allow_metachar")
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return False
 
 
 def _item_from_payload(item: dict[str, Any]) -> FileSystemItem:
@@ -2783,18 +2827,43 @@ class JiuwenBoxShellProvider(_JiuwenBoxProviderMixin, BaseShellProvider):
         allow_fallback = _local_fallback_allowed(fallback_policy, is_inline=is_inline)
 
         # (a) Pre-route excluded commands to local execution
+        allow_metachar = _read_allow_metachar(extra)
+        metachar_blocked = False
         if _command_matches_exclude(command, exclude_patterns):
-            logger.info(
-                "[jiuwenbox] shell pre-routed to local (exclude pattern hit): %s",
-                command,
-            )
-            local_result = await _run_local_subprocess(
-                self._shell_argv(command, kwargs.get("shell_type", "auto"), local=True),
-                cwd=workdir,
-                env=environment,
-                timeout=exec_timeout,
-            )
-            return self._wrap_shell_local_result(command, cwd, timeout, local_result)
+            has_metachar = bool(_PRE_ROUTE_METACHAR_RE.search(command))
+            if has_metachar and not allow_metachar:
+                metachar_blocked = True
+                logger.warning(
+                    "[jiuwenbox] shell pre-route skipped (exclude pattern hit but "
+                    "command contains shell metacharacters): %s",
+                    command,
+                )
+                _emit_fallback_audit(
+                    domain="sandbox",
+                    op="execute_cmd",
+                    policy=fallback_policy,
+                    inline=is_inline,
+                    action_taken="reject",
+                    reason="exclude pattern hit with shell metacharacters "
+                           "(pre-route skipped; set excluded_commands_allow_metachar=true to opt in)",
+                )
+            else:
+                logger.info(
+                    "[jiuwenbox] shell pre-routed to local (exclude pattern hit%s): %s",
+                    ", metachar allowed by excluded_commands_allow_metachar" if has_metachar else "",
+                    command,
+                )
+                local_result = await _run_local_subprocess(
+                    self._shell_argv(command, kwargs.get("shell_type", "auto"), local=True),
+                    cwd=workdir,
+                    env=environment,
+                    timeout=exec_timeout,
+                )
+                return self._wrap_shell_local_result(command, cwd, timeout, local_result)
+
+        # 元字符命令即使配置了 fallback=always 也不得回落本地：local_op 捕获的是
+        # 整条原始命令，沙箱失败后回落等于绕过预路由的元字符防护（20261211 审查）。
+        pipeline_fallback = allow_fallback and not metachar_blocked
 
         result, pipeline_error = await self._run_exec_pipeline(
             sandbox_op=lambda sid: self._get_client().exec(
@@ -2813,10 +2882,10 @@ class JiuwenBoxShellProvider(_JiuwenBoxProviderMixin, BaseShellProvider):
                 env=environment,
                 timeout=exec_timeout,
             ),
-            fallback_on_failure=allow_fallback,
+            fallback_on_failure=pipeline_fallback,
         )
         if pipeline_error:
-            if explicit_policy and not allow_fallback:
+            if (explicit_policy and not allow_fallback) or metachar_blocked:
                 _emit_fallback_audit(
                     domain="sandbox",
                     op="execute_cmd",
@@ -2826,8 +2895,8 @@ class JiuwenBoxShellProvider(_JiuwenBoxProviderMixin, BaseShellProvider):
                     reason=str(pipeline_error),
                 )
                 pipeline_error = (
-                    "[SANDBOX_UNAVAILABLE_NO_FALLBACK] 沙箱不可用，按兜底策略 "
-                    f"fallback_policy={fallback_policy} 未回落本地执行"
+                    "[SANDBOX_UNAVAILABLE_NO_FALLBACK] 沙箱不可用，命令含 shell 元字符"
+                    f"或兜底策略为不回落，未回落本地执行"
                     f"（{'内联' if is_inline else '非内联'}脚本）: {pipeline_error}"
                 )
             return _build_shell_error_result("execute_cmd", pipeline_error, ExecuteCmdResult)
