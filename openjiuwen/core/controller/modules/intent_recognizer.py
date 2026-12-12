@@ -185,7 +185,7 @@ class IntentRecognizer:
                     ))
                 response = await model.invoke(
                     messages=[self._system_message] + context.get_messages(size=max_message_len),
-                    tools=toolkits.get_openai_tool_schemas()
+                    tools=toolkits.get_openai_tool_schemas(self._config.intent_type_list)
                 )
                 await context.add_messages(response)
 
