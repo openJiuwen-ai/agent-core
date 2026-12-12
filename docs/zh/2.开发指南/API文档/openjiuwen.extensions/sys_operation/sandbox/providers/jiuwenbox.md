@@ -318,7 +318,7 @@ async def execute_cmd(
 
 **行为说明**：
 
-- 命令先与 `launcher_config.extra_params["excluded_commands"]` 中的 fnmatch 模式匹配，命中则**预路由到本地** `bash -lc` 执行；
+- 命令先与 `launcher_config.extra_params["excluded_commands"]` 中的 fnmatch 模式匹配，命中则**预路由到本地** `bash -lc` 执行；命中命令含 shell 元字符（`|` `&` `;` `<` `>` `(` `)` 反引号、`$(`、换行）时跳过预路由留在沙箱——预路由把整条命令原样交给宿主 shell，模式之外的 payload（如 `dws ; evil` 的分号段）也会以宿主身份执行；此类命令同样不参与沙箱失败后的本地回落，被拦截时记录 fallback audit；确认 exclude 模式覆盖的命令可信且无宿主侧 hook 渲染通道的部署，可将 `extra_params["excluded_commands_allow_metachar"]` 置 `true` 显式恢复整条预路由；
 - 否则走 sandbox 执行；当 `extra_params["fallback_on_failure"]=True` 时，sandbox 执行失败回退本地；
 - 超时（`exit_code=124`）返回带超时提示的错误结果。
 

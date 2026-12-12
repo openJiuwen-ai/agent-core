@@ -52,7 +52,8 @@ If the JiuwenBox service uses Bearer authentication, set `JIUWENBOX_API_TOKEN`. 
 | `policy` | dict | Security policy sent when creating or recreating a sandbox. |
 | `policy_mode` | str | Policy mode used when creating or recreating a sandbox. |
 | `idle_check_interval` | int | JiuwenBox server idle-check interval; `idle_ttl_seconds` supplies the idle timeout. |
-| `excluded_commands` | List[str] | Uses `fnmatch` against shell commands. Only head-anchored patterns participate (patterns starting with `*` are ignored). Matches execute on the SDK host as-is. |
+| `excluded_commands` | List[str] | Uses `fnmatch` against shell commands. Only head-anchored patterns participate (patterns starting with `*` are ignored). Matches execute on the SDK host as-is, unless the command contains shell metacharacters (`|` `&` `;` `<` `>` `(` `)` backtick, `$(`, newline) — those stay in the sandbox and never fall back to local execution on sandbox failure, because as-is host execution would also run the payload outside the matched pattern (e.g. everything after `;` in `dws ; evil`). A fallback audit record is emitted on each rejection. |
+| `excluded_commands_allow_metachar` | bool | Explicit opt-in that restores as-is host pre-routing for exclude-matched commands containing shell metacharacters. Default `false` (rejected). Enable only when the matched commands are trusted and no host-side hook renders them first. |
 | `excluded_code` | List[str] | Uses `fnmatch` against the first line of code for local pre-routing. Independent of `excluded_commands`; unset by default (code pre-routing disabled). |
 | `fallback_on_failure` | bool | Runs on the SDK host if the sandbox execution pipeline fails. Default: `False`. |
 | `preserve_files_upload` | List[dict] | Files or directories re-uploaded after recreation. Each entry contains `host_path` and `sandbox_path`; directories may set `kind="directory"`. |
