@@ -188,7 +188,7 @@ async def write_memory_with_context(
                 content=content,
                 create_if_not_exist=True,
                 prepend_newline=append,
-                append=True,
+                append=append,
             )
             # FS backends report a failed write through the result code, not
             # an exception, so it must be checked before claiming success.
