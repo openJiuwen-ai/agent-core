@@ -6,8 +6,8 @@ import pytest
 from openjiuwen.core.foundation.llm.schema.message_chunk import (
     AssistantMessageChunk,
     ToolMessageChunk,
-    merge_parser_content,
     merge_dicts,
+    merge_parser_content,
     merge_pydantic_models,
 )
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
@@ -244,6 +244,132 @@ def test_assistant_add_merges_tool_calls_without_id():
     assert result.tool_calls[0].name == "func"
     assert result.tool_calls[0].arguments == '{"x": 1}'
     assert result.tool_calls[0].index == 0
+
+
+def test_assistant_add_merges_interleaved_id_bearing_fragments():
+    """Interleaved parallel fragments carrying ids must merge into the right call."""
+    def chunk(tool_call):
+        return AssistantMessageChunk(role="assistant", content="", tool_calls=[tool_call])
+
+    result = chunk(ToolCall(id="call_0", type="function", name="f", arguments='{"a"', index=0))
+    result = result + chunk(ToolCall(id="call_1", type="function", name="g", arguments='{"b"', index=1))
+    result = result + chunk(ToolCall(id="call_0", type="function", name="", arguments=': 1}', index=0))
+    result = result + chunk(ToolCall(id="call_1", type="function", name="", arguments=': 2}', index=1))
+
+    assert len(result.tool_calls) == 2
+    assert result.tool_calls[0].id == "call_0"
+    assert result.tool_calls[0].arguments == '{"a": 1}'
+    assert result.tool_calls[1].id == "call_1"
+    assert result.tool_calls[1].arguments == '{"b": 2}'
+    assert [tool_call.index for tool_call in result.tool_calls] == [0, 1]
+
+
+def test_assistant_add_merges_interleaved_index_only_fragments():
+    """OpenAI-style id-less fragments carry index; merge by it, not by last call."""
+    def chunk(tool_call):
+        return AssistantMessageChunk(role="assistant", content="", tool_calls=[tool_call])
+
+    result = chunk(ToolCall(id="call_0", type="function", name="f", arguments='{"a"', index=0))
+    result = result + chunk(ToolCall(id="call_1", type="function", name="g", arguments='{"b"', index=1))
+    result = result + chunk(ToolCall(id=None, type="function", name="", arguments=': 1}', index=0))
+    result = result + chunk(ToolCall(id=None, type="function", name="", arguments=': 2}', index=1))
+
+    assert len(result.tool_calls) == 2
+    assert result.tool_calls[0].id == "call_0"
+    assert result.tool_calls[0].arguments == '{"a": 1}'
+    assert result.tool_calls[1].id == "call_1"
+    assert result.tool_calls[1].arguments == '{"b": 2}'
+
+
+def test_assistant_add_routes_idless_fragments_after_renumbered_parallel_call():
+    """A provider may emit all fragments with index 0: opening chunks carry ids,
+    continuation chunks do not. The second id-less fragment must continue the
+    call whose id was just revealed, not the first call it was renumbered past."""
+    def chunk(tool_call):
+        return AssistantMessageChunk(role="assistant", content="", tool_calls=[tool_call])
+
+    result = chunk(ToolCall(id="call_1", type="function", name="f", arguments='{"a"', index=0))
+    result = result + chunk(ToolCall(id=None, type="function", name="", arguments=': 1}', index=0))
+    result = result + chunk(ToolCall(id="call_2", type="function", name="g", arguments='{"b"', index=0))
+    result = result + chunk(ToolCall(id=None, type="function", name="", arguments=': 2}', index=0))
+
+    assert len(result.tool_calls) == 2
+    assert result.tool_calls[0].id == "call_1"
+    assert result.tool_calls[0].arguments == '{"a": 1}'
+    assert result.tool_calls[1].id == "call_2"
+    assert result.tool_calls[1].arguments == '{"b": 2}'
+    assert [tool_call.index for tool_call in result.tool_calls] == [0, 1]
+
+
+def test_assistant_add_reveals_id_for_accumulated_idless_call():
+    """A fragment carrying an id reveals the id of an earlier id-less call at
+    the same provider index; later id-less fragments keep appending to it."""
+    def chunk(tool_call):
+        return AssistantMessageChunk(role="assistant", content="", tool_calls=[tool_call])
+
+    result = chunk(ToolCall(id=None, type="function", name="f", arguments='{"a"', index=0))
+    result = result + chunk(ToolCall(id="call_0", type="function", name="", arguments=': 1, "b"', index=0))
+
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].id == "call_0"
+    assert result.tool_calls[0].arguments == '{"a": 1, "b"'
+
+    result = result + chunk(ToolCall(id=None, type="function", name="", arguments=': 2}', index=0))
+
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].id == "call_0"
+    assert result.tool_calls[0].arguments == '{"a": 1, "b": 2}'
+
+
+def test_assistant_add_id_without_index_falls_back_to_idless_call():
+    """Some providers carry the id only on continuation fragments and omit the
+    index there. Such a fragment must fall back to the most recent id-less
+    call (revealing its id) instead of pushing a ghost duplicate call with
+    truncated arguments."""
+    def chunk(tool_call):
+        return AssistantMessageChunk(role="assistant", content="", tool_calls=[tool_call])
+
+    result = chunk(ToolCall(id=None, type="function", name="f", arguments='{"a"', index=0))
+    result = result + chunk(ToolCall(id="call_0", type="function", name="", arguments=': 1}', index=None))
+
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].id == "call_0"
+    assert result.tool_calls[0].arguments == '{"a": 1}'
+    assert result.tool_calls[0].index == 0
+
+
+def test_assistant_add_id_without_index_pushes_new_call_without_idless_candidate():
+    """The no-index fallback only targets id-less calls still awaiting their
+    id: when every accumulated call already carries an id, an id-bearing
+    fragment without index opens a new call."""
+    def chunk(tool_call):
+        return AssistantMessageChunk(role="assistant", content="", tool_calls=[tool_call])
+
+    result = chunk(ToolCall(id="call_0", type="function", name="f", arguments='{"a"', index=0))
+    result = result + chunk(ToolCall(id="call_1", type="function", name="g", arguments='{"b"', index=None))
+
+    assert len(result.tool_calls) == 2
+    assert result.tool_calls[0].id == "call_0"
+    assert result.tool_calls[0].arguments == '{"a"'
+    assert result.tool_calls[1].id == "call_1"
+    assert result.tool_calls[1].arguments == '{"b"'
+
+
+def test_assistant_add_renumbers_colliding_index_to_next_free_slot():
+    """Renumbering on provider-index collision must not produce a duplicate
+    stored index: it takes the next free slot instead of len(tool_calls)."""
+    def chunk(tool_call):
+        return AssistantMessageChunk(role="assistant", content="", tool_calls=[tool_call])
+
+    result = chunk(ToolCall(id="call_0", type="function", name="f", arguments='{"a"', index=1))
+    result = result + chunk(ToolCall(id="call_1", type="function", name="g", arguments='{"b"', index=1))
+
+    assert len(result.tool_calls) == 2
+    indexes = [tool_call.index for tool_call in result.tool_calls]
+    assert len(set(indexes)) == len(indexes)
+    assert result.tool_calls[1].provider_index == 1
+    result = result + chunk(ToolCall(id=None, type="function", name="", arguments=': 2}', index=1))
+    assert result.tool_calls[1].arguments == '{"b": 2}'
 
 
 def test_assistant_add_copies_tool_call_with_index():
