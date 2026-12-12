@@ -292,6 +292,80 @@ class TestTaskManager(unittest.IsolatedAsyncioTestCase):
         result = await self.task_manager.pop_task(task_filter=TaskFilter(priority="highest"))
         self.assertEqual(result, [])
 
+    async def test_pop_task_highest_skips_emptied_priority_bucket(self):
+        """pop_task("highest") must fall through emptied priority buckets.
+
+        Task removal only drops ids from the priority index without deleting
+        emptied bucket keys, so selecting max(keys) alone returned [] once the
+        top bucket was drained and starved every lower-priority task until a
+        new top-priority task happened to be added.
+        """
+        high = Task(session_id="session1", task_id="high", task_type="test_task",
+                    description="High", priority=5, status=TaskStatus.SUBMITTED)
+        low = Task(session_id="session1", task_id="low", task_type="test_task",
+                   description="Low", priority=1, status=TaskStatus.SUBMITTED)
+        await self.task_manager.add_task([high, low])
+
+        first = await self.task_manager.pop_task(task_filter=TaskFilter(priority="highest"))
+        self.assertEqual([t.task_id for t in first], ["high"])
+
+        second = await self.task_manager.pop_task(task_filter=TaskFilter(priority="highest"))
+        self.assertEqual([t.task_id for t in second], ["low"])
+
+    async def test_pop_task_highest_after_remove_skips_emptied_bucket(self):
+        """The emptied-bucket state also arises via remove_task, same starvation."""
+        high = Task(session_id="session1", task_id="high", task_type="test_task",
+                    description="High", priority=5, status=TaskStatus.SUBMITTED)
+        low = Task(session_id="session1", task_id="low", task_type="test_task",
+                   description="Low", priority=1, status=TaskStatus.SUBMITTED)
+        await self.task_manager.add_task([high, low])
+
+        await self.task_manager.remove_task(task_filter=TaskFilter(task_id="high"))
+
+        result = await self.task_manager.pop_task(task_filter=TaskFilter(priority="highest"))
+        self.assertEqual([t.task_id for t in result], ["low"])
+
+    async def test_pop_task_highest_applies_filters_per_bucket(self):
+        """The caller's status/user_id filters must apply per priority bucket.
+
+        A top bucket whose tasks all fail those filters must not mask matching
+        tasks in lower buckets: pop_task(TaskFilter(priority="highest",
+        user_id="bob")) with a top bucket full of alice's tasks has to return
+        bob's lower-priority task instead of [].
+        """
+        other = Task(session_id="session1", task_id="other", task_type="test_task",
+                     description="Other user", priority=5, status=TaskStatus.SUBMITTED)
+        other.metadata = {"user_id": "alice"}
+        mine = Task(session_id="session1", task_id="mine", task_type="test_task",
+                    description="Mine", priority=1, status=TaskStatus.SUBMITTED)
+        mine.metadata = {"user_id": "bob"}
+        await self.task_manager.add_task([other, mine])
+
+        result = await self.task_manager.pop_task(
+            task_filter=TaskFilter(priority="highest", user_id="bob"))
+        self.assertEqual([t.task_id for t in result], ["mine"])
+
+    async def test_pop_task_highest_does_not_mutate_caller_filter(self):
+        """pop_task("highest") must not rewrite the caller's TaskFilter.priority.
+
+        A reused filter pinned to the resolved concrete priority would stop
+        downgrading on the next call, so the second pop with the same filter
+        must still re-scan from the top and return the remaining lower task.
+        """
+        first = Task(session_id="session1", task_id="first", task_type="test_task",
+                     description="First", priority=5, status=TaskStatus.SUBMITTED)
+        second = Task(session_id="session1", task_id="second", task_type="test_task",
+                      description="Second", priority=1, status=TaskStatus.SUBMITTED)
+        await self.task_manager.add_task([first, second])
+
+        task_filter = TaskFilter(priority="highest")
+        popped = await self.task_manager.pop_task(task_filter=task_filter)
+        self.assertEqual([t.task_id for t in popped], ["first"])
+        self.assertEqual(task_filter.priority, "highest")
+
+        again = await self.task_manager.pop_task(task_filter=task_filter)
+        self.assertEqual([t.task_id for t in again], ["second"])
+
     # ==================== Update Task Tests ====================
     async def test_update_task(self):
         """Test updating a task"""
@@ -882,10 +956,17 @@ class TestTaskManager(unittest.IsolatedAsyncioTestCase):
         # Pop multiple times concurrently
         await asyncio.gather(*[pop_highest() for _ in range(5)])
 
-        # Verify that all popped tasks have the highest priority
+        # Verify the greedy contract: each pop returned one of the then-highest
+        # priority tasks, so every popped task's priority is >= every remaining
+        # task's priority, and no task was popped twice. (Pops legitimately
+        # descend into lower buckets once a higher bucket is drained — empty
+        # buckets must not starve lower-priority tasks.)
+        remaining = await self.task_manager.get_task(task_filter=None)
         if popped_tasks:
-            max_priority = max(t.priority for t in popped_tasks)
-            self.assertTrue(all(t.priority == max_priority for t in popped_tasks))
+            self.assertEqual(len({t.task_id for t in popped_tasks}), len(popped_tasks))
+            min_popped = min(t.priority for t in popped_tasks)
+            max_remaining = max((t.priority for t in remaining), default=0)
+            self.assertGreaterEqual(min_popped, max_remaining)
 
     async def test_parallel_get_operations(self):
         """Test concurrent get operations"""
