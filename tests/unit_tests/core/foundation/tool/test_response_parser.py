@@ -235,3 +235,43 @@ def test_parse_none_bytes_text():
     parser = TextResponseParser()
     result = parser.parse(None, **{"Content-Type": "text/plain"})
     assert result == ""
+
+
+def test_json_parser_accepts_media_type_parameters():
+    """Test +json and standard JSON media types with parameters like charset."""
+    parser = JsonResponseParser()
+    assert parser.can_parse("application/problem+json; charset=utf-8", 400) is True
+    assert parser.can_parse("application/hal+json; charset=utf-8", 200) is True
+    assert parser.can_parse("application/vnd.api+json; charset=UTF-8", 200) is True
+    assert parser.can_parse("text/x-json; charset=utf-8", 200) is True
+    assert parser.can_parse("application/javascript; charset=utf-8", 200) is True
+
+    registry = ParserRegistry()
+    parsed = registry.parse(
+        {"Content-Type": "application/problem+json; charset=utf-8"},
+        b'{"title": "Bad Request", "status": 400}',
+        400,
+    )
+    assert parsed == {"title": "Bad Request", "status": 400}
+
+
+def test_text_parser_case_insensitive_and_media_type_parameters():
+    """Test TextResponseParser normalizes case, strips parameters, and handles None."""
+    parser = TextResponseParser()
+    assert parser.can_parse("TEXT/PLAIN; charset=utf-8", 200) is True
+    assert parser.can_parse("Text/Html; charset=UTF-8", 200) is True
+    assert parser.can_parse("Application/XML; charset=utf-8", 200) is True
+    assert parser.can_parse("application/x-www-form-urlencoded; charset=utf-8", 200) is True
+    assert parser.can_parse(None, 200, Accept="text/plain") is True
+    assert parser.can_parse(None, 200) is False
+
+    registry = ParserRegistry()
+    assert registry.parse({"Content-Type": "TEXT/PLAIN; charset=utf-8"}, b"hello", 200) == "hello"
+    assert (
+        registry.parse(
+            {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"},
+            b"a=1&b=2",
+            200,
+        )
+        == "a=1&b=2"
+    )
