@@ -21,13 +21,18 @@ if TYPE_CHECKING:
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.common.constants.constant import INTERACTION
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.tool import Input, Output, Tool, ToolCard
 from openjiuwen.core.foundation.tool.base import render_payload_text
 from openjiuwen.core.foundation.tool.timeout import resolve_subagent_timeout
 from openjiuwen.core.session import get_current_session
 from openjiuwen.core.session.agent import Session, create_agent_session
+from openjiuwen.core.session.interaction.interaction import InteractionOutput
+from openjiuwen.core.session.stream.base import OutputSchema
 from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
+from openjiuwen.core.single_agent.interrupt.response import ToolCallInterruptRequest
+from openjiuwen.core.single_agent.interrupt.state import DelegatedToolInterrupt, SUBAGENT_RESUME_INPUTS_KEY
 from openjiuwen.core.single_agent.rail.base import (
     bind_usage_delegation,
     build_usage_delegation_attribution,
@@ -127,9 +132,9 @@ async def _run_subagent_with_observable_stream(
     """Run a subagent through its public stream while returning invoke-style output.
 
     Builtin DeepAgent subagents expose both ``invoke`` and ``stream``.  The
-    streaming path is required for truthful first-token and generation timing;
-    chunks stay inside this task tool and only the terminal answer is returned
-    to the parent agent.  Third-party test/adaptor agents that only implement
+    streaming path is required for truthful first-token and generation timing.
+    Output stays inside this tool until the child returns an answer or pauses
+    for host input. Third-party adaptor agents that only implement
     ``invoke`` retain their existing behavior.
     """
     invoke_kwargs = {"session": session} if session is not None else {}
@@ -138,11 +143,20 @@ async def _run_subagent_with_observable_stream(
         return await subagent.invoke(inputs, **invoke_kwargs)
 
     output_parts: list[str] = []
+    pauses: list[OutputSchema] = []
     terminal_result: dict[str, Any] | None = None
     chunks = stream(inputs, **invoke_kwargs)
     stream_context = aclosing(chunks) if callable(getattr(chunks, "aclose", None)) else nullcontext(chunks)
     async with stream_context:
         async for chunk in chunks:
+            if (
+                isinstance(chunk, OutputSchema) and chunk.type == INTERACTION
+                and isinstance(chunk.payload, InteractionOutput)
+                and isinstance(chunk.payload.value, ToolCallInterruptRequest)
+                and chunk.payload.value.interrupt_id
+            ):
+                pauses.append(chunk)
+                continue
             chunk_type = getattr(chunk, "type", None)
             payload = getattr(chunk, "payload", None)
             if isinstance(chunk, dict):
@@ -164,6 +178,8 @@ async def _run_subagent_with_observable_stream(
                 if isinstance(content, str):
                     terminal_result["output"] = content
 
+    if terminal_result is None and pauses:
+        return {"result_type": "interrupt", "state": pauses, "interrupt_ids": [item.payload.id for item in pauses]}
     if terminal_result is None:
         terminal_result = {
             "output": "".join(output_parts),
@@ -209,6 +225,8 @@ class TaskTool(Tool):
     session to prevent context pollution, and returns the subagent's
     final output after task completion.
     """
+
+    accepts_tool_callback_context = True
 
     def __init__(
         self,
@@ -1049,8 +1067,9 @@ class TaskTool(Tool):
         parent_session: Session,
         browser_query: _BrowserQueryContext | None,
         affinity_enabled: bool,
+        can_resume_tool_interrupt: bool = False,
         cua_resume_task_id: str = "",
-    ) -> ToolOutput:
+    ) -> ToolOutput | DelegatedToolInterrupt:
         succeeded = False
         child_session: Session | None = None
         parent_subject = current_execution_subject()
@@ -1132,6 +1151,8 @@ class TaskTool(Tool):
                         parent_invocation_id=parent_invocation_id,
                         session=child_session,
                     )
+                if can_resume_tool_interrupt and result.get("result_type") == "interrupt":
+                    return DelegatedToolInterrupt(result, child_session_id=sub_session_id)
                 succeeded = True
                 return self._build_task_output(
                     result,
@@ -1248,7 +1269,7 @@ class TaskTool(Tool):
             parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
         )
 
-    async def invoke(self, inputs: Input, **kwargs) -> ToolOutput:
+    async def invoke(self, inputs: Input, **kwargs) -> ToolOutput | DelegatedToolInterrupt:
         """Execute task by delegating to a subagent.
 
         Args:
@@ -1269,6 +1290,13 @@ class TaskTool(Tool):
             )
 
         normalized_type, task_description, resume_task_id, browser_capabilities = self._parse_invocation_inputs(inputs)
+        callback = kwargs.get("_tool_callback_context")
+        tool_call = getattr(getattr(callback, "inputs", None), "tool_call", None)
+        call_id = getattr(tool_call, "id", None)
+        can_resume_tool_interrupt = bool(call_id) and normalized_type not in _EXPLICIT_RESUME_SUBAGENT_TYPES
+        child_resume = None
+        if can_resume_tool_interrupt:
+            child_resume = callback.extra.get(SUBAGENT_RESUME_INPUTS_KEY, {}).get(call_id)
         runtime_parent_session_id = parent_session.get_session_id()
         affinity_enabled = kv_cache_subagent_lifecycle.affinity_enabled(self.parent_agent)
         parent_cache_id = runtime_parent_session_id
@@ -1300,7 +1328,9 @@ class TaskTool(Tool):
                 StatusCode.TOOL_TASK_TOOL_INVOKED,
                 reason=str(exc),
             ) from exc
-        if affinity_enabled and not resume_task_id:
+        if child_resume is not None:
+            sub_session_id, task_description = child_resume
+        elif affinity_enabled and not resume_task_id:
             sub_session_id = kv_cache_subagent_lifecycle.scope_sub_session_id(
                 sub_session_id,
                 runtime_parent_session_id=runtime_parent_session_id,
@@ -1350,6 +1380,7 @@ class TaskTool(Tool):
                     parent_session=parent_session,
                     browser_query=browser_query,
                     affinity_enabled=affinity_enabled,
+                    can_resume_tool_interrupt=can_resume_tool_interrupt,
                     cua_resume_task_id=(resume_task_id if normalized_type == "cua_agent" else ""),
                 )
         except TimeoutError:
