@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.retrieval import AgenticRetriever, GraphRetriever, RetrievalResult, Retriever
 
@@ -466,19 +467,16 @@ class TestAgenticRetriever:
 
 
 @pytest.mark.asyncio
-async def test_agentic_retriever_rejects_bool_top_k():
-    from unittest.mock import MagicMock
-    from openjiuwen.core.common.exception.errors import BaseError
-    from openjiuwen.core.retrieval.retriever.agentic_retriever import AgenticRetriever
-
-    mock_retriever = MagicMock()
-    mock_retriever.index_type = "vector"
+async def test_agentic_retriever_rejects_bool_top_k(mock_graph_retriever, mock_llm_client):
     retriever = AgenticRetriever(
-        graph_retriever=mock_retriever,
-        llm_client=MagicMock(),
-        llm_model_name="test-model",
+        retriever=mock_graph_retriever,
+        llm_client=mock_llm_client,
+        max_iter=1,
     )
-    with pytest.raises(BaseError):
+    with pytest.raises(BaseError) as exc_true:
         await retriever.retrieve("hello", top_k=True)
-    with pytest.raises(BaseError):
+    assert exc_true.value.code == StatusCode.RETRIEVAL_RETRIEVER_TOP_K_INVALID.code
+
+    with pytest.raises(BaseError) as exc_false:
         await retriever.retrieve("hello", top_k=False)
+    assert exc_false.value.code == StatusCode.RETRIEVAL_RETRIEVER_TOP_K_INVALID.code
