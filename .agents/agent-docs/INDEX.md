@@ -29,6 +29,7 @@ legacy_module_anchors:
 | [agent_teams/observability](#module-agent_teams-observability) |
 | [agent_teams/tools](#module-agent_teams-tools) |
 | [agent_teams/workflow](#module-agent_teams-workflow) |
+| [agent_teams/worktree](#module-agent_teams-worktree) |
 | [core](#module-core) |
 | [core.extension](#module-core-extension) |
 | [core.runner.resources_manager](#module-core-runner-resources_manager) |
@@ -433,6 +434,14 @@ legacy_module_anchors:
 | [SDD-0031](designs/proposals/SDD-0031-teammate-swarmflow-orchestration/design.md) | D | 集群模式teammate支持swarmflow工具 | @xiajing | — |
 | [B_20261102_1120_avatar-child-session-trace-root](bugfix/agent_teams/B_20261102_1120_avatar-child-session-trace-root.md) | B | Swarmflow avatar child session 找不到 Team 轨迹 root | wangcan103 | 无独立 D：普通缺陷修复；沿用 S_18 的 session 隔离契约，无独立设计 |
 
+<a id="module-agent_teams-worktree"></a>
+
+## agent_teams/worktree
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261202_1232_deepagent-turn-cwd](bugfix/harness/B_20261202_1232_deepagent-turn-cwd.md) | B | Restore the configured workspace on independent DeepAgent turns | wangjianyu | 无独立 D：Restores the configured directory contract across turns using the existing task-local state. |
+
 <a id="module-core"></a>
 
 ## core
@@ -503,6 +512,7 @@ legacy_module_anchors:
 |---|---|---|---|---|
 | [D-20261125-1725-team-prompt-event-identity](designs/active/D-20261125-1725-team-prompt-event-identity/design.md) | D | Team 子 Agent Prompt 事件与复合身份恢复设计方案 | yangzequ | — |
 | [F_20261125_1828_team-prompt-event-identity](features/F_20261125_1828_team-prompt-event-identity.md) | F | Team 成员 Prompt 事件的身份隔离 | yangzequ | [D-20261125-1725-team-prompt-event-identity](designs/active/D-20261125-1725-team-prompt-event-identity/design.md) |
+| [B_20261202_1232_deepagent-turn-cwd](bugfix/harness/B_20261202_1232_deepagent-turn-cwd.md) | B | Restore the configured workspace on independent DeepAgent turns | wangjianyu | 无独立 D：Restores the configured directory contract across turns using the existing task-local state. |
 
 <a id="module-core-foundation-llm"></a>
 
@@ -643,6 +653,7 @@ legacy_module_anchors:
 |---|---|---|---|---|
 | [F_20261104_1720_tool-execution-environment](features/F_20261104_1720_tool-execution-environment.md) | F | 工具执行环境作用域 | alan_cheng | 无独立 D：无独立 D；在现有 harness 工具调用与 team 会话存储契约上的小范围扩展。 |
 | [B_20261104_2054_recovered-context-seed-and-execution-environment](bugfix/agent_teams/B_20261104_2054_recovered-context-seed-and-execution-environment.md) | B | 冷恢复后成员策略 seed 与执行环境传递修复 | alan_cheng | 无独立 D：无独立 D；修复 F_20261104_1720_tool-execution-environment / F_20261104_1721_session-execution-settings 在冷恢复与远程调用路径上的遗漏。 |
+| [B_20261202_1232_deepagent-turn-cwd](bugfix/harness/B_20261202_1232_deepagent-turn-cwd.md) | B | Restore the configured workspace on independent DeepAgent turns | wangjianyu | 无独立 D：Restores the configured directory contract across turns using the existing task-local state. |
 
 <a id="module-core-workflow"></a>
 
@@ -778,6 +789,7 @@ legacy_module_anchors:
 | [B_20261117_2130_subagent-type-name-variants](bugfix/harness/B_20261117_2130_subagent-type-name-variants.md) | B | subagent_type 名称机械变体导致子代理委派失败 | mulderlover | 无独立 D：确定性名称归一化缺陷修复，无独立设计；只映射到已注册/已允许名称，不做模糊匹配 |
 | [B_20261126_2055_lsp-client-crash-reporting](bugfix/harness/B_20261126_2055_lsp-client-crash-reporting.md) | B | LSP 客户端 EOF 崩溃不上报、超时请求条目泄漏与 Windows 文件 URI 未编码 | linghb | 无独立 D：对 LSP 客户端通信层的三处确定性缺陷修复，不改变对外契约，无需独立设计。 |
 | [B_20261201_1844_team-memory-background-close](bugfix/harness/B_20261201_1844_team-memory-background-close.md) | B | 团队收尾与记忆后台写入解耦 | Wang Tao | 无独立 D：按已确认的缺陷修复方案调整 Team 清理，不新增持久化队列或抽取接口。 |
+| [B_20261202_1232_deepagent-turn-cwd](bugfix/harness/B_20261202_1232_deepagent-turn-cwd.md) | B | Restore the configured workspace on independent DeepAgent turns | wangjianyu | 无独立 D：Restores the configured directory contract across turns using the existing task-local state. |
 | [B_20261203_1800_bilingual-persona](bugfix/harness/B_20261203_1800_bilingual-persona.md) | B | persona / instruction / AGENT 假双语导致英文会话仍注入中文人设 | cursor-agent | 无独立 D：无独立 D；契约修订见 S_13_resources-packages；关联 GitCode |
 | [B_20261210_0038_agent-stream-mode-selection](bugfix/harness/B_20261210_0038_agent-stream-mode-selection.md) | B | Agent stream subscriptions returned unselected writer channels | wangjianyu | 无独立 D：Restores the existing native stream subscription contract. |
 | [B_20261211_1126_extension-hot-load-cancel-rollback](bugfix/harness/B_20261211_1126_extension-hot-load-cancel-rollback.md) | B | 插件热加载取消后回滚已绑定资源 | liangfuqi | 无独立 D：对现有 S_13 绑定/撤销契约内失败语义的小范围修复，未建立独立 D 文档。 |
