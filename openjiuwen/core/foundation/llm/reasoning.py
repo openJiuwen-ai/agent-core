@@ -371,13 +371,15 @@ def _anthropic_reasoning_plan(
     if provider == "vllm":
         return _vllm_enable_thinking_plan(reasoning)
     profile = find_reasoning_profile(provider, model)
-    if profile is not None:
+    if profile is not None and not (provider == "openrouter" and profile.provider != "openrouter"):
         return _profile_reasoning_plan(
             profile,
             protocol=LLMApiMode.AnthropicMessages.value,
             model=model,
             reasoning=reasoning,
         )
+    if provider == "openrouter":
+        return _openrouter_reasoning_plan(model.lower(), reasoning)
     return _standard_anthropic_reasoning_plan(reasoning)
 
 
@@ -421,7 +423,7 @@ def _openai_chat_reasoning_plan(
     if client_config is not None and _is_deepseek(client_config):
         provider = "deepseek"
     profile = find_reasoning_profile(provider, model)
-    if profile is not None:
+    if profile is not None and not (provider == "openrouter" and profile.provider != "openrouter"):
         return _profile_reasoning_plan(
             profile,
             protocol=LLMApiMode.ChatCompletions.value,
