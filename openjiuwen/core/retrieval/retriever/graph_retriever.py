@@ -33,7 +33,6 @@ class TripleBeamSearch:
         max_length: int = 2,
         encoder_batch_size: int = 256,
         retrieve_mode: Optional[str] = None,
-        filters: Optional[dict | QueryExpr] = None,
         **kwargs,
     ) -> None:
         if max_length < 1:
@@ -50,9 +49,6 @@ class TripleBeamSearch:
         self.embed_model = retriever.embed_model if hasattr(retriever, "embed_model") else None
         # HybridRetriever / VectorRetriever from get_retriever_for_mode lack index_type; graph passes this.
         self.retrieve_mode = retrieve_mode
-        # Expansion candidates must stay inside the caller's filter scope, otherwise
-        # the beam search pulls triples no query asked for.
-        self.filters = filters
 
     @staticmethod
     def _cosine_scores(query_vec, cand_vecs):
@@ -203,12 +199,17 @@ class TripleBeamSearch:
         if mode == "bm25":
             mode = "sparse"
 
-        # Use retrieve method instead of SearchQuery
+        # Use retrieve method instead of SearchQuery.
+        # No filters here on purpose: filters come from RetrievalConfig and describe
+        # chunk metadata, while triple records only carry doc_id / chunk_id / triple /
+        # chunk_index. Pushing chunk filters into the triple collection returns nothing
+        # (missing field -> empty result), which silently kills graph expansion. The
+        # caller's scope is preserved by seeding the search from already-filtered
+        # chunks and by filtering the chunks backfilled from these triples.
         nodes = await self.retriever.retrieve(
             query=query_str,
             top_k=self.num_candidates_per_beam,
             mode=mode,
-            filters=self.filters,
         )
 
         ret = []
@@ -400,7 +401,9 @@ class GraphRetriever(Retriever):
             top_k: Number of results to return
             score_threshold: Score threshold
             mode: Retrieval mode (must be compatible with index_type)
-            filters: Metadata filter conditions, forwarded to every chunk fetch
+            filters: Chunk metadata filter conditions, applied to chunk retrieval and
+                to the chunks graph expansion backfills. Not applied to triple search,
+                whose collection does not carry chunk metadata fields.
             **kwargs: Additional parameters (may include graph_hops, etc.)
 
         Returns:
@@ -461,7 +464,8 @@ class GraphRetriever(Retriever):
             triples: Optional pre-fetched triples (if None, will fetch from chunks)
             topk: Final return count
             mode: Retrieval mode
-            filters: Metadata filter conditions, forwarded to every chunk fetch
+            filters: Chunk metadata filter conditions, applied to the sparse fallback and
+                to the chunks backfilled from expanded triples.
 
         Returns:
             List of expanded retrieval results
@@ -502,7 +506,6 @@ class GraphRetriever(Retriever):
             triple_beam_search = TripleBeamSearch(
                 retriever=triple_retriever,
                 retrieve_mode=mode,
-                filters=filters,
                 **kwargs,
             )
             beams = await triple_beam_search.beam_search(query, triples)
@@ -524,7 +527,7 @@ class GraphRetriever(Retriever):
                 expanded_triples.append(beam[col])
 
         # Fetch chunks based on expanded triples
-        new_chunks = await self._fetch_chunks(expanded_triples, mode)
+        new_chunks = await self._fetch_chunks(expanded_triples, mode, filters=filters)
         logger.info(
             "[graph] Graph expansion beam results: triples=%d additional_chunks=%d",
             len(expanded_triples),
@@ -693,10 +696,27 @@ class GraphRetriever(Retriever):
 
         return results
 
+    @staticmethod
+    def _chunk_in_filter_scope(chunk: RetrievalResult, filters: dict) -> bool:
+        """Check a backfilled chunk against chunk-level metadata filters."""
+        for key, expected in filters.items():
+            actual = chunk.metadata.get(key) if chunk.metadata else None
+            if actual is None and key == "doc_id":
+                actual = chunk.doc_id
+            elif actual is None and key == "chunk_id":
+                actual = chunk.chunk_id
+            if isinstance(expected, (list, tuple, set)):
+                if actual not in expected:
+                    return False
+            elif actual != expected:
+                return False
+        return True
+
     async def _fetch_chunks(
         self,
         triples: List[RetrievalResult],
         mode: Literal["vector", "sparse", "hybrid"] = "hybrid",
+        filters: Optional[dict | QueryExpr] = None,
     ) -> List[RetrievalResult]:
         """
         Fetch chunks based on triples metadata.
@@ -704,6 +724,9 @@ class GraphRetriever(Retriever):
         Args:
             triples: List of triple retrieval results
             mode: Retrieval mode
+            filters: Chunk metadata filter conditions. Beam search may walk to triples
+                of chunks outside the caller's filter scope; those backfilled chunks
+                are dropped here so graph expansion cannot widen the result scope.
 
         Returns:
             List of chunk retrieval results
@@ -791,6 +814,18 @@ class GraphRetriever(Retriever):
             if node is None:
                 continue
             chunks.append(node)
+
+        # Keep expansion inside the caller's scope. QueryExpr filters are left to the
+        # store (chunk_id lookups already run against the filtered collection); only
+        # dict filters can be checked locally without re-implementing the evaluator.
+        if isinstance(filters, dict) and filters:
+            in_scope = [chunk for chunk in chunks if self._chunk_in_filter_scope(chunk, filters)]
+            if len(in_scope) != len(chunks):
+                logger.info(
+                    "[graph] Dropped %d backfilled chunk(s) outside filter scope",
+                    len(chunks) - len(in_scope),
+                )
+            chunks = in_scope
 
         return chunks
 
