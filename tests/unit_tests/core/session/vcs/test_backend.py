@@ -103,3 +103,40 @@ async def test_truncate_drops_after(kind, tmp_path):
     assert await backend.get_snapshot("s_low") is not None
     assert await backend.get_snapshot("s_high") is None
     assert {c.commit_id for c in await backend.list_commits()} == {"c_low"}
+
+@pytest.mark.asyncio
+async def test_jsonl_append_recovers_after_torn_tail(tmp_path):
+    """A torn write (partial line, no newline) must not poison later appends.
+
+    Regression for _append_line appending after an unterminated trailing
+    line, which glued new events onto the corrupt line and made _read_log
+    drop every event after it.
+    """
+    backend = _backend("jsonl", tmp_path)
+    await backend.append_log(_entry(1))
+    # Simulate a crash mid-append: a partial line without a trailing newline.
+    with open(backend._log_path, "a", encoding="utf-8") as handle:
+        handle.write('{"event_id": 3, "kind": "stat')
+    # Later events must stay readable after the torn tail is isolated.
+    await backend.append_log(_entry(4))
+    await backend.append_log(_entry(5))
+    entries = await backend.read_log()
+    assert [e.event_id for e in entries] == [1, 4, 5]
+
+@pytest.mark.asyncio
+async def test_jsonl_truncate_keeps_events_after_corrupt_line(tmp_path):
+    """Truncate must share the read recovery semantics: a corrupt line is
+    skipped, not a stop boundary, otherwise rewind would permanently drop
+    valid events that sit after a torn tail (regression)."""
+    backend = _backend("jsonl", tmp_path)
+    await backend.append_log(_entry(1))
+    # Simulate a crash mid-append: a partial line without a trailing newline.
+    with open(backend._log_path, "a", encoding="utf-8") as handle:
+        handle.write('{"event_id": 3, "kind": "stat')
+    await backend.append_log(_entry(4))
+    await backend.append_log(_entry(5))
+
+    await backend.truncate(after_event_id=5)
+
+    entries = await backend.read_log()
+    assert [e.event_id for e in entries] == [1, 4, 5]
