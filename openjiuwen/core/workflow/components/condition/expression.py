@@ -389,6 +389,7 @@ def _evaluate_compare(node: ast.Compare, runtime: dict) -> Any:
         right = _evaluate_ast(right, runtime)
         if not _compare_values(left, right, operation):
             return False
+        left = right
     return True
 
 
