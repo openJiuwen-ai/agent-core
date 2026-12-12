@@ -10,5 +10,5 @@
 | [`openjiuwen.harness`](./openjiuwen.harness.README.md) | Agent Harness 框架：DeepAgent，内置规划、上下文管理、子智能体生成、Rails、工具和长期记忆。 |
 | [`openjiuwen.agent_evolving`](./openjiuwen.agent_evolving.README.md) | 自演化框架：在线 RL 训练、经验库、信号采集与轨迹管理。 |
 | [`openjiuwen.extensions`](./openjiuwen.extensions.README.md) | 可选扩展：如 message_queue。 |
-| [`openjiuwen.auto_harness`](./openjiuwen.auto_harness.README.md) | 自主优化 harness 框架的编码 agent：orchestrator、pipeline、阶段、护栏与经验库。 |
+| [`openjiuwen.rsi.harness_rsi.auto_harness`](./openjiuwen.auto_harness.README.md) | 自主优化 harness 框架的编码 agent：orchestrator、pipeline、阶段、护栏与经验库。 |
 
