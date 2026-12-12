@@ -221,7 +221,8 @@ class JsonOutputParser(BaseOutputParser):
             match = re.search(r"```json\n(.*?)```", rest, re.DOTALL)
             if match:
                 json_str = match.group(1).strip()
-            elif rest.startswith("{") or rest.startswith("["):
+            elif rest[:1] in '{["-0123456789tfn':
+                # 裸 JSON：对象/数组，以及 null、true/false、数字、字符串标量。
                 json_str = rest
             else:
                 return

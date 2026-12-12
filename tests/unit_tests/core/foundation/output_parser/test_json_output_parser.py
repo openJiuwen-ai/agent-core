@@ -129,6 +129,23 @@ class TestJsonOutputParser:
             parsed.append(obj)
         assert parsed == [{"n": 1}, {"n": 2}, {"n": 3}]
 
+    async def test_stream_parse_bare_json_scalars(self):
+        """流结束时的裸 JSON 标量要解析，不能只接受 { 和 [。"""
+        cases = [
+            ("null", None),
+            ("true", True),
+            ("false", False),
+            ("0.85", 0.85),
+            ("-3", -3),
+            ('"text"', "text"),
+            ("[1, 2]", [1, 2]),
+        ]
+        for chunk, expected in cases:
+            parsed = []
+            async for obj in self.parser.stream_parse(self._async_iter([chunk])):
+                parsed.append(obj)
+            assert parsed == [expected], chunk
+
     async def test_stream_parse_multiple_json_objects(self):
         """测试流式解析多个JSON对象"""
         chunks = [
