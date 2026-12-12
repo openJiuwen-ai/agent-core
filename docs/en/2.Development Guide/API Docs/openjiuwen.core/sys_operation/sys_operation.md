@@ -7,7 +7,7 @@ Defines identifiers for different modes during system operation execution.
 **Parameters**:
 
 * **LOCAL**: Indicates that system operations are executed in a local environment.
-* **SANDBOX**: Indicates that system operations are executed in an isolated sandbox environment. Note: Sandbox mode is currently not supported in this version.
+* **SANDBOX** runs system operations through the configured sandbox provider.
 
 ## class LocalWorkConfig
 
@@ -32,7 +32,7 @@ class SysOperationCard(BaseCard)
 
 * **mode** ([OperationMode](#class-operationmode), optional): Execution mode. Default value: `OperationMode.LOCAL`.
 * **work_config** ([LocalWorkConfig](#class-localworkconfig), optional): Local work configuration. Default value: `None`.
-* **gateway_config** (SandboxGatewayConfig, optional): Sandbox gateway configuration. Default value: `None`.
+* **gateway_config** defaults to `None`. For `OperationMode.SANDBOX`, supply a gateway configuration with a launcher for the selected provider. [SandboxGatewayConfig](./sandbox/sandbox_config.md#class-sandboxgatewayconfig)
 
 
 
