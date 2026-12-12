@@ -110,6 +110,14 @@ _OBSERVER_JOIN_TIMEOUT_S = 5.0
 # Python 3.10+ defers loop binding to first await, so defining at import is safe.
 _REBUILD_INTRAPROCESS_LOCK = asyncio.Lock()
 
+# Per-cache-key locks serializing concurrent first get() calls for the same
+# memory directory. Without them, two coroutines each miss INDEX_CACHE, each
+# construct a manager and each run initialize() (opening the same memory.db,
+# starting duplicate watchdog observers and timers), and the later cache write
+# orphans the first instance, which keeps holding resources forever. Created
+# lazily per key inside get(), so each lock binds to the running loop.
+_MANAGER_GET_LOCKS: Dict[str, asyncio.Lock] = {}
+
 
 @dataclass
 class SessionDeltaState:
@@ -297,23 +305,33 @@ class MemoryIndexManager:
         memory_dir = str(node_path) if node_path else ""
         cache_key = f"{params.agent_id}:{params.node_name}:{memory_dir}"
 
+        # Fast path: an already-initialized manager is returned without taking the lock.
         if cache_key in INDEX_CACHE:
             manager = INDEX_CACHE[cache_key]
             if not manager.closed:
                 return manager
 
-        settings = params.settings or MemorySettings()
-        manager = cls(params.agent_id, params.workspace, settings, params.node_name)
-        manager.embedding_config = params.embedding_config
-        manager.sys_operation = params.sys_operation
+        # Serialize create + initialize per cache_key: coroutines that miss the
+        # fast path wait here, then re-check the cache before building.
+        lock = _MANAGER_GET_LOCKS.setdefault(cache_key, asyncio.Lock())
+        async with lock:
+            if cache_key in INDEX_CACHE:
+                manager = INDEX_CACHE[cache_key]
+                if not manager.closed:
+                    return manager
 
-        try:
-            await manager.initialize()
-            INDEX_CACHE[cache_key] = manager
-            return manager
-        except Exception as e:
-            logger.error(f"Failed to initialize memory manager: {e}")
-            return None
+            settings = params.settings or MemorySettings()
+            manager = cls(params.agent_id, params.workspace, settings, params.node_name)
+            manager.embedding_config = params.embedding_config
+            manager.sys_operation = params.sys_operation
+
+            try:
+                await manager.initialize()
+                INDEX_CACHE[cache_key] = manager
+                return manager
+            except Exception as e:
+                logger.error(f"Failed to initialize memory manager: {e}")
+                return None
 
     async def initialize(self) -> None:
         """Initialize the memory manager."""
