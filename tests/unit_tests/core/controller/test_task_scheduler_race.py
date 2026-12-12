@@ -12,7 +12,8 @@ from openjiuwen.core.controller.modules.task_scheduler import (
     TaskExecutorDependencies,
     TaskScheduler,
 )
-from openjiuwen.core.controller.schema import Task, TaskStatus
+from openjiuwen.core.controller.schema import Task, TaskStatus, EventType, ControllerOutputChunk, \
+    ControllerOutputPayload, TextDataFrame
 
 
 class _NeverStartedExecutor(TaskExecutor):
@@ -194,3 +195,99 @@ async def test_cancel_task_skip_completion_signal_suppresses_premature_signal():
     assert _completion_chunks(session) == []
     # The suppression window is transient: it must not leak into later turns.
     assert scheduler._completion_signal_suppressed == set()
+
+
+class _GatedCompletingExecutor(TaskExecutor):
+    """Emits one TASK_COMPLETION chunk after an asyncio.Event is set."""
+
+    def __init__(self, dependencies, gate):
+        super().__init__(dependencies)
+        self._gate = gate
+
+    async def execute_ability(self, task_id, session):
+        await self._gate.wait()
+        yield ControllerOutputChunk(
+            index=0,
+            type="controller_output",
+            payload=ControllerOutputPayload(
+                type=EventType.TASK_COMPLETION,
+                data=[TextDataFrame(type="text", text="done")],
+            ),
+        )
+
+    async def can_pause(self, task_id, session):
+        return True, ""
+
+    async def pause(self, task_id, session):
+        return True
+
+    async def can_cancel(self, task_id, session):
+        return True, ""
+
+    async def cancel(self, task_id, session):
+        return True
+
+
+def _failed_chunks(session):
+    """All TASK_FAILED chunks written to the session stream."""
+    return [
+        call.args[0]
+        for call in session.write_stream.call_args_list
+        if call.args
+        and getattr(getattr(call.args[0], "payload", None), "type", None) == EventType.TASK_FAILED
+    ]
+
+
+@pytest.mark.asyncio
+async def test_publish_failure_after_completion_keeps_terminal_status(monkeypatch):
+    """A failed event publish must not rewrite a COMPLETED task as FAILED."""
+    task_manager = TaskManager(config={})
+    gate = asyncio.Event()
+    executor = _GatedCompletingExecutor(
+        TaskExecutorDependencies(
+            config=ControllerConfig(),
+            ability_manager=MagicMock(),
+            context_engine=MagicMock(),
+            task_manager=task_manager,
+            event_queue=MagicMock(),
+        ),
+        gate,
+    )
+
+    task = Task(
+        session_id="session-1",
+        task_id="task-1",
+        task_type="test",
+        status=TaskStatus.SUBMITTED,
+    )
+    await task_manager.add_task(task)
+
+    scheduler = TaskScheduler(
+        config=ControllerConfig(),
+        task_manager=task_manager,
+        context_engine=MagicMock(),
+        ability_manager=MagicMock(),
+        event_queue=MagicMock(),
+        card=MagicMock(),
+    )
+    scheduler.task_executor_registry.add_task_executor("test", lambda _: executor)
+
+    session = MagicMock()
+    session.get_session_id.return_value = "session-1"
+    session.write_stream = AsyncMock()
+    scheduler._sessions["session-1"] = session
+
+    async def _boom(*args, **kwargs):
+        raise RuntimeError("publish failed")
+
+    monkeypatch.setattr(scheduler, "_publish_task_event", _boom)
+
+    exec_task = asyncio.create_task(scheduler._execute_task_wrapper("task-1", session))
+    scheduler._running_tasks["task-1"] = (executor, exec_task)
+
+    gate.set()
+    await asyncio.wait_for(exec_task, timeout=5)
+
+    stored_task = (await task_manager.get_task())[0]
+    assert stored_task.status is TaskStatus.COMPLETED
+    assert _failed_chunks(session) == []
