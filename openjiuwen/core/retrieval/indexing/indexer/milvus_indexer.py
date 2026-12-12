@@ -121,7 +121,6 @@ class MilvusIndexer(Indexer):
             chunks: Records to index (text and metadata; embeddings filled when needed).
             config: Collection name, index type, etc.
             embed_model: Required when ``config.index_type`` is ``vector`` or ``hybrid``.
-            **kwargs: Supported: ``database_name`` for Milvus database routing.
 
         Returns:
             ``True`` when the batch is written successfully.
@@ -167,7 +166,13 @@ class MilvusIndexer(Indexer):
                 )
 
             vector_store_config = VectorStoreConfig(
-                store_provider="milvus", collection_name=collection_name, database_name=kwargs.pop("database_name", "")
+                store_provider="milvus",
+                collection_name=collection_name,
+                # Always index into the constructor database (the client used
+                # for duplicate checks / collection management below connects
+                # with it); an override here would split create/delete across
+                # databases.
+                database_name=self.database_name,
             )
 
             vs_alias = f"{self.milvus_alias}_{collection_name}" if self.milvus_alias else None
