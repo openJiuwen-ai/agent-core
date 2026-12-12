@@ -18,6 +18,7 @@ from openjiuwen.agent_teams.cli.commands import (
     _ExitCli,
     _spec_list,
     _spec_show,
+    _split_args,
     _team_delete,
     _team_list,
     _team_pause,
@@ -281,3 +282,31 @@ def test_slash_commands_table_covers_all_top_level_commands():
     expected = {"/team", "/session", "/spec", "/help", "/clear", "/exit", "/quit"}
 
     assert expected.issubset(set(SLASH_COMMANDS))
+
+
+def test_split_args_windows_preserves_backslashes_quotes_and_unc(monkeypatch):
+    monkeypatch.setattr("openjiuwen.agent_teams.cli.commands.os.name", "nt")
+    assert _split_args(r"load C:\Users\alice\team.yaml") == [
+        "load",
+        r"C:\Users\alice\team.yaml",
+    ]
+    assert _split_args(r'load "C:\Users\Alice Smith\team.yaml" --flag') == [
+        "load",
+        r"C:\Users\Alice Smith\team.yaml",
+        "--flag",
+    ]
+    assert _split_args(r"load \\fileserver\share\team.yaml 'single quoted'") == [
+        "load",
+        r"\\fileserver\share\team.yaml",
+        "single quoted",
+    ]
+    assert _split_args('query "unterminated') == ["query", '"unterminated']
+
+
+def test_split_args_posix_behavior_unchanged(monkeypatch):
+    monkeypatch.setattr("openjiuwen.agent_teams.cli.commands.os.name", "posix")
+    assert _split_args(r'load "/tmp/my team/spec.yaml" foo\ bar') == [
+        "load",
+        "/tmp/my team/spec.yaml",
+        "foo bar",
+    ]

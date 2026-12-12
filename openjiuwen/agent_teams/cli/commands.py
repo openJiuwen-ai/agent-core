@@ -19,6 +19,7 @@ where the CLI mirrors the active routing target.
 from __future__ import annotations
 
 import asyncio
+import os
 import shlex
 from typing import (
     TYPE_CHECKING,
@@ -67,14 +68,29 @@ class _ExitCli(Exception):
 def _split_args(rest: str) -> list[str]:
     """Split a command tail using shell-like quoting rules.
 
+    On Windows (``os.name == "nt"``), ``posix=False`` is used so backslashes
+    in Windows/UNC file paths (e.g. ``C:\\Users\\alice\\team.yaml``) are not
+    stripped as POSIX escape characters, and matching outer quotes are
+    unwrapped from each token.
+
     Falls back to a naive whitespace split when shlex chokes (e.g. an
     unbalanced quote in a free-form ``query``) so the user gets a
     best-effort dispatch instead of an opaque parse error.
     """
+    is_windows = os.name == "nt"
     try:
-        return shlex.split(rest, posix=True)
+        tokens = shlex.split(rest, posix=not is_windows)
     except ValueError:
         return rest.split()
+    if is_windows:
+        unquoted: list[str] = []
+        for token in tokens:
+            if len(token) >= 2 and token[0] == token[-1] and token[0] in ('"', "'"):
+                unquoted.append(token[1:-1])
+            else:
+                unquoted.append(token)
+        return unquoted
+    return tokens
 
 
 def _pop_flag(args: list[str], flag: str) -> bool:
