@@ -3,8 +3,6 @@
 
 """Tests for member-internal reliability detectors."""
 
-import pytest
-
 from openjiuwen.agent_teams.reliability.anomaly import AnomalyKind, Severity
 from openjiuwen.agent_teams.reliability.detectors.compaction import FrequentCompactionDetector
 from openjiuwen.agent_teams.reliability.detectors.model_error import ModelStreamErrorDetector
@@ -232,10 +230,6 @@ def test_repeat_result_aware_detects_identical_results():
     assert Severity.HIGH in severities or Severity.CRITICAL in severities
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="RepeatToolCallDetector keeps only one pending call key, so interleaved completions are mispaired",
-)
 def test_repeat_detector_preserves_interleaved_parallel_calls():
     det = RepeatToolCallDetector(repeat_warn=2, pingpong_warn=100, loop_block=100, global_stop=200)
     det.observe(Signal(kind=SignalKind.BEFORE_TOOL_CALL, member_name="m", tool_name="read", tool_args={"p": "a"}))
@@ -244,5 +238,19 @@ def test_repeat_detector_preserves_interleaved_parallel_calls():
     det.observe(Signal(kind=SignalKind.AFTER_TOOL_CALL, member_name="m", tool_name="write", tool_result="write-result"))
 
     anomaly = _call_cycle(det, "read", {"p": "a"}, tool_result="read-result")
+    assert anomaly is not None
+    assert anomaly.kind == AnomalyKind.REPEAT_TOOL_CALL
+
+
+def test_repeat_detector_pairs_same_tool_calls_in_fifo_order():
+    det = RepeatToolCallDetector(repeat_warn=2, pingpong_warn=100, loop_block=100, global_stop=200)
+    det.observe(Signal(kind=SignalKind.BEFORE_TOOL_CALL, member_name="m", tool_name="read", tool_args={"p": "a"}))
+    det.observe(Signal(kind=SignalKind.BEFORE_TOOL_CALL, member_name="m", tool_name="read", tool_args={"p": "b"}))
+    det.observe(Signal(kind=SignalKind.AFTER_TOOL_CALL, member_name="m", tool_name="read", tool_result="a-result"))
+    det.observe(Signal(kind=SignalKind.AFTER_TOOL_CALL, member_name="m", tool_name="read", tool_result="b-result"))
+
+    # Both completions must be recorded against their own call, so repeating
+    # the first call is a repeat rather than an unrelated new call.
+    anomaly = _call_cycle(det, "read", {"p": "a"}, tool_result="a-result")
     assert anomaly is not None
     assert anomaly.kind == AnomalyKind.REPEAT_TOOL_CALL
