@@ -853,7 +853,15 @@ class ContextEngine:
 
         if history_messages is not None:
             context_id = context.context_id()
-            states[context_id]["messages"] = history_messages
+            # Seed a fresh state entry when this context was not persisted yet;
+            # other contexts' saved states must not block seeding. Persist the
+            # merged states back: without this the seed only lives in the
+            # deepcopy returned by get_state, and a later create_context for
+            # the same id (without history) reloads the session state, misses
+            # the entry and rebuilds the buffer empty, wiping the seeded
+            # history.
+            states.setdefault(context_id, {})["messages"] = history_messages
+            ContextEngine._save_state_to_session(session, states)
 
         context.load_state(states)
 
