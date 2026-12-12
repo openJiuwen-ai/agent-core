@@ -390,6 +390,11 @@ class TaskPlanningRail(DeepAgentRail):
         as an empty successful read, so the parent directory is probed before
         concluding the file is absent.
         """
+        host_missing = getattr(tool, "_host_path_missing", None)
+        if host_missing is not None and host_missing(path):
+            # Local backend, file never created: skip fs entirely so the fs
+            # layer does not log ERROR for the normal "no todos yet" state.
+            return False, ""
         content = None
         try:
             result = await tool.fs.read_file(path, mode="text")
