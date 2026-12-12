@@ -13,6 +13,7 @@ from typing import (
 )
 from pydantic import BaseModel
 
+from openjiuwen.core.context_engine import ContextEngineConfig
 from openjiuwen.core.foundation.kv_cache import KVCacheAffinityConfig
 from openjiuwen.core.foundation.llm import (
     Model,
@@ -542,18 +543,16 @@ class DeepAgentSpec(BaseModel):
     completion_timeout: float = 600.0
     progressive_tool: Optional[ProgressiveToolSpec] = None
     approval_required_tools: Optional[list[str]] = None
-    context_engine_config: Optional[Any] = None
-    kv_cache_affinity_config: Optional[KVCacheAffinityConfig] = None
+    context_engine_config: Optional[ContextEngineConfig] = None
     """Context engine configuration forwarded to ``DeepAgentConfig``.
 
     When set, this is passed to ``resolve_deep_agent_parts()`` and ultimately to
     ``DeepAgentConfig.context_engine_config``, which the inner ReAct agent
     reads to configure context compression (``context_window_tokens``,
-    compressor thresholds, etc.).
-
-    JSON-serializable — typically a dict matching ``ContextEngineConfig``
-    or the model itself when used in-process.
+    compressor thresholds, etc.). Pydantic also validates a persisted dict back
+    into ``ContextEngineConfig`` when a serialized spec is restored.
     """
+    kv_cache_affinity_config: Optional[KVCacheAffinityConfig] = None
 
     def _resolve_tools(
         self,
