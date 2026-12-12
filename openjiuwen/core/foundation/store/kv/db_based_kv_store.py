@@ -189,7 +189,8 @@ class DbBasedKVStore(BaseKVStore):
                 if not isinstance(result_dict, dict):
                     return rec.value
                 if EXCLUSIVE_EXPIRY_KEY in result_dict:
-                    return result_dict.get(EXCLUSIVE_VALUE_KEY, "")
+                    raw_value = result_dict.get(EXCLUSIVE_VALUE_KEY, "")
+                    return self._decode_value(raw_value) if isinstance(raw_value, str) else raw_value
             except json.JSONDecodeError:
                 pass
             return self._decode_value(rec.value)

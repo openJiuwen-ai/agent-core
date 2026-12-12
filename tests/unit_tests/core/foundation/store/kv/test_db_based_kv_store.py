@@ -99,3 +99,16 @@ class TestExclusiveSet:
         # back must degrade to "refuse", not crash the caller.
         await kv_store.set("lock:live", "plain")
         assert await kv_store.exclusive_set("lock:live", "owner-2", expiry=60) is False
+
+    @pytest.mark.asyncio
+    async def test_exclusive_set_bytes_roundtrip_via_get(self, kv_store):
+        payload = b"\x00\x01exclusive-bytes\xff"
+        assert await kv_store.exclusive_set("lock:bytes", payload, expiry=60) is True
+        result = await kv_store.get("lock:bytes")
+        assert isinstance(result, bytes)
+        assert result == payload
+
+    @pytest.mark.asyncio
+    async def test_exclusive_set_str_roundtrip_via_get(self, kv_store):
+        assert await kv_store.exclusive_set("lock:str", "owner-1", expiry=60) is True
+        assert await kv_store.get("lock:str") == "owner-1"
