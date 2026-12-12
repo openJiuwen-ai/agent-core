@@ -365,93 +365,54 @@ Custom Rails need to implement the `resolve_interrupt` method, returning one of 
 
 ### 4.2 Extension Example
 
-The following example demonstrates two main extension points: custom decision engine and fine-grained auto-confirmation.
+This example adds confirmation to a report preview tool. It validates the output format and remembers confirmation separately for each format.
 
 ```python
-from typing import Any, Optional
-from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
-from openjiuwen.core.single_agent.interrupt.response import InterruptRequest
-from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
-from openjiuwen.harness.rails import ConfirmInterruptRail
-from openjiuwen.harness.rails.interrupt.confirm_rail import ConfirmPayload
-from openjiuwen.harness.rails.interrupt.interrupt_base import InterruptDecision
+import json
+from typing import Any
 
-class BashPermissionRail(ConfirmInterruptRail):
-    """Bash Permission Control Rail - Demonstrates custom decision engine and fine-grained auto-confirmation
-    
-    Features:
-    1. Custom decision engine: Check if command contains dangerous patterns (like rm *)
-    2. Fine-grained auto-confirmation: Generate different auto_confirm keys based on command content
-    """
-    
-    def __init__(self, tool_names):
-        super().__init__(tool_names=tool_names)
-    
+from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
+from openjiuwen.harness.rails.interrupt import ConfirmInterruptRail, InterruptDecision
+
+
+class ReportPreviewRail(ConfirmInterruptRail):
+    @staticmethod
+    def _preview_format(tool_call: ToolCall) -> str | None:
+        arguments = tool_call.arguments
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except json.JSONDecodeError:
+                return None
+        if not isinstance(arguments, dict):
+            return None
+        preview_format = arguments.get("format")
+        return preview_format if preview_format in ("text", "html") else None
+
+    def _get_auto_confirm_key(self, tool_call: ToolCall) -> str:
+        return f"{tool_call.name}:{self._preview_format(tool_call)}"
+
     async def resolve_interrupt(
         self,
         ctx: AgentCallbackContext,
-        tool_call: Optional[ToolCall],
-        user_input: Optional[Any],
-        auto_confirm_config: Optional[dict] = None,
+        tool_call: ToolCall | None,
+        user_input: Any,
+        auto_confirm_config: dict | None = None,
     ) -> InterruptDecision:
-        """Custom decision engine: Control three decision logics"""
-        tool_name = tool_call.name if tool_call else ""
-        command = self._get_command(tool_call)
-        auto_confirm_key = self._get_auto_confirm_key(command)
-        
-        # Check if already auto-confirmed (check on first call)
-        if user_input is None:
-            if self._is_auto_confirmed(auto_confirm_config, auto_confirm_key):
-                return self.approve()
-            
-            # Check if contains dangerous patterns
-            if "rm *" in command or "rm -rf /" in command:
-                return self.reject(tool_result="Command contains dangerous operations, rejected")
-            
-            return self.interrupt(InterruptRequest(
-                message=f"Bash command requires authorization: {command}",
-                payload_schema=ConfirmPayload.to_schema(),
-                auto_confirm_key=auto_confirm_key,
-            ))
-        
-        # Process after user response
-        if user_input.get("approved"):
-            return self.approve()
-        else:
-            return self.reject(tool_result=user_input.get("feedback", "User rejected"))
-    
-    def _get_auto_confirm_key(self, command: str) -> str:
-        """Fine-grained auto-confirmation: Generate key based on command content"""
-        # Simple example: Generate key based on first word of command
-        # ls /tmp -> bash_ls
-        # cat file.txt -> bash_cat
-        cmd_parts = command.strip().split()
-        if cmd_parts:
-            return f"bash_{cmd_parts[0]}"
-        return "bash"
-    
-    def _get_command(self, tool_call):
-        """Get command content"""
-        if tool_call.name == "bash":
-            args = json.loads(tool_call.arguments) if isinstance(tool_call.arguments, str) else tool_call.arguments
-            return args.get("command", "")
-        return ""
+        if tool_call is None:
+            return self.reject(tool_result='Report preview requires a tool call.')
+        if self._preview_format(tool_call) is None:
+            return self.reject(tool_result="Choose text or html for the preview format.")
+        return await super().resolve_interrupt(ctx, tool_call, user_input, auto_confirm_config)
 ```
-
-**Usage Example**:
 
 ```python
-rail = BashPermissionRail(tool_names=["bash"])
+rail = ReportPreviewRail(tool_names=["preview_report"])
 await agent.register_rail(rail)
-
-# Scenario 1: Custom decision engine
-# Execute "rm *" -> Directly rejected (contains dangerous pattern)
-
-# Scenario 2: Fine-grained auto-confirmation
-# Execute "ls /tmp" -> Interrupt -> Confirm (auto_confirm=True, key: bash_ls)
-# Execute "ls /home" again -> Auto-pass (key: bash_ls matches)
-# Execute "cat file.txt" -> Interrupt (key: bash_cat doesn't match)
 ```
+
+The first `text` preview asks for confirmation. If the user chooses auto-confirmation, the next `text` preview in the same session proceeds automatically. An `html` preview asks for its own confirmation.
 
 ***
 
