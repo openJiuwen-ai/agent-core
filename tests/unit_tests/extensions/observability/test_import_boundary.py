@@ -9,6 +9,29 @@ import sys
 from pathlib import Path
 
 
+def test_trajectory_processor_import_without_otlp_exporter() -> None:
+    """Base installations use trajectory attributes even when no spans are exported."""
+    project_root = Path(__file__).resolve().parents[4]
+    script = """
+import sys
+sys.modules["opentelemetry.exporter"] = None
+from openjiuwen.agent_evolving.trajectory.processor import TrajectorySpanProcessor
+from openjiuwen.extensions.observability.otlp_codec import ADDRESSED_ATTRIBUTE_KEYS
+assert "gen_ai.input.messages" in ADDRESSED_ATTRIBUTE_KEYS
+"""
+
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=project_root,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
 def test_semconv_import_does_not_load_agent_teams() -> None:
     project_root = Path(__file__).resolve().parents[4]
     script = """
