@@ -221,6 +221,7 @@ class BilibiliReaderFetchService(ContextFetchService):
         self.audio_transcriber = audio_transcriber
         self.audio_configuration_key = audio_configuration_key
         self._prepared_state: dict = {}
+        self._pending_material_resources: set[str] = set()
         self.media_budget: dict = {}
 
     @property
@@ -230,6 +231,11 @@ class BilibiliReaderFetchService(ContextFetchService):
     @property
     def config(self):
         return self._config
+
+    @property
+    def pending_material_resources(self) -> frozenset[str]:
+        """Material still pending at the last yielded checkpoint, including shards."""
+        return frozenset(self._pending_material_resources)
 
     async def prepare_run(self, *, run_id, run_started_at, cursor, include_failed=False):
         del run_id
@@ -363,6 +369,10 @@ class BilibiliReaderFetchService(ContextFetchService):
         remaining = [v for k, v in records.items() if k in eligible][:_MAX_BACKLOG]
         state["backlog"] = [{k: value for k, value in v.items() if k != "title"} for v in remaining]
         self._prepared_state = state
+        self._pending_material_resources = {
+            _failure_resource_prefix(value["candidate"])
+            for value in state["pending"].values() if not value.get("organization_only")
+        }
         self.media_budget = {"deadline": time.monotonic() + 300, "audio_seconds": 1800}
         self.speech_configuration_required = bool(previous.get("speech_configuration_required"))
         if self.audio_configuration_key:
@@ -446,7 +456,10 @@ class BilibiliReaderFetchService(ContextFetchService):
                     failures.append({"offset": 0, "item_ref": key,
                                      "code": StatusCode.CONTEXT_PROACTIVE_FETCH_EXECUTION_ERROR.code,
                                      "message": "Bilibili item unavailable"})
-                except (OSError, ValueError, TypeError, KeyError):
+                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    if isinstance(exc, OSError):
+                        state["pending"][key] = {"candidate": {k: v for k, v in candidate.items() if k != "title"},
+                                                 "retry_after": time.time() + 600}
                     failures.append({"offset": 0, "item_ref": key,
                                      "code": StatusCode.CONTEXT_PROACTIVE_FETCH_EXECUTION_ERROR.code,
                                      "message": "Bilibili item could not be read"})
@@ -455,6 +468,12 @@ class BilibiliReaderFetchService(ContextFetchService):
                 state["published"] = dict(list(state["published"].items())[-800:])
                 state["speech_configuration_required"] = self.speech_configuration_required
                 next_cursor["_bilibili"] = await run_state_io(_checkpoint, self._home, self._config.service_id, state)
+                resource = _failure_resource_prefix(candidate)
+                pending = state["pending"].get(key)
+                if pending is not None and not pending.get("organization_only"):
+                    self._pending_material_resources.add(resource)
+                else:
+                    self._pending_material_resources.discard(resource)
                 yield FetchBatch(batch_id=f"batch-{index}", items=tuple(items), attempted_count=1,
                                  success_offsets=tuple(successes), skipped_offsets=tuple(skipped),
                                  failures=tuple(failures), next_cursor=deepcopy(next_cursor))
