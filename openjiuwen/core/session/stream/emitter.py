@@ -22,7 +22,7 @@ class AsyncStreamQueue:
     DEFAULT_CLOSE_TIMEOUT = 5.0
 
     def __init__(self, maxsize: int = 0):
-        if not isinstance(maxsize, int):
+        if isinstance(maxsize, bool) or not isinstance(maxsize, int):
             raise TypeError("maxsize must be an integer")
 
         if maxsize < 0:
