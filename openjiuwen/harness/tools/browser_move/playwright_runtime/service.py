@@ -633,6 +633,22 @@ class BrowserService:
         local_path = self._resolve_local_screenshot_path(local_path_str)
         if not local_path.exists() or not local_path.is_file():
             return raw
+        # 防路径穿越：本地截图只允许来自 MCP 工作目录/进程 cwd 之内
+        # （screenshot 字段来自 LLM worker 输出，可被网页提示注入控制）。
+        try:
+            resolved_local = local_path.resolve()
+            in_scope = False
+            for allowed_root in (self._mcp_cwd.resolve(), Path.cwd().resolve()):
+                try:
+                    resolved_local.relative_to(allowed_root)
+                    in_scope = True
+                    break
+                except ValueError:
+                    continue
+            if not in_scope:
+                return raw
+        except (OSError, RuntimeError):
+            return raw
         local_path = self._ensure_screenshot_in_folder(local_path)
 
         mime_type, _ = mimetypes.guess_type(str(local_path))

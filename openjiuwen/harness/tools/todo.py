@@ -102,8 +102,26 @@ class TodoTool(Tool):
 
         Returns:
             Full file path for the session's todo.json file.
+
+        Raises:
+            ValueError: If session_id escapes the todo workspace
+                (``..`` / absolute path / drive escape).
         """
-        return os.path.join(self.workspace, f"./{session_id}/todo.json")
+        workspace_abs = os.path.abspath(self.workspace)
+        candidate = os.path.abspath(
+            os.path.join(workspace_abs, str(session_id), "todo.json"),
+        )
+        try:
+            common = os.path.commonpath([
+                os.path.normcase(workspace_abs), os.path.normcase(candidate),
+            ])
+        except ValueError:  # 跨盘符（Windows）一律视为逃逸
+            common = ""
+        if common != os.path.normcase(workspace_abs):
+            raise ValueError(
+                f"invalid session_id: escapes todo workspace: {session_id!r}"
+            )
+        return candidate
 
     async def load_todos(self, session_id: str) -> List[TodoItem]:
         """Load todo items from session-specific JSON file.

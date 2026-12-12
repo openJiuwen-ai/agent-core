@@ -113,6 +113,23 @@ def _make_questioner(question: str) -> QuestionerComponent:
     return QuestionerComponent(questioner_comp_config=cfg)
 
 
+class _SignalSlowNode(SlowNode):
+    """SlowNode that signals when it actually starts sleeping.
+
+    消除时序猜测：测试等 started 事件再取消，确保取消一定落在慢节点
+    sleep 窗口内，不依赖 sleep(0.1) 这类固定时延（CI 高负载下固定时延
+    可能被放大到超过慢节点 wait，导致任务在取消前跑完并写入历史）。
+    """
+
+    def __init__(self, node_id: str, wait: int, started: asyncio.Event):
+        super().__init__(node_id, wait)
+        self._started = started
+
+    async def invoke(self, inputs, session, context):
+        self._started.set()
+        return await super().invoke(inputs, session, context)
+
+
 class TestWorkflowAgentConcurrent(
     unittest.IsolatedAsyncioTestCase
 ):
@@ -134,9 +151,9 @@ class TestWorkflowAgentConcurrent(
 
     @staticmethod
     def _build_questioner_workflow(
-        workflow_id: str = "concurrent_wf",
-        workflow_name: str = "concurrent_test",
-        version: str = "1.0",
+            workflow_id: str = "concurrent_wf",
+            workflow_name: str = "concurrent_test",
+            version: str = "1.0",
     ) -> Workflow:
         """Build workflow: start -> questioner -> end
 
@@ -197,7 +214,7 @@ class TestWorkflowAgentConcurrent(
                 workflow_name="concurrent_provider_test",
                 workflow_version="1.0",
                 workflow_description=(
-                    "Questioner interrupt workflow (concurrent)"
+                        "Questioner interrupt workflow (concurrent)"
                 ),
             )
             def create_workflow():
@@ -255,13 +272,15 @@ class TestWorkflowAgentConcurrent(
 
     @staticmethod
     def _build_slow_workflow(
-        workflow_id: str = "weather_slow_wf",
-        workflow_name: str = "weather_slow",
+            workflow_id: str = "weather_slow_wf",
+            workflow_name: str = "weather_slow",
+            started: "asyncio.Event | None" = None,
     ) -> Workflow:
         """Build workflow: start -> slow_node -> end
 
         SlowNode sleeps 10s, simulating a long-running task
-        that can be interrupted by a new request.
+        that can be interrupted by a new request. ``started``
+        传入时改用 _SignalSlowNode，节点开始 sleep 时置事件。
         """
         card = WorkflowCard(
             id=workflow_id,
@@ -277,9 +296,14 @@ class TestWorkflowAgentConcurrent(
             "start", Start(),
             inputs_schema={"query": "${query}"},
         )
+        slow_node = (
+            _SignalSlowNode("slow_node", wait=10, started=started)
+            if started is not None
+            else SlowNode("slow_node", wait=10)
+        )
         flow.add_workflow_comp(
             "slow_node",
-            SlowNode("slow_node", wait=1),
+            slow_node,
             inputs_schema={
                 "output": "${start.query}",
             },
@@ -303,8 +327,8 @@ class TestWorkflowAgentConcurrent(
 
     @staticmethod
     def _build_stock_questioner_workflow(
-        workflow_id: str = "stock_interrupt_wf",
-        workflow_name: str = "stock_interrupt",
+            workflow_id: str = "stock_interrupt_wf",
+            workflow_name: str = "stock_interrupt",
     ) -> Workflow:
         """Build workflow: start -> questioner -> end
 
@@ -396,7 +420,10 @@ class TestWorkflowAgentConcurrent(
                 create_text_response('{"result": 2}'),
             ])
 
-            weather_wf = self._build_slow_workflow()
+            slow_started = asyncio.Event()
+            weather_wf = self._build_slow_workflow(
+                started=slow_started,
+            )
             stock_wf = (
                 self._build_stock_questioner_workflow()
             )
@@ -427,8 +454,12 @@ class TestWorkflowAgentConcurrent(
 
             task1 = asyncio.create_task(collect_phase1())
 
-            # Let slow workflow begin execution
-            await asyncio.sleep(0.1)
+            # 等慢节点真正开始 sleep 再取消（确定性同步点）：
+            # 取消必然落在 SlowNode 的 10s sleep 窗口内，task1 不会
+            # 抢先跑完 End 往历史写入 assistant 消息。原实现用固定
+            # sleep(0.1) 猜测进度，CI 高负载下时延被放大超过慢节点
+            # wait 时任务会跑完，chat_history[1] 变成 assistant。
+            await asyncio.wait_for(slow_started.wait(), timeout=10)
 
             # Verify task1 was cancelled / completed
             try:
