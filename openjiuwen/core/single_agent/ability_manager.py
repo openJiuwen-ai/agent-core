@@ -52,6 +52,7 @@ from openjiuwen.core.session.agent import Session
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     AgentCallbackEvent,
+    ModelCallInputs,
     ToolCallInputs,
     bind_usage_delegation,
     build_usage_delegation_attribution,
@@ -85,6 +86,7 @@ Ability = Union[ToolCard, WorkflowCard, AgentCard, McpServerConfig]
 # id is also ``card.id``, so a bare owner tag in teardown_tools would sweep
 # shared/cross-cycle MCP tools out of the registry (dev-review CR-001).
 _ABILITY_OWNER_TAG_PREFIX = "ability-owner:"
+_MODEL_VISIBLE_TOOL_NAMES_KEY = "_model_visible_tool_names"
 _TOOL_CHECK_INTERRUPT_OWNER = "openjiuwen.tool_check"
 
 
@@ -1568,6 +1570,12 @@ class AbilityManager:
         tool_contexts: List[AgentCallbackContext] = []
         call_coros = []
         shared_extra = ctx.extra if isinstance(ctx.extra, dict) else {}
+        if isinstance(ctx.inputs, ModelCallInputs):
+            # Snapshot the model's tool window before switching to ToolCallInputs.
+            shared_extra = dict(shared_extra)
+            shared_extra[_MODEL_VISIBLE_TOOL_NAMES_KEY] = tuple(sorted({
+                tool.name for tool in (ctx.inputs.tools or []) if tool.name
+            }))
         context_type = _ObservedToolCallContext if tracker is not None else AgentCallbackContext
         for single_tool_call in tool_calls:
             tool_ctx = context_type(
@@ -2335,10 +2343,14 @@ class AbilityManager:
             from openjiuwen.core.runner import Runner
             tool = Runner.resource_mgr.get_tool(tool_id=tool_name, tag=tag, session=session)
             if not tool:
-                raise self._build_execution_error(
-                    tool_call,
-                    f"Ability not found in resource_mgr: {tool_name}",
+                message = f"Ability not found in resource_mgr: {tool_name}"
+                names = (
+                    callback_context.extra.get(_MODEL_VISIBLE_TOOL_NAMES_KEY)
+                    if callback_context is not None else None
                 )
+                if names is not None:
+                    message += f". Available tools: {', '.join(names) or '(none)'}"
+                raise self._build_execution_error(tool_call, message)
             # Use the same card policy and input-aware budget as registered tools.
             tool_card = self.get_tool_timeout_card(tool.card)
             call_timeout = self._resolve_call_timeout(tool_card)
