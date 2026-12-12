@@ -95,8 +95,23 @@ class URLEmailRemover(TextPreprocessor):
             return text
 
         if self.remove_urls:
-            text = self.URL_PATTERN.sub(self.replacement, text)
-            text = self.COM_PATTERN.sub(self.replacement, text)
+            if self.remove_emails:
+                text = self.URL_PATTERN.sub(self.replacement, text)
+                text = self.COM_PATTERN.sub(self.replacement, text)
+            else:
+                # COM_PATTERN also matches the domain part of an email address, so
+                # shield email addresses while URLs are removed when emails are kept.
+                emails: List[str] = []
+
+                def _shield(match: "re.Match[str]") -> str:
+                    emails.append(match.group(0))
+                    return f"\x00EMAIL{len(emails) - 1}\x00"
+
+                text = self.EMAIL_PATTERN.sub(_shield, text)
+                text = self.URL_PATTERN.sub(self.replacement, text)
+                text = self.COM_PATTERN.sub(self.replacement, text)
+                for index, email in enumerate(emails):
+                    text = text.replace(f"\x00EMAIL{index}\x00", email)
 
         if self.remove_emails:
             text = self.EMAIL_PATTERN.sub(self.replacement, text)
