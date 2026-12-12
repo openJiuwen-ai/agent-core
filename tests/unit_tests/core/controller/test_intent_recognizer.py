@@ -134,6 +134,52 @@ class TestIntentRecognizer(unittest.IsolatedAsyncioTestCase):
             intents = await self.intent_recognizer.recognize(input_events[1], session)
             assert len(intents) == 2
 
+    async def test_malformed_tool_call_arguments_do_not_crash(self):
+        """A tool call with non-JSON arguments is reported back to the LLM, not raised."""
+        input_event = InputEvent(input_data=[TextDataFrame(text="帮我搜索北京今天天气")])
+        session = create_agent_session(session_id="session_bad_args")
+
+        with mock_llm_context() as mock_llm:
+            mock_llm.set_responses([
+                create_tool_call_response("create_task", "not-valid-json{"),
+                create_text_response("参数有问题，请重新描述"),
+            ])
+
+            intents = await self.intent_recognizer.recognize(input_event, session)
+
+            assert intents == []
+
+    async def test_hallucinated_tool_name_does_not_crash(self):
+        """A tool call naming an unknown toolkit is reported back to the LLM, not raised."""
+        input_event = InputEvent(input_data=[TextDataFrame(text="帮我搜索北京今天天气")])
+        session = create_agent_session(session_id="session_bad_tool")
+
+        with mock_llm_context() as mock_llm:
+            mock_llm.set_responses([
+                create_tool_call_response("no_such_toolkit", "{}"),
+                create_text_response("工具不存在，请重新描述"),
+            ])
+
+            intents = await self.intent_recognizer.recognize(input_event, session)
+
+            assert intents == []
+
+    async def test_persistent_bad_tool_calls_stop_the_retry_loop(self):
+        """Three consecutive failing rounds stop the loop instead of spinning forever."""
+        input_event = InputEvent(input_data=[TextDataFrame(text="帮我搜索北京今天天气")])
+        session = create_agent_session(session_id="session_loop_guard")
+
+        with mock_llm_context() as mock_llm:
+            bad = create_tool_call_response("no_such_toolkit", "{}")
+            mock_llm.set_responses([bad, bad, bad, create_text_response("never consumed")])
+
+            intents = await self.intent_recognizer.recognize(input_event, session)
+
+            assert intents == []
+            # 1 initial invoke + 2 retry rounds; the 3rd failing round stops
+            # the loop so the 4th response is never consumed.
+            assert mock_llm.call_count == 3
+
     @unittest.skip("LLM API required")
     async def test_real_case(self):
 
