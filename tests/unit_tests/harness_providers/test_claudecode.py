@@ -34,7 +34,7 @@ from openjiuwen.harness_protocol import (
     UserInputResponse,
     UsageUpdatedEvent,
 )
-from openjiuwen.harness_providers.base import ProviderStartupError
+from openjiuwen.harness_providers.base import HarnessStateError, PendingTurn, ProviderStartupError
 from openjiuwen.harness_providers.claudecode import (
     ClaudeCodeHarness,
     ClaudeCodeHarnessConfig,
@@ -526,6 +526,30 @@ async def test_a_steer_answered_as_a_new_cycle_stays_in_the_same_turn(monkeypatc
     assert result.cost.micros == 4000
     assert result.provider_data["num_turns"] == 2
     await harness.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_steer_for_a_stale_turn_raises_state_error() -> None:
+    """Revalidation inside the provider _steer closes the check/act gap.
+
+    base.send validates the active turn under the command lock but runs the
+    hook outside it, so the turn can finish between validation and submit.
+    Raising HarnessStateError lets io_adapter retry the input as AUTO
+    (io_adapter.send catches HarnessStateError for that exact window);
+    submitting the message into the ended turn would silently orphan the
+    CLI's new cycle and shift every later turn's result by one.
+    """
+    from openjiuwen.harness_protocol import DeliveryMode
+
+    harness = ClaudeCodeHarness(ClaudeCodeHarnessConfig(inherit_process_env=False))
+    stale_turn = PendingTurn(
+        content=HarnessInput(content="late"),
+        message_id="message-late",
+        turn_id="turn-late",
+        accepted_mode=DeliveryMode.STEER,
+    )
+    with pytest.raises(HarnessStateError):
+        await harness._steer(stale_turn, HarnessInput(content="late"), message_id="message-late")
 
 
 @pytest.mark.asyncio
