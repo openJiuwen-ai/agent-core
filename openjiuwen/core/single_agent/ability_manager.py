@@ -763,9 +763,16 @@ class AbilityManager:
 
     @classmethod
     def _parse_tool_arguments_with_repair(cls, arguments: Any) -> Tuple[Any, Optional[str]]:
-        """Parse tool-call arguments and return any repaired JSON string."""
+        """Parse tool-call arguments and return any repaired JSON string.
+
+        Empty or whitespace-only arguments are treated as an empty object:
+        OpenAI-compatible providers omit ``arguments`` for zero-argument tool
+        calls, and the field arrives here as ``""``.
+        """
         if not isinstance(arguments, str):
             return arguments, None
+        if not arguments.strip():
+            return {}, None
         try:
             return json.loads(arguments), None
         except (json.JSONDecodeError, AttributeError, TypeError) as exc:
