@@ -16,12 +16,6 @@ DEFAULT_CHUNK_SIZE = 200
 DEFAULT_CHAR_CHUNK_SIZE = 200
 DEFAULT_CHAR_CHUNK_OVERLAP = 40
 
-# Fallback for Hugging Face encode(..., truncation=True, max_length=...) when the tokenizer
-# does not report model_max_length (or reports inf). 131072 tokens is a common "128K context"
-# headline figure; we use half so one encode() stays within practical ingestion limits—room
-# for prompts, special tokens, and pipelines where chunks must still fit a downstream LLM.
-DEFAULT_SAFE_ENCODE_MAX_LENGTH = 65536
-
 
 class TextSplitter(metaclass=ABCMeta):
     """Abstract base class for text splitters"""
@@ -122,9 +116,6 @@ class IndexSentenceSplitter(TextSplitter):
         Decode is used to sub-split long segments so no content is lost (no truncation).
         """
         max_token_length = IndexSentenceSplitter._max_length(tokenizer)
-        # Cap for HF encode(max_length=...) on very long strings; avoids unbounded allocation.
-        fallback_cap = DEFAULT_SAFE_ENCODE_MAX_LENGTH
-        safe_max = max_token_length if max_token_length and max_token_length != float("inf") else fallback_cap
 
         if tokenizer is not None:
             # Prefer full tokenizer with encode+decode so windows can be decoded after slicing ids.
@@ -136,8 +127,7 @@ class IndexSentenceSplitter(TextSplitter):
                     try:
                         return tokenizer.encode(
                             text,
-                            truncation=True,
-                            max_length=safe_max,
+                            truncation=False,
                             add_special_tokens=False,
                         )
                     except Exception:
