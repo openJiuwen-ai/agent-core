@@ -177,8 +177,31 @@ class SimpleMemoryIndex(BaseMemoryIndex):
                 except ValueError:
                     timestamp = datetime.now(timezone.utc).astimezone()
         elif isinstance(ts_raw, (int, float)):
-            timestamp = datetime.fromtimestamp(ts_raw, tz=timezone.utc)
+            # Unit-normalize before giving up: a value stored in milliseconds
+            # (abs >= 1e11) is losslessly recoverable by scaling to seconds.
+            # bool is an int subclass, so True/False also land here and resolve
+            # to the same stable epoch-adjacent sentinel they produced before.
+            seconds = ts_raw / 1000 if abs(ts_raw) >= 1e11 else ts_raw
+            try:
+                timestamp = datetime.fromtimestamp(seconds, tz=timezone.utc)
+            except (OSError, OverflowError, ValueError):
+                # Corrupted or out-of-range numeric timestamps must not poison
+                # the whole read-back path for this user/scope. Fall back to a
+                # stable sentinel (epoch) instead of now(): list_memories sorts
+                # by timestamp, so a per-read now() would float the dirty record
+                # above every real memory AND return a different value on each
+                # read, breaking downstream dedup / incremental-sync logic.
+                # Keep the raw value in extra for forensics.
+                timestamp = datetime.fromtimestamp(0, tz=timezone.utc)
+                extra["timestamp_raw"] = ts_raw
+                memory_logger.warning(
+                    "Unreadable numeric timestamp in memory record; "
+                    "falling back to epoch sentinel.",
+                    event_type=LogEventType.MEMORY_RETRIEVE,
+                    metadata={"mem_id": mem_id, "timestamp_raw": str(ts_raw)},
+                )
         else:
+            # Missing/None/empty timestamps keep the pre-existing now() default.
             timestamp = datetime.now(timezone.utc).astimezone()
 
         return MemoryDoc(
