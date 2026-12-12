@@ -2439,7 +2439,13 @@ async def test_multi_batch_failure_aborts_pipeline_and_preserves_old_cursor(
 
 
 @pytest.mark.asyncio
-async def test_empty_only_run_commits_cursor_without_pipeline_or_sandbox(tmp_path: Path) -> None:
+@pytest.mark.parametrize("guidance_failure", [None, OSError, asyncio.CancelledError])
+async def test_empty_only_run_commits_cursor_without_pipeline_or_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guidance_failure,
+) -> None:
+    from openjiuwen.harness.personal_context import context_guidance, context_levels
+    from openjiuwen.harness.personal_context.context_pipeline import _render_context_navigation, _ROOT_NAVIGATION_START
+
     class EmptyProvider(_EmptyPreparedProvider):
         def __init__(self, config: PersonalContextFetchServiceConfig, *, home: Path) -> None:
             super().__init__(config, home=home)
@@ -2460,6 +2466,23 @@ async def test_empty_only_run_commits_cursor_without_pipeline_or_sandbox(tmp_pat
 
     personal_context = PersonalContext(home=tmp_path)
     await personal_context.set_configuration(_config(tmp_path))
+    root = tmp_path / "workspace/context"
+    topic = root / "资料"
+    topic.mkdir(parents=True)
+    (topic / "正文.md").write_text("# 正文\n\n已有知识。\n", encoding="utf-8")
+    _render_context_navigation(root)
+    description = root / "description.md"
+    unique = "旧根中独有的事实与条件。\n" * 400
+    description.write_text(description.read_text(encoding="utf-8") + "\n" + unique, encoding="utf-8")
+    context_levels.write_levels(tmp_path, {"description.md": "agent", "资料/正文.md": "balanced"})
+    before = description.read_bytes()
+    refresh_callbacks = []
+    if guidance_failure is not None:
+        def unavailable(*_args, **_kwargs):
+            refresh_callbacks.append(_kwargs["cancelled"])
+            raise guidance_failure("controlled optional failure")
+
+        monkeypatch.setattr(context_guidance, "refresh_guidance", unavailable)
     assert personal_context._config is not None
     provider = EmptyProvider(personal_context._config.fetch_services[0], home=tmp_path)
     pipeline_calls: list[str] = []
@@ -2480,6 +2503,18 @@ async def test_empty_only_run_commits_cursor_without_pipeline_or_sandbox(tmp_pat
     assert committed_cursor["n"] == 1
     assert committed_cursor["_selection"]["completed"] == []
     assert not (tmp_path / "workspace" / "sandboxes").exists()
+    assert (topic / "正文.md").read_text(encoding="utf-8") == "# 正文\n\n已有知识。\n"
+    if guidance_failure is None:
+        assert len(description.read_text(encoding="utf-8").split(_ROOT_NAVIGATION_START)[0]) < 2048
+        [detail] = root.rglob("说明详情.md")
+        assert unique in detail.read_text(encoding="utf-8")
+        levels = context_levels.read_levels(tmp_path)
+        assert levels[detail.relative_to(root).as_posix()] == "agent"
+        assert levels[(detail.parent / "description.md").relative_to(root).as_posix()] == "rules"
+        assert levels["资料/正文.md"] == "balanced"
+    else:
+        assert description.read_bytes() == before
+        assert refresh_callbacks and refresh_callbacks[0]()
 
 
 @pytest.mark.asyncio
