@@ -302,6 +302,15 @@ def test_member_line_with_prefix():
 
 
 @pytest.mark.level0
+def test_member_line_marks_round_exhausted():
+    member = _member("dev1", "Dev")
+    member["exhausted"] = True
+    assert format_member_line(member).endswith("display_name=Dev [exhausted]")
+    member["exhausted"] = False
+    assert "[exhausted]" not in format_member_line(member)
+
+
+@pytest.mark.level0
 def test_team_context_wrapper_escapes_body():
     rendered = render_team_context(body="a < b & c")
     assert rendered.startswith("<team-context>")
