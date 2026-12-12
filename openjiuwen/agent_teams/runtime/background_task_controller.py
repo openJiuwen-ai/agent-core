@@ -212,6 +212,9 @@ class BackgroundTaskController:
                     launcher.relaunch(h.inputs, h.session_id)
                 except Exception:
                     team_logger.debug("[bg-ctl] relaunch failed for %s", rid, exc_info=True)
+                    # The run was not restarted — keep the ticket parked so a
+                    # later resume can retry instead of losing the paused run.
+                    continue
                 self._paused.pop(rid, None)
                 dispatched = True
             return bool(targets) and dispatched
