@@ -5,9 +5,10 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+import pytest_asyncio
 
 from openjiuwen.core.events.builtins.event_types.tool_check import TOOL_CHECK, ToolCheckOutput
 from openjiuwen.core.events.bus import ExtensionEventBus
@@ -17,11 +18,29 @@ from openjiuwen.core.events.types import OPS_BUILD_EVENT_TYPE, Event, HandlerLev
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent import create_agent_session
-from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
+from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ToolCallInputs
 from openjiuwen.harness.rails.interrupt.interrupt_base import ApproveResult, RejectResult
 from openjiuwen.harness.rails.security.tool_security_rail import PermissionInterruptRail
 from openjiuwen.harness.security.permission_engine.host import ToolPermissionHost
 from openjiuwen.harness.security.permission_engine.models import PermissionLevel, PermissionResult
+from tests.unit_tests.fixtures.deep_agent_interrupts import (
+    CountingTool,
+    ask_permissions,
+    make_deep_agent,
+    run,
+    scripted,
+    tool_results_seen,
+)
+from tests.unit_tests.fixtures.mock_llm import MockLLMModel, create_text_response, create_tool_call_response
+
+
+@pytest_asyncio.fixture
+async def runner():
+    await Runner.start()
+    try:
+        yield
+    finally:
+        await Runner.stop()
 
 
 def _rail(scene_out=None, engine_result: PermissionResult | None = None, seen: list | None = None):
@@ -219,3 +238,51 @@ async def test_direct_rail_check_does_not_reenter_extension_handlers() -> None:
 
     assert decision == ApproveResult()
     assert rail._engine.check_permission.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_permission_check_returns_deny_when_engine_is_unavailable() -> None:
+    rail = _rail()
+    rail._engine.check_permission.side_effect = RuntimeError("policy service unavailable")
+    ctx, tool_call = _ctx()
+    ctx.inputs = ToolCallInputs(tool_call=tool_call, tool_name=tool_call.name)
+
+    result, public_output = await rail.execute_tool_check(ctx)
+
+    assert result.permission == PermissionLevel.DENY
+    assert public_output.decision == "deny"
+    assert public_output.reason == "Permission could not be verified."
+
+
+@pytest.mark.level1
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["engine", "config", "host_confirmation"])
+async def test_permission_failure_denies_a_tool_in_the_agent_loop(tmp_path, monkeypatch, runner, failure) -> None:
+    tool = CountingTool("permission_test_echo")
+    agent = make_deep_agent(tmp_path, tools=[tool], permissions=ask_permissions(tool.card.name))
+    [rail] = agent.find_rails_by_type((PermissionInterruptRail,))
+    error = RuntimeError("permission service unavailable")
+    check = AsyncMock(return_value=PermissionResult(permission=PermissionLevel.ASK))
+    monkeypatch.setattr(rail._engine, "check_permission", check)
+    if failure == "config":
+        failing_call = Mock(side_effect=error)
+        monkeypatch.setattr(rail._engine, "update_config", failing_call)
+    elif failure == "host_confirmation":
+        failing_call = AsyncMock(side_effect=error)
+        monkeypatch.setattr(rail._host, "request_permission_confirmation", failing_call)
+    else:
+        check.side_effect = error
+        failing_call = check
+    model = MockLLMModel()
+    model.set_responses([
+        create_tool_call_response(tool.card.name, "{}", tool_call_id="echo-call"),
+        create_text_response("The tool call was denied."),
+    ])
+
+    with scripted(model):
+        result = await run(agent, "Run the echo tool.", f"permission-failure-{failure}")
+
+    assert result["output"] == "The tool call was denied."
+    assert tool_results_seen(model) == [("echo-call", "[PERMISSION_DENIED] Permission could not be verified.")]
+    failing_call.assert_called_once()
+    assert tool.invoke_count == 0
