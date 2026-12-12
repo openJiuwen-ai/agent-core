@@ -21,24 +21,32 @@ def support_args_param(arg_param_name: str, parameters, func: Callable) -> Calla
             keyword_args = {}
             args_list = params_dict.get(arg_param_name, [])
             used_params = set()
+            positional_open = True
             for i, (param_name, param) in enumerate(parameters.items()):
                 if param.kind == inspect.Parameter.VAR_POSITIONAL:
                     used_params.add(param_name)
                     continue
-                if param_name in params_dict:
-                    if param.kind in (inspect.Parameter.POSITIONAL_ONLY,
-                                      inspect.Parameter.POSITIONAL_OR_KEYWORD):
+                if param.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                                  inspect.Parameter.POSITIONAL_OR_KEYWORD):
+                    if positional_open and param_name in params_dict:
                         used_params.add(param_name)
-                        if param.default == inspect.Parameter.empty:
-                            positional_args.append(params_dict[param_name])
-                    elif param.kind is not inspect.Parameter.KEYWORD_ONLY:
-                        used_params.add(param_name)
-                        keyword_args[param_name] = params_dict[param_name]
+                        positional_args.append(params_dict[param_name])
+                    elif positional_open and param.default != inspect.Parameter.empty:
+                        positional_args.append(param.default)
+                    else:
+                        positional_open = False
+                        if param_name in params_dict and param.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD:
+                            used_params.add(param_name)
+                            keyword_args[param_name] = params_dict[param_name]
+                elif param_name in params_dict and param.kind is not inspect.Parameter.KEYWORD_ONLY:
+                    used_params.add(param_name)
+                    keyword_args[param_name] = params_dict[param_name]
             if len(used_params) < len(params_dict):
                 for param_name, param in params_dict.items():
                     if param_name not in used_params:
                         keyword_args[param_name] = param
-            positional_args.extend(args_list)
+            if positional_open:
+                positional_args.extend(args_list)
             return func(*positional_args, **keyword_args)
         return func(**kwargs)
 
