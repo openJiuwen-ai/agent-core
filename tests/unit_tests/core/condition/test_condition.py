@@ -824,6 +824,29 @@ class TestExpressionCondition(TestConditionBase):
         result4 = expr_condition4.invoke({}, self.mock_session)
         assert result4 is True
 
+    @pytest.mark.parametrize(
+        ("expression", "x_value", "expected"),
+        [
+            ("0 <= ${x} <= 100", 50, True),
+            ("0 <= ${x} <= 100", 200, False),
+            ("0 <= ${x} <= 100", -1, False),
+            ("1 < 5 < 3", 0, False),
+            ("1 < 2 < 3", 0, True),
+            ("1 == 1 == 2", 0, False),
+            ("1 == 1 == 1", 0, True),
+            ("1 != 2 != 2", 0, False),
+            ("10 > 5 > 1", 0, True),
+            ("10 > 5 > 8", 0, False),
+            ("1 <= ${x} < 3 == 3", 2, True),
+            ("1 <= ${x} < 3 == 4", 2, False),
+        ],
+    )
+    def test_chained_comparisons(self, expression, x_value, expected):
+        """Test chained comparisons advance left operand on each step."""
+        self.mock_state.get_global.side_effect = lambda key: x_value if key == "x" else None
+        expr_condition = ExpressionCondition(expression)
+        assert expr_condition.invoke({}, self.mock_session) is expected
+
 
 if __name__ == "__main__":
     pytest.main(["-v", __file__])
