@@ -1435,7 +1435,10 @@ class FsOperation(BaseFsOperation):
 
         count = 0
 
-        async with aiofiles.open(file_path, mode="r", encoding=encoding) as f:
+        # newline="" disables universal-newline translation so the caller
+        # receives the original line endings, matching the tail path and
+        # the byte-faithful write side.
+        async with aiofiles.open(file_path, mode="r", encoding=encoding, newline="") as f:
             content = await f.read()
             lines = content.splitlines(True)
             for line in lines:
@@ -1463,7 +1466,7 @@ class FsOperation(BaseFsOperation):
 
         current_line = 1
 
-        async with aiofiles.open(file_path, mode="r", encoding=encoding) as f:
+        async with aiofiles.open(file_path, mode="r", encoding=encoding, newline="") as f:
             content = await f.read()
             for line in content.splitlines(True):
                 if current_line >= start and current_line <= end:
@@ -1558,7 +1561,7 @@ class FsOperation(BaseFsOperation):
         Yields:
             Lines from the file (with original line endings)
         """
-        async with aiofiles.open(file_path, mode="r", encoding=encoding) as f:
+        async with aiofiles.open(file_path, mode="r", encoding=encoding, newline="") as f:
             async for line in f:
                 yield line
 
