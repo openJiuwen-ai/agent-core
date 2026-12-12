@@ -189,9 +189,11 @@ def resolve_entities(
     )
 
 
-def parse_relation_merging(response: dict, relation: Relation, existing_relations: list[dict]) -> set[str]:
-    """Parse LLM response for relation merging, return list of uuids to remove from database"""
-    to_remove = set()
+def parse_relation_merging(
+    response: dict, relation: Relation, existing_relations: list[dict | Relation]
+) -> list[dict | Relation]:
+    """Update the merged relation and return the matched existing entries (Relation objects or dicts) to remove."""
+    to_remove: list[dict | Relation] = []
     num_existing = len(existing_relations)
     need_merge = response.get("need_merging")
     content = str(response.get("combined_content", "")).strip()
@@ -207,8 +209,18 @@ def parse_relation_merging(response: dict, relation: Relation, existing_relation
             relation.valid_until, relation.offset_until = valid_until, offset_until
         if isinstance(dup_ids, list):
             for i in dup_ids:
-                if 0 < i <= num_existing:
-                    to_remove.add(existing_relations[i - 1].get("uuid", "ERROR"))
+                # LLM may emit indices as strings, and some numeric characters
+                # that str.isnumeric() accepts (e.g. "²") are rejected by
+                # int(): convert each entry individually and skip the invalid
+                # ones instead of discarding the whole merge result.
+                if isinstance(i, bool) or not isinstance(i, (int, str)):
+                    continue
+                try:
+                    idx = int(i)
+                except ValueError:
+                    continue
+                if 0 < idx <= num_existing:
+                    to_remove.append(existing_relations[idx - 1])
     return to_remove
 
 

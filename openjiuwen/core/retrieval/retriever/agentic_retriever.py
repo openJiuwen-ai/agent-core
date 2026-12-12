@@ -178,7 +178,7 @@ class AgenticRetriever(Retriever):
         mode: Optional[Literal["vector", "sparse", "hybrid"]] = None,
         **kwargs: Any,
     ) -> List[RetrievalResult]:
-        if not (isinstance(top_k, int) and top_k > 0):
+        if isinstance(top_k, bool) or not (isinstance(top_k, int) and top_k > 0):
             raise build_error(
                 StatusCode.RETRIEVAL_RETRIEVER_TOP_K_INVALID, error_msg="top_k is invalid, must be a positive integer"
             )

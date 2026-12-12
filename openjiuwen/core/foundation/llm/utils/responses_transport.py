@@ -18,6 +18,7 @@ import httpx
 from openjiuwen.core.common.logging import llm_logger as logger
 from openjiuwen.core.foundation.llm.schema.message import AssistantMessage
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
+from openjiuwen.core.foundation.llm.utils.openai_urls import normalize_openai_base_url
 from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
 from openjiuwen.core.runner.callback import trigger
 from openjiuwen.core.runner.callback.events import LLMCallEvents
@@ -66,12 +67,15 @@ class OpenAIAccountResponsesTransport:
         self,
         *,
         body: dict[str, Any],
-        access_token: str,
+        access_token: Optional[str],
         model_name: Optional[str] = None,
         session_id: Optional[str] = None,
         extra_headers: Optional[dict[str, str]] = None,
     ) -> AssistantMessage:
-        """Send a request and accumulate the streamed chunks into a single message."""
+        """Send a request and accumulate the streamed chunks into a single message.
+
+        ``access_token=None`` sends no ``Authorization`` header (see :func:`build_headers`).
+        """
         final_chunk: Optional[AssistantMessageChunk] = None
         async for chunk in self.stream_response(
             body=body,
@@ -87,12 +91,15 @@ class OpenAIAccountResponsesTransport:
         self,
         *,
         body: dict[str, Any],
-        access_token: str,
+        access_token: Optional[str],
         model_name: Optional[str] = None,
         session_id: Optional[str] = None,
         extra_headers: Optional[dict[str, str]] = None,
     ) -> AsyncIterator[AssistantMessageChunk]:
-        """Stream response chunks from the Responses API."""
+        """Stream response chunks from the Responses API.
+
+        ``access_token=None`` sends no ``Authorization`` header (see :func:`build_headers`).
+        """
         stream_body = dict(body)
         stream_body["stream"] = True
         effective_model = model_name or str(body.get("model") or "")
@@ -145,7 +152,12 @@ class OpenAIAccountResponsesTransport:
             self._client = None
 
     def _responses_url(self) -> str:
-        return f"{self.base_url}/responses"
+        # Clean the base with Chat mode's rule (trim spaces, a trailing / and /chat/completions),
+        # and never add /responses twice.
+        base = normalize_openai_base_url(self.base_url)
+        if base.endswith("/responses"):
+            return base
+        return f"{base}/responses"
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:

@@ -875,6 +875,32 @@ def test_local_files_skips_word_lock_files(tmp_path: Path):
     assert [str(candidate["relative_path"]) for candidate in candidates] == ["note.md"]
 
 
+def test_local_files_isolates_invalid_converted_item(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "source"
+    for directory in ("invalid", "valid"):
+        (root / directory).mkdir(parents=True)
+        (root / directory / "notes.txt").write_text("notes", encoding="utf-8")
+    materialize = local_files._materialize_candidate
+
+    def oversized_metadata(candidate):
+        result = materialize(candidate)
+        if candidate["relative_path"] == "invalid/notes.txt":
+            result["conversion_metadata"] = {"summary": "x" * 65536}
+        return result
+
+    monkeypatch.setattr(local_files, "_materialize_candidate", oversized_metadata)
+    service = LocalFilesFetchService(_config(root), home=tmp_path / "home")
+    candidates = asyncio.run(service.prepare_run(run_id="run", run_started_at=datetime.now(UTC), cursor=None))
+    candidates = tuple(sorted(candidates, key=lambda candidate: candidate["relative_path"]))
+    batch = asyncio.run(service.fetch(run_id="run", cursor=None, candidates=candidates).__anext__())
+
+    assert [item.title for item in batch.items] == ["valid/notes.txt"]
+    assert batch.success_offsets == (1,)
+    assert [(failure["offset"], failure["item_ref"], failure["code"]) for failure in batch.failures] == [
+        (0, "invalid/notes.txt", StatusCode.CONTEXT_PROACTIVE_FILE_EXECUTION_ERROR.code),
+    ]
+
+
 def test_local_files_marks_broken_docx_as_item_failure_and_continues(tmp_path: Path):
     root = tmp_path / "source"
     root.mkdir()

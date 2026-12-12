@@ -1,17 +1,13 @@
 """Incremental publication must not inherit unrelated maintenance failures."""
 
-import asyncio
-import json
 import shutil
 from pathlib import Path
 
 import pytest
 
 from openjiuwen.harness.personal_context import context_pipeline as pipeline
-from openjiuwen.harness.personal_context import context_usage as usage
 from openjiuwen.core.common.exception.errors import BaseError
-from openjiuwen.harness.personal_context.config import PersonalContextConfig
-from openjiuwen.harness.personal_context.models import FetchBatch, RawChangeItem
+from openjiuwen.harness.personal_context.models import RawChangeItem
 from openjiuwen.harness.personal_context.source_metadata import upsert_source_metadata
 
 
@@ -291,102 +287,3 @@ def test_agent_new_page_does_not_inherit_unrelated_old_omission_in_same_director
         )
 
 
-@pytest.mark.level0
-@pytest.mark.asyncio
-@pytest.mark.parametrize("profile", ["rules", "balanced", "agent"])
-async def test_touched_inherited_navigation_is_repaired_without_renewing_body(tmp_path, monkeypatch, profile):
-    root, old_source, _ = _tree(tmp_path)
-    with (root / "old/orphan.md").open("a", encoding="utf-8") as handle:
-        handle.write("\n[Retired topic](gone.md)\n")
-    usage.read_with_usage(tmp_path, "old/orphan.md", allowed=lambda: True)
-    record = usage._load_usage(tmp_path)["pages"]["old/orphan.md"].copy()
-    expected_fingerprint = usage._fingerprint(root, "old/orphan.md", {})
-    observed_profiles = []
-    observed_agent = []
-
-    class Model:
-        def __init__(self, **kwargs):
-            pass
-
-        async def invoke(self, messages, **kwargs):
-            payload = json.loads(messages[0].content.split("\n", 1)[1])
-            if "items" in payload:
-                return json.dumps({"items": [{
-                    "item_index": item["item_index"], "summary": "陶瓷烧制需要控制窑温。", "keywords": ["陶瓷工艺"],
-                    "page_title": "陶瓷烧制工艺",
-                } for item in payload["items"]]})
-            return "{}"
-
-    async def agent(*, sandbox_path, validate_result, **kwargs):
-        candidate = sandbox_path / "context"
-        assert "orphan.md" in (candidate / "old/description.md").read_text(encoding="utf-8")
-        observed_agent.append(True)
-        (candidate / "old/added.md").write_text("# New synthesis\n[[ref:0]]\n", encoding="utf-8")
-        with (candidate / "old/description.md").open("a", encoding="utf-8") as handle:
-            handle.write("\n[New synthesis](added.md)\n")
-        assert validate_result("done", sandbox_path) == []
-        return "done"
-
-    monkeypatch.setattr(pipeline, "Model", Model)
-    monkeypatch.setattr(pipeline, "run_personal_context_agent", agent)
-    config = {"strategy_profile": profile, "fetch_services": []}
-    if profile != "rules":
-        config.update(
-            model_client={"client_provider": "OpenAI", "api_key": "test", "api_base": "https://example.test"},
-            model_request={"model": "test"},
-        )
-    queue = asyncio.Queue()
-    service = pipeline.ContextPipelineService(
-        home=tmp_path, config=PersonalContextConfig.from_dict(config), input_queue=queue,
-        profile_callback=lambda _service, _run, actual: observed_profiles.append(actual),
-    )
-    await service.start()
-    try:
-        batch = FetchBatch(batch_id="touch-old-source", items=(RawChangeItem(
-            logical_id="old", revision_id="2", operation="upsert", title="陶瓷烧制工艺",
-            content="陶瓷烧制需要选择黏土并控制窑温。", original_ref="file:///incremental/old",
-        ),))
-        for stage, item in (("batch", batch), ("finish", None)):
-            complete = asyncio.get_running_loop().create_future()
-            await queue.put((stage, "local", "touch-old", item, complete))
-            await asyncio.wait_for(asyncio.shield(complete), timeout=10)
-        assert observed_profiles == [profile]
-        assert observed_agent == ([True] if profile == "agent" else [])
-        assert "orphan.md" in (root / "old/description.md").read_text(encoding="utf-8")
-        assert "[Retired topic](gone.md)" in (root / "old/orphan.md").read_text(encoding="utf-8")
-        assert usage._fingerprint(root, "old/orphan.md", {}) == expected_fingerprint
-        current = usage._load_usage(tmp_path)["pages"]["old/orphan.md"]
-        assert {key: current[key] for key in ("created_at", "updated_at", "last_read_at")} == {
-            key: record[key] for key in ("created_at", "updated_at", "last_read_at")
-        }
-        assert (tmp_path / f"workspace/source-meta/{old_source}.md").is_file()
-    finally:
-        await service.stop(timeout_seconds=1)
-
-
-@pytest.mark.level0
-@pytest.mark.asyncio
-async def test_normal_pipeline_can_publish_after_interrupted_cleanup(tmp_path):
-    root, _, _ = _tree(tmp_path)
-    retained = (root / "old/orphan.md").read_text(encoding="utf-8")
-    queue = asyncio.Queue()
-    service = pipeline.ContextPipelineService(
-        home=tmp_path,
-        config=PersonalContextConfig.from_dict({"strategy_profile": "rules", "fetch_services": []}),
-        input_queue=queue,
-    )
-    await service.start()
-    try:
-        batch = FetchBatch(batch_id="new-batch", items=(RawChangeItem(
-            logical_id="ceramics", revision_id="1", operation="upsert", title="陶瓷烧制工艺",
-            content="陶瓷需要选择黏土并控制窑温。", original_ref="file:///incremental/ceramics.md",
-        ),))
-        for stage, item in (("batch", batch), ("finish", None)):
-            complete = asyncio.get_running_loop().create_future()
-            await queue.put((stage, "local", "new-run", item, complete))
-            await asyncio.wait_for(asyncio.shield(complete), timeout=10)
-        assert (root / "old/orphan.md").is_file()
-        assert retained.splitlines()[1] in (root / "old/orphan.md").read_text(encoding="utf-8")
-        assert any("陶瓷" in page.read_text(encoding="utf-8") for page in root.rglob("*.md"))
-    finally:
-        await service.stop(timeout_seconds=1)

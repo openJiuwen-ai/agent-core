@@ -386,14 +386,64 @@ class TestParseRelationMerging:
         response = {"need_merging": True, "combined_content": "merged", "duplicate_ids": [1]}
         to_remove = parse_relation_merging(response, rel, existing)
         assert rel.content == "merged"
-        assert "r1" in to_remove
+        assert to_remove == [existing[0]]
 
     @staticmethod
     def test_no_merge_returns_empty():
-        """need_merging False returns empty set"""
+        """need_merging False returns an empty list"""
         rel = Relation(name="R", content="c", lhs="e1", rhs="e2", obj_type="Relation", valid_since=0, valid_until=-1)
         to_remove = parse_relation_merging({"need_merging": False}, rel, [])
-        assert to_remove == set()
+        assert to_remove == []
+
+    @staticmethod
+    def _relation():
+        return Relation(name="R", content="c", lhs="e1", rhs="e2", obj_type="Relation", valid_since=0, valid_until=-1)
+
+    @staticmethod
+    def test_string_duplicate_ids_are_normalized():
+        """String indices from the LLM no longer raise TypeError"""
+        existing = [{"uuid": "r1"}, {"uuid": "r2"}]
+        response = {"need_merging": True, "combined_content": "merged", "duplicate_ids": ["2"]}
+        to_remove = parse_relation_merging(response, TestParseRelationMerging._relation(), existing)
+        assert to_remove == [existing[1]]
+
+    @staticmethod
+    def test_relation_objects_and_dicts_both_matched():
+        """Production passes Relation objects (lookup_table.get_relation
+        returns Relation(**input_obj)), tests pass plain dicts: the matched
+        entries must be returned for both shapes, otherwise the AttributeError
+        silently discards the whole merge result upstream."""
+        relation_obj = Relation(
+            name="R1",
+            content="c1",
+            lhs="e1",
+            rhs="e2",
+            obj_type="Relation",
+            valid_since=0,
+            valid_until=-1,
+            uuid="rel-1",
+        )
+        existing = [relation_obj, {"uuid": "rel-2"}]
+        response = {"need_merging": True, "combined_content": "merged", "duplicate_ids": ["1", 2]}
+        to_remove = parse_relation_merging(response, TestParseRelationMerging._relation(), existing)
+        assert to_remove == [relation_obj, existing[1]]
+
+    @staticmethod
+    def test_non_decimal_numeric_entries_are_skipped_individually():
+        """Entries that str.isnumeric() accepts but int() rejects (e.g. "²")
+        are skipped per item: the valid sibling index must survive."""
+        existing = [{"uuid": "r1"}, {"uuid": "r2"}]
+        response = {"need_merging": True, "combined_content": "merged", "duplicate_ids": ["1", "²"]}
+        to_remove = parse_relation_merging(response, TestParseRelationMerging._relation(), existing)
+        assert to_remove == [existing[0]]
+
+    @staticmethod
+    def test_non_numeric_duplicate_ids_are_skipped():
+        """Non-numeric entries are skipped instead of crashing"""
+        existing = [{"uuid": "r1"}, {"uuid": "r2"}]
+        response = {"need_merging": True, "combined_content": "merged", "duplicate_ids": ["x", "0", "-1", 3.5]}
+        to_remove = parse_relation_merging(response, TestParseRelationMerging._relation(), existing)
+        assert to_remove == []
 
     @staticmethod
     def test_parse_relation_merging_updates_valid_since_until():
