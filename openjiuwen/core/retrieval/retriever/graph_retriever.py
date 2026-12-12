@@ -551,6 +551,62 @@ class GraphRetriever(Retriever):
             and callable(getattr(client, "get_collection", None))
         )
 
+    @staticmethod
+    def _chroma_where_for_filters(filters: Optional[dict | QueryExpr]) -> dict:
+        """Normalize caller filters into a Chroma ``where`` clause.
+
+        Mirrors how the chunk store applies filters on the initial retrieval
+        (``ChromaVectorStore``), so a backfilled chunk is fetched with the same
+        filter engine instead of a hand-rolled local evaluator. A dict of plain
+        equalities is AND-merged (single top-level ``$and``); a QueryExpr is
+        translated via ``to_expr("chroma")``.
+        """
+        if not filters:
+            return {}
+        if isinstance(filters, QueryExpr):
+            expr = filters.to_expr("chroma")
+            return expr.get("where", {}) if isinstance(expr, dict) else {}
+        # dict: Chroma allows one top-level operator; AND the equalities.
+        clauses = [{str(key): value} for key, value in filters.items()]
+        if not clauses:
+            return {}
+        if len(clauses) == 1:
+            return clauses[0]
+        return {"$and": clauses}
+
+    @staticmethod
+    def _merge_chroma_where(base: dict, extra: dict) -> dict:
+        """Combine two Chroma where clauses under a single top-level ``$and``."""
+        if not base:
+            return extra
+        if not extra:
+            return base
+        return {"$and": [base, extra]}
+
+    @staticmethod
+    def _milvus_filter_for_filters(filters: Optional[dict | QueryExpr]) -> str:
+        """Normalize caller filters into a Milvus boolean filter expression.
+
+        Mirrors ``MilvusVectorStore``: a QueryExpr is translated via ``to_expr("milvus")``;
+        a dict of plain equalities is AND-joined as ``key == value``. Used to push the
+        caller's scope into the chunk_id lookup so backfill cannot widen it.
+        """
+        if not filters:
+            return ""
+        if isinstance(filters, QueryExpr):
+            return filters.to_expr("milvus")
+        parts = []
+        for key, value in filters.items():
+            if str(key).startswith("$") or isinstance(value, dict):
+                # Operator-style filter: not expressible as a plain equality here.
+                # Leave it un-pushed; the local flat-dict check will not run for it either.
+                continue
+            if isinstance(value, str):
+                parts.append(f"{key} == {QueryExpr.sanitize_str(value)}")
+            else:
+                parts.append(f"{key} == {value}")
+        return " && ".join(parts)
+
     async def _query_by_filter_milvus(
         self,
         client,
@@ -698,8 +754,23 @@ class GraphRetriever(Retriever):
 
     @staticmethod
     def _chunk_in_filter_scope(chunk: RetrievalResult, filters: dict) -> bool:
-        """Check a backfilled chunk against chunk-level metadata filters."""
+        """Check a backfilled chunk against a flat chunk-level metadata filter.
+
+        Only plain ``{field: scalar | sequence}`` dicts are evaluated here. Filters that
+        carry operator keys (``$and``/``$or``/``$in``/...) or a QueryExpr are *not*
+        evaluated locally: ``$and`` would be read as a metadata key (actual=None,
+        expected=list -> always False, dropping every in-scope chunk), and a QueryExpr
+        has no local equivalent without re-implementing the store evaluator. Such
+        filters are pushed to the store query instead (see ``_fetch_chunks``); callers
+        that cannot push must not rely on this check.
+        """
         for key, expected in filters.items():
+            if str(key).startswith("$"):
+                # Operator-style key ($and/$or/...): not a metadata key. Leave it to the store.
+                return True
+            if isinstance(expected, dict) and any(str(k).startswith("$") for k in expected):
+                # Operator-style value ({"$in": [...]}): no local equivalent. Leave it to the store.
+                return True
             actual = chunk.metadata.get(key) if chunk.metadata else None
             if actual is None and key == "doc_id":
                 actual = chunk.doc_id
@@ -762,16 +833,29 @@ class GraphRetriever(Retriever):
             logger.warning("[graph] Cannot fetch chunks: missing client or collection_name")
             return []
 
+        # Push the caller's filters into the chunk lookup so the backfill is scoped by the
+        # same filter engine the initial retrieval uses, instead of a local evaluator that
+        # cannot express QueryExpr or operator dicts ($and/$or/$in). Both backends push
+        # what they can express (Chroma: a where clause; Milvus: a boolean expression);
+        # anything not expressible is left to the flat-dict local check below.
+        from pymilvus import MilvusClient
+
+        if isinstance(client, MilvusClient):
+            milvus_filter = self._milvus_filter_for_filters(filters)
+        else:
+            milvus_filter = ""
+        chroma_where = self._chroma_where_for_filters(filters) if self._is_chroma_client(client) else {}
+
         async def fetch_chunk(chunk_id: str) -> Optional[RetrievalResult]:
             """Fetch a single chunk by chunk_id."""
-            from pymilvus import MilvusClient
-
             try:
                 if isinstance(client, MilvusClient):
                     filter_expr = f'chunk_id == "{chunk_id}"'
+                    if milvus_filter:
+                        filter_expr = f"{filter_expr} && ({milvus_filter})"
                     results = await self._query_by_filter_milvus(client, collection_name, filter_expr, limit=1)
                 elif self._is_chroma_client(client):
-                    where_expr = {"chunk_id": chunk_id}
+                    where_expr = self._merge_chroma_where({"chunk_id": chunk_id}, chroma_where)
                     results = await self._query_by_filter_chroma(client, collection_name, where_expr, limit=1)
                 else:
                     logger.warning("[graph] Unsupported client type in fetch_chunk")
@@ -815,10 +899,14 @@ class GraphRetriever(Retriever):
                 continue
             chunks.append(node)
 
-        # Keep expansion inside the caller's scope. QueryExpr filters are left to the
-        # store (chunk_id lookups already run against the filtered collection); only
-        # dict filters can be checked locally without re-implementing the evaluator.
-        if isinstance(filters, dict) and filters:
+        # Keep expansion inside the caller's scope. Chroma backfills are already scoped by
+        # the store query (see fetch_chunk), so no local check runs there. Milvus backfills
+        # push the flat-dict / QueryExpr scope too, but the local check below still runs for
+        # them as a belt-and-braces guard on the flat-dict path; a QueryExpr or an operator
+        # dict ($and/$or/$in) is not evaluated locally (no equivalent without re-implementing
+        # the store evaluator) — it is pushed to the store, or left unscoped if the backend
+        # cannot express it.
+        if isinstance(filters, dict) and filters and not self._is_chroma_client(client):
             in_scope = [chunk for chunk in chunks if self._chunk_in_filter_scope(chunk, filters)]
             if len(in_scope) != len(chunks):
                 logger.info(
