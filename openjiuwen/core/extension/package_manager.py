@@ -85,12 +85,16 @@ class PackageManager:
         #: Roots managed outside ``<store>/<id>/<version>`` (bundle members).
         self._managed_roots: dict[tuple[str, str], Path] = {}
 
-    def register_managed_root(self, package_id: str, version: str, root: Path) -> Path:
+    def register_managed_root(
+        self, package_id: str, version: str, root: Path, *, match_domain: bool = True,
+    ) -> Path:
         """Register one package root that lives outside the two-level store.
 
         Bundle members have their own root inside a bundle copy. The host
         registers the root that is currently allowed to load; standby roots
-        stay unregistered, so Core never discovers or loads them.
+        stay unregistered, so Core never discovers or loads them. A host
+        building a cross-domain startup plan can register another allowed
+        domain's member with match_domain=False. Loading still checks ownership.
         """
 
         if not package_id or not version:
@@ -109,7 +113,7 @@ class PackageManager:
             )
         _assert_no_symlinks(candidate)
         manifest = load_manifest(candidate, require_domain=self.require_domain)
-        self.validate_manifest(manifest)
+        self.validate_manifest(manifest, match_domain=match_domain)
         if manifest.is_bundle:
             raise ExtensionFailure(
                 StatusCode.EXTENSION_SOURCE_INVALID,

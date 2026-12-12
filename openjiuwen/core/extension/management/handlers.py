@@ -56,7 +56,7 @@ from openjiuwen.core.extension.package_manager import PackageManager
 from openjiuwen.core.extension.schema.manifest import Manifest
 from openjiuwen.core.extension.schema.mcp import McpServerSpec, declarations
 from openjiuwen.core.extension.schema.records import ActivationReport, ActivePackageRecord, ExtensionPlan
-from openjiuwen.core.extension.selection import resolve_install_set
+from openjiuwen.core.extension.selection import check_host_compatibility, resolve_install_set
 from openjiuwen.core.extension.versions import parse_version
 
 
@@ -109,6 +109,7 @@ async def handle_package_resolve(request: ResolveRequest) -> ResolveResult:
             context.runtime.active_packages(),
             context.host_version,
             external_packages=tuple((await context.install_report.read_packages()).values()),
+            conflict_detection=context.install_report.conflict_detection,
         )
         return ResolveResult(
             operation="install",
@@ -458,7 +459,8 @@ async def _install_batch(
         failed.add(rejection.package_id)
         reports.append(_report(rejection.package_id, "install", rejection.error))
     for manifest in resolved.ordered:
-        blocked = sorted(
+        deferred = context.install_report.conflict_detection and not manifest.enable
+        blocked = [] if deferred else sorted(
             item.package_id for item in manifest.requires_packages if item.package_id in failed
         )
         if blocked:
@@ -664,17 +666,45 @@ async def set_package_enabled(
     bus: ExtensionEventBusProtocol,
     package_id: str,
     enabled: bool,
+    *,
+    root: Path | None = None,
 ) -> ActivationReport:
     """Enable or disable one installed package without deleting its copy.
 
     This Registry-facing function composes the existing install and uninstall
-    lifecycles while preserving the install directory. Hosts supply only a
-    generic package identifier and desired boolean state.
+    lifecycles while preserving the install directory. A host that limits
+    discovery to an accepted snapshot can pin an exact standalone root.
     """
     if not isinstance(enabled, bool):
         raise ExtensionFailure(StatusCode.EXTENSION_MANIFEST_INVALID, reason="enable must be a boolean")
-    manifest, root = _installed_manifest(context, package_id)
     active = context.runtime.get_active(package_id)
+    if root is not None:
+        manager = context.package_manager
+        root = manager.require_managed_root(root)
+        manifest = load_manifest(root, require_domain=manager.require_domain)
+        manager.validate_manifest(manifest)
+        standalone = not manifest.is_bundle and not manager.is_managed_root(root)
+        expected_root = manager.store / package_id / manifest.version
+        matches_copy = standalone and manifest.package_id == package_id and root == expected_root
+        if not matches_copy or manager.version_dir(package_id, manifest.version) != root:
+            raise ExtensionFailure(
+                StatusCode.EXTENSION_SOURCE_INVALID, reason="expected the selected standalone package copy",
+            )
+        if active is not None and active.root.resolve() != root:
+            raise ExtensionFailure(
+                StatusCode.EXTENSION_PACKAGE_BUSY, package_id=package_id, reason="another copy is active",
+            )
+    elif context.install_report.conflict_detection and not enabled and active is not None:
+        # A disabled upgrade on disk is not the instance being stopped.
+        root = active.root
+        manifest = load_manifest(root, require_domain=context.package_manager.require_domain)
+        context.package_manager.validate_manifest(manifest)
+        if manifest.package_id != package_id or manifest.version != active.version:
+            raise ExtensionFailure(
+                StatusCode.EXTENSION_MANIFEST_INVALID, reason="active package identity changed",
+            )
+    else:
+        manifest, root = _installed_manifest(context, package_id, disabling=not enabled)
     if enabled and active is not None:
         return _state_report(package_id, "enable", active.generation)
     if not enabled and active is None and not manifest.enable:
@@ -701,7 +731,9 @@ def _package_roots(
     return result
 
 
-def _installed_manifest(context: ManagementContext, package_id: str) -> tuple[Manifest, Path]:
+def _installed_manifest(
+    context: ManagementContext, package_id: str, *, disabling: bool,
+) -> tuple[Manifest, Path]:
     """Return the highest verified managed version for one package identifier."""
     candidates: list[tuple[Manifest, Path]] = []
     for manifest, root in _package_roots(context.package_manager, package_id):
@@ -722,7 +754,16 @@ def _installed_manifest(context: ManagementContext, package_id: str) -> tuple[Ma
             package_id=package_id,
             reason="no managed install copy",
         )
-    return max(candidates, key=lambda item: parse_version(item[0].version))
+    selected = max(candidates, key=lambda item: parse_version(item[0].version))
+    if disabling and context.install_report.conflict_detection and not selected[0].enable:
+        # No active instance and the highest version is already off. Lower
+        # versions may be retained for rollback. Never rewrite them by guess.
+        if any(manifest.enable for manifest, _ in candidates):
+            raise ExtensionFailure(
+                StatusCode.EXTENSION_PACKAGE_BUSY, package_id=package_id,
+                reason="another installed version is enabled, specify its standalone root",
+            )
+    return selected
 
 
 async def _enable_installed_package(
@@ -740,6 +781,10 @@ async def _enable_installed_package(
             reason="a bundle root is managed by the host container layer",
         )
     target_manifest = replace(manifest, enable=True)
+    if service.conflict_detection:
+        host_error = check_host_compatibility(target_manifest, context.host_version)
+        if host_error is not None:
+            return _report(target_manifest.package_id, "enable", host_error)
     token = None
     report = None
     enable_written = False
