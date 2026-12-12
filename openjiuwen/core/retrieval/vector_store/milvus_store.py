@@ -369,11 +369,11 @@ class MilvusVectorStore(VectorStore):
         """Fallback hybrid search: execute searches separately then fuse"""
         # Execute two searches concurrently
         task_vector = (
-            asyncio.create_task(self.search(query_vector, top_k, None))
+            asyncio.create_task(self.search(query_vector, top_k, filters))
             if query_vector
             else asyncio.create_task(asyncio.sleep(0, result=[]))
         )
-        task_text = asyncio.create_task(self.sparse_search(query_text, top_k, None))
+        task_text = asyncio.create_task(self.sparse_search(query_text, top_k, filters))
 
         results_vector = await task_vector
         results_text = await task_text

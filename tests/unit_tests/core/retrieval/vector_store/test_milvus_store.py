@@ -407,6 +407,40 @@ class TestMilvusVectorStore:
 
     @pytest.mark.asyncio
     @patch("openjiuwen.core.retrieval.vector_store.milvus_store.MilvusClient")
+    async def test_hybrid_search_fallback_passes_filters(self, mock_client_class, vector_store_config):
+        """Fallback sub-searches must receive the caller's filters, not None"""
+        mock_client = MagicMock()
+        mock_client.hybrid_search = MagicMock(side_effect=Exception("Hybrid search error"))
+        mock_client_class.return_value = mock_client
+
+        store = MilvusVectorStore(
+            config=vector_store_config,
+            milvus_uri="http://localhost:19530",
+        )
+
+        filters = {"source": "test"}
+        with (
+            patch.object(store, "search", new_callable=AsyncMock) as mock_search,
+            patch.object(store, "sparse_search", new_callable=AsyncMock) as mock_sparse,
+        ):
+            mock_search.return_value = []
+            mock_sparse.return_value = []
+
+            await store.hybrid_search(
+                query_text="test",
+                query_vector=[0.1] * 384,
+                top_k=5,
+                filters=filters,
+            )
+            # Previously the fallback hardcoded None, so filtered tenants
+            # could receive documents outside their scope.
+            mock_search.assert_called_once()
+            mock_sparse.assert_called_once()
+            assert mock_search.call_args.args[2] == filters
+            assert mock_sparse.call_args.args[2] == filters
+
+    @pytest.mark.asyncio
+    @patch("openjiuwen.core.retrieval.vector_store.milvus_store.MilvusClient")
     async def test_delete_by_ids(self, mock_client_class, vector_store_config):
         """Test deletion by IDs"""
         mock_client = MagicMock()
