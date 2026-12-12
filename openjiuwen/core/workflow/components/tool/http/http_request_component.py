@@ -223,7 +223,8 @@ class HTTPRequestExecutable(ComponentExecutable):
         body_config = self.request_params.body
         if body_config:
             if isinstance(body_config.json_data, str):
-                body_config.json_data = self._resolve_template_to_dict(body_config.json_data, inputs)
+                resolved_json_data = self._resolve_template_to_dict(body_config.json_data, inputs)
+                body_config = body_config.model_copy(update={"json_data": resolved_json_data})
             processed['body'] = body_config
         else:
             processed['body'] = inputs.get('body', {})
