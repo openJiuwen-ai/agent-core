@@ -5,12 +5,12 @@ import operator
 import re
 from typing import Any
 
-from openjiuwen.core.common.exception.errors import BaseError, build_error
+from openjiuwen.core.common.constants.constant import MAX_AST_DEPTH, MAX_COLLECTION_SIZE, MAX_EXPRESSION_LENGTH
 from openjiuwen.core.common.exception.codes import StatusCode
-from openjiuwen.core.workflow.components.condition.condition import Condition
-from openjiuwen.core.session import BaseSession
+from openjiuwen.core.common.exception.errors import BaseError, build_error
 from openjiuwen.core.graph.executable import Input, Output
-from openjiuwen.core.common.constants.constant import MAX_COLLECTION_SIZE, MAX_EXPRESSION_LENGTH, MAX_AST_DEPTH
+from openjiuwen.core.session import BaseSession
+from openjiuwen.core.workflow.components.condition.condition import Condition
 
 RULES = [
     (re.compile(r"&&"), "and"),
@@ -377,10 +377,21 @@ def _evaluate_bin_op(node: ast.BinOp, runtime: dict) -> Any:
     )
 
 
-def _evaluate_bool_op(node: ast.BoolOp, runtime: dict) -> Any:
-    op = node.op
-    values = [_evaluate_ast(value, runtime) for value in node.values]
-    return all(values) if isinstance(op, ast.And) else any(values)
+def _evaluate_bool_op(node: ast.BoolOp, runtime: dict) -> bool:
+    is_and = isinstance(node.op, ast.And)
+    # Short-circuit like Python: guards such as "${a} is_not_empty and ${a}[0] == 1"
+    # rely on later operands being skipped once the left side settles the result.
+    # The result must be a real bool: Branch.evaluate and Condition protocols
+    # expect bool, and a raw tuple operand would be misread as (bool, outputs)
+    # by Condition._atomic_invoke.
+    result = None
+    for value in node.values:
+        result = _evaluate_ast(value, runtime)
+        if is_and and not result:
+            return bool(result)
+        if not is_and and result:
+            return bool(result)
+    return bool(result)
 
 
 def _evaluate_compare(node: ast.Compare, runtime: dict) -> Any:
