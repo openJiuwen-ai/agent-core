@@ -7,6 +7,10 @@ from __future__ import annotations
 from typing import Iterable
 
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.foundation.llm import (
+    OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA,
+    OPENJIUWEN_MESSAGE_SOURCE_KIND_TOOL_RESULT_IMAGES,
+)
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     AgentRail,
@@ -26,6 +30,12 @@ def _has_image_url(msg) -> bool:
     return any(isinstance(b, dict) and b.get("type") == "image_url" for b in msg.content)
 
 
+def _is_tool_image_message(msg) -> bool:
+    # ReActAgent marks the user message that carries tool-result images.
+    metadata = getattr(msg, "metadata", None) or {}
+    return metadata.get(OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA) == OPENJIUWEN_MESSAGE_SOURCE_KIND_TOOL_RESULT_IMAGES
+
+
 def _replace_archived_screenshot_images(msg) -> None:
     """Swap removed screenshot blobs for explicit placeholder text (keeps multimodal shape)."""
     if not isinstance(msg.content, list):
@@ -42,7 +52,11 @@ def _replace_archived_screenshot_images(msg) -> None:
 
 
 class MultimodalContextSummarizerRail(AgentRail):
-    """Replace image_url on older screenshot user turns with a fixed placeholder."""
+    """Replace image_url on older screenshot user turns with a fixed placeholder.
+
+    With ``tool_images_only``, only the user turns that carry tool-result images
+    count and get archived, so images the user sent stay in context.
+    """
 
     priority: int = 85
 
@@ -51,10 +65,12 @@ class MultimodalContextSummarizerRail(AgentRail):
         screenshots_to_keep: int = 3,
         *,
         protected_user_message_names: Iterable[str] = (),
+        tool_images_only: bool = False,
     ) -> None:
         super().__init__()
         self._screenshots_to_keep = screenshots_to_keep
         self._protected_user_message_names = frozenset(protected_user_message_names)
+        self._tool_images_only = tool_images_only
 
     async def before_model_call(self, ctx: AgentCallbackContext) -> None:
         if not isinstance(ctx.inputs, ModelCallInputs):
@@ -75,6 +91,8 @@ class MultimodalContextSummarizerRail(AgentRail):
             if not _has_image_url(msg):
                 continue
             if getattr(msg, "name", None) in self._protected_user_message_names:
+                continue
+            if self._tool_images_only and not _is_tool_image_message(msg):
                 continue
             screenshot_indices.append(i)
 

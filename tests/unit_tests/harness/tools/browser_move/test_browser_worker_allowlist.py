@@ -77,3 +77,5 @@ def test_worker_prompt_only_mentions_conditionally_visible_run_code() -> None:
     assert "browser_run_code_unsafe" not in prompt
     assert "only when it is present" in prompt
     assert "do not create screenshots through run-code" in prompt
+    # With a filename Playwright MCP returns no image, so the worker leaves it out to see pixels.
+    assert "To see the page, call it without filename" in prompt

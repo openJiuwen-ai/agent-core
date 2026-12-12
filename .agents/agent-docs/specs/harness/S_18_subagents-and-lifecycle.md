@@ -82,6 +82,21 @@ Browser 的完整工具、Rails、运行时与宿主接入统一见
    当前任务完成 policy/MCP 清理后才交出执行权。等待取消和已过期的清理只影响各自的任务。
    本实例有任务正在执行或仍在等待时，固定工具保留在 Runner 中。最后一个使用者退出后，只移除仍指向原对象的注册。
    再次 prepare 只恢复 AbilityManager 已持有且全局已释放的原工具，遵守事件注册顺序和宿主显式移除的能力。
+   Playwright MCP 配置开启 `include_image_content`，截图以图片送达视觉模型；`create_browser_agent`
+   在调用方未传入时注入 `MultimodalContextSummarizerRail(tool_images_only=True)`（默认保留最近 3 张
+   工具截图，不归档用户发送的图片）。
+   `BrowserRuntimeRail` 在 `before_invoke` 对浏览器 DeepAgent 判定一次本轮的图像支持，模型与工具回调
+   （只拿到内层 ReActAgent）复用该结果，使系统提示、Batch 截图检查与工具白名单一致；
+   `browser_batch_interact` 的 schema 不提供 `screenshot` 操作，传入的 `op=screenshot` 对所有模型都拒绝
+   （Batch 步骤不把截图交给模型）。系统提示与 Batch 拒绝信息只在本轮工具白名单含 `browser_take_screenshot`
+   时点名该工具。浏览器任务取最新用户消息时跳过 source kind 为 `tool_result_images` 的工具图片消息。
+   worker 提示要求需要看图时不传 `filename`（带 filename 时 Playwright MCP 只保存文件、不返回图片）。
+   图像支持结果同时写入 `BrowserService.image_input_supported`：
+   服务运行 worker（`browser_task` 启动、没有 rail 的 ReActAgent）时据此设置 `image_input_allowed`，
+   不支持图像的模型只得到文本占位，不会收到截图。
+   浏览器 MCP 客户端在进程内替换所有 stdio / streamable-HTTP 服务器的核心客户端，因此必须经
+   `extract_browser_mcp_tool_result` 与核心客户端同样转换结果，只多两条浏览器规则：非图片二进制块
+   写为 `[binary content: <mime>]`，resource link 写为其 URI。
 7. **同步创建路径**：`create_*_agent(config, ...)` 是同步（复用 `create_deep_agent` 的
    同步构造，`S_01` 不变量 3）；`enable_subagent_runtime` 时才进 `S_10` 的异步控制面。
 8. **manifest 侧预设与 `subagents/` 预设同源**：`S_12` 的 `build_*_subagent` 是
@@ -129,8 +144,13 @@ Browser 的完整工具、Rails、运行时与宿主接入统一见
     未执行的 DSML 工具意图不能认证完成，同 run 至多纠正一次。定向恢复保留原始约束和修复指令，
     不重置共享期限，也不因推断字段适配不完整而强迫普通信息任务重复读取。
     “地点不限”“评分若有”等局部否定/可选条件不生成硬性字段；星级与住客评分分开。
-    replan_required 是执行指导，收尾时不能单独制造网页 blocker。原生读取、Card 和 evaluate
-    的带来源观察采用同一完成判断，保留 typed evidence 与未结构化观察的区别，不虚构字段覆盖。
+    replan_required 是执行指导，收尾时不能单独制造网页 blocker。原生读取、Card、evaluate
+    的带来源观察，以及浏览器自身截图工具成功拍下、回执确认已执行、且至少一张图片实际交给模型的截图
+    （`screenshot_observation`）。截图结果不带页面，来源取截图后一次 `browser_tabs` 查询到的当前标签页
+    URL，不沿用上一页面；查询失败则不记证据。失败截图的诊断图、未执行的截图、其他工具的图片、
+    没有有效图片的结果和只存成文件的截图都不算证据，
+    其中的有效图片照常交给模型。以上观察
+    采用同一完成判断，保留 typed evidence 与未结构化观察的区别，不虚构字段覆盖。
     默认不输出 `unverified_fields` 检查表。确有未完成用户目标时，可在收尾一次使用
     现有 browser_progress 文本标注 partial/next_action，不要求逐轮进度或另一个验证模型。
     支付/登录/验证码等页面情况由来源观察和模型判断传递，不靠通用正则推断生成全局阻断。
@@ -224,7 +244,7 @@ async def cleanup_subagent_task_resources(subagent: Any) -> None
 
 | preset | 构建 | 创建 | 关键装配 |
 |---|---|---|---|
-| browser | `build_browser_agent_config` | `create_browser_agent` | 浏览器 runtime settings、模型温度 |
+| browser | `build_browser_agent_config` | `create_browser_agent` | 浏览器 runtime settings、模型温度、截图窗口 |
 | code | `build_code_agent_config` | `create_code_agent` | 内置 plan agent 注入、必带 rails、coding memory 目录 |
 | research | `build_research_agent_config` | `create_research_agent` | 研究工具组 |
 | verification | `build_verification_agent_config` | `create_verification_agent` | 验证 rail / 工具 |

@@ -57,6 +57,34 @@ def render_payload_text(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, default=_json_default)
 
 
+def _is_image_item(item: Any) -> bool:
+    """Whether a multimodal item is an image with a ``data:image/`` URL."""
+    if not isinstance(item, dict) or item.get("type") != "image":
+        return False
+    data_url = item.get("data_url")
+    return isinstance(data_url, str) and data_url.startswith("data:image/")
+
+
+def tool_result_image_items(tool_result: Any) -> list[dict[str, Any]]:
+    """Return the image items of a tool result that the model is shown.
+
+    Images sit in ``data["multimodal"]`` of a ``ToolOutput`` or ``McpToolResult``,
+    or in the ``multimodal`` list of a plain dict result (rails such as
+    ``BrowserRuntimeRail`` unwrap results to dicts). Only items with
+    ``type == "image"`` and a ``data:image/`` URL count.
+
+    Args:
+        tool_result: The tool result.
+
+    Returns:
+        The valid image items, in order; empty when there are none.
+    """
+    data = tool_result if isinstance(tool_result, dict) else getattr(tool_result, "data", None)
+    if not isinstance(data, dict) or not isinstance(data.get("multimodal"), list):
+        return []
+    return [item for item in data["multimodal"] if _is_image_item(item)]
+
+
 def render_tool_output(output: ToolOutput) -> str:
     """Render a ``ToolOutput`` with the default model-facing rules.
 
@@ -308,7 +336,9 @@ class Tool(metaclass=_ToolMeta):
         The default renders a ``ToolOutput`` through ``render_tool_output``:
         ``data["content"]`` on success and ``error`` on failure. Results that
         are not a ``ToolOutput`` (plain functions, REST APIs) render as
-        ``str(output)``.
+        ``str(output)``, except a plain dict carrying a ``multimodal`` list:
+        its images reach the model in a separate message, so it renders like a
+        ``ToolOutput`` payload without them.
 
         Args:
             output: The value returned by ``invoke``.
@@ -316,6 +346,9 @@ class Tool(metaclass=_ToolMeta):
         Returns:
             The model-facing text of the tool result.
         """
+        if isinstance(output, dict) and isinstance(output.get("multimodal"), list):
+            text_only = {key: value for key, value in output.items() if key != "multimodal"}
+            return render_payload_text(text_only) or EMPTY_SUCCESS_TEXT
         if not isinstance(output, ToolOutput):
             return str(output)
         return render_tool_output(output)

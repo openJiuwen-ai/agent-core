@@ -55,8 +55,10 @@ from openjiuwen.core.events.builtins.event_types.prompt_compose import (
 )
 from openjiuwen.core.foundation.llm import (
     OPENJIUWEN_MESSAGE_ORIGIN_EXTERNAL_USER,
+    OPENJIUWEN_MESSAGE_ORIGIN_HARNESS_INTERNAL,
     OPENJIUWEN_MESSAGE_ORIGIN_METADATA,
     OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA,
+    OPENJIUWEN_MESSAGE_SOURCE_KIND_TOOL_RESULT_IMAGES,
     AssistantMessage,
     Model,
     SystemMessage,
@@ -71,6 +73,7 @@ from openjiuwen.core.foundation.llm.schema.config import (
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.foundation.prompt import PromptTemplate
 from openjiuwen.core.foundation.tool import ToolInfo
+from openjiuwen.core.foundation.tool.base import tool_result_image_items
 from openjiuwen.core.kv_cache.kv_cache_config import KVCacheAffinityConfig
 from openjiuwen.core.kv_cache.kv_cache_metadata import (
     KV_CACHE_AFFINITY_PARENT_SESSION_ID_ENV,
@@ -2898,7 +2901,11 @@ class ReActAgent(BaseAgent):
             ]
             content.insert(0, {"type": "text", "text": "\n".join(summary_lines)})
 
-        metadata = {}
+        # Mark the message as framework-made, so nothing reads its caption as a user request.
+        metadata: dict[str, Any] = {
+            OPENJIUWEN_MESSAGE_ORIGIN_METADATA: OPENJIUWEN_MESSAGE_ORIGIN_HARNESS_INTERNAL,
+            OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA: OPENJIUWEN_MESSAGE_SOURCE_KIND_TOOL_RESULT_IMAGES,
+        }
         if shown_once:
             metadata[_IMAGE_PARTS_SHOWN_ONCE_METADATA] = [
                 index for index, part in enumerate(content) if id(part) in shown_once
@@ -2907,26 +2914,7 @@ class ReActAgent(BaseAgent):
 
     @staticmethod
     def _iter_multimodal_image_items(tool_result: Any) -> List[dict[str, Any]]:
-        data = getattr(tool_result, "data", None)
-        if not isinstance(data, dict):
-            return []
-
-        multimodal_items = data.get("multimodal")
-        if not isinstance(multimodal_items, list):
-            return []
-
-        image_items: List[dict[str, Any]] = []
-        for item in multimodal_items:
-            if not isinstance(item, dict) or item.get("type") != "image":
-                continue
-
-            data_url = item.get("data_url")
-            if not isinstance(data_url, str) or not data_url.startswith("data:image/"):
-                continue
-
-            image_items.append(item)
-
-        return image_items
+        return tool_result_image_items(tool_result)
 
     def _is_interrupted(self, tool_result: Any) -> bool:
         """Detect whether a tool result signals workflow interruption."""

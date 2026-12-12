@@ -264,6 +264,10 @@ def build_playwright_mcp_config(
         server_path="stdio://playwright",
         client_type="stdio",
         params=params,
+        # Screenshots reach the model as images, but only models that accept
+        # images: BrowserRuntimeRail offers screenshot tools only to them, and
+        # BrowserService runs its worker with images allowed only for them.
+        include_image_content=True,
     )
 
 

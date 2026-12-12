@@ -12,6 +12,9 @@ OPENJIUWEN_MESSAGE_ORIGIN_METADATA = "_openjiuwen_message_origin"
 OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA = "_openjiuwen_message_source_kind"
 OPENJIUWEN_MESSAGE_ORIGIN_EXTERNAL_USER = "external_user"
 OPENJIUWEN_MESSAGE_ORIGIN_HARNESS_INTERNAL = "harness_internal"
+# Source kind of the user message in which ReActAgent gives the model the images
+# of tool results. It is not a user request.
+OPENJIUWEN_MESSAGE_SOURCE_KIND_TOOL_RESULT_IMAGES = "tool_result_images"
 
 
 class UsageMetadata(BaseModel):
