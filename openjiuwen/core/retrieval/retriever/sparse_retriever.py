@@ -6,7 +6,7 @@ Sparse Retriever Implementation
 Sparse retriever based on BM25.
 """
 
-from typing import List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
@@ -37,6 +37,7 @@ class SparseRetriever(Retriever):
         top_k: int = 5,
         score_threshold: Optional[float] = None,
         mode: Literal["vector", "sparse", "hybrid"] = "sparse",
+        filters: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> List[RetrievalResult]:
         """
@@ -47,6 +48,7 @@ class SparseRetriever(Retriever):
             top_k: Number of results to return
             score_threshold: Score threshold
             mode: Retrieval mode (this retriever only supports sparse)
+            filters: Metadata filter conditions passed through to the vector store
             **kwargs: Additional parameters
 
         Returns:
@@ -62,7 +64,7 @@ class SparseRetriever(Retriever):
         search_results = await self.vector_store.sparse_search(
             query_text=query,
             top_k=top_k,
-            filters=None,
+            filters=filters,
         )
 
         # Convert to RetrievalResult
@@ -98,6 +100,7 @@ class SparseRetriever(Retriever):
         query: str,
         top_k: int = 5,
         mode: Literal["vector", "sparse", "hybrid"] = "sparse",
+        filters: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> List[SearchResult]:
         """
@@ -107,6 +110,7 @@ class SparseRetriever(Retriever):
             query: Query string
             top_k: Number of results to return
             mode: Retrieval mode (this retriever only supports sparse)
+            filters: Metadata filter conditions passed through to the vector store
             **kwargs: Additional parameters
 
         Returns:
@@ -122,7 +126,7 @@ class SparseRetriever(Retriever):
         search_results = await self.vector_store.sparse_search(
             query_text=query,
             top_k=top_k,
-            filters=None,
+            filters=filters,
         )
         return search_results
 
