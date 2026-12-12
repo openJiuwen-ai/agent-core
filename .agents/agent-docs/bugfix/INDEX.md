@@ -57,6 +57,7 @@ generated: true
 | [symphony](#module-symphony) |
 | [symphony/shared/fingerprint](#module-symphony-shared-fingerprint) |
 | [tests/unit_tests/agent/react_agent](#module-tests-unit_tests-agent-react_agent) |
+| [tooling](#module-tooling) |
 
 <a id="module-agent_teams"></a>
 
@@ -460,3 +461,11 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261118_1219_turn-step-runtime-cleanup](core_runtime/B_20261118_1219_turn-step-runtime-cleanup.md) | B | turn.step 测试会话绑定泄漏导致 PR 门禁偶发失败 | liaojunzhuo-sefonsoft | 无独立 D：修复既有测试的资源清理与隔离，不改变生产代码或公开契约，无需独立设计。 |
+
+<a id="module-tooling"></a>
+
+## tooling
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261212_1414_preserve-empty-tool-inputs](tooling/B_20261212_1414_preserve-empty-tool-inputs.md) | B | 工具参数过滤None时丢失显式空容器 | yangchunwanwusheng | 无独立 D：依照现有参数校验契约修复显式空容器丢失，保留过滤None后的折叠语义。 |
