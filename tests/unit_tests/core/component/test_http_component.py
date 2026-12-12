@@ -276,6 +276,30 @@ async def test_retry_count_and_timeout_session_handling():
     assert result is not None
 
 
+@pytest.mark.asyncio
+async def test_process_inputs_does_not_mutate_json_body_template():
+    """Verify repeated calls with a template json_data resolve fresh inputs each time."""
+    config = HttpComponentConfig(
+        request_params=HttpRequestParamConfig(
+            url="https://example.com/api",
+            method="POST",
+            body=HttpRequestBodyConfig(
+                content_type=HttpContentType.JSON,
+                json_data="{{payload}}",
+            ),
+        )
+    )
+    executable = HTTPRequestComponent(config=config).to_executable()
+
+    first = await executable.process_inputs({"payload": {"city": "Beijing"}})
+    second = await executable.process_inputs({"payload": {"city": "Shanghai"}})
+
+    assert first["body"].json_data == {"city": "Beijing"}
+    assert second["body"].json_data == {"city": "Shanghai"}
+    assert executable.request_params.body.json_data == "{{payload}}"
+    assert first["body"] is not executable.request_params.body
+
+
 @unittest.skip("skip system test")
 @pytest.mark.asyncio
 async def test_http_comp_008():
