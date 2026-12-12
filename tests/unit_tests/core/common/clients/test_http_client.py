@@ -56,6 +56,17 @@ class TestSessionConfig:
         assert isinstance(key, str)
         assert len(key) > 0
 
+    def test_config_dict_preserves_arbitrary_types_and_forbid_extra(self):
+        from pydantic import ValidationError
+
+        assert SessionConfig.model_config.get("arbitrary_types_allowed") is True
+        assert SessionConfig.model_config.get("extra") == "forbid"
+        sentinel = object()
+        cfg = SessionConfig(auth=sentinel)
+        assert cfg.auth is sentinel
+        with pytest.raises(ValidationError):
+            SessionConfig(unknown_field=1)
+
 
 class TestHttpSession:
     @pytest.fixture
