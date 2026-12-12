@@ -1,24 +1,63 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 import asyncio
+import os
+import pathlib
 import platform
-from typing import Optional, Dict, Any, Literal, AsyncIterator, Callable, Tuple
 import sys
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Optional, Tuple
 
-from openjiuwen.core.common.logging import sys_operation_logger, LogEventType
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.logging import LogEventType, sys_operation_logger
+from openjiuwen.core.sys_operation.base import OperationMode
+from openjiuwen.core.sys_operation.code import BaseCodeOperation
+from openjiuwen.core.sys_operation.local._code_sandbox import (
+    build_sandboxed_js_cmd,
+    build_sandboxed_python_cmd,
+    extract_sandbox_violation,
+    prepare_sandboxed_code_env,
+    sanitize_code_env,
+)
+from openjiuwen.core.sys_operation.local._sandbox import (
+    check_cwd_in_sandbox,
+    get_sandbox_roots,
+    is_sandbox_restricted,
+    resolve_cwd,
+)
 from openjiuwen.core.sys_operation.local.utils import OperationUtils, StreamEvent, StreamEventType
+from openjiuwen.core.sys_operation.registry import operation
+from openjiuwen.core.sys_operation.result import (
+    ExecuteCodeData,
+    ExecuteCodeResult,
+    ExecuteCodeStreamResult,
+)
 from openjiuwen.core.sys_operation.result.base_result import build_operation_error_result
 from openjiuwen.core.sys_operation.result.code_operation_result import ExecuteCodeChunkData
 
-from openjiuwen.core.common.exception.codes import StatusCode
-from openjiuwen.core.sys_operation.code import BaseCodeOperation
-from openjiuwen.core.sys_operation.base import OperationMode
-from openjiuwen.core.sys_operation.registry import operation
-from openjiuwen.core.sys_operation.result import (
-    ExecuteCodeResult,
-    ExecuteCodeStreamResult,
-    ExecuteCodeData,
-)
+
+@dataclass
+class _PreparedCodeExec:
+    """Prepared subprocess command, environment, cwd, and sandbox state."""
+
+    cmd: Optional[List[str]] = None
+    code_file_path: Optional[str] = None
+    env: Dict[str, str] = field(default_factory=dict)
+    effective_cwd: Optional[str] = None
+    sandbox_active: bool = False
+    error_msg: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class _SandboxExecSpec:
+    """Inputs required to build a sandboxed Python or JavaScript execution plan."""
+
+    code: str
+    language: Literal["python", "javascript"]
+    force_file: bool
+    env: Dict[str, str]
+    effective_cwd: Optional[str]
+    sandbox_roots: List[pathlib.Path]
 
 
 @operation(name="code", mode=OperationMode.LOCAL, description="local code operation")
@@ -75,6 +114,156 @@ class CodeOperation(BaseCodeOperation):
         if temp_path is None:
             return None, None
         return lang_config["exec_file"](temp_path), temp_path
+
+    def _resolve_code_sandbox(
+        self,
+        cwd: Optional[str],
+    ) -> Tuple[Optional[str], Optional[List[pathlib.Path]], Optional[str]]:
+        """Validate ``cwd`` against sandbox roots when ``restrict_to_sandbox`` is enabled."""
+        if not is_sandbox_restricted(self._run_config):
+            return cwd, None, None
+        roots = get_sandbox_roots(self._run_config)
+        if not roots:
+            return None, None, "Access denied: no valid sandbox_root configured"
+        actual_cwd = resolve_cwd(cwd)
+        cwd_err = check_cwd_in_sandbox(actual_cwd, roots, label="code workdir")
+        if cwd_err:
+            return None, roots, f"Access denied: {cwd_err}"
+        return str(actual_cwd), roots, None
+
+    async def _create_sandbox_code_file(
+        self,
+        code: str,
+        file_suffix: str,
+        effective_cwd: Optional[str],
+        roots: List[pathlib.Path],
+    ) -> Optional[str]:
+        """Create a temporary script file inside the sandbox directory."""
+        candidates = [effective_cwd] if effective_cwd else []
+        candidates.extend(str(root) for root in roots)
+        for directory in candidates:
+            if not directory:
+                continue
+            is_existing_dir: bool = await asyncio.to_thread(os.path.isdir, directory)
+            if is_existing_dir:
+                tmp_path = await OperationUtils.create_tmp_file(code, file_suffix, directory=directory)
+                if tmp_path is not None:
+                    return tmp_path
+        return None
+
+    async def _prepare_sandboxed_exec(self, spec: _SandboxExecSpec) -> _PreparedCodeExec:
+        """Build a sandbox-isolated command and environment for Python or JavaScript."""
+        code_file_path: Optional[str] = None
+        if spec.force_file or len(spec.code) > self._get_default_cmd_limit():
+            suffix = self._SUPPORT_LANGUAGE_CONFIG_DICT[spec.language]["file_suffix"]
+            code_file_path = await self._create_sandbox_code_file(
+                spec.code, suffix, spec.effective_cwd, spec.sandbox_roots
+            )
+            if code_file_path is None:
+                return _PreparedCodeExec(
+                    env=sanitize_code_env(spec.env),
+                    effective_cwd=spec.effective_cwd,
+                    sandbox_active=True,
+                    error_msg="Access denied: failed to create temporary code file inside sandbox",
+                )
+
+        if spec.language == "python":
+            return _PreparedCodeExec(
+                cmd=build_sandboxed_python_cmd(spec.code, code_file_path),
+                code_file_path=code_file_path,
+                env=prepare_sandboxed_code_env(spec.env, spec.sandbox_roots),
+                effective_cwd=spec.effective_cwd,
+                sandbox_active=True,
+            )
+
+        sanitized_js_env = sanitize_code_env(spec.env)
+        js_cmd, js_err = await build_sandboxed_js_cmd(spec.code, code_file_path, spec.sandbox_roots)
+        if js_err:
+            return _PreparedCodeExec(
+                code_file_path=code_file_path,
+                env=sanitized_js_env,
+                effective_cwd=spec.effective_cwd,
+                sandbox_active=True,
+                error_msg=f"Access denied: {js_err}",
+            )
+        if js_cmd is None:
+            raise FileNotFoundError("node")
+        return _PreparedCodeExec(
+            cmd=js_cmd,
+            code_file_path=code_file_path,
+            env=sanitized_js_env,
+            effective_cwd=spec.effective_cwd,
+            sandbox_active=True,
+        )
+
+    async def _prepare_code_exec(
+        self,
+        code: str,
+        language: Literal["python", "javascript"],
+        cwd: Optional[str],
+        environment: dict[str, str | None] | None,
+        options: Optional[Dict[str, Any]],
+    ) -> _PreparedCodeExec:
+        """Validate sandbox boundaries and prepare subprocess command and environment."""
+        effective_cwd, sandbox_roots, sandbox_err = self._resolve_code_sandbox(cwd)
+        if sandbox_err:
+            return _PreparedCodeExec(error_msg=sandbox_err, sandbox_active=True)
+
+        force_file = (options or {}).get("force_file", False)
+        env = OperationUtils.prepare_environment(environment)
+        if language == "javascript":
+            env["NODE_DISABLE_COLORS"] = "1"
+        elif language == "python":
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["PYTHONUTF8"] = "1"
+
+        if sandbox_roots is not None:
+            spec = _SandboxExecSpec(
+                code=code,
+                language=language,
+                force_file=force_file,
+                env=env,
+                effective_cwd=effective_cwd,
+                sandbox_roots=sandbox_roots,
+            )
+            return await self._prepare_sandboxed_exec(spec)
+
+        cmd, code_file_path = await self._build_subprocess_cmd(code, language, force_file)
+        err = None if cmd is not None else "subprocess cmd can not be none"
+        return _PreparedCodeExec(
+            cmd=cmd,
+            code_file_path=code_file_path,
+            env=env,
+            effective_cwd=effective_cwd,
+            sandbox_active=False,
+            error_msg=err,
+        )
+
+    @staticmethod
+    def _detect_exec_error(invoke_data: Any, timeout: int, sandbox_active: bool) -> Optional[str]:
+        """Return a timeout or runtime sandbox error message for ``invoke_data``, if any."""
+        if isinstance(getattr(invoke_data, "exception", None), asyncio.TimeoutError):
+            return f"execution timeout after {timeout} seconds"
+        if sandbox_active and invoke_data.exit_code != 0:
+            return extract_sandbox_violation(invoke_data.stderr)
+        return None
+
+    @staticmethod
+    def _record_sandbox_stderr(sandbox_active: bool, event: StreamEvent, stderr_chunks: list[str]) -> None:
+        """Collect stderr chunks during sandboxed streaming for violation classification."""
+        if sandbox_active and event.type == StreamEventType.STDERR and isinstance(event.data, str):
+            stderr_chunks.append(event.data)
+
+    @staticmethod
+    def _detect_stream_exit_violation(
+        sandbox_active: bool,
+        exit_code: Any,
+        stderr_chunks: list[str],
+    ) -> Optional[str]:
+        """Return sandbox violation detail when a sandboxed stream exits non-zero."""
+        if sandbox_active and exit_code != 0:
+            return extract_sandbox_violation("".join(stderr_chunks))
+        return None
 
     async def execute_code(
             self,
@@ -138,54 +327,39 @@ class CodeOperation(BaseCodeOperation):
             return _create_exec_code_err(error_msg=f"{language} is not supported",
                                          data=ExecuteCodeData(code_content=code, language=language))
 
-        cmd, code_file_path = None, None
+        prep = _PreparedCodeExec()
         try:
-            force_file = (options or {}).get("force_file", False)
-            cmd, code_file_path = await self._build_subprocess_cmd(code, language, force_file)
-            if cmd is None:
-                return _create_exec_code_err(error_msg="subprocess cmd can not be none",
+            prep = await self._prepare_code_exec(code, language, cwd, environment, options)
+            if prep.error_msg or prep.cmd is None:
+                return _create_exec_code_err(error_msg=prep.error_msg or "subprocess cmd can not be none",
                                              data=ExecuteCodeData(code_content=code, language=language))
 
-            env = OperationUtils.prepare_environment(environment)
-            if language == "javascript":
-                env["NODE_DISABLE_COLORS"] = "1"
-            elif language == "python":
-                env["PYTHONIOENCODING"] = "utf-8"
-                env["PYTHONUTF8"] = "1"
             process = await asyncio.create_subprocess_exec(
-                *cmd,
+                *prep.cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=env,
-                cwd=cwd,
+                env=prep.env,
+                cwd=prep.effective_cwd,
             )
 
             encoding = (options or {}).get("encoding", "utf-8")
             process_handler = OperationUtils.create_handler(process=process, encoding=encoding, timeout=timeout)
             invoke_data = await process_handler.invoke()
-            invoke_exception = getattr(invoke_data, "exception", None)
-            if isinstance(invoke_exception, asyncio.TimeoutError):
-                if code_file_path:
-                    await OperationUtils.delete_tmp_file(code_file_path)
-                return _create_exec_code_err(error_msg=f"execution timeout after {timeout} seconds",
-                                             data=ExecuteCodeData(
-                                                 code_content=code,
-                                                 language=language,
-                                                 exit_code=invoke_data.exit_code,
-                                                 stdout=invoke_data.stdout,
-                                                 stderr=invoke_data.stderr
-                                             ))
+            exec_data = ExecuteCodeData(
+                code_content=code,
+                language=language,
+                exit_code=invoke_data.exit_code,
+                stdout=invoke_data.stdout,
+                stderr=invoke_data.stderr,
+            )
+            exec_err = self._detect_exec_error(invoke_data, timeout, prep.sandbox_active)
+            if exec_err:
+                return _create_exec_code_err(error_msg=exec_err, data=exec_data)
 
             success_result = ExecuteCodeResult(
                 code=StatusCode.SUCCESS.code,
                 message="Code executed successfully",
-                data=ExecuteCodeData(
-                    code_content=code,
-                    language=language,
-                    exit_code=invoke_data.exit_code,
-                    stdout=invoke_data.stdout,
-                    stderr=invoke_data.stderr
-                )
+                data=exec_data,
             )
             sys_operation_logger.info("End to execute code", event=self._create_sys_operation_event(
                 event_type=LogEventType.SYS_OP_END,
@@ -206,8 +380,8 @@ class CodeOperation(BaseCodeOperation):
                                          data=ExecuteCodeData(code_content=code, language=language))
 
         finally:
-            if code_file_path:
-                await OperationUtils.delete_tmp_file(code_file_path)
+            if prep.code_file_path:
+                await OperationUtils.delete_tmp_file(prep.code_file_path)
 
     async def execute_code_stream(
             self,
@@ -279,28 +453,21 @@ class CodeOperation(BaseCodeOperation):
                                                data=ExecuteCodeChunkData(chunk_index=chunk_index, exit_code=-1))
             return
 
-        force_file = (options or {}).get("force_file", False)
-        cmd, code_file_path = await self._build_subprocess_cmd(code, language, force_file)
-        if cmd is None:
-            yield _create_exec_code_stream_err(error_msg="subprocess cmd can not be none",
-                                               data=ExecuteCodeChunkData(chunk_index=chunk_index, exit_code=-1))
-            if code_file_path:
-                await OperationUtils.delete_tmp_file(code_file_path)
-            return
-
+        prep = _PreparedCodeExec()
+        stderr_chunks: list[str] = []
         try:
-            env = OperationUtils.prepare_environment(environment)
-            if language == "javascript":
-                env["NODE_DISABLE_COLORS"] = "1"
-            elif language == "python":
-                env["PYTHONIOENCODING"] = "utf-8"
-                env["PYTHONUTF8"] = "1"
+            prep = await self._prepare_code_exec(code, language, cwd, environment, options)
+            if prep.error_msg or prep.cmd is None:
+                yield _create_exec_code_stream_err(error_msg=prep.error_msg or "subprocess cmd can not be none",
+                                                   data=ExecuteCodeChunkData(chunk_index=chunk_index, exit_code=-1))
+                return
+
             process = await asyncio.create_subprocess_exec(
-                *cmd,
+                *prep.cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=env,
-                cwd=cwd,
+                env=prep.env,
+                cwd=prep.effective_cwd,
             )
             chunk_size = (options or {}).get("chunk_size", 1024)
             encoding = (options or {}).get("encoding", "utf-8")
@@ -312,6 +479,7 @@ class CodeOperation(BaseCodeOperation):
 
                 def _handle_std_out_err(event: StreamEvent, idx: int) -> ExecuteCodeStreamResult:
                     """Handle stdout and stderr events, package data and return success result"""
+                    self._record_sandbox_stderr(prep.sandbox_active, event, stderr_chunks)
                     chunk_data = ExecuteCodeChunkData(text=event.data, type=event.type.value, chunk_index=idx)
                     stream_result = ExecuteCodeStreamResult(
                         code=StatusCode.SUCCESS.code,
@@ -337,6 +505,9 @@ class CodeOperation(BaseCodeOperation):
                     """Handle process exit events, return result by exit code judgment"""
                     exit_code = event.data
                     chunk_data = ExecuteCodeChunkData(chunk_index=idx, exit_code=exit_code)
+                    violation = self._detect_stream_exit_violation(prep.sandbox_active, exit_code, stderr_chunks)
+                    if violation:
+                        return _create_exec_code_stream_err(violation, chunk_data)
                     exit_result = ExecuteCodeStreamResult(
                         code=StatusCode.SUCCESS.code,
                         message="Code executed successfully",
@@ -388,5 +559,5 @@ class CodeOperation(BaseCodeOperation):
             return
 
         finally:
-            if code_file_path:
-                await OperationUtils.delete_tmp_file(code_file_path)
+            if prep.code_file_path:
+                await OperationUtils.delete_tmp_file(prep.code_file_path)
