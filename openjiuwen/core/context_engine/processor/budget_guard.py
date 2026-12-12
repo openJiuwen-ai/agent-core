@@ -42,8 +42,19 @@ def effective_context_budget(
 ) -> int:
     """Return the strictest positive context budget available."""
     candidates: list[int] = []
-
-    configured = _positive_int(getattr(context, "_context_window_tokens", None))
+    # The request may be served by a model other than the engine-bound one;
+    # a model-level window override belongs to the bound model and must not
+    # size this call.
+    call_model = getattr(context, "_active_call_model_name", None)
+    if not isinstance(call_model, str) or not call_model:
+        call_model = None
+    fallback_for_call = getattr(context, "_fallback_window_for_call", None)
+    configured_value = (
+        fallback_for_call(call_model)
+        if call_model is not None and callable(fallback_for_call)
+        else getattr(context, "_context_window_tokens", None)
+    )
+    configured = _positive_int(configured_value)
     if configured is not None:
         candidates.append(configured)
 
@@ -53,7 +64,7 @@ def effective_context_budget(
 
     model_context_window_tokens = getattr(context, "_model_context_window_tokens", None)
     resolved_model_budget = ContextUtils.resolve_context_max(
-        model_name=_model_name(model_config),
+        model_name=call_model or _model_name(model_config),
         fallback_context_window_tokens=None,
         model_context_window_tokens=(
             model_context_window_tokens
@@ -64,6 +75,25 @@ def effective_context_budget(
     model_budget = _positive_int(resolved_model_budget)
     if model_budget is not None:
         candidates.append(model_budget)
+
+    # The compressor may run on a different (usually smaller) model than the
+    # request being compressed. Its own window is a hard cap for that call, so
+    # it must not be dropped just because the request model is known.
+    compressor_model = _model_name(model_config)
+    if compressor_model and compressor_model != call_model:
+        compressor_budget = _positive_int(
+            ContextUtils.resolve_context_max(
+                model_name=compressor_model,
+                fallback_context_window_tokens=None,
+                model_context_window_tokens=(
+                    model_context_window_tokens
+                    if isinstance(model_context_window_tokens, dict)
+                    else None
+                ),
+            )
+        )
+        if compressor_budget is not None:
+            candidates.append(compressor_budget)
 
     return min(candidates) if candidates else resolved_model_budget
 

@@ -83,6 +83,12 @@ class SessionModelContext(ModelContext):
             else self._model_context_window_tokens_override
         )
         self._model_name = config.model_name
+        # Model that will serve the request being prepared, when the caller
+        # knows it (it may differ from the engine-bound ``_model_name``).
+        self._active_call_model_name: Optional[str] = None
+        # Engine-bound model name at the time the active call model was recorded.
+        # A later rebind makes the recorded value stale and it must not win.
+        self._active_call_model_bound_model: Optional[str] = None
         self._model_context_window_tokens = ContextUtils.build_model_context_window_tokens(
             config.model_context_window_tokens,
             enable_openrouter_model_context_window_tokens=config.enable_openrouter_model_context_window_tokens,
@@ -176,11 +182,8 @@ class SessionModelContext(ModelContext):
         )
 
     def context_window_tokens(self) -> int:
-        return ContextUtils.resolve_context_max(
-            model_name=self._model_name,
-            fallback_context_window_tokens=self._context_window_tokens,
-            model_context_window_tokens=self._model_context_window_tokens,
-        )
+        """Window of the request being served, honouring the last call model."""
+        return self._context_max_for_call({})
 
     def has_processors(self) -> bool:
         """Whether this context has any processors."""
@@ -278,7 +281,14 @@ class SessionModelContext(ModelContext):
             return False
 
         self._default_window_size = config.default_window_message_num
+        # The explicit global window is part of the binding too; leaving the old
+        # value behind would size the rebound context with the previous model's
+        # setting.
+        self._global_context_window_tokens = config.context_window_tokens
         self._context_window_tokens = next_context_window_tokens
+        # A call model recorded under the previous binding is stale now.
+        self._active_call_model_name = None
+        self._active_call_model_bound_model = None
         self._model_context_window_tokens_override = next_model_context_window_tokens_override
         self._model_name = config.model_name
         self._model_context_window_tokens = next_model_context_window_tokens
@@ -460,8 +470,49 @@ class SessionModelContext(ModelContext):
         self._last_compaction = receipt
         await self._build_and_emit_compression_state(state)
 
+    def _remember_call_model(self, kwargs: dict) -> None:
+        model_name = kwargs.get("model_name")
+        if isinstance(model_name, str) and model_name.strip():
+            self._active_call_model_name = model_name.strip()
+            self._active_call_model_bound_model = self._model_name
+
     def _resolve_context_model_name(self, kwargs: dict) -> Optional[str]:
-        return kwargs.get("model_name") or self._model_name
+        explicit = kwargs.get("model_name")
+        if explicit:
+            return explicit
+        # A recorded call model only describes the current engine binding; after
+        # the engine is rebound to another model it is stale and must not win.
+        if (
+            self._active_call_model_name
+            and self._active_call_model_bound_model == self._model_name
+        ):
+            return self._active_call_model_name
+        return self._model_name
+
+    def _fallback_window_for_call(self, model_name: Optional[str]) -> Optional[int]:
+        """Return the window override that legitimately applies to this call.
+
+        ``context_window_tokens`` is an explicit global setting, so it applies
+        to every model.  ``model_context_window_tokens_override`` describes the
+        engine-bound model (``self._model_name``) only, so it must not size a
+        call served by another model: that makes compression think the window
+        is larger than the real limit (e.g. 1M vs 200k) and lets history grow
+        until the provider rejects the request.
+        """
+        if isinstance(self._global_context_window_tokens, int) and self._global_context_window_tokens > 0:
+            return self._global_context_window_tokens
+        if model_name and self._model_name and model_name.strip().lower() != self._model_name.strip().lower():
+            return None
+        return self._model_context_window_tokens_override
+
+    def _context_max_for_call(self, kwargs: dict) -> int:
+        """Resolve the token budget of the request being served right now."""
+        model_name = self._resolve_context_model_name(kwargs)
+        return ContextUtils.resolve_context_max(
+            model_name=model_name,
+            fallback_context_window_tokens=self._fallback_window_for_call(model_name),
+            model_context_window_tokens=self._model_context_window_tokens,
+        )
 
     async def _acquire_processor_lock(self, caller: str) -> None:
         """Acquire ``_processor_lock``, warning periodically while blocked.
@@ -578,6 +629,7 @@ class SessionModelContext(ModelContext):
         processor_types: List[str] = None,
         **kwargs,
     ) -> str | dict[str, Any]:
+        self._remember_call_model(kwargs)
         # TODO(compact): Keep direct native compression on the original path.
         # if self._has_compaction_hook():
         #     return await self._compaction_coordinator.engine.compress_context(
@@ -606,11 +658,7 @@ class SessionModelContext(ModelContext):
                     error=None,
                     messages_to_modify=[],
                     force=True,
-                    context_max=ContextUtils.resolve_context_max(
-                        model_name=self._resolve_context_model_name(kwargs),
-                        fallback_context_window_tokens=self._context_window_tokens,
-                        model_context_window_tokens=self._model_context_window_tokens,
-                    ),
+                    context_max=self._context_max_for_call(kwargs),
                 )
             )
             return self._build_active_compression_result(
@@ -656,11 +704,7 @@ class SessionModelContext(ModelContext):
                         error=None,
                         messages_to_modify=[],
                         force=True,
-                        context_max=ContextUtils.resolve_context_max(
-                            model_name=self._resolve_context_model_name(kwargs),
-                            fallback_context_window_tokens=self._context_window_tokens,
-                            model_context_window_tokens=self._model_context_window_tokens,
-                        ),
+                        context_max=self._context_max_for_call(kwargs),
                     )
                 )
                 return self._build_active_compression_result(
@@ -791,6 +835,7 @@ class SessionModelContext(ModelContext):
         dialogue_round: Optional[int] = None,
         **kwargs,
     ) -> ContextWindow:
+        self._remember_call_model(kwargs)
         if window_size is not None and window_size <= 0:
             raise build_error(StatusCode.CONTEXT_EXECUTION_ERROR, error_msg="window size should be larger than 0")
 
@@ -835,11 +880,7 @@ class SessionModelContext(ModelContext):
                         operation_id = uuid.uuid4().hex
                         started_at = time.time()
                         before_messages = list(window.context_messages)
-                        context_max = ContextUtils.resolve_context_max(
-                            model_name=self._resolve_context_model_name(kwargs),
-                            fallback_context_window_tokens=self._context_window_tokens,
-                            model_context_window_tokens=self._model_context_window_tokens,
-                        )
+                        context_max = self._context_max_for_call(kwargs)
                         await self._build_and_emit_compression_state(
                             ContextProcessorStateInput(
                                 operation_id=operation_id,
@@ -899,11 +940,7 @@ class SessionModelContext(ModelContext):
                             after_messages=list(window.context_messages),
                             started_at=started_at,
                             force=False,
-                            context_max=ContextUtils.resolve_context_max(
-                                model_name=self._resolve_context_model_name(kwargs),
-                                fallback_context_window_tokens=self._context_window_tokens,
-                                model_context_window_tokens=self._model_context_window_tokens,
-                            ),
+                            context_max=self._context_max_for_call(kwargs),
                         )
                     raise cancelled
                 except Exception as e:
@@ -922,11 +959,7 @@ class SessionModelContext(ModelContext):
                             error=str(e),
                             messages_to_modify=[],
                             force=False,
-                            context_max=ContextUtils.resolve_context_max(
-                                model_name=self._resolve_context_model_name(kwargs),
-                                fallback_context_window_tokens=self._context_window_tokens,
-                                model_context_window_tokens=self._model_context_window_tokens,
-                            ),
+                            context_max=self._context_max_for_call(kwargs),
                         )
                     )
                     logger.warning(
@@ -1458,11 +1491,7 @@ class SessionModelContext(ModelContext):
                     operation_id = uuid.uuid4().hex
                     started_at = time.time()
                     before_messages = self.get_messages() + messages_to_add
-                    context_max = ContextUtils.resolve_context_max(
-                        model_name=self._resolve_context_model_name(kwargs),
-                        fallback_context_window_tokens=self._context_window_tokens,
-                        model_context_window_tokens=self._model_context_window_tokens,
-                    )
+                    context_max = self._context_max_for_call(kwargs)
                     await self._build_and_emit_compression_state(
                         ContextProcessorStateInput(
                             operation_id=operation_id,
@@ -1530,11 +1559,7 @@ class SessionModelContext(ModelContext):
                         after_messages=self.get_messages() + messages_to_add,
                         started_at=started_at,
                         force=force,
-                        context_max=ContextUtils.resolve_context_max(
-                            model_name=self._resolve_context_model_name(kwargs),
-                            fallback_context_window_tokens=self._context_window_tokens,
-                            model_context_window_tokens=self._model_context_window_tokens,
-                        ),
+                        context_max=self._context_max_for_call(kwargs),
                     )
                 raise cancelled
             except Exception as e:
@@ -1553,11 +1578,7 @@ class SessionModelContext(ModelContext):
                         error=str(e),
                         messages_to_modify=[],
                         force=force,
-                        context_max=ContextUtils.resolve_context_max(
-                            model_name=self._resolve_context_model_name(kwargs),
-                            fallback_context_window_tokens=self._context_window_tokens,
-                            model_context_window_tokens=self._model_context_window_tokens,
-                        ),
+                        context_max=self._context_max_for_call(kwargs),
                     )
                 )
                 logger.warning(
@@ -1607,11 +1628,7 @@ class SessionModelContext(ModelContext):
                 operation_id = uuid.uuid4().hex
                 started_at = time.time()
                 before_messages = list(window.context_messages if use_window_hook else self.get_messages())
-                context_max = ContextUtils.resolve_context_max(
-                    model_name=self._resolve_context_model_name(kwargs),
-                    fallback_context_window_tokens=self._context_window_tokens,
-                    model_context_window_tokens=self._model_context_window_tokens,
-                )
+                context_max = self._context_max_for_call(kwargs)
                 await self._build_and_emit_compression_state(
                     ContextProcessorStateInput(
                         operation_id=operation_id,
@@ -1694,11 +1711,7 @@ class SessionModelContext(ModelContext):
                         after_messages=list(window.context_messages if use_window_hook else self.get_messages()),
                         started_at=started_at,
                         force=True,
-                        context_max=ContextUtils.resolve_context_max(
-                            model_name=self._resolve_context_model_name(kwargs),
-                            fallback_context_window_tokens=self._context_window_tokens,
-                            model_context_window_tokens=self._model_context_window_tokens,
-                        ),
+                        context_max=self._context_max_for_call(kwargs),
                     )
                 raise cancelled
             except Exception as e:
@@ -1719,11 +1732,7 @@ class SessionModelContext(ModelContext):
                         error=str(e),
                         messages_to_modify=[],
                         force=True,
-                        context_max=ContextUtils.resolve_context_max(
-                            model_name=self._resolve_context_model_name(kwargs),
-                            fallback_context_window_tokens=self._context_window_tokens,
-                            model_context_window_tokens=self._model_context_window_tokens,
-                        ),
+                        context_max=self._context_max_for_call(kwargs),
                     )
                 )
                 logger.warning(
