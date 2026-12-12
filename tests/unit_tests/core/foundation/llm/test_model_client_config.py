@@ -229,6 +229,39 @@ def test_model_client_config_timeout_must_be_positive():
     assert error.value.errors()[0]["type"] == "greater_than"
 
 
+def test_model_client_config_compaction_timeout_defaults_to_none():
+    cfg = ModelClientConfig(
+        client_provider=ProviderType.OpenAI,
+        api_key="sk-test",
+        api_base="http://localhost",
+    )
+    assert cfg.compaction_timeout is None
+
+
+def test_model_client_config_accepts_positive_compaction_timeout():
+    cfg = ModelClientConfig(
+        client_provider=ProviderType.OpenAI,
+        api_key="sk-test",
+        api_base="http://localhost",
+        timeout=1800.0,
+        compaction_timeout=300.0,
+    )
+    assert cfg.timeout == 1800.0
+    assert cfg.compaction_timeout == 300.0
+
+
+@pytest.mark.parametrize("invalid_timeout", [0, -1.0])
+def test_model_client_config_compaction_timeout_must_be_positive(invalid_timeout):
+    with pytest.raises(ValidationError) as error:
+        ModelClientConfig(
+            client_provider=ProviderType.OpenAI,
+            api_key="sk-test",
+            api_base="http://localhost",
+            compaction_timeout=invalid_timeout,
+        )
+    assert error.value.errors()[0]["type"] == "greater_than"
+
+
 def test_model_request_config_sampling_defaults_are_unset():
     cfg = ModelRequestConfig(model="gpt-4o-mini")
 

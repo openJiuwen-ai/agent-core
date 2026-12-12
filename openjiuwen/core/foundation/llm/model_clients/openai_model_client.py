@@ -2,6 +2,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 
 import asyncio
+import contextlib
+import inspect
 import json
 import os
 import threading
@@ -411,6 +413,136 @@ def _parse_gateway_stream_line(
     )
 
 
+class _AffinityGatewayStatusError(ValueError):
+    """HTTP error from the affinity gateway preserving status code and structured JSON body."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int,
+        body: Any = None,
+        details: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.body = body
+        info = details if isinstance(details, Mapping) else {}
+        self.message = str(info.get("message")) if info.get("message") is not None else None
+        self.param = str(info.get("param")) if info.get("param") is not None else None
+        self.code = str(info.get("code")) if info.get("code") is not None else None
+        self.type = str(info.get("type")) if info.get("type") is not None else None
+
+
+def _build_affinity_gateway_status_error(status_code: int, error_text: str) -> _AffinityGatewayStatusError:
+    body: Any = None
+    details: Optional[Mapping[str, Any]] = None
+    try:
+        parsed_body = json.loads(error_text)
+    except (ValueError, TypeError):
+        parsed_body = None
+    if isinstance(parsed_body, Mapping):
+        body = dict(parsed_body)
+        candidate = parsed_body.get("error", parsed_body)
+        if isinstance(candidate, Mapping):
+            details = candidate
+    summary = summarize_provider_error_text(error_text, status_code=status_code)
+    return _AffinityGatewayStatusError(
+        f"API returned error {status_code}: {summary}",
+        status_code=status_code,
+        body=body,
+        details=details,
+    )
+
+
+async def _close_response_stream(response_stream: Any) -> None:
+    """Deterministically close an SDK or mock response stream without closing shared clients."""
+    close_fn = getattr(response_stream, "close", None)
+    if callable(close_fn):
+        result = close_fn()
+        if inspect.isawaitable(result):
+            await result
+        return
+    aclose_fn = getattr(response_stream, "aclose", None)
+    if callable(aclose_fn):
+        result = aclose_fn()
+        if inspect.isawaitable(result):
+            await result
+
+
+class _AffinityGatewayStream:
+    """Opened affinity gateway HTTP stream owning its response and httpx.AsyncClient."""
+
+    def __init__(
+            self,
+            response: httpx.Response,
+            exit_stack: contextlib.AsyncExitStack,
+            *,
+            model_name: str = "",
+    ) -> None:
+        self._response = response
+        self._exit_stack = exit_stack
+        self._model_name = model_name
+        self._closed = False
+
+    async def aclose(self) -> None:
+        if not self._closed:
+            self._closed = True
+            await self._exit_stack.aclose()
+
+    async def __aiter__(self) -> AsyncIterator[AssistantMessageChunk]:
+        raw_samples: list[str] = []
+        parsed_chunks = 0
+        has_model_output = False
+        content_type = str(self._response.headers.get("Content-Type", "")).lower()
+        if "text/event-stream" in content_type:
+            async for raw_line in self._response.aiter_lines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if len(raw_samples) < 4:
+                    raw_samples.append(line[:300])
+                chunk = _parse_gateway_stream_line(line, model_name=self._model_name)
+                if chunk is None:
+                    continue
+                parsed_chunks += 1
+                has_model_output = has_model_output or bool(
+                    chunk.content or chunk.reasoning_content or chunk.tool_calls
+                )
+                yield chunk
+        else:
+            raw = (await self._response.aread()).decode("utf-8", errors="replace")
+            stripped = raw.strip()
+            if stripped:
+                raw_samples.append(stripped[:300])
+            chunk = _parse_gateway_stream_line(stripped, model_name=self._model_name)
+            if chunk is not None:
+                parsed_chunks += 1
+                has_model_output = bool(
+                    chunk.content or chunk.reasoning_content or chunk.tool_calls
+                )
+                yield chunk
+            else:
+                for line in stripped.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    parsed = _parse_gateway_stream_line(line, model_name=self._model_name)
+                    if parsed is None:
+                        continue
+                    parsed_chunks += 1
+                    has_model_output = has_model_output or bool(
+                        parsed.content or parsed.reasoning_content or parsed.tool_calls
+                    )
+                    yield parsed
+
+        if parsed_chunks == 0 or not has_model_output:
+            raise ValueError(
+                "affinity stream completed without model output, "
+                f"raw_samples={raw_samples!r}"
+            )
+
+
 class OpenAIModelClient(BaseModelClient):
     """OpenAI API client supporting GPT models and OpenAI-compatible services."""
     __client_name__ = [ProviderType.OpenAI.value]
@@ -452,8 +584,13 @@ class OpenAIModelClient(BaseModelClient):
             OPENROUTER_1H_PROMPT_CACHE_TTL_PROVIDERS,
         )
         self._previous_openrouter_prompt_cache_messages: Optional[list] = None
+        # Streaming usage accounting injects stream_options={"include_usage": True};
+        # strict OpenAI-compatible proxies reject it as an unknown parameter, so a
+        # refusal retries the stream without it (cached per model).
         self._chat_request_fallback = RequestParameterFallback(
-            model_client_config.client_provider, "OpenAI-compatible",
+            model_client_config.client_provider,
+            "OpenAI-compatible",
+            retry_without_stream_options=True,
         )
         # Unlike Chat mode, a refused temperature or top_p is retried even outside disabled_thinking_fallback_scope:
         # Responses mode used to drop both, so callers that set one must keep working. max_output_tokens is not
@@ -573,12 +710,12 @@ class OpenAIModelClient(BaseModelClient):
         body.pop("extra_headers", None)
         return body
 
-    async def _iter_affinity_gateway_stream(
+    async def _open_affinity_gateway_stream(
             self,
             params: dict,
             *,
             timeout: Optional[float] = None,
-    ) -> AsyncIterator[AssistantMessageChunk]:
+    ) -> _AffinityGatewayStream:
         url = _chat_completions_url(self.model_client_config.api_base)
         headers = self._affinity_http_headers(stream=True)
         body = self._affinity_request_body(params)
@@ -587,77 +724,61 @@ class OpenAIModelClient(BaseModelClient):
             if self.model_client_config.verify_ssl
             else False
         )
-        raw_samples: list[str] = []
-        parsed_chunks = 0
-        has_model_output = False
         final_timeout = timeout if timeout is not None else self.model_client_config.timeout
 
-        async with httpx.AsyncClient(
-                proxy=UrlUtils.get_global_proxy_url(url),
-                verify=verify,
-                timeout=final_timeout,
-        ) as http_client:
-            async with http_client.stream("POST", url, headers=headers, json=body) as response:
-                if response.status_code != 200:
-                    error_text = (await response.aread()).decode("utf-8", errors="replace")
-                    raise ValueError(
-                        f"API returned error {response.status_code}: "
-                        f"{summarize_provider_error_text(error_text, status_code=response.status_code)}"
-                    )
-                # A bare httpx stream makes exactly one attempt.
-                await trigger(
-                    LLMCallEvents.LLM_RESPONSE_STARTED,
-                    model_name=params.get("model"),
-                    model_provider=self.model_client_config.client_provider,
-                    retry_count=0,
+        stack = contextlib.AsyncExitStack()
+        try:
+            http_client = await stack.enter_async_context(
+                httpx.AsyncClient(
+                    proxy=UrlUtils.get_global_proxy_url(url),
+                    verify=verify,
+                    timeout=final_timeout,
                 )
-                content_type = str(response.headers.get("Content-Type", "")).lower()
-                if "text/event-stream" in content_type:
-                    async for raw_line in response.aiter_lines():
-                        line = raw_line.strip()
-                        if not line:
-                            continue
-                        if len(raw_samples) < 4:
-                            raw_samples.append(line[:300])
-                        chunk = _parse_gateway_stream_line(line, model_name=params.get("model") or "")
-                        if chunk is None:
-                            continue
-                        parsed_chunks += 1
-                        has_model_output = has_model_output or bool(
-                            chunk.content or chunk.reasoning_content or chunk.tool_calls
-                        )
-                        yield chunk
-                else:
-                    raw = (await response.aread()).decode("utf-8", errors="replace")
-                    stripped = raw.strip()
-                    if stripped:
-                        raw_samples.append(stripped[:300])
-                    chunk = _parse_gateway_stream_line(stripped, model_name=params.get("model") or "")
-                    if chunk is not None:
-                        parsed_chunks += 1
-                        has_model_output = bool(
-                            chunk.content or chunk.reasoning_content or chunk.tool_calls
-                        )
-                        yield chunk
-                    else:
-                        for line in stripped.splitlines():
-                            line = line.strip()
-                            if not line:
-                                continue
-                            parsed = _parse_gateway_stream_line(line, model_name=params.get("model") or "")
-                            if parsed is None:
-                                continue
-                            parsed_chunks += 1
-                            has_model_output = has_model_output or bool(
-                                parsed.content or parsed.reasoning_content or parsed.tool_calls
-                            )
-                            yield parsed
-
-        if parsed_chunks == 0 or not has_model_output:
-            raise ValueError(
-                "affinity stream completed without model output, "
-                f"raw_samples={raw_samples!r}"
             )
+            response = await stack.enter_async_context(
+                http_client.stream("POST", url, headers=headers, json=body)
+            )
+            if response.status_code != 200:
+                error_text = (await response.aread()).decode("utf-8", errors="replace")
+                raise _build_affinity_gateway_status_error(response.status_code, error_text)
+        except BaseException:
+            await stack.aclose()
+            raise
+        return _AffinityGatewayStream(
+            response=response,
+            exit_stack=stack,
+            model_name=str(params.get("model") or ""),
+        )
+
+    async def _iter_affinity_gateway_stream(
+            self,
+            params: dict,
+            *,
+            timeout: Optional[float] = None,
+    ) -> AsyncIterator[AssistantMessageChunk]:
+        async def _open_affinity_stream(**request_params: Any) -> _AffinityGatewayStream:
+            return await self._open_affinity_gateway_stream(
+                request_params,
+                timeout=timeout,
+            )
+
+        stream = await self._chat_request_fallback.call(
+            _open_affinity_stream,
+            params,
+            is_stream=True,
+        )
+        try:
+            # A bare httpx stream makes exactly one attempt.
+            await trigger(
+                LLMCallEvents.LLM_RESPONSE_STARTED,
+                model_name=params.get("model"),
+                model_provider=self.model_client_config.client_provider,
+                retry_count=0,
+            )
+            async for chunk in stream:
+                yield chunk
+        finally:
+            await stream.aclose()
 
     def supports_kv_cache_affinity(self) -> bool:
         return self._kv_cache_mode() == "affinity"
@@ -1946,20 +2067,20 @@ class OpenAIModelClient(BaseModelClient):
             final_message = None
             if self._uses_affinity_gateway() and not output_parser:
                 failure_stage = _STREAM_STAGE_AFFINITY
-                async for parsed_chunk in self._iter_affinity_gateway_stream(
-                        params,
-                        timeout=timeout,
-                ):
-                    await trigger(
-                        LLMCallEvents.LLM_RESPONSE_RECEIVED,
-                        model_name=params.get("model"),
-                        model_provider=self.model_client_config.client_provider)
-                    if final_message:
-                        final_message = final_message + parsed_chunk
-                    else:
-                        final_message = parsed_chunk
-                    output_emitted = True
-                    yield parsed_chunk
+                async with contextlib.aclosing(
+                    self._iter_affinity_gateway_stream(params, timeout=timeout)
+                ) as affinity_stream:
+                    async for parsed_chunk in affinity_stream:
+                        await trigger(
+                            LLMCallEvents.LLM_RESPONSE_RECEIVED,
+                            model_name=params.get("model"),
+                            model_provider=self.model_client_config.client_provider)
+                        if final_message:
+                            final_message = final_message + parsed_chunk
+                        else:
+                            final_message = parsed_chunk
+                        output_emitted = True
+                        yield parsed_chunk
             else:
                 sdk_client_used = True
                 response_stream = await self._chat_request_fallback.call(
@@ -1967,41 +2088,47 @@ class OpenAIModelClient(BaseModelClient):
                     params,
                     is_stream=True,
                 )
-                # The awaited create returns once the response headers arrive.
-                failure_stage = _STREAM_STAGE_RESPONSE_STARTED
-                await trigger(
-                    LLMCallEvents.LLM_RESPONSE_STARTED,
-                    model_name=params.get("model"),
-                    model_provider=self.model_client_config.client_provider,
-                    retry_count=self._sdk_retry_count(getattr(response_stream, "response", None)),
-                )
-                failure_stage = _STREAM_STAGE_READ
-                if output_parser:
-                    async for parsed_result in self._astream_with_parser(response_stream, output_parser):
-                        await trigger(
-                            LLMCallEvents.LLM_RESPONSE_RECEIVED,
-                            model_name=params.get("model"),
-                            model_provider=self.model_client_config.client_provider)
-                        if final_message:
-                            final_message = final_message + parsed_result
-                        else:
-                            final_message = parsed_result
-                        output_emitted = True
-                        yield parsed_result
-                else:
-                    async for chunk in response_stream:
-                        parsed_chunk = self._parse_stream_chunk(chunk)
-                        if parsed_chunk:
-                            await trigger(
-                                LLMCallEvents.LLM_RESPONSE_RECEIVED,
-                                model_name=params.get("model"),
-                                model_provider=self.model_client_config.client_provider)
-                            if final_message:
-                                final_message = final_message + parsed_chunk
-                            else:
-                                final_message = parsed_chunk
-                            output_emitted = True
-                            yield parsed_chunk
+                try:
+                    # The awaited create returns once the response headers arrive.
+                    failure_stage = _STREAM_STAGE_RESPONSE_STARTED
+                    await trigger(
+                        LLMCallEvents.LLM_RESPONSE_STARTED,
+                        model_name=params.get("model"),
+                        model_provider=self.model_client_config.client_provider,
+                        retry_count=self._sdk_retry_count(getattr(response_stream, "response", None)),
+                    )
+                    failure_stage = _STREAM_STAGE_READ
+                    if output_parser:
+                        async with contextlib.aclosing(
+                            self._astream_with_parser(response_stream, output_parser)
+                        ) as parsed_stream:
+                            async for parsed_result in parsed_stream:
+                                await trigger(
+                                    LLMCallEvents.LLM_RESPONSE_RECEIVED,
+                                    model_name=params.get("model"),
+                                    model_provider=self.model_client_config.client_provider)
+                                if final_message:
+                                    final_message = final_message + parsed_result
+                                else:
+                                    final_message = parsed_result
+                                output_emitted = True
+                                yield parsed_result
+                    else:
+                        async for chunk in response_stream:
+                            parsed_chunk = self._parse_stream_chunk(chunk)
+                            if parsed_chunk:
+                                await trigger(
+                                    LLMCallEvents.LLM_RESPONSE_RECEIVED,
+                                    model_name=params.get("model"),
+                                    model_provider=self.model_client_config.client_provider)
+                                if final_message:
+                                    final_message = final_message + parsed_chunk
+                                else:
+                                    final_message = parsed_chunk
+                                output_emitted = True
+                                yield parsed_chunk
+                finally:
+                    await _close_response_stream(response_stream)
 
             failure_stage = _STREAM_STAGE_FINALIZE
             if tracer_record_data:

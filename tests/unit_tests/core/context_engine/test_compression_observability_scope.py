@@ -95,3 +95,42 @@ async def test_real_context_processor_lifecycle_binds_operation_to_nested_model_
     assert client.calls[0]["request_purpose"] == "compaction"
     assert len(client.calls[0]["context_operation_id"]) == 32
     assert current_context_compression_operation_id() == ""
+
+
+@pytest.mark.asyncio
+async def test_compaction_coordinator_run_binds_compression_scope_for_hooks() -> None:
+    from openjiuwen.core.context_engine import CompactionSkipped, ContextEngine
+    from openjiuwen.core.foundation.llm import UserMessage
+    from openjiuwen.core.session.agent import Session
+
+    engine = ContextEngine(
+        ContextEngineConfig(
+            enable_tiktoken_counter=False,
+            enable_openrouter_model_context_window_tokens=False,
+        )
+    )
+    await engine.create_context(
+        context_id="ctx-hook-scope",
+        session=Session(session_id="sess-hook-scope"),
+        history_messages=[UserMessage(content="hello")],
+    )
+    model = object.__new__(Model)
+    client = _CapturingClient()
+    model._client = client
+
+    async def hook(request, next_handler):
+        await model.invoke("hook compaction model call")
+        return CompactionSkipped("done")
+
+    engine.register_compaction_hook(hook)
+    result = await engine.compact_context(
+        context_id="ctx-hook-scope",
+        session_id="sess-hook-scope",
+        trigger="manual",
+    )
+
+    assert isinstance(result, CompactionSkipped)
+    assert len(client.calls) == 1
+    assert client.calls[0]["request_purpose"] == "compaction"
+    assert len(client.calls[0]["context_operation_id"]) == 32
+    assert current_context_compression_operation_id() == ""

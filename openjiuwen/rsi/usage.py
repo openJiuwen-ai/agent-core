@@ -243,6 +243,12 @@ class ModelUsageObserver:
         # an invocation result. Native clients' duplicate callback is ignored.
         await self._complete(usage=_field(result, "usage_metadata"))
 
+    async def _stream_completed(self, *, result=None, **_kwargs) -> None:
+        # Streaming counterpart of _invoke_output: completes a pending stream
+        # call whose client never emitted LLM_OUTPUT. Duplicate emission after
+        # LLM_OUTPUT is ignored by _complete's call_id dedup.
+        await self._complete(usage=_field(result, "usage_metadata"))
+
     async def finish_pending(self) -> None:
         """Count interrupted/unreported requests without inventing success/tokens."""
         for call_id, (model, started, node, stage) in list(self.pending.items()):
@@ -260,6 +266,11 @@ class ModelUsageObserver:
             (LLMCallEvents.LLM_STREAM_INPUT, self._input),
             (LLMCallEvents.LLM_OUTPUT, self._complete),
             (LLMCallEvents.LLM_INVOKE_OUTPUT, self._invoke_output),
+            # Clients that omit LLM_OUTPUT on streaming calls (e.g.
+            # IntelliRouterModelClient, AnthropicModelClient) still complete
+            # through the Model wrapper's LLM_STREAM_COMPLETED; _complete
+            # deduplicates on call_id, so double emission never double-counts.
+            (LLMCallEvents.LLM_STREAM_COMPLETED, self._stream_completed),
             (LLMCallEvents.LLM_CALL_ERROR, self._complete),
         )
         token = _observer.set(self)
