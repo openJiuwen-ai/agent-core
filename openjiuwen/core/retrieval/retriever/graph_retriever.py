@@ -15,6 +15,7 @@ import numpy as np
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.foundation.store.query import QueryExpr
 from openjiuwen.core.retrieval.common.retrieval_result import RetrievalResult
 from openjiuwen.core.retrieval.common.triple_beam import TripleBeam
 from openjiuwen.core.retrieval.retriever.base import Retriever
@@ -198,7 +199,13 @@ class TripleBeamSearch:
         if mode == "bm25":
             mode = "sparse"
 
-        # Use retrieve method instead of SearchQuery
+        # Use retrieve method instead of SearchQuery.
+        # No filters here on purpose: filters come from RetrievalConfig and describe
+        # chunk metadata, while triple records only carry doc_id / chunk_id / triple /
+        # chunk_index. Pushing chunk filters into the triple collection returns nothing
+        # (missing field -> empty result), which silently kills graph expansion. The
+        # caller's scope is preserved by seeding the search from already-filtered
+        # chunks and by filtering the chunks backfilled from these triples.
         nodes = await self.retriever.retrieve(
             query=query_str,
             top_k=self.num_candidates_per_beam,
@@ -383,6 +390,7 @@ class GraphRetriever(Retriever):
         top_k: int = 5,
         score_threshold: Optional[float] = None,
         mode: Literal["vector", "sparse", "hybrid"] = "hybrid",
+        filters: Optional[dict | QueryExpr] = None,
         **kwargs,
     ) -> List[RetrievalResult]:
         """
@@ -393,6 +401,9 @@ class GraphRetriever(Retriever):
             top_k: Number of results to return
             score_threshold: Score threshold
             mode: Retrieval mode (must be compatible with index_type)
+            filters: Chunk metadata filter conditions, applied to chunk retrieval and
+                to the chunks graph expansion backfills. Not applied to triple search,
+                whose collection does not carry chunk metadata fields.
             **kwargs: Additional parameters (may include graph_hops, etc.)
 
         Returns:
@@ -417,6 +428,7 @@ class GraphRetriever(Retriever):
             top_k=top_k,
             score_threshold=effective_threshold,
             mode=mode,
+            filters=filters,
         )
 
         logger.info(
@@ -429,6 +441,7 @@ class GraphRetriever(Retriever):
             topk=top_k,
             mode=mode,
             max_length=graph_hops,
+            filters=filters,
         )
         return expanded_results
 
@@ -439,6 +452,7 @@ class GraphRetriever(Retriever):
         triples: Optional[List[RetrievalResult]] = None,
         topk: Optional[int] = None,
         mode: Literal["vector", "sparse", "hybrid"] = "hybrid",
+        filters: Optional[dict | QueryExpr] = None,
         **kwargs,
     ) -> List[RetrievalResult]:
         """
@@ -450,6 +464,8 @@ class GraphRetriever(Retriever):
             triples: Optional pre-fetched triples (if None, will fetch from chunks)
             topk: Final return count
             mode: Retrieval mode
+            filters: Chunk metadata filter conditions, applied to the sparse fallback and
+                to the chunks backfilled from expanded triples.
 
         Returns:
             List of expanded retrieval results
@@ -463,6 +479,7 @@ class GraphRetriever(Retriever):
                     query=query,
                     top_k=topk or 5,
                     mode="sparse",
+                    filters=filters,
                 )
                 return fallback[:topk] if topk else fallback
             return []
@@ -510,7 +527,7 @@ class GraphRetriever(Retriever):
                 expanded_triples.append(beam[col])
 
         # Fetch chunks based on expanded triples
-        new_chunks = await self._fetch_chunks(expanded_triples, mode)
+        new_chunks = await self._fetch_chunks(expanded_triples, mode, filters=filters)
         logger.info(
             "[graph] Graph expansion beam results: triples=%d additional_chunks=%d",
             len(expanded_triples),
@@ -533,6 +550,62 @@ class GraphRetriever(Retriever):
             and hasattr(client, "list_collections")
             and callable(getattr(client, "get_collection", None))
         )
+
+    @staticmethod
+    def _chroma_where_for_filters(filters: Optional[dict | QueryExpr]) -> dict:
+        """Normalize caller filters into a Chroma ``where`` clause.
+
+        Mirrors how the chunk store applies filters on the initial retrieval
+        (``ChromaVectorStore``), so a backfilled chunk is fetched with the same
+        filter engine instead of a hand-rolled local evaluator. A dict of plain
+        equalities is AND-merged (single top-level ``$and``); a QueryExpr is
+        translated via ``to_expr("chroma")``.
+        """
+        if not filters:
+            return {}
+        if isinstance(filters, QueryExpr):
+            expr = filters.to_expr("chroma")
+            return expr.get("where", {}) if isinstance(expr, dict) else {}
+        # dict: Chroma allows one top-level operator; AND the equalities.
+        clauses = [{str(key): value} for key, value in filters.items()]
+        if not clauses:
+            return {}
+        if len(clauses) == 1:
+            return clauses[0]
+        return {"$and": clauses}
+
+    @staticmethod
+    def _merge_chroma_where(base: dict, extra: dict) -> dict:
+        """Combine two Chroma where clauses under a single top-level ``$and``."""
+        if not base:
+            return extra
+        if not extra:
+            return base
+        return {"$and": [base, extra]}
+
+    @staticmethod
+    def _milvus_filter_for_filters(filters: Optional[dict | QueryExpr]) -> str:
+        """Normalize caller filters into a Milvus boolean filter expression.
+
+        Mirrors ``MilvusVectorStore``: a QueryExpr is translated via ``to_expr("milvus")``;
+        a dict of plain equalities is AND-joined as ``key == value``. Used to push the
+        caller's scope into the chunk_id lookup so backfill cannot widen it.
+        """
+        if not filters:
+            return ""
+        if isinstance(filters, QueryExpr):
+            return filters.to_expr("milvus")
+        parts = []
+        for key, value in filters.items():
+            if str(key).startswith("$") or isinstance(value, dict):
+                # Operator-style filter: not expressible as a plain equality here.
+                # Leave it un-pushed; the local flat-dict check will not run for it either.
+                continue
+            if isinstance(value, str):
+                parts.append(f"{key} == {QueryExpr.sanitize_str(value)}")
+            else:
+                parts.append(f"{key} == {value}")
+        return " && ".join(parts)
 
     async def _query_by_filter_milvus(
         self,
@@ -679,10 +752,42 @@ class GraphRetriever(Retriever):
 
         return results
 
+    @staticmethod
+    def _chunk_in_filter_scope(chunk: RetrievalResult, filters: dict) -> bool:
+        """Check a backfilled chunk against a flat chunk-level metadata filter.
+
+        Only plain ``{field: scalar | sequence}`` dicts are evaluated here. Filters that
+        carry operator keys (``$and``/``$or``/``$in``/...) or a QueryExpr are *not*
+        evaluated locally: ``$and`` would be read as a metadata key (actual=None,
+        expected=list -> always False, dropping every in-scope chunk), and a QueryExpr
+        has no local equivalent without re-implementing the store evaluator. Such
+        filters are pushed to the store query instead (see ``_fetch_chunks``); callers
+        that cannot push must not rely on this check.
+        """
+        for key, expected in filters.items():
+            if str(key).startswith("$"):
+                # Operator-style key ($and/$or/...): not a metadata key. Leave it to the store.
+                return True
+            if isinstance(expected, dict) and any(str(k).startswith("$") for k in expected):
+                # Operator-style value ({"$in": [...]}): no local equivalent. Leave it to the store.
+                return True
+            actual = chunk.metadata.get(key) if chunk.metadata else None
+            if actual is None and key == "doc_id":
+                actual = chunk.doc_id
+            elif actual is None and key == "chunk_id":
+                actual = chunk.chunk_id
+            if isinstance(expected, (list, tuple, set)):
+                if actual not in expected:
+                    return False
+            elif actual != expected:
+                return False
+        return True
+
     async def _fetch_chunks(
         self,
         triples: List[RetrievalResult],
         mode: Literal["vector", "sparse", "hybrid"] = "hybrid",
+        filters: Optional[dict | QueryExpr] = None,
     ) -> List[RetrievalResult]:
         """
         Fetch chunks based on triples metadata.
@@ -690,6 +795,9 @@ class GraphRetriever(Retriever):
         Args:
             triples: List of triple retrieval results
             mode: Retrieval mode
+            filters: Chunk metadata filter conditions. Beam search may walk to triples
+                of chunks outside the caller's filter scope; those backfilled chunks
+                are dropped here so graph expansion cannot widen the result scope.
 
         Returns:
             List of chunk retrieval results
@@ -725,16 +833,29 @@ class GraphRetriever(Retriever):
             logger.warning("[graph] Cannot fetch chunks: missing client or collection_name")
             return []
 
+        # Push the caller's filters into the chunk lookup so the backfill is scoped by the
+        # same filter engine the initial retrieval uses, instead of a local evaluator that
+        # cannot express QueryExpr or operator dicts ($and/$or/$in). Both backends push
+        # what they can express (Chroma: a where clause; Milvus: a boolean expression);
+        # anything not expressible is left to the flat-dict local check below.
+        from pymilvus import MilvusClient
+
+        if isinstance(client, MilvusClient):
+            milvus_filter = self._milvus_filter_for_filters(filters)
+        else:
+            milvus_filter = ""
+        chroma_where = self._chroma_where_for_filters(filters) if self._is_chroma_client(client) else {}
+
         async def fetch_chunk(chunk_id: str) -> Optional[RetrievalResult]:
             """Fetch a single chunk by chunk_id."""
-            from pymilvus import MilvusClient
-
             try:
                 if isinstance(client, MilvusClient):
                     filter_expr = f'chunk_id == "{chunk_id}"'
+                    if milvus_filter:
+                        filter_expr = f"{filter_expr} && ({milvus_filter})"
                     results = await self._query_by_filter_milvus(client, collection_name, filter_expr, limit=1)
                 elif self._is_chroma_client(client):
-                    where_expr = {"chunk_id": chunk_id}
+                    where_expr = self._merge_chroma_where({"chunk_id": chunk_id}, chroma_where)
                     results = await self._query_by_filter_chroma(client, collection_name, where_expr, limit=1)
                 else:
                     logger.warning("[graph] Unsupported client type in fetch_chunk")
@@ -777,6 +898,22 @@ class GraphRetriever(Retriever):
             if node is None:
                 continue
             chunks.append(node)
+
+        # Keep expansion inside the caller's scope. Chroma backfills are already scoped by
+        # the store query (see fetch_chunk), so no local check runs there. Milvus backfills
+        # push the flat-dict / QueryExpr scope too, but the local check below still runs for
+        # them as a belt-and-braces guard on the flat-dict path; a QueryExpr or an operator
+        # dict ($and/$or/$in) is not evaluated locally (no equivalent without re-implementing
+        # the store evaluator) — it is pushed to the store, or left unscoped if the backend
+        # cannot express it.
+        if isinstance(filters, dict) and filters and not self._is_chroma_client(client):
+            in_scope = [chunk for chunk in chunks if self._chunk_in_filter_scope(chunk, filters)]
+            if len(in_scope) != len(chunks):
+                logger.info(
+                    "[graph] Dropped %d backfilled chunk(s) outside filter scope",
+                    len(chunks) - len(in_scope),
+                )
+            chunks = in_scope
 
         return chunks
 

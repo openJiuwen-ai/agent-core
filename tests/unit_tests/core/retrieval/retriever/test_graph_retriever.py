@@ -4,7 +4,7 @@ Graph retriever test cases
 """
 
 from typing import Optional
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -23,6 +23,64 @@ class _RetrieverStubNoIndexType:
         self.retrieve = AsyncMock(return_value=[])
         if index_type is not None:
             self.index_type = index_type
+
+
+def _chroma_where_matches(metadata: dict, where: dict) -> bool:
+    """Mirror Chroma's ``where`` semantics: top-level $and/$or + per-field {$in,$eq,$gt,...}."""
+    if "$and" in where:
+        return all(_chroma_where_matches(metadata, clause) for clause in where["$and"])
+    if "$or" in where:
+        return any(_chroma_where_matches(metadata, clause) for clause in where["$or"])
+    for key, expected in where.items():
+        actual = metadata.get(key)
+        if isinstance(expected, dict):
+            for op, val in expected.items():
+                if op == "$in" and actual not in val:
+                    return False
+                if op == "$eq" and actual != val:
+                    return False
+                if op == "$gt" and not (actual is not None and actual > val):
+                    return False
+                return False  # unsupported op -> conservative no-match
+        elif actual != expected:
+            return False
+    return True
+
+
+class _FakeChromaCollection:
+    """Chroma collection whose get() applies a where clause; records the last where seen."""
+
+    def __init__(self, docs):
+        self.docs = docs
+        self.last_where = None
+
+    def get(self, where=None, limit=None):
+        self.last_where = where
+        out = []
+        for d in self.docs:
+            if where is not None and not _chroma_where_matches(d.get("metadata", {}), where):
+                continue
+            out.append(d)
+            if limit is not None and len(out) >= limit:
+                break
+        return {
+            "ids": [d["id"] for d in out],
+            "documents": [d["content"] for d in out],
+            "metadatas": [d["metadata"] for d in out],
+        }
+
+
+class _FakeChromaClient:
+    """Mimics a chromadb client: get_collection + list_collections (for _is_chroma_client)."""
+
+    def __init__(self, collection):
+        self._collection = collection
+
+    def get_collection(self, name=None):
+        return self._collection
+
+    def list_collections(self):
+        return []
 
 
 @pytest.fixture
@@ -426,9 +484,7 @@ class TestGraphRetrieverDynamicRetrieverIndexType:
     """get_retriever_for_mode copies GraphRetriever.index_type onto dynamically built retrievers."""
 
     @staticmethod
-    def test_injects_index_type_hybrid_onto_hybrid_triple_retriever(
-        mock_vector_store, mock_embed_model
-    ):
+    def test_injects_index_type_hybrid_onto_hybrid_triple_retriever(mock_vector_store, mock_embed_model):
         gr = GraphRetriever(
             vector_store=mock_vector_store,
             embed_model=mock_embed_model,
@@ -462,3 +518,270 @@ class TestGraphRetrieverDynamicRetrieverIndexType:
         assert gr.index_type is None
         triple_r = gr.get_retriever_for_mode("hybrid", is_chunk=False)
         assert not hasattr(triple_r, "index_type")
+
+
+class TestGraphRetrieverFilters:
+    """issue #2431: graph 路径也不能丢 filters
+
+    GraphKnowledgeBase 一直把 retrieval_config.filters 传给 GraphRetriever.retrieve()，
+    但 GraphRetriever 没有该形参，filters 落进 **kwargs 后再也没有被读出，于是
+    use_graph=True 时过滤条件被静默绕过，会返回不属于请求范围的 chunk。
+
+    filters 的作用范围只到 chunk 集合：triples 集合只有 doc_id / chunk_id / triple /
+    chunk_index，把 chunk 级键（如 tenant）压到 triples 检索上匹配不到任何候选，
+    会让图扩展静默退化成纯 chunk 检索，因此那里不传，改在回填 chunk 时过滤。
+    """
+
+    @pytest.fixture
+    def chunk_retriever(self):
+        # 用文件顶部的 stub：裸 AsyncMock 会被 getattr 当成有 SUPPORTED_MODES
+        return _RetrieverStubNoIndexType()
+
+    @pytest.mark.asyncio
+    async def test_retrieve_forwards_filters_to_chunk_retrieval(self, chunk_retriever):
+        retriever = GraphRetriever(chunk_retriever=chunk_retriever)
+
+        await retriever.retrieve("query", top_k=5, mode="hybrid", filters={"tenant": "a"})
+
+        assert chunk_retriever.retrieve.await_args.kwargs["filters"] == {"tenant": "a"}
+
+    @pytest.mark.asyncio
+    async def test_empty_result_sparse_fallback_keeps_filters(self):
+        """初始 chunk 为空时的 sparse 兜底同样不能丢过滤条件"""
+        sparse_retriever = AsyncMock()
+        sparse_retriever.retrieve = AsyncMock(return_value=[])
+        retriever = GraphRetriever()
+        retriever.get_retriever_for_mode = MagicMock(return_value=sparse_retriever)
+
+        await retriever.graph_expansion(
+            query="query",
+            chunks=[],
+            topk=5,
+            mode="sparse",
+            filters={"tenant": "a"},
+        )
+
+        assert sparse_retriever.retrieve.await_args.kwargs["filters"] == {"tenant": "a"}
+
+    @pytest.mark.asyncio
+    async def test_beam_search_does_not_push_chunk_filters_to_triple_search(self):
+        """triples 集合没有 chunk 元数据字段，chunk 级 filters 传下去会让扩展候选恒为空"""
+        chunk_retriever = _RetrieverStubNoIndexType()
+        chunk_retriever.retrieve = AsyncMock(
+            return_value=[
+                RetrievalResult(
+                    text="a b c",
+                    score=0.9,
+                    chunk_id="chunk_1",
+                    metadata={"chunk_id": "chunk_1", "triple": '["a", "b", "c"]'},
+                )
+            ]
+        )
+        triple_retriever = _RetrieverStubNoIndexType()
+        embed_model = AsyncMock()
+        embed_model.max_batch_size = 32
+        embed_model.embed_documents = AsyncMock(return_value=[[0.1, 0.2, 0.3]] * 2)
+        triple_retriever.embed_model = embed_model
+
+        retriever = GraphRetriever(chunk_retriever=chunk_retriever, triple_retriever=triple_retriever)
+        retriever._fetch_triples = AsyncMock(return_value=chunk_retriever.retrieve.return_value)
+
+        await retriever.retrieve("query", top_k=5, mode="hybrid", filters={"tenant": "a"})
+
+        assert "filters" not in triple_retriever.retrieve.await_args.kwargs
+
+    @pytest.mark.asyncio
+    async def test_search_candidates_does_not_forward_chunk_filters(self):
+        triple_retriever = AsyncMock()
+        triple_retriever.retrieve = AsyncMock(return_value=[])
+
+        search = TripleBeamSearch(retriever=triple_retriever)
+        beam = TripleBeam(
+            [
+                RetrievalResult(
+                    text="a b c",
+                    score=0.9,
+                    metadata={"triple": '["a", "b", "c"]'},
+                )
+            ],
+            0.9,
+        )
+
+        await search._search_candidates(beam)
+
+        assert "filters" not in triple_retriever.retrieve.await_args.kwargs
+
+    @pytest.mark.parametrize(
+        "filters, expected",
+        [
+            ({"tenant": "a"}, True),
+            ({"tenant": "b"}, False),
+            ({"tenant": ["a", "c"]}, True),
+            ({"tenant": ["b", "c"]}, False),
+            ({}, True),
+        ],
+    )
+    def test_chunk_in_filter_scope(self, filters, expected):
+        chunk = RetrievalResult(
+            text="in scope",
+            score=0.5,
+            chunk_id="chunk_a",
+            doc_id="doc_a",
+            metadata={"chunk_id": "chunk_a", "tenant": "a"},
+        )
+
+        assert GraphRetriever._chunk_in_filter_scope(chunk, filters) is expected
+
+    @pytest.mark.parametrize(
+        "filters",
+        [
+            {"$and": [{"tenant": "a"}, {"lang": "en"}]},
+            {"$or": [{"tenant": "a"}, {"tenant": "b"}]},
+            {"tenant": {"$in": ["a", "b"]}},
+        ],
+    )
+    def test_chunk_in_filter_scope_skips_operator_dicts(self, filters):
+        """操作符 dict 不是元数据键：本地不判（交给 store），否则 $and 会被当键名整体误杀"""
+        chunk = RetrievalResult(
+            text="in scope",
+            score=0.5,
+            chunk_id="chunk_a",
+            doc_id="doc_a",
+            metadata={"chunk_id": "chunk_a", "tenant": "a", "lang": "en"},
+        )
+
+        # 本地快速路径对操作符 dict 一律放行（True），不把它当元数据键去比对
+        assert GraphRetriever._chunk_in_filter_scope(chunk, filters) is True
+
+    @pytest.mark.asyncio
+    async def test_fetch_chunks_pushes_queryexpr_filter_to_chroma(self):
+        """QueryExpr 过滤必须下推到 Chroma 查询，而不是本地猜：否则回填越过过滤范围"""
+        from openjiuwen.core.foundation.store.query import eq
+
+        collection = _FakeChromaCollection(
+            [
+                {"id": "c1", "content": "in", "metadata": {"chunk_id": "c1", "tenant": "a"}},
+                {"id": "c2", "content": "out", "metadata": {"chunk_id": "c2", "tenant": "b"}},
+            ]
+        )
+        client = _FakeChromaClient(collection)
+        chunk_retriever = MagicMock()
+        chunk_retriever.SUPPORTED_MODES = {"vector", "sparse", "hybrid"}
+        chunk_retriever.vector_store = MagicMock()
+        chunk_retriever.vector_store.client = client
+        chunk_retriever.vector_store.collection_name = "chunks"
+
+        retriever = GraphRetriever(chunk_retriever=chunk_retriever)
+        triples = [
+            RetrievalResult(text="t", score=0.9, chunk_id="c1", metadata={"chunk_id": "c1"}),
+            RetrievalResult(text="t", score=0.8, chunk_id="c2", metadata={"chunk_id": "c2"}),
+        ]
+
+        chunks = await retriever._fetch_chunks(triples, mode="hybrid", filters=eq("tenant", "a"))
+
+        assert [c.chunk_id for c in chunks] == ["c1"]
+        # 下推的 where 里带了 tenant 条件，而不是只按 chunk_id 查
+        last_where = collection.last_where
+        assert last_where is not None
+        assert "tenant" in str(last_where)
+
+    @pytest.mark.asyncio
+    async def test_fetch_chunks_pushes_operator_dict_filter_to_chroma(self):
+        """操作符 dict（$and/$in）同样下推给 Chroma，本地不再误杀在范围内的 chunk"""
+        collection = _FakeChromaCollection(
+            [
+                {"id": "c1", "content": "in", "metadata": {"chunk_id": "c1", "tenant": "a", "lang": "en"}},
+                {"id": "c2", "content": "out", "metadata": {"chunk_id": "c2", "tenant": "b", "lang": "en"}},
+            ]
+        )
+        client = _FakeChromaClient(collection)
+        chunk_retriever = MagicMock()
+        chunk_retriever.SUPPORTED_MODES = {"vector", "sparse", "hybrid"}
+        chunk_retriever.vector_store = MagicMock()
+        chunk_retriever.vector_store.client = client
+        chunk_retriever.vector_store.collection_name = "chunks"
+
+        retriever = GraphRetriever(chunk_retriever=chunk_retriever)
+        triples = [
+            RetrievalResult(text="t", score=0.9, chunk_id="c1", metadata={"chunk_id": "c1"}),
+            RetrievalResult(text="t", score=0.8, chunk_id="c2", metadata={"chunk_id": "c2"}),
+        ]
+
+        chunks = await retriever._fetch_chunks(
+            triples, mode="hybrid", filters={"$and": [{"tenant": "a"}, {"lang": "en"}]}
+        )
+
+        assert [c.chunk_id for c in chunks] == ["c1"]
+
+    @pytest.mark.parametrize(
+        "filters, expected_substring",
+        [
+            ({"tenant": "a"}, 'tenant == "a"'),
+            ({"tenant": "a", "lang": "en"}, 'lang == "en"'),
+        ],
+    )
+    def test_milvus_filter_for_filters_pushes_flat_dict(self, filters, expected_substring):
+        """Milvus 下推：平铺 dict 归一成布尔表达式，与 milvus_store 同一套拼接"""
+        from openjiuwen.core.retrieval.retriever.graph_retriever import GraphRetriever
+
+        expr = GraphRetriever._milvus_filter_for_filters(filters)
+        assert expected_substring in expr
+
+    def test_milvus_filter_for_filters_pushes_queryexpr(self):
+        from openjiuwen.core.foundation.store.query import eq
+        from openjiuwen.core.retrieval.retriever.graph_retriever import GraphRetriever
+
+        expr = GraphRetriever._milvus_filter_for_filters(eq("tenant", "a"))
+        assert "tenant == " in expr and '"a"' in expr
+
+    def test_milvus_filter_for_filters_skips_operator_dict(self):
+        """操作符 dict 在 Milvus 布尔表达式里无法表达，跳过（不本地猜）"""
+        from openjiuwen.core.retrieval.retriever.graph_retriever import GraphRetriever
+
+        assert GraphRetriever._milvus_filter_for_filters({"$and": [{"tenant": "a"}]}) == ""
+
+    @pytest.mark.asyncio
+    async def test_graph_expansion_passes_filters_to_chunk_backfill(self):
+        """beam 扩展回填 chunk 时仍要带上过滤条件，否则结果可能跑出请求范围"""
+        retriever = GraphRetriever()
+        retriever.get_retriever_for_mode = MagicMock(return_value=AsyncMock())
+        retriever._fetch_triples = AsyncMock(
+            return_value=[
+                RetrievalResult(
+                    text="a b c",
+                    score=0.9,
+                    chunk_id="chunk_1",
+                    metadata={"chunk_id": "chunk_1", "triple": '["a", "b", "c"]'},
+                )
+            ]
+        )
+        retriever._fetch_chunks = AsyncMock(return_value=[])
+
+        class _StubBeamSearch:
+            def __init__(self, **kwargs) -> None:
+                pass
+
+            async def beam_search(self, query, triples):
+                return [TripleBeam([triples[0]], 0.9)]
+
+        with patch(
+            "openjiuwen.core.retrieval.retriever.graph_retriever.TripleBeamSearch",
+            _StubBeamSearch,
+        ):
+            await retriever.graph_expansion(
+                query="query",
+                chunks=[RetrievalResult(text="x", score=0.5, chunk_id="chunk_9", metadata={})],
+                topk=5,
+                mode="hybrid",
+                filters={"tenant": "a"},
+            )
+
+        assert retriever._fetch_chunks.await_args.kwargs["filters"] == {"tenant": "a"}
+
+    @pytest.mark.asyncio
+    async def test_retrieve_without_filters_keeps_none(self, chunk_retriever):
+        retriever = GraphRetriever(chunk_retriever=chunk_retriever)
+
+        await retriever.retrieve("query", top_k=5, mode="hybrid")
+
+        assert chunk_retriever.retrieve.await_args.kwargs["filters"] is None
