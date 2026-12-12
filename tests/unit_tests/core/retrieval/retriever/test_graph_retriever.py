@@ -4,7 +4,7 @@ Graph retriever test cases
 """
 
 from typing import Optional
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -470,6 +470,10 @@ class TestGraphRetrieverFilters:
     GraphKnowledgeBase 一直把 retrieval_config.filters 传给 GraphRetriever.retrieve()，
     但 GraphRetriever 没有该形参，filters 落进 **kwargs 后再也没有被读出，于是
     use_graph=True 时过滤条件被静默绕过，会返回不属于请求范围的 chunk。
+
+    filters 的作用范围只到 chunk 集合：triples 集合只有 doc_id / chunk_id / triple /
+    chunk_index，把 chunk 级键（如 tenant）压到 triples 检索上匹配不到任何候选，
+    会让图扩展静默退化成纯 chunk 检索，因此那里不传，改在回填 chunk 时过滤。
     """
 
     @pytest.fixture
@@ -504,8 +508,8 @@ class TestGraphRetrieverFilters:
         assert sparse_retriever.retrieve.await_args.kwargs["filters"] == {"tenant": "a"}
 
     @pytest.mark.asyncio
-    async def test_beam_search_hands_filters_to_its_own_retriever(self):
-        """GraphRetriever 构造 TripleBeamSearch 时要把 filters 带过去，否则扩展跑出过滤范围"""
+    async def test_beam_search_does_not_push_chunk_filters_to_triple_search(self):
+        """triples 集合没有 chunk 元数据字段，chunk 级 filters 传下去会让扩展候选恒为空"""
         chunk_retriever = _RetrieverStubNoIndexType()
         chunk_retriever.retrieve = AsyncMock(
             return_value=[
@@ -528,14 +532,14 @@ class TestGraphRetrieverFilters:
 
         await retriever.retrieve("query", top_k=5, mode="hybrid", filters={"tenant": "a"})
 
-        assert triple_retriever.retrieve.await_args.kwargs["filters"] == {"tenant": "a"}
+        assert "filters" not in triple_retriever.retrieve.await_args.kwargs
 
     @pytest.mark.asyncio
-    async def test_search_candidates_forwards_filters(self):
+    async def test_search_candidates_does_not_forward_chunk_filters(self):
         triple_retriever = AsyncMock()
         triple_retriever.retrieve = AsyncMock(return_value=[])
 
-        search = TripleBeamSearch(retriever=triple_retriever, filters={"tenant": "a"})
+        search = TripleBeamSearch(retriever=triple_retriever)
         beam = TripleBeam(
             [
                 RetrievalResult(
@@ -549,7 +553,66 @@ class TestGraphRetrieverFilters:
 
         await search._search_candidates(beam)
 
-        assert triple_retriever.retrieve.await_args.kwargs["filters"] == {"tenant": "a"}
+        assert "filters" not in triple_retriever.retrieve.await_args.kwargs
+
+    @pytest.mark.parametrize(
+        "filters, expected",
+        [
+            ({"tenant": "a"}, True),
+            ({"tenant": "b"}, False),
+            ({"tenant": ["a", "c"]}, True),
+            ({"tenant": ["b", "c"]}, False),
+            ({}, True),
+        ],
+    )
+    def test_chunk_in_filter_scope(self, filters, expected):
+        chunk = RetrievalResult(
+            text="in scope",
+            score=0.5,
+            chunk_id="chunk_a",
+            doc_id="doc_a",
+            metadata={"chunk_id": "chunk_a", "tenant": "a"},
+        )
+
+        assert GraphRetriever._chunk_in_filter_scope(chunk, filters) is expected
+
+    @pytest.mark.asyncio
+    async def test_graph_expansion_passes_filters_to_chunk_backfill(self):
+        """beam 扩展回填 chunk 时仍要带上过滤条件，否则结果可能跑出请求范围"""
+        retriever = GraphRetriever()
+        retriever.get_retriever_for_mode = MagicMock(return_value=AsyncMock())
+        retriever._fetch_triples = AsyncMock(
+            return_value=[
+                RetrievalResult(
+                    text="a b c",
+                    score=0.9,
+                    chunk_id="chunk_1",
+                    metadata={"chunk_id": "chunk_1", "triple": '["a", "b", "c"]'},
+                )
+            ]
+        )
+        retriever._fetch_chunks = AsyncMock(return_value=[])
+
+        class _StubBeamSearch:
+            def __init__(self, **kwargs) -> None:
+                pass
+
+            async def beam_search(self, query, triples):
+                return [TripleBeam([triples[0]], 0.9)]
+
+        with patch(
+            "openjiuwen.core.retrieval.retriever.graph_retriever.TripleBeamSearch",
+            _StubBeamSearch,
+        ):
+            await retriever.graph_expansion(
+                query="query",
+                chunks=[RetrievalResult(text="x", score=0.5, chunk_id="chunk_9", metadata={})],
+                topk=5,
+                mode="hybrid",
+                filters={"tenant": "a"},
+            )
+
+        assert retriever._fetch_chunks.await_args.kwargs["filters"] == {"tenant": "a"}
 
     @pytest.mark.asyncio
     async def test_retrieve_without_filters_keeps_none(self, chunk_retriever):
