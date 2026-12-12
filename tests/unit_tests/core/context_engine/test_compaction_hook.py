@@ -276,6 +276,34 @@ async def test_cancellation_during_commit_waits_for_real_commit_and_keeps_receip
 
 
 @pytest.mark.asyncio
+async def test_cancel_during_receipt_keeps_session_usable_when_messages_are_committed():
+    engine, context, calls = await _engine()
+    entered, release = asyncio.Event(), asyncio.Event()
+    original_record = context.record_compaction
+
+    async def receipt(record, state_input, *args, **kwargs):
+        completed = getattr(state_input, "status", None) == "completed" or (
+            isinstance(record, dict) and record.get("status") == "completed"
+        )
+        if completed:
+            entered.set()
+            await release.wait()
+            raise OSError("receipt failed")
+        return await original_record(record, state_input, *args, **kwargs)
+
+    context.record_compaction = receipt
+    task = asyncio.create_task(engine.compact_context())
+    await entered.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not context._compaction_uncertain
+    await context.add_messages(UserMessage(content="session stays usable"))
+
+
+@pytest.mark.asyncio
 async def test_default_model_failure_is_not_reported_as_successful_fallback():
     engine, context, calls = await _engine()
     context._processors[0]._model.invoke = AsyncMock(side_effect=OSError("model unavailable"))
