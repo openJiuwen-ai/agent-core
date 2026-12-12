@@ -67,10 +67,11 @@ DESCRIPTION: Dict[str, str] = {
         "可考虑停止解析标记 `--%`\n\n"
         "使用说明：\n"
         " - `command` 参数必填\n"
-        " - `timeout` 单位为秒，默认 30，最大 300\n"
+        " - `timeout` 单位为秒，默认 300，默认上限 3600\n"
         " - 尽量提供简洁清晰的 `description`\n"
-        " - 如果输出超过 `max_output_chars`，返回内容会被截断\n"
-        " - 可将 `background` 设为 true 后台运行命令；不需要自己追加 `&`\n"
+        " - `max_output_chars` 控制前台输出；受管后台任务只返回有界摘录，不附文件路径\n"
+        " - 用 `run_in_background=true` 请求立即后台，不要追加 `&`。已启用的自动阈值同样适用于 false 或不传。"
+        "只有带待完成任务 ID 的回执才对应完成通知，兼容路径只返回 PID\n"
         " - 不要用 PowerShell 去替代专用工具，除非用户明确要求："
         "文件搜索用 glob，不要用 `Get-ChildItem -Recurse`；内容搜索用 grep，"
         "不要用 `Select-String`；读文件用 read_file，不要用 `Get-Content`；"
@@ -166,13 +167,14 @@ DESCRIPTION: Dict[str, str] = {
         "token `--%`\n\n"
         "Usage notes:\n"
         " - The `command` argument is required\n"
-        " - `timeout` is in seconds, default 30 and max 300\n"
+        " - `timeout` is in seconds, with default 300 and default maximum 3600\n"
         " - A short, clear `description` is very helpful and should usually "
         "be provided\n"
-        " - If output exceeds `max_output_chars`, it will be truncated before "
-        "being returned\n"
-        " - You can set `background` to true to run the command in the "
-        "background; do not append `&` yourself\n"
+        " - `max_output_chars` controls foreground output. Managed background results "
+        "include only a bounded excerpt without an output file path\n"
+        " - Request immediate background execution with `run_in_background=true`; do not append `&`. "
+        "False or omission still follows any configured threshold. A pending task ID indicates "
+        "a future notification; a legacy PID alone does not\n"
         " - Avoid using PowerShell for tasks that have dedicated tools unless "
         "explicitly instructed: use glob instead of "
         "`Get-ChildItem -Recurse`; use grep instead of `Select-String`; use "
@@ -221,16 +223,16 @@ POWERSHELL_PARAMS: Dict[str, Dict[str, str]] = {
             "defaults to workspace root; cannot escape sandbox"
         ),
     },
-    "background": {
-        "cn": "是否后台运行，默认 false；设为 true 时立即返回 PID",
-        "en": "Run in background (default false); returns PID immediately when true",
+    "run_in_background": {
+        "cn": "true 请求立即后台。false（默认）或不传仍服从已配置的自动转后台阈值；只有待完成的任务 ID 才对应完成通知。",
+        "en": "True requests immediate background execution. False (default) or omission still follows "
+              "any configured threshold. A pending task ID is required for completion notification.",
     },
     "max_output_chars": {
-        "cn": "最大输出字符数，默认 20000：超出部分会被截断并写入临时文件（结果中会给出文件路径，可按需读取），防止超大输出撑爆上下文；显式传 0 表示不限制（谨慎使用）",
+        "cn": "前台输出字符上限，默认 20000。超限时可通过返回的文件路径读取，0 表示不限。受管后台结果只含有界摘录。",
         "en": (
-            "Max output characters; defaults to 20000: output beyond this is truncated and the full "
-            "content is written to a temp file (its path is returned in the result for on-demand reading), "
-            "preventing oversized output from flooding context. Pass 0 explicitly to disable the limit (use with care)"
+            "Foreground output cap (default 20000). Overflow may include a file path; 0 disables the "
+            "limit. Managed background results include a bounded excerpt only."
         ),
     },
     "description": {
@@ -250,9 +252,9 @@ def get_powershell_input_params(language: str = "cn") -> Dict[str, Any]:
             "command": {"type": "string", "description": p["command"][lang]},
             "timeout": {"type": "integer", "description": p["timeout"][lang]},
             "workdir": {"type": "string", "description": p["workdir"][lang]},
-            "background": {
+            "run_in_background": {
                 "type": "boolean",
-                "description": p["background"][lang],
+                "description": p["run_in_background"][lang],
             },
             "max_output_chars": {
                 "type": "integer",

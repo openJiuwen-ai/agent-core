@@ -289,6 +289,7 @@ class DeepAgentConfig:
     sys_operation: Optional[SysOperation] = None
     auto_create_workspace: bool = True
     completion_timeout: Optional[float] = 600.0
+    max_background_system_turns: int = 8
     language: Optional[str] = None
     prompt_mode: Optional[str] = None
     vision_model_config: Optional[VisionModelConfig] = None

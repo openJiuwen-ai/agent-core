@@ -1,0 +1,90 @@
+---
+id: F_20261208_0936_background-tool-execution
+title: 后台工具执行实施记录
+type: F
+author: dingchi
+modules:
+  - openjiuwen/core/foundation/tool
+  - openjiuwen/core/single_agent
+  - openjiuwen/core/sys_operation
+  - openjiuwen/harness/tools/shell
+files:
+  - openjiuwen/core/foundation/tool/registry.py
+  - openjiuwen/core/foundation/tool/runtime.py
+  - openjiuwen/core/single_agent/ability_manager.py
+  - openjiuwen/core/single_agent/background_notices.py
+  - openjiuwen/core/single_agent/agents/react_agent.py
+  - openjiuwen/harness/deep_agent.py
+  - openjiuwen/harness/schema/config.py
+  - openjiuwen/harness/schema/interaction.py
+  - openjiuwen/core/sys_operation/managed_shell.py
+  - openjiuwen/core/sys_operation/local/shell_operation.py
+  - openjiuwen/harness/tools/shell/bash/_tool.py
+  - openjiuwen/harness/prompts/tools/bash.py
+  - openjiuwen/harness/tools/shell/powershell/_tool.py
+  - openjiuwen/harness/prompts/tools/powershell.py
+designs: []
+design_note: 依据跨仓开发稿《后台工具执行与会话通知详细设计方案》v1.0；未登记正式 D 编号。
+---
+
+# 后台工具执行实施记录
+
+- 日期：2026-12-08
+- 依据：工单 01–06；设计 §2.3、§3.2–3.3、§3.6、§4.1–4.2 与 ADR-0005。
+- 当前契约：[S_05 工具契约](../specs/harness/S_05_tools-contract.md)。
+
+## 决策
+
+- 01 用仅框架可见的 `ToolCard.background` 声明策略，由 `AbilityManager` 在注册、替换和卸载时维护。
+- 02 只接已通过原权限检查的本地 Bash 显式请求。用一个 `ToolExecutionHandle` 持有一次 `invoke()`；进程和管道就绪是交接点。按会话计并发，并在取消、丢弃回执或会话结束时等待清理。没有可接收回调的 host 保持旧 PID-only 路径。
+- 复用 Windows Job / POSIX 进程组及 `execute_cmd` 的校验与启动逻辑；不先启动旧后台进程再迁移，不把同一进程同时放进两套进程表。两路管道持续排空，只保留有界尾部，不复用可能写出大文件的前台渲染器。
+- 完成事件的两个条件互相独立：工具已完成并收好摘录，且宿主已确认回执写入。任务结束在先时暂存；取消、回执确认失败或会话代次失效时静默清理。
+
+## 验证
+
+- Windows / Python 3.11，按当前锁定依赖安装 `observability` extra 后运行定向 pytest。新回归通过真实本地命令验证只启动一次、双管道尾部、回执的两种先后顺序、容量、权限拒绝、交接前后的取消边界、会话结束和硬超时。
+- 新增 1 个行为测试文件，5 个场景（包含真实子进程回收）。注册、旧 Bash 和 Shell 所有权定向回归合计 59 项通过；工具描述及输入参数测试另有 50 项通过。另一个旧用例 `test_timeout_returns_collected_output` 的 POSIX 语法在 Windows 自动模式下按 CMD 解释；在工单 01 基线复现，未夹带修改。
+- 未运行全量 CI、其他操作系统的实际进程或真实会话通知。02 的测试回调模拟确认；PowerShell 和真实会话接线留在后续工单。
+
+## 2026-12-08 工单 03：等待到期继续后台执行
+
+- 按 ADR-0005，显式 `true` 立即请求交接，`false` 和缺省同样服从已配置阈值。等待从本地进程及管道就绪起算，不把权限等待算入阈值；原硬截止时间在交接时不重置。
+- 只停止等待，不用 `wait_for` 取消原执行，也不重启进程。命令及管道已完成、硬截止已到、前台已取消时不交接；自动交接超限时只清理本次执行。未交接的结果使用原前台渲染，交接后只保留有界尾部。
+- Windows / Python 3.11：复用 `test_bash_background_runtime.py`，共 10 个场景验证正常前台输出、同一 PID 与前后输出、硬截止先到或重合、交接后硬超时、以及交接前后取消和容量。不新增测试文件。同批 114 项定向回归通过；既有 Windows 超时用例仍按工单 02 的基线结论排除。
+
+## 2026-12-08 工单 04：PowerShell 共用后台执行
+
+- PowerShell 仅将既有 `background` 参数映射给 Runtime；Bash 仍使用自己的 `run_in_background`。两者复用本地后端准入、进程所有权、硬截止时间、交接及完成通知。保持原权限和命令校验；未挂载 Runtime 或没有回调时兼容原路径。
+- 执行仍由 PowerShell 自己解释退出码。交接后使用同一有界输出摘录，不写完整输出文件；短命令保留原前台渲染。未实现真实会话通知，留在后续工单。
+- Windows PowerShell 5.1 / Python 3.11：在原测试文件补充 5 个实机用例，覆盖显式与自动交接、PID 及任务 ID、退出码与有界双路输出、硬超时／单任务取消／会话结束的子进程清理；同时验证权限和本地命令约束。定向回归共 151 项通过、5 项跳过，排除工单 02 已确认的 1 项 Windows 基线失败。未运行全量 CI。
+
+## 2026-12-08 工单 05：轮内后台通知
+
+- 原回执写入后，完成回调将结果放进独立会话队列；ReAct 在已有 steer 后领取，不插入工具调用和对应结果之间。按照固定通知 ID 验证上下文写入，失败前未写入才释放。
+- 在本轮仍有模型预算时，纯文本模型请求中到达的完成通知可促成一次新模型请求；已收尾或暂停时在原队列等待。结束交互时丢弃本代通知并清理进程。
+- Windows / Python 3.11：3 个定向测试覆盖真实短任务回执、steer 与完成通知顺序，并模拟上下文写入前/后的异常；38 个 DeepAgent 交互回归通过。空闲唤醒留待工单 06。
+
+## 2026-12-08 工单 06：空闲轮唤醒
+
+- 完成回调唤醒已有 supervisor。普通待办和普通 follow-up 优先；后台系统工作只引用会话队列，由运行中的 ReAct 写入通知，不添加普通用户输入。审批／交互等待期间不主动开轮。
+- 可跨轮读端直接承载；登记宿主回调的单请求读端结束原请求后，由宿主传稳定请求 ID 重新 attach。专用读端不承载普通排队工作，结束标记仍走原转发确认。
+- 连续系统轮达到 `max_background_system_turns`（默认 8）后，本轮仍可通知但不再允许后台启动。用户输入或交互回复重置计数；停止会话清除通知、工作项及进程。
+- Windows / Python 3.11：用真实本地 Bash 命令和测试模型验证 Core 复用读端及独立接流两条链路；58 个定向测试通过。未运行真实浏览器或外部模型。
+
+## 2026-12-09 自动转后台开关
+
+- Web 实测发现自动转后台因阈值默认 `None` 且无入口而从不生效。新增 `ToolBackgroundConfig.allow_auto_background`（默认 `False`），阈值默认改为 120000 ms；只有本地 Bash / PowerShell 卡片开启该开关，其他工具即使开启 `allow_background` 也只支持显式后台。
+- 两个参数共同决定自动交接：开关关闭、阈值为 `None` 或非正数时一直前台等待。显式 `true` 不受开关影响；`false` 或不传仍服从 ADR-0005。命令 `timeout` 不晚于阈值时按硬超时处理。
+- Windows / Python 3.11：在原 Bash / PowerShell 实机夹具中校验卡片默认值及开关关闭时不计算前台阈值；同批 254 项定向回归通过、10 项跳过，仅排除工单 02 已确认的 Windows 基线失败 `test_timeout_returns_collected_output`。未重启 Web 测试实例验证。
+
+## 2026-12-10 PowerShell 后台参数统一
+
+- 统一 Bash 和 PowerShell 的模型调用参数为 `run_in_background`。PowerShell 未传新名时仍识别旧名 `background`，但不在 schema 中同时暴露两个开关。两者冲突时以新名为准，包括显式 `false`。
+- 受管交接、暂停启动检查、调用预算与仅返回 PID 的旧路径均按同一顺序读取参数。自动阈值、硬超时和权限契约不变。
+- Windows / Python 3.11：本地 PowerShell 新旧参数均验证了受管回执、通知和暂停启动；另验证模型 schema、参数冲突与兼容 PID 路径。后台运行、PowerShell、工具输入 schema 与调用超时定向回归共 86 项通过、5 项跳过。
+
+## 2026-12-10 后台回执与完成通知文案
+
+- 显式和自动交接共用已有的工具回执，明确说明会自动通知，无需轮询、寻找输出文件或用 sleep 等待。完成提醒要求逐项汇报一次，与前台结果分开并注明任务 ID。
+- 只替换模型可读文案，不以调度限制强制结束本轮。保留 `ToolMessage` / 内部 `UserMessage`、结果正文与转义、元数据、发出时机和原有去重机制。仅返回 PID 的兼容路径不承诺通知。
+- Windows / Python 3.11：复用显式、自动交接用例核对回执全文，复用写入异常用例核对成功与失败合并通知的全文、角色、字段、转义和去重。含模型替身的 ReAct / DeepAgent 用例在内，Core 定向回归共 129 项通过、5 项跳过；跨仓运行 Swarm 后台通知测试 2 项通过。未用真实模型或浏览器验证文案对模型行为的影响。

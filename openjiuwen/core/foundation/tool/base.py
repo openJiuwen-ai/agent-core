@@ -81,6 +81,16 @@ def render_tool_output(output: ToolOutput) -> str:
     return f"{EMPTY_FAILURE_TEXT}\n{text}" if text.strip() else EMPTY_FAILURE_TEXT
 
 
+class ToolBackgroundConfig(BaseModel):
+    """Framework-only background execution policy declared by a tool."""
+
+    allow_background: bool = False
+    # Automatic handoff needs both switches; a missing or non-positive threshold disables it.
+    allow_auto_background: bool = False
+    auto_background_after_ms: int | None = 120_000
+    excerpt_max_chars: int = 4000
+
+
 class ToolCard(BaseCard):
     # Registration policy bookkeeping. These private attributes never enter
     # the model-facing ToolInfo/schema.
@@ -103,6 +113,10 @@ class ToolCard(BaseCard):
     )
     input_params: Dict[str, Any] | Type[BaseModel] = Field(default_factory=dict)
     properties: Dict[str, Any] = Field(default_factory=dict)
+    background: ToolBackgroundConfig = Field(
+        default_factory=ToolBackgroundConfig,
+        description="Background execution policy for this tool (not exposed to the model).",
+    )
     call_timeout: float | None = Field(
         default=DEFAULT_TOOL_CALL_TIMEOUT,
         gt=0,

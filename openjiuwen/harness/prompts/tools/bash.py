@@ -23,7 +23,8 @@ DESCRIPTION: Dict[str, str] = {
         "用 workdir 指定目录。彼此独立的工具调用在同一条消息中发出，依赖命令在同一次调用中用 && 串联。"
         "用 glob 查找文件，用 grep 定位文本，用 read_file 读取文件。新建文件用 write_file，局部修改用 edit_file。"
         "同一份日志或 CSV 的多项统计尽量用一个脚本完成，只返回关键结果。"
-        "后台任务用 run_in_background，命令末尾无需加 &，等待完成通知即可。超限输出可按返回路径读取。"
+        "用 run_in_background 请求后台执行，不要在命令末尾加 &。收到任务 ID 和待完成标记时才会有完成通知；"
+        "兼容回执若只返回 PID，不会通知。后台结果仅返回摘录；前台输出若附文件路径，可按路径读取。"
         "删除或移动前核对路径，按当前审批规则处理。"
         "Git 优先新提交和安全操作，未经明确授权不绕过 hooks 或签名。"
         "源码分析先克隆，worktree 建在项目的 .worktrees/<name>，默认基线为 HEAD。"
@@ -35,8 +36,10 @@ DESCRIPTION: Dict[str, str] = {
         "Use glob to find files, grep to locate text, and read_file to read files. "
         "Use write_file to create files and edit_file for targeted edits. "
         "Collect related statistics from the same log or CSV in one script and return only key results. "
-        "For background work use run_in_background without trailing & and await notification. "
-        "Read clipped output from the returned path. Check paths before moving/deleting and "
+        "Request background work with run_in_background, not a trailing &. Expect a notification only "
+        "when the receipt includes a pending task ID; a legacy PID alone does not promise one. "
+        "Background results include an excerpt only. Read foreground overflow if a file path is provided. "
+        "Check paths before moving/deleting and "
         "follow approval rules. Prefer new Git commits and safer operations; do not bypass hooks "
         "or signing without explicit authorization. Clone for source analysis. Use "
         "project/.worktrees/<name> with HEAD as the default base."
@@ -68,11 +71,12 @@ BASH_PARAMS: Dict[str, Dict[str, str]] = {
     },
     "run_in_background": {
         "cn": (
-            "仅在无需立即获取结果时设为 true。完成后通知。"
+            "无需立即获取结果时设为 true。若启用了自动转后台，false 或不传也不能禁用该阈值。"
+            "只有返回待完成的任务 ID 时才会发送完成通知。"
         ),
         "en": (
-            "Only when output is not needed immediately and later completion notification is "
-            "acceptable."
+            "Set true when output is not needed immediately. False or omission does not override "
+            "an enabled automatic background threshold. A pending task ID is required for notification."
         ),
     },
     "workdir": {
@@ -83,8 +87,9 @@ BASH_PARAMS: Dict[str, Dict[str, str]] = {
         ),
     },
     "max_output_chars": {
-        "cn": "输出字符上限，默认 20000。超限时返回完整输出文件的路径，0 表示不限。",
-        "en": "Output cap (default 20000); overflow path returned. 0=unlimited; use carefully.",
+        "cn": "前台输出字符上限，默认 20000。超限时返回输出文件路径，0 表示不限。受管后台任务只返回有界摘录。",
+        "en": "Foreground output cap (default 20000); overflow may include a path. 0=unlimited. "
+              "Managed background results include a bounded excerpt only.",
     },
     "shell_type": {
         "cn": (
