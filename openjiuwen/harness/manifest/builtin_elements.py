@@ -142,6 +142,10 @@ class SysOperationInput(ConstructionInput):
         default=False,
         description="Whether to expose only read/search/list tools.",
     )
+    allow_shell: bool = param_field(
+        default=True,
+        description="Whether to register shell tools (bash, and powershell on Windows).",
+    )
     enable_read_image_multimodal: bool | None = param_field(
         default=None,
         description="Override image multimodal reads for read_file.",
