@@ -10,7 +10,6 @@ from typing import Optional
 from omegaconf import OmegaConf
 from verl.single_controller.ray import RayWorkerGroup
 from verl.trainer.ppo.ray_trainer import ResourcePoolManager, Role
-from verl.trainer.ppo.reward import load_reward_manager
 from verl.utils import hf_processor, hf_tokenizer
 from verl.utils.fs import copy_to_local
 
@@ -42,14 +41,6 @@ _PPO_RAY_RUNTIME_ENV = {
         "VLLM_ASCEND_ENABLE_NZ": "0",
     },
 }
-
-
-def _load_actor_rollout_ref_worker():
-    try:
-        from verl.workers.engine_workers import ActorRolloutRefWorker
-    except ModuleNotFoundError:
-        from verl.workers.fsdp_workers import ActorRolloutRefWorker
-    return ActorRolloutRefWorker
 
 
 def _seed_online_rl_process() -> None:
@@ -158,20 +149,16 @@ class BaseTaskRunner:
 
     @classmethod
     def _init_reward_functions(cls, config, tokenizer):
-        import inspect
+        from openjiuwen.agent_evolving.agent_rl.verl_compat import (
+            get_load_reward_manager,
+            get_reward_model_config,
+        )
 
-        reward_kwargs = config.reward_model.get("reward_kwargs", {})
-        sig = inspect.signature(load_reward_manager)
-        if "num_examine" in sig.parameters:
-            reward_fn = load_reward_manager(
-                config, tokenizer, num_examine=0, **reward_kwargs
-            )
-            val_reward_fn = load_reward_manager(
-                config, tokenizer, num_examine=1, **reward_kwargs
-            )
-        else:
-            reward_fn = load_reward_manager(config, tokenizer, **reward_kwargs)
-            val_reward_fn = load_reward_manager(config, tokenizer, **reward_kwargs)
+        reward_cfg = get_reward_model_config(config)
+        reward_kwargs = reward_cfg.get("reward_kwargs", {})
+        load = get_load_reward_manager()
+        reward_fn = load(config, tokenizer, num_examine=0, **reward_kwargs)
+        val_reward_fn = load(config, tokenizer, num_examine=1, **reward_kwargs)
         return reward_fn, val_reward_fn
 
     @classmethod
@@ -196,11 +183,25 @@ class OfflineTaskRunner(BaseTaskRunner):
 
     @classmethod
     def _init_worker_mapping(cls, config):
-        from verl.workers.fsdp_workers import (
-            ActorRolloutRefWorker,
-            AsyncActorRolloutRefWorker,
-            CriticWorker,
+        from openjiuwen.agent_evolving.agent_rl.verl_compat import (
+            get_worker_classes,
+            has_dedicated_critic,
         )
+
+        (
+            actor_rollout_ref_worker,
+            async_actor_rollout_ref_worker,
+            critic_worker,
+        ) = get_worker_classes()
+
+        if config.algorithm.adv_estimator == "gae" and not has_dedicated_critic():
+            raise build_error(
+                StatusCode.AGENT_RL_DEPENDENCY_INIT_FAILED,
+                error_msg=(
+                    "adv_estimator=gae needs a critic worker, which this verl "
+                    "does not ship (verl >= 0.9); use grpo"
+                ),
+            )
 
         strategy = config.actor_rollout_ref.actor.strategy
         if strategy not in {"fsdp", "fsdp2"}:
@@ -210,11 +211,11 @@ class OfflineTaskRunner(BaseTaskRunner):
             )
         is_async = config.actor_rollout_ref.rollout.mode == "async"
         actor_rollout_cls = (
-            AsyncActorRolloutRefWorker if is_async else ActorRolloutRefWorker
+            async_actor_rollout_ref_worker if is_async else actor_rollout_ref_worker
         )
         worker_pairs = [
             (Role.ActorRollout, ray.remote(actor_rollout_cls)),
-            (Role.Critic, ray.remote(CriticWorker)),
+            (Role.Critic, ray.remote(critic_worker)),
             (Role.RefPolicy, ray.remote(actor_rollout_cls)),
         ]
         return dict(worker_pairs), RayWorkerGroup
@@ -300,7 +301,9 @@ class OfflineTaskRunner(BaseTaskRunner):
 class OnlineTaskRunner(BaseTaskRunner):
     @classmethod
     def _init_worker_mapping(cls, config):
-        actor_rollout_ref_worker_cls = _load_actor_rollout_ref_worker()
+        from openjiuwen.agent_evolving.agent_rl.verl_compat import get_worker_classes
+
+        actor_rollout_ref_worker_cls = get_worker_classes()[0]
         actor_remote = ray.remote(actor_rollout_ref_worker_cls)
         worker_pairs = [
             (Role.ActorRollout, actor_remote),
@@ -456,19 +459,49 @@ class OnlineTaskRunner(BaseTaskRunner):
 
         step_dir = self._find_latest_checkpoint(str(ckpt_dir))
 
+        # verl 0.7 writes ``actor/lora_adapter`` itself, but only for submodules
+        # it wrapped individually. With LoRA it wraps the leaf projections, not
+        # the layers its own collector looks for, so the file can be written
+        # empty. Treat an empty adapter as absent and fall back to converting
+        # the FSDP shards; otherwise training "succeeds" and publishes an
+        # adapter that is a no-op at inference time.
         verl_lora_dir = step_dir / "actor" / "lora_adapter"
-        if verl_lora_dir.exists() and (verl_lora_dir / "adapter_model.safetensors").exists():
-            peft_dir = str(Path(output_dir) / "peft_adapter")
+        verl_lora_file = verl_lora_dir / "adapter_model.safetensors"
+        peft_dir = str(Path(output_dir) / "peft_adapter")
+        if verl_lora_file.is_file() and self._safetensors_has_tensors(verl_lora_file):
             shutil.copytree(str(verl_lora_dir), peft_dir, dirs_exist_ok=True)
         else:
-            actor_ckpt = step_dir / "actor"
-            peft_dir = str(Path(output_dir) / "peft_adapter")
-            self._convert_fsdp_to_peft(actor_ckpt, base_model_path, peft_dir)
+            if verl_lora_file.is_file():
+                logger.warning(
+                    "verl wrote an empty LoRA adapter at %s; converting the FSDP shards instead",
+                    verl_lora_file,
+                )
+            self._convert_fsdp_to_peft(step_dir / "actor", base_model_path, peft_dir)
 
         shutil.rmtree(str(ckpt_dir), ignore_errors=True)
 
         logger.info("Exported LoRA adapter to %s", peft_dir)
         return peft_dir
+
+    @staticmethod
+    def _safetensors_has_tensors(path) -> bool:
+        """Return whether a safetensors file actually holds tensors.
+
+        An adapter saved with an empty parameter dict is still a valid
+        safetensors file, just with no keys. Loading it silently yields a
+        no-op adapter, so callers need to tell the two apart.
+        """
+
+        try:
+            from safetensors import safe_open
+        except ImportError:  # pragma: no cover - safetensors ships with verl
+            return True
+        try:
+            with safe_open(str(path), framework="pt") as handle:
+                return bool(list(handle.keys()))
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not read %s as safetensors: %s", path, exc)
+            return False
 
     @staticmethod
     def _find_latest_checkpoint(output_dir: str):

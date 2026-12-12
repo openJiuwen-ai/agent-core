@@ -12,6 +12,7 @@ import types
 import pytest
 
 from openjiuwen.agent_evolving.agent_rl.config.offline_config import (
+    VerlRolloutHydraOverlay,
     _detect_accelerator,
     detect_trainer_device,
 )
@@ -61,9 +62,7 @@ def test_trainer_device_falls_back_to_cuda_without_torch_npu(monkeypatch, fake_t
     assert detect_trainer_device() == "cuda"
 
 
-def test_trainer_device_imports_torch_npu_before_probing(
-    monkeypatch, tmp_path, fake_torch
-) -> None:
+def test_trainer_device_imports_torch_npu_before_probing(monkeypatch, tmp_path, fake_torch) -> None:
     """Importing ``torch_npu`` is what installs ``torch.npu`` on Ascend."""
     monkeypatch.delenv("VERL_DEVICE", raising=False)
     fake_torch(npu_available=None)
@@ -82,3 +81,46 @@ def test_trainer_device_imports_torch_npu_before_probing(
         assert detect_trainer_device() == "npu"
     finally:
         sys.modules.pop("torch_npu", None)
+
+
+def test_overlay_enables_chunked_prefill_on_cuda(monkeypatch, fake_torch) -> None:
+    """verl 0.9 would otherwise try to mutate a frozen rollout field."""
+    monkeypatch.delenv("VERL_DEVICE", raising=False)
+    monkeypatch.delenv("VERL_ENABLE_CHUNKED_PREFILL", raising=False)
+    fake_torch(npu_available=False)
+
+    assert VerlRolloutHydraOverlay().enable_chunked_prefill is True
+
+
+def test_overlay_enables_chunked_prefill_on_cuda_and_keeps_ascend_as_is(monkeypatch, fake_torch) -> None:
+    """CUDA turns chunked prefill on; Ascend keeps its previous default.
+
+    On CUDA the flag avoids a verl failure where turning prefill off while the
+    batched-token budget is below ``max_model_len`` makes the rollout server
+    assign an immutable field. Ascend was not exercised in this change, so it
+    keeps the value it had rather than switching an untested path.
+    ``VERL_ENABLE_CHUNKED_PREFILL`` overrides both.
+    """
+    monkeypatch.delenv("VERL_DEVICE", raising=False)
+    monkeypatch.delenv("VERL_ENABLE_CHUNKED_PREFILL", raising=False)
+
+    fake_torch(npu_available=True)
+    _detect_accelerator.cache_clear()
+    assert VerlRolloutHydraOverlay().enable_chunked_prefill is False
+
+    fake_torch(npu_available=False)
+    _detect_accelerator.cache_clear()
+    assert VerlRolloutHydraOverlay().enable_chunked_prefill is True
+
+
+def test_overlay_chunked_prefill_env_override_wins(monkeypatch, fake_torch) -> None:
+    monkeypatch.delenv("VERL_DEVICE", raising=False)
+    fake_torch(npu_available=True)
+    monkeypatch.setenv("VERL_ENABLE_CHUNKED_PREFILL", "1")
+
+    assert VerlRolloutHydraOverlay().enable_chunked_prefill is True
+
+    fake_torch(npu_available=False)
+    monkeypatch.setenv("VERL_ENABLE_CHUNKED_PREFILL", "0")
+
+    assert VerlRolloutHydraOverlay().enable_chunked_prefill is False

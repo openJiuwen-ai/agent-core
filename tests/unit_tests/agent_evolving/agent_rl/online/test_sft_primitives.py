@@ -804,8 +804,9 @@ def test_docker_rollouter_uses_cpu_only_container(monkeypatch, tmp_path):
     )
     from openjiuwen.agent_evolving.agent_rl.online.backends.sft import rollouter as rollouter_module
 
-    agent_core_root = "/data1/lll/workspace/openjiuwen/code-opt/agent-core"
-    jiuwenclaw_root = "/data1/lll/workspace/openjiuwen/jiuwenclaw"
+    # Host paths only need to look like mount sources; they never exist here.
+    agent_core_root = str(tmp_path / "host" / "agent-core")
+    jiuwenclaw_root = str(tmp_path / "host" / "jiuwenclaw")
     conda_root = str(tmp_path / "missing-conda-root")
 
     monkeypatch.setenv("SFT_DOCKER_ROLLOUT_COMMAND", "python -m jiuwenswarm.app")
@@ -1268,6 +1269,162 @@ def test_sft_executor_enables_rebased_left_truncation_position_ids(tmp_path, mon
     assert payload["data"]["rebase_left_truncated_position_ids"] is True
 
 
+def test_sft_executor_checkpoint_config_uses_fsdp_fields_only(tmp_path):
+    """FSDP uses verl's base CheckpointConfig; ``mbridge_config`` is Megatron-only."""
+
+    from openjiuwen.agent_evolving.agent_rl.online.backends.sft.trainer import SFTTrainingExecutor
+
+    executor = SFTTrainingExecutor(
+        base_model_path="/models/Qwen3-4B-Instruct-2507",
+        lora_repo=None,
+        notifier=None,
+        training_gpu_ids="4,5",
+        target_model_id="teacher",
+        dry_run=True,
+    )
+
+    payload = executor._build_sft_config(
+        user_id="u1",
+        dataset_path=tmp_path / "train.parquet",
+        output_dir=tmp_path / "output",
+        custom_cls_path=tmp_path / "sft_verl_dataset.py",
+        training_count=1,
+    )
+
+    checkpoint = payload["checkpoint"]
+    assert checkpoint["_target_"] == "verl.trainer.config.CheckpointConfig"
+    assert "mbridge_config" not in checkpoint
+
+
+def test_sft_executor_only_enables_liger_when_the_package_is_importable(tmp_path, monkeypatch):
+    # The rest of this file runs without verl; only this case imports it.
+    pytest.importorskip("verl")
+    from openjiuwen.agent_evolving.agent_rl.online.backends.sft.trainer import SFTTrainingExecutor
+
+    def _payload() -> dict:
+        executor = SFTTrainingExecutor(
+            base_model_path="/models/Qwen3-4B-Instruct-2507",
+            lora_repo=None,
+            notifier=None,
+            training_gpu_ids="4,5",
+            target_model_id="teacher",
+            dry_run=True,
+        )
+        return executor._build_sft_config(
+            user_id="u1",
+            dataset_path=tmp_path / "train.parquet",
+            output_dir=tmp_path / "output",
+            custom_cls_path=tmp_path / "sft_verl_dataset.py",
+            training_count=1,
+        )
+
+    monkeypatch.delenv("SFT_VERL_USE_LIGER", raising=False)
+    monkeypatch.setattr(SFTTrainingExecutor, "_liger_available", staticmethod(lambda: False))
+    assert _payload()["model"]["use_liger"] is False
+
+    monkeypatch.setattr(SFTTrainingExecutor, "_liger_available", staticmethod(lambda: True))
+    assert _payload()["model"]["use_liger"] is True
+
+    monkeypatch.setenv("SFT_VERL_USE_LIGER", "0")
+    assert _payload()["model"]["use_liger"] is False
+
+
+def test_verl_sft_dataset_imports_without_the_0_9_tokenizer_helper():
+    """The dataset file is copied standalone into the run dir, so it must not
+    depend on ``verl.utils.tokenizer.normalize_token_ids`` (0.9+ only)."""
+
+    import importlib.util
+    import sys
+
+    # Only this case needs verl, like the liger case above.
+    pytest.importorskip("verl")
+
+    source = (
+        Path(__file__).resolve().parents[5]
+        / "openjiuwen/agent_evolving/agent_rl/online/backends/sft/sft_verl_dataset.py"
+    )
+    assert source.is_file()
+
+    # Import the verl modules the dataset needs first, so removing the helper
+    # below only affects this file's own import statement.
+    import verl.utils.dataset.dataset_utils  # noqa: F401
+    import verl.utils.fs  # noqa: F401
+    import verl.utils.py_functional  # noqa: F401
+    import verl.utils.tokenizer as verl_tokenizer
+
+    had_helper = hasattr(verl_tokenizer, "normalize_token_ids")
+    original = getattr(verl_tokenizer, "normalize_token_ids", None)
+    if had_helper:
+        delattr(verl_tokenizer, "normalize_token_ids")
+    try:
+        assert not hasattr(verl_tokenizer, "normalize_token_ids")
+        spec = importlib.util.spec_from_file_location("_sft_verl_dataset_probe", source)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        assert module.normalize_token_ids({"input_ids": [[1, 2, 3]]}) == [1, 2, 3]
+        assert module.normalize_token_ids({"input_ids": [4, 5]}) == [4, 5]
+    finally:
+        if had_helper:
+            setattr(verl_tokenizer, "normalize_token_ids", original)
+        sys.modules.pop("_sft_verl_dataset_probe", None)
+
+
+def test_verl_sft_dataset_fallback_matches_verl_0_9_tokenizer_helper():
+    """The inlined fallback must behave like verl 0.9's own helper.
+
+    The dataset module is copied standalone, so it carries its own copy of
+    ``normalize_token_ids``. Keep the two in step: the same inputs must yield
+    the same output on both paths.
+    """
+
+    import ast
+
+    # verl 0.7 ships the package but not this helper; skip rather than fail.
+    verl_tokenizer = pytest.importorskip("verl.utils.tokenizer")
+    native = getattr(verl_tokenizer, "normalize_token_ids", None)
+    if native is None:
+        pytest.skip("verl.utils.tokenizer.normalize_token_ids is 0.9+ only")
+
+    source = (
+        Path(__file__).resolve().parents[5]
+        / "openjiuwen/agent_evolving/agent_rl/online/backends/sft/sft_verl_dataset.py"
+    )
+    # Execute the inlined function on its own. Importing the module would bind
+    # verl's helper on 0.9, so the comparison would be native against itself
+    # and would never run the code this test exists to protect.
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    fallback_node = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "normalize_token_ids"
+    )
+    namespace: dict = {}
+    module = ast.Module(body=[fallback_node], type_ignores=[])
+    exec(compile(module, str(source), "exec"), namespace)
+    fallback = namespace["normalize_token_ids"]
+    assert fallback is not native
+
+    cases = [
+        [1, 2, 3],
+        [[1, 2, 3]],
+        {"input_ids": [4, 5]},
+        {"input_ids": [[6, 7]]},
+        (8, 9),
+        [[10]],
+        [1.7, 2.2],
+        [True, False],
+        ["1", "2"],
+        [],
+    ]
+    for case in cases:
+        assert fallback(case) == native(case), case
+    for bad in ("abc", 42, None, {1, 2}, [[[1]]]):
+        with pytest.raises(TypeError):
+            fallback(bad)
+        with pytest.raises(TypeError):
+            native(bad)
+
+
 def test_sft_executor_parses_numeric_save_freq(tmp_path, monkeypatch):
     from openjiuwen.agent_evolving.agent_rl.online.backends.sft.trainer import SFTTrainingExecutor
 
@@ -1532,3 +1689,41 @@ def test_managed_training_process_force_kill_uses_sigterm_when_sigkill_missing(m
     runner.force_kill()
 
     assert proc.sent == [signal.SIGTERM]
+
+
+def test_sft_executor_restores_zero_lora_alpha_from_lora_env(tmp_path, monkeypatch):
+    """verl 0.7's merger hard-codes lora_alpha=0, which makes the adapter a no-op."""
+
+    import json
+
+    from openjiuwen.agent_evolving.agent_rl.online.backends.sft.trainer import SFTTrainingExecutor
+
+    adapter = tmp_path / "lora_adapter"
+    adapter.mkdir()
+    config_path = adapter / "adapter_config.json"
+    config_path.write_text(json.dumps({"r": 64, "lora_alpha": 0, "target_modules": ["q_proj"]}))
+
+    monkeypatch.delenv("SFT_VERL_LORA_ALPHA", raising=False)
+    SFTTrainingExecutor._restore_lora_scaling(adapter)
+    assert json.loads(config_path.read_text())["lora_alpha"] == 64
+
+    config_path.write_text(json.dumps({"r": 32, "lora_alpha": 0}))
+    monkeypatch.setenv("SFT_VERL_LORA_ALPHA", "128")
+    SFTTrainingExecutor._restore_lora_scaling(adapter)
+    assert json.loads(config_path.read_text())["lora_alpha"] == 128
+
+
+def test_sft_executor_keeps_lora_alpha_already_written_by_the_merger(tmp_path):
+    """verl 0.9 reads lora_train_meta.json; that value must not be overwritten."""
+
+    import json
+
+    from openjiuwen.agent_evolving.agent_rl.online.backends.sft.trainer import SFTTrainingExecutor
+
+    adapter = tmp_path / "lora_adapter"
+    adapter.mkdir()
+    config_path = adapter / "adapter_config.json"
+    config_path.write_text(json.dumps({"r": 64, "lora_alpha": 64}))
+
+    SFTTrainingExecutor._restore_lora_scaling(adapter)
+    assert json.loads(config_path.read_text())["lora_alpha"] == 64
