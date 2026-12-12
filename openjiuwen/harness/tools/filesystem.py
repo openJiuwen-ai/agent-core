@@ -8,6 +8,7 @@ import io
 import json
 import os
 import pathlib
+import posixpath
 import re
 import shlex
 import sys
@@ -2544,10 +2545,9 @@ class GrepTool(Tool):
         )
         self.operation = operation
 
-    @staticmethod
-    def _shell_quote(value: Any) -> str:
+    def _shell_quote(self, value: Any) -> str:
         text = str(value)
-        if os.name == "nt":
+        if os.name == "nt" and self.operation.mode != OperationMode.SANDBOX:
             return "'" + text.replace("'", "''") + "'"
         return shlex.quote(text)
 
@@ -2695,6 +2695,8 @@ class GrepTool(Tool):
             "--max-columns",
             str(self.MAX_COLUMNS),
         ]
+        if self.operation.mode == OperationMode.SANDBOX:
+            parts.append("--with-filename")
 
         if multiline:
             parts.extend(["-U", "--multiline-dotall"])
@@ -2835,7 +2837,8 @@ class GrepTool(Tool):
         # Use POSIX ERE (-E) so patterns with (, |, etc. match rg semantics
         # better than basic regex. Always pass the pattern via -e and end
         # options with -- so values like "--config" are never treated as flags.
-        parts: List[str] = ["grep", "-R", "-E", "--binary-files=without-match"]
+        traversal = ["-r", "-H"] if self.operation.mode == OperationMode.SANDBOX else ["-R"]
+        parts: List[str] = ["grep", *traversal, "-E", "--binary-files=without-match"]
 
         for directory in self.VCS_DIRECTORIES_TO_EXCLUDE:
             parts.append(f"--exclude-dir={self._shell_quote(directory)}")
@@ -2907,6 +2910,17 @@ class GrepTool(Tool):
             return relative_path + ":" + line[len(prefix):]
         return line
 
+    @staticmethod
+    def _relativize_sandbox_line(line: str, search_path: str) -> str:
+        """Use the filename prefix produced by the POSIX sandbox search."""
+        path = search_path.rstrip("/")
+        directory_prefix = path + "/"
+        if line.startswith(directory_prefix):
+            return line[len(directory_prefix):]
+        if path and (line == path or line.startswith((path + ":", path + "-"))):
+            return posixpath.basename(path) + line[len(path):]
+        return line
+
     def _build_structured_output(
             self,
             *,
@@ -2920,7 +2934,10 @@ class GrepTool(Tool):
     ) -> Dict[str, Any]:
         raw_lines = [line for line in stdout.splitlines() if line.strip()]
         limited_lines, applied_limit = self._apply_head_limit(raw_lines, head_limit, offset)
-        final_lines = [self._relativize_line(line, base_path, output_mode) for line in limited_lines]
+        if self.operation.mode == OperationMode.SANDBOX:
+            final_lines = [self._relativize_sandbox_line(line, base_path) for line in limited_lines]
+        else:
+            final_lines = [self._relativize_line(line, base_path, output_mode) for line in limited_lines]
         content = "\n".join(final_lines)
 
         data: Dict[str, Any] = {
@@ -3005,23 +3022,23 @@ class GrepTool(Tool):
             context_c = None
             context = None
 
-        rg_bin = resolve_rg_binary()
+        sandbox = self.operation.mode == OperationMode.SANDBOX
+        rg_bin = "rg" if sandbox else resolve_rg_binary()
+        search_options = {
+            "pattern": str(pattern),
+            "path": path,
+            "glob": glob,
+            "output_mode": output_mode,
+            "context_before": context_before,
+            "context_after": context_after,
+            "context_c": context_c,
+            "context": context,
+            "show_line_numbers": show_line_numbers,
+            "case_insensitive": ignore_case,
+            "multiline": multiline,
+        }
         if rg_bin:
-            cmd = self._build_rg_command(
-                pattern=str(pattern),
-                path=path,
-                glob=glob,
-                output_mode=output_mode,
-                context_before=context_before,
-                context_after=context_after,
-                context_c=context_c,
-                context=context,
-                show_line_numbers=show_line_numbers,
-                case_insensitive=ignore_case,
-                file_type=file_type,
-                multiline=multiline,
-                rg_path=rg_bin,
-            )
+            cmd = self._build_rg_command(**search_options, file_type=file_type, rg_path=rg_bin)
         elif os.name == "nt":
             if file_type:
                 return ToolOutput(success=False, error="type filter requires ripgrep (rg) to be installed")
@@ -3041,24 +3058,20 @@ class GrepTool(Tool):
         else:
             if file_type:
                 return ToolOutput(success=False, error="type filter requires ripgrep (rg) to be installed")
-            cmd = self._build_grep_command(
-                pattern=str(pattern),
-                path=path,
-                glob=glob,
-                output_mode=output_mode,
-                context_before=context_before,
-                context_after=context_after,
-                context_c=context_c,
-                context=context,
-                show_line_numbers=show_line_numbers,
-                case_insensitive=ignore_case,
-                multiline=multiline,
-            )
+            cmd = self._build_grep_command(**search_options)
             if cmd is None:
                 return ToolOutput(success=False, error="multiline search requires ripgrep (rg) to be installed")
 
-        shell_type = "powershell" if os.name == "nt" else "auto"
-        res = await self.operation.shell().execute_cmd(cmd, timeout=30, shell_type=shell_type)
+        shell_type = "powershell" if os.name == "nt" and not sandbox else "auto"
+        shell = self.operation.shell()
+        res = await shell.execute_cmd(cmd, timeout=30, shell_type=shell_type)
+
+        if sandbox and res.code == StatusCode.SUCCESS.code and res.data and res.data.exit_code == 127:
+            # The sandbox shell could not find rg on its own PATH.
+            if file_type or multiline:
+                return ToolOutput(success=False, error="type filters and multiline search require ripgrep in the sandbox")
+            fallback = self._build_grep_command(**search_options)
+            res = await shell.execute_cmd(fallback, timeout=30, shell_type=shell_type)
 
         if res.code != StatusCode.SUCCESS.code:
             return ToolOutput(success=False, error=res.message)
@@ -3068,6 +3081,7 @@ class GrepTool(Tool):
         exit_code = res.data.exit_code if res.data else -1
         success = (exit_code in [0, 1])
 
+        base_path = path if sandbox or os.path.isdir(path) else os.path.dirname(path) or "."
         return ToolOutput(
             success=success,
             data=self._build_structured_output(
@@ -3077,7 +3091,7 @@ class GrepTool(Tool):
                 output_mode=output_mode,
                 head_limit=head_limit,
                 offset=offset,
-                base_path=path if os.path.isdir(path) else os.path.dirname(path) or ".",
+                base_path=base_path,
             ),
             error=stderr if not success else None
         )
