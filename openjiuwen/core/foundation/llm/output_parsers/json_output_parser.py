@@ -89,6 +89,55 @@ class JsonOutputParser(BaseOutputParser):
                 )
             return None
 
+    def _drain_json_fences(self, buffer: str, model_name: Optional[str]) -> tuple[list, str]:
+        """取出缓冲区里每一个已经闭合的 ```json 围栏。
+
+        单个 chunk 里可以有多个完整围栏，必须全部产出，不能只取第一个。
+        JSON 不合法时停在该围栏，留给后续 chunk 或收尾逻辑处理。
+        """
+        parsed: list = []
+        while True:
+            match = re.search(r"```json\n(.*?)```", buffer, re.DOTALL)
+            if not match:
+                break
+            json_str = match.group(1).strip()
+            try:
+                parsed.append(json.loads(json_str))
+            except json.JSONDecodeError as e:
+                if UserConfig.is_sensitive():
+                    llm_logger.error(
+                        "An unexpected error occurred during streaming JSON parsing",
+                        event_type=LogEventType.LLM_CALL_ERROR,
+                        model_name=model_name
+                    )
+                else:
+                    llm_logger.error(
+                        "An unexpected error occurred during streaming JSON parsing",
+                        event_type=LogEventType.LLM_CALL_ERROR,
+                        model_name=model_name,
+                        exception=str(e),
+                        metadata={"content": buffer}
+                    )
+                break
+            except Exception as e:
+                if UserConfig.is_sensitive():
+                    llm_logger.error(
+                        "An unexpected error occurred during streaming JSON parsing",
+                        event_type=LogEventType.LLM_CALL_ERROR,
+                        model_name=model_name
+                    )
+                else:
+                    llm_logger.error(
+                        "An unexpected error occurred during streaming JSON parsing",
+                        event_type=LogEventType.LLM_CALL_ERROR,
+                        model_name=model_name,
+                        exception=str(e),
+                        metadata={"content": buffer}
+                    )
+                return parsed, ""
+            buffer = buffer[match.end():].strip()
+        return parsed, buffer
+
     async def stream_parse(self, streaming_inputs: AsyncIterator[Union[str, AssistantMessageChunk]]) -> AsyncIterator[
         Optional[Dict[str, Any]]]:
         """
@@ -120,45 +169,10 @@ class JsonOutputParser(BaseOutputParser):
                     )
                 continue
 
-            match = re.search(r"```json\n(.*?)```", buffer, re.DOTALL)
-            if match:
-                json_str = match.group(1).strip()
-                try:
-                    parsed_data = json.loads(json_str)
+            found, buffer = self._drain_json_fences(buffer, model_name)
+            if found:
+                for parsed_data in found:
                     yield parsed_data
-                    buffer = buffer[match.end():].strip()
-                except json.JSONDecodeError as e:
-                    if UserConfig.is_sensitive():
-                        llm_logger.error(
-                            "An unexpected error occurred during streaming JSON parsing",
-                            event_type=LogEventType.LLM_CALL_ERROR,
-                            model_name=model_name
-                        )
-                    else:
-                        llm_logger.error(
-                            "An unexpected error occurred during streaming JSON parsing",
-                            event_type=LogEventType.LLM_CALL_ERROR,
-                            model_name=model_name,
-                            exception=str(e),
-                            metadata={"content": buffer}
-                        )
-
-                except Exception as e:
-                    if UserConfig.is_sensitive():
-                        llm_logger.error(
-                            "An unexpected error occurred during streaming JSON parsing",
-                            event_type=LogEventType.LLM_CALL_ERROR,
-                            model_name=model_name
-                        )
-                    else:
-                        llm_logger.error(
-                            "An unexpected error occurred during streaming JSON parsing",
-                            event_type=LogEventType.LLM_CALL_ERROR,
-                            model_name=model_name,
-                            exception=str(e),
-                            metadata={"content": buffer}
-                        )
-                    buffer = ""
             elif buffer.strip().startswith("{") and buffer.strip().endswith("}"):
                 try:
                     parsed_data = json.loads(buffer.strip())
@@ -198,11 +212,20 @@ class JsonOutputParser(BaseOutputParser):
                     buffer = ""
 
         if buffer.strip():
-            match = re.search(r"```json\n(.*?)```", buffer, re.DOTALL)
+            found, buffer = self._drain_json_fences(buffer, model_name)
+            for parsed_data in found:
+                yield parsed_data
+            rest = buffer.strip()
+            if not rest:
+                return
+            match = re.search(r"```json\n(.*?)```", rest, re.DOTALL)
             if match:
                 json_str = match.group(1).strip()
+            elif rest[:1] in '{["-0123456789tfn':
+                # 裸 JSON：对象/数组，以及 null、true/false、数字、字符串标量。
+                json_str = rest
             else:
-                json_str = buffer.strip()
+                return
 
             try:
                 parsed_data = json.loads(json_str)
