@@ -75,17 +75,19 @@ class VectorRetriever(Retriever):
                 error_msg="embed_model is required for vector search",
             )
 
+        filters = kwargs.get("filters")
         query_vector = await self.embed_model.embed_query(query)
         search_results = await self.vector_store.search(
             query_vector=query_vector,
             top_k=top_k,
+            filters=filters,
         )
         # If vector retrieval returns no results, fallback to BM25
         if not search_results:
             search_results = await self.vector_store.sparse_search(
                 query_text=query,
                 top_k=top_k,
-                filters=None,
+                filters=filters,
             )
 
         # Convert to RetrievalResult
@@ -145,17 +147,19 @@ class VectorRetriever(Retriever):
                 error_msg="embed_model is required for vector search",
             )
 
+        filters = kwargs.get("filters")
         query_vector = await self.embed_model.embed_query(query)
         search_results = await self.vector_store.search(
             query_vector=query_vector,
             top_k=top_k,
+            filters=filters,
         )
         # If vector retrieval returns no results, fallback to BM25
         if not search_results:
             search_results = await self.vector_store.sparse_search(
                 query_text=query,
                 top_k=top_k,
-                filters=None,
+                filters=filters,
             )
 
         return search_results

@@ -54,3 +54,33 @@ class TestSparseRetriever:
         assert len(results_list) == 2
         assert len(results_list[0]) == 2
         assert len(results_list[1]) == 2
+
+
+class TestSparseRetrieverFilters:
+    """Regression: filters kwarg must reach the store."""
+
+    @pytest.mark.asyncio
+    async def test_retrieve_forwards_filters_to_store(self):
+        from unittest.mock import AsyncMock
+
+        from openjiuwen.core.retrieval import SparseRetriever
+
+        store = AsyncMock()
+        store.sparse_search = AsyncMock(return_value=[])
+        retriever = SparseRetriever(vector_store=store)
+
+        await retriever.retrieve("test query", top_k=5, filters={"doc_id": "mine"})
+        assert store.sparse_search.call_args.kwargs["filters"] == {"doc_id": "mine"}
+
+    @pytest.mark.asyncio
+    async def test_retrieve_search_results_forwards_filters_to_store(self):
+        from unittest.mock import AsyncMock
+
+        from openjiuwen.core.retrieval import SparseRetriever
+
+        store = AsyncMock()
+        store.sparse_search = AsyncMock(return_value=[])
+        retriever = SparseRetriever(vector_store=store)
+
+        await retriever.retrieve_search_results("test query", top_k=5, filters={"doc_id": "mine"})
+        assert store.sparse_search.call_args.kwargs["filters"] == {"doc_id": "mine"}
