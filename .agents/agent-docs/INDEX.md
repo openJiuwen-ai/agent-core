@@ -33,6 +33,7 @@ legacy_module_anchors:
 | [core.extension](#module-core-extension) |
 | [core.runner.resources_manager](#module-core-runner-resources_manager) |
 | [core.session.tracer](#module-core-session-tracer) |
+| [core/common](#module-core-common) |
 | [core/common/security](#module-core-common-security) |
 | [core/context_engine](#module-core-context_engine) |
 | [core/controller](#module-core-controller) |
@@ -466,6 +467,14 @@ legacy_module_anchors:
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261105_1405_otel-decorator-llm-telemetry](features/F_20261105_1405_otel-decorator-llm-telemetry.md) | F | 装饰器 llm span 遥测纯新增（弃外保内） | yidaaichixia | 无独立 D：方案在遥测重构评审讨论与 GitCode PR 线程（!3570/!3571 撤回后重做为纯新增线）中确认，无独立 D 文档。 |
+
+<a id="module-core-common"></a>
+
+## core/common
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261202_1028_tool-parameter-enum](bugfix/core_runtime/B_20261202_1028_tool-parameter-enum.md) | B | 工具参数在类型转换后仍须满足已声明的枚举 | wangjianyu | 无独立 D：修复字典型工具参数已声明的枚举校验契约。 |
 
 <a id="module-core-common-security"></a>
 
