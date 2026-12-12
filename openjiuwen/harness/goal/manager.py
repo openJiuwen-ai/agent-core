@@ -299,6 +299,7 @@ class GoalManager:
             record.token_usage.accumulate(input_tokens, output_tokens, cached_input_tokens)
             record.touch()
             self._store.save(record)
+            await self._commit_store_locked()
 
     async def apply_assessment(
         self,
