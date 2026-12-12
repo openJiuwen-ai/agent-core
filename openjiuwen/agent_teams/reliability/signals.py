@@ -46,6 +46,8 @@ class Signal:
         error: Error message (TOOL_EXCEPTION / MODEL_EXCEPTION).
         text_len: Response text length in characters (AFTER_MODEL_CALL).
         thinking_len: Reasoning/thinking length in characters (AFTER_MODEL_CALL).
+        success: Whether the lifecycle point succeeded (AFTER_MODEL_CALL);
+            ``None`` when the producer does not report it.
         message_count: Context message count (BEFORE_MODEL_CALL); compaction hint.
         peer_member: The conversation peer (MESSAGE), for pingpong tracking.
         tool_result: Tool execution result (AFTER_TOOL_CALL); fed to
@@ -62,6 +64,7 @@ class Signal:
     error: str | None = None
     text_len: int | None = None
     thinking_len: int | None = None
+    success: bool | None = None
     message_count: int | None = None
     peer_member: str | None = None
     tool_result: Any | None = None
