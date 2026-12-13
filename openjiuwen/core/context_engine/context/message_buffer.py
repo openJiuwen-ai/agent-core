@@ -27,17 +27,17 @@ class ContextMessageBuffer:
         self._if_need_resize()
 
     def get_back(self, size: Optional[int] = None, with_history: bool = True) -> List[BaseMessage]:
-        context_messages = (
-            self._context_messages[:]
+        window_start = (
+            0
             if self._max_buffer_size is None
-            else self._context_messages[max(0, len(self._context_messages) - self._max_buffer_size):]
+            else max(0, len(self._context_messages) - self._max_buffer_size)
         )
+        context_messages = self._context_messages[window_start:]
+        visible_history_size = max(0, self._history_messages_size - window_start)
         if size is None:
-            return context_messages \
-                if with_history \
-                else context_messages[self._history_messages_size:]
+            return context_messages if with_history else context_messages[visible_history_size:]
         total_size = len(context_messages)
-        context_size = total_size - self._history_messages_size
+        context_size = total_size - visible_history_size
         size = min(size, context_size) if not with_history else min(size, total_size)
         return context_messages[total_size - size:]
 
