@@ -59,6 +59,7 @@ from openjiuwen.core.session.checkpointer.jsonl.engine import (
     SnapshotRequiredError,
 )
 from openjiuwen.core.session.checkpointer.jsonl.lock import SessionFileLock, SessionLockConflictError
+from openjiuwen.core.session.checkpointer.jsonl.migration_markers import record_deletion, tracks_legacy_deletions
 from openjiuwen.core.session.checkpointer.jsonl.path_security import (
     SessionFilePaths,
     resolve_session_files,
@@ -273,27 +274,57 @@ def _replay(records: list[JsonlEnvelope]) -> dict[tuple[str, str], _Entity]:
     """Rebuild the entity table by applying ``records`` in file order."""
     entities: dict[tuple[str, str], _Entity] = {}
     for record in records:
-        key = (record.ns, record.entity_id)
-        if record.op == OP_SNAPSHOT:
-            entities = _entities_from_snapshot(record.payload)
-        elif record.op == OP_UPSERT:
-            entity = entities.get(key) or _Entity()
-            snapshot = record.payload.get("snapshot")
-            if record.ns == SESSION_NAMESPACE_AGENT:
-                entity.snapshot = from_json_safe(snapshot)
-                _set_track(entity, None, entity.last_iteration, entity.last_query)
-            else:
-                entity.snapshot = snapshot
-            entities[key] = entity
-        elif record.op in _STEP_OPS and record.ns == SESSION_NAMESPACE_AGENT:
-            _apply_step(entities, record)
-        elif record.op == OP_CLEAR:
-            entities.pop(key, None)
-        else:
-            session_logger.warning(
-                "[jsonl-checkpointer] skipping unknown frame: seq=%s ns=%s op=%s", record.seq, record.ns, record.op
-            )
+        entities = _replay_record(entities, record)
     return entities
+
+
+def _replay_record(entities: dict[tuple[str, str], _Entity], record: JsonlEnvelope) -> dict[tuple[str, str], _Entity]:
+    key = (record.ns, record.entity_id)
+    if record.op == OP_SNAPSHOT:
+        return _entities_from_snapshot(record.payload)
+    if record.op == OP_UPSERT:
+        entity = entities.get(key) or _Entity()
+        snapshot = record.payload.get("snapshot")
+        if record.ns == SESSION_NAMESPACE_AGENT:
+            entity.snapshot = from_json_safe(snapshot)
+            _set_track(entity, None, entity.last_iteration, entity.last_query)
+        else:
+            entity.snapshot = snapshot
+        entities[key] = entity
+    elif record.op in _STEP_OPS and record.ns == SESSION_NAMESPACE_AGENT:
+        _apply_step(entities, record)
+    elif record.op == OP_CLEAR:
+        entities.pop(key, None)
+    else:
+        session_logger.warning(
+            "[jsonl-checkpointer] skipping unknown frame: seq=%s ns=%s op=%s", record.seq, record.ns, record.op
+        )
+    return entities
+
+
+def _build_snapshot(entities: dict[tuple[str, str], _Entity]) -> dict:
+    """Build the full baseline shared by log rotation and offline import."""
+    items = []
+    for (ns, entity_id), entity in entities.items():
+        if entity.snapshot is None:
+            continue
+        if ns == SESSION_NAMESPACE_AGENT:
+            snapshot = to_json_safe(entity.snapshot)
+            meta = {
+                "last_iteration": entity.last_iteration,
+                "last_query": entity.last_query,
+                "last_kind": entity.last_kind,
+                "status": entity.status,
+                "resume": (
+                    {"iteration": entity.resume.iteration, "query": entity.resume.query}
+                    if entity.resume is not None
+                    else None
+                ),
+            }
+        else:
+            snapshot, meta = entity.snapshot, None
+        items.append({"ns": ns, "entity_id": entity_id, "snapshot": snapshot, "track_meta": meta})
+    return {"entities": items}
 
 
 def _probe_live_entities(records: list[JsonlEnvelope]) -> bool:
@@ -406,6 +437,7 @@ class JsonlCheckpointer(Checkpointer):
 
     def __init__(self, options: JsonlCheckpointerOptions, *, monotonic: Callable[[], float] = time.monotonic) -> None:
         self._options = options
+        self._tracks_external_legacy_deletions = False
         self._monotonic = monotonic
         self._pool: OrderedDict[str, _SessionHandle] = OrderedDict()
         self._closing: dict[str, asyncio.Future] = {}
@@ -416,6 +448,10 @@ class JsonlCheckpointer(Checkpointer):
     @property
     def options(self) -> JsonlCheckpointerOptions:
         return self._options
+
+    def track_legacy_deletions(self) -> None:
+        """Keep deletion markers when the SQLite source is outside the JSONL root."""
+        self._tracks_external_legacy_deletions = True
 
     # ------------------------------------------------------------------ handle pool
 
@@ -570,27 +606,7 @@ class JsonlCheckpointer(Checkpointer):
 
     def _build_snapshot(self, handle: _SessionHandle) -> dict:
         """Full-entity baseline for a segment head; reads memory only (runs on the loop thread)."""
-        entities = []
-        for (ns, entity_id), entity in handle.entities.items():
-            if entity.snapshot is None:
-                continue
-            if ns == SESSION_NAMESPACE_AGENT:
-                snapshot = to_json_safe(entity.snapshot)
-                meta = {
-                    "last_iteration": entity.last_iteration,
-                    "last_query": entity.last_query,
-                    "last_kind": entity.last_kind,
-                    "status": entity.status,
-                    "resume": (
-                        {"iteration": entity.resume.iteration, "query": entity.resume.query}
-                        if entity.resume is not None
-                        else None
-                    ),
-                }
-            else:
-                snapshot, meta = entity.snapshot, None
-            entities.append({"ns": ns, "entity_id": entity_id, "snapshot": snapshot, "track_meta": meta})
-        return {"entities": entities}
+        return _build_snapshot(handle.entities)
 
     async def _maybe_rotate(self, handle: _SessionHandle) -> None:
         """Roll the segment first (snapshot = baselines *before* the pending event) when a threshold is reached."""
@@ -1102,9 +1118,19 @@ class JsonlCheckpointer(Checkpointer):
         )
         self._pending_active.discard((session_id, agent_id))
         paths = resolve_session_files(self._options.root, session_id)
+        track_deletion = self._tracks_external_legacy_deletions or tracks_legacy_deletions(paths.root)
         if session_id not in self._pool and not await asyncio.to_thread(_session_files_exist, paths):
+            if track_deletion:
+                def mark_missing() -> None:
+                    paths.root.mkdir(parents=True, exist_ok=True)
+                    with SessionFileLock(paths.lock, session_id):
+                        record_deletion(paths.root, session_id, agent_id)
+
+                await asyncio.to_thread(mark_missing)
             return
         async with self._session(session_id) as handle:
+            if track_deletion:
+                await self._shielded(asyncio.to_thread(record_deletion, paths.root, session_id, agent_id))
             await self._clear_entity(handle, SESSION_NAMESPACE_AGENT, agent_id)
 
     async def _release_session(self, session_id: str) -> None:
@@ -1132,21 +1158,26 @@ class JsonlCheckpointer(Checkpointer):
         paths = resolve_session_files(self._options.root, session_id)
         await asyncio.to_thread(self._delete_session_files, paths)
 
-    @staticmethod
-    def _delete_session_files(paths: SessionFilePaths) -> None:
-        if not paths.root.is_dir():
+    def _delete_session_files(self, paths: SessionFilePaths) -> None:
+        if self._tracks_external_legacy_deletions:
+            paths.root.mkdir(parents=True, exist_ok=True)
+        elif not paths.root.is_dir():
             return
         # Hold the single-writer lock while deleting; a live writer elsewhere raises SessionLockConflictError.
         lock = SessionFileLock(paths.lock, paths.session_id)
+        track_deletion = self._tracks_external_legacy_deletions or tracks_legacy_deletions(paths.root)
         lock.acquire()
         try:
+            if track_deletion:
+                record_deletion(paths.root, paths.session_id)
             for archive in paths.list_archives():
                 archive.unlink(missing_ok=True)
             paths.active.unlink(missing_ok=True)
             paths.snapshot_tmp.unlink(missing_ok=True)
         finally:
             lock.release()
-        paths.lock.unlink(missing_ok=True)  # after release: Windows cannot delete an open/locked file
+        if not track_deletion:
+            paths.lock.unlink(missing_ok=True)  # Windows cannot delete an open/locked file
 
 
 # --------------------------------------------------------------------------- provider

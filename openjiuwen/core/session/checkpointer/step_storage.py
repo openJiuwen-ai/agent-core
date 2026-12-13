@@ -187,13 +187,13 @@ class AgentStepStorage:
         prefix = self._prefix(sid, aid)
         raw = await self._kv_store.get_by_prefix(prefix)
         exact = sorted(
-            key for key in raw if key.startswith(prefix) and self._seq_of(key, prefix) is not None
+            key for key in raw if key.startswith(prefix) and self.sequence_of(key, prefix) is not None
         )
 
         records: list[tuple[int, StepRecord]] = []
         for index, key in enumerate(exact):
             try:
-                records.append((self._seq_of(key, prefix), self._deserialize(raw[key])))
+                records.append((self.sequence_of(key, prefix), self._deserialize(raw[key])))
             except Exception as exc:
                 doomed = exact[index:]
                 await self._kv_store.batch_delete(doomed)
@@ -209,7 +209,7 @@ class AgentStepStorage:
                 break
 
         try:
-            context, state = self._replay(records)
+            context, state = self.replay(records)
             session.state().set_state(restore_full_state({"context": context, "state": state}))
         except DECODE_ERRORS as exc:
             # The records unpickle but replay into an undecodable state. The
@@ -251,7 +251,7 @@ class AgentStepStorage:
             if usable == 0:
                 return
             records = records[:usable]
-            context, state = self._replay(records)
+            context, state = self.replay(records)
             session.state().set_state(restore_full_state({"context": context, "state": state}))
 
         if not records:
@@ -286,7 +286,7 @@ class AgentStepStorage:
         prefix = self._prefix(session_id, agent_id)
         raw = await self._kv_store.get_by_prefix(prefix)
         exact = [
-            key for key in sorted(raw) if key.startswith(prefix) and self._seq_of(key, prefix) is not None
+            key for key in sorted(raw) if key.startswith(prefix) and self.sequence_of(key, prefix) is not None
         ]
         if exact:
             await self._kv_store.batch_delete(exact)
@@ -393,7 +393,8 @@ class AgentStepStorage:
         )
 
     @staticmethod
-    def _seq_of(key: str, prefix: str) -> int | None:
+    def sequence_of(key: str, prefix: str = "") -> int | None:
+        """Parse a fixed-width step sequence from a storage key or its suffix."""
         suffix = key[len(prefix):] if key.startswith(prefix) else ""
         if len(suffix) == SEQ_WIDTH and suffix.isdigit():
             return int(suffix)
@@ -408,7 +409,7 @@ class AgentStepStorage:
         return "idle"
 
     @staticmethod
-    def _replay(records: list[tuple[int, StepRecord]]) -> tuple[dict, dict]:
+    def replay(records: list[tuple[int, StepRecord]]) -> tuple[dict, dict]:
         """Apply records in order into a fresh encoded context/state pair."""
         context: dict = {}
         state: dict = {}
@@ -429,7 +430,7 @@ class AgentStepStorage:
         """
         for count in range(1, len(records) + 1):
             try:
-                context, state = cls._replay(records[:count])
+                context, state = cls.replay(records[:count])
                 restore_full_state({"context": context, "state": state})
             except DECODE_ERRORS:
                 return count - 1

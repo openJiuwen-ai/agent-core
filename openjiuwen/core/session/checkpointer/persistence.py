@@ -8,6 +8,7 @@ This module provides a checkpointer implementation that uses BaseKVStore
 for persistent storage, supporting any KV store implementation (shelve, database, etc.).
 """
 
+import asyncio
 import base64
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -300,6 +301,7 @@ class AgentStorage(BaseSingleStateStorage):
     _entity_label = "agent"
     _state_blobs_key = "agent_state_blobs"
     _state_dump_type_key = "agent_state_blobs_dump_type"
+    STATE_KEY_PAIRS = ((_state_dump_type_key, _state_blobs_key),)
 
     def _get_entity_id(self, session: BaseSession) -> str:
         return session.agent_id()
@@ -318,6 +320,7 @@ class AgentTeamStorage(BaseSingleStateStorage):
     _entity_label = "agent_team"
     _state_blobs_key = "agent_team_state_blobs"
     _state_dump_type_key = "agent_team_state_blobs_dump_type"
+    STATE_KEY_PAIRS = ((_state_dump_type_key, _state_blobs_key),)
 
     def _get_entity_id(self, session: BaseSession) -> str:
         return session.team_id()
@@ -336,6 +339,10 @@ class WorkflowStorage(BaseStorage):
     _STATE_BLOBS_DUMP_TYPE = "workflow_state_blobs_dump_type"
     _UPDATE_BLOBS = "workflow_update_blobs"
     _UPDATE_BLOBS_DUMP_TYPE = "workflow_update_blobs_dump_type"
+    STATE_KEY_PAIRS = (
+        (_STATE_BLOBS_DUMP_TYPE, _STATE_BLOBS),
+        (_UPDATE_BLOBS_DUMP_TYPE, _UPDATE_BLOBS),
+    )
     _KEY_NUMS = 4
 
     def _process_interactive_inputs(self, session: BaseSession, inputs: InteractiveInput) -> None:
@@ -569,6 +576,7 @@ class GraphStore(Store):
 
     _DATA_TYPE = "checkpoint_data_type"
     _DATA_VALUE = "checkpoint_data_value"
+    STATE_KEY_PAIRS = ((_DATA_TYPE, _DATA_VALUE),)
     _KEY_NUMS = 2
 
     def __init__(self, kv_store: BaseKVStore) -> None:
@@ -738,7 +746,13 @@ class PersistenceCheckpointer(Checkpointer):
     supporting any KV store implementation (shelve, database, etc.).
     """
 
-    def __init__(self, kv_store: BaseKVStore):
+    def __init__(
+        self,
+        kv_store: BaseKVStore,
+        *,
+        owned_sqlite_engine: AsyncEngine | None = None,
+        sqlite_path: Path | None = None,
+    ):
         """
         Initialize PersistenceCheckpointer with a BaseKVStore instance.
 
@@ -746,11 +760,29 @@ class PersistenceCheckpointer(Checkpointer):
             kv_store (BaseKVStore): The BaseKVStore instance for all storage operations.
         """
         self._kv_store = kv_store
+        self._owned_sqlite_engine = owned_sqlite_engine
+        self._sqlite_path = sqlite_path
+        self._close_lock = asyncio.Lock()
         self._agent_storage = AgentStorage(kv_store)
         self._agent_team_storage = AgentTeamStorage(kv_store)
         self._workflow_storage = WorkflowStorage(kv_store)
         self._graph_state = GraphStore(kv_store)
         self._step_storage = AgentStepStorage(kv_store)
+
+    async def close(self) -> None:
+        """After writers stop, checkpoint the owned SQLite WAL and dispose its pool."""
+        async with self._close_lock:
+            engine = self._owned_sqlite_engine
+            if engine is None:
+                return
+            try:
+                # A provider that was never used should not create a new DB on exit.
+                if self._sqlite_path is not None and self._sqlite_path.is_file():
+                    async with engine.connect() as conn:
+                        await conn.execute(text("PRAGMA wal_checkpoint(PASSIVE)"))
+            finally:
+                await engine.dispose()
+                self._owned_sqlite_engine = None
 
     async def pre_agent_execute(self, session: BaseSession, inputs):
         """Prepare agent execution by recovering agent state."""
@@ -1156,6 +1188,8 @@ class PersistenceCheckpointerProvider(CheckpointerProvider):
         """
         db_type = conf.get("db_type", "sqlite")
         db_path = conf.get("db_path", "checkpointer")
+        owned_engine = None
+        sqlite_path = None
 
         if db_type == "sqlite":
             db_client = conf.get("db_client")
@@ -1187,10 +1221,12 @@ class PersistenceCheckpointerProvider(CheckpointerProvider):
                 # Step records must be fsynced before the round counts as done.
                 _enable_sqlite_full_sync(engine)
                 kv_store = DbBasedKVStore(engine)
+                owned_engine = engine
+                sqlite_path = Path(db_path)
         elif db_type == "shelve":
             if db_path.endswith(".db"):
                 db_path = db_path.removesuffix(".db")
             kv_store = ShelveStore(db_path)
         else:
             raise build_error(StatusCode.CHECKPOINTER_CONFIG_ERROR, reason=f"db type[{db_type}] is not supported")
-        return PersistenceCheckpointer(kv_store)
+        return PersistenceCheckpointer(kv_store, owned_sqlite_engine=owned_engine, sqlite_path=sqlite_path)

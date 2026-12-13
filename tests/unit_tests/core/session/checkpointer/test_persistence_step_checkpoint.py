@@ -2,10 +2,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.sql.elements import TextClause
 
 from openjiuwen.core.foundation.llm.schema.message import UserMessage
@@ -29,6 +30,60 @@ def make_session(sid: str = "s1", aid: str = "agent-1") -> AgentSession:
     session = AgentSession(session_id=sid, config=Config())
     session.agent_id = Mock(return_value=aid)
     return session
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checkpoint_fails", [False, True])
+async def test_owned_sqlite_close_checkpoints_before_dispose(tmp_path, checkpoint_fails):
+    cp = await PersistenceCheckpointerProvider().create({"db_path": str(tmp_path / "checkpoint.db")})
+    writer = make_session()
+    set_msgs(writer, ["persisted"])
+    await cp.post_agent_execute(writer)
+    calls = []
+    sync_engine = cp._kv_store.engine.sync_engine
+
+    @event.listens_for(sync_engine, "before_cursor_execute")
+    def record_checkpoint(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if statement == "PRAGMA wal_checkpoint(PASSIVE)":
+            calls.append(statement)
+            if checkpoint_fails:
+                raise RuntimeError("checkpoint failed")
+
+    @event.listens_for(sync_engine, "engine_disposed")
+    def record_dispose(_engine):
+        calls.append("dispose")
+
+    if checkpoint_fails:
+        with pytest.raises(RuntimeError, match="checkpoint failed"):
+            await cp.close()
+    else:
+        await cp.close()
+    await cp.close()
+    assert calls == ["PRAGMA wal_checkpoint(PASSIVE)", "dispose"]
+
+
+@pytest.mark.asyncio
+async def test_unused_sqlite_close_does_not_create_database(tmp_path):
+    path = tmp_path / "checkpoint.db"
+    cp = await PersistenceCheckpointerProvider().create({"db_path": str(path)})
+    await cp.close()
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dialect", ["mysql", "postgresql"])
+async def test_external_checkpoint_engine_is_not_closed(monkeypatch, dialect):
+    engine = Mock(spec=AsyncEngine)
+    engine.dialect = SimpleNamespace(name=dialect)
+    engine.dispose = AsyncMock()
+    monkeypatch.setattr(
+        "openjiuwen.core.session.checkpointer.persistence._commit_durability_issue",
+        AsyncMock(return_value=None),
+    )
+    cp = await PersistenceCheckpointerProvider().create({"db_client": engine})
+    await cp.close()
+    engine.dispose.assert_not_awaited()
+    engine.connect.assert_not_called()
 
 
 @pytest.mark.asyncio
