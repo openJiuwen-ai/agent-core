@@ -356,10 +356,10 @@ class DefaultLogger(DefaultStructuredLoggerMixin, LoggerProtocol):
         configured = self.config.get("console_stream")
         if isinstance(configured, str) and configured.strip():
             return sys.stderr if configured.strip().lower() == "stderr" else sys.stdout
-        if "stderr" in output and "console" not in output:
+        if "stderr" in output:
             return sys.stderr
         env_stream = os.environ.get("OPENJIUWEN_LOG_STREAM", "stdout")
-        if isinstance(env_stream, str) and env_stream.strip().lower() == "stderr":
+        if env_stream.strip().lower() == "stderr":
             return sys.stderr
         return sys.stdout
 

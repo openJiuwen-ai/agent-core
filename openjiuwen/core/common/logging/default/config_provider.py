@@ -49,6 +49,7 @@ _DEFAULT_ALLOWED_ROOT_KEYS = {
     "log_path",
     "log_file",
     "output",
+    "console_stream",
     "interface_log_file",
     "interface_output",
     "prompt_builder_interface_log_file",
@@ -60,6 +61,7 @@ _DEFAULT_ALLOWED_ROOT_KEYS = {
     "loggers",
 }
 _DEFAULT_ALLOWED_LOGGER_KEYS = {"level"}
+_DEFAULT_ALLOWED_CONSOLE_STREAMS = {"stdout", "stderr"}
 
 
 def normalize_default_logging_config(logging_config: Any, default_level: int = WARNING) -> dict[str, Any]:
@@ -72,6 +74,8 @@ def normalize_default_logging_config(logging_config: Any, default_level: int = W
         normalized_config.get("level", DEFAULT_INNER_LOG_CONFIG.get("level", default_level)),
         default_level,
     )
+    if isinstance(normalized_config.get("console_stream"), str):
+        normalized_config["console_stream"] = normalized_config["console_stream"].strip().lower()
 
     loggers_config = normalized_config.get("loggers")
     if loggers_config is None:
@@ -102,6 +106,18 @@ def validate_default_backend_config(logging_config: Dict[str, Any]) -> None:
             StatusCode.COMMON_LOG_CONFIG_INVALID,
             error_msg=f"default backend config has unsupported keys: {sorted(unknown_keys)}"
         )
+
+    console_stream = logging_config.get("console_stream")
+    if console_stream is not None:
+        normalized_stream = console_stream.strip().lower() if isinstance(console_stream, str) else None
+        if normalized_stream not in _DEFAULT_ALLOWED_CONSOLE_STREAMS:
+            raise build_error(
+                StatusCode.COMMON_LOG_CONFIG_INVALID,
+                error_msg=(
+                    f"default backend config has invalid console_stream '{console_stream}', "
+                    f"expected one of {sorted(_DEFAULT_ALLOWED_CONSOLE_STREAMS)}"
+                ),
+            )
 
     loggers_config = logging_config.get("loggers")
     if loggers_config is None:
@@ -149,6 +165,10 @@ def build_default_logger_config(logging_config: Dict[str, Any], log_type: str) -
         "backend": "default",
         "log_file": _resolve_log_file(log_path, configured_log_file),
         "output": copy.deepcopy(configured_output),
+        "console_stream": logging_config.get(
+            "console_stream",
+            DEFAULT_INNER_LOG_CONFIG.get("console_stream"),
+        ),
         "level": normalize_log_level(
             logging_config.get("level", DEFAULT_INNER_LOG_CONFIG.get("level", WARNING)), WARNING
         ),
