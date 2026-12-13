@@ -931,7 +931,14 @@ class IntelliRouterModelClient(BaseModelClient):
         tool_calls = None
         if msg.tool_calls:
             tool_calls = [
-                ToolCall(id=tc.id, type=tc.type, name=tc.name, arguments=tc.arguments, index=tc.index)
+                ToolCall(
+                    id=tc.id,
+                    type=tc.type,
+                    name=tc.name,
+                    arguments=tc.arguments,
+                    index=tc.index,
+                    provider_index=getattr(tc, "provider_index", tc.index),
+                )
                 for tc in msg.tool_calls
             ]
 
@@ -965,7 +972,14 @@ class IntelliRouterModelClient(BaseModelClient):
         tool_calls = None
         if chunk.tool_calls:
             tool_calls = [
-                ToolCall(id=tc.id, type=tc.type, name=tc.name, arguments=tc.arguments, index=tc.index)
+                ToolCall(
+                    id=tc.id,
+                    type=tc.type,
+                    name=tc.name,
+                    arguments=tc.arguments,
+                    index=tc.index,
+                    provider_index=getattr(tc, "provider_index", tc.index),
+                )
                 for tc in chunk.tool_calls
             ]
         return AssistantMessageChunk(

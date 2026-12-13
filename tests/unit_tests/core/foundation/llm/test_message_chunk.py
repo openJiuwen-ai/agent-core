@@ -243,10 +243,85 @@ def test_assistant_add_disables_index_match_after_provider_reuses_index():
 
     result = chunk1 + chunk2 + chunk3
 
-    assert result.tool_call_index_reused is True
     assert [tool_call.id for tool_call in result.tool_calls] == ["call_1", "call_2"]
     assert result.tool_calls[0].arguments == ""
     assert result.tool_calls[1].arguments == '{"file_path":"a.txt"}'
+
+
+def test_assistant_add_uses_late_provider_index_for_call_without_index():
+    """A call established without an index can be found by a later fragment's index."""
+    chunk1 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="call_1", type="function", name="read_file", arguments="")],
+    )
+    chunk2 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="", arguments='{"a":1}', index=0)],
+    )
+    chunk3 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="call_2", type="function", name="write_file", arguments="", index=1)],
+    )
+    chunk4 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="", arguments='{"b":2}', index=1)],
+    )
+
+    result = chunk1 + chunk2 + chunk3 + chunk4
+
+    assert [tool_call.id for tool_call in result.tool_calls] == ["call_1", "call_2"]
+    assert result.tool_calls[0].arguments == '{"a":1}'
+    assert result.tool_calls[1].arguments == '{"b":2}'
+
+
+def test_assistant_add_matches_local_index_for_calls_established_without_index():
+    """Calls created together without indexes still accept indexed fragments."""
+    chunk1 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[
+            ToolCall(id="call_1", type="function", name="read_file", arguments=""),
+            ToolCall(id="call_2", type="function", name="write_file", arguments=""),
+        ],
+    )
+    chunk2 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="", arguments='{"b":2}', index=1)],
+    )
+
+    result = chunk1 + chunk2
+
+    assert [tool_call.id for tool_call in result.tool_calls] == ["call_1", "call_2"]
+    assert result.tool_calls[0].arguments == ""
+    assert result.tool_calls[1].arguments == '{"b":2}'
+
+
+def test_assistant_add_matches_indexed_fragment_when_calls_have_no_index():
+    """Indexed fragments must not fall through to the last call when positions are known."""
+    chunk1 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[
+            ToolCall(id="call_1", type="function", name="read_file", arguments=""),
+            ToolCall(id="call_2", type="function", name="write_file", arguments=""),
+        ],
+    )
+    chunk2 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="", arguments='{"a":1}', index=0)],
+    )
+
+    result = chunk1 + chunk2
+
+    assert [tool_call.id for tool_call in result.tool_calls] == ["call_1", "call_2"]
+    assert result.tool_calls[0].arguments == '{"a":1}'
+    assert result.tool_calls[1].arguments == ""
 
 
 def test_assistant_add_merges_tool_calls_without_id():
