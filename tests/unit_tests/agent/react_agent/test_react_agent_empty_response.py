@@ -638,6 +638,33 @@ class TestEmptyNoToolTurn(unittest.IsolatedAsyncioTestCase):
         # initial empty + one continue empty → stop (N=SOFT_STOP_MAX_CONTINUES)
         self.assertEqual(calls["n"], SOFT_STOP_MAX_CONTINUES + 1)
 
+    async def test_soft_stop_exhausted_output_includes_last_assistant_content(self):
+        """耗尽收尾保留最后一段已生成的 assistant 正文，而不是只有裸文案。"""
+        agent = _make_agent(max_iterations=5)
+        context, store = _list_backed_context()
+        context_engine = MagicMock()
+        context_engine.save_contexts = AsyncMock()
+        context_engine.create_context = AsyncMock(return_value=context)
+        agent.context_engine = context_engine
+        store.append(AssistantMessage(
+            content="第一题：A；第二题：C；第三题：无法识别",
+            finish_reason="stop",
+            usage_metadata=_usage(),
+        ))
+
+        async def _fake_call_model(ctx, _context, _tools):
+            ctx.extra[SOFT_STOP_NEEDS_CONTINUE_KEY] = True
+            return _reasoning_only_empty()
+
+        session = _mock_session()
+        with patch.object(agent, "_call_model", side_effect=_fake_call_model):
+            result = await agent.invoke({"query": "work"}, session=session)
+
+        self.assertEqual(result["result_type"], "error")
+        self.assertIn(SOFT_STOP_RECOVERY_FAILED_MSG, result["output"])
+        self.assertIn("最近输出：", result["output"])
+        self.assertIn("第一题：A", result["output"])
+
     async def test_soft_stop_uses_pending_steering_without_duplicate_fallback(self):
         """When steering is already queued, continue without injecting fallback text."""
         agent, _, context = self._make_agent_with_mocks(max_iterations=5)
@@ -697,6 +724,35 @@ class TestEmptyNoToolTurn(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["result_type"], "answer")
         self.assertEqual(result["output"], "recovered again")
         self.assertEqual(mock_llm.call_count, 4)
+
+    async def test_tool_turn_resets_soft_stop_budget(self):
+        """工具轮成功交付后，软停续跑预算重置；长任务里隔一段再软停仍可续一次。"""
+        agent, _, _ = self._make_agent_with_mocks(max_iterations=8)
+        calls = {"n": 0}
+
+        async def _fake_execute(ctx, tool_calls, session, context):
+            return [{"tool_name": "bash", "tool_result": "ok"}] * len(tool_calls)
+
+        async def _fake_call_model(ctx, _context, _tools):
+            calls["n"] += 1
+            if calls["n"] in (1, 3):
+                ctx.extra[SOFT_STOP_NEEDS_CONTINUE_KEY] = True
+                return _reasoning_only_empty()
+            if calls["n"] == 2:
+                return _tool_call_answer("bash")
+            return _text_answer("recovered after both soft-stops")
+
+        session = _mock_session()
+        with patch.object(agent, "_call_model", side_effect=_fake_call_model), \
+                patch.object(agent, "_execute_tool_call", side_effect=_fake_execute), \
+                patch.object(agent, "_after_execute_tool_call_for_hitl",
+                             return_value=(None, None)), \
+                patch.object(agent, "_after_execute_tool_call", return_value=None):
+            result = await agent.invoke({"query": "work"}, session=session)
+
+        self.assertEqual(result["result_type"], "answer")
+        self.assertEqual(result["output"], "recovered after both soft-stops")
+        self.assertEqual(calls["n"], 4)
 
     async def test_consecutive_empties_after_tool_turn_still_bounded(self):
         agent, _, _ = self._make_agent_with_mocks(max_iterations=8)
