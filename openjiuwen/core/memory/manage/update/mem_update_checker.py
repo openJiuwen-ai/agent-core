@@ -189,6 +189,8 @@ class MemUpdateChecker:
 
         parser = JsonOutputParser()
         check_results = []
+        succeeded = False
+        last_error = ""
 
         for attempt in range(retries):
             try:
@@ -199,12 +201,13 @@ class MemUpdateChecker:
                     # Handle single object response
                     parsed_result = [parsed_result]
                 elif not isinstance(parsed_result, list):
-                    continue
+                    raise ValueError(
+                        f"Expected list or dict from JsonOutputParser, got {type(parsed_result).__name__}"
+                    )
 
-                # Parse each result item
-                for item in parsed_result:
-                    check_item = MemCheckItem.model_validate(item)
-                    check_results.append(check_item)
+                # Validate into a fresh list per attempt so partial failures never leak into retries
+                check_results = [MemCheckItem.model_validate(item) for item in parsed_result]
+                succeeded = True
 
                 memory_logger.debug(
                     f"Succeeded to check memories, got {len(check_results)} results",
@@ -214,24 +217,25 @@ class MemUpdateChecker:
                 break
 
             except (KeyError, ValueError) as e:
+                last_error = str(e)
                 if attempt < retries - 1:
                     memory_logger.warning(
                         f"Memory check parse error, retrying ({attempt + 1}/{retries}): {e}",
                         event_type=LogEventType.MEMORY_PROCESS,
-                        exception=str(e),
+                        exception=last_error,
                     )
-                    continue
-                else:
-                    memory_logger.error(
-                        "Memory check failed after retries",
-                        event_type=LogEventType.MEMORY_PROCESS,
-                        exception=str(e),
-                    )
-                    # Return all new memories as ADD on failure
-                    return [
-                        MemoryActionItem(id=mid, content=content, status=MemoryStatus.ADD)
-                        for mid, content in new_memories.items()
-                    ]
+
+        if not succeeded:
+            memory_logger.error(
+                "Memory check failed after retries",
+                event_type=LogEventType.MEMORY_PROCESS,
+                exception=last_error or "Memory check did not succeed",
+            )
+            # Return all new memories as ADD on failure
+            return [
+                MemoryActionItem(id=mid, content=content, status=MemoryStatus.ADD)
+                for mid, content in new_memories.items()
+            ]
 
         # Map check results to action items
         action_items = []
