@@ -471,3 +471,17 @@ class TestChatReranker:
                 mock_post.side_effect = Exception("Service error")
                 result = model.test_compatibility()
                 assert result is False
+
+    @staticmethod
+    def test_system_instruct_includes_yes_no_constraint(chat_reranker_config):
+        """Test system_instruct preserves the second yes/no instruction sentence."""
+        assert ChatReranker.system_instruct == (
+            "Judge whether the Document meets the requirements based on the Query and the Instruct provided. "
+            'Note that the answer can only be "yes" or "no".'
+        )
+        with patch("openjiuwen.core.retrieval.reranker.chat_reranker.logger"):
+            model = ChatReranker(config=chat_reranker_config)
+            params = getattr(model, "_request_params")(query="q", documents=["doc1"], instruct=True)
+            system_msg = params["messages"][0]
+            assert system_msg["role"] == "system"
+            assert 'Note that the answer can only be "yes" or "no".' in system_msg["content"]
