@@ -149,6 +149,12 @@ class BaseMessageChunk(BaseMessage):
 
 
 class AssistantMessageChunk(AssistantMessage, BaseMessageChunk):
+    # Some providers reuse one index (often 0) for every streamed call. Once
+    # the merge observes two different ids sharing an index, per-index
+    # matching is disabled for the rest of the stream and fragments fall back
+    # to id or the legacy "last call" rule.
+    tool_call_index_reused: bool = False
+
     def __add__(self, other: Any) -> "AssistantMessageChunk":
         if not isinstance(other, AssistantMessageChunk):
             raise TypeError(f"Cannot add AssistantMessageChunk to {type(other)}")
@@ -174,9 +180,12 @@ class AssistantMessageChunk(AssistantMessage, BaseMessageChunk):
                     response_item_id=tc.response_item_id,
                 ))
 
+        index_reused = self.tool_call_index_reused or other.tool_call_index_reused
+
         if other.tool_calls:
             for incoming in other.tool_calls:
-                target = self._find_tool_call_position(merged_tool_calls, incoming)
+                target = self._find_tool_call_position(
+                    merged_tool_calls, incoming, index_reused=index_reused)
                 if target is not None:
                     existing = merged_tool_calls[target]
                     merged_tool_calls[target] = ToolCall(
@@ -188,6 +197,16 @@ class AssistantMessageChunk(AssistantMessage, BaseMessageChunk):
                         response_item_id=existing.response_item_id or incoming.response_item_id,
                     )
                     continue
+                # A new id colliding with an existing index means the
+                # provider reuses one index for different calls, so index
+                # matching can no longer identify a call.
+                if (not index_reused and incoming.index is not None
+                        and any(
+                            existing.index == incoming.index
+                            and existing.id and incoming.id
+                            and existing.id != incoming.id
+                            for existing in merged_tool_calls)):
+                    index_reused = True
                 # otherwise, push as a new tool_call
                 new_index = incoming.index
                 if new_index is None or any(
@@ -224,6 +243,7 @@ class AssistantMessageChunk(AssistantMessage, BaseMessageChunk):
             content=combined_content,
             metadata=other.metadata or self.metadata,
             tool_calls=merged_tool_calls if merged_tool_calls else None,
+            tool_call_index_reused=index_reused,
             usage_metadata=other.usage_metadata or self.usage_metadata,
             finish_reason=merged_finish_reason,
             parser_content=(
@@ -249,18 +269,20 @@ class AssistantMessageChunk(AssistantMessage, BaseMessageChunk):
     def _find_tool_call_position(
             calls: List[ToolCall],
             incoming: ToolCall,
+            index_reused: bool = False,
     ) -> Optional[int]:
         """Return the position of the tool call that ``incoming`` continues.
 
         Streaming providers identify a call by ``id`` or ``index``. Parallel
         calls can interleave, so the matching entry is not necessarily the last
         one. Two different non-empty ids stay separate even when a provider
-        reuses the same per-chunk index.
+        reuses the same per-chunk index. Once reuse is detected the index no
+        longer identifies a call, so only the id and legacy fallbacks apply.
         """
         if not calls or incoming.type != "function":
             return None
 
-        if incoming.index is not None:
+        if not index_reused and incoming.index is not None:
             for position, existing in enumerate(calls):
                 if existing.type != "function" or existing.index != incoming.index:
                     continue
@@ -273,7 +295,7 @@ class AssistantMessageChunk(AssistantMessage, BaseMessageChunk):
                 if existing.type == "function" and existing.id == incoming.id:
                     return position
 
-        if incoming.index is None:
+        if incoming.index is None or index_reused:
             last = calls[-1]
             if last.type == "function" and (not incoming.id or not last.id):
                 return len(calls) - 1

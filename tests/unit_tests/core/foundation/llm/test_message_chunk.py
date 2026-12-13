@@ -223,6 +223,32 @@ def test_assistant_add_renumbers_appended_stream_tool_calls():
     assert [tool_call.index for tool_call in result.tool_calls] == [0, 1]
 
 
+def test_assistant_add_disables_index_match_after_provider_reuses_index():
+    """A provider that reports index 0 for every call must not merge into call 0."""
+    chunk1 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="call_1", type="function", name="read_file", arguments="", index=0)],
+    )
+    chunk2 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="call_2", type="function", name="write_file", arguments="", index=0)],
+    )
+    chunk3 = AssistantMessageChunk(
+        role="assistant",
+        content="",
+        tool_calls=[ToolCall(id="", type="function", name="", arguments='{"file_path":"a.txt"}', index=0)],
+    )
+
+    result = chunk1 + chunk2 + chunk3
+
+    assert result.tool_call_index_reused is True
+    assert [tool_call.id for tool_call in result.tool_calls] == ["call_1", "call_2"]
+    assert result.tool_calls[0].arguments == ""
+    assert result.tool_calls[1].arguments == '{"file_path":"a.txt"}'
+
+
 def test_assistant_add_merges_tool_calls_without_id():
     """Test that __add__ merges tool calls without ID."""
     tc1 = ToolCall(id=None, type="function", name="func", arguments="{", index=0)
