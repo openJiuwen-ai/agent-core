@@ -273,16 +273,15 @@ class AssistantMessageChunk(AssistantMessage, BaseMessageChunk):
             return None
 
         if incoming.provider_index is not None:
-            candidates = [
-                position
-                for position, existing in enumerate(calls)
-                if existing.type == "function"
-                and existing.provider_index == incoming.provider_index
-                and not (
-                    existing.id and incoming.id
-                    and existing.id != incoming.id
-                )
-            ]
+            candidates = []
+            for position, existing in enumerate(calls):
+                if existing.type != "function":
+                    continue
+                if existing.provider_index != incoming.provider_index:
+                    continue
+                if existing.id and incoming.id and existing.id != incoming.id:
+                    continue
+                candidates.append(position)
             if len(candidates) == 1:
                 return candidates[0]
             if not candidates:
@@ -290,18 +289,18 @@ class AssistantMessageChunk(AssistantMessage, BaseMessageChunk):
                 # frames carry one. Match the local position, but only when
                 # the value is unambiguous; a reused provider index that was
                 # renumbered must not be matched this way.
-                by_local_index = [
-                    position
-                    for position, existing in enumerate(calls)
-                    if existing.type == "function"
-                    and existing.provider_index is None
-                    and (existing.index if existing.index is not None else position)
-                    == incoming.provider_index
-                    and not (
-                        existing.id and incoming.id
-                        and existing.id != incoming.id
-                    )
-                ]
+                by_local_index = []
+                for position, existing in enumerate(calls):
+                    if existing.type != "function":
+                        continue
+                    if existing.provider_index is not None:
+                        continue
+                    local_index = existing.index if existing.index is not None else position
+                    if local_index != incoming.provider_index:
+                        continue
+                    if existing.id and incoming.id and existing.id != incoming.id:
+                        continue
+                    by_local_index.append(position)
                 if len(by_local_index) == 1:
                     return by_local_index[0]
 
