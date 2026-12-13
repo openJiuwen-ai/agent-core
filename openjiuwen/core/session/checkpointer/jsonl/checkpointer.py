@@ -1122,6 +1122,7 @@ class JsonlCheckpointer(Checkpointer):
         if session_id not in self._pool and not await asyncio.to_thread(_session_files_exist, paths):
             if track_deletion:
                 def mark_missing() -> None:
+                    paths.root.mkdir(parents=True, exist_ok=True)
                     with SessionFileLock(paths.lock, session_id):
                         record_deletion(paths.root, session_id, agent_id)
 
@@ -1158,7 +1159,9 @@ class JsonlCheckpointer(Checkpointer):
         await asyncio.to_thread(self._delete_session_files, paths)
 
     def _delete_session_files(self, paths: SessionFilePaths) -> None:
-        if not paths.root.is_dir():
+        if self._tracks_external_legacy_deletions:
+            paths.root.mkdir(parents=True, exist_ok=True)
+        elif not paths.root.is_dir():
             return
         # Hold the single-writer lock while deleting; a live writer elsewhere raises SessionLockConflictError.
         lock = SessionFileLock(paths.lock, paths.session_id)

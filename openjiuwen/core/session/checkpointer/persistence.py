@@ -301,6 +301,7 @@ class AgentStorage(BaseSingleStateStorage):
     _entity_label = "agent"
     _state_blobs_key = "agent_state_blobs"
     _state_dump_type_key = "agent_state_blobs_dump_type"
+    STATE_KEY_PAIRS = ((_state_dump_type_key, _state_blobs_key),)
 
     def _get_entity_id(self, session: BaseSession) -> str:
         return session.agent_id()
@@ -319,6 +320,7 @@ class AgentTeamStorage(BaseSingleStateStorage):
     _entity_label = "agent_team"
     _state_blobs_key = "agent_team_state_blobs"
     _state_dump_type_key = "agent_team_state_blobs_dump_type"
+    STATE_KEY_PAIRS = ((_state_dump_type_key, _state_blobs_key),)
 
     def _get_entity_id(self, session: BaseSession) -> str:
         return session.team_id()
@@ -337,6 +339,10 @@ class WorkflowStorage(BaseStorage):
     _STATE_BLOBS_DUMP_TYPE = "workflow_state_blobs_dump_type"
     _UPDATE_BLOBS = "workflow_update_blobs"
     _UPDATE_BLOBS_DUMP_TYPE = "workflow_update_blobs_dump_type"
+    STATE_KEY_PAIRS = (
+        (_STATE_BLOBS_DUMP_TYPE, _STATE_BLOBS),
+        (_UPDATE_BLOBS_DUMP_TYPE, _UPDATE_BLOBS),
+    )
     _KEY_NUMS = 4
 
     def _process_interactive_inputs(self, session: BaseSession, inputs: InteractiveInput) -> None:
@@ -570,6 +576,7 @@ class GraphStore(Store):
 
     _DATA_TYPE = "checkpoint_data_type"
     _DATA_VALUE = "checkpoint_data_value"
+    STATE_KEY_PAIRS = ((_DATA_TYPE, _DATA_VALUE),)
     _KEY_NUMS = 2
 
     def __init__(self, kv_store: BaseKVStore) -> None:

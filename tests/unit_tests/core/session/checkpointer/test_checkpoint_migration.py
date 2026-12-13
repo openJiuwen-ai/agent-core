@@ -47,6 +47,7 @@ async def _legacy_fixture(sid, *, blob, steps):
     return store._store
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("blob,steps", [(True, False), (True, True), (False, True)])
 async def test_legacy_blob_and_step_tracks_round_trip(tmp_path, blob, steps):
     sid = "session_1"
@@ -78,6 +79,7 @@ async def test_legacy_blob_and_step_tracks_round_trip(tmp_path, blob, steps):
         await cp.close()
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("tail", ["corrupt", "gap"])
 async def test_legacy_corrupt_or_missing_step_never_uses_blob_or_mutates_source(tmp_path, tail):
     sid = "session_1"
@@ -97,6 +99,7 @@ async def test_legacy_corrupt_or_missing_step_never_uses_blob_or_mutates_source(
     assert source.read_bytes() == before
 
 
+@pytest.mark.asyncio
 async def test_read_unmerged_wal_and_special_session_id_without_touching_sidecars(tmp_path):
     sid = "old:子会话; #%?"
     source = tmp_path / "checkpoint.db"
@@ -116,6 +119,7 @@ async def test_read_unmerged_wal_and_special_session_id_without_touching_sidecar
             resolve_session_files(tmp_path, sid)
 
 
+@pytest.mark.asyncio
 async def test_multi_entity_snapshot_checks_crc_and_replays_all_namespaces(tmp_path):
     sid = "multi"
     source = tmp_path / "checkpoint.db"
@@ -149,6 +153,7 @@ async def test_multi_entity_snapshot_checks_crc_and_replays_all_namespaces(tmp_p
         assert paths.active.read_bytes() == corrupted
 
 
+@pytest.mark.asyncio
 async def test_read_complete_rotation_chain_without_repair(tmp_path):
     sid = "rotated"
     cp = JsonlCheckpointer(JsonlCheckpointerOptions(root=tmp_path, max_segment_events=1))

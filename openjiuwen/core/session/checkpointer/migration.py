@@ -17,6 +17,7 @@ from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
@@ -67,15 +68,12 @@ from openjiuwen.core.session.vcs.codec import decode_message
 from openjiuwen.core.session.vcs.models import MessageDelta, StateDelta
 
 _STATE_PAIRS = {
-    SESSION_NAMESPACE_AGENT: ((AgentStorage._state_dump_type_key, AgentStorage._state_blobs_key),),
-    SESSION_NAMESPACE_AGENT_TEAM: ((AgentTeamStorage._state_dump_type_key, AgentTeamStorage._state_blobs_key),),
-    SESSION_NAMESPACE_WORKFLOW: (
-        (WorkflowStorage._STATE_BLOBS_DUMP_TYPE, WorkflowStorage._STATE_BLOBS),
-        (WorkflowStorage._UPDATE_BLOBS_DUMP_TYPE, WorkflowStorage._UPDATE_BLOBS),
-    ),
-    WORKFLOW_NAMESPACE_GRAPH: ((GraphStore._DATA_TYPE, GraphStore._DATA_VALUE),),
+    SESSION_NAMESPACE_AGENT: AgentStorage.STATE_KEY_PAIRS,
+    SESSION_NAMESPACE_AGENT_TEAM: AgentTeamStorage.STATE_KEY_PAIRS,
+    SESSION_NAMESPACE_WORKFLOW: WorkflowStorage.STATE_KEY_PAIRS,
+    WORKFLOW_NAMESPACE_GRAPH: GraphStore.STATE_KEY_PAIRS,
 }
-_SUFFIX_NAMESPACES = {suffix: ns for ns, pairs in _STATE_PAIRS.items() for pair in pairs for suffix in pair}
+_SUFFIX_NAMESPACES = {suffix: ns for ns, pairs in _STATE_PAIRS.items() for suffix in chain.from_iterable(pairs)}
 _SERDE = create_serializer("pickle")
 EntityTable = dict[tuple[str, str], CheckpointEntity]
 
@@ -140,34 +138,37 @@ def _load_pair(values: dict, pair: tuple[str, str]):
 def _kv_bytes(value: str | bytes) -> bytes:
     if isinstance(value, bytes):
         return value
-    prefix = DbBasedKVStore._BYTES_PREFIX
+    prefix = DbBasedKVStore.BYTES_PREFIX
     return base64.b64decode(value.removeprefix(prefix), validate=True)
+
+
+def _load_step(value: str | bytes, index: int) -> StepRecord:
+    record = _SERDE.loads_typed(("pickle", _kv_bytes(value)))
+    if not isinstance(record, StepRecord) or record.seq != index or record.kind not in _STEP_OPS:
+        raise MigrationConflict(f"invalid legacy step at {index}")
+    if not isinstance(record.iteration, int) or not isinstance(record.query, str):
+        raise MigrationConflict(f"invalid metadata at legacy step {index}")
+    if not isinstance(record.state, StateDelta):
+        raise MigrationConflict(f"invalid state delta at legacy step {index}")
+    if record.state_full is not None and not isinstance(record.state_full, dict):
+        raise MigrationConflict(f"invalid full state at legacy step {index}")
+    if not isinstance(record.context, list):
+        raise MigrationConflict(f"invalid context deltas at legacy step {index}")
+    return record
 
 
 def _step_entity(values: dict[str, str | bytes]) -> CheckpointEntity:
     records = []
     context_lengths: dict[str, int] = {}
     for index, (suffix, value) in enumerate(sorted(values.items())):
-        if AgentStepStorage._seq_of(suffix, "") != index:
+        if AgentStepStorage.sequence_of(suffix) != index:
             raise MigrationConflict(f"legacy step sequence gap or invalid key at {index}")
-        record = _SERDE.loads_typed(("pickle", _kv_bytes(value)))
-        if (
-            not isinstance(record, StepRecord)
-            or record.seq != index
-            or record.kind not in _STEP_OPS
-            or not isinstance(record.iteration, int)
-            or not isinstance(record.query, str)
-            or not isinstance(record.state, StateDelta)
-            or (record.state_full is not None and not isinstance(record.state_full, dict))
-        ):
-            raise MigrationConflict(f"invalid legacy step at {index}")
-        if not isinstance(record.context, list):
-            raise MigrationConflict(f"invalid context deltas at legacy step {index}")
+        record = _load_step(value, index)
         for delta in record.context:
             _validate_delta(delta, context_lengths)
         records.append((index, record))
 
-    context, state = AgentStepStorage._replay(records)
+    context, state = AgentStepStorage.replay(records)
     _validate_contexts(context)
     last = records[-1][1]
     entity = CheckpointEntity(snapshot={"context": context, "state": state})
