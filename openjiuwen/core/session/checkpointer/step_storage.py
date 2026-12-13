@@ -21,15 +21,23 @@ are never evicted by the LRU path.
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import os
 from collections import OrderedDict
-from dataclasses import dataclass, field
-from typing import Any, Literal
+from dataclasses import asdict, dataclass, field
+from typing import Any, Literal, Union
 
 from openjiuwen.core.common.logging import LogEventType, session_logger
-from openjiuwen.core.graph.store import create_serializer
+from openjiuwen.core.graph.store import (
+    JsonSerializer,
+    PickleSerializer,
+    Serializer,
+    create_serializer,
+)
 from openjiuwen.core.session.checkpointer.base import build_key_with_namespace, safe_agent_id
 from openjiuwen.core.session.checkpointer.step_delta import (
+    RangeDelta,
     StepKind,
     StepRecord,
     apply_step_context,
@@ -41,6 +49,7 @@ from openjiuwen.core.session.checkpointer.step_delta import (
     split_step_state,
 )
 from openjiuwen.core.session.session import BaseSession
+from openjiuwen.core.session.vcs.models import MessageDelta, StateDelta
 
 SESSION_NAMESPACE_AGENT_STEP = "agent-step"
 SEQ_WIDTH = 20
@@ -97,6 +106,10 @@ def _resolve_track_max() -> int | None:
     return _DEFAULT_TRACK_MAX
 
 
+class _StepSerializerMismatchError(ValueError):
+    """Raised when a step record belongs to an incompatible custom serializer."""
+
+
 @dataclass(frozen=True)
 class StepResume:
     """Where a resumed run should start, taken from the last completed step.
@@ -128,9 +141,14 @@ class _StepTrack:
 class AgentStepStorage:
     """Append, replay and clear agent step records on a ``BaseKVStore``."""
 
-    def __init__(self, kv_store, *, track_max: Any = _UNSET):
+    def __init__(self, kv_store, serializer: Union[str, Serializer] = "pickle", *, track_max: Any = _UNSET):
         self._kv_store = kv_store
-        self._serde = create_serializer("pickle")
+        if isinstance(serializer, Serializer):
+            self._serde: Serializer = serializer
+        elif isinstance(serializer, str):
+            self._serde = create_serializer(serializer)
+        else:
+            raise ValueError(f"Unsupported serializer configuration: {type(serializer).__name__}")
         # OrderedDict: coldest at the front, hottest at the end.
         self._tracks: OrderedDict[tuple[str, str], _StepTrack] = OrderedDict()
         if track_max is _UNSET:
@@ -275,6 +293,17 @@ class AgentStepStorage:
         for index, store_key in enumerate(exact):
             try:
                 records.append((self._seq_of(store_key, prefix), self._deserialize(raw[store_key])))
+            except _StepSerializerMismatchError as exc:
+                session_logger.error(
+                    "Agent step record serializer mismatch on %s; keeping records intact",
+                    store_key,
+                    event_type=LogEventType.CHECKPOINT_ERROR,
+                    session_id=sid,
+                    agent_id=aid,
+                    error_message=str(exc),
+                    metadata={"storage_type": "persistence"},
+                )
+                raise
             except Exception as exc:
                 doomed = exact[index:]
                 await self._kv_store.batch_delete(doomed)
@@ -559,9 +588,119 @@ class AgentStepStorage:
             return "interrupted"
         return "idle"
 
-    def _serialize(self, record: StepRecord) -> bytes:
-        _, blob = self._serde.dumps_typed(record)
-        return blob
+    @staticmethod
+    def _encode_record_json(record: StepRecord) -> dict[str, Any]:
+        encoded_context: list[dict[str, Any]] = []
+        for delta in record.context:
+            if isinstance(delta, RangeDelta):
+                encoded_context.append(asdict(delta))
+            else:
+                encoded_context.append(delta.model_dump())
+        return {
+            "seq": record.seq,
+            "iteration": record.iteration,
+            "kind": record.kind,
+            "query": record.query,
+            "context": encoded_context,
+            "state": record.state.model_dump(),
+            "state_full": record.state_full,
+        }
+
+    @staticmethod
+    def _decode_record_json(data: dict[str, Any]) -> StepRecord:
+        context: list[MessageDelta | RangeDelta] = []
+        for item in data.get("context") or []:
+            if not isinstance(item, dict):
+                raise ValueError("Invalid JSON step context delta")
+            if item.get("kind") == "replace_range":
+                context.append(RangeDelta(**item))
+            else:
+                context.append(MessageDelta.model_validate(item))
+        state = StateDelta.model_validate(data.get("state") or {})
+        return StepRecord(
+            seq=data["seq"],
+            iteration=data["iteration"],
+            kind=data["kind"],
+            query=data["query"],
+            context=context,
+            state=state,
+            state_full=data.get("state_full"),
+        )
+
+    def _serialize(self, record: StepRecord) -> str | bytes:
+        if isinstance(self._serde, PickleSerializer):
+            _, blob = self._serde.dumps_typed(record)
+            return blob
+        dump_type, blob = self._serde.dumps_typed(self._encode_record_json(record))
+        dump_type_str = dump_type.decode("utf-8") if isinstance(dump_type, bytes) else str(dump_type)
+        if dump_type_str == "json":
+            return blob.decode("utf-8") if isinstance(blob, (bytes, bytearray)) else str(blob)
+        if isinstance(blob, str):
+            envelope = {
+                "__step_dump_type__": dump_type_str,
+                "__step_encoding__": "str",
+                "__step_payload__": blob,
+            }
+        else:
+            envelope = {
+                "__step_dump_type__": dump_type_str,
+                "__step_encoding__": "b64",
+                "__step_payload__": base64.b64encode(bytes(blob)).decode("ascii"),
+            }
+        return json.dumps(envelope, ensure_ascii=False)
 
     def _deserialize(self, blob: Any) -> StepRecord:
-        return self._serde.loads_typed(("pickle", blob))
+        if isinstance(blob, str):
+            raw_text = blob
+            raw_bytes = blob.encode("utf-8")
+            is_json_candidate = True
+        elif isinstance(blob, (bytes, bytearray)):
+            raw_bytes = bytes(blob)
+            is_json_candidate = raw_bytes.lstrip().startswith(b"{")
+            raw_text = raw_bytes.decode("utf-8") if is_json_candidate else ""
+        else:
+            raise ValueError(f"Unsupported step record blob type: {type(blob).__name__}")
+
+        if is_json_candidate:
+            parsed = json.loads(raw_text)
+            if not isinstance(parsed, dict):
+                raise ValueError("Invalid JSON step record payload")
+            if "__step_dump_type__" in parsed and "__step_payload__" in parsed:
+                dump_type_str = str(parsed["__step_dump_type__"])
+                enc = parsed.get("__step_encoding__", "b64")
+                payload_val = parsed["__step_payload__"]
+                payload_bytes = (
+                    payload_val.encode("utf-8")
+                    if enc == "str"
+                    else base64.b64decode(payload_val)
+                )
+                if dump_type_str == "json":
+                    loaded = JsonSerializer().loads_typed(("json", payload_bytes))
+                elif dump_type_str == "pickle":
+                    loaded = PickleSerializer().loads_typed(("pickle", payload_bytes))
+                else:
+                    try:
+                        loaded = self._serde.loads_typed((dump_type_str, payload_bytes))
+                    except Exception as exc:
+                        raise _StepSerializerMismatchError(
+                            f"Configured serializer raised while decoding step record "
+                            f"dump_type={dump_type_str!r}: {exc}"
+                        ) from exc
+                if loaded is None:
+                    raise _StepSerializerMismatchError(
+                        f"Configured serializer cannot decode step record dump_type={dump_type_str!r}"
+                    )
+                if isinstance(loaded, StepRecord):
+                    return loaded
+                if isinstance(loaded, dict):
+                    return self._decode_record_json(loaded)
+                raise ValueError("Invalid custom step record payload")
+            data = JsonSerializer().loads_typed(("json", raw_bytes))
+            if not isinstance(data, dict):
+                raise ValueError("Invalid JSON step record payload")
+            return self._decode_record_json(data)
+
+        record = PickleSerializer().loads_typed(("pickle", raw_bytes))
+        if not isinstance(record, StepRecord):
+            raise ValueError("Invalid pickle step record payload")
+        return record

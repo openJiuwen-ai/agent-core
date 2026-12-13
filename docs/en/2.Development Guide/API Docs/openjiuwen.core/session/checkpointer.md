@@ -210,7 +210,10 @@ In-memory checkpoint implementation where all state is saved in memory and lost 
 ## class openjiuwen.core.session.checkpointer.PersistenceCheckpointer
 
 ```python
-class openjiuwen.core.session.checkpointer.PersistenceCheckpointer(kv_store: BaseKVStore)
+class openjiuwen.core.session.checkpointer.PersistenceCheckpointer(
+    kv_store: BaseKVStore,
+    serializer: str | Serializer = "pickle",
+)
 ```
 
 Persistence-based checkpoint implementation using the `BaseKVStore` interface for state persistence, supporting any storage backend that implements `BaseKVStore` (such as SQLite, Shelve, etc.).
@@ -218,16 +221,34 @@ Persistence-based checkpoint implementation using the `BaseKVStore` interface fo
 **Parameters**:
 
 - **kv_store**(BaseKVStore): Key-value store object for persisting state.
+- **serializer**(str | Serializer, optional): Serializer used for persisted session, graph, and step records. Supports `"pickle"` (default), `"json"`, or a custom `Serializer` instance (built-in `PickleSerializer` and `JsonSerializer` are exported from `openjiuwen.core.graph.store`).
+
+**Serializer & Recovery Semantics**:
+
+- **Default**: `"pickle"` for full backward compatibility.
+- **Provider configuration**: `PersistenceCheckpointerProvider.create(conf)` (registered under `CheckpointerConfig(type="persistence", conf={...})`) accepts an optional `"serializer"` key (`"pickle"`, `"json"`, or a custom `Serializer` instance, defaulting to `"pickle"`). Invalid serializer names or types raise `ValueError`.
+- **JSON mode requirements**: When `serializer="json"` (or `JsonSerializer()`), persisted payloads are UTF-8 JSON. Session `BaseMessage` context entries and Pregel `Message` envelopes are encoded automatically, while custom user state and graph channel values must be JSON-serializable (non-serializable objects raise `TypeError` on save).
+- **Migration & exception recovery**: Existing `pickle` and `json` records can be read seamlessly across migrations based on stored `dump_type` metadata. When a custom serializer cannot decode stored step records written by a different format, `AgentStepStorage` raises an error without deleting existing KV records; in JSON mode, `PendingNode.exception` is restored as `RuntimeError` with the original message.
 
 **Example**:
 
 ```python
->>> from openjiuwen.core.session.checkpointer import PersistenceCheckpointer
+>>> from openjiuwen.core.session.checkpointer import (
+...     CheckpointerConfig,
+...     CheckpointerFactory,
+...     PersistenceCheckpointer,
+... )
 >>> from openjiuwen.core.foundation.store.kv import ShelveStore
->>> 
+>>> from openjiuwen.core.graph.store import JsonSerializer, PickleSerializer
+>>>
 >>> kv_store = ShelveStore("checkpoint.db")
->>> checkpointer = PersistenceCheckpointer(kv_store)
->>> # Use checkpointer for state management
+>>> checkpointer = PersistenceCheckpointer(kv_store, serializer="json")
+>>> # Or via CheckpointerFactory / PersistenceCheckpointerProvider:
+>>> config = CheckpointerConfig(
+...     type="persistence",
+...     conf={"db_type": "sqlite", "db_path": "checkpoint.db", "serializer": "json"},
+... )
+>>> provider_cp = await CheckpointerFactory.create(config)
 ```
 
 ## class openjiuwen.core.session.checkpointer.CheckpointerFactory
