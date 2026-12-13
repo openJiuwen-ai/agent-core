@@ -320,66 +320,74 @@ def _evaluate_unary_op(node: ast.UnaryOp, runtime: dict) -> Any:
     )
 
 
+_SEQ_MULT_TYPES = (list, tuple, str, bytes, bytearray)
+_MAX_LEFT_SHIFT_COUNT = 1000
+_SIMPLE_BIN_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Div: operator.truediv,
+    ast.Mod: operator.mod,
+    ast.FloorDiv: operator.floordiv,
+    ast.RShift: operator.rshift,
+    ast.BitOr: operator.or_,
+    ast.BitXor: operator.xor,
+    ast.BitAnd: operator.and_,
+}
+
+
+def _check_sequence_mult_limit(left: Any, right: Any) -> None:
+    """Reject sequence repetition that exceeds MAX_COLLECTION_SIZE."""
+    if isinstance(left, _SEQ_MULT_TYPES) and isinstance(right, int) and not isinstance(right, bool):
+        seq, count = left, right
+    elif isinstance(right, _SEQ_MULT_TYPES) and isinstance(left, int) and not isinstance(left, bool):
+        seq, count = right, left
+    else:
+        return
+    if count > 0 and len(seq) * count > MAX_COLLECTION_SIZE:
+        raise build_error(
+            StatusCode.EXPRESSION_EVAL_ERROR,
+            error_msg=f"operation would create collection exceeding maximum size of {MAX_COLLECTION_SIZE}",
+        )
+
+
+def _check_left_shift_limit(left: Any, right: Any) -> None:
+    """Reject excessively large left-shift counts."""
+    if (
+        isinstance(left, int)
+        and isinstance(right, int)
+        and not isinstance(right, bool)
+        and right > _MAX_LEFT_SHIFT_COUNT
+    ):
+        raise build_error(
+            StatusCode.EXPRESSION_EVAL_ERROR,
+            error_msg="shift count too large in left-shift operation",
+        )
+
+
 # Handle binary operators
 def _evaluate_bin_op(node: ast.BinOp, runtime: dict) -> Any:
     left = _evaluate_ast(node.left, runtime)
     right = _evaluate_ast(node.right, runtime)
 
-    if isinstance(node.op, ast.Add):
-        return left + right
-    elif isinstance(node.op, ast.Sub):
-        return left - right
-    elif isinstance(node.op, ast.Mult):
-        # Prevent creating excessively large data structures (e.g., [0] * 10000000000 or "a" * 10000000000)
-        seq_types = (list, tuple, str, bytes, bytearray)
-        if isinstance(left, seq_types) and isinstance(right, int) and not isinstance(right, bool) and right > 0:
-            if len(left) * right > MAX_COLLECTION_SIZE:
-                raise build_error(
-                    StatusCode.EXPRESSION_EVAL_ERROR,
-                    error_msg=f"operation would create collection exceeding "
-                              f"maximum size of {MAX_COLLECTION_SIZE}"
-                )
-        elif isinstance(right, seq_types) and isinstance(left, int) and not isinstance(left, bool) and left > 0:
-            if len(right) * left > MAX_COLLECTION_SIZE:
-                raise build_error(
-                    StatusCode.EXPRESSION_EVAL_ERROR,
-                    error_msg=f"operation would create collection exceeding "
-                              f"maximum size of {MAX_COLLECTION_SIZE}"
-                )
+    simple_op = _SIMPLE_BIN_OPS.get(type(node.op))
+    if simple_op is not None:
+        return simple_op(left, right)
+    if isinstance(node.op, ast.Mult):
+        _check_sequence_mult_limit(left, right)
         return left * right
-    elif isinstance(node.op, ast.Div):
-        return left / right
-    elif isinstance(node.op, ast.Mod):
-        return left % right
-    elif isinstance(node.op, ast.Pow):
-        # Prevent excessively large exponentiation operations
-        if isinstance(left, (int, float)) and isinstance(right, (int, float)):
-            if right > 100:  # Limit exponent size
-                raise build_error(
-                    StatusCode.EXPRESSION_EVAL_ERROR,
-                    error_msg="exponent too large in power operation"
-                )
-        return left ** right
-    elif isinstance(node.op, ast.FloorDiv):
-        return left // right
-    elif isinstance(node.op, ast.LShift):
-        if isinstance(left, int) and isinstance(right, int) and right > 1000:
+    if isinstance(node.op, ast.Pow):
+        if isinstance(left, (int, float)) and isinstance(right, (int, float)) and right > 100:
             raise build_error(
                 StatusCode.EXPRESSION_EVAL_ERROR,
-                error_msg="shift count too large in left-shift operation"
+                error_msg="exponent too large in power operation",
             )
+        return left ** right
+    if isinstance(node.op, ast.LShift):
+        _check_left_shift_limit(left, right)
         return left << right
-    elif isinstance(node.op, ast.RShift):
-        return left >> right
-    elif isinstance(node.op, ast.BitOr):
-        return left | right
-    elif isinstance(node.op, ast.BitXor):
-        return left ^ right
-    elif isinstance(node.op, ast.BitAnd):
-        return left & right
     raise build_error(
         StatusCode.EXPRESSION_EVAL_ERROR,
-        error_msg=f"unsupported binary operator: {type(node.op).__name__}"
+        error_msg=f"unsupported binary operator: {type(node.op).__name__}",
     )
 
 
