@@ -5,7 +5,7 @@ from typing import Any
 
 from pydantic import ConfigDict
 
-from openjiuwen.core.foundation.llm.schema.message import BaseMessage, AssistantMessage, ToolMessage
+from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, BaseMessage, ToolMessage
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 
 
@@ -172,32 +172,80 @@ class AssistantMessageChunk(AssistantMessage, BaseMessageChunk):
                     arguments=tc.arguments,
                     index=tc.index,
                     response_item_id=tc.response_item_id,
+                    provider_index=tc.provider_index,
                 ))
 
         if other.tool_calls:
             for incoming in other.tool_calls:
-                if merged_tool_calls:
-                    last = merged_tool_calls[-1]
-                    same_id = (last.id and incoming.id and last.id == incoming.id) or (not last.id or not incoming.id)
-                    if (same_id and hasattr(last, 'type') and last.type == 'function'
-                            and hasattr(incoming, 'type') and incoming.type == 'function'):
-                        merged_tool_calls[-1] = ToolCall(
-                            id=last.id or incoming.id,
-                            type=last.type or incoming.type,
-                            name=(last.name if last.name else incoming.name) or "",
-                            arguments=(last.arguments or "") + (incoming.arguments or ""),
-                            index=last.index,
-                            response_item_id=last.response_item_id or incoming.response_item_id,
-                        )
-                        continue
-                # otherwise, push as a new tool_call
+                # Locate the call this fragment belongs to. The provider's
+                # original streaming index (provider_index) is the routing key;
+                # it survives conflict renumbering that mutates the stored index.
+                # 1. Fragments of one call share the same id; match anywhere in
+                #    the accumulated list so interleaved parallel streams merge
+                #    into the right call.
+                # 2. An id-bearing fragment may also reveal the id of a call
+                #    whose earlier fragments were id-less: match by provider
+                #    index on id-less candidates only.
+                # 3. Id-less fragments carry the provider index; match by it,
+                #    scanning backwards so the most recent parallel call wins.
+                # 4. Neither id nor index: continue the most recent call.
+                target = None
+                if incoming.id:
+                    target = next((tc for tc in merged_tool_calls if tc.id == incoming.id), None)
+                    if target is None:
+                        for tc in reversed(merged_tool_calls):
+                            eff_index = tc.provider_index if tc.provider_index is not None else tc.index
+                            if not tc.id and (
+                                # Reveal the id of the id-less call streamed
+                                # under this provider index.
+                                eff_index == incoming.index
+                                # Providers that carry the id only on
+                                # continuation fragments omit the index: fall
+                                # back to the most recent id-less call still
+                                # awaiting its id instead of pushing a ghost
+                                # duplicate call with truncated arguments.
+                                or incoming.index is None
+                            ):
+                                target = tc
+                                break
+                elif incoming.index is not None:
+                    for tc in reversed(merged_tool_calls):
+                        eff_index = tc.provider_index if tc.provider_index is not None else tc.index
+                        if eff_index == incoming.index:
+                            target = tc
+                            break
+                elif merged_tool_calls:
+                    target = merged_tool_calls[-1]
+
+                type_conflict = target is not None and target.type and incoming.type and target.type != incoming.type
+                if target is not None and not type_conflict:
+                    position = next(i for i, tc in enumerate(merged_tool_calls) if tc is target)
+                    merged_tool_calls[position] = ToolCall(
+                        id=target.id or incoming.id,
+                        type=target.type or incoming.type,
+                        name=(target.name if target.name else incoming.name) or "",
+                        arguments=(target.arguments or "") + (incoming.arguments or ""),
+                        index=target.index if target.index is not None else incoming.index,
+                        response_item_id=target.response_item_id or incoming.response_item_id,
+                        provider_index=target.provider_index,
+                    )
+                    continue
+                # otherwise, push as a new tool_call; renumber onto the next free
+                # slot when the provider index collides with an already-accumulated
+                # call, so stored indexes stay unique. The original index is
+                # preserved in provider_index for later fragments.
+                used_indexes = {tc.index for tc in merged_tool_calls if tc.index is not None}
+                new_index = incoming.index
+                if new_index is None or new_index in used_indexes:
+                    new_index = max(used_indexes, default=-1) + 1
                 merged_tool_calls.append(ToolCall(
                     id=incoming.id,
                     type=incoming.type,
                     name=incoming.name,
                     arguments=incoming.arguments,
-                    index=len(merged_tool_calls),
+                    index=new_index,
                     response_item_id=incoming.response_item_id,
+                    provider_index=incoming.index,
                 ))
 
         merged_finish_reason = other.finish_reason if other.finish_reason != "null" else self.finish_reason

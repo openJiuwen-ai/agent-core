@@ -234,5 +234,6 @@ def test_turn_step_equal_output_reuses_original_and_short_circuit_builds_message
         "arguments": '{"query":"old"}',
         "index": None,
         "response_item_id": None,
+        "provider_index": None,
     }
     assert built.usage_metadata.input_tokens == 1

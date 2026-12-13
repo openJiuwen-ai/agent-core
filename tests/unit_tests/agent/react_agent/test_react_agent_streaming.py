@@ -17,6 +17,7 @@ from openjiuwen.core.common.exception.errors import FrameworkError
 from openjiuwen.core.foundation.llm import ToolCall
 from openjiuwen.core.foundation.llm.schema.message import UsageMetadata
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
+from openjiuwen.core.runner import Runner
 from openjiuwen.core.session.agent import create_agent_session
 from openjiuwen.core.single_agent.agents.react_agent import ReActAgent, ReActAgentConfig
 from openjiuwen.core.single_agent.rail.base import (
@@ -26,8 +27,6 @@ from openjiuwen.core.single_agent.rail.base import (
     ModelCallInputs,
 )
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
-from openjiuwen.core.runner import Runner
-
 from tests.unit_tests.fixtures.mock_llm import MockLLMModel, create_text_response
 
 
@@ -364,7 +363,8 @@ class TestReActAgentStreaming(unittest.IsolatedAsyncioTestCase):
             {
                 "tool_calls": [
                     {"id": "call_1", "type": "function", "name": "lookup",
-                     "arguments": '{"x": ', "index": None, "response_item_id": None}
+                     "arguments": '{"x": ', "index": None, "response_item_id": None,
+                     "provider_index": None}
                 ],
                 "result_type": "answer",
             },
@@ -374,7 +374,8 @@ class TestReActAgentStreaming(unittest.IsolatedAsyncioTestCase):
             {
                 "tool_calls": [
                     {"id": "call_1", "type": "function", "name": "",
-                     "arguments": "1}", "index": None, "response_item_id": None}
+                     "arguments": "1}", "index": None, "response_item_id": None,
+                     "provider_index": None}
                 ],
                 "result_type": "answer",
             },
