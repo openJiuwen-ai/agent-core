@@ -483,7 +483,7 @@ class OpenAIAccountModelClient(BaseModelClient):
         )
 
     def _request_headers(self, request_custom_headers: Optional[dict[str, Any]]) -> dict[str, str]:
-        return merge_request_headers(self._base_headers, request_custom_headers)
+        return merge_request_headers(self._refresh_base_headers(), request_custom_headers)
 
     async def _parse_content(self, content: str, output_parser: BaseOutputParser) -> Any:
         try:

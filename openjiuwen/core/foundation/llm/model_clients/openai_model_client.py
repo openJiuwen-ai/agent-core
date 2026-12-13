@@ -586,8 +586,10 @@ class OpenAIModelClient(BaseModelClient):
             base_headers: Optional[Mapping[str, Any]],
             request_headers: Optional[Mapping[str, Any]],
     ) -> dict[str, str]:
-        """Merge request-level headers with prebuilt config-level headers (request wins).
+        """Merge request-level headers with config-level headers (request wins).
 
+        ``base_headers`` is the per-request rebuild of the live
+        ``model_client_config.custom_headers`` (see ``_refresh_base_headers``).
         OpenRouter attribution headers are config-level only per the OpenRouter
         App Attribution spec, so request-level copies are dropped — but only for
         the openrouter profile; other endpoints pass request headers through.
@@ -1921,7 +1923,7 @@ class OpenAIModelClient(BaseModelClient):
             )
 
             effective_headers = self._build_request_headers(
-                self._base_headers,
+                self._refresh_base_headers(),
                 request_custom_headers,
             )
             if effective_headers:
@@ -2136,7 +2138,7 @@ class OpenAIModelClient(BaseModelClient):
                 params["stream_options"] = {"include_usage": True}
 
             effective_headers = self._build_request_headers(
-                self._base_headers,
+                self._refresh_base_headers(),
                 request_custom_headers,
             )
             if effective_headers:

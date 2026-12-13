@@ -24,6 +24,7 @@ from openjiuwen.core.common.logging import (
     llm_logger,
 )
 from openjiuwen.core.common.security.user_config import UserConfig
+from openjiuwen.core.foundation.llm.headers_helper import build_base_headers
 from openjiuwen.core.foundation.llm.output_parsers.output_parser import BaseOutputParser
 from openjiuwen.core.foundation.llm.schema.config import (
     LLMAuthMode,
@@ -427,6 +428,24 @@ class BaseModelClient(ABC):
         # the client fall back to the system default trust store (public CAs
         # like api.openai.com work out of the box); a user-provided ssl_cert is
         # loaded additively on top of the default store for self-signed endpoints.
+
+    def _refresh_base_headers(self) -> dict[str, str]:
+        """Rebuild config-level headers from the current ``custom_headers``.
+
+        ``custom_headers`` may be updated after construction — hosts refresh a
+        rotated Authorization snapshot on cached model instances (scheduled
+        tasks / team runtimes reuse clients across days). Serving requests from
+        the construction-time copy would keep sending stale credentials, so the
+        cached headers are rebuilt per call from the live config. Reassigning
+        ``_base_headers`` also keeps external readers (and hosts that patch it
+        directly) consistent. Every client that merges request headers onto
+        ``_base_headers`` must call this instead of reading the cached copy, so
+        credential rotation behaves identically across providers.
+        """
+        self._base_headers = build_base_headers(
+            custom_headers=self.model_client_config.custom_headers,
+        )
+        return self._base_headers
 
     @staticmethod
     def _convert_messages_to_dict(messages: Union[str, List[BaseMessage], List[dict]]) -> List[dict]:

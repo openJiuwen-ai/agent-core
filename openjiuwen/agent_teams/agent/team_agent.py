@@ -880,6 +880,18 @@ class TeamAgent(BaseAgent):
                 team_spec.model_pool = []
         if ctx is not None:
             self._refresh_context_member_model_from_pool(ctx)
+        # The live native belongs to the current cycle and is intentionally not
+        # rebuilt (F_84). Merge the refreshed leader model into the next
+        # native-rebuild blueprint so host-rotated model credentials take effect
+        # on the next cycle instead of the first-mount snapshot; the harness
+        # keeps its derived rails / workspace and merges model only. Leader-only
+        # scope: member harnesses keep their first-mount blueprint and take
+        # refreshed credentials from the mounted spec on their next
+        # configure/spawn (deliberately left out of this change).
+        leader_spec = mounted.agents.get("leader")
+        refresh_agent_spec = getattr(self.harness, "refresh_agent_spec", None)
+        if leader_spec is not None and callable(refresh_agent_spec):
+            refresh_agent_spec(leader_spec)
         team_logger.info(
             "[{}] apply_runtime_capabilities: mounted spec/pool refreshed; "
             "live DeepAgent/harness model and skills stay until next configure/spawn",
