@@ -6,6 +6,7 @@ from copy import deepcopy
 from jsonschema import validate as jsonschema_validate, ValidationError as JsonSchemaValidationError
 from pydantic import BaseModel, create_model, Field, ConfigDict
 from pydantic.fields import FieldInfo
+from pydantic_core import PydanticUndefined
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import ValidationError, build_error
@@ -481,7 +482,7 @@ class SchemaUtils:
                     field_info = model_fields[field_name]
 
                     # Add default value if available
-                    if field_info.default is not None:
+                    if field_info.default is not None and field_info.default is not PydanticUndefined:
                         field_schema["default"] = field_info.default
 
                     # Add type information if missing
