@@ -230,6 +230,8 @@ class openjiuwen.core.session.checkpointer.PersistenceCheckpointer(kv_store: Bas
 >>> # 使用 checkpointer 进行状态管理
 ```
 
+停止 checkpoint 写入后可调用 `await checkpointer.close()`。Provider 自有的 SQLite 引擎先执行 PASSIVE WAL checkpoint，再回收连接池。由调用方提供的引擎仍由调用方管理。
+
 ## class openjiuwen.core.session.checkpointer.CheckpointerFactory
 
 ```python

@@ -230,6 +230,8 @@ Persistence-based checkpoint implementation using the `BaseKVStore` interface fo
 >>> # Use checkpointer for state management
 ```
 
+Call `await checkpointer.close()` after checkpoint writers have stopped. For a provider-owned SQLite engine, this runs a passive WAL checkpoint before disposing the pool. An engine supplied by the caller remains owned by the caller.
+
 ## class openjiuwen.core.session.checkpointer.CheckpointerFactory
 
 ```python
