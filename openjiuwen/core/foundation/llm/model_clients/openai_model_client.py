@@ -388,18 +388,22 @@ def _parse_gateway_stream_line(
     )
     raw_tool_calls = delta.get("tool_calls") or message.get("tool_calls") or []
     tool_calls = []
-    for fallback_index, raw_tool_call in enumerate(raw_tool_calls):
+    for raw_tool_call in raw_tool_calls:
         if not isinstance(raw_tool_call, dict):
             continue
         function = raw_tool_call.get("function")
         if not isinstance(function, dict):
             continue
+        # Keep the provider's index and leave it unset when the provider omits
+        # it. A frame-local position is not a stable identifier across frames:
+        # a one-call frame would report 0 for every call, so later fragments
+        # would be matched to the first call that happens to carry index 0.
         tool_calls.append(ToolCall(
             id=str(raw_tool_call.get("id") or ""),
             type=str(raw_tool_call.get("type") or "function"),
             name=str(function.get("name") or ""),
             arguments=str(function.get("arguments") or ""),
-            index=raw_tool_call.get("index", fallback_index),
+            index=raw_tool_call.get("index"),
         ))
     finish_reason = choice.get("finish_reason") or "null"
     return AssistantMessageChunk(
