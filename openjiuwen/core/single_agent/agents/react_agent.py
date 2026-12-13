@@ -455,6 +455,10 @@ _SOFT_STOP_TODO_SNAPSHOT_KEY = "__step_todo_snapshot__"
 _TOOL_ARTIFACT_PATH_RE = re.compile(
     r"(?:[A-Za-z]:[\\/][^\s\"'`]+|[~/][\w.\-/]+)\.[A-Za-z][A-Za-z0-9]{1,4}"
 )
+# ⑤: keep the exhausted soft-stop output useful without dumping the whole
+# reply. Long-task answers (OCR/QR/question lists) live in assistant content,
+# not in tool artifact paths.
+_SOFT_STOP_PARTIAL_CONTENT_MAX_CHARS = 400
 
 
 def _soft_stop_partial_result_summary(
@@ -507,6 +511,25 @@ def _soft_stop_partial_result_summary(
         messages = context.get_messages() or []
     except Exception:
         messages = []
+    # ⑤: answers produced for a long task often live in assistant content,
+    # not in tool artifact paths (OCR/QR tasks list the answers in the reply).
+    # Without this the exhausted error is a bare apology even though the agent
+    # already produced user-visible results. Keep the last substantive reply
+    # only, truncated — never the reasoning stream.
+    last_content = ""
+    for message in reversed(messages):
+        if not isinstance(message, AssistantMessage):
+            continue
+        text = getattr(message, "content", None)
+        if isinstance(text, str) and _has_semantic_text(text):
+            last_content = text.strip()
+            break
+    if last_content:
+        if len(last_content) > _SOFT_STOP_PARTIAL_CONTENT_MAX_CHARS:
+            last_content = (
+                last_content[:_SOFT_STOP_PARTIAL_CONTENT_MAX_CHARS].rstrip() + "…"
+            )
+        lines.append("最近输出：" + last_content)
     for message in reversed(messages):
         if len(artifacts) >= max_tool_artifacts:
             break
@@ -3604,6 +3627,15 @@ class ReActAgent(BaseAgent):
                                             ctx.has_pending_steering(),
                                         )
                                         continue
+                                    logger.warning(
+                                        "[ReActAgent] soft-stop recovery exhausted "
+                                        "session_id=%s iteration=%s budget=%s "
+                                        "reasoning_present=%s",
+                                        session.get_session_id(),
+                                        iteration + 1,
+                                        budget,
+                                        bool(reasoning),
+                                    )
                                     await context.add_messages(
                                         UserMessage(
                                             content=(
@@ -3721,6 +3753,13 @@ class ReActAgent(BaseAgent):
                             # A tool-call turn means the model recovered; a later
                             # isolated empty turn gets a fresh retry budget.
                             _empty_response_retry_count = 0
+                            # Same for the soft-stop bounded-continue budget: it
+                            # bounds a *consecutive* soft-stop streak, not the
+                            # whole invocation. Without this reset one early
+                            # soft-stop in a long task would leave a later
+                            # isolated soft-stop (after productive tool work)
+                            # with no recovery budget and hard-fail the run.
+                            ctx.extra.pop(SOFT_STOP_CONTINUE_COUNT_KEY, None)
 
                             results = await self._execute_tool_call(ctx, ai_message.tool_calls, session, context)
 
