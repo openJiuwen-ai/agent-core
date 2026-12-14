@@ -671,7 +671,7 @@ class QuestionerDirectReplyHandler:
         # the round it came from.
         configured_names = {item.field_name for item in self._config.field_names}
         for k, v in key_fields.items():
-            if v and k in configured_names:
+            if QuestionerUtils.is_valid_value(v) and k in configured_names:
                 self._state.extracted_key_fields.update({k: v})
 
     def _update_param_default_value(self, output: OutputCache):
@@ -680,7 +680,7 @@ class QuestionerDirectReplyHandler:
         for param in self._config.field_names:
             param_name = param.field_name
             default_value = param.default_value
-            if default_value and param_name not in extracted_key_fields:
+            if QuestionerUtils.is_valid_value(default_value) and param_name not in extracted_key_fields:
                 result.update({param_name: default_value})
         output.key_fields.update(result)
 
@@ -717,7 +717,7 @@ class QuestionerDirectReplyHandler:
         # message written back to the context, not just out of the state.
         configured_names = {item.field_name for item in self._config.field_names}
         for k, v in extracted_key_fields.items():
-            if v and k in configured_names:
+            if QuestionerUtils.is_valid_value(v) and k in configured_names:
                 output.key_fields.update({k: v})
 
         self._update_state_of_key_fields(extracted_key_fields)

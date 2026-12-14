@@ -494,6 +494,67 @@ class TestQuestionComp:
         assert "Please provide" in result_en
         assert "请您提供" in result_zh
 
+    @patch("openjiuwen.core.workflow.components.llm.questioner_comp."
+           "QuestionerDirectReplyHandler._invoke_llm_for_extraction")
+    @patch("openjiuwen.core.workflow.components.llm.questioner_comp.QuestionerDirectReplyHandler._build_llm_inputs")
+    @patch("openjiuwen.core.workflow.components.llm.questioner_comp.QuestionerExecutable._init_prompt")
+    @patch("openjiuwen.core.foundation.llm.model.Model")
+    def test_questioner_preserves_falsy_extracted_and_default_values(
+        self, mock_get_model, mock_init_prompt, mock_llm_inputs, mock_extraction
+    ):
+        """Falsy valid values (0, 0.0, False) and falsy defaults must not be dropped."""
+        mock_get_model.return_value = MockLLMModel()
+        mock_init_prompt.return_value = PromptTemplate(name="test", content=[])
+        mock_llm_inputs.return_value = []
+        mock_extraction.return_value = {"count": 0, "discount": 0.0, "is_vip": False}
+
+        context = Session(session_id="test_falsy_values")
+        flow = Workflow()
+        key_fields = [
+            FieldInfo(field_name="count", description="Count", type="integer", required=True),
+            FieldInfo(field_name="discount", description="Discount", type="number", required=True),
+            FieldInfo(field_name="is_vip", description="VIP", type="boolean", required=True),
+            FieldInfo(field_name="retries", description="Retries", type="integer", required=False, default_value=0),
+            FieldInfo(field_name="notify", description="Notify", type="boolean", required=False, default_value=False),
+        ]
+        questioner_config = QuestionerConfig(
+            model_config=_create_model_request_config(),
+            model_client_config=_create_model_client_config(),
+            question_content="",
+            extract_fields_from_response=True,
+            field_names=key_fields,
+            with_chat_history=False,
+            accept_language="en",
+        )
+        questioner_component = QuestionerComponent(questioner_comp_config=questioner_config)
+        flow.set_start_comp("s", Start(), inputs_schema={"query": "${query}"})
+        flow.set_end_comp(
+            "e",
+            End(),
+            inputs_schema={
+                "count": "${questioner.count}",
+                "discount": "${questioner.discount}",
+                "is_vip": "${questioner.is_vip}",
+                "retries": "${questioner.retries}",
+                "notify": "${questioner.notify}",
+            },
+        )
+        flow.add_workflow_comp("questioner", questioner_component, inputs_schema={"query": "${s.query}"})
+        flow.add_connection("s", "questioner")
+        flow.add_connection("questioner", "e")
+
+        result = self.invoke_workflow({"query": "zero items, no discount, not vip"}, context, flow)
+        assert result.state == WorkflowExecutionState.COMPLETED
+        assert result.result == {
+            "output": {
+                "count": 0,
+                "discount": 0.0,
+                "is_vip": False,
+                "retries": 0,
+                "notify": False,
+            }
+        }
+
 
 class TestQuestionerStream:
 
