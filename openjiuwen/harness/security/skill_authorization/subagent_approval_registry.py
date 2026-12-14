@@ -33,7 +33,31 @@ class SubagentApprovalCapacityError(RuntimeError):
 
 
 class SubagentApprovalTimeout(asyncio.TimeoutError):
-    """A displayed approval card reached its response TTL."""
+    """A displayed approval card reached its response TTL.
+
+    ``phase`` distinguishes the timeout position: ``response`` (card displayed,
+    user did not answer), ``queue`` (never dispatched) and ``dispatch`` (sender
+    did not finish). Callers use it to decide whether a rejection fingerprint
+    may be recorded; older pins without ``phase`` behave as ``response``.
+    """
+
+    def __init__(self, *args: object, phase: str = "response") -> None:
+        super().__init__(*args)
+        self.phase = phase
+
+
+class SubagentApprovalQueueTimeout(SubagentApprovalTimeout):
+    """A queued approval never reached dispatch before its deadline."""
+
+    def __init__(self, *args: object) -> None:
+        super().__init__(*args, phase="queue")
+
+
+class SubagentApprovalDispatchTimeout(SubagentApprovalTimeout):
+    """Approval dispatch (sender) did not finish before its deadline."""
+
+    def __init__(self, *args: object) -> None:
+        super().__init__(*args, phase="dispatch")
 
 
 class SubagentApprovalKind(str, Enum):
@@ -183,7 +207,7 @@ class SubagentApprovalRegistry:
             if remaining <= 0:
                 # Never dispatched: nothing to expire on the UI side.
                 self._discard_pending(approval_id, future)
-                raise SubagentApprovalTimeout(
+                raise SubagentApprovalQueueTimeout(
                     "delegated approval queue wait timed out",
                 )
             try:
@@ -191,7 +215,7 @@ class SubagentApprovalRegistry:
                 lock_acquired = True
             except asyncio.TimeoutError as exc:
                 self._discard_pending(approval_id, future)
-                raise SubagentApprovalTimeout(
+                raise SubagentApprovalQueueTimeout(
                     "delegated approval queue wait timed out",
                 ) from exc
             try:
@@ -202,7 +226,7 @@ class SubagentApprovalRegistry:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     self._discard_pending(approval_id, future)
-                    raise SubagentApprovalTimeout(
+                    raise SubagentApprovalDispatchTimeout(
                         "delegated approval dispatch timed out",
                     )
                 sender_task = asyncio.create_task(sender(request))
@@ -217,7 +241,7 @@ class SubagentApprovalRegistry:
                     await asyncio.gather(sender_task, return_exceptions=True)
                     self._discard_pending(approval_id, future)
                     await self._notify_expiry(expiry_sender, request, "timeout")
-                    raise SubagentApprovalTimeout(
+                    raise SubagentApprovalDispatchTimeout(
                         "delegated approval dispatch timed out",
                     )
                 if future in done:

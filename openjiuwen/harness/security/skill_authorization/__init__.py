@@ -60,6 +60,8 @@ from .subagent_approval_registry import (
     SubagentApprovalKind,
     SubagentApprovalRegistry,
     SubagentApprovalRequest,
+    SubagentApprovalDispatchTimeout,
+    SubagentApprovalQueueTimeout,
     SubagentApprovalTimeout,
     get_subagent_approval_registry,
 )
@@ -96,6 +98,8 @@ __all__ = [
     "SubagentApprovalRegistry",
     "SubagentApprovalRequest",
     "SubagentApprovalTimeout",
+    "SubagentApprovalQueueTimeout",
+    "SubagentApprovalDispatchTimeout",
     "get_subagent_approval_registry",
     # Manifest
     "load_skill_manifest",

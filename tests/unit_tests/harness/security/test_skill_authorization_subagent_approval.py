@@ -11,7 +11,9 @@ import pytest
 from openjiuwen.harness.security.skill_authorization.subagent_approval_registry import (
     SubagentApprovalCancelled,
     SubagentApprovalCapacityError,
+    SubagentApprovalDispatchTimeout,
     SubagentApprovalKind,
+    SubagentApprovalQueueTimeout,
     SubagentApprovalRegistry,
     SubagentApprovalTimeout,
     get_subagent_approval_registry,
@@ -314,7 +316,7 @@ async def test_queued_same_scope_request_times_out_waiting_for_lock() -> None:
     )
     await asyncio.wait_for(first_sent.wait(), timeout=1.0)
 
-    with pytest.raises(SubagentApprovalTimeout, match="queue wait timed out"):
+    with pytest.raises(SubagentApprovalQueueTimeout, match="queue wait timed out"):
         await registry.request(
             kind=_kind(),
             session_id="session-1",
@@ -339,7 +341,7 @@ async def test_hanging_sender_times_out_instead_of_holding_lock() -> None:
     async def hanging_sender(_request) -> None:
         await release.wait()
 
-    with pytest.raises(SubagentApprovalTimeout, match="dispatch timed out"):
+    with pytest.raises(SubagentApprovalDispatchTimeout, match="dispatch timed out"):
         await registry.request(
             kind=_kind(),
             session_id="session-1",
