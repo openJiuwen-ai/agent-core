@@ -387,6 +387,50 @@ def test_gateway_parser_preserves_streamed_tool_calls():
     assert chunk.tool_calls[0].arguments == '{"file_path":"test.py"}'
 
 
+def test_gateway_parser_leaves_missing_tool_call_index_unset():
+    payload = json.dumps({
+        "choices": [{
+            "delta": {
+                "tool_calls": [{
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": ""},
+                }],
+            },
+            "finish_reason": None,
+        }]
+    })
+
+    chunk = _parse_gateway_stream_line(f"data: {payload}")
+
+    assert chunk is not None
+    assert chunk.tool_calls is not None
+    assert chunk.tool_calls[0].index is None
+
+
+def test_gateway_streamed_tool_calls_without_index_keep_arguments_separate():
+    frames = [
+        {"id": "call-1", "type": "function", "function": {"name": "read_file", "arguments": ""}},
+        {"id": "", "function": {"arguments": '{"file_path":"a.txt"}'}},
+        {"id": "call-2", "type": "function", "function": {"name": "write_file", "arguments": ""}},
+        {"id": "", "function": {"arguments": '{"file_path":"b.txt"}'}},
+    ]
+
+    merged = None
+    for frame in frames:
+        chunk = _parse_gateway_stream_line(json.dumps({
+            "choices": [{"delta": {"tool_calls": [frame]}, "finish_reason": None}],
+        }))
+        assert chunk is not None
+        merged = chunk if merged is None else merged + chunk
+
+    assert [tc.id for tc in merged.tool_calls] == ["call-1", "call-2"]
+    assert [tc.arguments for tc in merged.tool_calls] == [
+        '{"file_path":"a.txt"}',
+        '{"file_path":"b.txt"}',
+    ]
+
+
 def test_gateway_parser_surfaces_nested_upstream_error():
     line = "data: " + json.dumps({
         "message": json.dumps({
