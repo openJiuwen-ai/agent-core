@@ -126,6 +126,7 @@ robustness_prompts_cn: dict[str, str] = {
     "repeat_tool_recoverable_critical": (
         "{member_name} 的工具 {tool_name} 因前置条件未满足已连续失败 {count} 次，停止重试"
     ),
+    "repeat_tool_last_error_suffix": "；最后一次错误：{last_error}",
     "thinking_loop_lock_judge_intro": (
         "检测到思考/输出陷入重复循环（检测模式={mode}，重复 **{count}** 次）。"
         "请阅读下方重复片段并判断是否属于正常表达："
@@ -366,6 +367,7 @@ robustness_prompts_en: dict[str, str] = {
         "{member_name}'s tool {tool_name} has failed {count} times in a row "
         "on unmet preconditions, stopping retries"
     ),
+    "repeat_tool_last_error_suffix": "; last error: {last_error}",
     "thinking_loop_lock_judge_intro": (
         "Thinking/output stuck in a repeat loop (mode={mode}, **{count}** repeats). "
         "Review the repeated excerpt below and judge whether it is expected:"
@@ -641,6 +643,7 @@ def _repeat_tool_fields(anomaly: Anomaly) -> dict[str, Any]:
         "tool_name": tool or anomaly.member_name or "",
         "count": int(evidence.get("count") or 0),
         "tool_arguments": str(evidence.get("tool_arguments") or ""),
+        "last_error": str(evidence.get("last_error") or ""),
     }
 
 
@@ -728,7 +731,19 @@ def critical_text_for(anomaly: Anomaly, locale: str = "cn") -> str:
     evidence = anomaly.evidence or {}
     msg_key = evidence.get("msg_key") or ""
     template_key = _CRITICAL_BY_EVIDENCE.get(msg_key, msg_key)
-    return render(template_key, locale, **_repeat_tool_fields(anomaly))
+    fields = _repeat_tool_fields(anomaly)
+    text = render(template_key, locale, **fields)
+    last_error = fields.get("last_error") or ""
+    # 追加底层原因：避免「模型重复调用工具」掩盖「本地文件故障 / cmd 缺命令」
+    # 等真实诱因。仅在 repeat_tool 的 CRITICAL 携带 last_error 时生效。
+    # 后缀必须走 _LOCALES 双语表，避免 en 会话拼出中文分号与中文标签。
+    if last_error:
+        text = text + render(
+            "repeat_tool_last_error_suffix",
+            locale,
+            last_error=last_error,
+        )
+    return text
 
 
 def generic_steer_text_for(anomaly: Anomaly, locale: str = "cn") -> str:
