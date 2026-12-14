@@ -11,6 +11,7 @@ parsing is handled by :mod:`responses_utils`.
 from __future__ import annotations
 
 import asyncio
+import http.cookiejar
 import threading
 from contextlib import AsyncExitStack
 from typing import Any, AsyncIterator, Callable, Hashable, Iterable, Optional, Union
@@ -43,6 +44,13 @@ async def _close_quietly(client: httpx.AsyncClient) -> bool:
         logger.warning("Error closing shared Responses HTTP client: %s", exc)
         return False
     return True
+
+
+class _NoCookies(http.cookiejar.DefaultCookiePolicy):
+    """Stores no cookie, so no cookie is sent back."""
+
+    def set_ok(self, cookie: http.cookiejar.Cookie, request: Any) -> bool:
+        return False
 
 
 class SharedResponsesClients:
@@ -310,7 +318,13 @@ class OpenAIAccountResponsesTransport:
         return self._client
 
     def _make_client(self) -> httpx.AsyncClient:
-        kwargs: dict[str, Any] = {"timeout": self._request_timeout()}
+        kwargs: dict[str, Any] = {
+            "timeout": self._request_timeout(),
+            # Keep no cookies. Each request carries its own token, and a cookie
+            # kept by a shared client would go out with the next caller's token
+            # (another account logged in to the same token store, say).
+            "cookies": http.cookiejar.CookieJar(policy=_NoCookies()),
+        }
         if self._transport is not None:
             kwargs["transport"] = self._transport
         else:

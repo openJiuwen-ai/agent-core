@@ -282,7 +282,7 @@ class openjiuwen.core.foundation.llm.model_clients.openai_account_model_client.O
 
 继承 `BaseModelClient`，对接 OpenAI 账户后端（`chatgpt.com/backend-api/codex`）。该 provider 不要求在 `ModelClientConfig` 中配置 `api_key`，而是在请求时通过 `OpenAIAccountAuthManager` 从本地 OAuth 凭据存储中解析访问令牌，并在令牌过期时自动刷新；实现 `invoke`、`stream`，支持 tool_calls、output_parser。
 
-该客户端维护进程级 httpx 长连接客户端缓存，每个基础地址、`verify_ssl`、`ssl_cert`、令牌存储（`auth_path`）和事件循环各一个，因此位于不同令牌存储中的账户不会共用客户端及其 Cookie。`connection_key`、`aclose`、`aclose_connections` 与 `use_shared_llm_http_client` 的用法与 `OpenAIModelClient` 相同。对于未配置 auth manager 的配置，`aclose_connections` 还会关闭默认令牌存储解析到其他文件时创建的客户端（例如 `OPENJIUWEN_AUTH_FILE` 或 `OPENJIUWEN_HOME` 变更之前创建的客户端，或相对路径在其他工作目录下解析时创建的客户端）。
+该客户端维护进程级 httpx 长连接客户端缓存，每个基础地址、`verify_ssl`、`ssl_cert`、令牌存储（`auth_path`）和事件循环各一个，因此位于不同令牌存储中的账户不会共用客户端。这些客户端不保存 Cookie，因此同一令牌存储改为登录其他账户后，不会发送前一账户的 Cookie。`connection_key`、`aclose`、`aclose_connections` 与 `use_shared_llm_http_client` 的用法与 `OpenAIModelClient` 相同。对于未配置 auth manager 的配置，`aclose_connections` 还会关闭默认令牌存储解析到其他文件时创建的客户端（例如 `OPENJIUWEN_AUTH_FILE` 或 `OPENJIUWEN_HOME` 变更之前创建的客户端，或相对路径在其他工作目录下解析时创建的客户端）。
 
 **参数**：
 

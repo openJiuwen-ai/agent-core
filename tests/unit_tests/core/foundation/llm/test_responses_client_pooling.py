@@ -104,6 +104,18 @@ class _Endpoint:
         """Patch OpenAIAccountResponsesTransport so every client it builds talks to this endpoint."""
         return patch.object(OpenAIAccountResponsesTransport, "_make_client", self.make_client)
 
+    def serve_real_clients(self):
+        """Like serve, but the transports build their clients as in production; only the network is faked."""
+        make_client = OpenAIAccountResponsesTransport._make_client
+
+        def make_real_client(transport: OpenAIAccountResponsesTransport) -> httpx.AsyncClient:
+            transport._transport = httpx.MockTransport(self.handler)
+            client = make_client(transport)
+            self.clients.append(client)
+            return client
+
+        return patch.object(OpenAIAccountResponsesTransport, "_make_client", make_real_client)
+
     def read_timeouts(self) -> list[float]:
         return [request.extensions["timeout"]["read"] for request in self.requests]
 
@@ -127,12 +139,14 @@ def _make_model(use_shared: bool = True, api_key: str = "sk-test") -> Model:
 
 
 class _FakeAuthManager:
+    token = "access-token"
+
     def __init__(self, auth_path: str | None = None):
         if auth_path is not None:
             self.auth_path = auth_path
 
     def resolve_access_token(self, *, force_refresh: bool = False) -> str:
-        return "access-token"
+        return self.token
 
 
 def _account_config(use_shared: bool = True, auth_manager: _FakeAuthManager | None = None) -> ModelClientConfig:
@@ -472,22 +486,39 @@ class TestOpenAIAccountClientPooling:
         assert endpoint.clients[0].is_closed is not use_shared
 
     @pytest.mark.asyncio
-    async def test_accounts_never_share_a_client_or_its_cookies(self):
-        # The backend sets a cookie; a shared client would send it with every account's requests.
+    async def test_accounts_never_share_a_client_and_no_client_sends_a_cookie(self):
+        # The backend sets a cookie; a client that kept it would send it with the next call.
         endpoint = _Endpoint(set_cookie="session=first-account")
         first = _make_account_client(auth_manager=_FakeAuthManager(auth_path="first.json"))
         second = _make_account_client(auth_manager=_FakeAuthManager(auth_path="second.json"))
         no_store = _make_account_client(auth_manager=_FakeAuthManager())
         first_again = _make_account_client(auth_manager=_FakeAuthManager(auth_path="first.json"))
 
-        with endpoint.serve():
+        with endpoint.serve_real_clients():
             for client in (first, second, no_store, first_again):
                 await client.invoke("hi")
 
         # One client per account; the same token store is the same account.
         assert len(endpoint.clients) == 3
         cookies = [request.headers.get("cookie") for request in endpoint.requests]
-        assert cookies == [None, None, None, "session=first-account"]
+        assert cookies == [None, None, None, None]
+
+    @pytest.mark.asyncio
+    async def test_no_cookie_goes_out_after_another_account_logs_in_to_the_same_store(self):
+        endpoint = _Endpoint(set_cookie="session=first-account")
+        manager = _FakeAuthManager(auth_path="store.json")
+        client = _make_account_client(auth_manager=manager)
+
+        with endpoint.serve_real_clients():
+            await client.invoke("hi")
+            manager.token = "second-account-token"  # another account logs in to the same store
+            await client.invoke("hi")
+
+        # The same shared client serves both accounts, and sends no cookie of the first.
+        assert len(endpoint.clients) == 1
+        tokens = [request.headers["authorization"] for request in endpoint.requests]
+        assert tokens == ["Bearer access-token", "Bearer second-account-token"]
+        assert [request.headers.get("cookie") for request in endpoint.requests] == [None, None]
 
     def test_connection_key_cleans_the_address_and_the_store_path(self, tmp_path):
         config = _account_config(auth_manager=_FakeAuthManager(auth_path=str(tmp_path / "store" / "auth.json")))

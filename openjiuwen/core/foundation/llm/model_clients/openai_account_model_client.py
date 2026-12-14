@@ -575,8 +575,9 @@ class OpenAIAccountModelClient(BaseModelClient):
         """Connection identity used to bucket/reuse cached HTTP clients.
 
         The key is the base address (cleaned as the request address is), the
-        TLS settings and the account. A shared client keeps the cookies the
-        backend sets, so accounts in different token stores never share one.
+        TLS settings and the account, so accounts in different token stores
+        never share a client. The clients keep no cookies, so after another
+        account logs in to the same store, no cookie of the first is sent.
         The auth manager exposes no account id, so the account is its token
         store (``auth_path``, compared after resolving the path): one store
         holds one account's tokens. A config without an auth manager is keyed
