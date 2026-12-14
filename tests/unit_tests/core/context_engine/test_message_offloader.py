@@ -737,3 +737,27 @@ class TestMessageOffloader:
         assert isinstance(result[2], OffloadMixin)
         assert not isinstance(result[6], OffloadMixin)
         assert not isinstance(result[8], OffloadMixin)
+
+    @pytest.mark.asyncio
+    async def test_keep_last_round_protects_first_active_tool_round_without_prior_final_reply(self):
+        """When no prior final assistant reply exists, keep_last_round must protect the active round."""
+        config = MessageOffloaderConfig(
+            messages_threshold=4,
+            large_message_threshold=30,
+            trim_size=10,
+            offload_message_type=["tool"],
+            messages_to_keep=None,
+            keep_last_round=True,
+        )
+        ctx = await create_context_with_offloader(config)
+        msgs = [
+            UserMessage(content="u1"),
+            AssistantMessage(content="call-1", tool_calls=create_tool_call_list(["tc-1"])),
+            ToolMessage(content="ACTIVE_TOOL_1_" + "Y" * 100, tool_call_id="tc-1"),
+            AssistantMessage(content="call-2", tool_calls=create_tool_call_list(["tc-2"])),
+            ToolMessage(content="ACTIVE_TOOL_2_" + "Z" * 100, tool_call_id="tc-2"),
+        ]
+        await ctx.add_messages(msgs)
+        result = ctx.get_messages()
+        assert not isinstance(result[2], OffloadMixin)
+        assert not isinstance(result[4], OffloadMixin)
