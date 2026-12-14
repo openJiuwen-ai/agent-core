@@ -71,3 +71,31 @@ async def test_model_stream_is_closed_when_the_streaming_loop_stops():
     assert answers[-1]["output"] == "inspector failed" and answers[-1]["result_type"] == "error"
     assert len(llm.streams) == 1, "the model was streamed once"
     assert llm.closed == 1, "the model stream is closed, not left for garbage collection"
+
+
+class ModelWhoseCloseFails(StreamingModel):
+    """A wrapper model whose own cleanup fails when its stream is closed early."""
+
+    async def _chunks(self):
+        try:
+            yield AssistantMessageChunk(content="partial")
+            yield AssistantMessageChunk(content="never read")
+        finally:
+            self.closed += 1
+            raise RuntimeError("close failed")
+
+
+@pytest.mark.asyncio
+async def test_a_failing_close_does_not_replace_the_error_that_stopped_the_loop():
+    agent = make_agent()
+    agent._recover_from_model_exception = AsyncMock(return_value=False)
+    await agent.register_rail(FailingInspector())
+    llm = ModelWhoseCloseFails()
+
+    with patch.object(agent, "_get_llm", return_value=llm):
+        chunks = [chunk async for chunk in agent.stream({"query": "hello"})]
+
+    answers = [chunk.payload for chunk in chunks if getattr(chunk, "type", None) == "answer"]
+    # The close failure is only logged; the inspector's error still ends the call.
+    assert answers[-1]["output"] == "inspector failed" and answers[-1]["result_type"] == "error"
+    assert llm.closed == 1
