@@ -157,9 +157,9 @@ class SqlMessageStore(BaseMessageStore):
             List[Tuple[BaseMessage, MessageMetadata]]: List of (message object, message metadata) tuples
         """
         filters = {}
-        if message_filter.get('user_id'):
+        if message_filter.get('user_id') is not None:
             filters['user_id'] = message_filter['user_id']
-        if message_filter.get('scope_id'):
+        if message_filter.get('scope_id') is not None:
             filters['scope_id'] = message_filter['scope_id']
         if message_filter.get('session_id') is not None:
             filters['session_id'] = message_filter['session_id']
@@ -236,11 +236,11 @@ class SqlMessageStore(BaseMessageStore):
             int: Number of messages deleted
         """
         conditions = {}
-        if message_filter.get('user_id'):
+        if message_filter.get('user_id') is not None:
             conditions['user_id'] = message_filter['user_id']
-        if message_filter.get('scope_id'):
+        if message_filter.get('scope_id') is not None:
             conditions['scope_id'] = message_filter['scope_id']
-        if message_filter.get('session_id'):
+        if message_filter.get('session_id') is not None:
             conditions['session_id'] = message_filter['session_id']
 
         count = await self.count_messages(message_filter)
@@ -260,11 +260,11 @@ class SqlMessageStore(BaseMessageStore):
             int: Number of messages
         """
         filters = {}
-        if message_filter.get('user_id'):
+        if message_filter.get('user_id') is not None:
             filters['user_id'] = message_filter['user_id']
-        if message_filter.get('scope_id'):
+        if message_filter.get('scope_id') is not None:
             filters['scope_id'] = message_filter['scope_id']
-        if message_filter.get('session_id'):
+        if message_filter.get('session_id') is not None:
             filters['session_id'] = message_filter['session_id']
 
         messages = await self.sql_db_store.get_with_sort(

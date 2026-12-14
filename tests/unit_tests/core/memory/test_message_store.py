@@ -427,5 +427,88 @@ class TestLongTermMemoryMessageStore:
         assert len(recent) == 0
 
 
+class TestEmptyIdFilters:
+    """Empty-string user_id/scope_id/session_id must filter, not mean "no filter"."""
+
+    @staticmethod
+    async def _add(store, user_id, scope_id, session_id, content):
+        await store.add_message({
+            'message': UserMessage(content=content),
+            'user_id': user_id,
+            'scope_id': scope_id,
+            'session_id': session_id,
+        })
+
+    @pytest.mark.asyncio
+    async def test_get_messages_with_empty_ids_does_not_cross_users(self, sql_message_store):
+        await self._add(sql_message_store, "user1", "scope1", "session1", "other")
+        await self._add(sql_message_store, "", "", "session1", "empty")
+
+        messages = await sql_message_store.get_messages(
+            {'user_id': "", 'scope_id': ""}, limit=10
+        )
+
+        assert [m.content for m, _ in messages] == ["empty"]
+
+    @pytest.mark.asyncio
+    async def test_get_messages_with_none_ids_keeps_previous_behavior(self, sql_message_store):
+        await self._add(sql_message_store, "user1", "scope1", "session1", "one")
+        await self._add(sql_message_store, "user2", "scope2", "session2", "two")
+
+        messages = await sql_message_store.get_messages(
+            {'user_id': None, 'scope_id': None, 'session_id': None}, limit=10
+        )
+
+        assert {m.content for m, _ in messages} == {"one", "two"}
+
+    @pytest.mark.asyncio
+    async def test_count_messages_with_empty_ids(self, sql_message_store):
+        await self._add(sql_message_store, "user1", "scope1", "session1", "other")
+        await self._add(sql_message_store, "", "", "session1", "empty")
+
+        assert await sql_message_store.count_messages({'user_id': "", 'scope_id': ""}) == 1
+
+    @pytest.mark.asyncio
+    async def test_delete_messages_with_empty_ids_only_deletes_matching(self, sql_message_store):
+        await self._add(sql_message_store, "user1", "scope1", "session1", "other")
+        await self._add(sql_message_store, "", "", "session1", "empty")
+
+        deleted = await sql_message_store.delete_messages({'user_id': "", 'scope_id': ""})
+
+        assert deleted == 1
+        remaining = await sql_message_store.get_messages(
+            {'user_id': "user1", 'scope_id': "scope1"}, limit=10
+        )
+        assert [m.content for m, _ in remaining] == ["other"]
+
+    @pytest.mark.asyncio
+    async def test_delete_messages_with_empty_session_only_deletes_that_session(self, sql_message_store):
+        await self._add(sql_message_store, "user1", "scope1", "", "empty-session")
+        await self._add(sql_message_store, "user1", "scope1", "session1", "session-one")
+
+        deleted = await sql_message_store.delete_messages(
+            {'user_id': "user1", 'scope_id': "scope1", 'session_id': ""}
+        )
+
+        assert deleted == 1
+        remaining = await sql_message_store.get_messages(
+            {'user_id': "user1", 'scope_id': "scope1", 'session_id': "session1"}, limit=10
+        )
+        assert [m.content for m, _ in remaining] == ["session-one"]
+
+    @pytest.mark.asyncio
+    async def test_message_manager_get_with_empty_ids(self, message_manager):
+        await message_manager.add(MessageAddRequest(
+            user_id="user1", scope_id="scope1", session_id="session1", content="other", role="user"
+        ))
+        await message_manager.add(MessageAddRequest(
+            user_id="", scope_id="", session_id="session1", content="empty", role="user"
+        ))
+
+        messages = await message_manager.get(user_id="", scope_id="", session_id="session1")
+
+        assert [m.content for m, _ in messages] == ["empty"]
+
+
 if __name__ == "__main__":
     pytest.main([__file__])
