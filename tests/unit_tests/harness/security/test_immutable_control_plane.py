@@ -312,6 +312,26 @@ def test_appdata_aliases_match_protected_root(tmp_path, monkeypatch, alias, name
     assert result.matched_rule == "immutable_control_plane_unparsed"
 
 
+def test_alias_expansion_is_bounded_for_mixed_aliases(tmp_path, monkeypatch):
+    from openjiuwen.harness.security.permission_engine.fileguard.immutable_control_plane import (
+        _command_variants,
+    )
+
+    monkeypatch.setattr(
+        Path, "home", classmethod(lambda _cls: tmp_path / "linked" / ".." / "home"),
+    )
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming-link" / ".." / "roaming"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local-link" / ".." / "local"))
+    command = (
+        "$env:APPDATA/control/a $env:USERPROFILE/control/b $HOME/control/c "
+        "%USERPROFILE%/control/d ${HOME}/control/e %LOCALAPPDATA%/control/f ~/control/g"
+    )
+
+    variants = _command_variants(command)
+
+    assert len(variants) <= 19
+
+
 @pytest.mark.asyncio
 async def test_opaque_execution_asks_even_without_a_literal_protected_path(tmp_path):
     engine = _allow_shell_engine(tmp_path, tmp_path / "control")

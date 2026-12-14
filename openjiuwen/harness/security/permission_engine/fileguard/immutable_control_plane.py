@@ -80,8 +80,8 @@ def _path_versions(path: Path) -> tuple[str, ...]:
     return tuple(dict.fromkeys(values))
 
 
-def _command_mentions_root(command: str, root: str) -> bool:
-    """Match literal root references conservatively, including common home aliases."""
+def _command_variants(command: str) -> list[str]:
+    """Expand each alias independently instead of forming a Cartesian product."""
     home_paths = _path_versions(Path.home())
     aliases = [
         ("$env:USERPROFILE", home_paths),
@@ -97,11 +97,17 @@ def _command_mentions_root(command: str, root: str) -> bool:
     variants = [command]
     for alias, replacements in aliases:
         for replacement in replacements:
-            for text in tuple(variants):
-                variants.append(re.sub(re.escape(alias), lambda _match: replacement, text, flags=re.IGNORECASE))
+            replaced = re.sub(re.escape(alias), lambda _match: replacement, command, flags=re.IGNORECASE)
+            if replaced != command:
+                variants.append(replaced)
     for home in home_paths:
-        for text in tuple(variants):
-            variants.append(text.replace("~/", f"{home}/").replace("~\\", f"{home}\\"))
+        variants.append(command.replace("~/", f"{home}/").replace("~\\", f"{home}\\"))
+    return list(dict.fromkeys(variants))
+
+
+def _command_mentions_root(command: str, root: str) -> bool:
+    """Match literal root references conservatively, including common home aliases."""
+    variants = _command_variants(command)
     expected = root.rstrip("/\\") or root
     for text in variants:
         normalized = os.path.normcase(text)
