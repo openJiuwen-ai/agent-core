@@ -1455,7 +1455,8 @@ class ReActAgent(BaseAgent):
             ctx,
             final_system,
         )
-        if not commit_attachments:
+        if not commit_attachments or force_attachment_snapshot:
+            # Attachment recovery must keep the compaction ID used by the snapshot.
             context_window_kwargs["run_processors"] = False
         attachment_manager = getattr(self, "prompt_attachment_manager", None)
         build_window_mutator = getattr(attachment_manager, "build_model_window_mutator", None)
