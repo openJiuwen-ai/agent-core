@@ -71,16 +71,37 @@ def _is_project_execution_config(path: str, workspace: str | None) -> bool:
     )
 
 
+def _path_versions(path: Path) -> tuple[str, ...]:
+    values = [str(path)]
+    try:
+        values.append(str(path.resolve(strict=False)))
+    except (OSError, RuntimeError):
+        values.append(str(path.absolute()))
+    return tuple(dict.fromkeys(values))
+
+
 def _command_mentions_root(command: str, root: str) -> bool:
     """Match literal root references conservatively, including common home aliases."""
+    home_paths = _path_versions(Path.home())
+    aliases = [
+        ("$env:USERPROFILE", home_paths),
+        ("%USERPROFILE%", home_paths),
+        ("${HOME}", home_paths),
+        ("$HOME", home_paths),
+    ]
+    for name in ("APPDATA", "LOCALAPPDATA"):
+        value = os.environ.get(name)
+        if value:
+            paths = _path_versions(Path(value))
+            aliases.extend(((f"$env:{name}", paths), (f"%{name}%", paths)))
     variants = [command]
-    home = str(Path.home())
-    for alias in ("$env:USERPROFILE", "%USERPROFILE%", "${HOME}", "$HOME"):
-        variants.extend(
-            re.sub(re.escape(alias), lambda _match: home, text, flags=re.IGNORECASE)
-            for text in tuple(variants)
-        )
-    variants.extend(text.replace("~/", f"{home}/").replace("~\\", f"{home}\\") for text in tuple(variants))
+    for alias, replacements in aliases:
+        for replacement in replacements:
+            for text in tuple(variants):
+                variants.append(re.sub(re.escape(alias), lambda _match: replacement, text, flags=re.IGNORECASE))
+    for home in home_paths:
+        for text in tuple(variants):
+            variants.append(text.replace("~/", f"{home}/").replace("~\\", f"{home}\\"))
     expected = root.rstrip("/\\") or root
     for text in variants:
         normalized = os.path.normcase(text)
@@ -89,7 +110,10 @@ def _command_mentions_root(command: str, root: str) -> bool:
             normalized = normalized.replace("/", "\\")
             candidate = candidate.replace("/", "\\")
         start = 0
-        while (index := normalized.find(candidate, start)) >= 0:
+        while True:
+            index = normalized.find(candidate, start)
+            if index < 0:
+                break
             after = normalized[index + len(candidate):index + len(candidate) + 1]
             if not after or after in "/\\" or not (after.isalnum() or after in "._-"):
                 return True
@@ -167,12 +191,11 @@ class ImmutableControlPlaneGuard:
     def _evaluate_uncertain(self, analysis: NativeAccessAnalysis) -> PermissionResult | None:
         if not self._roots:
             return None
-        matched_roots = list(dict.fromkeys(
-            root
-            for segment in analysis.uncertain_segments
-            for root in self._roots
-            if _command_mentions_root(segment, root)
-        ))
+        matched_roots = []
+        for segment in analysis.uncertain_segments:
+            for root in self._roots:
+                if root not in matched_roots and _command_mentions_root(segment, root):
+                    matched_roots.append(root)
         if not analysis.opaque_execution and not analysis.dynamic_path_access and not matched_roots:
             return None
         return PermissionResult(

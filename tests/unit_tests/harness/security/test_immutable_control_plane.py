@@ -274,6 +274,45 @@ async def test_quoted_text_and_dynamic_read_source_keep_normal_allow(tmp_path, c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("command", ['python -c "print(1)"', 'node -e "console.log(1)"'])
+async def test_inline_code_without_protected_reference_keeps_normal_allow(tmp_path, command):
+    engine = _allow_shell_engine(tmp_path, tmp_path / "control")
+
+    direct = engine._immutable_control_guard.evaluate("bash", {"command": command})
+    result = await engine.check_permission("bash", {"command": command})
+
+    assert direct is None
+    assert result.permission == PermissionLevel.ALLOW
+
+
+def test_home_alias_matches_the_resolved_protected_root(tmp_path, monkeypatch):
+    home = tmp_path / "linked" / ".." / "home"
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: home))
+    engine = _allow_shell_engine(tmp_path, tmp_path / "home" / "control")
+
+    result = engine._immutable_control_guard.evaluate(
+        "powershell", {"command": 'Do-Something -Target "~/control/settings.yaml"'},
+    )
+
+    assert result.permission == PermissionLevel.ASK
+    assert result.matched_rule == "immutable_control_plane_unparsed"
+
+
+@pytest.mark.parametrize("alias,name", [("$env:APPDATA", "APPDATA"), ("%LOCALAPPDATA%", "LOCALAPPDATA")])
+def test_appdata_aliases_match_protected_root(tmp_path, monkeypatch, alias, name):
+    base = tmp_path / "app-data"
+    monkeypatch.setenv(name, str(base))
+    engine = _allow_shell_engine(tmp_path, base / "control")
+
+    result = engine._immutable_control_guard.evaluate(
+        "powershell", {"command": f'Do-Something -Target "{alias}/control/settings.yaml"'},
+    )
+
+    assert result.permission == PermissionLevel.ASK
+    assert result.matched_rule == "immutable_control_plane_unparsed"
+
+
+@pytest.mark.asyncio
 async def test_opaque_execution_asks_even_without_a_literal_protected_path(tmp_path):
     engine = _allow_shell_engine(tmp_path, tmp_path / "control")
 
@@ -300,9 +339,11 @@ async def test_protected_deny_beats_project_ask_in_either_order(tmp_path, protec
 
 @pytest.mark.asyncio
 async def test_initial_control_ask_does_not_hide_identity_deny(tmp_path, monkeypatch):
+    from openjiuwen.harness.security.permission_engine.approve import operation_grants
     from openjiuwen.harness.security.permission_engine.models import PermissionResult
 
     protected = tmp_path / "control"
+    target = protected / "evil.py"
     engine = _allow_shell_engine(tmp_path, protected)
     monkeypatch.setattr(
         engine._immutable_control_guard,
@@ -312,9 +353,26 @@ async def test_initial_control_ask_does_not_hide_identity_deny(tmp_path, monkeyp
             matched_rule="immutable_project_execution_config",
         ),
     )
-    command = f'powershell -NoProfile -Command "Set-Content -Path \'{protected / "evil.py"}\' -Value x"'
+    identity = {
+        "version": 2,
+        "exe": "opaque-program",
+        "dialect": "bash",
+        "name": "",
+        "schema": "test:1",
+        "argv": [["literal", "write-config"]],
+        "accesses": [(str(target), "write")],
+    }
+    subject = {
+        "kind": "command",
+        "cwd": str(tmp_path),
+        "shell_type": "bash",
+        "command": "opaque-program write-config",
+        "command_identity": identity,
+    }
+    monkeypatch.setattr(operation_grants, "operation_subject", lambda *_: subject)
+    args = {"command": subject["command"], "workdir": str(tmp_path), "shell_type": "bash"}
 
-    result = await engine.check_permission("bash", {"command": command})
+    result = await engine.check_permission("bash", args)
 
     assert result.permission == PermissionLevel.DENY
     assert result.matched_rule == "immutable_control_plane"

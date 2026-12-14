@@ -62,6 +62,16 @@ class _ExtractionUncertainty:
     dynamic_path_access: bool = False
 
 
+@dataclass(frozen=True)
+class _SpecialAccesses:
+    accesses: list[tuple[Path, FileAction]]
+    recognized: bool
+    complete: bool
+    opaque_execution: bool
+    dynamic_path_access: bool = False
+    inline: tuple[str, str] | None = None
+
+
 _MSYS_DRIVE_RE = re.compile(r"^/([A-Za-z])(?:/|$)")
 _SHELL_WORD_RE = re.compile(r'''(?:"[^"]*"|'[^']*'|[^\s<>"']+)+|>>?|<''')
 _POSIX_WORD_RE = re.compile(r'''(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^\s<>"'\\])+|>>?|<''')
@@ -392,7 +402,7 @@ def _interpreter_analysis(tokens: list[str]) -> tuple[list[str], bool, bool, boo
         inline_python = cmd.startswith("py") and re.fullmatch(r"-[bBdEhiIOPqRsSuvVx]*[cm].*", tok)
         if option in inline or inline_shell or inline_python:
             complete = False
-            inline_code = option != "-m"
+            inline_code = option != "-m" and cmd in {"bash", "sh", "dash", "zsh", "fish", "pwsh", "powershell"}
             break  # Code strings / modules are not literal script paths.
         if option in values | loads:
             if not equals:
@@ -414,11 +424,6 @@ def _interpreter_analysis(tokens: list[str]) -> tuple[list[str], bool, bool, boo
                 break
         idx += 1
     return out, True, complete, inline_code
-
-
-def _interpreter_operands(tokens: list[str]) -> list[str]:
-    """Find main/preload files; unknown option arity keeps all possible operands."""
-    return _interpreter_analysis(tokens)[0]
 
 
 def _path_aware_one_segment(
@@ -630,9 +635,7 @@ def _argument_list_tokens(raw_values: list[str]) -> list[str]:
 
 def _powershell_special_accesses(
     segment: str, tokens: list[str], cwd: Path, shell_type: str,
-) -> tuple[
-    list[tuple[Path, FileAction]], bool, bool, bool, bool, tuple[str, str] | None,
-]:
+) -> _SpecialAccesses:
     """Cover literal PowerShell file effects and retain every uncertainty."""
     words = _execution_tokens(tokens)
     cmd = _basename_lower(words[0].strip('"').strip("'")) if words else ""
@@ -652,8 +655,6 @@ def _powershell_special_accesses(
                 candidate = str(Path.home() / stripped[2:])
         path = _resolve_shell_operand(candidate, cwd, shell_type, bare=True)
         if path is None:
-            if action != "read" and _dynamic_operand(raw):
-                dynamic_access = True
             return False
         results.append((path, action))
         return True
@@ -666,7 +667,7 @@ def _powershell_special_accesses(
             complete = resolve(raw, "write", expand_home=True) and complete
         for raw in options.get("-infile", []):
             complete = resolve(raw, "read", expand_home=True) and complete
-        return results, True, complete, False, dynamic_access, None
+        return _SpecialAccesses(results, True, complete, False, dynamic_access)
 
     if cmd in {"copy-item", "cpi", "move-item", "mi", "expand-archive"}:
         destination_flag = "-destinationpath" if cmd == "expand-archive" else "-destination"
@@ -684,11 +685,10 @@ def _powershell_special_accesses(
         positional_values = [piece for raw in positional for piece in _split_ps_values(raw, cmd)]
         if not destinations and positional_values:
             destinations = [positional_values.pop()]
-        sources = [
-            *(piece for key in ("-path", "-literalpath")
-              for raw in options.get(key, []) for piece in _split_ps_values(raw, cmd)),
-            *positional_values,
-        ]
+        sources = list(positional_values)
+        for key in ("-path", "-literalpath"):
+            for raw in options.get(key, []):
+                sources.extend(_split_ps_values(raw, cmd))
         if len(destinations) != 1 or not sources:
             complete = False
         source_action: FileAction = "delete" if cmd in {"move-item", "mi"} else "read"
@@ -696,7 +696,7 @@ def _powershell_special_accesses(
             complete = resolve(raw, source_action, expand_home=True) and complete
         for raw in destinations:
             complete = resolve(raw, "write", expand_home=True) and complete
-        return results, True, complete, False, dynamic_access, None
+        return _SpecialAccesses(results, True, complete, False, dynamic_access)
 
     if cmd in {"start-process", "saps"}:
         options, positional, complete = _named_command_operands(
@@ -721,7 +721,7 @@ def _powershell_special_accesses(
         elif positional:
             argument_tokens = [*argument_tokens, *positional[1:]]
         if len(programs) != 1 or any("@(" in raw or "$(" in raw for raw in argument_tokens):
-            return results, True, False, True, dynamic_access, None
+            return _SpecialAccesses(results, True, False, True, dynamic_access)
         program = programs[0]
         program_name = _basename_lower(program.strip('"').strip("'"))
         program_has_path = bool(_looks_like_path(program) or re.search(
@@ -738,27 +738,27 @@ def _powershell_special_accesses(
                 lower = value.lower()
                 if lower.startswith(("/c ", "//c ")):
                     inner = value[3:].strip() if lower.startswith("//c ") else value[2:].strip()
-                    return results, True, complete, False, dynamic_access, (inner, "cmd")
+                    return _SpecialAccesses(results, True, complete, False, dynamic_access, (inner, "cmd"))
                 if lower in {"/c", "//c"} and index + 1 < len(nested_tokens):
                     inner = " ".join(nested_tokens[index + 1:]).strip()
                     if inner.startswith(('"', "'")) and inner[-1:] == inner[:1]:
                         inner = inner[1:-1]
-                    return results, True, complete, False, dynamic_access, (inner, "cmd")
-            return results, True, False, True, dynamic_access, None
+                    return _SpecialAccesses(results, True, complete, False, dynamic_access, (inner, "cmd"))
+            return _SpecialAccesses(results, True, False, True, dynamic_access)
         if program_name in {"powershell", "pwsh"}:
             nested_command = " ".join(nested_tokens)
             peeled = canonicalize_shell_command_for_permission(nested_command)
             if peeled != nested_command:
-                return results, True, complete, False, dynamic_access, (peeled, "powershell")
+                return _SpecialAccesses(results, True, complete, False, dynamic_access, (peeled, "powershell"))
         if program_name in _INTERPRETER_BASENAMES or re.fullmatch(r"python(?:w|\d+(?:\.\d+)*)?", program_name):
             operands, _recognized, nested_complete, inline_code = _interpreter_analysis(nested_tokens)
             for raw in operands:
                 complete = resolve(raw, "exec") and complete
             complete = nested_complete and complete
-            return results, True, complete, inline_code or not program_resolved, dynamic_access, None
+            return _SpecialAccesses(results, True, complete, inline_code or not program_resolved, dynamic_access)
         if not program_resolved:
             complete = False
-        return results, True, complete, program_has_path and not program_resolved, dynamic_access, None
+        return _SpecialAccesses(results, True, complete, program_has_path and not program_resolved, dynamic_access)
 
     if cmd in {"invoke-expression", "iex"}:
         inner_words = words[1:]
@@ -768,11 +768,11 @@ def _powershell_special_accesses(
         if inner.startswith(('"', "'")) and inner[-1:] == inner[:1]:
             inner = inner[1:-1]
         if not inner or "$" in inner or "`" in inner:
-            return results, True, False, True, dynamic_access, None
-        return results, True, True, False, dynamic_access, (inner, "powershell")
+            return _SpecialAccesses(results, True, False, True, dynamic_access)
+        return _SpecialAccesses(results, True, True, False, dynamic_access, (inner, "powershell"))
 
     if cmd in {"start-job", "invoke-command"}:
-        return results, True, False, True, dynamic_access, None
+        return _SpecialAccesses(results, True, False, True, dynamic_access)
 
     dotnet = re.match(
         r"(?i)^\s*&?\s*\[(?:system\.)?io\.(?P<kind>file|directory)\]::"
@@ -791,12 +791,12 @@ def _powershell_special_accesses(
         action = actions.get(method) if dotnet.group("kind").lower() == "file" else None
         raw = next((dotnet.group(name) for name in ("double", "single", "bare") if dotnet.group(name) is not None), "")
         if action is None:
-            return results, True, False, True, dynamic_access, None
+            return _SpecialAccesses(results, True, False, True, dynamic_access)
         complete = resolve(raw, action)
         opaque = action != "read" and not complete and not dynamic_access
-        return results, True, complete, opaque, dynamic_access, None
+        return _SpecialAccesses(results, True, complete, opaque, dynamic_access)
 
-    return results, False, True, False, dynamic_access, None
+    return _SpecialAccesses(results, False, True, False, dynamic_access)
 
 
 def _shell_segment_accesses(
@@ -810,11 +810,9 @@ def _shell_segment_accesses(
     dynamic_redirects: list[tuple[str, FileAction]] = []
     tokens, redirects = _segment_tokens(segment, shell_type, dynamic_redirects)
     operands, interpreter_recognized, complete, inline_code = _interpreter_analysis(tokens)
-    special, special_recognized, special_complete, special_opaque, special_dynamic, special_inline = (
-        _powershell_special_accesses(segment, tokens, cwd, shell_type)
-    )
+    special = _powershell_special_accesses(segment, tokens, cwd, shell_type)
     if shell_extras:
-        part.extend(special)
+        part.extend(special.accesses)
         for tok, action in [(tok, "exec") for tok in operands] + redirects:
             path = _resolve_shell_operand(tok, cwd, shell_type, bare=True)
             if path is not None:
@@ -823,9 +821,9 @@ def _shell_segment_accesses(
                 dynamic_path_access = True
         if any(action != "read" for _target, action in dynamic_redirects):
             dynamic_path_access = True
-    complete = complete and special_complete
-    inline_code = inline_code or special_opaque
-    inline, child_shell = special_inline if special_inline is not None else (None, "powershell")
+    complete = complete and special.complete
+    inline_code = inline_code or special.opaque_execution
+    inline, child_shell = special.inline if special.inline is not None else (None, "powershell")
     if inline is None:
         inline, child_shell = _literal_shell_inline(tokens), "sh"
     if inline is None and tokens:
@@ -850,9 +848,9 @@ def _shell_segment_accesses(
         new_cwd = None
     if inline_code and uncertainty is not None:
         uncertainty.opaque_execution = True
-    if uncertainty is not None and (dynamic_path_access or special_dynamic):
+    if uncertainty is not None and (dynamic_path_access or special.dynamic_path_access):
         uncertainty.dynamic_path_access = True
-    recognized = path_recognized or interpreter_recognized or special_recognized
+    recognized = path_recognized or interpreter_recognized or special.recognized
     return part, new_cwd, recognized and complete
 
 

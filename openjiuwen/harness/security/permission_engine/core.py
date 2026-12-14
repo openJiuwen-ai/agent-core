@@ -675,7 +675,7 @@ class PermissionEngine:
             logger.info(
                 "[PermissionEngine] permission.check.skip reason=permission_checks_inactive decision=allow",
             )
-            return immutable_result or git_result or PermissionResult(
+            return git_result or immutable_result or PermissionResult(
                 permission=PermissionLevel.ALLOW,
                 reason="Tool permission checks are inactive for this context",
             )
@@ -871,10 +871,11 @@ class PermissionEngine:
         if (
             git_result is None
             and immutable_result is not None
-            and permission == immutable_result.permission
             and matched_rule == immutable_result.matched_rule
         ):
-            clear_recorded_matches()
+            if permission == immutable_result.permission:
+                clear_recorded_matches()
+
 
         reason = (
             git_result.reason
