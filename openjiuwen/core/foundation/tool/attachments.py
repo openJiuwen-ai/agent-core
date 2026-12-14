@@ -18,10 +18,6 @@ from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import raise_error
 from openjiuwen.core.foundation.tool.schema import ToolOutput
 
-# Metadata key of the user message in which ReActAgent shows the images of tool results.
-# It maps the index of each image part, as a string, to the id of the call that made the image.
-TOOL_IMAGE_CALL_IDS_METADATA = "_openjiuwen_tool_image_call_ids"
-
 # Leading bytes of the formats a tool image is recognised by when no MIME type is given.
 _IMAGE_SIGNATURES = (
     (b"\x89PNG\r\n\x1a\n", "image/png"),
