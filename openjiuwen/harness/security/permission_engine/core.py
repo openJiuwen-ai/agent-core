@@ -47,7 +47,11 @@ from openjiuwen.harness.security.permission_engine.fileguard.sensitive_paths imp
     merge_package_sensitive_paths,
 )
 from openjiuwen.harness.security.permission_engine.host import ToolPermissionHost
-from openjiuwen.harness.security.permission_engine.match_trace import record_match, traced_permission
+from openjiuwen.harness.security.permission_engine.match_trace import (
+    clear_recorded_matches,
+    record_match,
+    traced_permission,
+)
 from openjiuwen.harness.security.permission_engine.models import (
     PermissionLevel,
     PermissionMatch,
@@ -632,9 +636,13 @@ class PermissionEngine:
                 reason="Permission system is disabled",
             )
 
+        immutable_result = None
         if self._immutable_control_active():
             immutable_args = tool_args if isinstance(tool_args, dict) else {}
-            immutable_result = self._immutable_control_guard.evaluate(tool_name, immutable_args)
+            observed_exec = bool(file_accesses and any(action == "exec" for _path, action in file_accesses))
+            immutable_result = self._immutable_control_guard.evaluate(
+                tool_name, immutable_args, ignore_exec=observed_exec,
+            )
             if file_accesses is not None:
                 observed = self._immutable_control_guard.evaluate_accesses(file_accesses)
                 if observed is not None and (
@@ -654,11 +662,8 @@ class PermissionEngine:
                 )
                 if immutable_result.is_denied:
                     return immutable_result
-                # Preserve the old early return only when there is no Git hit.
-                # A Git ASK must still pass global/file/net/delete guards so a
-                # concurrent ordinary DENY remains authoritative.
-                if git_result is None:
-                    return immutable_result
+                # ASK is reapplied after every remaining guard. A later concrete
+                # resource or ordinary policy must be able to upgrade it to DENY.
         else:
             logger.info(
                 "[PermissionEngine] permission.immutable_control_plane.skip "
@@ -670,7 +675,7 @@ class PermissionEngine:
             logger.info(
                 "[PermissionEngine] permission.check.skip reason=permission_checks_inactive decision=allow",
             )
-            return git_result or PermissionResult(
+            return immutable_result or git_result or PermissionResult(
                 permission=PermissionLevel.ALLOW,
                 reason="Tool permission checks are inactive for this context",
             )
@@ -843,14 +848,15 @@ class PermissionEngine:
                     record_match("tool", tool_name, permission, matched_rule, SOURCE_USER)
 
         # Control-plane ASK is one-time consent, independent of remembered grants.
-        if identity_control_result is not None and (
+        control_result = immutable_result or identity_control_result
+        if control_result is not None and (
             tiered_policy_strictest(
-                permission, identity_control_result.permission,
-            ) == identity_control_result.permission
+                permission, control_result.permission,
+            ) == control_result.permission
         ):
-            permission = identity_control_result.permission
-            matched_rule = identity_control_result.matched_rule
-            external_paths = identity_control_result.external_paths or external_paths
+            permission = control_result.permission
+            matched_rule = control_result.matched_rule
+            external_paths = control_result.external_paths or external_paths
 
         # Local Git ASK is authoritative over every ALLOW/grant/profile but never
         # lowers another guard's DENY. The same legacy rule id triggers exact-once.
@@ -862,9 +868,19 @@ class PermissionEngine:
                 *(git_result.external_paths or []),
             ]))
 
+        if (
+            git_result is None
+            and immutable_result is not None
+            and permission == immutable_result.permission
+            and matched_rule == immutable_result.matched_rule
+        ):
+            clear_recorded_matches()
+
         reason = (
             git_result.reason
             if git_result is not None and permission == PermissionLevel.ASK
+            else control_result.reason
+            if control_result is not None and permission == PermissionLevel.ASK
             else self._get_reason(permission, tool_name, matched_rule)
         )
         # 批量删除的 N/T 文案只在最终仍需确认时展示；更严格的 DENY 保留拒绝原因。

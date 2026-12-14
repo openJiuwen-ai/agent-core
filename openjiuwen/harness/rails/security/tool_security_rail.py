@@ -106,7 +106,10 @@ class PermissionInterruptRail(ConfirmInterruptRail):
     """
 
     priority: int = 90
-    _ONE_TIME_APPROVAL_RULES = frozenset({"immutable_project_execution_config"})
+    _ONE_TIME_APPROVAL_RULES = frozenset({
+        "immutable_project_execution_config",
+        "immutable_control_plane_unparsed",
+    })
 
     def __init__(
         self,

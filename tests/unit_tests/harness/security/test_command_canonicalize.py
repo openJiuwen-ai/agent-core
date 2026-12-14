@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from openjiuwen.harness.security.core import PermissionEngine
 from openjiuwen.harness.security.models import PermissionLevel, PermissionResult
 from openjiuwen.harness.security.permission_engine.approve.ask_presentation import (
@@ -71,6 +73,26 @@ def test_canonicalize_does_not_mutate_nested_second_layer() -> None:
     raw = r'cmd //c "cmd /c dir"'
     out = canonicalize_shell_command_for_permission(raw)
     assert out.strip().lower().startswith("cmd")
+
+
+@pytest.mark.parametrize("prefix", [
+    "powershell -NoProfile",
+    "pwsh -NoProfile -NonInteractive",
+    "powershell -ExecutionPolicy Bypass",
+    "powershell -NoLogo -WindowStyle Hidden",
+])
+def test_canonicalize_unwraps_powershell_options_before_command(prefix) -> None:
+    raw = f'{prefix} -Command "Set-Content -Path ./config.yaml -Value x"'
+    assert canonicalize_shell_command_for_permission(raw) == "Set-Content -Path ./config.yaml -Value x"
+
+
+@pytest.mark.parametrize("raw", [
+    "powershell -UnknownOption value -Command \"Set-Content -Path ./config.yaml -Value x\"",
+    "powershell -File ./script.ps1",
+    "powershell -EncodedCommand UwBlAHQALQBDAG8AbgB0AGUAbgB0AA==",
+])
+def test_canonicalize_leaves_opaque_powershell_launchers_unchanged(raw) -> None:
+    assert canonicalize_shell_command_for_permission(raw) == raw
 
 
 def test_dir_glob_and_cmd_wrap_allow_inside_workspace(tmp_path: Path) -> None:

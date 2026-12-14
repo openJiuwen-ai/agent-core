@@ -13,6 +13,7 @@ import os
 import re
 import shlex
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import unquote, urlparse
@@ -42,6 +43,24 @@ from openjiuwen.harness.security.permission_engine.toolguard.tool_policy import 
 logger = logging.getLogger(__name__)
 
 FileAction = Literal["read", "write", "exec", "delete"]
+
+
+@dataclass(frozen=True)
+class NativeAccessAnalysis:
+    """Path accesses plus shell constructs that could not be analyzed completely."""
+
+    accesses: tuple[tuple[Path, FileAction, str], ...]
+    uncertain_segments: tuple[str, ...] = ()
+    opaque_execution: bool = False
+    dynamic_path_access: bool = False
+
+
+@dataclass
+class _ExtractionUncertainty:
+    segments: list[str]
+    opaque_execution: bool = False
+    dynamic_path_access: bool = False
+
 
 _MSYS_DRIVE_RE = re.compile(r"^/([A-Za-z])(?:/|$)")
 _SHELL_WORD_RE = re.compile(r'''(?:"[^"]*"|'[^']*'|[^\s<>"']+)+|>>?|<''')
@@ -231,7 +250,11 @@ def _shell_segments(text: str, shell_type: str) -> list[tuple[str, str]]:
     return parts
 
 
-def _segment_tokens(segment: str, shell_type: str = "auto") -> tuple[list[str], list[tuple[str, FileAction]]]:
+def _segment_tokens(
+    segment: str,
+    shell_type: str = "auto",
+    dynamic_redirects: list[tuple[str, FileAction]] | None = None,
+) -> tuple[list[str], list[tuple[str, FileAction]]]:
     """Separate redirects without mistaking quoted text or fd aliases for files."""
     pattern = _POSIX_WORD_RE if shell_type in {"bash", "sh"} else _SHELL_WORD_RE
     words = list(pattern.finditer(segment))
@@ -246,8 +269,11 @@ def _segment_tokens(segment: str, shell_type: str = "auto") -> tuple[list[str], 
                     tokens.pop()
             if idx + 1 < len(words):
                 target = words[idx + 1].group()
+                action = "read" if word == "<" else "write"
                 if _looks_like_redirect_target(target):
-                    redirects.append((target, "read" if word == "<" else "write"))
+                    redirects.append((target, action))
+                elif dynamic_redirects is not None and _dynamic_operand(target):
+                    dynamic_redirects.append((target, action))
                 idx += 1
         else:
             tokens.append(word)
@@ -312,17 +338,41 @@ def _interpreter_options(cmd: str) -> tuple[set[str], set[str], set[str], set[st
     return None
 
 
-def _interpreter_operands(tokens: list[str]) -> list[str]:
-    """Find main/preload files; unknown option arity keeps all possible operands."""
+def _execution_tokens(tokens: list[str]) -> list[str]:
+    """Skip literal environment assignments and small execution wrappers."""
+    index = 0
+    if index < len(tokens) and tokens[index] == "&":
+        index += 1
+    while index < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[index]):
+        index += 1
+    wrapper = _basename_lower(tokens[index]) if index < len(tokens) else ""
+    if wrapper in {"env", "command"}:
+        index += 1
+        while index < len(tokens):
+            token = tokens[index]
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
+                index += 1
+            elif wrapper == "env" and token in {"-i", "--ignore-environment", "-u", "--unset"}:
+                # ``env -u NAME`` has one value; the other forms do not.
+                index += 2 if token in {"-u", "--unset"} else 1
+            else:
+                break
+    return tokens[index:]
+
+
+def _interpreter_analysis(tokens: list[str]) -> tuple[list[str], bool, bool, bool]:
+    """Return operands, interpreter recognition, completeness and inline-code presence."""
+    tokens = _execution_tokens(tokens)
     if not tokens:
-        return []
+        return [], False, True, False
     cmd = _basename_lower(tokens[0].strip('"').strip("'"))
     options = _interpreter_options(cmd)
     if options is None:
-        return []
+        return [], False, True, False
     values, loads, inline, flags, short = options
     out: list[str] = []
-    uncertain = False
+    complete = True
+    inline_code = False
     idx = 1
     while idx < len(tokens):
         tok = tokens[idx]
@@ -341,6 +391,8 @@ def _interpreter_operands(tokens: list[str]) -> list[str]:
         )
         inline_python = cmd.startswith("py") and re.fullmatch(r"-[bBdEhiIOPqRsSuvVx]*[cm].*", tok)
         if option in inline or inline_shell or inline_python:
+            complete = False
+            inline_code = option != "-m"
             break  # Code strings / modules are not literal script paths.
         if option in values | loads:
             if not equals:
@@ -355,31 +407,40 @@ def _interpreter_operands(tokens: list[str]) -> list[str]:
         elif option in flags or re.fullmatch(short, tok):
             pass
         elif tok.startswith("-") or ("-o" in values and tok.startswith("+")):
-            uncertain = True
+            complete = False
         else:
             out.append(tokens[idx])
-            if not uncertain:
+            if complete:
                 break
         idx += 1
-    return out
+    return out, True, complete, inline_code
+
+
+def _interpreter_operands(tokens: list[str]) -> list[str]:
+    """Find main/preload files; unknown option arity keeps all possible operands."""
+    return _interpreter_analysis(tokens)[0]
 
 
 def _path_aware_one_segment(
     segment: str, cwd: Path, *, include_cd_reads: bool = True, shell_type: str = "auto",
-) -> tuple[list[tuple[Path, FileAction]], Path | None]:
+) -> tuple[list[tuple[Path, FileAction]], Path | None, bool, bool]:
     tokens, _ = _segment_tokens(segment, shell_type)
     if not tokens:
-        return [], None
+        return [], None, True, False
     cmd0 = _basename_lower(tokens[0].strip('"').strip("'"))
     if cmd0 not in _PATH_AWARE_COMMANDS:
-        return [], None
+        return [], None, False, False
     base = _resolve_extract_path(cwd)
     path_tokens: list[tuple[Path, int]] = []
+    dynamic_tokens: list[tuple[int, str]] = []
 
     def _append_path_token(tok: str, idx: int, *, require_path_shape: bool) -> None:
+        nonlocal dynamic_tokens
         path = _resolve_shell_operand(tok, base, shell_type, bare=not require_path_shape)
         if path is not None:
             path_tokens.append((path, idx))
+        elif _dynamic_operand(tok):
+            dynamic_tokens.append((idx, tok))
 
     for idx, tok in enumerate(tokens[1:]):
         if cmd0 in {"dir", "ls"} and any(ch in tok for ch in "*?") and not any(ch in tok for ch in "/\\"):
@@ -451,24 +512,322 @@ def _path_aware_one_segment(
     else:
         for p, _ in path_tokens:
             results.append((p, "write"))
-    return results, new_cwd
+    dynamic_access = False
+    if cmd0 in _TRANSFER_CMDS:
+        if dynamic_tokens and (cmd0 in {"mv", "move"} or not path_tokens):
+            dynamic_access = True
+        elif path_tokens:
+            destination_index = max(index for _path, index in path_tokens)
+            dynamic_access = any(index > destination_index for index, _token in dynamic_tokens)
+    else:
+        dynamic_access = bool(dynamic_tokens) and cmd0 not in _READ_CMDS | {"cd"}
+    return results, new_cwd, True, dynamic_access
+
+
+def _named_command_operands(
+    tokens: list[str], *, value_flags: set[str], flag_flags: set[str] = frozenset(),
+) -> tuple[dict[str, list[str]], list[str], bool]:
+    """Read a small PowerShell-style option grammar without guessing unknown arity."""
+    tokens = _execution_tokens(tokens)
+    options: dict[str, list[str]] = {}
+    positional: list[str] = []
+    complete = True
+    idx = 1
+    while idx < len(tokens):
+        raw = tokens[idx]
+        bare = raw.strip('"').strip("'")
+        name, separator, attached = bare.partition(":")
+        key = name.lower()
+        if key in value_flags:
+            if separator and attached:
+                value = attached
+            elif idx + 1 < len(tokens):
+                idx += 1
+                value = tokens[idx]
+            else:
+                complete = False
+                break
+            options.setdefault(key, []).append(value)
+        elif key in flag_flags:
+            pass
+        elif bare.startswith("-"):
+            complete = False
+        elif raw:
+            positional.append(raw)
+        idx += 1
+    return options, positional, complete
+
+
+def _has_unquoted_expression(raw: str) -> bool:
+    quote = ""
+    for char in raw:
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char in "()+":
+            return True
+    return False
+
+
+def _dynamic_operand(raw: str) -> bool:
+    return bool(
+        _UNEXPANDED_VAR_RE.search(raw)
+        or re.search(r"%[^%\r\n]+%", raw)
+        or _has_unquoted_expression(raw)
+    )
+
+
+def _split_ps_values(raw: str, _cmd: str) -> list[str]:
+    raw = raw.strip()
+    if raw.startswith("@(") and raw.endswith(")"):
+        raw = raw[2:-1].strip()
+    """Split comma arrays without letting shlex erase the separators first."""
+    parts: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    index = 0
+    while index < len(raw):
+        char = raw[index]
+        if quote:
+            buf.append(char)
+            if char == "`" and quote == '"' and index + 1 < len(raw):
+                index += 1
+                buf.append(raw[index])
+            elif char == quote:
+                if index + 1 < len(raw) and raw[index + 1] == quote:
+                    index += 1
+                    buf.append(raw[index])
+                else:
+                    quote = ""
+        elif char in "\"'":
+            quote = char
+            buf.append(char)
+        elif char == ",":
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+        else:
+            buf.append(char)
+        index += 1
+    part = "".join(buf).strip()
+    if part:
+        parts.append(part)
+    return parts
+
+
+def _argument_list_tokens(raw_values: list[str]) -> list[str]:
+    tokens: list[str] = []
+    for raw in raw_values:
+        for piece in _split_ps_values(raw, "start-process"):
+            cleaned = piece.strip().rstrip(",")
+            if cleaned:
+                tokens.append(cleaned)
+    return tokens
+
+
+def _powershell_special_accesses(
+    segment: str, tokens: list[str], cwd: Path, shell_type: str,
+) -> tuple[
+    list[tuple[Path, FileAction]], bool, bool, bool, bool, tuple[str, str] | None,
+]:
+    """Cover literal PowerShell file effects and retain every uncertainty."""
+    words = _execution_tokens(tokens)
+    cmd = _basename_lower(words[0].strip('"').strip("'")) if words else ""
+    results: list[tuple[Path, FileAction]] = []
+    dynamic_access = False
+
+    def resolve(raw: str, action: FileAction, *, expand_home: bool = False) -> bool:
+        nonlocal dynamic_access
+        if _dynamic_operand(raw):
+            if action != "read":
+                dynamic_access = True
+            return False
+        candidate = raw
+        if expand_home:
+            stripped = raw.strip().strip('"').strip("'")
+            if stripped == "~" or stripped.startswith(("~/", "~\\")):
+                candidate = str(Path.home() / stripped[2:])
+        path = _resolve_shell_operand(candidate, cwd, shell_type, bare=True)
+        if path is None:
+            if action != "read" and _dynamic_operand(raw):
+                dynamic_access = True
+            return False
+        results.append((path, action))
+        return True
+
+    if cmd in {"invoke-webrequest", "iwr"}:
+        options, _positional, complete = _named_command_operands(
+            tokens, value_flags={"-outfile", "-infile", "-uri", "-body", "-credential", "-headers"},
+        )
+        for raw in options.get("-outfile", []):
+            complete = resolve(raw, "write", expand_home=True) and complete
+        for raw in options.get("-infile", []):
+            complete = resolve(raw, "read", expand_home=True) and complete
+        return results, True, complete, False, dynamic_access, None
+
+    if cmd in {"copy-item", "cpi", "move-item", "mi", "expand-archive"}:
+        destination_flag = "-destinationpath" if cmd == "expand-archive" else "-destination"
+        options, positional, complete = _named_command_operands(
+            tokens,
+            value_flags={
+                "-path", "-literalpath", destination_flag, "-filter", "-include", "-exclude",
+                "-credential", "-erroraction",
+            },
+            flag_flags={"-force", "-recurse", "-confirm", "-whatif", "-passthru"},
+        )
+        destinations = [
+            piece for raw in options.get(destination_flag, []) for piece in _split_ps_values(raw, cmd)
+        ]
+        positional_values = [piece for raw in positional for piece in _split_ps_values(raw, cmd)]
+        if not destinations and positional_values:
+            destinations = [positional_values.pop()]
+        sources = [
+            *(piece for key in ("-path", "-literalpath")
+              for raw in options.get(key, []) for piece in _split_ps_values(raw, cmd)),
+            *positional_values,
+        ]
+        if len(destinations) != 1 or not sources:
+            complete = False
+        source_action: FileAction = "delete" if cmd in {"move-item", "mi"} else "read"
+        for raw in sources:
+            complete = resolve(raw, source_action, expand_home=True) and complete
+        for raw in destinations:
+            complete = resolve(raw, "write", expand_home=True) and complete
+        return results, True, complete, False, dynamic_access, None
+
+    if cmd in {"start-process", "saps"}:
+        options, positional, complete = _named_command_operands(
+            tokens,
+            value_flags={
+                "-filepath", "-argumentlist", "-workingdirectory", "-verb", "-credential",
+                "-windowstyle", "-redirectstandardinput", "-redirectstandardoutput", "-redirectstandarderror",
+            },
+            flag_flags={
+                "-passthru", "-wait", "-nonewwindow", "-usenewenvironment", "-confirm", "-whatif",
+            },
+        )
+        for key in ("-redirectstandardoutput", "-redirectstandarderror"):
+            for raw in options.get(key, []):
+                complete = resolve(raw, "write", expand_home=True) and complete
+        for raw in options.get("-redirectstandardinput", []):
+            complete = resolve(raw, "read", expand_home=True) and complete
+        programs = options.get("-filepath", []) or positional[:1]
+        argument_tokens = options.get("-argumentlist", [])
+        if options.get("-filepath"):
+            argument_tokens = [*argument_tokens, *positional]
+        elif positional:
+            argument_tokens = [*argument_tokens, *positional[1:]]
+        if len(programs) != 1 or any("@(" in raw or "$(" in raw for raw in argument_tokens):
+            return results, True, False, True, dynamic_access, None
+        program = programs[0]
+        program_name = _basename_lower(program.strip('"').strip("'"))
+        program_has_path = bool(_looks_like_path(program) or re.search(
+            r"(?i)\.(?:exe|com|bat|cmd|ps1|py|js|sh)['\"]?$", program,
+        ))
+        program_resolved = True
+        if program_has_path:
+            program_resolved = resolve(program, "exec", expand_home=True)
+            complete = program_resolved and complete
+        nested_tokens = [program, *_argument_list_tokens(argument_tokens)]
+        if program_name == "cmd":
+            for index, raw in enumerate(nested_tokens[1:], 1):
+                value = raw.strip().strip('"').strip("'")
+                lower = value.lower()
+                if lower.startswith(("/c ", "//c ")):
+                    inner = value[3:].strip() if lower.startswith("//c ") else value[2:].strip()
+                    return results, True, complete, False, dynamic_access, (inner, "cmd")
+                if lower in {"/c", "//c"} and index + 1 < len(nested_tokens):
+                    inner = " ".join(nested_tokens[index + 1:]).strip()
+                    if inner.startswith(('"', "'")) and inner[-1:] == inner[:1]:
+                        inner = inner[1:-1]
+                    return results, True, complete, False, dynamic_access, (inner, "cmd")
+            return results, True, False, True, dynamic_access, None
+        if program_name in {"powershell", "pwsh"}:
+            nested_command = " ".join(nested_tokens)
+            peeled = canonicalize_shell_command_for_permission(nested_command)
+            if peeled != nested_command:
+                return results, True, complete, False, dynamic_access, (peeled, "powershell")
+        if program_name in _INTERPRETER_BASENAMES or re.fullmatch(r"python(?:w|\d+(?:\.\d+)*)?", program_name):
+            operands, _recognized, nested_complete, inline_code = _interpreter_analysis(nested_tokens)
+            for raw in operands:
+                complete = resolve(raw, "exec") and complete
+            complete = nested_complete and complete
+            return results, True, complete, inline_code or not program_resolved, dynamic_access, None
+        if not program_resolved:
+            complete = False
+        return results, True, complete, program_has_path and not program_resolved, dynamic_access, None
+
+    if cmd in {"invoke-expression", "iex"}:
+        inner_words = words[1:]
+        if inner_words and inner_words[0].strip('"').strip("'").lower() in {"-command", "-c"}:
+            inner_words = inner_words[1:]
+        inner = " ".join(inner_words).strip()
+        if inner.startswith(('"', "'")) and inner[-1:] == inner[:1]:
+            inner = inner[1:-1]
+        if not inner or "$" in inner or "`" in inner:
+            return results, True, False, True, dynamic_access, None
+        return results, True, True, False, dynamic_access, (inner, "powershell")
+
+    if cmd in {"start-job", "invoke-command"}:
+        return results, True, False, True, dynamic_access, None
+
+    dotnet = re.match(
+        r"(?i)^\s*&?\s*\[(?:system\.)?io\.(?P<kind>file|directory)\]::"
+        r"(?P<method>[a-z]\w*)\s*\(\s*"
+        r"(?:\"(?P<double>[^\"]*)\"|'(?P<single>[^']*)'|(?P<bare>[^,)\s]+))",
+        segment,
+    )
+    if dotnet:
+        method = dotnet.group("method").lower()
+        actions = {
+            "writealltext": "write", "writealllines": "write", "writeallbytes": "write",
+            "appendalltext": "write", "appendalllines": "write", "create": "write", "openwrite": "write",
+            "readalltext": "read", "readalllines": "read", "readallbytes": "read", "openread": "read",
+            "delete": "delete",
+        }
+        action = actions.get(method) if dotnet.group("kind").lower() == "file" else None
+        raw = next((dotnet.group(name) for name in ("double", "single", "bare") if dotnet.group(name) is not None), "")
+        if action is None:
+            return results, True, False, True, dynamic_access, None
+        complete = resolve(raw, action)
+        opaque = action != "read" and not complete and not dynamic_access
+        return results, True, complete, opaque, dynamic_access, None
+
+    return results, False, True, False, dynamic_access, None
 
 
 def _shell_segment_accesses(
     segment: str, cwd: Path, *, include_cd_reads: bool, shell_type: str, shell_extras: bool,
-    depth: int, budget: list[int],
-) -> tuple[list[tuple[Path, FileAction]], Path | None]:
-    """Use one entry cwd for file operands, interpreter scripts and redirects."""
-    part, new_cwd = _path_aware_one_segment(
+    depth: int, budget: list[int], uncertainty: _ExtractionUncertainty | None,
+) -> tuple[list[tuple[Path, FileAction]], Path | None, bool]:
+    """Use one entry cwd and retain whether this segment was fully understood."""
+    part, new_cwd, path_recognized, dynamic_path_access = _path_aware_one_segment(
         segment, cwd, include_cd_reads=include_cd_reads, shell_type=shell_type,
     )
-    tokens, redirects = _segment_tokens(segment, shell_type)
+    dynamic_redirects: list[tuple[str, FileAction]] = []
+    tokens, redirects = _segment_tokens(segment, shell_type, dynamic_redirects)
+    operands, interpreter_recognized, complete, inline_code = _interpreter_analysis(tokens)
+    special, special_recognized, special_complete, special_opaque, special_dynamic, special_inline = (
+        _powershell_special_accesses(segment, tokens, cwd, shell_type)
+    )
     if shell_extras:
-        for tok, action in [(tok, "exec") for tok in _interpreter_operands(tokens)] + redirects:
+        part.extend(special)
+        for tok, action in [(tok, "exec") for tok in operands] + redirects:
             path = _resolve_shell_operand(tok, cwd, shell_type, bare=True)
             if path is not None:
                 part.append((path, action))
-    inline, child_shell = _literal_shell_inline(tokens), "sh"
+            elif action != "read" and _dynamic_operand(tok):
+                dynamic_path_access = True
+        if any(action != "read" for _target, action in dynamic_redirects):
+            dynamic_path_access = True
+    complete = complete and special_complete
+    inline_code = inline_code or special_opaque
+    inline, child_shell = special_inline if special_inline is not None else (None, "powershell")
+    if inline is None:
+        inline, child_shell = _literal_shell_inline(tokens), "sh"
     if inline is None and tokens:
         launcher = _basename_lower(tokens[0].strip('"').strip("'"))
         if launcher in {"cmd", "powershell", "pwsh"}:
@@ -482,11 +841,19 @@ def _shell_segment_accesses(
         part.extend(_extract_segment_accesses(
             inline, cwd, include_cd_reads=include_cd_reads,
             shell_type=child_shell, shell_extras=shell_extras,
-            depth=depth + 1, budget=budget,
+            depth=depth + 1, budget=budget, uncertainty=uncertainty,
         ))
+        # A literal child command was analyzed instead of the opaque parent.
+        complete = True
+        inline_code = False
         # Each interpreter owns its cwd; only its resource effects reach the parent.
         new_cwd = None
-    return part, new_cwd
+    if inline_code and uncertainty is not None:
+        uncertainty.opaque_execution = True
+    if uncertainty is not None and (dynamic_path_access or special_dynamic):
+        uncertainty.dynamic_path_access = True
+    recognized = path_recognized or interpreter_recognized or special_recognized
+    return part, new_cwd, recognized and complete
 
 
 def _literal_shell_inline(tokens: list[str]) -> str | None:
@@ -535,7 +902,7 @@ def _shell_profiles(command: str, shell_type: str) -> tuple[str, ...]:
 
 def _extract_segment_accesses(
     command: str, workdir: str | Path, *, include_cd_reads: bool, shell_type: str, shell_extras: bool,
-    depth: int = 0, budget: list[int] | None = None,
+    depth: int = 0, budget: list[int] | None = None, uncertainty: _ExtractionUncertainty | None = None,
 ) -> list[tuple[Path, FileAction]]:
     """Walk literal segments, conservatively retaining conditional cwd states."""
     results: list[tuple[Path, FileAction]] = []
@@ -551,11 +918,13 @@ def _extract_segment_accesses(
                 budget[0] -= 1
                 if budget[0] < 0:
                     _raise_analysis_limit("shell path analysis work limit")
-                part, new_cwd = _shell_segment_accesses(
+                part, new_cwd, complete = _shell_segment_accesses(
                     segment, cwd, include_cd_reads=include_cd_reads, shell_type=profile, shell_extras=shell_extras,
-                    depth=depth, budget=budget,
+                    depth=depth, budget=budget, uncertainty=uncertainty,
                 )
                 results.extend(part)
+                if uncertainty is not None and not complete and segment not in uncertainty.segments:
+                    uncertainty.segments.append(segment)
                 if new_cwd is not None:
                     next_cwds.add(new_cwd)
                 else:
@@ -590,19 +959,25 @@ def extract_shell_path_accesses(
     *,
     include_cd_reads: bool = True,
     shell_type: str = "auto",
+    uncertainty: _ExtractionUncertainty | None = None,
 ) -> list[tuple[Path, FileAction]]:
     if not command or not isinstance(command, str):
         return []
     shell_type = _shell_profiles(command, shell_type)[0]
     if shell_type == "cmd":
         # Match cmd /s /c: remove the first and last double quotes when the
-        # command starts with a quote. This is a permission-view copy only.
+        # command starts with a quote. A quoted executable followed by another
+        # argument is not that wrapper and must retain its token boundaries.
         command = command.strip()
         last_quote = command.rfind('"')
-        if command.startswith('"') and last_quote > 0:
+        first_quote = command.find('"', 1)
+        first_word = command[1:first_quote] if first_quote > 0 else ""
+        quoted_program = first_quote < last_quote and _looks_like_path(first_word)
+        if command.startswith('"') and last_quote > 0 and not quoted_program:
             command = command[1:last_quote] + command[last_quote + 1:]
     return _extract_segment_accesses(
         command, workdir, include_cd_reads=include_cd_reads, shell_type=shell_type, shell_extras=True,
+        uncertainty=uncertainty,
     )
 
 
@@ -689,6 +1064,8 @@ def extract_accesses_native(
     tool_args: Mapping[str, Any],
     workspace: Path,
     permission_config: Mapping[str, Any] | None = None,
+    *,
+    uncertainty: _ExtractionUncertainty | None = None,
 ) -> list[tuple[Path, FileAction, str]]:
     """Native 抽取：``(path, action, source)``；source 为 ``tool_arg`` / ``shlex``。"""
     if ((permission_config or {}).get("composition") or {}).get("schema_version") == 2:
@@ -729,6 +1106,7 @@ def extract_accesses_native(
         cmd = str(tool_args.get("command", "") or tool_args.get("cmd", ""))
         for p, act in extract_shell_path_accesses(
             cmd, workdir_resolved, shell_type=shell_type_for_file_access(tool_name, tool_args),
+            uncertainty=uncertainty,
         ):
             out.append((p, act, "shlex"))
         return out
@@ -769,3 +1147,22 @@ def extract_accesses_native(
                 continue
             out.append((rp, action, "tool_arg"))
     return out
+
+
+def extract_accesses_native_analysis(
+    tool_name: str,
+    tool_args: Mapping[str, Any],
+    workspace: Path,
+    permission_config: Mapping[str, Any] | None = None,
+) -> NativeAccessAnalysis:
+    """Retain partial-parse information for security decisions without changing the list API."""
+    uncertainty = _ExtractionUncertainty(segments=[])
+    accesses = extract_accesses_native(
+        tool_name, tool_args, workspace, permission_config, uncertainty=uncertainty,
+    )
+    return NativeAccessAnalysis(
+        accesses=tuple(accesses),
+        uncertain_segments=tuple(uncertainty.segments),
+        opaque_execution=uncertainty.opaque_execution,
+        dynamic_path_access=uncertainty.dynamic_path_access,
+    )
