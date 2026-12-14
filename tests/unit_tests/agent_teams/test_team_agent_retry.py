@@ -28,6 +28,7 @@ from openjiuwen.agent_teams.agent.state import TeamAgentState
 from openjiuwen.agent_teams.agent.stream_controller import StreamController
 from openjiuwen.agent_teams.harness.state import HarnessState
 from openjiuwen.agent_teams.schema.team import TeamRole
+from openjiuwen.core.controller.schema import ControllerOutputChunk, ControllerOutputPayload, EventType, TextDataFrame
 
 
 def _make_failed_chunk(code: int, message: str) -> SimpleNamespace:
@@ -123,6 +124,50 @@ async def _drain_queue(queue: asyncio.Queue) -> list[Any]:
     while not queue.empty():
         out.append(queue.get_nowait())
     return out
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+@pytest.mark.parametrize("elapsed", [300, 300.5])
+async def test_first_chunk_deadline_forwards_failure_without_redrive(elapsed):
+    details = {"stage": "first_chunk", "chunk_count": 0, "timeout_seconds": 300, "elapsed_seconds": elapsed}
+    failed = ControllerOutputChunk(
+        index=0,
+        last_chunk=True,
+        payload=ControllerOutputPayload(
+            type=EventType.TASK_FAILED,
+            data=[TextDataFrame(text="[181001] model call failed, reason: LLM stream timeout")],
+            metadata={"task_id": "t1", "error_details": details},
+        ),
+    )
+    runtime = _RetryRuntime([failed])
+    sc = _make_controller(runtime)
+    sc._swallow_failed_round = True  # A previous failure must not hide the terminal frame.
+
+    await sc._forward_outputs()
+
+    assert runtime.sent == []
+    assert sc._retry_attempt == 0
+    assert not sc._swallow_failed_round
+    forwarded = await _drain_queue(sc.stream_queue)
+    assert len(forwarded) == 1
+    assert forwarded[0].payload == failed.payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+@pytest.mark.parametrize("stage, chunks, elapsed", [
+    ("first_chunk", 0, 2), ("first_chunk", 0, None), ("first_chunk", 1, 300),
+    ("idle_chunk", 1, 300), ("request", 0, 300),
+])
+async def test_other_timeout_failures_keep_team_retry(stage, chunks, elapsed):
+    failed = _make_failed_chunk(181001, "timeout")
+    failed.payload.metadata["error_details"] = {
+        "stage": stage, "chunk_count": chunks, "timeout_seconds": 300, "elapsed_seconds": elapsed,
+    }
+    runtime = _RetryRuntime([failed])
+    await _make_controller(runtime)._forward_outputs()
+    assert runtime.sent == [(stream_controller_module._RETRY_QUERY, False)]
 
 
 @pytest.mark.asyncio

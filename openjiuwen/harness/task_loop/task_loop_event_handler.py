@@ -586,15 +586,11 @@ class TaskLoopEventHandler(EventHandler):
             else self._round_id
         )
 
-        self._resolve_future(
-            {"error": str(error_msg)}, round_id,
-        )
-
-        return {
-            "status": "failed",
-            "task_id": task_id,
-            "error": str(error_msg),
-        }
+        failure = {"error": str(error_msg)}
+        if event.metadata and "error_details" in event.metadata:
+            failure["error_details"] = event.metadata["error_details"]
+        self._resolve_future(failure, round_id)
+        return {"status": "failed", "task_id": task_id, **failure}
 
     async def handle_follow_up(
         self,

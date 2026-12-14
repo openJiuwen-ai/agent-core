@@ -6,7 +6,7 @@
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/agent_teams/spawn/`、`openjiuwen/agent_teams/agent/spawn_manager.py`、`openjiuwen/agent_teams/agent/stream_controller.py`、`openjiuwen/agent_teams/agent/payload.py`、`openjiuwen/agent_teams/agent/agent_configurator.py`、`openjiuwen/agent_teams/worktree/`、`openjiuwen/agent_teams/context.py` |
-| 最近一次修订日期 | 2026-09-08 |
+| 最近一次修订日期 | 2026-12-14 |
 | 关联 feature | F_38_team-teammate-worktree-isolation-agenttool.md、F_28_native-harness-team-adoption.md、F_60_native-harness-pause-abort-resume.md、F_69_cwd-workspace-project-root-separation.md、F_75_idle-trigger-interrupt-resume-deadlock.md |
 
 ## 范围 / 边界
@@ -361,7 +361,10 @@ class StreamController:
   caller cancellation 和重叠 cancel 都不能提前开放。`stop()`、`drain_agent_task()`
   与 `cooperative_cancel(terminal=True)` 的关闭状态持续到下一次 `start()`。
 - **transient retry 在 forwarder 里就地消化，不再 raise**：`_handle_retry` 检出
-  `task_failed` chunk（`[code] ...` 前缀，`_ERROR_CODE_PATTERN` 解析）后，若
+  `task_failed` chunk（`[code] ...` 前缀，`_ERROR_CODE_PATTERN` 解析）后，
+  若 `payload.metadata.error_details` 表明首包等待已满时限且分片数为零，
+  即使错误码为 181001 也直接透传失败帧，不发送重试请求。缺少有效计时信息时沿用原判定。
+  连续两次文本相同且包含 `Error code: 400` 的 181001 也停止重试。其余情况下，若
   `code ∈ _RETRYABLE_ERROR_CODES`（当前 `{181001}`）且 `_retry_attempt <
   _MAX_RETRY_ATTEMPTS`（10），就置 `_swallow_failed_round=True` 吞掉该 round 剩余
   chunk，并 `harness.send(_RETRY_QUERY)` 重驱一轮。**重试耗尽或非重试错误码 →
