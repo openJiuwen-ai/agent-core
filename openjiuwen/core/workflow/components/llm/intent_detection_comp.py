@@ -189,6 +189,7 @@ class IntentDetectionExecutable(ComponentExecutable):
         self._llm: Union[Model, None] = None
         self._initialized: bool = False
         self._config = component_config
+        self._category_name_list: list[str] = list(component_config.category_name_list)
         self._init_default_config_category_list(component_config)
         self._append_default_category()
         self._router: Union[BranchRouter, None] = None
@@ -246,7 +247,7 @@ class IntentDetectionExecutable(ComponentExecutable):
 
     def _get_category_info(self):
         return "\n".join(f"{cid}: {cname}" for cid, cname in
-                         zip(self._default_config.category_list, self._config.category_name_list))
+                         zip(self._default_config.category_list, self._category_name_list))
 
     def _set_session(self, session: Session):
         self._session = session
@@ -392,10 +393,18 @@ class IntentDetectionExecutable(ComponentExecutable):
             return self._default_config.default_class, json_fail_reason.format(result=result)
 
         # post_process class information
-        if not parsed_dict.get(CLASS):
+        raw_class = parsed_dict.get(CLASS)
+        if not raw_class:
             return self._default_config.default_class, class_missing_reason.format(result=parsed_dict)
 
-        intent_class = parsed_dict.get(CLASS).replace('\n', '').replace(' ', '').replace('"', '').replace("'", '')
+        if not isinstance(raw_class, str):
+            reason = validation_fail_reason.format(
+                intent_class=raw_class,
+                category_list=self._default_config.category_list
+            )
+            return self._default_config.default_class, reason
+
+        intent_class = raw_class.replace('\n', '').replace(' ', '').replace('"', '').replace("'", '')
         match = re.search(category_pattern, intent_class, re.IGNORECASE)
         if match:
             matched = match.group(0)
@@ -421,7 +430,7 @@ class IntentDetectionExecutable(ComponentExecutable):
         default_name = (CLASSIFICATION_DEFAULT_NAME_EN if self._config.accept_language == 'en'
                         else CLASSIFICATION_DEFAULT_NAME_ZH)
         self._default_config.category_list = [self._default_config.default_class] + self._default_config.category_list
-        self._config.category_name_list = [default_name] + self._config.category_name_list
+        self._category_name_list = [default_name] + list(self._config.category_name_list)
 
     def _get_intent_id_and_name(self, intent_class):
         default_name = (CLASSIFICATION_DEFAULT_NAME_EN if self._config.accept_language == 'en'
@@ -429,7 +438,7 @@ class IntentDetectionExecutable(ComponentExecutable):
         intent_res = {CLASSIFICATION_ID: CLASSIFICATION_DEFAULT_ID, CLASSIFICATION_NAME: default_name}
         idx = next((i for i, category in enumerate(self._default_config.category_list) if category == intent_class), -1)
         if idx > -1:
-            intent_res = {CLASSIFICATION_ID: idx, CLASSIFICATION_NAME: self._config.category_name_list[idx]}
+            intent_res = {CLASSIFICATION_ID: idx, CLASSIFICATION_NAME: self._category_name_list[idx]}
         return intent_res
 
     def _init_default_config_category_list(self, component_config: IntentDetectionCompConfig):
