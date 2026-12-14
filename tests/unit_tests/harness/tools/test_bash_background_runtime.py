@@ -18,12 +18,13 @@ import pytest_asyncio
 
 from openjiuwen.core.events.builtins.event_types.tool_check import ToolCheckOutput
 from openjiuwen.core.foundation.llm import ToolCall
-from openjiuwen.core.foundation.tool.runtime import ToolRuntime
+from openjiuwen.core.single_agent.tool_runtime import ToolRuntime
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent import AbilityManager, create_agent_session
 from openjiuwen.core.single_agent.agent_callback_manager import AgentCallbackManager
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
 from openjiuwen.core.sys_operation import LocalWorkConfig, OperationMode, SysOperation, SysOperationCard
+from openjiuwen.core.sys_operation import _process_owner, shell_process_registry
 from openjiuwen.core.sys_operation.local import shell_operation
 from openjiuwen.core.sys_operation.managed_shell import ManagedShellRun
 from openjiuwen.harness.tools.shell.bash._tool import BashTool
@@ -60,7 +61,7 @@ async def background_call(monkeypatch, tmp_path, request):
     operation = SysOperation(SysOperationCard(id=sid, mode=OperationMode.LOCAL, work_config=config))
     tool = PowerShellTool(operation) if use_powershell else BashTool(operation)
     policy = tool.card.background
-    assert ToolRuntime._foreground_wait(tool, policy, {}) == 10
+    assert ToolRuntime._foreground_wait(tool, policy, {}) == 120
     assert ToolRuntime._foreground_wait(tool, policy.model_copy(update={"allow_auto_background": False}), {}) is None
     manager.add_ability(tool.card, tool)
     agent = SimpleNamespace(agent_callback_manager=AgentCallbackManager(sid))
@@ -94,6 +95,25 @@ async def background_call(monkeypatch, tmp_path, request):
     finally:
         await runtime.terminate_session(sid)
         manager.remove_ability(tool.card.name)
+
+
+@pytest.mark.asyncio
+async def test_posix_owner_opt_out_preserves_foreground(background_call, monkeypatch, tmp_path):
+    runtime, call, sid, _ = background_call
+    completed = asyncio.Queue()
+    runtime.set_task_completed_callback(completed.put_nowait)
+    monkeypatch.setenv("JW_START_NEW_SESSION", "false")
+    if os.name == "nt":
+        monkeypatch.setattr(_process_owner, "os", SimpleNamespace(name="posix", getenv=os.getenv))
+    monkeypatch.setattr(shell_operation, "reserve_shell_spawn", shell_process_registry.reserve_shell_spawn)
+    script = "from pathlib import Path; p = Path('started'); p.open('a').write('x'); print('FG-OK')"
+
+    foreground, message = await call(script, background=None, auto_after_ms=1)
+    assert foreground.success and "FG-OK" in message.content and not message.metadata
+    rejected, message = await call(script, background=True)
+    assert not rejected.success and "process-tree ownership" in message.content
+    assert (tmp_path / "started").read_text() == "x"
+    assert not runtime.list_running_tasks(sid) and completed.empty()
 
 
 @pytest.mark.asyncio

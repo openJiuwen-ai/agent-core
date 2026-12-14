@@ -9,19 +9,26 @@ import os
 import shlex
 import subprocess
 import sys
+from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
-from openjiuwen.core.foundation.tool.registry import ToolRegistry
-from openjiuwen.core.foundation.tool.runtime import ToolRuntime, ToolTaskCompleted
+from openjiuwen.core.single_agent.tool_registry import ToolRegistry
+from openjiuwen.core.single_agent.tool_runtime import ToolRuntime, ToolTaskCompleted
+from openjiuwen.core.session import InteractiveInput
 from openjiuwen.core.session.agent import create_agent_session
 from openjiuwen.core.single_agent.background_notices import BACKGROUND_NOTICE_ID, BackgroundNoticeArbiter
+from openjiuwen.core.single_agent.interrupt.state import INTERRUPTION_KEY
 from openjiuwen.core.sys_operation import OperationMode, SysOperation, SysOperationCard
 from openjiuwen.core.runner import Runner
 from openjiuwen.harness.deep_agent import DeepAgent
 from openjiuwen.harness.schema.config import DeepAgentConfig
 from openjiuwen.harness.schema.interaction import SendInputRequest
 from openjiuwen.harness.tools.shell.bash._tool import BashTool
+from tests.unit_tests.fixtures.deep_agent_interrupts import (
+    APPROVE, CountingTool, ask_permissions, by_call_id, make_deep_agent, scripted,
+)
 from tests.unit_tests.fixtures.mock_llm import MockLLMModel, create_text_response, create_tool_call_response
 from tests.unit_tests.fixtures.step_resume_agent import make_step_agent
 
@@ -143,6 +150,82 @@ async def test_reconcile_uncertain_notice_write_without_duplicate(write_then_fai
         "</system-reminder>"
     )
     assert not arbiter.has_pending()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["cancel_interrupt", "before_resume", "model", "output", "cancel_output"])
+async def test_background_wakeup_respects_approval_after_round_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str,
+) -> None:
+    tool = CountingTool("count_approval")
+    agent = make_deep_agent(tmp_path, tools=[tool], permissions=ask_permissions(tool.card.name))
+    session = create_agent_session(session_id=f"resume-{failure}", card=agent.card)
+    llm = MockLLMModel()
+    llm.set_responses([
+        create_tool_call_response(tool.card.name, "{}", tool_call_id="approval"),
+        create_text_response("Approved."),
+    ])
+    woke = asyncio.Event()
+    agent.set_background_turn_wakeup_callback(lambda _sid: woke.set())
+
+    async def send(request_id: str, query: str | InteractiveInput) -> list[object]:
+        reader = await agent.attach_output()
+        assert reader is not None
+        await agent.send_input(SendInputRequest(request_id=request_id, inputs={"query": query}))
+        async with asyncio.timeout(10):
+            return [chunk async for chunk in reader]
+
+    await Runner.start()
+    try:
+        with scripted(llm):
+            await session.pre_run(inputs={})
+            await agent.start(session=session)
+            if failure != "cancel_interrupt":
+                await send("ask", "Run count_approval.")
+                assert session.get_state(INTERRUPTION_KEY) is not None and tool.invoke_count == 0
+
+            with monkeypatch.context() as patch:
+                if failure == "before_resume":
+                    target, method, error = agent, "_run_single_round_invoke", RuntimeError("resume failed")
+                elif failure == "model":
+                    target, method, error = agent.react_agent, "_call_model", OSError("model failed")
+                else:
+                    target, method = agent, "_write_round_result_to_stream"
+                    error = OSError("output failed") if failure == "output" else asyncio.CancelledError()
+                fault = AsyncMock(side_effect=error)
+                patch.setattr(target, method, fault)
+                if failure == "cancel_interrupt":
+                    await send("ask", "Run count_approval.")
+                else:
+                    await send("reply", by_call_id("approval", APPROVE))
+                fault.assert_awaited_once()
+
+            agent.deliver_background_notification(ToolTaskCompleted(
+                "bg_job", session.get_session_id(), 0, "bash", "call", "turn", "job",
+                "completed", 0, None, "background output", False,
+            ))
+            assert agent.has_pending_background_notices()
+            llm.set_responses([create_text_response("Background result received.")])
+            if failure in {"cancel_interrupt", "before_resume"}:
+                assert session.get_state(INTERRUPTION_KEY) is not None and tool.invoke_count == 0
+                assert await agent.attach_output(background_request_id="blocked") is None
+                assert not woke.is_set()
+                chunks = await send("retry", by_call_id("approval", APPROVE))
+            else:
+                assert session.get_state(INTERRUPTION_KEY) is None and tool.invoke_count == 1
+                await asyncio.wait_for(woke.wait(), 2)
+                reader = await agent.attach_output(background_request_id="delivery")
+                assert reader is not None
+                async with asyncio.timeout(10):
+                    chunks = [chunk async for chunk in reader]
+
+            assert any("Background result received." in str(chunk) for chunk in chunks)
+            assert session.get_state(INTERRUPTION_KEY) is None and tool.invoke_count == 1
+            assert len(llm.call_history) == 1 and str(llm.call_history[0]).count("background output") == 1
+            assert not agent.has_pending_background_notices()
+    finally:
+        await agent.stop()
+        await Runner.stop()
 
 
 @pytest.mark.asyncio
