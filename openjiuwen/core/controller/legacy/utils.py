@@ -20,6 +20,7 @@ from openjiuwen.core.session.agent import Session
 from openjiuwen.core.session.stream.base import OutputSchema
 from openjiuwen.core.foundation.llm import ModelConfig, BaseMessage, AssistantMessage, UserMessage, ToolMessage, \
     ModelClientConfig, ModelRequestConfig, Model
+from openjiuwen.core.foundation.llm.schema.mode_info import split_api_mode
 from openjiuwen.core.foundation.prompt import PromptTemplate
 from openjiuwen.core.foundation.llm import ToolCall
 from openjiuwen.core.workflow import WorkflowOutput
@@ -300,6 +301,7 @@ class ReasonerUtils:
         )
 
         if model is None:
+            api_mode, request_extras = split_api_mode(model_config.model_info.model_extra)
             model_client_config = ModelClientConfig(
                 client_id=model_id,
                 client_provider=model_config.model_provider,
@@ -309,12 +311,13 @@ class ReasonerUtils:
                 verify_ssl=False,
                 ssl_cert=None,
                 custom_headers=getattr(model_config.model_info, "custom_headers", None),
+                api_mode=api_mode,
             )
             model_request_config = ModelRequestConfig(
                 model=model_config.model_info.model_name,
                 temperature=model_config.model_info.temperature,
                 top_p=model_config.model_info.top_p,
-                **(model_config.model_info.model_extra or {})
+                **request_extras
             )
 
             def create_model():

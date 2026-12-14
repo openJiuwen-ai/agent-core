@@ -27,6 +27,7 @@ from openjiuwen.core.session import InteractiveInput
 from openjiuwen.core.session.stream import OutputSchema
 from openjiuwen.core.workflow import WorkflowExecutionState, WorkflowOutput
 from openjiuwen.core.foundation.llm import ModelRequestConfig, ModelClientConfig, AssistantMessage, ToolMessage, Model
+from openjiuwen.core.foundation.llm.schema.mode_info import split_api_mode
 from openjiuwen.core.memory.long_term_memory import LongTermMemory
 from openjiuwen.core.foundation.llm import ToolCall
 
@@ -826,6 +827,7 @@ class LLMController(BaseController):
         )
 
         if model is None:
+            api_mode, request_extras = split_api_mode(model_info.model_extra)
             model_client_config = ModelClientConfig(
                 client_id=model_id,
                 client_provider=self.config.model.model_provider,
@@ -835,12 +837,13 @@ class LLMController(BaseController):
                 verify_ssl=verify_ssl,
                 ssl_cert=ssl_cert,
                 custom_headers=getattr(model_info, "custom_headers", None),
+                api_mode=api_mode,
             )
             model_request_config = ModelRequestConfig(
                 model=model_info.model_name,
                 temperature=model_info.temperature,
                 top_p=model_info.top_p,
-                **(model_info.model_extra or {})
+                **request_extras
             )
 
             def model_provider():
