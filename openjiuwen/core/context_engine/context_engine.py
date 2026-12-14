@@ -606,17 +606,16 @@ class ContextEngine:
         return f"{resolved_session_id}_{context_id}"
 
     def _recovery_message_count(self, context_id: str, session: Session = None) -> int | None:
-        """Current message count for the context, or None when it cannot be read."""
-        try:
-            resolved_session_id = session.get_session_id() if session else "default_session_id"
-            context = self.get_context(context_id=context_id, session_id=resolved_session_id)
-            if context is None:
-                return None
-            return len(list(context.get_messages()))
-        except Exception:  # pylint: disable=broad-exception-caught
-            # Context access is best-effort here: a broken context must not stop
-            # the recovery path, it only loses the re-arm signal.
+        """Current message count for the context, or None when it is not cached.
+
+        Reads only in-memory state (pool lookup + buffer length), so it cannot
+        fail on I/O; an unknown context simply has nothing to compare against.
+        """
+        resolved_session_id = session.get_session_id() if session else "default_session_id"
+        context = self.get_context(context_id=context_id, session_id=resolved_session_id)
+        if context is None:
             return None
+        return len(context.get_messages())
 
     def _describe_recovery_noop_context(self, context_id: str, session: Session = None) -> str:
         """Summarize token estimate and largest messages for a noop recovery.
