@@ -21,7 +21,7 @@ Three-stage workflow designer backed by an LLM.
 
 **Parameters**:
 
-* **llm**([Model](../../../../../openjiuwen.core/foundation/llm/llm.md)): Model instance.
+* **llm**([Model](../../../../openjiuwen.core/foundation/llm/llm.md)): Model instance.
 
 ### basic_design(user_input: str, tool_list: str) -> str
 

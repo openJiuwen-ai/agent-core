@@ -8,7 +8,7 @@
 
 **See also**:
 
-- [WorkflowDesigner](workflow_designer.md): SE workflow design (basic / branch / reflection).
+- [WorkflowDesigner](workflow/workflow_designer.md): SE workflow design (basic / branch / reflection).
 - [DLTransformer](workflow/dl_transformer.md): DL, Mermaid, and platform DSL.
 
 **Exports**: `WorkflowBuilder`, `IntentionDetector`, `WorkflowDesigner`, `DLGenerator`, `Reflector`, `DLTransformer`, `CycleChecker`.
@@ -28,7 +28,7 @@ Extends [BaseAgentBuilder](../builders.md). In `INITIAL`, if the user has not pr
 
 **Parameters**:
 
-* **llm**([Model](../../../../openjiuwen.core/foundation/llm/llm.md)): Model instance.
+* **llm**([Model](../../../openjiuwen.core/foundation/llm/llm.md)): Model instance.
 * **history_manager**([HistoryManager](../executor.md)): Session history.
 
 ### property workflow_name / workflow_name_en / workflow_desc / dl / mermaid_code
@@ -43,7 +43,7 @@ Workflow-specific intent detection (distinct from `builders.llm_agent.IntentionD
 
 **Parameters**:
 
-* **llm**([Model](../../../../openjiuwen.core/foundation/llm/llm.md)): Model instance.
+* **llm**([Model](../../../openjiuwen.core/foundation/llm/llm.md)): Model instance.
 
 ### classmethod format_dialog_history(dialog_history: List[Dict[str, Any]]) -> str
 
@@ -77,7 +77,7 @@ Generates JSON-array DL strings from workflow design and node schemas, or refine
 
 **Parameters**:
 
-* **llm**([Model](../../../../openjiuwen.core/foundation/llm/llm.md)): Model instance.
+* **llm**([Model](../../../openjiuwen.core/foundation/llm/llm.md)): Model instance.
 
 ### generate(query: str, resource: Dict[str, List[Dict[str, Any]]]) -> str
 
@@ -115,7 +115,7 @@ Detects `${...}` placeholders.
 
 **Parameters**:
 
-* **llm**([Model](../../../../openjiuwen.core/foundation/llm/llm.md)): Model used for cycle-check prompts.
+* **llm**([Model](../../../openjiuwen.core/foundation/llm/llm.md)): Model used for cycle-check prompts.
 
 ### check_mermaid_cycle(mermaid_code: str) -> str
 
@@ -133,7 +133,7 @@ Combines `check_mermaid_cycle` and `parse_cycle_result_json`.
 
 ## class openjiuwen.dev_tools.agent_builder.builders.workflow.workflow_designer.WorkflowDesigner
 
-See [workflow_designer.md](workflow_designer.md).
+See [workflow_designer.md](workflow/workflow_designer.md).
 
 ---
 
