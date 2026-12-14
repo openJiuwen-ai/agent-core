@@ -518,6 +518,12 @@ class PermissionEngine:
             return file_result
         return PermissionResult(permission=PermissionLevel.ALLOW)
 
+    def has_git_control_plane_access(
+        self, tool_name: str, tool_args: dict[str, Any], workspace: Path | None = None,
+    ) -> bool:
+        """Tell callers whether the Git floor applies without exposing the guard."""
+        return self._git_control_plane_guard.evaluate(tool_name, tool_args, workspace) is not None
+
     @traced_permission
     def check_network_access(self, resource: str) -> PermissionResult:
         """Evaluate a concrete URL, DNS name or endpoint with the existing NetGuard."""

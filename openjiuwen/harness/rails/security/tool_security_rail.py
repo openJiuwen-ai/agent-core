@@ -746,8 +746,9 @@ class PermissionInterruptRail(ConfirmInterruptRail):
     def _scene_approval_bypasses_git(self, tool_name: str, tool_args: dict[str, Any]) -> bool:
         """Scene/owner approval may not skip the independent Git floor."""
         try:
-            guard = self._engine._git_control_plane_guard
-            return guard.evaluate(tool_name, tool_args, self._approval_workspace()) is not None
+            return self._engine.has_git_control_plane_access(
+                tool_name, tool_args, self._approval_workspace(),
+            )
         except Exception:
             # A scene hook is not a reason to fail open when classification is
             # unavailable; route the call through the normal fail-closed path.

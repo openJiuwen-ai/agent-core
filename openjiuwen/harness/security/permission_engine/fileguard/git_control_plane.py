@@ -63,15 +63,18 @@ _REDIRECT_BASENAMES = frozenset({"config.worktree", "gitdir", "commondir"})
 
 
 def canonical_git_control_path(path: Path) -> str:
-    """Canonicalize an absolute path and collapse NTFS ADS to its base file."""
+    """Canonicalize an absolute path and, on Windows, collapse NTFS ADS to its base file."""
     if not isinstance(path, Path) or not path.is_absolute():
         raise ValueError("Git control-plane access requires an absolute Path")
     candidate = path.expanduser()
     # Alternate streams share the base file's hook/config policy. Keep a drive
-    # or UNC anchor intact and remove only the first colon in the tail.
+    # or UNC anchor intact and remove only the first colon in the tail. POSIX
+    # allows ':' in ordinary file names, where collapsing would hide the rest
+    # of the path from the protected-set check.
     drive = candidate.drive
-    tail = str(candidate)[len(drive):]
-    candidate = Path(drive + tail.split(":", 1)[0])
+    if drive:
+        tail = str(candidate)[len(drive):]
+        candidate = Path(drive + tail.split(":", 1)[0])
     try:
         value = candidate.resolve(strict=False)
     except (OSError, RuntimeError) as exc:
@@ -88,7 +91,8 @@ def _parts(canonical: str) -> list[str]:
 def _git_hooks_tree(parts: list[str]) -> bool:
     for index, part in enumerate(parts[:-1]):
         following = parts[index + 1:]
-        if following and following[0] == "hooks" and (part == ".git" or part.endswith(".git")):
+        is_git_dir = part == ".git" or part.endswith(".git")
+        if is_git_dir and following[:1] == ["hooks"]:
             return True
         if part == ".git" and following:
             # Linked worktrees and submodules keep their real GitDir below the
@@ -162,7 +166,8 @@ class GitControlPlaneGuard:
         )
         return self.evaluate_accesses([(path, action) for path, action, _source in accesses])
 
-    def evaluate_accesses(self, accesses: Sequence[tuple[Path, str]]) -> PermissionResult | None:
+    @staticmethod
+    def evaluate_accesses(accesses: Sequence[tuple[Path, str]]) -> PermissionResult | None:
         if isinstance(accesses, (str, bytes)):
             raise ValueError("Invalid Git control-plane resource collection")
         canonical: list[str] = []
@@ -173,14 +178,21 @@ class GitControlPlaneGuard:
             path, action = access
             if action not in {"read", *_MUTATING_ACTIONS}:
                 raise ValueError(f"Unsupported Git control-plane action: {action}")
-            # Validate every resource, including reads in a mixed rename/write
-            # batch. An uncanonicalizable sibling must not be dropped silently.
+            if action == "read":
+                # Reads never match the protected set. A read that cannot be
+                # canonicalized (for example a Windows-style path on POSIX)
+                # must not turn an otherwise ordinary batch into a fail-closed
+                # denial; every mutating sibling is still validated below.
+                try:
+                    canonical.append(canonical_git_control_path(path))
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                continue
             normalized = canonical_git_control_path(path)
             canonical.append(normalized)
-            if action != "read":
-                match = classify_git_control_plane(path, action)
-                if match is not None:
-                    matches.append((match[0], match[1], action))
+            match = classify_git_control_plane(path, action)
+            if match is not None:
+                matches.append((match[0], match[1], action))
         if not matches:
             return None
         category = "hook" if any(item[0] == "hook" for item in matches) else "redirect"

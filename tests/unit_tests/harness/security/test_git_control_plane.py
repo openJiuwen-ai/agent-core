@@ -3,6 +3,7 @@
 """Git execution-control files require once/exact approval on every host path."""
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -96,6 +97,27 @@ def test_invalid_or_unresolved_git_resources_fail_closed(tmp_path: Path) -> None
 
     assert relative.permission == PermissionLevel.DENY
     assert relative.matched_rule == GIT_CONTROL_PLANE_RULE
+
+
+def test_relative_read_only_resources_do_not_fail_closed() -> None:
+    # Reads never match the protected set. A read that cannot be canonicalized
+    # (a Windows-style command path on POSIX, or a plain relative path) must
+    # remain ordinary instead of denying the whole call.
+    guard = GitControlPlaneGuard()
+    assert guard.evaluate_accesses([(Path("C:/qa/a.txt"), "read")]) is None
+    assert guard.evaluate_accesses([(Path("qa/a.txt"), "read")]) is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file names may contain ':'")
+def test_posix_colon_in_directory_does_not_hide_hooks(tmp_path: Path) -> None:
+    target = tmp_path / "a:b/.git/hooks/custom-hook"
+    assert classify_git_control_plane(target, "write") is not None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="NTFS alternate data streams are Windows-only")
+def test_windows_alternate_stream_collapses_to_base_file(tmp_path: Path) -> None:
+    target = tmp_path / "repo/.git/hooks/custom-hook:stream"
+    assert classify_git_control_plane(target, "write") is not None
 
 
 @pytest.mark.asyncio
