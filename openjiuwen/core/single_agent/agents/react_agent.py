@@ -71,6 +71,7 @@ from openjiuwen.core.foundation.llm.schema.config import (
     ModelRequestConfig,
 )
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
 from openjiuwen.core.foundation.prompt import PromptTemplate
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.foundation.tool.base import tool_result_image_items
@@ -2242,71 +2243,76 @@ class ReActAgent(BaseAgent):
         ctx.extra["_stream_chunks_emitted"] = 0
         ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = False
         try:
-            async for chunk in llm.stream(
+            chunks = llm.stream(
                 model=self._config.model_name,
                 messages=ctx.inputs.messages,
                 tools=cast(ModelCallInputs, ctx.inputs).tools or None,
                 **extra_kwargs,
-            ):
-                if accumulated_chunk is None:
-                    accumulated_chunk = chunk
-                else:
-                    accumulated_chunk = accumulated_chunk + chunk
+            )
+            # Close the model stream as soon as this loop stops (an inspector or
+            # session write fails, or the task is cancelled), so its connection
+            # is not left open until garbage collection.
+            async with closing_quietly(chunks) as stream:
+                async for chunk in stream:
+                    if accumulated_chunk is None:
+                        accumulated_chunk = chunk
+                    else:
+                        accumulated_chunk = accumulated_chunk + chunk
 
-                if call_first_token_time is None:
-                    call_first_token_time = time.monotonic()
-                call_last_token_time = time.monotonic()
-                call_chunk_count += 1
-                ctx.extra["_stream_chunks_emitted"] = call_chunk_count
+                    if call_first_token_time is None:
+                        call_first_token_time = time.monotonic()
+                    call_last_token_time = time.monotonic()
+                    call_chunk_count += 1
+                    ctx.extra["_stream_chunks_emitted"] = call_chunk_count
 
-                inspectors = ctx.extra.get("_stream_chunk_inspectors") or []
-                if isinstance(inspectors, dict):
-                    inspectors = inspectors.values()
-                for inspector in list(inspectors):
-                    if not callable(inspector):
-                        continue
-                    inspect_result = inspector(ctx, chunk)
-                    if asyncio.iscoroutine(inspect_result):
-                        await inspect_result
+                    inspectors = ctx.extra.get("_stream_chunk_inspectors") or []
+                    if isinstance(inspectors, dict):
+                        inspectors = inspectors.values()
+                    for inspector in list(inspectors):
+                        if not callable(inspector):
+                            continue
+                        inspect_result = inspector(ctx, chunk)
+                        if asyncio.iscoroutine(inspect_result):
+                            await inspect_result
 
-                if chunk.reasoning_content:
-                    ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = True
-                    await session.write_stream(
-                        OutputSchema(
-                            type="llm_reasoning",
-                            index=chunk_index,
-                            payload={"content": chunk.reasoning_content, "result_type": "answer"},
+                    if chunk.reasoning_content:
+                        ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = True
+                        await session.write_stream(
+                            OutputSchema(
+                                type="llm_reasoning",
+                                index=chunk_index,
+                                payload={"content": chunk.reasoning_content, "result_type": "answer"},
+                            )
                         )
-                    )
-                    chunk_index += 1
-                if chunk.content:
-                    ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = True
-                    await session.write_stream(
-                        OutputSchema(
-                            type="llm_output",
-                            index=chunk_index,
-                            payload={"content": chunk.content, "result_type": "answer"},
-                        )
-                    )
-                    chunk_index += 1
-                if chunk.tool_calls:
-                    tool_call_deltas = [
-                        tc.model_dump() for tc in chunk.tool_calls if tc.name or tc.arguments
-                    ]
-                    if tool_call_deltas:
-                        # Tool-call deltas are keyed by id and safe to retry; do not set
-                        # MODEL_VISIBLE_OUTPUT_EMITTED_KEY so transient retries still run.
+                        chunk_index += 1
+                    if chunk.content:
+                        ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = True
                         await session.write_stream(
                             OutputSchema(
                                 type="llm_output",
                                 index=chunk_index,
-                                payload={
-                                    "tool_calls": tool_call_deltas,
-                                    "result_type": "answer",
-                                },
+                                payload={"content": chunk.content, "result_type": "answer"},
                             )
                         )
                         chunk_index += 1
+                    if chunk.tool_calls:
+                        tool_call_deltas = [
+                            tc.model_dump() for tc in chunk.tool_calls if tc.name or tc.arguments
+                        ]
+                        if tool_call_deltas:
+                            # Tool-call deltas are keyed by id and safe to retry; do not set
+                            # MODEL_VISIBLE_OUTPUT_EMITTED_KEY so transient retries still run.
+                            await session.write_stream(
+                                OutputSchema(
+                                    type="llm_output",
+                                    index=chunk_index,
+                                    payload={
+                                        "tool_calls": tool_call_deltas,
+                                        "result_type": "answer",
+                                    },
+                                )
+                            )
+                            chunk_index += 1
         except Exception as exc:
             usage = getattr(accumulated_chunk, "usage_metadata", None)
             if self._has_reported_input_tokens(usage):
