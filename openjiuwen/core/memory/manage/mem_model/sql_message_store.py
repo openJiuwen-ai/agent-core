@@ -111,7 +111,13 @@ class SqlMessageStore(BaseMessageStore):
         """
         filters = {'message_id': [message_id]}
         messages = await self.sql_db_store.condition_get(table=self.table_name, conditions=filters)
-        
+
+        if messages is None:
+            raise build_error(
+                StatusCode.MEMORY_GET_MEMORY_EXECUTION_ERROR,
+                memory_type="message",
+                error_msg=f"failed to query message by id: {message_id}")
+
         if not messages:
             raise build_error(
                 StatusCode.MEMORY_MESSAGE_NOT_FOUND,

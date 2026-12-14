@@ -456,6 +456,22 @@ class TestMessageManagerGetById:
         assert "msg_missing" in text
         assert "<missing:" not in text
 
+    @pytest.mark.asyncio
+    async def test_store_failure_is_not_reported_as_missing(self, sql_message_store):
+        manager = MessageManager(store=sql_message_store)
+
+        with patch.object(
+            sql_message_store.sql_db_store,
+            "condition_get",
+            new=AsyncMock(return_value=None),
+        ):
+            with pytest.raises(ExecutionError) as exc_info:
+                await sql_message_store.get_message_by_id("msg-x")
+            assert exc_info.value.status == StatusCode.MEMORY_GET_MEMORY_EXECUTION_ERROR
+
+            with pytest.raises(ExecutionError):
+                await manager.get_by_id("msg-x")
+
 
 if __name__ == "__main__":
     pytest.main([__file__])
