@@ -50,9 +50,9 @@ def derive_swarmflow_expert_specs(
     come from the template snapshot alone. The produced spec still carries the
     member's ``workspace``, but the worker path substitutes its own workspace
     (as it does for every worker), so the member's is never used there.
-    External-runtime members are listed
-    with ``spec=None`` so a script naming them gets a precise error instead of a
-    silent native run. Ordinary predefined teammates carry no template snapshot
+    External-runtime members are listed with ``spec=None`` and their CLI
+    configuration so the backend routes them to an external runtime instead of
+    a native worker. Ordinary predefined teammates carry no template snapshot
     and are therefore not experts: they are skipped, and a script naming one
     later gets the backend's "not a member" error.
     """

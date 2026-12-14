@@ -1196,6 +1196,7 @@ def test_execute_worker_runs_under_its_own_trajectory_subject(monkeypatch):
 def _expert(name="clip", persona="PERSONA", *, external=False, spec=None):
     from openjiuwen.agent_teams.schema.deep_agent_spec import DeepAgentSpec
     from openjiuwen.agent_teams.workflow.backends.expert_specs import SwarmflowExpertEntry
+    from openjiuwen.agent_teams.schema.team import ExternalCliAgentSpec
 
     return SwarmflowExpertEntry(
         member_name=name,
@@ -1209,7 +1210,7 @@ def _expert(name="clip", persona="PERSONA", *, external=False, spec=None):
                 tools=[], enable_task_loop=True, agent_template_spec={"agent_card": {"id": name, "name": name}}
             )
         ),
-        external_cli=object() if external else None,
+        external_cli=ExternalCliAgentSpec(cli_agent="codex") if external else None,
     )
 
 
@@ -1341,10 +1342,11 @@ def test_agent_template_loader_failures_reject_before_launch():
     assert unknown.calls == [] and broken.calls == []
 
 
-def test_agent_template_external_member_is_not_supported_yet():
+def test_agent_template_external_member_requires_enabled_runtime():
     backend = _expert_backend(writer=_expert("writer", external=True))
-    with pytest.raises(BackendError, match="external runtime"):
+    with pytest.raises(BackendError, match="Enable its runtime") as exc:
         asyncio.run(backend.run("p", {"label": "x", "agent_template": "writer"}, None, call_key="k"))
+    assert exc.value.retryable is False
     assert backend.calls == []
 
 

@@ -407,6 +407,19 @@ def _display_agent_template(rt, opts: dict) -> str | None:
     return describe(opts) if callable(describe) else None
 
 
+def _effective_agent_type(backend, opts: dict) -> str | None:
+    """Ask the backend for a runtime identity without rewriting script options."""
+    describe = getattr(backend, "describe_agent_type", None)
+    return describe(opts) if callable(describe) else opts.get("agent_type")
+
+
+async def _prepare_backend_call(rt, opts: dict) -> None:
+    """Resolve backend-owned identities before validation, events and cache reads."""
+    prepare = getattr(rt.backend, "prepare_call", None)
+    if callable(prepare):
+        await prepare(opts)
+
+
 def _emit_agent_started(
     rt,
     opts: dict,
@@ -431,7 +444,7 @@ def _emit_agent_started(
             label=opts.get("label"),
             prompt=prompt,
             model=_display_model(rt, opts),
-            agent_type=opts.get("agent_type"),
+            agent_type=_effective_agent_type(rt.backend, opts),
             agent_template=opts.get("agent_template"),
             display_name=_display_agent_template(rt, opts),
             agent_id=agent_id,
@@ -573,6 +586,9 @@ def _validate_model_hint(rt, opts: dict) -> None:
     name = opts.get("model")
     if name is None:
         return
+    if opts.get("agent_template") and _effective_agent_type(rt.backend, opts):
+        # External experts use the backend's protocol-aware model planner.
+        return
     names = rt.backend.model_pool_names()
     if names is None or name in names:
         return
@@ -642,6 +658,7 @@ async def agent(
     opts = _build_opts(rt, {"label": label, "phase": phase, "schema": schema}, options)
     if opts.get("isolation") not in (None, "worktree"):
         raise EngineError("agent(options={'isolation': ...}) only supports 'worktree'")
+    await _prepare_backend_call(rt, opts)
     _validate_model_hint(rt, opts)
     json_schema, model_cls = resolve_schema(opts.get("schema"))
 
@@ -1383,7 +1400,7 @@ class _ModelIdentity:
     builtin: str | None = None
 
 
-def _session_model_identity(opts: dict) -> _ModelIdentity:
+def _session_model_identity(opts: dict, backend: Any = None) -> _ModelIdentity:
     """Comparable model identity of one session turn (one avatar = one model).
 
     Differs across supply paths so ``model="X"`` (a pool endpoint) never equals
@@ -1393,9 +1410,9 @@ def _session_model_identity(opts: dict) -> _ModelIdentity:
     for any hint-bearing turn and the raw supply path below carries the lock —
     the launch backend rejects invalid combos anyway.
     """
-    if not opts.get("agent_type"):
+    agent_type = _effective_agent_type(backend, opts)
+    if not agent_type:
         return _ModelIdentity("native", model=opts.get("model"))
-    agent_type = opts["agent_type"]
     model_hint = opts.get("model")
     builtin_hint = opts.get("builtin_model")
     effort = opts.get("effort")
@@ -1555,6 +1572,7 @@ class AgentSession:
             {"label": self._label, "phase": phase_val, "schema": schema},
             {**self._options, **(options or {})},
         )
+        await _prepare_backend_call(rt, opts)
         _validate_model_hint(rt, opts)
         json_schema, model_cls = resolve_schema(opts.get("schema"))
 
@@ -1817,7 +1835,7 @@ class AgentSession:
         # The model lock lives here: only live turns reach _ensure_open (cache
         # hits return earlier in send), and a still-unopened session has nothing
         # locked yet — the first live turn records, later live turns compare.
-        identity = _session_model_identity(opts) if not self._human else _NOT_LOCKED
+        identity = _session_model_identity(opts, rt.backend) if not self._human else _NOT_LOCKED
         if self._sid is not None:
             template = opts.get("agent_template")
             if not self._human and template != self._opened_template:

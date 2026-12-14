@@ -300,7 +300,11 @@ class TeamWorkerBackend(AgentBackend):
         # Gate before any resource is touched: a bad agent_type is a script
         # error; the engine still retries it (cheap, deterministic) before
         # AGENT_FAILED reaches the leader.
-        entry = self._gate_agent_type(agent_type) if agent_type else None
+        if expert is not None and expert.is_external:
+            entry = self._merge_expert_external_entry(expert)
+            agent_type = entry.cli_agent
+        else:
+            entry = self._gate_agent_type(agent_type) if agent_type else None
         # The engine tags the worker's started/completed events with the
         # deterministic call-path key; reuse it so live activity events resolve
         # to the same worker node downstream.
@@ -348,6 +352,10 @@ class TeamWorkerBackend(AgentBackend):
                 )
             await self._worktrees.ensure(member_name, opts)
             if entry is not None:
+                external_prompt = {}
+                if expert is not None:
+                    worker_text = self._t("swarmflow_worker", key="free")
+                    external_prompt["system_prompt"] = f"{expert.persona}\n\n{worker_text}"
                 outcome = await self._execute_external_worker(
                     prompt,
                     member_name=member_name,
@@ -357,6 +365,7 @@ class TeamWorkerBackend(AgentBackend):
                     schema_json=schema_json,
                     budget_rail=budget_rail,
                     model_config=model_config,
+                    **external_prompt,
                 )
                 return AgentResult(
                     text=outcome.text,
@@ -466,6 +475,7 @@ class TeamWorkerBackend(AgentBackend):
                 external_cli_agents=self._external_cli_agents,
                 gate_agent_type=self._gate_agent_type,
                 gate_agent_template=self._gate_agent_template,
+                merge_expert_external_entry=self._merge_expert_external_entry,
                 external_cwd=self._external_cwd,
                 team_backend=self._team_backend,
                 progress_sink=self.progress_sink,
@@ -596,6 +606,46 @@ class TeamWorkerBackend(AgentBackend):
             name = self._team_backend.model_group_label() or name
         return str(name) if name else None
 
+    async def prepare_call(self, opts: dict) -> None:
+        """Resolve expert identity before events without changing journal options."""
+        if opts.get("agent_template"):
+            try:
+                await self._gate_agent_template(opts)
+            except BackendError:
+                # The execution gate owns errors and their AGENT_FAILED event.
+                pass
+
+    def describe_agent_type(self, opts: dict) -> str | None:
+        """Return the effective CLI kind, including a resolved expert's runtime."""
+        expert = self._expert_specs.get(opts.get("agent_template") or "")
+        if expert is not None and expert.is_external:
+            return expert.external_cli.cli_agent
+        return opts.get("agent_type")
+
+    def _merge_expert_external_entry(self, expert: Any) -> Any:
+        """Combine declared launch settings with the expert before allocation."""
+        from openjiuwen.agent_teams.external.cli_agent.backends import missing_sdk_requirement
+        from openjiuwen.agent_teams.external.manifest import merge_external_cli_config
+
+        kind = expert.external_cli.cli_agent
+        try:
+            declared = self._gate_agent_type(kind)
+        except BackendError as exc:
+            raise BackendError(
+                f"External expert {expert.member_name!r}: {exc} "
+                "Enable its runtime in Settings > Third-party Agents (external_cli_agents).",
+                retryable=False,
+            ) from exc
+        requirement = missing_sdk_requirement(kind)
+        if requirement is not None:
+            raise BackendError(
+                f"External expert {expert.member_name!r} requires {requirement.distribution}; "
+                f"install openjiuwen[{requirement.extra}] in the worker environment and enable "
+                f"{kind} in Settings > Third-party Agents (external_cli_agents).",
+                retryable=False,
+            )
+        return merge_external_cli_config(declared, expert.external_cli)
+
     def describe_model(self, opts: dict) -> str | None:
         """Return the effective model string for an external agent call, or None for native.
 
@@ -604,7 +654,7 @@ class TeamWorkerBackend(AgentBackend):
         invalid combo never raises here — it surfaces loudly at launch — so the
         fallback is the best-known hint.
         """
-        agent_type = opts.get("agent_type")
+        agent_type = self.describe_agent_type(opts)
         if not agent_type:
             return None
         from openjiuwen.agent_teams.workflow.backends.external_model import plan_external_model
@@ -667,8 +717,8 @@ class TeamWorkerBackend(AgentBackend):
         bound to a group whose members the host left out of the spec.
 
         Raises a non-retryable ``BackendError`` for a prefixed name, an unknown
-        member, a missing group, a clash with ``agent_type`` (the template owns
-        the runtime), or an external-runtime member (not run by swarmflow yet).
+        member, a missing group, or a clash with ``agent_type`` (the template
+        owns the runtime). External entries are validated before launch.
         """
         name = opts.get("agent_template")
         if not name:
@@ -705,12 +755,6 @@ class TeamWorkerBackend(AgentBackend):
                 hint = "no AgentGroup is bound to this session; bind one (agent_group_name) before using agent_template"
             raise BackendError(
                 f"agent_template {name!r} is not a member of the bound AgentGroup; {hint}",
-                retryable=False,
-            )
-        if entry.is_external:
-            raise BackendError(
-                f"agent_template {name!r} declares an external runtime; "
-                "swarmflow does not run external-runtime experts yet",
                 retryable=False,
             )
         return entry
@@ -914,6 +958,7 @@ class TeamWorkerBackend(AgentBackend):
         schema_json: dict | None,
         budget_rail: SwarmflowBudgetRail,
         model_config: ExternalCliModelConfig | None = None,
+        system_prompt: str | None = None,
     ) -> ExternalTurnOutcome:
         """Run one prompt on a fresh external CLI member and tear it down.
 
@@ -934,7 +979,7 @@ class TeamWorkerBackend(AgentBackend):
                 member_agent_id=f"{self._team_name}_{member_name}",
                 session_id=self._session_id or "",
                 team_name=self._team_name,
-                system_prompt=self._t("swarmflow_worker", key="free"),
+                system_prompt=system_prompt if system_prompt is not None else self._t("swarmflow_worker", key="free"),
                 cwd=self._external_cwd(member_name, entry),
                 model_config=model_config,
             )

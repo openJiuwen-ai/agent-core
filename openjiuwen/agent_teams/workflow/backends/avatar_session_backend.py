@@ -232,6 +232,7 @@ class AvatarSessionManager:
         external_cli_agents: Sequence[Any] = (),
         gate_agent_type: Callable[[str], Any] | None = None,
         gate_agent_template: Callable[[dict], Awaitable[Any]] | None = None,
+        merge_expert_external_entry: Callable[[Any], Any] | None = None,
         external_cwd: Callable[[str, Any], str | None] | None = None,
         team_backend: Any = None,
         progress_sink: Any = None,
@@ -280,6 +281,7 @@ class AvatarSessionManager:
         self._external_cli_agents: tuple[Any, ...] = tuple(external_cli_agents)
         self._gate_agent_type = gate_agent_type
         self._gate_agent_template = gate_agent_template
+        self._merge_expert_external_entry = merge_expert_external_entry
         self._external_cwd = external_cwd
         self._team_backend = team_backend
         # The host backend's run progress sink, forwarded from
@@ -310,6 +312,10 @@ class AvatarSessionManager:
         """
         name = self._next_member_name(kind, opts)
         agent_type = opts.get("agent_type")
+        if kind != "human" and opts.get("agent_template") and self._gate_agent_template is not None:
+            expert = await self._gate_agent_template(opts)
+            if expert is not None and expert.is_external:
+                agent_type = expert.external_cli.cli_agent
         if agent_type and kind != "human":
             # A fully-hit parent never reaches open_session, so this is the only
             # place its provider gets recorded — without it a later fork of that
@@ -353,10 +359,16 @@ class AvatarSessionManager:
             raise BackendError("agent_type is not valid for human sessions (a person answers, not a CLI)")
         entry = None
         creds: ForkCredentials | None = None
-        if agent_type:
+        if expert is not None and expert.is_external:
+            if self._merge_expert_external_entry is None:
+                raise BackendError("this backend has no external expert launcher", retryable=False)
+            entry = self._merge_expert_external_entry(expert)
+            agent_type = entry.cli_agent
+        elif agent_type:
             if self._gate_agent_type is None:
                 raise BackendError("this backend has no external CLI gate; agent_type is unavailable")
             entry = self._gate_agent_type(agent_type)
+        if entry is not None:
             if fork_data is not None:
                 creds = ForkCredentials.from_fork_data(fork_data)
                 if creds is None:
