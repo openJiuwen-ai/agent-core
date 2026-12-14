@@ -291,10 +291,8 @@ class Model:
                         if budget is None:
                             chunk = await stream_iterator.__anext__()
                         else:
-                            chunk = await asyncio.wait_for(
-                                stream_iterator.__anext__(),
-                                timeout=max(budget - waited_since_progress, 0.0),
-                            )
+                            async with asyncio.timeout(max(budget - waited_since_progress, 0.0)):
+                                chunk = await stream_iterator.__anext__()
                     except StopAsyncIteration:
                         succeeded = True
                         break
