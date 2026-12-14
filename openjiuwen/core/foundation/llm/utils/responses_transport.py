@@ -37,11 +37,11 @@ from openjiuwen.core.foundation.llm.utils.responses_utils import (
 
 
 async def _close_quietly(client: httpx.AsyncClient) -> bool:
-    """Close a shared client; a failure is only logged. Returns whether it closed."""
+    """Close a client; a failure is only logged. Returns whether it closed."""
     try:
         await client.aclose()
-    except Exception as exc:  # pragma: no cover - defensive cleanup
-        logger.warning("Error closing shared Responses HTTP client: %s", exc)
+    except Exception as exc:
+        logger.warning("Error closing Responses HTTP client: %s", exc)
         return False
     return True
 
@@ -283,10 +283,12 @@ class OpenAIAccountResponsesTransport:
         """Close the HTTP client this transport owns, if one has been created.
 
         A borrowed shared client is left open for the other transports using it.
+        A failure while closing is only logged, so it can't replace the error
+        that ended the call.
         """
         if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+            client, self._client = self._client, None
+            await _close_quietly(client)
 
     def _responses_url(self) -> str:
         # Clean the base with Chat mode's rule (trim spaces, a trailing / and /chat/completions),

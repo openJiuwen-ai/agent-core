@@ -398,6 +398,36 @@ class TestFallbackClient:
         assert len(endpoint.clients) == 1
         assert endpoint.clients[0].is_closed is True
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True], ids=["invoke", "stream"])
+    @pytest.mark.parametrize("login", [False, True], ids=["api_key", "chatgpt_login"])
+    async def test_failing_close_of_the_per_call_client_keeps_the_call_error(self, login, stream):
+        endpoint = _Endpoint(statuses=(500,))
+
+        def make_client_whose_close_fails(transport: OpenAIAccountResponsesTransport) -> httpx.AsyncClient:
+            client = endpoint.make_client()
+
+            async def fail_to_close() -> None:
+                raise RuntimeError("close failed")
+
+            client.aclose = fail_to_close
+            return client
+
+        if login:
+            client = _make_account_client(use_shared=False)
+            call = _read_all(client.stream("hi")) if stream else client.invoke("hi")
+        else:
+            model = _make_model(use_shared=False)
+            messages = [UserMessage(content="hi")]
+            call = _read_all(model.stream(messages=messages)) if stream else model.invoke(messages=messages)
+
+        with patch.object(OpenAIAccountResponsesTransport, "_make_client", make_client_whose_close_fails):
+            with pytest.raises(BaseError) as caught:
+                await call
+
+        # The close failure is only logged; the caller still gets the failed call.
+        assert "500" in str(caught.value)
+
 
 class TestOpenAIAccountClientPooling:
     @pytest.mark.asyncio

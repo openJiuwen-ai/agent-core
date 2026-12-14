@@ -5,7 +5,6 @@ import asyncio
 import json
 import os
 import threading
-from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import (
@@ -75,6 +74,7 @@ from openjiuwen.core.foundation.llm.utils.responses_transport import (
     SharedResponsesClients,
 )
 from openjiuwen.core.foundation.llm.utils.responses_utils import build_request_body
+from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.runner.callback import trigger
 from openjiuwen.core.runner.callback.events import LLMCallEvents
@@ -1626,9 +1626,9 @@ class OpenAIModelClient(BaseModelClient):
         transport = None
         try:
             transport = self._make_responses_transport(timeout=timeout)
-            # aclosing: when the reader stops early, the HTTP response is
-            # closed at once instead of waiting for garbage collection.
-            async with aclosing(transport.stream_response(
+            # closing_quietly: when the reader stops early, the HTTP response
+            # is closed at once instead of waiting for garbage collection.
+            async with closing_quietly(transport.stream_response(
                 body=body,
                 access_token=self._responses_access_token(),
                 model_name=str(body.get("model") or ""),
@@ -1925,7 +1925,7 @@ class OpenAIModelClient(BaseModelClient):
         # Responses API mode: go through the dedicated /responses transport
         # instead of the chat-completions SDK path.
         if self._uses_responses_api():
-            async with aclosing(self._stream_responses_api(
+            async with closing_quietly(self._stream_responses_api(
                 messages=messages,
                 tools=tools,
                 temperature=temperature,
@@ -2009,9 +2009,9 @@ class OpenAIModelClient(BaseModelClient):
             final_message = None
             if self._uses_affinity_gateway() and not output_parser:
                 failure_stage = _STREAM_STAGE_AFFINITY
-                # aclosing: when the reader stops early, the gateway's HTTP
+                # closing_quietly: when the reader stops early, the gateway's HTTP
                 # client is closed at once instead of waiting for garbage collection.
-                async with aclosing(self._iter_affinity_gateway_stream(
+                async with closing_quietly(self._iter_affinity_gateway_stream(
                         params,
                         timeout=timeout,
                 )) as gateway_chunks:

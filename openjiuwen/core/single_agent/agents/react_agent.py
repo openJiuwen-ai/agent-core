@@ -17,7 +17,7 @@ import inspect
 import json
 import time
 import uuid
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterable, List, Literal, Optional, Tuple, Union, cast
 
@@ -71,6 +71,7 @@ from openjiuwen.core.foundation.llm.schema.config import (
     ModelRequestConfig,
 )
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
 from openjiuwen.core.foundation.prompt import PromptTemplate
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.foundation.tool.base import tool_result_image_items
@@ -189,25 +190,6 @@ _IMAGE_INPUT_UNSUPPORTED_ERROR_PATTERNS = (
     "unsupported image",
     "vision is not supported",
 )
-
-
-@asynccontextmanager
-async def _closing_model_stream(chunks: Any) -> AsyncIterator[Any]:
-    """Close the model stream when the block ends, even early.
-
-    Best effort, as in ``Model.stream``: a failure while closing (a wrapper
-    model's own cleanup, say) is logged, so it can't replace the error or
-    cancellation that ended the block.
-    """
-    try:
-        yield chunks
-    finally:
-        close = getattr(chunks, "aclose", None)
-        if callable(close):
-            try:
-                await close()
-            except Exception as exc:
-                logger.warning("Failed to close the model stream: %s", exc)
 
 
 def _summarize_tool_call(tc: Any) -> str:
@@ -2270,7 +2252,7 @@ class ReActAgent(BaseAgent):
             # Close the model stream as soon as this loop stops (an inspector or
             # session write fails, or the task is cancelled), so its connection
             # is not left open until garbage collection.
-            async with _closing_model_stream(chunks) as stream:
+            async with closing_quietly(chunks) as stream:
                 async for chunk in stream:
                     if accumulated_chunk is None:
                         accumulated_chunk = chunk

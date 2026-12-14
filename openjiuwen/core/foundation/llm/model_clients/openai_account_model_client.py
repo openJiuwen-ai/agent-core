@@ -4,7 +4,6 @@
 import asyncio
 import os
 import threading
-from contextlib import aclosing
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, Hashable, Iterable, List, Optional, Set, Tuple, Union
 
@@ -38,6 +37,7 @@ from openjiuwen.core.foundation.llm.utils.responses_transport import (
 )
 from openjiuwen.core.foundation.llm.utils.provider_error import format_provider_exception
 from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
+from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
 from openjiuwen.core.foundation.llm.output_parsers.output_parser import BaseOutputParser
 from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ProviderType
 from openjiuwen.core.foundation.llm.schema.generation_response import (
@@ -304,7 +304,7 @@ class OpenAIAccountModelClient(BaseModelClient):
         final_message = None
         accumulated_for_parser = ""
         try:
-            async with aclosing(self._stream_once_with_retry(
+            async with closing_quietly(self._stream_once_with_retry(
                 body=body,
                 timeout=timeout,
                 session_id=session_id,
@@ -528,9 +528,9 @@ class OpenAIAccountModelClient(BaseModelClient):
         access_token = await asyncio.to_thread(self._auth_manager.resolve_access_token)
         transport = self._get_transport(timeout=timeout)
         try:
-            # aclosing: when the reader stops early, the HTTP response is
-            # closed at once instead of waiting for garbage collection.
-            async with aclosing(transport.stream_response(
+            # closing_quietly: when the reader stops early, the HTTP response
+            # is closed at once instead of waiting for garbage collection.
+            async with closing_quietly(transport.stream_response(
                 body=body,
                 access_token=access_token,
                 model_name=str(body.get("model") or ""),
@@ -546,7 +546,7 @@ class OpenAIAccountModelClient(BaseModelClient):
                 lambda: self._auth_manager.resolve_access_token(force_refresh=True)
             )
             try:
-                async with aclosing(transport.stream_response(
+                async with closing_quietly(transport.stream_response(
                     body=body,
                     access_token=refreshed_token,
                     model_name=str(body.get("model") or ""),

@@ -9,7 +9,6 @@ import hashlib
 import inspect
 import json
 import time
-from contextlib import aclosing, nullcontext
 from dataclasses import dataclass, field, fields
 from threading import Lock
 from typing import List, Optional, AsyncIterator, Union, Dict, Any
@@ -32,6 +31,7 @@ from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessage
 from openjiuwen.core.foundation.llm.schema.config import ModelRequestConfig, ModelClientConfig
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.foundation.llm.output_parsers.output_parser import BaseOutputParser
+from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error, ModelError, ValidationError
 from openjiuwen.core.common.logging import llm_logger, logger
@@ -791,15 +791,11 @@ class IntelliRouterModelClient(BaseModelClient):
                 **params,
                 **kwargs
             )
-            # aclosing: when the reader stops early, the router's stream (and
-            # its HTTP response) is closed at once instead of waiting for
+            # closing_quietly: when the reader stops early, the router's stream
+            # (and its HTTP response) is closed at once instead of waiting for
             # garbage collection. A stream object without aclose (a custom
             # router's iterator) is read as is, as ReActAgent does.
-            stream_context = (
-                aclosing(router_stream) if callable(getattr(router_stream, "aclose", None))
-                else nullcontext(router_stream)
-            )
-            async with stream_context as router_chunks:
+            async with closing_quietly(router_stream) as router_chunks:
                 async for chunk in router_chunks:
                     converted = self._to_ow_chunk(chunk)
                     if converted.carries_output_token():
