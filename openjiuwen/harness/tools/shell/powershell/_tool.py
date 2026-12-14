@@ -3,6 +3,7 @@
 """Enhanced PowerShellTool with command semantics, smart truncation, and security."""
 from __future__ import annotations
 
+import inspect
 import os
 import pathlib
 import time
@@ -36,6 +37,9 @@ from openjiuwen.harness.tools.shell.powershell._security import (
     get_destructive_warning,
 )
 from openjiuwen.harness.tools.shell.powershell._semantics import interpret_exit_code
+from openjiuwen.harness.tools.shell.bash._background import (
+    is_pure_sleep_command_powershell,
+)
 from openjiuwen.core.session import get_current_session
 from openjiuwen.harness.tools.filesystem import (
     _detect_and_record_deletions,
@@ -54,6 +58,9 @@ class _PowerShellInputs:
     background: bool
     max_output_chars: int
     description: str
+    task_id: Optional[str] = None
+    stdout_path: Optional[str] = None
+    stderr_path: Optional[str] = None
 
 
 class PowerShellTool(Tool):
@@ -123,6 +130,9 @@ class PowerShellTool(Tool):
             background=bool(inputs.get("background", False)),
             max_output_chars=PowerShellTool._resolve_max_output_chars(inputs.get("max_output_chars", 20000)),
             description=inputs.get("description", ""),
+            task_id=inputs.get("_task_id"),
+            stdout_path=inputs.get("_stdout_path"),
+            stderr_path=inputs.get("_stderr_path"),
         )
 
     def _build_history_path(self, session: Any) -> str:
@@ -163,10 +173,23 @@ class PowerShellTool(Tool):
                 p.command,
                 cwd=resolved_cwd,
                 shell_type="powershell",
+                task_id=p.task_id,
+                stdout_path=p.stdout_path,
+                stderr_path=p.stderr_path,
             )
             if res.code != StatusCode.SUCCESS.code:
                 return ToolOutput(success=False, error=res.message)
-            return ToolOutput(success=True, data={"pid": res.data.pid, "status": "started"})
+            data = {"pid": res.data.pid, "status": "started"}
+            task_id = getattr(res.data, "task_id", None)
+            if task_id is not None:
+                data["task_id"] = task_id
+            stdout_path = getattr(res.data, "stdout_path", None)
+            if stdout_path is not None:
+                data["stdout_path"] = stdout_path
+            stderr_path = getattr(res.data, "stderr_path", None)
+            if stderr_path is not None:
+                data["stderr_path"] = stderr_path
+            return ToolOutput(success=True, data=data)
 
         # ── pre-execution: record explicit Remove-Item targets ────
         _session = get_current_session()
@@ -177,12 +200,67 @@ class PowerShellTool(Tool):
             if ps_targets:
                 await _record_rm_targets_before_deletion(_history_path, ps_targets, self._operation)
 
-        res = await self._operation.shell().execute_cmd(
-            p.command,
-            cwd=resolved_cwd,
-            timeout=p.timeout,
-            shell_type="powershell",
+        # ── normal execution ──────────────────────────────
+        shell = self._operation.shell()
+        sleep_excluded = is_pure_sleep_command_powershell(p.command)
+        fallback = None if sleep_excluded else getattr(
+            shell, "execute_cmd_with_background_fallback", None
         )
+        if fallback is not None and not inspect.iscoroutinefunction(fallback):
+            # Duck-typed stubs (e.g. MagicMock) auto-create any attribute;
+            # only a real coroutine implementation may be awaited.
+            fallback = None
+        if fallback is not None:
+            res = await fallback(
+                p.command,
+                cwd=resolved_cwd,
+                timeout=p.timeout,
+                shell_type="powershell",
+                task_id=p.task_id,
+                stdout_path=p.stdout_path,
+                stderr_path=p.stderr_path,
+            )
+        else:
+            res = await shell.execute_cmd(
+                p.command,
+                cwd=resolved_cwd,
+                timeout=p.timeout,
+                shell_type="powershell",
+            )
+        if (
+            sleep_excluded
+            and res.code != StatusCode.SUCCESS.code
+            and "timeout" in str(getattr(res, "message", "")).lower()
+        ):
+            return ToolOutput(
+                success=False,
+                error=(
+                    f"Pure Start-Sleep command timed out after {p.timeout}s and "
+                    "was not moved to background."
+                ),
+            )
+        if (
+            res.code == StatusCode.SUCCESS.code
+            and res.data is not None
+            and getattr(res.data, "detached", False)
+        ):
+            data = {
+                "status": "running",
+                "timed_out": True,
+                "pid": res.data.pid,
+                "partial_stdout": res.data.stdout or "",
+                "partial_stderr": res.data.stderr or "",
+            }
+            task_id = getattr(res.data, "task_id", None)
+            if task_id is not None:
+                data["task_id"] = task_id
+            stdout_path = getattr(res.data, "stdout_path", None)
+            if stdout_path is not None:
+                data["stdout_path"] = stdout_path
+            stderr_path = getattr(res.data, "stderr_path", None)
+            if stderr_path is not None:
+                data["stderr_path"] = stderr_path
+            return ToolOutput(success=True, data=data)
         if res.code != StatusCode.SUCCESS.code:
             # A post-launch failure (e.g. timeout) still carries output collected
             # before the kill in res.data; surface it instead of dropping it.

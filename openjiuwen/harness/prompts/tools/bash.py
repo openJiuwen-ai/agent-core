@@ -35,12 +35,13 @@ DESCRIPTION: Dict[str, str] = {
         "（例如 cd \"path with spaces/file.txt\"）\n"
         " - 尽量使用绝对路径维持当前工作目录，避免使用 `cd`；"
         "除非用户明确要求\n"
-        " - 可通过 timeout 参数指定超时（秒），默认 1800 秒，上限 3600 秒\n"
+        " - 可通过 timeout 参数指定超时（秒），默认 120 秒，上限 600 秒\n"
         " - 进程清理守则：只终止自己启动的进程，且必须按 PID 精确杀"
         "（Windows：`taskkill /F /PID <pid>` 或 `Stop-Process -Id <pid>`；POSIX：`kill <pid>`）。"
         "严禁按名称/映像名批量杀进程（`taskkill /IM`、`Stop-Process -Name`、`killall`、`pkill`、"
         "`wmic process delete`、把进程列表管道给 kill 等）——这类命令会杀伤作用域外的进程（含宿主服务），"
         "会被权限层直接拒绝。启动后台服务时记录 PID，收尾时用 PID 终止\n"
+        " - 可将 run_in_background 设为 true 在后台运行命令；后台运行会立即返回，后续需用输出查询工具读取结果\n"
         " - Git 命令规范：\n"
         "   - hook 失败时应排查并修复根本原因\n"
         "   - 用户分享代码仓 URL 让你「看看这个仓库」或「分析一下」时，"
@@ -83,14 +84,16 @@ DESCRIPTION: Dict[str, str] = {
         " - Try to maintain your current working directory throughout the "
         "session by using absolute paths and avoiding usage of `cd`. "
         "You may use `cd` if the user explicitly requests it.\n"
-        " - You may specify an optional timeout in seconds (up to 3600s / 60 minutes). "
-        "By default, your command will timeout after 1800s.\n"
+        " - You may specify an optional timeout in seconds (up to 600s / 10 minutes). "
+        "By default, your command will timeout after 120s.\n"
         " - Process cleanup: terminate only processes you started, and only by exact PID "
         "(Windows: `taskkill /F /PID <pid>` or `Stop-Process -Id <pid>`; POSIX: `kill <pid>`). "
         "Never kill processes by name/image (`taskkill /IM`, `Stop-Process -Name`, `killall`, `pkill`, "
         "`wmic process delete`, piping process lists into kill, etc.) - such commands escape your scope "
         "(including host services) and are denied by the permission layer. Record the PID when starting "
         "a background server and reuse it when cleaning up.\n"
+        " - Set run_in_background to true to run the command in the background. "
+        "A background launch returns immediately; use the output query tool to read results later.\n"
         " - For git commands:\n"
         "   - If a hook fails, investigate and fix the underlying issue.\n"
         "   - When a user shares a repo URL and asks you to 'look at' "
@@ -167,9 +170,13 @@ BASH_PARAMS: Dict[str, Dict[str, str]] = {
         "en": "The command to execute",
     },
     "timeout": {
-        "cn": "可选超时时间（秒），默认 1800，上限 3600。对于长时间运行的任务，建议适当增大该值以避免任务被提前中断",
-        "en": "Optional timeout in seconds, default 1800, max 3600. For long-running tasks, it is recommended to "
+        "cn": "可选超时时间（秒），默认 120，上限 600。对于长时间运行的任务，建议适当增大该值以避免任务被提前中断",
+        "en": "Optional timeout in seconds, default 120, max 600. For long-running tasks, it is recommended to "
               "increase this value to avoid premature termination"
+    },
+    "run_in_background": {
+        "cn": "是否后台运行，默认 false；设为 true 时立即返回进程 PID，命令在后台继续执行",
+        "en": "Run in background (default false); returns the process PID immediately while the command keeps running",
     },
     "description": {
         "cn": _DESCRIPTION_PARAM_CN,
@@ -219,6 +226,8 @@ def get_bash_input_params(language: str = "cn") -> Dict[str, Any]:
             "command": {"type": "string", "description": p["command"][lang]},
             "timeout": {
                 "type": "integer", "description": p["timeout"][lang]},
+            "run_in_background": {
+                "type": "boolean", "description": p["run_in_background"][lang]},
             "description": {"type": "string", "description": p["description"][lang]},
             "workdir": {"type": "string", "description": p["workdir"][lang]},
             "max_output_chars": {"type": "integer", "description": p["max_output_chars"][lang]},

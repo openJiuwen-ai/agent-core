@@ -62,6 +62,9 @@ class ShellOperation(BaseShellOperation, BaseSandboxMixin):
             environment: Optional[Dict[str, str]] = None,
             grace: float = 3.0,
             shell_type: Literal["auto", "cmd", "powershell", "bash", "sh"] = "auto",
+            task_id: Optional[str] = None,
+            stdout_path: Optional[str] = None,
+            stderr_path: Optional[str] = None,
     ) -> ExecuteCmdBackgroundResult:
         raw = await self.invoke(
             "execute_cmd_background",
@@ -70,5 +73,8 @@ class ShellOperation(BaseShellOperation, BaseSandboxMixin):
             environment=environment,
             grace=grace,
             shell_type=shell_type,
+            task_id=task_id,
+            stdout_path=stdout_path,
+            stderr_path=stderr_path,
         )
         return raw if isinstance(raw, ExecuteCmdBackgroundResult) else ExecuteCmdBackgroundResult(**raw)

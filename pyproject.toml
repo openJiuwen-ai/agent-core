@@ -28,6 +28,8 @@ dependencies = [
     "filelock>=3.25.0",
     "portalocker>=3.2.0",
     "aiofiles>=25.1.0",
+    # Process introspection (background-execution descendant checks)
+    "psutil>=5.9.0",
     # Database ORM
     "sqlalchemy[asyncio]>=2.0.41",
     "sqlmodel>=0.0.37",

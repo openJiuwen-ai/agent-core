@@ -99,6 +99,9 @@ class BaseShellOperation(BaseOperation, ABC):
             environment: Optional[Dict[str, str]] = None,
             grace: float = 3.0,
             shell_type: Literal["auto", "cmd", "powershell", "bash", "sh"] = "auto",
+            task_id: Optional[str] = None,
+            stdout_path: Optional[str] = None,
+            stderr_path: Optional[str] = None,
     ) -> ExecuteCmdBackgroundResult:
         """
         Launch a command in the background and return immediately with its PID.
@@ -109,8 +112,11 @@ class BaseShellOperation(BaseOperation, ABC):
             environment: Key-value dict of custom environment variables.
             grace: Seconds to wait for early failure detection (default: 3.0).
             shell_type: Shell to use, one of "auto"/"cmd"/"powershell"/"bash"/"sh" (default: "auto").
+            task_id: Optional caller-supplied task identifier.
+            stdout_path: Optional file path that receives background stdout.
+            stderr_path: Optional file path that receives background stderr.
 
         Returns:
-            ExecuteCmdBackgroundResult: Result containing the process PID.
+            ExecuteCmdBackgroundResult: Result containing the process PID and output paths.
         """
         pass

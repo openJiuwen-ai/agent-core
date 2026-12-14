@@ -89,12 +89,12 @@ class TestBilingualDescriptions:
 
 class TestGetToolDescription:
     @staticmethod
-    def test_bash_description_uses_foreground_execution() -> None:
+    def test_bash_description_documents_background_execution() -> None:
         for language in ("cn", "en"):
             description = get_tool_description("bash", language)
 
-            assert "run_in_background" not in description
-            assert "1800" in description
+            assert "run_in_background" in description
+            assert "120" in description
 
     @staticmethod
     def test_known_tool_cn():
