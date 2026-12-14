@@ -81,7 +81,8 @@ class StandardReranker(Reranker):
     def _parse_response(self, response_data: dict, doc: list[str | Document]) -> dict[str, float]:
         doc_ids = [d if isinstance(d, str) else d.id_ for d in doc]
         result_dict = dict.fromkeys(doc_ids, 0.0)
-        results = response_data.get("output", response_data)["results"]
+        output = response_data.get("output", response_data) or {}
+        results = output.get("results", [])
         for rank_result in results:
             doc = doc_ids[rank_result["index"]]
             result_dict[doc] = rank_result["relevance_score"]
