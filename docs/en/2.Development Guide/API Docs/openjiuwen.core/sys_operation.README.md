@@ -2,6 +2,11 @@
 
 `openjiuwen.core.sys_operation` is the system operation module of the openJiuwen framework, providing controlled access to underlying system resources, including file system operations, code execution, and Shell command execution, supporting local and sandbox modes.
 
+To stop local Shell processes registered under one session ID, call
+`await kill_shell_processes_for_session_async(session_id)` from a coroutine or
+`kill_shell_processes_for_session(session_id)` from synchronous code. Both return the
+number of processes for which termination was requested successfully. Child sessions have separate IDs.
+
 **Classes**:
 
 | CLASS | DESCRIPTION |

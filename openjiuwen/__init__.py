@@ -21,3 +21,7 @@ except PackageNotFoundError:
             __version__ = version_parsed
 
 __all__ = ["__version__"]
+
+
+# Hosts can negotiate the per-request admission contract without importing the agent implementation.
+SUPPORTS_REQUEST_SCOPED_BACKGROUND_TOOLS = True

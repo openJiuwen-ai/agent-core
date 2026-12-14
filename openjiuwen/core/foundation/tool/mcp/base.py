@@ -111,6 +111,10 @@ class McpToolCard(ToolCard):
 class MCPTool(Tool):
     """MCP Tool class that wraps MCP server tools for LLM modules"""
 
+    def supports_background_execution(self) -> bool:
+        # Cancelling the local await does not confirm termination of a remote job.
+        return False
+
     def __init__(self, mcp_client: Any, tool_info: McpToolCard):  # McpClient or its subclasses
         """
         Initialize MCP Tool

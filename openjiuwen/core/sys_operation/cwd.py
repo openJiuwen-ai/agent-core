@@ -40,7 +40,7 @@ Implementation note -- mutable container pattern:
 
 import os
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +88,11 @@ def _state() -> CwdState:
         s = CwdState()
         _cwd_state.set(s)
     return s
+
+
+def snapshot_execution_cwd() -> None:
+    """Give a managed tool task its own copy before a later turn can change cwd."""
+    _cwd_state.set(replace(_state()))
 
 
 # ---- Layer 3: CWD (high-frequency updates) ---------------------------------

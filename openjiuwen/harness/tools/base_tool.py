@@ -2,18 +2,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import json
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping
 
-from pydantic import BaseModel
+from openjiuwen.core.foundation.tool.schema import ToolOutput
 
-
-class ToolOutput(BaseModel):
-    success: bool
-    data: Optional[Any] = None
-    error: Optional[str] = None
-    extracted_content: Optional[str] = None
-    include_extracted_content_only_once: bool = False
-    long_term_memory: Optional[str] = None
+__all__ = ["ToolOutput", "render_fields"]
 
 
 def render_fields(fields: Mapping[str, Any], *, separator: str = "\n") -> str:

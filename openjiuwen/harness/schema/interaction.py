@@ -65,6 +65,7 @@ class RoundWorkItem:
     inputs: Dict[str, object]
     context: Dict[str, object] = field(default_factory=dict)
     is_follow_up: bool = False
+    background_notices: tuple = ()
 
     @classmethod
     def user(

@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import inspect
 import os
 import sys
 import uuid
@@ -45,6 +46,8 @@ from openjiuwen.core.controller.schema.event import (
 from openjiuwen.core.controller.schema.task import TaskStatus
 from openjiuwen.core.foundation.llm import BaseMessage, Model, SystemMessage
 from openjiuwen.core.foundation.tool import Tool, ToolCard
+from openjiuwen.core.foundation.tool.background_notice import notification_message
+from openjiuwen.core.foundation.tool.tool_runtime import ToolRuntime, bind_tool_round
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
@@ -250,6 +253,15 @@ class DeepAgent(BaseAgent):
         self._pending_harness_configs: List[str] = []
         self.prompt_attachment_manager: PromptAttachmentManager = PromptAttachmentManager()
         self._interaction_session: Optional[Session] = None
+        self._background_runtime: ToolRuntime | None = None
+        self._background_wakeup_callback = None
+        self._background_requires_request_id = False
+        self._background_requires_tool_admission = False
+        self._background_dedicated_reader = False
+        self._background_state_callback = None
+        self._background_workspace_resolver = None
+        self._background_wakeup_pending = False
+        self._background_request_id: str | None = None
         self._interaction_phase = InteractionPhase.IDLE
         self._active_interaction_round: Optional[ActiveInteractionRound] = None
         self._event_manager = EventManager()
@@ -3191,6 +3203,110 @@ class DeepAgent(BaseAgent):
     def has_output_stream(self) -> bool:
         return self._interaction_output.has_consumer()
 
+    def set_background_turn_wakeup_callback(
+        self, callback: Callable[[str], Any] | None, *, require_request_id: bool = False,
+        require_tool_admission: bool = False,
+    ) -> None:
+        """Register the host that can attach a reader to an idle session."""
+        self._background_wakeup_callback = callback
+        self._background_requires_request_id = require_request_id
+        self._background_requires_tool_admission = require_tool_admission
+        if self._background_runtime is not None:
+            self._background_runtime.accepting = callback is not None
+            self._background_wakeup_pending = False
+        if self._is_interaction_running() and callback is not None:
+            self._bind_background_runtime()
+            self._notify_work()
+
+    def set_background_task_state_callback(self, callback: Callable[[dict], Any] | None) -> None:
+        """Observe running and terminal snapshots. Observers do not drive model delivery."""
+        self._background_state_callback = callback
+
+    def set_background_output_dir_resolver(self, resolver: Callable[[str], Path | None]) -> None:
+        """Resolve the trusted workspace at handoff. Active jobs retain their original root."""
+        self._background_workspace_resolver = resolver
+        if self._background_runtime is not None:
+            self._background_runtime.workspace = resolver
+
+    def list_background_tasks(self) -> list[dict]:
+        runtime = self._background_runtime
+        return runtime.list_running_tasks() if runtime is not None else []
+
+    def has_background_work(self) -> bool:
+        """Return whether a session still owns an execution or an undelivered notice."""
+        return self._background_runtime is not None and self._background_runtime.has_unfinished_work()
+
+    async def cancel_background_task(self, task_id: str) -> str:
+        runtime = self._background_runtime
+        return await runtime.cancel_task(task_id) if runtime is not None else "not_found"
+
+    def _bind_background_runtime(self) -> None:
+        if self._background_runtime is not None or self._background_wakeup_callback is None:
+            return
+        queues = self.loop_controller.event_handler.interaction_queues
+        session_id = self._interaction_session.get_session_id()
+        runtime = ToolRuntime(
+            session_id, registry=self.ability_manager.tool_registry,
+            steering=queues.steering, follow_up=queues.follow_up, on_ready=self._on_background_ready,
+            on_state=self._on_background_state, workspace=self._background_workspace_resolver,
+        )
+        self.ability_manager.attach_tool_runtime(runtime)
+        self._background_runtime = runtime
+
+    def _on_background_state(self, event: dict):
+        if self._background_state_callback is not None:
+            return self._background_state_callback(event)
+        return None
+
+    def _on_background_ready(self) -> None:
+        runtime = self._background_runtime
+        if runtime is not None and runtime.turn_id is None:
+            runtime.move_to_follow_up()
+        self._notify_work()
+
+    def _wake_background_host(self) -> None:
+        runtime = self._background_runtime
+        if runtime is None or not runtime.follow_up.has_notices() or self._background_wakeup_pending:
+            return
+        if (self._background_wakeup_callback is None or self._event_manager.has_pending_user_work()
+                or self._interaction_session.get_state(INTERRUPTION_KEY)):
+            return
+        self._background_wakeup_pending = True
+
+        async def wake():
+            try:
+                result = self._background_wakeup_callback(runtime.session_id)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:  # noqa: BLE001 - retry an unavailable host without terminating the supervisor
+                logger.exception("Background host wakeup failed")
+                await asyncio.sleep(1)
+                if self._background_runtime is runtime:
+                    self._background_wakeup_pending = False
+                    self._notify_work()
+
+        task = asyncio.create_task(wake())
+        self._interaction_emit_tasks.add(task)
+        task.add_done_callback(self._interaction_emit_tasks.discard)
+
+    def _background_output_ready(self) -> bool:
+        runtime = self._background_runtime
+        return bool(runtime is not None and self._background_request_id is not None
+                    and runtime.follow_up.has_notices() and not self._interaction_session.get_state(INTERRUPTION_KEY))
+
+    def _take_background_work(self) -> RoundWorkItem | None:
+        runtime = self._background_runtime
+        if not self._background_output_ready():
+            return None
+        notices = runtime.claim(runtime.follow_up)
+        if not notices:
+            return None
+        request_id, self._background_request_id = self._background_request_id, None
+        return RoundWorkItem(
+            kind="user", request_id=request_id, inputs={"query": notification_message(notices).content},
+            is_follow_up=True, context={"reset_loop": False}, background_notices=notices,
+        )
+
     async def start(
         self,
         *,
@@ -3240,6 +3356,7 @@ class DeepAgent(BaseAgent):
 
             self._interaction_session = session
             await self.prepare_interaction_task_loop(session)
+            self._bind_background_runtime()
             if self._task_completion_rail is None:
                 await self.register_rail(TaskCompletionRail())
 
@@ -3360,6 +3477,13 @@ class DeepAgent(BaseAgent):
         """Teardown helper; awaited callbacks must not re-enter start or stop."""
         self._fresh_input_context_factory = None
         self._try_transition_interaction_phase(InteractionPhase.TERMINATED)
+        runtime, self._background_runtime = self._background_runtime, None
+        if runtime is not None:
+            self.ability_manager.attach_tool_runtime(None)
+            await runtime.terminate_session()
+        self._background_wakeup_pending = False
+        self._background_dedicated_reader = False
+        self._background_request_id = None
         if not self._interaction_started:
             return
         self._interaction_lease_hold = False
@@ -3375,7 +3499,7 @@ class DeepAgent(BaseAgent):
         self._interaction_supervisor_task = None
         self._interaction_forwarder_task = None
 
-        emit_tasks = list(self._interaction_emit_tasks)
+        emit_tasks = list(self._interaction_emit_tasks - {asyncio.current_task()})
         self._interaction_emit_tasks.clear()
         for task in emit_tasks:
             if not task.done():
@@ -3402,7 +3526,9 @@ class DeepAgent(BaseAgent):
         self._active_interaction_round = None
         self._interaction_round_task = None
 
-    async def attach_output(self, *, steal: bool = False) -> Optional[InteractionOutputStream]:
+    async def attach_output(
+        self, *, steal: bool = False, background_request_id: str | None = None,
+    ) -> Optional[InteractionOutputStream]:
         """Claim the sole output reader for this interaction.
 
         Returns ``None`` when another consumer already holds the lease and
@@ -3417,12 +3543,29 @@ class DeepAgent(BaseAgent):
         call does not obtain the lease, so an already-attached reader continues
         to receive goal progress (session switch / concurrent attach_goal).
         """
+        if background_request_id is not None:
+            if steal or not isinstance(background_request_id, str) or not background_request_id.strip():
+                raise ValueError("A background reader requires a nonempty request ID and cannot steal a lease.")
         self._ensure_interaction_running()
 
         async with self._interaction_send_lock:
             self._ensure_interaction_running()
             async with self._interaction_control_lock:
                 self._ensure_interaction_running()
+                runtime = self._background_runtime
+                can_attach_background = (
+                    runtime is not None and self._background_wakeup_pending and not steal
+                    and runtime.follow_up.has_notices() and self._active_interaction_round is None
+                    and not self._event_manager.has_pending_work()
+                    and not self._interaction_session.get_state(INTERRUPTION_KEY)
+                )
+                if background_request_id is not None and not can_attach_background:
+                    return None
+                if background_request_id is not None:
+                    goal = self._load_goal_record_locked()
+                    if goal is not None and goal.status is GoalStatus.ACTIVE:
+                        self.goal_manager.ensure_active_goal_work_locked()
+                        return None
                 if steal:
                     round_task = self._interaction_round_task
                     has_active_round = (
@@ -3446,6 +3589,13 @@ class DeepAgent(BaseAgent):
                         # tokens (or hang the new SSE if _OUTPUT_END is lost).
                         self._interaction_lease_hold = True
                 stream = await self._attach_output_locked(steal=steal)
+                if stream is not None:
+                    self._background_dedicated_reader = background_request_id is not None
+                    self._background_request_id = None
+                    if can_attach_background and (background_request_id or not self._background_requires_request_id):
+                        self._background_request_id = background_request_id or uuid.uuid4().hex
+                        self._background_wakeup_pending = False
+                        self._notify_work()
                 if steal:
                     # cancel may have closed the shared emitter; repair if needed.
                     await self._restart_interaction_forwarder_locked(force=False)
@@ -3498,7 +3648,10 @@ class DeepAgent(BaseAgent):
             reason = self._steering_unavailable_reason(active_request_id)
             if reason:
                 return self._steering_inbox.result(active_request_id, input_id, "not_applied", reason)
-            return self._steering_inbox.accept(active_request_id, input_id, content)
+            result = self._steering_inbox.accept(active_request_id, input_id, content)
+            if result["status"] == "accepted" and self._background_runtime is not None:
+                self._background_runtime.system_depth = 0
+            return result
 
     async def get_steering_status(self, *, active_request_id: str, input_id: str) -> dict:
         """Read a bounded in-memory receipt, including after the round has ended."""
@@ -3556,6 +3709,7 @@ class DeepAgent(BaseAgent):
         async with self._interaction_control_lock:
             self._ensure_interaction_running()
             if is_resume_input:
+                self._background_user_input()
                 self._event_manager.push_user(
                     RoundWorkItem.user(
                         request_id=request.request_id,
@@ -3577,7 +3731,10 @@ class DeepAgent(BaseAgent):
             except ValueError as exc:
                 raise ValueError(f"unsupported input dispatch mode: {request.mode}") from exc
 
-            if mode is InputDispatchMode.STEER and self._active_interaction_round is not None:
+            self._background_user_input(inputs)
+
+            if (mode is InputDispatchMode.STEER and self._active_interaction_round is not None
+                    and not self._background_dedicated_reader):
                 if loop is None:
                     raise RuntimeError("active interaction round cannot accept steer without loop_controller")
                 loop.enqueue_steer(str(inputs["query"]))
@@ -3650,22 +3807,50 @@ class DeepAgent(BaseAgent):
             raise
         await context.__aexit__(None, None, None)
 
+    def _background_user_input(self, inputs: dict | None = None) -> None:
+        if self._background_runtime is not None:
+            data = inputs or {}
+            run = data.get("run") or {}
+            run_kind = run.get("kind") if isinstance(run, dict) else run
+            if run_kind in (None, "normal", RunKind.NORMAL) and data.get("source") != "system":
+                self._background_runtime.system_depth = 0
+            if not self._background_dedicated_reader:
+                self._background_wakeup_pending = False
+                self._background_request_id = None
+
     async def _attach_output_locked(self, *, steal: bool = False) -> Optional[InteractionOutputStream]:
         lease = await self._interaction_output.attach(steal=steal)
         return InteractionOutputStream(self, lease) if lease is not None else None
 
     async def next_output(self, lease: OutputLease) -> Optional[Any]:
-        return await self._interaction_output.next_item(lease)
+        item = await self._interaction_output.next_item(lease)
+        if item is None:
+            self._background_reader_released()
+        return item
+
+    def _background_reader_released(self) -> None:
+        # finish_current enqueues EOF; the old lease is really released only
+        # when its reader consumes EOF. Recheck notices that arrived in that gap.
+        if self._background_dedicated_reader and not self._interaction_output.has_consumer():
+            self._background_dedicated_reader = False
+            self._notify_work()
+        runtime = self._background_runtime
+        if runtime is None or not self._is_interaction_running():
+            return
+        if runtime.follow_up.has_notices() and not self._interaction_output.has_consumer():
+            self._notify_work()
 
     async def detach_output(self, token: str, *, abort_active_round: bool) -> None:
         async with self._interaction_control_lock:
             detached = await self._interaction_output.detach(token)
             if not detached:
                 return
+            self._background_request_id = None
             self._interaction_lease_hold = False
             self._event_manager.discard_all_work()
             if abort_active_round:
                 await self._cancel_active_round(reason="output_detached")
+            self._background_reader_released()
 
     async def _detach_current_output_locked(self, *, abort_active_round: bool) -> None:
         lease = self._interaction_output.current_lease()
@@ -3744,6 +3929,8 @@ class DeepAgent(BaseAgent):
 
         logger.info("[DeepAgent] cancelling %s round: %s", active.run_kind, reason)
         task_id = active.task_id
+        if self._background_runtime is not None:
+            self._background_runtime.close_handoff(active.work.request_id or task_id)
         controller = self.loop_controller
         scheduler = getattr(controller, "task_scheduler", None) if controller else None
 
@@ -3806,15 +3993,29 @@ class DeepAgent(BaseAgent):
                     if not self._try_transition_interaction_phase(InteractionPhase.IDLE):
                         return
                     self._interaction_wakeup.clear()
+                    self._wake_background_host()
                     await self._interaction_wakeup.wait()
                     continue
 
-                work = self._event_manager.next_work()
+                if self._background_dedicated_reader:
+                    work = self._take_background_work()
+                    if work is None:
+                        # This lease is exclusively for the granted system turn. Leave later
+                        # user work queued until its own consumer obtains the next lease.
+                        self._interaction_wakeup.clear()
+                        await self._interaction_output.finish_current()
+                        if self._background_dedicated_reader:
+                            await self._interaction_wakeup.wait()
+                        continue
+                else:
+                    work = self._event_manager.next_work()
                 if work is None:
                     if not self._is_interaction_running():
                         return
                     await self._promote_loop_follow_ups()
                     work = self._event_manager.next_work()
+                if work is None:
+                    work = self._take_background_work()
                 if work is None:
                     await self._close_idle_output_if_finished()
                     if not self._is_interaction_running():
@@ -3822,7 +4023,9 @@ class DeepAgent(BaseAgent):
                     if not self._try_transition_interaction_phase(InteractionPhase.IDLE):
                         return
                     self._interaction_wakeup.clear()
-                    if self._event_manager.has_pending_work():
+                    if not self._interaction_output.has_consumer():
+                        self._wake_background_host()
+                    if self._event_manager.has_pending_work() or self._background_output_ready():
                         continue
                     await self._interaction_wakeup.wait()
                     continue
@@ -3874,7 +4077,8 @@ class DeepAgent(BaseAgent):
         queued before the host can observe an idle completion.  Callers must
         treat a True result as both "keep open" and "goal work ensured".
         """
-        if self._event_manager.has_pending_work() or self._active_interaction_round is not None:
+        if (self._event_manager.has_pending_work() or self._active_interaction_round is not None
+                or self._background_output_ready()):
             return True
         record = self._load_goal_record_locked()
         if record is not None and record.status is GoalStatus.ACTIVE:
@@ -3980,6 +4184,13 @@ class DeepAgent(BaseAgent):
         self._interaction_round_forwarded = forwarded
         self._active_interaction_round = ActiveInteractionRound(work=work, task_id=task_id)
         self._event_manager.mark_started(work)
+        runtime = self._background_runtime
+        if runtime is not None:
+            runtime.begin_turn(work.request_id or task_id, task_id, work.background_notices,
+                               admitted=(bool(work.background_notices) or not self._background_requires_tool_admission
+                                         or work.inputs.get("_background_tools_admitted") is True),
+                               origin_invocation_id=work.inputs.get("_background_origin_invocation"),
+                               resume_sources=work.inputs.get("_background_resume_sources"))
         steering_window = self._steering_inbox.begin_round(work.request_id)
         try:
             if session is None or not self._interaction_output.has_consumer():
@@ -3994,9 +4205,8 @@ class DeepAgent(BaseAgent):
                 if started is None:
                     return
 
-            outcome: RoundOutcome = await self.run_one_round(
-                work, task_id, session
-            )
+            with bind_tool_round(task_id):
+                outcome: RoundOutcome = await self.run_one_round(work, task_id, session)
             if not self._is_interaction_running():
                 return
             if outcome.next_work is not None:
@@ -4020,14 +4230,22 @@ class DeepAgent(BaseAgent):
                 )
             )
         finally:
-            steering_window.finish()
-            self._event_manager.mark_finished(work)
-            if session is not None:
-                emitted = await self._emit_round_boundary(session)
-                if not emitted:
-                    forwarded.set()
-            self._active_interaction_round = None
-            self._try_transition_interaction_phase(InteractionPhase.IDLE)
+            try:
+                if runtime is not None:
+                    await runtime.end_turn(work.request_id or task_id)
+            except Exception:
+                logger.exception("Failed to finalize background tools for request %s", work.request_id)
+            finally:
+                try:
+                    steering_window.finish()
+                    self._event_manager.mark_finished(work)
+                    if session is not None:
+                        emitted = await self._emit_round_boundary(session)
+                        if not emitted:
+                            forwarded.set()
+                finally:
+                    self._active_interaction_round = None
+                    self._try_transition_interaction_phase(InteractionPhase.IDLE)
 
     def _load_goal_record_locked(self) -> Optional[GoalRecord]:
         if self.goal_manager is None:

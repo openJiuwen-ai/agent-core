@@ -12,6 +12,15 @@ class ToolInfo(BaseModel):
     parameters: Union[Dict[str, Any], Type[BaseModel]] = Field(default_factory=dict)
 
 
+class ToolOutput(BaseModel):
+    success: bool
+    data: Any | None = None
+    error: str | None = None
+    extracted_content: str | None = None
+    include_extracted_content_only_once: bool = False
+    long_term_memory: str | None = None
+
+
 class ToolTimeoutResult(BaseModel):
     """Structured result emitted by ``AbilityManager`` when a tool call
     exhausts its retry budget after repeated timeouts.
