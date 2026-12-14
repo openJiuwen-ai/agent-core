@@ -530,6 +530,7 @@ def create_agent(
         api_base=cfg.api_base,
         max_tokens=cfg.max_tokens,
         ssl_cert=cfg.ssl_cert,
+        api_mode=cfg.api_mode or None,
     )
 
     system_prompt = build_system_prompt(
