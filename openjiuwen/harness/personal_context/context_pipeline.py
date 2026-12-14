@@ -130,6 +130,7 @@ _MANAGED_SOURCE_MARKER_LIKE = re.compile(r"(?i)<!--\s*personal-context-managed-s
 _RELATED_START = "<!-- personal-context-related:start -->"
 _RELATED_END = "<!-- personal-context-related:end -->"
 CONTEXT_MERGE_BLOCKS = (
+    ("<!-- personal-context:guidance:start -->", "<!-- personal-context:guidance:end -->"),
     (_ROOT_NAVIGATION_START, _ROOT_NAVIGATION_END),
     (_DIRECTORY_OVERVIEW_START, _DIRECTORY_OVERVIEW_END),
     (_DIRECTORY_DESCRIPTION_START, _DIRECTORY_DESCRIPTION_END),
@@ -2453,6 +2454,7 @@ def _program_only_navigation_description(markdown: str) -> bool:
         managed_evidence = True
         remaining = remaining.replace(_MANAGED_TOPIC_MARKER, "", 1)
     for start, end in (
+        ("<!-- personal-context:guidance:start -->", "<!-- personal-context:guidance:end -->"),
         (_DIRECTORY_DESCRIPTION_START, _DIRECTORY_DESCRIPTION_END),
         (_ROOT_NAVIGATION_START, _ROOT_NAVIGATION_END),
         (_DIRECTORY_OVERVIEW_START, _DIRECTORY_OVERVIEW_END),
@@ -2626,6 +2628,9 @@ def _render_context_navigation(
         try:
             current_bytes = _extended_path(description).read_bytes() if _extended_path(description).is_file() else b""
             current = current_bytes.decode("utf-8")
+            from .context_guidance import prune_guidance
+
+            current = prune_guidance(current, directory, context_root)
         except (OSError, UnicodeError) as exc:
             raise _publish_error("Context description could not be read") from exc
         if not current.strip():
@@ -4307,7 +4312,7 @@ def _prospective_rules_page_partition(
     """Classify the exact deterministic Rules page before choosing its directory."""
 
     return _page_semantic_partition(
-        _rules_source_page(document, source_id=source_id),
+        _rules_source_page(document, source_id=source_id, source_root=source_root),
         metadata_loader=lambda: [
             read_source_metadata(_reference_source_path(source_root, source_id, error=_pipeline_error))
         ],
@@ -6395,6 +6400,7 @@ def _rules_source_page(
     source_id: str,
     summary_override: str | None = None,
     title_override: str | None = None,
+    source_root: Path | None = None,
 ) -> str:
     title = _markdown_label(title_override or str(document.get("title") or document.get("logical_id") or "来源"))
     markdown = str(document.get("markdown", "")).rstrip()
@@ -6407,7 +6413,11 @@ def _rules_source_page(
     summary_input = _SHORT_REFERENCE.sub("", markdown).strip()
     preview = _deterministic_briefing_preview(summary_input)
     summary = summary_override or str(preview["summary"]).strip() or _EMPTY_DETERMINISTIC_PREVIEW
-    return f"# {title}\n\n{_managed_source_comment(source_id)}\n\n## 摘要\n\n{summary}\n\n## 正文\n\n{markdown}\n"
+    from .context_guidance import source_page
+
+    return source_page(title, _managed_source_comment(source_id), summary, markdown,
+                       str(document.get("original_ref", "")),
+                       source_metadata=source_root / f"{source_id}.md" if source_root is not None else None)
 
 
 async def _rules_update_target_directory(
@@ -6605,6 +6615,7 @@ async def _apply_rules_increment(
                 source_id=source_id,
                 title_override=page_title,
                 summary_override=str(enrichment["summary"]) if isinstance(enrichment, Mapping) else None,
+                source_root=effective_source_root,
             ).encode("utf-8"),
         )
         relative_directory = page.parent.relative_to(context_root)
@@ -8401,6 +8412,15 @@ class ContextPipelineService:
             run_time = datetime.now(timezone.utc)
             await snapshot_lock.enter_async_context(context_update_lock(self._home))
             baseline_root = None
+            from .context_levels import read_levels
+
+            try:
+                processed["_baseline_root_level"] = (await _cancel_safe_to_thread(read_levels, self._home)).get(
+                    "description.md", "unknown",
+                )
+            except Exception as exc:
+                processed["_baseline_root_level"] = "unknown"
+                logger.warning("PersonalContext root level unavailable (%s)", type(exc).__name__)
             if allow_parallel:
                 sandbox_id, _ = cast(SandboxLease, state["sandbox_lease"])
                 try:
@@ -9504,7 +9524,16 @@ class ContextPipelineService:
                             "context/description.md a summary-first semantic portal that explains knowledge "
                             "scope, major themes, key findings, comparison entry points, and then navigation; "
                             "do not make it only a file list. Give every business-directory description.md a "
-                            "short semantic summary, key information, and links to details. Name newly created "
+                            "short semantic summary, key information, and links to details. Put core reading guidance "
+                            "in the first 1000 characters of the root description. Use distinct sections for scope, "
+                            "question-oriented reading routes, representative knowledge, frequently used pages, and "
+                            "recent source updates. Keep explanatory text within 4096 characters; when reorganizing "
+                            "an oversized root aim for 2048. Keep unique facts in linked detail pages, never discard "
+                            "them to fit an entry budget. Put complete links to direct files and child descriptions "
+                            "in the final navigation section; those links are outside the explanation budget. "
+                            "Do not fabricate access frequency or update times; "
+                            "PersonalContext fills those from records. "
+                            "Name newly created "
                             "user-visible business directories and ordinary knowledge pages with short, clear "
                             "Simplified Chinese semantic names whenever possible. Translate generic English "
                             "meanings, while retaining brand names, project names, abbreviations, standards, and "
@@ -10281,6 +10310,44 @@ class ContextPipelineService:
                     relative: level for relative, level in processed["_sandbox_levels"].items()
                     if relative not in visual_cleaned_paths or relative in remaining_edits
                 }
+            from .context_guidance import bound_generated_pages, try_refresh_guidance
+
+            async def apply_page_budgets() -> None:
+                profile = processed.get("_filesystem_candidate_profile", self._config.strategy_profile)
+                if profile not in {"rules", "balanced"}:
+                    return
+                try:
+                    bounded = await _cancel_safe_to_thread(
+                        bound_generated_pages, candidate_context,
+                        set(navigation_changed_paths or ()) | set(relocations.values()),
+                        {effective_source_ids[str(document["logical_id"])]: document
+                         for document in _processed_documents(processed)
+                         if str(document["logical_id"]) in effective_source_ids},
+                        source_root=self._source_meta_root,
+                    )
+                    if bounded:
+                        refreshed = await _cancel_safe_to_thread(
+                            _render_context_navigation, candidate_context,
+                            affected_directories={Path(relative).parent for relative in bounded}, prune_empty=False,
+                        )
+                        if navigation_changed_paths is not None:
+                            navigation_changed_paths.update(refreshed)
+                except Exception as exc:
+                    logger.warning("PersonalContext generated page budget deferred (%s)", type(exc).__name__)
+
+            await apply_page_budgets()
+            guidance_levels = processed.setdefault("_sandbox_levels", {})
+            root_level = guidance_levels.get("description.md", processed.get("_baseline_root_level"))
+            previous_levels = set(guidance_levels)
+            await _cancel_safe_to_thread(
+                try_refresh_guidance, candidate_context, home=self._home,
+                source_root=self._source_meta_root, changed_paths=navigation_changed_paths,
+                max_subdirectories=self._config.max_subdirectories_per_directory,
+                sandbox_levels=guidance_levels, root_level=root_level,
+                baseline_root=baseline_root or self._context_root,
+                changed_source_ids=set(processed.get("changed_source_ids", ())) | effective_deleted_source_ids,
+            )
+            migration_paths = set(guidance_levels) - previous_levels
             merge_snapshot = (
                 await _cancel_safe_to_thread(prepare_context_merge, baseline_root, candidate_context)
                 if baseline_root is not None else None
@@ -10290,7 +10357,7 @@ class ContextPipelineService:
             sandbox_fingerprints = await _cancel_safe_to_thread(fingerprints, candidate_context)
             async with contextlib.nullcontext() if update_lock_held else context_update_lock(self._home):
                 if baseline_root is not None:
-                    await _cancel_safe_to_thread(
+                    merged = await _cancel_safe_to_thread(
                         merge_context_candidate,
                         baseline_root,
                         candidate_context,
@@ -10299,6 +10366,26 @@ class ContextPipelineService:
                         relocations=relocations,
                         prepared=merge_snapshot,
                     )
+                    if merged:
+                        previous_levels = set(guidance_levels)
+                        await apply_page_budgets()
+                        await _cancel_safe_to_thread(
+                            try_refresh_guidance, candidate_context, home=self._home,
+                            source_root=self._source_meta_root, changed_paths=None,
+                            max_subdirectories=self._config.max_subdirectories_per_directory,
+                            sandbox_levels=guidance_levels, root_level=root_level,
+                            root_fingerprint=sandbox_fingerprints.get("description.md"),
+                            baseline_root=self._context_root,
+                            changed_source_ids=(
+                                set(processed.get("changed_source_ids", ())) | effective_deleted_source_ids
+                            ),
+                        )
+                        migrated = (set(guidance_levels) - previous_levels) | {
+                            path for path in migration_paths if not (self._context_root / path).exists()
+                        }
+                        if migrated:
+                            merged_fingerprints = await _cancel_safe_to_thread(fingerprints, candidate_context)
+                            sandbox_fingerprints.update({path: merged_fingerprints[path] for path in migrated})
                 before_usage = {}
                 before = await _cancel_safe_to_thread(
                     _snapshot_context_nodes, self._context_root, relocations=relocations, usage=before_usage,
