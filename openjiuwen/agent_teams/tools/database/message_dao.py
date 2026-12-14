@@ -216,7 +216,9 @@ class MessageDao:
             "submitted", "dropped", "withdrawn", "stopped", "cleared", "held", "merged",
         }
 
-    async def save_delivery_mode(self, message_id: str, member_name: str, mode: str, target_tasks: dict) -> None:
+    async def save_delivery_mode(
+        self, message_id: str, member_name: str, mode: str, target_tasks: dict, *, handled: bool = False,
+    ) -> None:
         """Remember the receiver decision; read state stays in mark_read."""
         async with self._sessions.write() as session:
             model = _get_message_model()
@@ -226,6 +228,8 @@ class MessageDao:
                 meta = json.loads(row.meta)
                 entry = meta.setdefault("delivery_feedback", {}).setdefault(member_name, {})
                 entry.update(mode=mode, target_tasks=target_tasks)
+                if handled:
+                    entry["handled"] = True
                 row.meta = json.dumps(meta, ensure_ascii=False)
                 await session.commit()
 
