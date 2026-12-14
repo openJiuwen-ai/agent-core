@@ -1,3 +1,7 @@
+# coding: utf-8
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Degrade session-memory updates when the prompt overflows the model context."""
+
 from __future__ import annotations
 
 import logging
