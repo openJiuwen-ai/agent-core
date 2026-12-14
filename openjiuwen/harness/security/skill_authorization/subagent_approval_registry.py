@@ -148,6 +148,11 @@ class SubagentApprovalRegistry:
         )
         loop = asyncio.get_running_loop()
         future = loop.create_future()
+        # 排队/发卡阶段的总截止：同 scope 多张卡排队时，等待 session 锁以及
+        # sender 本身都必须有上界，否则队首 sender 卡住会让该 scope 最多
+        # max_pending_per_scope 个工具调用无限期挂起（旧逻辑是快速 DENY）。
+        # 应答 TTL（卡已发出后的 wait_for(timeout)）仍按原语义单独计时。
+        deadline = loop.time() + timeout
         with self._guard:
             # 同一 scope 的并行工具调用会同时申请审批（一个 batch 里 3~8 个
             # read_file/bash 很常见）。旧逻辑遇到第二张就直接
@@ -172,17 +177,49 @@ class SubagentApprovalRegistry:
             self._pending[approval_id] = _PendingApproval(request, future, loop)
             session_lock = self._session_locks.setdefault(sid, asyncio.Lock())
         sender_task: asyncio.Task[None] | None = None
+        lock_acquired = False
         try:
-            async with session_lock:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                # Never dispatched: nothing to expire on the UI side.
+                self._discard_pending(approval_id, future)
+                raise SubagentApprovalTimeout(
+                    "delegated approval queue wait timed out",
+                )
+            try:
+                await asyncio.wait_for(session_lock.acquire(), timeout=remaining)
+                lock_acquired = True
+            except asyncio.TimeoutError as exc:
+                self._discard_pending(approval_id, future)
+                raise SubagentApprovalTimeout(
+                    "delegated approval queue wait timed out",
+                ) from exc
+            try:
                 if future.done():
                     return await future
-                # sender 耗时（前端展示）不计入响应 TTL，但生命周期取消必须能
-                # 立即打断一个尚未返回的 sender，不能等发送链路自己结束。
+                # sender 耗时（前端展示）不计入响应 TTL，但必须受排队总截止约束：
+                # sender 一直不返回时不能无限持有 session 锁。
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    self._discard_pending(approval_id, future)
+                    raise SubagentApprovalTimeout(
+                        "delegated approval dispatch timed out",
+                    )
                 sender_task = asyncio.create_task(sender(request))
                 done, _pending = await asyncio.wait(
                     {sender_task, future},
+                    timeout=remaining,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
+                if not done:
+                    if not sender_task.done():
+                        sender_task.cancel()
+                    await asyncio.gather(sender_task, return_exceptions=True)
+                    self._discard_pending(approval_id, future)
+                    await self._notify_expiry(expiry_sender, request, "timeout")
+                    raise SubagentApprovalTimeout(
+                        "delegated approval dispatch timed out",
+                    )
                 if future in done:
                     sender_completed = sender_task in done
                     sender_succeeded = False
@@ -221,6 +258,9 @@ class SubagentApprovalRegistry:
                     self._discard_pending(approval_id, future)
                     await self._notify_expiry(expiry_sender, request, "cancelled")
                     raise
+            finally:
+                if lock_acquired:
+                    session_lock.release()
         finally:
             if sender_task is not None and not sender_task.done():
                 sender_task.cancel()

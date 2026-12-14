@@ -290,3 +290,143 @@ def test_singleton_lifecycle() -> None:
         assert SubagentApprovalRegistry.get_instance() is instance
     finally:
         SubagentApprovalRegistry.reset_instance_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_queued_same_scope_request_times_out_waiting_for_lock() -> None:
+    """排队等 session 锁的时间受请求 timeout 约束，不能无限挂起。"""
+    registry = SubagentApprovalRegistry(max_pending_per_session=4, max_pending_per_scope=4)
+
+    async def sender(_request) -> None:
+        return None
+
+    first = asyncio.create_task(
+        registry.request(
+            kind=_kind(),
+            session_id="session-1",
+            agent_scope_id="main",
+            tool_call_id="call-1",
+            payload={},
+            sender=sender,
+            timeout=5.0,
+        )
+    )
+    for _ in range(100):
+        if registry.pending_count == 1:
+            break
+        await asyncio.sleep(0.01)
+
+    with pytest.raises(SubagentApprovalTimeout, match="queue wait timed out"):
+        await registry.request(
+            kind=_kind(),
+            session_id="session-1",
+            agent_scope_id="main",
+            tool_call_id="call-2",
+            payload={},
+            sender=sender,
+            timeout=0.05,
+        )
+
+    registry.cancel_session("session-1")
+    with pytest.raises(SubagentApprovalCancelled):
+        await asyncio.wait_for(first, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_hanging_sender_times_out_instead_of_holding_lock() -> None:
+    """队首 sender 卡住时按 dispatch 超时收口，不无限持有 session 锁。"""
+    registry = SubagentApprovalRegistry(max_pending_per_session=4, max_pending_per_scope=4)
+    release = asyncio.Event()
+
+    async def hanging_sender(_request) -> None:
+        await release.wait()
+
+    with pytest.raises(SubagentApprovalTimeout, match="dispatch timed out"):
+        await registry.request(
+            kind=_kind(),
+            session_id="session-1",
+            agent_scope_id="main",
+            tool_call_id="call-1",
+            payload={},
+            sender=hanging_sender,
+            timeout=0.05,
+        )
+    assert registry.pending_count == 0
+    release.set()
+
+
+@pytest.mark.asyncio
+async def test_queued_same_scope_requests_cancel_together() -> None:
+    """已登记但未发卡的排队请求必须能被 cancel_scope 正常取消。"""
+    registry = SubagentApprovalRegistry(max_pending_per_session=4, max_pending_per_scope=4)
+
+    async def sender(_request) -> None:
+        return None
+
+    tasks = [
+        asyncio.create_task(
+            registry.request(
+                kind=_kind(),
+                session_id="session-1",
+                agent_scope_id="main",
+                tool_call_id=f"call-{index}",
+                payload={},
+                sender=sender,
+                timeout=5.0,
+            )
+        )
+        for index in range(2)
+    ]
+    for _ in range(100):
+        if registry.pending_count == 2:
+            break
+        await asyncio.sleep(0.01)
+    assert registry.pending_count == 2
+
+    assert registry.cancel_scope("session-1", "main") == 2
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert all(isinstance(item, SubagentApprovalCancelled) for item in results)
+    assert registry.pending_count == 0
+
+
+@pytest.mark.asyncio
+async def test_default_per_scope_limit_rejects_ninth_queued_request() -> None:
+    """默认 per-scope=8：第 9 张同 scope 审批仍按容量拒绝。"""
+    registry = SubagentApprovalRegistry()
+
+    async def sender(_request) -> None:
+        return None
+
+    tasks = [
+        asyncio.create_task(
+            registry.request(
+                kind=_kind(),
+                session_id="session-1",
+                agent_scope_id="main",
+                tool_call_id=f"call-{index}",
+                payload={},
+                sender=sender,
+                timeout=5.0,
+            )
+        )
+        for index in range(8)
+    ]
+    for _ in range(100):
+        if registry.pending_count == 8:
+            break
+        await asyncio.sleep(0.01)
+    assert registry.pending_count == 8
+
+    with pytest.raises(SubagentApprovalCapacityError, match="scope pending approval limit reached"):
+        await registry.request(
+            kind=_kind(),
+            session_id="session-1",
+            agent_scope_id="main",
+            tool_call_id="call-9",
+            payload={},
+            sender=sender,
+            timeout=5.0,
+        )
+
+    registry.cancel_session("session-1")
+    await asyncio.gather(*tasks, return_exceptions=True)
