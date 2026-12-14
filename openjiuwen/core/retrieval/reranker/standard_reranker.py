@@ -82,7 +82,12 @@ class StandardReranker(Reranker):
         doc_ids = [d if isinstance(d, str) else d.id_ for d in doc]
         result_dict = dict.fromkeys(doc_ids, 0.0)
         output = response_data.get("output", response_data) or {}
-        results = output.get("results") or []
+        results = output.get("results")
+        if not results:
+            raise build_error(
+                StatusCode.RETRIEVAL_RERANKER_REQUEST_CALL_FAILED,
+                error_msg="rerank response does not contain 'results' field",
+            )
         for rank_result in results:
             doc = doc_ids[rank_result["index"]]
             result_dict[doc] = rank_result["relevance_score"]
