@@ -6,17 +6,23 @@ import pytest
 from openjiuwen.core.runner.drunner import server_adapter as server_adapter_module
 from openjiuwen.core.runner.drunner.server_adapter import create_server_adapter
 from openjiuwen.core.runner.drunner.server_adapter.agent_adapter import AgentAdapter
-from openjiuwen.core.runner.runner_config import RunnerConfig, set_runner_config
-from openjiuwen.extensions.a2a.a2a_server_adapter import A2AServerAdapter
+from openjiuwen.core.runner.runner_config import (
+    DEFAULT_RUNNER_CONFIG,
+    RunnerConfig,
+    get_runner_config,
+    set_runner_config,
+)
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+from openjiuwen.extensions.a2a.a2a_server_adapter import A2AServerAdapter
 
 
 class TestA2AServerAdapter:
     @pytest.fixture(autouse=True)
     def reset_runner_config(self):
-        set_runner_config(RunnerConfig())
+        previous = get_runner_config().model_copy(deep=True)
+        set_runner_config(DEFAULT_RUNNER_CONFIG.model_copy(deep=True))
         yield
-        set_runner_config(RunnerConfig())
+        set_runner_config(previous)
 
     def test_agent_adapter_should_skip_a2a_server_adapter_when_disabled(self, monkeypatch):
         created = {}

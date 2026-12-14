@@ -1081,8 +1081,7 @@ class RevertManager:
             error = f"{type(exc).__name__}: {exc}"
             return EffectOutcome.UNKNOWN, RESULT_UNKNOWN.format(tool=tool_name, error=error)[:300]
         data = result_data(result)
-        failed_shell = tool_name in SHELL_TOOLS and is_failure(result)
-        if failed_shell and isinstance(data, dict) and data.get("timed_out") is True:
+        if tool_name in SHELL_TOOLS and isinstance(data, dict) and data.get("timed_out") is True:
             return EffectOutcome.UNKNOWN, TIMED_OUT
         outcome, message = revert_outcome(tool_name, result, check)
         return {"done": EffectOutcome.REVERTED, "pending": EffectOutcome.PENDING}.get(

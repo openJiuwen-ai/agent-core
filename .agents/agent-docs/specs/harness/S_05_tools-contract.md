@@ -18,8 +18,8 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/tools/`（130 文件）、`openjiuwen/harness/schema/task.py`、`openjiuwen/core/foundation/tool/base.py`（`Tool.render_for_llm`） |
-| 最近一次修订日期 | 2026-12-18 |
-| 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment |
+| 最近一次修订日期 | 2026-12-21 |
+| 关联 feature | `F_04_tool-result-llm-rendering.md`、`F_05_browser-task-integrity.md`、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_21_cua-desktop-subagent、F_23_progressive-tool-discovery-metadata、F_20261104_1720_tool-execution-environment、F_20261221_1910_shell-background-execution-contract |
 
 ## 范围 / 边界
 
@@ -123,6 +123,13 @@ i18n、工具生命周期。`tools/` 是 harness 最大的子模块（130 文件
      `Tool` 子类而退回默认预算。未提供可调用扩展点，或返回值不是非布尔 int/float 的工具，保持卡片预算；
      不能将动态代理生成的占位对象或字符串当作秒数传入超时控制。
      后台启动继续使用原调用预算，不受命令 `timeout` 控制。
+     本地 Shell 前台超时不再直接杀死命令：`execute_cmd_with_background_fallback`
+     使命令继续在后台运行并以 `detached=True` 返回 `task_id` / `pid` / 捕获路径与部分输出
+     （纯 `sleep` 命令仍按超时失败处理）。模型输入的 `_task_id` / `_stdout_path` /
+     `_stderr_path` 等下划线键一律忽略；宿主通过 invoke kwargs `_background_capture` 注入。
+     ShellOperation 入口校验 `task_id` 字符白名单及捕获路径（绝对路径、不含 `..`）。
+     自建 `openjiuwen-cmd-*` 捕获目录在 detached 后归调用方/宿主所有，宿主应在任务停止、
+     淘汰或会话结束时清理；SDK 进程 `close()` 会终止注册表中的后台进程，后台任务不跨 SDK 生命周期。
      `SysOperation.work_config` 只读属性提供实际生效的本地配置，远程沙箱模式返回 `None`。
      本地 `restrict_to_sandbox=True` 时，Bash / PowerShell 的超长输出保存到有效沙箱
      范围内的 `.outputs/` 子目录。优先选当前 workspace、cwd、project root 中可访问的位置，
@@ -933,8 +940,10 @@ See F_27 for replay boundaries and validation results.
 
 以下行为不受撤销开关影响，宿主读工具结果时适用：
 
-- bash、PowerShell 的后台启动返回 `BackgroundShellOutput`（`ToolOutput` 子类）。模型看到的仍只有 `{"pid", "status": "started"}`；
-  `ownership_receipt` 不序列化，只在进程内交给撤销，用于之后停止这个进程。
-- 前台命令启动后超时：`ExecuteCmdData.timed_out=True`，bash 结果的 `data` 带 `timed_out: true`。命令可能已经生效。
+- bash、PowerShell 的后台启动返回 `BackgroundShellOutput`（`ToolOutput` 子类），结构化结果带 `pid`、`status`、`task_id` 与输出路径；
+  `ownership_receipt` 不序列化，只在进程内交给撤销，用于之后停止这个进程。模型文本按 `render_background_output` 渲染后台标题、`task_id` 与输出路径。
+- 前台命令启动后超时：支持 fallback 的本地 shell 返回 detached 成功结果，`data` 带 `timed_out: true`、`detach_reason: "timeout"`、`pid`、`task_id`、输出路径与部分输出；
+  自后台化（shell 退出但后代存活）为 `timed_out: false`、`detach_reason: "shell_exited"` 与 `shell_exit_code`。不使用 fallback 的 shell（如沙箱、纯 sleep 排除）
+  仍返回失败且 `ExecuteCmdData.timed_out=True`、bash 结果 `data.timed_out: true`。无论哪种路径，命令都可能已经生效，revert 对 shell `timed_out=True` 判为 UNKNOWN。
 - `cron_delete_job` 返回 `{"job_id", "status", "deleted", "message"}`，`status` 为 `deleted`（确认已删）、`pending`（已提交未确认）或
   `not_deleted`；后端 `delete_job` 可以返回 `bool` 或这样的回执。

@@ -261,7 +261,15 @@ class TerminalBenchDockerShellOperation(BaseShellOperation):
         environment: dict[str, str] | None = None,
         grace: float = 3.0,
         shell_type: Literal["auto", "cmd", "powershell", "bash", "sh"] = "auto",
+        task_id: str | None = None,
+        stdout_path: str | None = None,
+        stderr_path: str | None = None,
     ) -> ExecuteCmdBackgroundResult:
+        # Terminal-Bench currently keeps its legacy detached docker exec
+        # behavior; accept the BaseShellOperation parameters so callers do not
+        # fail with TypeError, and echo task_id when supplied. Output-path
+        # redirection/foreground-timeout detach are not implemented here.
+        del stdout_path, stderr_path
         container_cwd = self._container_cwd(cwd)
         docker_command = self._docker_exec_command(
             command,
@@ -297,12 +305,18 @@ class TerminalBenchDockerShellOperation(BaseShellOperation):
                     command=command,
                     cwd=container_cwd,
                     pid=None,
+                    task_id=task_id,
                 ),
             )
         return ExecuteCmdBackgroundResult(
             code=StatusCode.SUCCESS.code,
             message=StatusCode.SUCCESS.errmsg,
-            data=ExecuteCmdBackgroundData(command=command, cwd=container_cwd, pid=None),
+            data=ExecuteCmdBackgroundData(
+                command=command,
+                cwd=container_cwd,
+                pid=None,
+                task_id=task_id,
+            ),
         )
 
     def _container_cwd(self, cwd: str | None) -> str:

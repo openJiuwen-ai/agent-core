@@ -99,6 +99,14 @@ class TestBilingualDescriptions:
 
 class TestGetToolDescription:
     @staticmethod
+    def test_bash_description_documents_background_execution() -> None:
+        for language in ("cn", "en"):
+            description = get_tool_description("bash", language)
+
+            assert "run_in_background" in description
+            assert "300" in description
+
+    @staticmethod
     def test_known_tool_cn():
         assert get_tool_description("bash", "cn") == BASH_DESCRIPTION["cn"]
         assert get_tool_description("powershell", "cn") == POWERSHELL_DESCRIPTION["cn"]
@@ -140,6 +148,12 @@ class TestGetToolDescription:
 
 class TestToolClassesUseBilingualDescriptions:
     """Verify tool classes pick descriptions from the centralized registry."""
+
+    @staticmethod
+    def test_powershell_background_description_is_complete():
+        en = POWERSHELL_DESCRIPTION["en"]
+        assert "read its output with the output query tool.\n" in en
+        assert "read its output with the \n" not in en
 
     @staticmethod
     def test_existing_tools_en():
