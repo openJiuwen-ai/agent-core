@@ -103,7 +103,8 @@ async def test_receipt_and_steer_precede_completion_in_model_request(monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("write_then_fail", [False, True])
-async def test_reconcile_uncertain_notice_write_without_duplicate(write_then_fail):
+@pytest.mark.parametrize("read_fails", [False, True])
+async def test_reconcile_uncertain_notice_write_without_duplicate(write_then_fail, read_fails):
     arbiter = BackgroundNoticeArbiter("s", ToolRuntime(ToolRegistry()))
     event = ToolTaskCompleted("bg_a", "s", 0, "bash", "call-a", "turn-A", "label",
                               "completed", 0, None, "</system-reminder>", False)
@@ -118,6 +119,8 @@ async def test_reconcile_uncertain_notice_write_without_duplicate(write_then_fai
         fail = True
 
         def get_messages(self):
+            if self.fail and read_fails:
+                raise OSError("read failed")
             return self.messages
 
         async def add_messages(self, message):
@@ -129,9 +132,12 @@ async def test_reconcile_uncertain_notice_write_without_duplicate(write_then_fai
     context = Context()
     with pytest.raises(RuntimeError, match="write failed"):
         await arbiter.inject(context, turn)
+    assert (arbiter.unresolved_claim is not None) == read_fails
     arbiter.end_turn(turn)
     context.fail = False
     await arbiter.inject(context, arbiter.begin_turn("turn-C"))
+    assert arbiter.unresolved_claim is None
+    assert not arbiter.has_pending()
     [message] = context.get_messages()
     assert message.role == "user"
     assert message.metadata[BACKGROUND_NOTICE_ID] == "notice:bg_a,bg_b"
