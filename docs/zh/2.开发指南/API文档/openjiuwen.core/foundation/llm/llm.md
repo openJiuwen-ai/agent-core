@@ -296,6 +296,8 @@ class openjiuwen.core.foundation.llm.model_clients.responses_model_client.Respon
 
 类型不是 `function` 的工具（`web_search`、`mcp` 等）按原样发出；是否可用取决于 provider。
 
+工具图片（见工具 API 文档“工具结果中的图片”）在接受它的端点（OpenAI、ChatGPT 登录、OpenRouter、DeepSeek、Kimi、Qwen 与 MiniMax）上放入对应调用的 `function_call_output`，在其他端点上放在工具结果之后的用户消息中。每张图片发送前先按 provider 的限制调整（OpenAI 与 ChatGPT 登录还缩小到最长边 1750 像素）：缩小、转为 PNG，无法发送时替换为一条简短说明。provider 拒绝把图片放在工具结果中时，请求会把图片放在用户消息中再发送一次，此后客户端对该模型记住这一点。`extensions.responses.tool_image_placement`（默认 `"auto"`，或 `"inside"`、`"separate"`）按模型设置放置方式。
+
 **参数**：
 
 * **model_config**(ModelRequestConfig)：模型请求参数。
