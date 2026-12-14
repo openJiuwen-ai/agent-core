@@ -350,7 +350,7 @@ class TestRunner(unittest.IsolatedAsyncioTestCase):
             # 清理资源，确保即使测试失败也移除智能体
             try:
                 Runner.resource_mgr.remove_agent(id=agent_id)
-            except:
+            except Exception:
                 pass
             print("✅ 测试完成，资源清理")
 
