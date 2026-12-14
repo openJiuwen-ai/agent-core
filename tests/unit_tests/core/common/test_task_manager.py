@@ -812,6 +812,35 @@ class TestWaitMethods:
         assert len(results) == 3
 
     @pytest.mark.asyncio
+    async def test_wait_group_timeout(self, manager):
+        """wait_group honors timeout and raises TimeoutError instead of hanging"""
+
+        async def hang():
+            await asyncio.sleep(10)
+
+        async with manager.task_group() as tg:
+            await manager.create_task(hang(), group="slow")
+
+            with pytest.raises(TimeoutError):
+                await manager.wait_group("slow", timeout=0.05)
+
+            tg.cancel_scope.cancel()
+
+    @pytest.mark.asyncio
+    async def test_wait_group_returns_within_timeout(self, manager):
+        """A timeout longer than the task still returns its result"""
+
+        async def quick():
+            return "quick"
+
+        async with manager.task_group():
+            task = await manager.create_task(quick(), group="quick")
+            await task.wait()
+
+        results = await manager.wait_group("quick", timeout=1.0)
+        assert results == ["quick"]
+
+    @pytest.mark.asyncio
     async def test_wait_group_partial_failure(self, manager):
         """wait_group with return_exceptions=True returns Exception objects for failed tasks"""
         tasks = []

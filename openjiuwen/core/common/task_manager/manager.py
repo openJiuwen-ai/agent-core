@@ -385,25 +385,27 @@ class TaskManager:
         results = []
         first_exception = None
 
-        async with anyio.create_task_group() as tg:
-            async def wait_one(task: Task) -> None:
-                nonlocal first_exception
-                if return_exceptions:
-                    try:
-                        result = await task.wait()
-                        results.append(result)
-                    except Exception as e:
-                        results.append(e)
-                else:
-                    try:
-                        result = await task.wait()
-                        results.append(result)
-                    except Exception as e:
-                        first_exception = e
-                        raise
+        timeout_scope = anyio.fail_after(timeout) if timeout is not None else contextlib.nullcontext()
+        with timeout_scope:
+            async with anyio.create_task_group() as tg:
+                async def wait_one(task: Task) -> None:
+                    nonlocal first_exception
+                    if return_exceptions:
+                        try:
+                            result = await task.wait()
+                            results.append(result)
+                        except Exception as e:
+                            results.append(e)
+                    else:
+                        try:
+                            result = await task.wait()
+                            results.append(result)
+                        except Exception as e:
+                            first_exception = e
+                            raise
 
-            for task in tasks:
-                tg.start_soon(wait_one, task)
+                for task in tasks:
+                    tg.start_soon(wait_one, task)
 
         # If we have an exception and return_exceptions=False, raise it
         if first_exception and not return_exceptions:
