@@ -26,7 +26,7 @@ from openjiuwen.core.foundation.llm.schema.config import LLMApiMode, ModelClient
 from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, BaseMessage
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
 from openjiuwen.core.foundation.llm.utils.endpoint_profiles import resolve_responses_rules
-from openjiuwen.core.foundation.llm.utils.openai_urls import is_openai_api_host
+from openjiuwen.core.foundation.llm.utils.openai_urls import glm_responses_base_for, is_openai_api_host
 from openjiuwen.core.foundation.llm.utils.provider_error import format_provider_exception
 from openjiuwen.core.foundation.llm.utils.provider_utils import (
     merge_openai_request_headers,
@@ -177,6 +177,26 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             raise build_error(
                 StatusCode.MODEL_SERVICE_CONFIG_ERROR,
                 error_msg=f"{type(self).__name__} needs api_mode='responses', not '{api_mode}'.",
+            )
+        api_base = self.model_client_config.api_base
+        glm_responses_base = glm_responses_base_for(api_base)
+        if glm_responses_base:
+            if "/coding/" in str(api_base):
+                # Accounts that ever had a coding plan can use GLM-5.3 only through Chat Completions.
+                advice = (
+                    "Leave api_mode unset to use Chat Completions: coding plan accounts may not be able to "
+                    f"use GLM's Responses API at '{glm_responses_base}'."
+                )
+            else:
+                advice = (
+                    f"Use '{glm_responses_base}' as api_base in Responses mode, or leave api_mode unset to use "
+                    "Chat Completions."
+                )
+            raise build_error(
+                StatusCode.MODEL_SERVICE_CONFIG_ERROR,
+                error_msg=(
+                    f"The configured api_base is GLM's Chat Completions address, which has no Responses API. {advice}"
+                ),
             )
 
     def _use_shared_client(self) -> bool:
