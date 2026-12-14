@@ -8,6 +8,7 @@ from pydantic import Field, BaseModel
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.utils.schema_utils import SchemaUtils
+from openjiuwen.core.foundation.tool.attachments import make_tool_image
 from openjiuwen.core.foundation.tool.base import (
     EMPTY_SUCCESS_TEXT,
     Input,
@@ -120,13 +121,7 @@ def extract_mcp_tool_result_content(
             data={
                 "content": f"{text}\n\n{note}" if text else note,
                 "multimodal": [
-                    {
-                        "type": "image",
-                        "source": "mcp",
-                        "source_path": tool_name or "mcp_tool",
-                        "mime_type": mime_type,
-                        "data_url": f"data:{mime_type};base64,{data}",
-                    }
+                    make_tool_image(data, mime_type=mime_type, source="mcp", source_path=tool_name or "mcp_tool")
                     for mime_type, data in images
                 ],
             }
