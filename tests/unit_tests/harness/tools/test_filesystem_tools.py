@@ -236,7 +236,10 @@ async def test_write_file_tool_updates_existing_file_after_read(sys_op, temp_dir
     assert res.data["type"] == "update"
     assert res.data["created"] is False
     assert res.data["original_file"] == "old content"
-    assert _FILE_READ_REGISTRY[file_path].content == "new content\n"
+    recorded = _FILE_READ_REGISTRY[file_path]
+    assert recorded.content is None
+    assert recorded.mtime_ns > 0
+    assert recorded.size_bytes > 0
 
 
 @pytest.mark.asyncio

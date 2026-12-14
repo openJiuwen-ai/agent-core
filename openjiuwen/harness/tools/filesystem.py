@@ -160,6 +160,8 @@ class _FileReadState:
     mtime_ns: int
     size_bytes: int
     is_partial: bool  # True if only a subset of lines was read (offset > 0 or explicit limit)
+    # Retained so existing constructors keep working. No path stores file text here;
+    # stale checks use mtime and size only.
     content: Optional[str] = None
     # Cumulative coverage tracking for WriteFileTool's full-file overwrite guard.
     # total_lines: total line count of the file, counted once on first read and cached
@@ -798,7 +800,7 @@ class ReadFileTool(Tool):
         )
 
     async def _read_raw_text_for_edit_state(self, file_path: str) -> Optional[_RawTextState]:
-        """Read raw text content for EditFileTool stale-write checks."""
+        """Read raw text once to count lines. The text is not kept in the registry."""
         try:
             res = await self.operation.fs().read_file(file_path)
             if res.code != StatusCode.SUCCESS.code:
@@ -843,10 +845,9 @@ class ReadFileTool(Tool):
             existing = None
 
         # total_lines: cached on first read (or after a stale reset). Counting
-        # reads the whole file once (content stays out of the agent context);
-        # the cost is paid only once per file per modification.
+        # reads the whole file once; the text is dropped and is not stored.
+        # The cost is paid only once per file per modification.
         total_lines = existing.total_lines if (existing and existing.total_lines) else 0
-        raw_state = None
         if not total_lines:
             raw_state = await self._read_raw_text_for_edit_state(file_path)
             total_lines = raw_state.line_count if raw_state else 0
@@ -861,21 +862,10 @@ class ReadFileTool(Tool):
         if record.line_count > 0:
             read_ranges = _merge_range(read_ranges, (start_line, end_line))
 
-        is_logically_complete = (
-            total_lines > 0 and _ranges_cover(read_ranges, 1, total_lines)
-        )
-
-        # Full-file content snapshot for stale re-check: only keep it once the
-        # whole file has been covered (segmented reads leave content=None, so
-        # stale re-check falls back to mtime/size only — same as today).
-        if is_logically_complete and raw_state is None:
-            raw_state = await self._read_raw_text_for_edit_state(file_path)
-
         _FILE_READ_REGISTRY[file_path] = _FileReadState(
             mtime_ns=record.mtime_ns,
             size_bytes=record.size_bytes,
             is_partial=record.is_partial,
-            content=raw_state.content if raw_state else None,
             total_lines=total_lines,
             read_ranges=read_ranges,
         )
@@ -1651,29 +1641,26 @@ class WriteFileTool(Tool):
                             )
                         return ToolOutput(success=False, error=msg)
 
-                    old_content, encoding, observed_bytes = await self._read_existing_text(path)
-                    old_content_lf = old_content.replace("\r\n", "\n")
-
                     if read_state.mtime_ns != stat.st_mtime_ns or read_state.size_bytes != stat.st_size:
-                        content_unchanged = read_state.content is not None and old_content_lf == read_state.content
-                        if not content_unchanged:
-                            _FILE_READ_REGISTRY.pop(path, None)
-                            if self.enable_conditional_writes:
-                                return ToolOutput(
-                                    success=False,
-                                    data={"status": "version_conflict"},
-                                    error=(
-                                        f"Error: File has been modified since read: {path}. "
-                                        "Read it again before attempting to write it."
-                                    ),
-                                )
+                        _FILE_READ_REGISTRY.pop(path, None)
+                        if self.enable_conditional_writes:
                             return ToolOutput(
                                 success=False,
+                                data={"status": "version_conflict"},
                                 error=(
                                     f"Error: File has been modified since read: {path}. "
                                     "Read it again before attempting to write it."
                                 ),
                             )
+                        return ToolOutput(
+                            success=False,
+                            error=(
+                                f"Error: File has been modified since read: {path}. "
+                                "Read it again before attempting to write it."
+                            ),
+                        )
+
+                    old_content, encoding, observed_bytes = await self._read_existing_text(path)
 
                     operation_type = "update"
             except OSError as exc:
@@ -1722,7 +1709,6 @@ class WriteFileTool(Tool):
                     mtime_ns=stat_after.st_mtime_ns,
                     size_bytes=stat_after.st_size,
                     is_partial=False,
-                    content=content.replace("\r\n", "\n"),
                 )
             except OSError:
                 _FILE_READ_REGISTRY.pop(path, None)
@@ -2115,7 +2101,6 @@ class EditFileTool(Tool):
                     mtime_ns=_st.st_mtime_ns,
                     size_bytes=_st.st_size,
                     is_partial=False,
-                    content=new_str.replace("\r\n", "\n"),
                 )
             except OSError:
                 pass
@@ -2172,33 +2157,23 @@ class EditFileTool(Tool):
 
         # ---- External modification check (timestamp + size dual check) -----------
         if not is_unc and (read_state.mtime_ns != current_mtime or read_state.size_bytes != current_size):
-            content_unchanged = False
-            if read_state.content is not None:
-                try:
-                    compare_content, _ = await self._read_existing_text(file_path)
-                    compare_content = compare_content.replace("\r\n", "\n")
-                    content_unchanged = compare_content == read_state.content
-                except OSError:
-                    content_unchanged = False
-
-            if not content_unchanged:
-                _FILE_READ_REGISTRY.pop(file_path, None)
-                if self.enable_conditional_writes:
-                    return ToolOutput(
-                        success=False,
-                        data={"status": "version_conflict"},
-                        error=(
-                            f"Error: File has been modified since read: {file_path}. "
-                            "Read it again before attempting to edit it."
-                        ),
-                    )
+            _FILE_READ_REGISTRY.pop(file_path, None)
+            if self.enable_conditional_writes:
                 return ToolOutput(
                     success=False,
+                    data={"status": "version_conflict"},
                     error=(
                         f"Error: File has been modified since read: {file_path}. "
                         "Read it again before attempting to edit it."
                     ),
                 )
+            return ToolOutput(
+                success=False,
+                error=(
+                    f"Error: File has been modified since read: {file_path}. "
+                    "Read it again before attempting to edit it."
+                ),
+            )
 
         # ---- Read raw bytes to detect EOL style ----------------------------------
         try:
@@ -2306,7 +2281,6 @@ class EditFileTool(Tool):
                 mtime_ns=_st2.st_mtime_ns,
                 size_bytes=_st2.st_size,
                 is_partial=False,
-                content=new_content_lf,
             )
         except OSError:
             _FILE_READ_REGISTRY.pop(file_path, None)
