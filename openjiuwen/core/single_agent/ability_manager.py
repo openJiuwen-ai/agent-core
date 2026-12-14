@@ -2168,7 +2168,9 @@ class AbilityManager:
         session: Session, callback_context: AgentCallbackContext | None,
     ) -> Tuple[Any, ToolMessage] | None:
         runtime = self._tool_runtime
-        if runtime is None or session is None or callback_context is None or not isinstance(inputs, dict):
+        if runtime is None or session is None or callback_context is None:
+            return None
+        if not isinstance(inputs, dict):
             return None
         if callback_context.extra.get("_allow_background_launch") is False:
             if background_request_value(tool, inputs):

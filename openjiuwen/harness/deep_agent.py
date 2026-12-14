@@ -4779,10 +4779,9 @@ class DeepAgent(BaseAgent):
 
     def _request_background_output(self) -> None:
         callback, notices = self._background_turn_wakeup, self._background_notices
-        if (
-            callback is None or notices is None or self._background_wakeup_requested
-            or not self._background_round_eligible() or self._event_manager.has_pending_work()
-        ):
+        if callback is None or notices is None or self._background_wakeup_requested:
+            return
+        if not self._background_round_eligible() or self._event_manager.has_pending_work():
             return
         self._background_wakeup_requested = True
         try:
@@ -4937,14 +4936,15 @@ class DeepAgent(BaseAgent):
             self._ensure_interaction_running()
             async with self._interaction_control_lock:
                 self._ensure_interaction_running()
-                if background_request_id is not None and (
-                    not self._background_round_eligible() or self._active_interaction_round is not None
-                    or self._event_manager.has_pending_work()
-                ):
-                    return None
                 if background_request_id is None:
                     stream = await self._attach_output_locked()
                 else:
+                    if (
+                        not self._background_round_eligible()
+                        or self._active_interaction_round is not None
+                        or self._event_manager.has_pending_work()
+                    ):
+                        return None
                     stream = await self._attach_output_locked(background_request_id=background_request_id)
                 self._ensure_interaction_running()
                 if stream is not None:
@@ -5333,8 +5333,12 @@ class DeepAgent(BaseAgent):
                     if work is None:
                         await self._promote_loop_follow_ups()
                         work = self._event_manager.next_work()
-                if work is None and lease is not None and lease.allow_background_rounds and self._background_round_eligible():
-                    if not self._event_manager.has_pending_work() and not self._has_loop_follow_up():
+                if work is None and lease is not None and lease.allow_background_rounds:
+                    if (
+                        self._background_round_eligible()
+                        and not self._event_manager.has_pending_work()
+                        and not self._has_loop_follow_up()
+                    ):
                         request_id = lease.background_request_id or ("bg-turn-" + uuid.uuid4().hex)
                         work = RoundWorkItem.background(request_id)
                 if work is None:
@@ -5403,7 +5407,9 @@ class DeepAgent(BaseAgent):
                 return
             notices = self._background_notices
             if lease is not None and lease.allow_background_rounds and not self._background_waiting_for_input:
-                if self._background_round_eligible() or (notices and notices.runtime.has_detached_work(notices.session_id)):
+                if self._background_round_eligible() or (
+                    notices is not None and notices.runtime.has_detached_work(notices.session_id)
+                ):
                     return
             await self._interaction_output.finish_current()
 

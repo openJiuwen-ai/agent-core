@@ -8,6 +8,7 @@ from html import escape
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm.schema.message import (
     OPENJIUWEN_MESSAGE_ORIGIN_HARNESS_INTERNAL,
     OPENJIUWEN_MESSAGE_ORIGIN_METADATA,
@@ -91,11 +92,10 @@ class BackgroundNoticeArbiter:
         self._writing_claim = False
 
     def publish(self, event: ToolTaskCompleted) -> bool:
+        if self._closed or event.session_id != self.session_id or event.run_generation != self.generation:
+            return False
         key = (event.session_id, event.run_generation, event.task_id)
-        if (
-            self._closed or event.session_id != self.session_id or event.run_generation != self.generation
-            or event.status == "cancelled" or key in self._seen
-        ):
+        if event.status == "cancelled" or key in self._seen:
             return False
         self._seen.add(key)
         self._pending[event.task_id] = event
@@ -117,7 +117,9 @@ class BackgroundNoticeArbiter:
         return self._claim
 
     def claim(self, turn: BackgroundTurn) -> NoticeClaim | None:
-        if turn is not self.turn or self._sealed or self._claim is not None or not self.has_pending():
+        if turn is not self.turn or self._sealed:
+            return None
+        if self._claim is not None or not self.has_pending():
             return None
         self._claim = NoticeClaim(turn, tuple(self._pending.values()))
         return self._claim
@@ -157,7 +159,7 @@ class BackgroundNoticeArbiter:
             try:
                 self._resolve_claim(context, claim)
             except Exception:
-                pass
+                logger.warning("Cannot verify background notice write, keeping claim for retry")
             raise
         finally:
             self._writing_claim = False

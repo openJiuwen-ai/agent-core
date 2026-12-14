@@ -317,10 +317,9 @@ class ToolRuntime:
 
     def _publish_if_ready(self, run: _Run) -> None:
         event = run.completion
-        if (
-            event is not None and event.status != "cancelled" and run.detached and run.receipt_written
-            and not run.discarded and run.delivery is None
-        ):
+        if event is None or event.status == "cancelled" or run.delivery is not None:
+            return
+        if run.detached and run.receipt_written and not run.discarded:
             run.delivery = asyncio.create_task(self._deliver(run, event))
 
     async def _deliver(self, run: _Run, event: ToolTaskCompleted) -> None:
@@ -373,11 +372,13 @@ class ToolRuntime:
 
     def unwritten_receipts(self, session_id: str, turn_id: str) -> list[ToolTask]:
         """Find detached calls whose receipts this turn still has to settle."""
-        return [
-            run.task for run in self._runs.values()
-            if run.detached and not run.receipt_written and not run.discarded
-            and run.task.session_id == session_id and run.task.origin_turn_id == turn_id
-        ]
+        receipts = []
+        for run in self._runs.values():
+            if run.task.session_id != session_id or run.task.origin_turn_id != turn_id:
+                continue
+            if run.detached and not run.receipt_written and not run.discarded:
+                receipts.append(run.task)
+        return receipts
 
     def mark_receipt_written(self, task_id: str) -> None:
         """Acknowledge success from the actual context writer, not from invoke."""
@@ -406,11 +407,13 @@ class ToolRuntime:
 
     async def abort_turn(self, session_id: str, origin_turn_id: str | None = None) -> None:
         """Cancel only executions still owned by the foreground turn."""
-        await self._stop(tuple(
-            run for run in self._runs.values()
-            if not run.detached and run.task.session_id == session_id
-            and (origin_turn_id is None or run.task.origin_turn_id == origin_turn_id)
-        ))
+        foreground = []
+        for run in self._runs.values():
+            if run.detached or run.task.session_id != session_id:
+                continue
+            if origin_turn_id is None or run.task.origin_turn_id == origin_turn_id:
+                foreground.append(run)
+        await self._stop(tuple(foreground))
 
     async def terminate_session(self, session_id: str) -> None:
         """Invalidate the generation and stop all foreground and detached executions."""
@@ -437,10 +440,8 @@ class ToolRuntime:
                 for run in runs:
                     task_id = run.task.task_id
                     current_generation = self._generations.get(run.task.session_id, 0)
-                    if (
-                        retain and run.detached and run.completion is not None
-                        and run.task.run_generation == current_generation
-                    ):
+                    keep_result = retain and run.detached and run.task.run_generation == current_generation
+                    if keep_result and run.completion is not None:
                         self._retire(run, run.completion)
                     elif self._runs.get(task_id) is run:
                         self._runs.pop(task_id)

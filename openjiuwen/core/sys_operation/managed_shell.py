@@ -25,7 +25,11 @@ def supports_managed_shell(operation: "SysOperation | None") -> bool:
     from openjiuwen.core.sys_operation.base import OperationMode
     from openjiuwen.core.sys_operation.local.shell_operation import ShellOperation
 
-    return getattr(operation, "mode", None) == OperationMode.LOCAL and type(operation.shell()) is ShellOperation
+    if getattr(operation, "mode", None) != OperationMode.LOCAL:
+        return False
+    shell = operation.shell()
+    # Custom executors can override process creation and bypass ownership.
+    return isinstance(shell, ShellOperation) and shell.__class__ is ShellOperation
 
 
 async def wait_for_cleanup(cleanup: Awaitable[_T]) -> _T:
