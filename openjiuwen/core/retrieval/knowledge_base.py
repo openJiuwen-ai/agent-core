@@ -6,6 +6,8 @@ Knowledge Base Abstract Base Class
 Provides a unified interface for knowledge bases as the top-level entry point.
 """
 
+import asyncio
+import inspect
 import uuid
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional
@@ -193,19 +195,32 @@ class KnowledgeBase(ABC):
         """Get knowledge base statistics"""
 
     async def close(self) -> None:
-        """Close the knowledge base and release resources"""
-        import inspect
+        """Close the knowledge base and release resources
 
-        async def _maybe_await(obj):
-            if not obj:
-                return
-            if inspect.iscoroutinefunction(getattr(obj, "close", None)):
-                await obj.close()
-            elif hasattr(obj, "close"):
-                try:
-                    obj.close()
-                except Exception:
-                    logger.warning("Failed to close object", exc_info=True)
+        Every component is attempted even when an earlier one fails (sync
+        close raising, async close raising, or the surrounding task being
+        cancelled mid-close): CancelledError derives from BaseException, so
+        it bypasses `except Exception` - if it interrupted the flow directly
+        it would skip the remaining components, reproducing the leak this
+        method exists to prevent. A cancellation is remembered and re-raised
+        after every component got its chance to close.
+        """
+        cancelled: BaseException | None = None
 
-        await _maybe_await(self.vector_store)
-        await _maybe_await(self.index_manager)
+        for component in (self.vector_store, self.index_manager):
+            if component is None:
+                continue
+            try:
+                if inspect.iscoroutinefunction(getattr(component, "close", None)):
+                    await component.close()
+                elif hasattr(component, "close"):
+                    component.close()
+            except asyncio.CancelledError as exc:
+                # Never swallow cancellation, but keep closing the
+                # remaining components; re-raise at the end.
+                cancelled = exc
+            except Exception:
+                logger.warning("Failed to close object", exc_info=True)
+
+        if cancelled is not None:
+            raise cancelled
