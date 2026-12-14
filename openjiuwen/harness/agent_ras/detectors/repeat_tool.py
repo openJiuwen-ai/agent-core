@@ -670,6 +670,20 @@ class RepeatToolCallDetector:
             if self._last_emissions.get(sid) == signature:
                 return None
             self._last_emissions[sid] = signature
+            if anomaly.severity == Severity.CRITICAL:
+                # A CRITICAL force-finishes the turn, so the streak has served
+                # its purpose. Clear it immediately (memory + session stash) so
+                # a subsequent turn cannot hydrate and re-fire the same stale
+                # count — the session-poisoning guard. WARNING-level streaks are
+                # left intact so HITL ask/resume still preserves them.
+                self._histories.pop(sid, None)
+                # Do NOT drop the batch counter: the rest of this same model
+                # response may still arrive after the CRITICAL. Keeping the tag
+                # makes those parallel calls fold into one unit instead of
+                # degrading to untagged records (each counting separately) —
+                # otherwise a later hydrate can re-fire CRITICAL far too early.
+                self._last_emissions.pop(sid, None)
+                self._checkpoint()
             return anomaly
 
     def _filtered_args(self, tool_name: str, params: dict) -> dict[str, Any]:
@@ -900,6 +914,27 @@ class RepeatToolCallDetector:
         )
         return f"text:{text}" if text else ""
 
+    @staticmethod
+    def _readable_last_error(history: list[ToolCallRecord]) -> str:
+        """Human-readable last failure for the CRITICAL message.
+
+        ``error_signature`` is ``code:*`` / ``text:*`` (normalized, truncated to
+        one line). ``code:*`` keeps the structured code (a meaningful datum);
+        ``text:*`` drops the ``text:`` prefix so the surfaced reason reads like
+        the underlying failure (e.g. ``'ls' is not recognized...``) instead of
+        a raw grouping key.
+        """
+        for record in reversed(history):
+            if not record.has_error or not record.error_signature:
+                continue
+            sig = record.error_signature
+            if sig.startswith("code:"):
+                return sig[len("code:"):]
+            if sig.startswith("text:"):
+                return sig[len("text:"):]
+            return sig
+        return ""
+
     @classmethod
     def _get_failing_tool_signature_streaks(
         cls,
@@ -984,6 +1019,9 @@ class RepeatToolCallDetector:
                     "msg_key": msg_key,
                     "count": fail_count,
                     "tool_arguments": tool_arguments,
+                    # 前端展示底层原因：避免「模型重复调用工具」掩盖「本地
+                    # 文件故障 / cmd 缺命令」等真实诱因。取末次失败的可读文本。
+                    "last_error": self._readable_last_error(history),
                 },
             )
         if recoverable_units >= recoverable_critical:
