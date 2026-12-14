@@ -75,8 +75,13 @@ class SqlMessageStore(BaseMessageStore):
             'timestamp': timestamp
         }
 
-        await self.sql_db_store.write(self.table_name, data)
-        
+        written = await self.sql_db_store.write(self.table_name, data)
+        if not written:
+            raise build_error(
+                StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
+                memory_type="message",
+                error_msg=f"failed to persist message: {message_id}")
+
         return message_id
     
     async def add_messages(self, message_adds: List[Dict[str, Any]]) -> List[str]:
@@ -245,7 +250,12 @@ class SqlMessageStore(BaseMessageStore):
 
         count = await self.count_messages(message_filter)
 
-        await self.sql_db_store.delete(self.table_name, conditions)
+        deleted = await self.sql_db_store.delete(self.table_name, conditions)
+        if not deleted:
+            raise build_error(
+                StatusCode.MEMORY_DELETE_MEMORY_EXECUTION_ERROR,
+                memory_type="message",
+                error_msg="failed to delete messages")
 
         return count
 

@@ -17,6 +17,7 @@ from openjiuwen.core.memory.manage.mem_model.db_model import create_tables
 from openjiuwen.core.memory.manage.mem_model.sql_message_store import SqlMessageStore
 from openjiuwen.core.memory.manage.mem_model.message_manager import MessageManager, MessageAddRequest
 from openjiuwen.core.foundation.llm.schema.message import UserMessage, AssistantMessage, SystemMessage
+from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import ExecutionError
 from openjiuwen.core.memory.long_term_memory import LongTermMemory
 from openjiuwen.core.memory.config.config import MemoryEngineConfig, AgentMemoryConfig
@@ -425,6 +426,62 @@ class TestLongTermMemoryMessageStore:
             session_id="session_ltm3",
         )
         assert len(recent) == 0
+
+
+class TestStoreFailurePropagation:
+    """Store write/delete failures must not be reported as success."""
+
+    @staticmethod
+    def _message_add(timestamp=None):
+        payload = {
+            'message': UserMessage(content="same-content"),
+            'user_id': "u1",
+            'scope_id': "s1",
+            'session_id': "sess",
+        }
+        if timestamp is not None:
+            payload['timestamp'] = timestamp
+        return payload
+
+    @pytest.mark.asyncio
+    async def test_add_message_raises_when_write_fails(self, sql_message_store):
+        with patch.object(
+            sql_message_store.sql_db_store,
+            "write",
+            new=AsyncMock(return_value=False),
+        ):
+            with pytest.raises(ExecutionError) as exc_info:
+                await sql_message_store.add_message(self._message_add())
+
+        assert exc_info.value.status == StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR
+
+    @pytest.mark.asyncio
+    async def test_duplicate_message_id_raises_instead_of_silent_loss(self, sql_message_store):
+        timestamp = datetime.now(timezone.utc)
+        await sql_message_store.add_message(self._message_add(timestamp))
+
+        with pytest.raises(ExecutionError) as exc_info:
+            await sql_message_store.add_message(self._message_add(timestamp))
+
+        assert exc_info.value.status == StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR
+        stored = await sql_message_store.get_messages({'user_id': "u1", 'scope_id': "s1"}, limit=10)
+        assert len(stored) == 1
+
+    @pytest.mark.asyncio
+    async def test_delete_messages_raises_when_delete_fails(self, sql_message_store):
+        await sql_message_store.add_message(self._message_add(datetime.now(timezone.utc)))
+
+        with patch.object(
+            sql_message_store.sql_db_store,
+            "delete",
+            new=AsyncMock(return_value=False),
+        ):
+            with pytest.raises(ExecutionError) as exc_info:
+                await sql_message_store.delete_messages({'user_id': "u1", 'scope_id': "s1"})
+
+        assert exc_info.value.status == StatusCode.MEMORY_DELETE_MEMORY_EXECUTION_ERROR
+        stored = await sql_message_store.get_messages({'user_id': "u1", 'scope_id': "s1"}, limit=10)
+        assert len(stored) == 1
 
 
 if __name__ == "__main__":
