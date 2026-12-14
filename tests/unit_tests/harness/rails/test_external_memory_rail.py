@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
+
 import pytest
 
 from openjiuwen.core.single_agent.rail.base import (
@@ -547,3 +550,61 @@ async def test_external_memory_prefetch_goes_to_prompt_attachment_not_system_sec
     assert items[0].kind.value == "memory"
     assert items[0].source == "agent_core.external_memory_rail"
     assert "Memory context for: what did we decide?" in (items[0].content or "")
+
+
+# --- uninit() 不得阻塞事件循环 -------------------------------------------------
+# uninit() 是同步钩子，宿主一定在已运行的事件循环里调用它。若在这里用
+# run_coroutine_threadsafe(...).result() 等 provider 关闭，协程永远排不上队，
+# 只能干等满超时，把宿主的拆除预算耗掉。这三条用例守住“不阻塞 + 真关掉 + 幂等”。
+
+
+class _ShutdownProviderStub:
+    """只提供 uninit 需要的 shutdown()。"""
+
+    def __init__(self, delay: float = 0.0):
+        self.calls = 0
+        self._delay = delay
+
+    async def shutdown(self) -> None:
+        self.calls += 1
+        if self._delay:
+            await asyncio.sleep(self._delay)
+
+
+@pytest.mark.asyncio
+async def test_uninit_does_not_block_running_loop():
+    provider = _ShutdownProviderStub()
+    rail = ExternalMemoryRail(provider)
+
+    started = time.monotonic()
+    rail.uninit(object())
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 1.0, f"uninit() 阻塞了事件循环 {elapsed:.1f}s"
+    await rail.wait_closed()
+    assert provider.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_uninit_is_idempotent_for_shutdown():
+    provider = _ShutdownProviderStub()
+    rail = ExternalMemoryRail(provider)
+
+    rail.uninit(object())
+    rail.uninit(object())
+    await rail.wait_closed()
+
+    assert provider.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_wait_closed_survives_cancelled_waiter():
+    provider = _ShutdownProviderStub(delay=0.05)
+    rail = ExternalMemoryRail(provider)
+
+    rail.uninit(object())
+    waiter = asyncio.ensure_future(rail.wait_closed())
+    waiter.cancel()
+    await asyncio.sleep(0.15)
+
+    assert provider.calls == 1, "等待方取消不应连带取消清理"
