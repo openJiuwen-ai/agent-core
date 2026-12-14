@@ -9,8 +9,8 @@ modules:
   - openjiuwen/core/sys_operation
   - openjiuwen/harness/tools/shell
 files:
-  - openjiuwen/core/foundation/tool/registry.py
-  - openjiuwen/core/foundation/tool/runtime.py
+  - openjiuwen/core/single_agent/tool_registry.py
+  - openjiuwen/core/single_agent/tool_runtime.py
   - openjiuwen/core/single_agent/ability_manager.py
   - openjiuwen/core/single_agent/background_notices.py
   - openjiuwen/core/single_agent/agents/react_agent.py
@@ -88,3 +88,9 @@ design_note: 依据跨仓开发稿《后台工具执行与会话通知详细设�
 - 显式和自动交接共用已有的工具回执，明确说明会自动通知，无需轮询、寻找输出文件或用 sleep 等待。完成提醒要求逐项汇报一次，与前台结果分开并注明任务 ID。
 - 只替换模型可读文案，不以调度限制强制结束本轮。保留 `ToolMessage` / 内部 `UserMessage`、结果正文与转义、元数据、发出时机和原有去重机制。仅返回 PID 的兼容路径不承诺通知。
 - Windows / Python 3.11：复用显式、自动交接用例核对回执全文，复用写入异常用例核对成功与失败合并通知的全文、角色、字段、转义和去重。含模型替身的 ReAct / DeepAgent 用例在内，Core 定向回归共 129 项通过、5 项跳过；跨仓运行 Swarm 后台通知测试 2 项通过。未用真实模型或浏览器验证文案对模型行为的影响。
+
+## 2026-12-14 交互轮异常退出后的后台通知
+
+- 审批生效后，模型报错或写流取消曾导致等待标志残留，空闲会话无法接收后台通知。反过来，初次中断已保存时取消写流，后台读端可能在审批前接入。
+- DeepAgent 优先采用轮次明确返回的等待状态。轮次失败或取消且状态未知时，按会话的中断记录更新等待标志。读取失败时保留原状态，避免误清仍有效的审批。
+- Windows / Python 3.11，使用测试模型和真实审批流程。新增 5 项回归，覆盖初次中断写流取消、回复处理前失败、审批后模型异常、写流报错和写流取消。原工作区 3 项失败，修复后 5 项通过。仍待审批时禁止后台接流，用户回复后工具只执行一次，通知只注入一次。后台通知、DeepAgent 交互及中断测试共 70 项通过。
