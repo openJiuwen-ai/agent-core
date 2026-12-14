@@ -426,3 +426,65 @@ async def test_explicit_name_does_not_replace_session_default(tmp_path, monkeypa
     assert reused_default.data["existed"] is True
     assert get_default_worktree_name() == default_name
     assert os.path.normcase(reused_default.data["worktree_path"]) == os.path.normcase(default_path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_discard", ["false", "true", "0", 1, 0, None, []])
+async def test_exit_rejects_non_bool_discard_changes(bad_discard, monkeypatch):
+    """Non-bool discard_changes (e.g. string 'false') must be rejected without calling exit."""
+    set_current_session(
+        WorktreeSession(
+            original_cwd="/tmp",
+            worktree_path="/tmp/wt",
+            worktree_name="wt",
+        )
+    )
+    mgr = WorktreeManager(WorktreeConfig(enabled=True))
+    called = False
+
+    async def fail_if_called(action, *, discard_changes=False):
+        nonlocal called
+        called = True
+        return {"action": action, "discard_changes": discard_changes}
+
+    monkeypatch.setattr(mgr, "exit", fail_if_called)
+    tool = ExitWorktreeTool(mgr)
+
+    result = await tool.invoke({"action": "remove", "discard_changes": bad_discard})
+    assert result.success is False
+    assert "'discard_changes' must be a boolean" in (result.error or "")
+    assert called is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_inputs", [None, "remove", ["remove"], 123])
+async def test_exit_rejects_non_dict_inputs(bad_inputs):
+    set_current_session(
+        WorktreeSession(
+            original_cwd="/tmp",
+            worktree_path="/tmp/wt",
+            worktree_name="wt",
+        )
+    )
+    mgr = WorktreeManager(WorktreeConfig(enabled=True))
+    tool = ExitWorktreeTool(mgr)
+
+    result = await tool.invoke(bad_inputs)
+    assert result.success is False
+    assert "Input must be an object" in (result.error or "")
+
+
+@pytest.mark.asyncio
+async def test_manager_exit_rejects_non_bool_discard_changes():
+    from openjiuwen.core.common.exception.errors import ValidationError
+
+    set_current_session(
+        WorktreeSession(
+            original_cwd="/tmp",
+            worktree_path="/tmp/wt",
+            worktree_name="wt",
+        )
+    )
+    mgr = WorktreeManager(WorktreeConfig(enabled=True))
+    with pytest.raises(ValidationError, match="discard_changes"):
+        await mgr.exit("remove", discard_changes="false")  # type: ignore[arg-type]

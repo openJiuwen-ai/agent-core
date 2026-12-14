@@ -118,6 +118,22 @@ def _validate_enter_inputs(inputs: Dict[str, Any]) -> None:
     validate_slug(requested)
 
 
+def _validate_exit_inputs(inputs: Any) -> tuple[str, bool]:
+    """Validate ExitWorktree input shape and strict boolean discard_changes."""
+    if not isinstance(inputs, dict):
+        raise ValueError("Input must be an object")
+
+    action = inputs.get("action")
+    if action not in ("keep", "remove"):
+        raise ValueError("'action' must be 'keep' or 'remove'.")
+
+    discard = inputs.get("discard_changes", False)
+    if not isinstance(discard, bool):
+        raise ValueError("'discard_changes' must be a boolean.")
+
+    return action, discard
+
+
 class EnterWorktreeTool(_WorktreeToolBase):
     """Create or enter an isolated git worktree.
 
@@ -281,21 +297,17 @@ class ExitWorktreeTool(_WorktreeToolBase):
             optional change counts, and a human-readable message.
         """
         del kwargs
+        try:
+            action, discard = _validate_exit_inputs(inputs)
+        except ValueError as e:
+            return ToolOutput(success=False, error=str(e))
+
         session = get_current_session()
         if not session:
             return ToolOutput(
                 success=False,
                 error="No active worktree session to exit.",
             )
-
-        action = inputs.get("action")
-        if action not in ("keep", "remove"):
-            return ToolOutput(
-                success=False,
-                error="'action' must be 'keep' or 'remove'.",
-            )
-
-        discard = inputs.get("discard_changes", False)
 
         # Count changes before exit for reporting (remove + discard only).
         discarded_files: int | None = None

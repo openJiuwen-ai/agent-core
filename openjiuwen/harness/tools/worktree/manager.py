@@ -238,6 +238,12 @@ class WorktreeManager:
         """
         session = require_current_session()
 
+        if not isinstance(discard_changes, bool):
+            raise_error(
+                StatusCode.TOOL_WORKTREE_EXIT_INVALID,
+                reason="'discard_changes' must be a boolean.",
+            )
+
         if action == "remove" and not discard_changes:
             summary = await self.count_changes(session)
             # Fail-closed: count_changes returns None when state cannot
