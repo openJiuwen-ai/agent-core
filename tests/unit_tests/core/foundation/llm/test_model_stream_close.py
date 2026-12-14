@@ -197,7 +197,9 @@ def _serve_chat_bodies(monkeypatch) -> list[_ChatBody]:
 
     def init_with_handler(client, *args, **kwargs):
         kwargs["transport"] = httpx.MockTransport(handler)
+        kwargs["trust_env"] = False
         kwargs.pop("proxy", None)
+        kwargs.pop("mounts", None)
         original_init(client, *args, **kwargs)
 
     monkeypatch.setattr(httpx.AsyncClient, "__init__", init_with_handler)
