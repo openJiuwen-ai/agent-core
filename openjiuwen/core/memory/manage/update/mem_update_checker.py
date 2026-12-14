@@ -209,7 +209,12 @@ class MemUpdateChecker:
                     raise ValueError("JsonOutputParser returned empty memory check result list")
 
                 # Validate into a fresh list per attempt so partial failures never leak into retries
-                check_results = [MemCheckItem.model_validate(item) for item in parsed_result]
+                validated_results = [MemCheckItem.model_validate(item) for item in parsed_result]
+                returned_ids = {item.info_id for item in validated_results}
+                missing_ids = set(new_memories) - returned_ids
+                if missing_ids:
+                    raise ValueError(f"Incomplete memory check results; missing IDs: {sorted(missing_ids)}")
+                check_results = validated_results
                 succeeded = True
 
                 memory_logger.debug(

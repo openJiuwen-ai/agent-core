@@ -315,6 +315,33 @@ class TestMemUpdateChecker:
         assert results[0].content == "I like reading"
         assert results[0].status == MemoryStatus.ADD
 
+    @pytest.mark.asyncio
+    async def test_check_falls_back_to_add_when_parser_returns_partial_results(
+        self, checker, mock_model_client, mock_prompt_applier
+    ):
+        """Partial results missing some new_memories IDs must retry and fall back to ADD."""
+        new_memories = {"1": "I like reading", "2": "I live in Shanghai"}
+        old_memories = {"old1": "I enjoy books"}
+
+        mock_response = Mock()
+        mock_response.content = '[{"info_id": "1", "info_text": "I like reading", "result": "none", "related_infos": {}}]'
+        mock_model_client.invoke.return_value = mock_response
+
+        with patch("openjiuwen.core.memory.manage.update.mem_update_checker.JsonOutputParser") as mock_parser_class:
+            mock_parser = Mock()
+            mock_parser.parse = AsyncMock(
+                return_value=[{"info_id": "1", "info_text": "I like reading", "result": "none", "related_infos": {}}]
+            )
+            mock_parser_class.return_value = mock_parser
+
+            results = await checker.check(new_memories, old_memories, mock_model_client, retries=2)
+
+        assert mock_model_client.invoke.call_count == 2
+        assert [(r.id, r.status) for r in results] == [
+            ("1", MemoryStatus.ADD),
+            ("2", MemoryStatus.ADD),
+        ]
+
     @staticmethod
     def test_format_input_function():
         """Test the _format_input helper function."""
