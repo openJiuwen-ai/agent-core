@@ -38,6 +38,7 @@ from openjiuwen.agent_teams.schema.status import (
 )
 from openjiuwen.agent_teams.schema.stream import TeamOutputSchema
 from openjiuwen.core.common.logging import set_member_id, team_logger
+from openjiuwen.core.foundation.llm.timeout import first_chunk_deadline_reached
 from openjiuwen.core.session.stream.base import OutputSchema
 
 if TYPE_CHECKING:
@@ -51,10 +52,9 @@ if TYPE_CHECKING:
 ChunkObserver = Callable[[OutputSchema], Awaitable[None]]
 
 # Transient DeepAgent round errors surface as a ``task_failed`` chunk carrying a
-# ``[code] ...`` prefix; code 181001 is retryable. The forwarder detects it,
-# swallows the failed round's remaining chunks, and re-drives the round with a
-# retry query. Exhausted / non-retryable failures are forwarded so the consumer
-# sees the error (the supervisor model removed the old raise-based exhaustion).
+# ``[code] ...`` prefix. A full first-frame timeout is terminal even for 181001.
+# For retryable failures, the forwarder swallows the remaining chunks and sends
+# a retry query. Otherwise the consumer receives the original failure.
 _MAX_RETRY_ATTEMPTS = 10
 _RETRYABLE_ERROR_CODES = {181001}
 _RETRY_QUERY = "刚才有异常状况，继续执行"
@@ -345,13 +345,11 @@ class StreamController:
             and "Error code: 400" in text
             and text == self._last_failed_text
         )
-        can_retry = (
-            harness is not None
-            and code in _RETRYABLE_ERROR_CODES
-            and self._retry_attempt < _MAX_RETRY_ATTEMPTS
-            and not identical_deterministic_400
-        )
-        if can_retry:
+        metadata = getattr(chunk.payload, "metadata", None)
+        details = metadata.get("error_details") if isinstance(metadata, dict) else None
+        terminal_failure = identical_deterministic_400 or first_chunk_deadline_reached(details)
+        can_retry = code in _RETRYABLE_ERROR_CODES and self._retry_attempt < _MAX_RETRY_ATTEMPTS
+        if harness is not None and can_retry and not terminal_failure:
             self._last_failed_text = text
             self._retry_attempt += 1
             team_logger.warning(

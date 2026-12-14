@@ -34,6 +34,7 @@ from openjiuwen.core.controller.schema.event import (
     EventType,
     InputEvent,
 )
+from openjiuwen.core.foundation.llm.timeout import get_timeout_details
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
@@ -321,10 +322,14 @@ class TaskLoopEventExecutor(TaskExecutor):
                         exc_info=True,
                     )
 
+            metadata = {"task_id": task_id}
+            details = get_timeout_details(exc)
+            if details is not None:
+                metadata["error_details"] = details
             payload = ControllerOutputPayload(
                 type=EventType.TASK_FAILED,
                 data=[TextDataFrame(text=err_text)],
-                metadata={"task_id": task_id},
+                metadata=metadata,
             )
             yield ControllerOutputChunk(
                 index=0,

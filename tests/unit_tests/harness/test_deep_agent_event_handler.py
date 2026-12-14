@@ -311,6 +311,7 @@ async def test_handle_task_failed_signals() -> None:
     event = TaskFailedEvent(
         error_message="timeout",
         metadata={
+            "error_details": {"stage": "first_chunk", "call_id": "id"},
             "task_id": "t2",
             "_handler_round_id": round_id,
         },
@@ -331,6 +332,7 @@ async def test_handle_task_failed_signals() -> None:
         timeout=1.0
     )
     assert fut_result["error"] == "timeout"
+    assert fut_result["error_details"] == {"stage": "first_chunk", "call_id": "id"}
 
 
 @pytest.mark.asyncio

@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.foundation.llm.timeout import STREAM_TIMEOUT_STAGES, first_chunk_deadline_reached
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
 from openjiuwen.harness.rails.base import DeepAgentRail
 
@@ -174,6 +175,13 @@ class LLMRetryRail(DeepAgentRail):
             return
 
         if self._is_stream_timeout_exception(ctx.exception):
+            details = getattr(ctx.exception, "details", None)
+            if isinstance(details, dict):
+                details["retry_count"] = self.stream_timeout_retry_count
+                if first_chunk_deadline_reached(details):
+                    # Model.stream has already waited the full first-frame deadline.
+                    self.stream_timeout_retry_count = 0
+                    return
             self._request_retry_or_reset(ctx, "stream_timeout")
             return
 
@@ -296,8 +304,10 @@ class LLMRetryRail(DeepAgentRail):
     def _is_stream_timeout_exception(exc: Optional[BaseException]) -> bool:
         if exc is None:
             return False
-        message = str(exc)
-        return any(marker in message for marker in _STREAM_TIMEOUT_MARKERS)
+        details = getattr(exc, "details", None)
+        if isinstance(details, dict) and details.get("stage") in STREAM_TIMEOUT_STAGES:
+            return True
+        return any(marker in str(exc) for marker in _STREAM_TIMEOUT_MARKERS)
 
     @staticmethod
     def _is_transient_invoke_exception(exc: Optional[BaseException]) -> bool:

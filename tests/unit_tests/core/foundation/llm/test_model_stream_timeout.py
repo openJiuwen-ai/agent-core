@@ -90,6 +90,13 @@ async def test_model_stream_raises_first_chunk_timeout():
     assert "first_chunk_elapsed=" in message
     assert "total_elapsed=" in message
     assert "model=mock-model" in message
+    details = exc_info.value.details
+    assert details["call_id"] and details["stage"] == "first_chunk"
+    assert details["model"] == "mock-model" and details["chunk_count"] == 0
+    assert details["elapsed_seconds"] >= details["timeout_seconds"] == 0.01
+    assert details["error_code"] == exc_info.value.code
+    assert "model_error_code" not in details
+    assert details["context_usage_percent"] is None
 
 
 @pytest.mark.asyncio
@@ -115,12 +122,14 @@ async def test_timeout_retains_call_id_without_emitting_success(monkeypatch):
     model = _build_model_with_stream(slow_stream, idle_timeout=0.01)
     previous_id = get_current_llm_call_id()
     received = []
-    with pytest.raises(BaseError, match="stage=idle_chunk"):
+    with pytest.raises(BaseError, match="stage=idle_chunk") as error:
         async for chunk in model.stream(messages=[]):
             received.append(chunk.content)
 
     assert received == ["first"]
     assert closed == [True]
+    assert error.value.details["call_id"] == seen_ids[0]
+    assert error.value.details["chunk_count"] == 1
     assert seen_ids[0]
     assert events == [(LLMCallEvents.LLM_CALL_ERROR, seen_ids[0])]
     assert get_current_llm_call_id() == previous_id
@@ -161,3 +170,33 @@ async def test_model_stream_raises_idle_timeout_on_third_frame():
     assert total_match is not None
     assert float(total_match.group(1)) >= float(idle_match.group(1))
     assert "model=mock-model" in message
+
+
+@pytest.mark.asyncio
+async def test_invoke_timeout_survives_task_failure():
+    from types import SimpleNamespace
+    from openjiuwen.core.controller.modules.task_scheduler import TaskScheduler
+
+    model = _build_model_with_stream(None)
+    model._client.invoke = AsyncMock(side_effect=TimeoutError("request expired"))
+    scheduler = object.__new__(TaskScheduler)
+    scheduler._config = SimpleNamespace(task_timeout=2)
+    scheduler._submit_event = asyncio.Event()
+    scheduler._lock = asyncio.Lock()
+    scheduler._running_tasks = {}
+    scheduler._task_manager = SimpleNamespace(update_task_status=AsyncMock())
+    scheduler._publish_task_event = AsyncMock()
+
+    async def call(*args):
+        await model.invoke(messages=[], timeout=1)
+
+    scheduler.execute_task = call
+    scheduler._ensure_session_completion_signal = AsyncMock()
+    await scheduler._execute_task_wrapper("task", SimpleNamespace(get_session_id=lambda: "s"))
+    payload = scheduler._publish_task_event.await_args.args[-1].payload
+    assert "181001" in payload.data[0].text
+    details = payload.metadata["error_details"]
+    assert details["stage"] == "request" and details["timeout_seconds"] == 1
+    assert details["error_code"] == 181001
+    assert "model_error_code" not in details
+    assert details["call_id"]
