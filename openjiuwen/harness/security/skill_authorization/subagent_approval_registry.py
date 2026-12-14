@@ -66,17 +66,29 @@ ApprovalExpirySender = Callable[[SubagentApprovalRequest, str], Awaitable[None]]
 
 
 class SubagentApprovalRegistry:
-    """Process-local, one-shot approval router with per-session serialization."""
+    """Process-local, one-shot approval router with per-session serialization.
+
+    同一 (session, scope) 允许多张审批排队（per-scope 上限），发卡仍由 session
+    锁串行化；只有超过 per-scope / per-session 上限才拒绝。
+    """
 
     _instance: ClassVar["SubagentApprovalRegistry | None"] = None
 
-    def __init__(self, *, max_pending_per_session: int = 5) -> None:
+    def __init__(
+        self,
+        *,
+        max_pending_per_session: int = 16,
+        max_pending_per_scope: int = 8,
+    ) -> None:
         if max_pending_per_session <= 0:
             raise ValueError("max_pending_per_session 必须大于 0")
+        if max_pending_per_scope <= 0:
+            raise ValueError("max_pending_per_scope 必须大于 0")
         self._guard = threading.RLock()
         self._pending: dict[str, _PendingApproval] = {}
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._max_pending_per_session = max_pending_per_session
+        self._max_pending_per_scope = max_pending_per_scope
 
     @classmethod
     def get_instance(cls) -> "SubagentApprovalRegistry":
@@ -137,12 +149,20 @@ class SubagentApprovalRegistry:
         loop = asyncio.get_running_loop()
         future = loop.create_future()
         with self._guard:
-            if any(
+            # 同一 scope 的并行工具调用会同时申请审批（一个 batch 里 3~8 个
+            # read_file/bash 很常见）。旧逻辑遇到第二张就直接
+            # SubagentApprovalCapacityError，调用方按 DENY 收口，工具被无声
+            # 拒绝。这里改为按 scope 排队：pending 都可以登记，真正的发卡仍由
+            # 下面的 session 锁串行化，用户一次只会看到一张卡，后续卡片在前一
+            # 张应答后依次发出。只有超过 per-scope / per-session 上限才拒绝。
+            scope_count = sum(
                 item.request.session_id == sid and item.request.agent_scope_id == scope
                 for item in self._pending.values()
-            ):
+            )
+            if scope_count >= self._max_pending_per_scope:
                 raise SubagentApprovalCapacityError(
-                    f"scope already has a pending approval: session={sid!r} scope={scope!r}",
+                    f"scope pending approval limit reached: session={sid!r} "
+                    f"scope={scope!r} limit={self._max_pending_per_scope}",
                 )
             session_count = sum(item.request.session_id == sid for item in self._pending.values())
             if session_count >= self._max_pending_per_session:
