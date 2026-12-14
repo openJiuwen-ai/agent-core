@@ -19,7 +19,8 @@ class IntentToolkits:
                 "function": {
                     "name": "create_task",
                     "description": "Create a new task. Use this method when the user "
-                                   "wants to start a new task or activity.",
+                                   "wants to start a new task or activity. To express "
+                                   "task dependencies, use create_dependent_task instead.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -32,11 +33,6 @@ class IntentToolkits:
                                 "type": "string",
                                 "description": "Detailed description of the task, specifying what the "
                                                "user wants to accomplish"
-                            },
-                            "dependent_task_id": {
-                                "type": "string",
-                                "description": "Optional parameter specifying the ID of the predecessor "
-                                               "task on which this task depends, used for task dependencies"
                             }
                         },
                         "required": ["confidence", "task_description"],
