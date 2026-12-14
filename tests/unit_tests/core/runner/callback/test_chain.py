@@ -320,6 +320,46 @@ async def test_retry_action_retries_callback():
 
 
 @pytest.mark.asyncio
+async def test_retry_action_exhausted_triggers_rollback():
+    """Exhausting ChainAction.RETRY must roll back prior callbacks instead of succeeding."""
+    chain = CallbackChain()
+    attempts = 0
+    step3_called = False
+    rolled_back = []
+
+    async def step1(*args, **kwargs):
+        return "step1_ok"
+
+    async def rollback1(context):
+        rolled_back.append("step1")
+
+    async def always_retry(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        return ChainResult(ChainAction.RETRY, error=RuntimeError("still busy"))
+
+    async def step3(*args, **kwargs):
+        nonlocal step3_called
+        step3_called = True
+        return "should_not_run"
+
+    chain.add(CallbackInfo(callback=step1, priority=10), rollback_handler=rollback1)
+    chain.add(CallbackInfo(callback=always_retry, priority=5, max_retries=2))
+    chain.add(CallbackInfo(callback=step3, priority=1))
+
+    context = ChainContext(event="test", initial_args=(), initial_kwargs={})
+    result = await chain.execute(context)
+
+    assert attempts == 3
+    assert result.action == ChainAction.ROLLBACK
+    assert isinstance(result.error, RuntimeError)
+    assert context.is_rolled_back is True
+    assert context.is_completed is False
+    assert rolled_back == ["step1"]
+    assert step3_called is False
+
+
+@pytest.mark.asyncio
 async def test_exception_triggers_rollback():
     """Test exception in callback triggers rollback."""
     chain = CallbackChain()
