@@ -9,6 +9,7 @@ import hashlib
 import inspect
 import json
 import time
+from contextlib import aclosing, nullcontext
 from dataclasses import dataclass, field, fields
 from threading import Lock
 from typing import List, Optional, AsyncIterator, Union, Dict, Any
@@ -783,28 +784,38 @@ class IntelliRouterModelClient(BaseModelClient):
 
         output_emitted = False
         try:
-            async for chunk in self._router.stream(
+            router_stream = self._router.stream(
                 messages=converted_messages,
                 tools=self._convert_tools_to_dict(tools),
                 model=model_name,
                 **params,
                 **kwargs
-            ):
-                converted = self._to_ow_chunk(chunk)
-                if converted.carries_output_token():
-                    output_emitted = True
-                if output_parser and converted.content:
-                    accumulated_for_parser += str(converted.content)
-                    try:
-                        parsed = await output_parser.parse(accumulated_for_parser)
-                        if parsed is not None:
-                            converted = converted.model_copy(
-                                update={"parser_content": parsed}
-                            )
-                            accumulated_for_parser = ""
-                    except Exception as exc:
-                        logger.debug(f"stream parser attempt failed: {exc}")
-                yield converted
+            )
+            # aclosing: when the reader stops early, the router's stream (and
+            # its HTTP response) is closed at once instead of waiting for
+            # garbage collection. A stream object without aclose (a custom
+            # router's iterator) is read as is, as ReActAgent does.
+            stream_context = (
+                aclosing(router_stream) if callable(getattr(router_stream, "aclose", None))
+                else nullcontext(router_stream)
+            )
+            async with stream_context as router_chunks:
+                async for chunk in router_chunks:
+                    converted = self._to_ow_chunk(chunk)
+                    if converted.carries_output_token():
+                        output_emitted = True
+                    if output_parser and converted.content:
+                        accumulated_for_parser += str(converted.content)
+                        try:
+                            parsed = await output_parser.parse(accumulated_for_parser)
+                            if parsed is not None:
+                                converted = converted.model_copy(
+                                    update={"parser_content": parsed}
+                                )
+                                accumulated_for_parser = ""
+                        except Exception as exc:
+                            logger.debug(f"stream parser attempt failed: {exc}")
+                    yield converted
         except ROUTER_ERROR_TYPES as exc:
             # Same as invoke: name the error on the open trace span before
             # converting, so a failed stream is marked as one. Guarded the

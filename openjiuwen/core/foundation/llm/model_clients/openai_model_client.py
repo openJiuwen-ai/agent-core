@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import threading
+from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import (
@@ -312,6 +313,22 @@ def _should_omit_authorization(model_client_config: ModelClientConfig) -> bool:
 
 def _chat_completions_url(api_base: str) -> str:
     return f"{normalize_openai_base_url(api_base)}/chat/completions"
+
+
+async def _close_openai_stream(response_stream: Any) -> None:
+    """Close an OpenAI SDK stream and its HTTP response; a no-op once it was read to the end.
+
+    Best effort: a failure while closing is logged so it cannot replace the
+    error, if any, that ended the stream.
+    """
+    from openai import AsyncStream
+
+    if not isinstance(response_stream, AsyncStream):
+        return
+    try:
+        await response_stream.close()
+    except Exception as exc:
+        llm_logger.warning("Failed to close OpenAI SDK stream: %s", exc)
 
 
 def _resolved_api_key_for_config(model_client_config: ModelClientConfig) -> str:
@@ -1923,6 +1940,7 @@ class OpenAIModelClient(BaseModelClient):
         sdk_client_used = False
         failure_stage = _STREAM_STAGE_LLM_INPUT
         output_emitted = False
+        response_stream = None
         try:
             await trigger(
                 LLMCallEvents.LLM_INPUT,
@@ -1950,20 +1968,23 @@ class OpenAIModelClient(BaseModelClient):
             final_message = None
             if self._uses_affinity_gateway() and not output_parser:
                 failure_stage = _STREAM_STAGE_AFFINITY
-                async for parsed_chunk in self._iter_affinity_gateway_stream(
+                # aclosing: when the reader stops early, the gateway's HTTP
+                # client is closed at once instead of waiting for garbage collection.
+                async with aclosing(self._iter_affinity_gateway_stream(
                         params,
                         timeout=timeout,
-                ):
-                    await trigger(
-                        LLMCallEvents.LLM_RESPONSE_RECEIVED,
-                        model_name=params.get("model"),
-                        model_provider=self.model_client_config.client_provider)
-                    if final_message:
-                        final_message = final_message + parsed_chunk
-                    else:
-                        final_message = parsed_chunk
-                    output_emitted = True
-                    yield parsed_chunk
+                )) as gateway_chunks:
+                    async for parsed_chunk in gateway_chunks:
+                        await trigger(
+                            LLMCallEvents.LLM_RESPONSE_RECEIVED,
+                            model_name=params.get("model"),
+                            model_provider=self.model_client_config.client_provider)
+                        if final_message:
+                            final_message = final_message + parsed_chunk
+                        else:
+                            final_message = parsed_chunk
+                        output_emitted = True
+                        yield parsed_chunk
             else:
                 sdk_client_used = True
                 response_stream = await self._chat_request_fallback.call(
@@ -2058,6 +2079,10 @@ class OpenAIModelClient(BaseModelClient):
                 error_msg=f"openAI API async stream error: {error_detail}"
             ) from e
         finally:
+            # Close the SDK stream at once, so a stream the reader stopped early
+            # releases its connection now, not when it is garbage collected.
+            if response_stream is not None:
+                await _close_openai_stream(response_stream)
             # Only close clients we own (fallback path). Shared/pooled clients
             # are long-lived; closing them on the hot path would tear down the
             # shared transport.
