@@ -121,3 +121,37 @@ def test_other_pem_files_follow_configured_policy(tmp_path: Path, decision: str)
     engine = PermissionEngine({"enabled": True, "file_guard": {"enabled": True,
         "defaults": {"read": decision, "write": "allow", "exec": "allow"}}}, workspace_root=tmp_path)
     assert engine.check_file_accesses([(tmp_path / "bundle.pem", "read")]).permission.value == decision
+
+
+@pytest.mark.parametrize("name,rule_id", [
+    (".bash_history", "any_bash_history"),
+    (".zsh_history", "any_zsh_history"),
+    (".python_history", "any_python_history"),
+    ("ConsoleHost_history.txt", "any_powershell_history"),
+])
+def test_command_history_native_reads_require_approval(tmp_path: Path, name: str, rule_id: str) -> None:
+    from openjiuwen.harness.security.permission_engine.core import PermissionEngine
+
+    engine = PermissionEngine({"enabled": True, "file_guard": {"enabled": True,
+        "defaults": {"read": "allow", "write": "allow", "exec": "allow"}}}, workspace_root=tmp_path)
+    result = engine.check_file_accesses([(tmp_path / name, "read")])
+    assert result.needs_approval
+    assert rule_id in {entry.get("id") for entry in load_package_sensitive_paths()}
+    assert any(match.rule_id.endswith(name) for match in result.matches)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name,arguments,name", [
+    ("read_file", {"path": ".bash_history"}, ".bash_history"),
+    ("bash", {"command": "cat .bash_history"}, ".bash_history"),
+    ("powershell", {"command": "Get-Content ConsoleHost_history.txt"}, "ConsoleHost_history.txt"),
+])
+async def test_command_history_tool_reads_require_approval(tmp_path: Path, tool_name, arguments, name) -> None:
+    from openjiuwen.harness.security.permission_engine.core import PermissionEngine
+
+    engine = PermissionEngine({"enabled": True, "tools": {tool_name: "allow"},
+        "file_guard": {"enabled": True,
+            "defaults": {"read": "allow", "write": "allow", "exec": "allow"}}}, workspace_root=tmp_path)
+    result = await engine.check_permission(tool_name, arguments)
+    assert result.needs_approval
+    assert name in " ".join(result.external_paths or [])

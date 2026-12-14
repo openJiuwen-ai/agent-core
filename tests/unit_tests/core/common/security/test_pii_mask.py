@@ -68,49 +68,42 @@ def test_empty_and_idempotent() -> None:
     assert mask_pii_text(once) == once
 
 
-def test_pii_preview_five_char_exposure() -> None:
+def test_pii_preview_never_exposes_string_content() -> None:
     from openjiuwen.core.common.security.pii_mask import pii_preview
 
-    out = pii_preview("我的手机号是13800138000，地址在南山")
-    # 脱敏后只露 5 字符 + 长度；PII 不明文
+    secret = "我的手机号是13800138000，地址在南山"
+    out = pii_preview(secret, expose=5)
+    assert out == f"…(len={len(secret)})"
+    assert "我的" not in out
     assert "13800138000" not in out
-    assert out == "我的手机号…(len=23)"
 
 
-def test_pii_preview_short_value_passthrough() -> None:
+def test_pii_preview_short_empty_and_none_values() -> None:
     from openjiuwen.core.common.security.pii_mask import pii_preview
 
-    assert pii_preview("ok") == "ok"
+    assert pii_preview("ok") == "…(len=2)"
     assert pii_preview("") == ""
     assert pii_preview(None) == ""
 
 
-def test_pii_preview_masks_before_truncate() -> None:
+def test_pii_preview_uses_type_without_stringifying_objects() -> None:
     from openjiuwen.core.common.security.pii_mask import pii_preview
 
-    # 手机号在前 5 字符内：先掩后截。断言精确掩码形态——裸截断会得到
-    # "13800…"，只有脱敏后截断才是 "*****"。
-    out = pii_preview("13800138000 请联系")
-    assert out == "*****…(len=15)"
+    class SecretPayload:
+        def __str__(self):
+            raise AssertionError("log preview must not stringify payload content")
 
-
-def test_pii_preview_bounded_window_keeps_boundary_mask() -> None:
-    from openjiuwen.core.common.security.pii_mask import pii_preview
-
-    # 手机号起始在暴露窗口内、延伸到窗口外：先截后掩会漏，限窗掩码必须盖住。
-    # 断言精确掩码前缀（未脱敏时首 5 字符是 "我的138"，两种实现才可区分）。
-    out = pii_preview("我的13800138000请联系" + "x" * 10000)
-    assert out == "我的***…(len=10016)"
+    assert pii_preview(SecretPayload()) == "<SecretPayload>"
+    assert pii_preview({"content": "secret"}) == "<dict>"
 
 
 def test_pii_preview_long_text_output_bounded() -> None:
-    """限窗掩码的输出长度与输入无关（恒成本的功能面钉案；耗时只作人工观察）。"""
     from openjiuwen.core.common.security.pii_mask import pii_preview
 
     long_text = "常规内容12345" + "y" * 200_000
     out = pii_preview(long_text)
+    assert out == f"…(len={len(long_text)})"
     assert len(out) < 40
-    assert "len=200009" in out
 
 
 def test_win_path_cjk_prefix_masked() -> None:

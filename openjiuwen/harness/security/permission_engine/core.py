@@ -36,6 +36,10 @@ from openjiuwen.harness.security.permission_engine.fileguard.file_guard import (
     FileGuardChecker,
     build_file_guard_checker,
 )
+from openjiuwen.harness.security.permission_engine.fileguard.git_control_plane import (
+    GIT_CONTROL_PLANE_RULE,
+    GitControlPlaneGuard,
+)
 from openjiuwen.harness.security.permission_engine.fileguard.immutable_control_plane import (
     ImmutableControlPlaneGuard,
 )
@@ -242,6 +246,9 @@ class PermissionEngine:
             workspace_root=self._workspace_root,
             permission_config=self.config,
         )
+        # Host-independent floor: neither enabled/full-access nor a YAML flag
+        # can unload it. Construction errors abort the protected engine.
+        self._git_control_plane_guard = GitControlPlaneGuard(self.config)
         self._file_guard: FileGuardChecker | None = build_file_guard_checker(
             self.config,
             workspace_root=self._workspace_root,
@@ -274,6 +281,7 @@ class PermissionEngine:
             workspace_root=self._workspace_root,
             permission_config=self.config,
         )
+        self._git_control_plane_guard = GitControlPlaneGuard(self.config)
         self._file_guard = build_file_guard_checker(
             self.config,
             workspace_root=self._workspace_root,
@@ -475,22 +483,40 @@ class PermissionEngine:
     def check_file_accesses(self, accesses: list[tuple[Path, FileGuardAction]]) -> PermissionResult:
         """Check authenticated runtime resources, without tool-level approvals.
 
-        The host resolves paths and authenticates the execution before calling.
-        Resource approvals remain the host's responsibility. Concrete accesses
-        use the same control-plane and FileGuard rules as tool calls.
+        Git's floor is independent of every ordinary permission switch. Delete
+        remains a distinct authorization action; legacy FileGuard retains its
+        existing write-axis projection.
         """
         for _path, action in accesses:
-            if action not in {"read", "write", "exec"}:
+            if action not in {"read", "write", "exec", "delete"}:
                 raise ValueError(f"Unsupported runtime file action: {action}")
+        try:
+            git_result = self._git_control_plane_guard.evaluate_accesses(accesses)
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            return PermissionResult(
+                permission=PermissionLevel.DENY,
+                matched_rule=GIT_CONTROL_PLANE_RULE,
+                reason=f"Git 控制面资源无法安全判定，已失败关闭：{type(exc).__name__}",
+            )
         protected = (self._immutable_control_guard.evaluate_accesses(accesses)
                      if self._enabled and self._immutable_control_active() else None)
         if protected is not None and protected.is_denied:
             return protected
+        ordinary_accesses = [(path, "write" if action == "delete" else action) for path, action in accesses]
+        file_result = None
         if self.permission_checks_enabled and self._file_guard is not None:
-            result = self._file_guard.evaluate_accesses(accesses)
-            if result is not None and (result.is_denied or protected is None):
-                return result
-        return protected or PermissionResult(permission=PermissionLevel.ALLOW)
+            file_result = self._file_guard.evaluate_accesses(ordinary_accesses)
+            if file_result is not None and file_result.is_denied:
+                return file_result
+        # A single Git result wins over another ASK/ALLOW so the legacy rule id
+        # activates once-only handling without producing a second approval.
+        if git_result is not None:
+            return git_result
+        if protected is not None:
+            return protected
+        if file_result is not None:
+            return file_result
+        return PermissionResult(permission=PermissionLevel.ALLOW)
 
     @traced_permission
     def check_network_access(self, resource: str) -> PermissionResult:
@@ -533,6 +559,31 @@ class PermissionEngine:
                 permission=PermissionLevel.DENY, matched_rule="file_guard:analysis_limit", reason=str(exc),
             )
 
+    @staticmethod
+    def _merge_git_results(
+        current: PermissionResult | None,
+        observed: PermissionResult | None,
+    ) -> PermissionResult | None:
+        if current is None:
+            return observed
+        if observed is None:
+            return current
+        # The guard currently returns ASK only. Preserve both static and native
+        # resource sets if a future category adds a stricter result.
+        if observed.is_denied:
+            return observed
+        if current.is_denied:
+            return current
+        return PermissionResult(
+            permission=PermissionLevel.ASK,
+            matched_rule=GIT_CONTROL_PLANE_RULE,
+            reason=observed.reason or current.reason,
+            external_paths=list(dict.fromkeys([
+                *(current.external_paths or []),
+                *(observed.external_paths or []),
+            ])),
+        )
+
     async def _check_permission(
         self,
         tool_name: str,
@@ -553,9 +604,24 @@ class PermissionEngine:
             self._enabled,
         )
 
+        try:
+            git_result = self._git_control_plane_guard.evaluate(
+                tool_name, tool_args if isinstance(tool_args, dict) else {}, self._workspace_root,
+            )
+            if file_accesses is not None:
+                git_result = self._merge_git_results(
+                    git_result, self._git_control_plane_guard.evaluate_accesses(file_accesses),
+                )
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            return PermissionResult(
+                permission=PermissionLevel.DENY,
+                matched_rule=GIT_CONTROL_PLANE_RULE,
+                reason=f"Git 控制面工具参数或实际资源无法安全判定，已失败关闭：{type(exc).__name__}",
+            )
+
         if not self._enabled:
             logger.info("[PermissionEngine] permission.check.skip reason=system_disabled decision=allow")
-            return PermissionResult(
+            return git_result or PermissionResult(
                 permission=PermissionLevel.ALLOW,
                 reason="Permission system is disabled",
             )
@@ -580,7 +646,13 @@ class PermissionEngine:
                     tool_name,
                     immutable_result.external_paths or [],
                 )
-                return immutable_result
+                if immutable_result.is_denied:
+                    return immutable_result
+                # Preserve the old early return only when there is no Git hit.
+                # A Git ASK must still pass global/file/net/delete guards so a
+                # concurrent ordinary DENY remains authoritative.
+                if git_result is None:
+                    return immutable_result
         else:
             logger.info(
                 "[PermissionEngine] permission.immutable_control_plane.skip "
@@ -592,7 +664,7 @@ class PermissionEngine:
             logger.info(
                 "[PermissionEngine] permission.check.skip reason=permission_checks_inactive decision=allow",
             )
-            return PermissionResult(
+            return git_result or PermissionResult(
                 permission=PermissionLevel.ALLOW,
                 reason="Tool permission checks are inactive for this context",
             )
@@ -629,6 +701,16 @@ class PermissionEngine:
         if subject.get("command_identity"):
             accesses = [(Path(path), "write" if action == "delete" else action)
                         for path, action in subject["command_identity"]["accesses"]]
+            try:
+                git_result = self._merge_git_results(
+                    git_result, self._git_control_plane_guard.evaluate_accesses(accesses),
+                )
+            except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                return PermissionResult(
+                    permission=PermissionLevel.DENY,
+                    matched_rule=GIT_CONTROL_PLANE_RULE,
+                    reason=f"Git 控制面命令资源无法安全判定，已失败关闭：{type(exc).__name__}",
+                )
             if self._immutable_control_active():
                 identity_control_result = self._immutable_control_guard.evaluate_accesses(accesses)
                 if identity_control_result is not None and identity_control_result.is_denied:
@@ -642,7 +724,9 @@ class PermissionEngine:
                     exact_paths["literal_delete_targets"] = targets
             path_result = self._file_guard.evaluate(tool_name, tool_args, **exact_paths)
             if file_accesses is not None:
-                observed = self._file_guard.evaluate_accesses(file_accesses)
+                observed = self._file_guard.evaluate_accesses([
+                    (path, "write" if action == "delete" else action) for path, action in file_accesses
+                ])
                 if observed is not None and (path_result is None or
                         tiered_policy_strictest(path_result.permission, observed.permission) != path_result.permission):
                     path_result = observed
@@ -762,7 +846,21 @@ class PermissionEngine:
             matched_rule = identity_control_result.matched_rule
             external_paths = identity_control_result.external_paths or external_paths
 
-        reason = self._get_reason(permission, tool_name, matched_rule)
+        # Local Git ASK is authoritative over every ALLOW/grant/profile but never
+        # lowers another guard's DENY. The same legacy rule id triggers exact-once.
+        if git_result is not None and permission != PermissionLevel.DENY:
+            permission = PermissionLevel.ASK
+            matched_rule = GIT_CONTROL_PLANE_RULE
+            external_paths = list(dict.fromkeys([
+                *(external_paths or []),
+                *(git_result.external_paths or []),
+            ]))
+
+        reason = (
+            git_result.reason
+            if git_result is not None and permission == PermissionLevel.ASK
+            else self._get_reason(permission, tool_name, matched_rule)
+        )
         # 批量删除的 N/T 文案只在最终仍需确认时展示；更严格的 DENY 保留拒绝原因。
         if permission == PermissionLevel.ASK and del_reason and "del_guard" in (matched_rule or ""):
             reason = del_reason

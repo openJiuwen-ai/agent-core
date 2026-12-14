@@ -5,16 +5,15 @@
 Error paths used to serialize full ``messages``/``tools`` into structured
 logs — user queries, assistant replies and tool results all landing on disk,
 and full-payload serialization being able to blow up at the memory edge.
-These helpers replace the full payload with counts plus a short, masked
-preview of the current-turn user message: enough to tie an error back to the
+These helpers replace the full payload with counts plus a content-free length
+summary of the current-turn user message: enough to tie an error back to the
 request that caused it, without persisting conversation content.
 
-Previews are masked HERE (not delegated to the host log pipeline): truncation
-is not desensitization — a phone/ID/bank-card number fits in 50 chars — and
-agent-core also runs under hosts without jiuwenswarm's LogRecord-factory
-masking. The masking itself is shared: ``common/security/pii_mask.mask_pii_text``
-is the canonical PII pattern set for both agent-core and the jiuwenswarm
-host pipeline (which applies it again idempotently on top).
+The summaries are produced HERE (not delegated to the host log pipeline):
+truncation and pattern masking are not desensitization — even a short prefix can
+contain a complete password or user question. Agent-core also runs under hosts
+without jiuwenswarm's LogRecord-factory masking. The optional PII pattern set
+remains shared for logs that genuinely need to retain non-content diagnostics.
 """
 
 from __future__ import annotations
@@ -22,9 +21,6 @@ from __future__ import annotations
 from typing import Any
 
 from openjiuwen.core.common.security.pii_mask import pii_preview
-
-# 预览长度
-_PREVIEW_CHARS = 5
 
 
 def _content_text(content: Any) -> str:
@@ -57,11 +53,11 @@ def _message_role_and_text(message: Any) -> tuple[str, str]:
 
 
 def summarize_messages_for_log(messages: Any) -> dict[str, Any]:
-    """Count/char summary of a messages list plus a short last-user preview.
+    """Count/char summary of a messages list plus the last-user length.
 
-    The preview targets the LAST user message: in a multi-turn conversation
+    The length summary targets the LAST user message: in a multi-turn conversation
     the first user message is the oldest turn, while an error must be tied
-    to the current one. The preview is pattern-masked before truncation.
+    to the current one. No message characters are returned.
     """
     if not isinstance(messages, list):
         return {"messages_count": 0, "messages_chars": 0, "last_user_preview": ""}
@@ -77,7 +73,7 @@ def summarize_messages_for_log(messages: Any) -> dict[str, Any]:
     return {
         "messages_count": len(messages),
         "messages_chars": total_chars,
-        "last_user_preview": pii_preview(last_user_preview, expose=_PREVIEW_CHARS),
+        "last_user_preview": pii_preview(last_user_preview),
     }
 
 
@@ -90,9 +86,8 @@ def summarize_llm_payload(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def summarize_content_for_log(content: Any) -> dict[str, Any]:
-    """Char count + short masked preview of a raw content string (e.g. reply)."""
-    text = content if isinstance(content, str) else ("" if content is None else str(content))
-    return {"content_chars": len(text), "content_preview": pii_preview(text, expose=_PREVIEW_CHARS)}
+    """Char count + content-free summary of a raw content value (e.g. reply)."""
+    return {"content_chars": safe_len(content), "content_preview": pii_preview(content)}
 
 
 def safe_len(value: Any) -> int:

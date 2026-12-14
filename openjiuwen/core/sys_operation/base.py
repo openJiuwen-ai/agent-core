@@ -88,7 +88,7 @@ def _is_content_entry(key: Any, item: Any) -> bool:
 
 
 def _clip_log_payload_value(key: Any, item: Any, depth: int) -> Any:
-    """dict 值裁剪入口：内容键走 pii_preview 5 字符预览，其余按原样裁剪。"""
+    """dict 值裁剪入口：内容键只保留长度，其余按原样裁剪。"""
     if _is_content_entry(key, item):
         return pii_preview(item)
     return _clip_log_payload(item, depth + 1)

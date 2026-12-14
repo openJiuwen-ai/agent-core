@@ -343,6 +343,14 @@ PEM protection uses the `**/*key*.pem` / `**/*private*.pem` name patterns and ex
 Other PEM files follow ordinary FileGuard policy, including explicit DENY. These are path rules, not PEM
 content inspection; a private key with an unrelated filename is not automatically identified.
 
+Git hooks, Git configuration and repository redirection metadata have an independent
+once/exact ASK floor for write, execute and delete operations. It remains active in
+full-access mode and cannot be bypassed by scene approvals or remembered grants. Reads and
+inactive `*.sample` writes keep their ordinary behavior. Approval metadata exposes only the
+exact scope and the `approve`/`reject` options. Shell history files (`.bash_history`,
+`.zsh_history`, `.python_history` and `ConsoleHost_history.txt`) require approval through both
+native resource checks and tool argument checks.
+
 Runtime hosts normalize approval-card `access` to `read` and `delete` to `write`, without overriding DENY.
 SDK and host persistence share `operation_grants.merge_operation_grants`: update existing IDs in place,
 append new IDs in batch order, and keep repeated saves stable. After a successful save, the SDK refreshes

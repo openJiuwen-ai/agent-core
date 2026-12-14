@@ -3,7 +3,7 @@
 import time
 from typing import Any, AsyncIterator, Dict, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from openjiuwen.core.sys_operation.sandbox.gateway.sandbox_store import (
     InMemorySandboxStore,
