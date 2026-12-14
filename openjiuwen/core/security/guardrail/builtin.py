@@ -280,6 +280,25 @@ class PromptInjectionGuardrail(BaseGuardrail):
             metadata=metadata
         )
 
+    @staticmethod
+    def _extract_text_from_content(content: Any) -> str:
+        """Normalize message content (str, None, multimodal list, or other) into a string."""
+        if content is None:
+            return ""
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts: List[str] = []
+            for item in content:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+                else:
+                    parts.append(str(item))
+            return "\n".join(parts)
+        return str(content)
+
     def _extract_text_from_message(self, message: Any) -> str:
         """Extract text content from a message object.
 
@@ -293,13 +312,15 @@ class PromptInjectionGuardrail(BaseGuardrail):
         """
         # Try dict format first
         if isinstance(message, dict):
-            return message.get("content", str(message))
+            if "content" in message:
+                return self._extract_text_from_content(message["content"])
+            return str(message)
 
         # Try attribute access
         try:
             content = getattr(message, "content", None)
             if content is not None:
-                return str(content)
+                return self._extract_text_from_content(content)
         except (AttributeError, TypeError):
             pass
 
