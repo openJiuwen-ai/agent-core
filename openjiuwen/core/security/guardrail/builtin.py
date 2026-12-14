@@ -292,8 +292,19 @@ class PromptInjectionGuardrail(BaseGuardrail):
             for item in content:
                 if isinstance(item, str):
                     parts.append(item)
-                elif isinstance(item, dict) and isinstance(item.get("text"), str):
-                    parts.append(item["text"])
+                elif isinstance(item, dict):
+                    text_val = item.get("text")
+                    if isinstance(text_val, str):
+                        parts.append(text_val)
+                    elif item.get("type") == "image_url":
+                        image_url = item.get("image_url")
+                        url = image_url.get("url") if isinstance(image_url, dict) else image_url
+                        if isinstance(url, str) and not url.lower().startswith("data:"):
+                            parts.append(url)
+                    else:
+                        block_type = item.get("type")
+                        if isinstance(block_type, str) and block_type:
+                            parts.append(f"[{block_type}]")
                 else:
                     parts.append(str(item))
             return "\n".join(parts)
@@ -318,9 +329,8 @@ class PromptInjectionGuardrail(BaseGuardrail):
 
         # Try attribute access
         try:
-            content = getattr(message, "content", None)
-            if content is not None:
-                return self._extract_text_from_content(content)
+            if hasattr(message, "content"):
+                return self._extract_text_from_content(getattr(message, "content"))
         except (AttributeError, TypeError):
             pass
 

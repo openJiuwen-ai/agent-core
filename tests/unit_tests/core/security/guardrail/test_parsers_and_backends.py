@@ -1010,6 +1010,30 @@ class TestGuardrailIntegration:
         )
         assert ctx.get_text() == ""
 
+        # Inline base64 data URLs must not be serialized into scanned text (avoids false positives)
+        data_url_result = await guardrail.detect(
+            LLMCallEvents.LLM_INVOKE_INPUT,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Describe this image"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,act12345as=="}},
+                    ],
+                }
+            ],
+        )
+        assert data_url_result.is_safe is True
+        assert data_url_result.risk_level == RiskLevel.SAFE
+
+        # Object message with content=None must also normalize to ""
+        from types import SimpleNamespace
+        obj_ctx = guardrail.extract_context(
+            LLMCallEvents.LLM_INVOKE_INPUT,
+            messages=[SimpleNamespace(role="user", content=None)],
+        )
+        assert obj_ctx.get_text() == ""
+
 
 # ========== Configuration Data Classes Tests ==========
 
