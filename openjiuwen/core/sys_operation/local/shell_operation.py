@@ -9,12 +9,15 @@ import platform
 import re
 import shlex
 import shutil
+import tempfile
+import uuid
 from typing import Optional, Dict, Any, AsyncIterator, Callable, List, Literal, Tuple
 
 import pathlib
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import LogEventType, sys_operation_logger
 from openjiuwen.core.sys_operation.local.utils import OperationUtils, StreamEvent, StreamEventType
+from openjiuwen.core.sys_operation.local.output_encoding import decode_command_output
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.sys_operation.result.base_result import build_operation_error_result
 from openjiuwen.core.sys_operation.shell import BaseShellOperation, ShellType
@@ -92,6 +95,61 @@ def _track_shell_process(proc: asyncio.subprocess.Process) -> str | None:
 def _untrack_shell_process(session_id: str | None, proc: asyncio.subprocess.Process) -> None:
     if session_id:
         unregister_shell_process(session_id, proc)
+
+
+_MAX_CAPTURE_BYTES = 1_000_000
+
+
+def _read_capture(
+        path: Optional[str],
+        encoding: Optional[str] = None,
+        max_bytes: Optional[int] = None,
+) -> str:
+    """Read a captured output file and decode it.
+
+    Without an explicit encoding the bytes go through the UTF-8-first
+    heuristic from output_encoding.decode_command_output — the same decoder
+    the PIPE path uses — so UTF-8 output is not mangled on hosts whose
+    locale is GBK/cp936.  max_bytes=None reads the whole capture (old-path
+    equivalence); a cap is only used for the partial preview of detached
+    commands.
+    """
+    if not path:
+        return ""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(max_bytes)
+    except OSError:
+        return ""
+    return decode_command_output(data, encoding)
+
+
+def _open_capture_file(path: str):
+    """Create parent directories and open a binary capture file for background output."""
+    pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
+    return open(path, "wb")
+
+
+def _cleanup_capture(
+        stdout_path: Optional[str],
+        stderr_path: Optional[str],
+        temp_dir: Optional[pathlib.Path],
+) -> None:
+    if temp_dir is None:
+        # The capture paths were provided by the caller: they are not ours
+        # to delete (e.g. a host runtime may still need to read them).
+        return
+    for path in (stdout_path, stderr_path):
+        if not path:
+            continue
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    try:
+        os.rmdir(temp_dir)
+    except OSError:
+        pass
 
 
 def _looks_like_powershell(command: str) -> bool:
@@ -400,6 +458,8 @@ class ShellOperation(BaseShellOperation):
         shell_type: ShellType = ShellType.AUTO,
         background: bool = False,
         stream: bool = False,
+        stdout_path: Optional[str] = None,
+        stderr_path: Optional[str] = None,
     ) -> asyncio.subprocess.Process:
         """Create an asyncio subprocess with the appropriate shell.
 
@@ -408,25 +468,37 @@ class ShellOperation(BaseShellOperation):
             cwd: Working directory.
             env: Environment variables.
             shell_type: Shell selection (auto/cmd/powershell/bash/sh).
-            background: If True, discard stdout and retain bounded stderr diagnostics.
+            background: If True, detach I/O from the parent.
             stream: If True, apply OS-specific buffering wrapper for
                 real-time line output (e.g. ``script`` on macOS).  Only
                 meaningful for streaming execution; one-shot
                 ``execute_cmd`` should pass False to avoid PTY side
                 effects such as git launching a pager.
+            stdout_path: Optional file path that receives background stdout.
+            stderr_path: Optional file path that receives background stderr.
 
         Returns:
             asyncio.subprocess.Process
         """
         args, use_shell, _ = self._resolve_execution_plan(command, shell_type)
 
+        stdout_handle = None
+        stderr_handle = None
         if background:
-            stdout = asyncio.subprocess.DEVNULL
-            # Keep stderr readable during early-failure detection. AsyncProcessHandler
-            # drains it after the grace period too, so verbose long-running processes
-            # cannot block on a full pipe.
-            stderr = asyncio.subprocess.PIPE
             stdin = asyncio.subprocess.DEVNULL
+            if stdout_path:
+                stdout_handle = _open_capture_file(stdout_path)
+                stdout = stdout_handle
+            else:
+                stdout = asyncio.subprocess.DEVNULL
+            if stderr_path:
+                stderr_handle = _open_capture_file(stderr_path)
+                stderr = stderr_handle
+            else:
+                # Keep stderr readable during early-failure detection. AsyncProcessHandler
+                # drains it after the grace period too, so verbose long-running processes
+                # cannot block on a full pipe.
+                stderr = asyncio.subprocess.PIPE
         else:
             stdout = asyncio.subprocess.PIPE
             stderr = asyncio.subprocess.PIPE
@@ -522,6 +594,10 @@ class ShellOperation(BaseShellOperation):
             raise
         finally:
             finish_shell_spawn(ticket)
+            if stdout_handle is not None:
+                stdout_handle.close()
+            if stderr_handle is not None:
+                stderr_handle.close()
 
     async def execute_cmd(
             self,
@@ -620,7 +696,7 @@ class ShellOperation(BaseShellOperation):
             proc = await self._create_subprocess(command, actual_cwd, exec_env, shell_type=shell_type_enum)
             track_sid = _track_shell_process(proc)
 
-            encoding = (options or {}).get("encoding", self._detect_shell_encoding())
+            encoding = (options or {}).get("encoding")
             process_handler = OperationUtils.create_handler(process=proc, encoding=encoding, timeout=timeout)
             try:
                 invoke_data = await process_handler.invoke()
@@ -663,6 +739,243 @@ class ShellOperation(BaseShellOperation):
         except Exception as e:
             return _create_exec_cmd_err(error_msg=f"unexpected error: {str(e)}",
                                         data=ExecuteCmdData(command=command, cwd=str(actual_cwd)))
+
+    async def execute_cmd_with_background_fallback(
+            self,
+            command: str,
+            *,
+            cwd: Optional[str] = None,
+            timeout: Optional[int] = 300,
+            environment: Optional[Dict[str, str]] = None,
+            options: Optional[Dict[str, Any]] = None,
+            shell_type: Literal["auto", "cmd", "powershell", "bash", "sh"] = "auto",
+            task_id: Optional[str] = None,
+            stdout_path: Optional[str] = None,
+            stderr_path: Optional[str] = None,
+    ) -> ExecuteCmdResult:
+        """Run in the foreground, then detach instead of killing on timeout."""
+        shell_type_enum = ShellType.from_str(shell_type)
+        method_name = self.execute_cmd_with_background_fallback.__name__
+        method_params = locals().copy()
+        method_params.pop('self', None)
+
+        start_time = asyncio.get_event_loop().time()
+        sys_operation_logger.info("Start to execute cmd", event=self._create_sys_operation_event(
+            event_type=LogEventType.SYS_OP_START,
+            method_name=method_name,
+            method_params=method_params
+        ))
+
+        def _create_exec_cmd_err(
+                error_msg: str,
+                data: Optional[ExecuteCmdData] = None
+        ) -> ExecuteCmdResult:
+            if data and hasattr(data, "exit_code") and data.exit_code is None:
+                data.exit_code = -1
+            err_result = build_operation_error_result(
+                error_type=StatusCode.SYS_OPERATION_SHELL_EXECUTION_ERROR,
+                msg_format_kwargs={"execution": method_name, "error_msg": error_msg},
+                result_cls=ExecuteCmdResult,
+                data=data
+            )
+            sys_operation_logger.error("Failed to execute cmd", event=self._create_sys_operation_event(
+                event_type=LogEventType.SYS_OP_ERROR,
+                method_name=method_name,
+                method_params=method_params,
+                method_result=self._safe_model_dump(err_result),
+                method_exec_time_ms=(asyncio.get_event_loop().time() - start_time) * 1000
+            ))
+            return err_result
+
+        if not command or not command.strip():
+            return _create_exec_cmd_err(error_msg="command can not be empty")
+
+        actual_cwd = None
+        temp_dir: Optional[pathlib.Path] = None
+        stdout_path_local = stdout_path
+        stderr_path_local = stderr_path
+        try:
+            actual_cwd = self._resolve_cwd(cwd)
+            blocked = self._check_command_safety(command)
+            if blocked:
+                return _create_exec_cmd_err(
+                    error_msg=f"command rejected for safety: {blocked}",
+                    data=ExecuteCmdData(command=command, cwd=str(actual_cwd)))
+            if not self._check_allowlist(command, shell_type_enum):
+                return _create_exec_cmd_err(
+                    error_msg="command not allowed by allowlist",
+                    data=ExecuteCmdData(command=command, cwd=str(actual_cwd)))
+
+            sandbox_err = self._check_shell_sandbox(command, actual_cwd)
+            if sandbox_err:
+                return _create_exec_cmd_err(
+                    error_msg=f"Access denied: {sandbox_err}",
+                    data=ExecuteCmdData(command=command, cwd=str(actual_cwd)),
+                )
+
+            # The caller owns the execution budget; do not shorten it here.
+            timeout = timeout or 300
+            task_id = task_id or f"cmd_{uuid.uuid4().hex[:12]}"
+
+            if not stdout_path_local or not stderr_path_local:
+                temp_dir = pathlib.Path(tempfile.mkdtemp(prefix="openjiuwen-cmd-"))
+                stdout_path_local = stdout_path_local or str(temp_dir / f"{task_id}.stdout.log")
+                stderr_path_local = stderr_path_local or str(temp_dir / f"{task_id}.stderr.log")
+
+            capture_encoding = (options or {}).get("encoding") or None
+            exec_env = OperationUtils.prepare_environment(environment)
+            is_tui, tui_warning = self._detect_and_mitigate_tui(command, exec_env)
+            if is_tui and tui_warning:
+                sys_operation_logger.warning(
+                    tui_warning,
+                    event_type=LogEventType.SYS_OP_ERROR,
+                    metadata={"command": command[:200]},
+                )
+            if os.name == "nt":
+                system_encoding = self._detect_shell_encoding()
+                if system_encoding and system_encoding.lower() not in ("utf-8", "utf8"):
+                    lang_encoding = self._get_lang_encoding(system_encoding)
+                    exec_env["LANG"] = f"C.{lang_encoding}"
+
+            proc = await self._create_subprocess(
+                command,
+                actual_cwd,
+                exec_env,
+                shell_type=shell_type_enum,
+                background=True,
+                stdout_path=stdout_path_local,
+                stderr_path=stderr_path_local,
+            )
+            track_sid = _track_shell_process(proc)
+
+            # Detect self-backgrounding commands (`python server.py &`): the
+            # shell exits while descendants keep running, which must be
+            # reported as detached instead of completed — or the daemon would
+            # be orphaned and its output files deleted.  Descendants are
+            # polled until the shell exits and accumulated as a union — MSYS2
+            # chains (bash shim → exec → real binary) and late-spawned
+            # daemons only appear after the first snapshot, so a single
+            # early snapshot misses them.  The loop ends as soon as the
+            # shell exits, so fast commands pay no latency.
+            loop = asyncio.get_event_loop()
+            wait_task = asyncio.ensure_future(
+                asyncio.wait_for(proc.wait(), timeout=timeout)
+            )
+            child_pids: set[int] = set()
+            try:
+                import psutil
+            except ImportError:  # defensive: psutil is a declared dependency
+                psutil = None
+            if psutil is not None:
+                try:
+                    shell_proc = psutil.Process(proc.pid)
+                except psutil.Error:
+                    shell_proc = None
+                if shell_proc is not None:
+                    poll_deadline = loop.time() + 2.0
+                    while loop.time() < poll_deadline and proc.returncode is None:
+                        try:
+                            for child in shell_proc.children(recursive=True):
+                                child_pids.add(child.pid)
+                        except psutil.Error:
+                            break
+                        await asyncio.sleep(0.1)
+
+            completed = False
+            try:
+                await wait_task
+                completed = True
+            except asyncio.TimeoutError:
+                completed = proc.returncode is not None
+            except Exception as exc:
+                _untrack_shell_process(track_sid, proc)
+                _cleanup_capture(stdout_path_local, stderr_path_local, temp_dir)
+                return _create_exec_cmd_err(
+                    error_msg=f"command execution failed: {exc}",
+                    data=ExecuteCmdData(command=command, cwd=str(actual_cwd)),
+                )
+
+            lingering_pid: Optional[int] = None
+            if completed and child_pids:
+                try:
+                    import psutil
+
+                    lingering_pid = next(
+                        (pid for pid in child_pids if psutil.pid_exists(pid)),
+                        None,
+                    )
+                except Exception:
+                    lingering_pid = None
+
+            if completed and lingering_pid is None:
+                stdout = _read_capture(stdout_path_local, capture_encoding)
+                stderr = _read_capture(stderr_path_local, capture_encoding)
+                exit_code = proc.returncode
+                _untrack_shell_process(track_sid, proc)
+                _cleanup_capture(stdout_path_local, stderr_path_local, temp_dir)
+                success_result = ExecuteCmdResult(
+                    code=StatusCode.SUCCESS.code,
+                    message="Command executed successfully",
+                    data=ExecuteCmdData(
+                        command=command,
+                        cwd=str(actual_cwd),
+                        exit_code=exit_code,
+                        stdout=stdout,
+                        stderr=stderr,
+                    )
+                )
+                sys_operation_logger.info("End to execute cmd", event=self._create_sys_operation_event(
+                    event_type=LogEventType.SYS_OP_END,
+                    method_name=method_name,
+                    method_params=method_params,
+                    method_result=self._safe_model_dump(success_result),
+                    method_exec_time_ms=(asyncio.get_event_loop().time() - start_time) * 1000,
+                ))
+                return success_result
+
+            partial_stdout = _read_capture(
+                stdout_path_local, capture_encoding, max_bytes=_MAX_CAPTURE_BYTES
+            )
+            partial_stderr = _read_capture(
+                stderr_path_local, capture_encoding, max_bytes=_MAX_CAPTURE_BYTES
+            )
+            result_pid = lingering_pid if lingering_pid is not None else proc.pid
+            message = (
+                f"Command timed out after {timeout} seconds and continues in background"
+                if lingering_pid is None
+                else "Command shell exited; its background descendants keep running detached"
+            )
+            detached_result = ExecuteCmdResult(
+                code=StatusCode.SUCCESS.code,
+                message=message,
+                data=ExecuteCmdData(
+                    command=command,
+                    cwd=str(actual_cwd),
+                    exit_code=None,
+                    stdout=partial_stdout,
+                    stderr=partial_stderr,
+                    task_id=task_id,
+                    pid=result_pid,
+                    stdout_path=stdout_path_local,
+                    stderr_path=stderr_path_local,
+                    detached=True,
+                    timed_out=True,
+                )
+            )
+            sys_operation_logger.info("End to execute cmd (detached)", event=self._create_sys_operation_event(
+                event_type=LogEventType.SYS_OP_END,
+                method_name=method_name,
+                method_params=method_params,
+                method_result=self._safe_model_dump(detached_result),
+                method_exec_time_ms=(asyncio.get_event_loop().time() - start_time) * 1000,
+            ))
+            return detached_result
+
+        except Exception as e:
+            return _create_exec_cmd_err(
+                error_msg=f"unexpected error: {str(e)}",
+                data=ExecuteCmdData(command=command, cwd=str(actual_cwd)) if actual_cwd else None,
+            )
 
     async def execute_cmd_stream(
             self,
@@ -774,7 +1087,7 @@ class ShellOperation(BaseShellOperation):
             track_sid = _track_shell_process(process)
 
             chunk_size = (options or {}).get("chunk_size", 1024)
-            encoding = (options or {}).get("encoding", self._detect_shell_encoding())
+            encoding = (options or {}).get("encoding")
             process_handler = OperationUtils.create_handler(process=process, chunk_size=chunk_size, encoding=encoding,
                                                             timeout=timeout)
 
@@ -869,6 +1182,9 @@ class ShellOperation(BaseShellOperation):
             environment: dict[str, str | None] | None = None,
             grace: float = 3.0,
             shell_type: Literal["auto", "cmd", "powershell", "bash", "sh"] = "auto",
+            task_id: Optional[str] = None,
+            stdout_path: Optional[str] = None,
+            stderr_path: Optional[str] = None,
     ) -> ExecuteCmdBackgroundResult:
         """
         Launch a command in the background and return immediately with its PID.
@@ -879,9 +1195,12 @@ class ShellOperation(BaseShellOperation):
             environment: Variable overrides; null values remove inherited variables.
             grace: Seconds to wait for early failure detection (default: 3.0).
             shell_type: Shell to use, one of "auto"/"cmd"/"powershell"/"bash"/"sh" (default: "auto").
+            task_id: Optional caller-supplied task identifier.
+            stdout_path: Optional file path that receives background stdout.
+            stderr_path: Optional file path that receives background stderr.
 
         Returns:
-            ExecuteCmdBackgroundResult: Result containing the process PID.
+            ExecuteCmdBackgroundResult: Result containing the process PID and output paths.
         """
         shell_type_enum = ShellType.from_str(shell_type)
         method_name = self.execute_cmd_background.__name__
@@ -939,7 +1258,13 @@ class ShellOperation(BaseShellOperation):
 
             exec_env = OperationUtils.prepare_environment(environment)
             process = await self._create_subprocess(
-                command, actual_cwd, exec_env, shell_type=shell_type_enum, background=True
+                command,
+                actual_cwd,
+                exec_env,
+                shell_type=shell_type_enum,
+                background=True,
+                stdout_path=stdout_path,
+                stderr_path=stderr_path,
             )
             track_sid = _track_shell_process(process)
 
@@ -967,6 +1292,9 @@ class ShellOperation(BaseShellOperation):
                     cwd=str(actual_cwd),
                     pid=pid,
                     ownership_receipt=receipt,
+                    task_id=task_id,
+                    stdout_path=stdout_path,
+                    stderr_path=stderr_path,
                 )
             )
             sys_operation_logger.info("End to execute cmd background", event=self._create_sys_operation_event(

@@ -16,6 +16,11 @@ class ExecuteCmdData(BaseModel):
     timed_out: bool = Field(default=False, description="The launched command timed out; its effects are unknown")
     stdout: str = Field(default="", description="The command's standard output (stdout) stream")
     stderr: str = Field(default="", description="The command's standard error (stderr) stream")
+    task_id: Optional[str] = Field(default=None, description="Task identifier for a detached command")
+    pid: Optional[int] = Field(default=None, description="Process ID of a detached command")
+    stdout_path: Optional[str] = Field(default=None, description="File path capturing stdout")
+    stderr_path: Optional[str] = Field(default=None, description="File path capturing stderr")
+    detached: bool = Field(default=False, description="True when the command continues in the background")
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -39,6 +44,9 @@ class ExecuteCmdBackgroundData(BaseModel):
     cwd: str = Field(default=".", description="Current working directory")
     ownership_receipt: str | None = Field(default=None, exclude=True, repr=False)
     pid: Optional[int] = Field(default=None, description="Process ID of the background process")
+    task_id: Optional[str] = Field(default=None, description="Task identifier for the background process")
+    stdout_path: Optional[str] = Field(default=None, description="File path capturing stdout")
+    stderr_path: Optional[str] = Field(default=None, description="File path capturing stderr")
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
