@@ -613,7 +613,9 @@ class ContextEngine:
             if context is None:
                 return None
             return len(list(context.get_messages()))
-        except Exception:
+        except Exception:  # pylint: disable=broad-exception-caught
+            # Context access is best-effort here: a broken context must not stop
+            # the recovery path, it only loses the re-arm signal.
             return None
 
     def _describe_recovery_noop_context(self, context_id: str, session: Session = None) -> str:
