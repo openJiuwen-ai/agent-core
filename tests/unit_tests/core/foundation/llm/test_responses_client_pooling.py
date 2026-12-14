@@ -482,6 +482,25 @@ class TestOpenAIAccountClientPooling:
         ]
 
     @pytest.mark.asyncio
+    async def test_clients_without_a_manager_share_the_client_their_config_names(self, monkeypatch, tmp_path):
+        store = tmp_path / "auth.json"
+        tokens = OpenAIAccountTokens(access_token="access-token", refresh_token="refresh", expires_at=time.time() + 3600)
+        OpenAIAccountAuthManager(auth_path=store).save_tokens(tokens)
+        monkeypatch.setenv("OPENJIUWEN_AUTH_FILE", str(store))
+        config = _account_config().model_copy(update={"openai_account_auth_manager": None})
+        clients = [OpenAIAccountModelClient(ModelRequestConfig(model="gpt-5.4-mini"), config) for _ in range(2)]
+        endpoint = _Endpoint()
+
+        with endpoint.serve():
+            for client in clients:
+                await client.invoke("hi")
+        await OpenAIAccountModelClient.aclose_connections([config])
+
+        # The manager each client builds uses the default store, which connection_key(config) names too.
+        assert len(endpoint.clients) == 1
+        assert endpoint.clients[0].is_closed
+
+    @pytest.mark.asyncio
     async def test_auth_manager_without_store_path_is_keyed_by_identity(self):
         @dataclass
         class _DataclassAuthManager:  # eq=True leaves it unhashable
