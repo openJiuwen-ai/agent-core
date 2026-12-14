@@ -478,3 +478,4 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261212_1414_preserve-empty-tool-inputs](tooling/B_20261212_1414_preserve-empty-tool-inputs.md) | B | 工具参数过滤None时丢失显式空容器 | yangchunwanwusheng | 无独立 D：依照现有参数校验契约修复显式空容器丢失，保留过滤None后的折叠语义。 |
+| [B_20261214_1712_preserve-form-scalars](tooling/B_20261214_1712_preserve-form-scalars.md) | B | RestfulApi丢弃表单中的False和数值零 | yangchunwanwusheng | 无独立 D：按已有表单参数映射规则保留布尔值和数值，不改变处理器接口。 |
