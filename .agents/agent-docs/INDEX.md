@@ -938,6 +938,7 @@ generated: true
 |---|---|---|---|---|
 | [B_20261202_1123_symphony-first-graph-binding](bugfix/openjiuwen/symphony/B_20261202_1123_symphony-first-graph-binding.md) | B | 首次技能图谱构建前的目录绑定 | lin-xiaoyu | 无独立 D：修复首次绑定前读取图谱快照的文件副作用，并兼容旧版本留下的目录。 |
 | [S_01_taxonomy-build-budget](specs/symphony/S_01_taxonomy-build-budget.md) | S | 分类索引构建预算 | lin-xiaoyu | — |
+| [B_20261214_1059_homonymous-capability-index](bugfix/openjiuwen/symphony/B_20261214_1059_homonymous-capability-index.md) | B | 同名专家和技能的分类树索引构建 | lin-xiaoyu | 无独立 D：按工单确认的方案恢复既有混合分类树契约。 |
 
 <a id="module-symphony-shared-fingerprint"></a>
 
