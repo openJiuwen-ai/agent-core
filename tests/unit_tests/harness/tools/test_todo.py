@@ -111,6 +111,23 @@ async def test_todo_write_first_write_creates_missing_session_directory(tmp_path
 
 @pytest.mark.usefixtures("close_todo_storage_locks")
 @pytest.mark.asyncio
+@pytest.mark.parametrize("initial_todos", [[_todo(status="in_progress")], []], ids=["populated", "empty"])
+async def test_todo_write_empty_revision_only_creates_a_missing_list(tmp_path, initial_todos):
+    tool = TodoWriteTool(workspace=tmp_path)
+    created = await tool.invoke({"todos": initial_todos, "revision": ""}, session=_session())
+    assert not created.get("conflict")
+    assert created["todos"] == initial_todos
+    assert created["revision"] == hashlib.sha256((tmp_path / "session" / "todo.json").read_bytes()).hexdigest()
+
+    conflict = await tool.invoke({"todos": [_todo("other")], "revision": ""}, session=_session())
+    assert conflict["conflict"]
+    assert conflict["revision"] == created["revision"]
+    assert conflict["todos"] == initial_todos
+    assert await tool.load_snapshot("session") == created
+
+
+@pytest.mark.usefixtures("close_todo_storage_locks")
+@pytest.mark.asyncio
 async def test_todo_write_reopens_legacy_plan_and_preserves_metadata(tmp_path):
     path = tmp_path / "session" / "todo.json"
     path.parent.mkdir()
@@ -259,7 +276,7 @@ def test_todo_card_explains_when_to_plan_and_how_to_replace_safely(
     properties = card.input_params["properties"]
     for rule in list_rules:
         assert rule.casefold() in properties["todos"]["description"].casefold()
-    for rule in ("todo_snapshot", "conflict=true"):
+    for rule in ("todo_snapshot", "conflict=true", '""', "null"):
         assert rule in properties["revision"]["description"]
     item_fields = properties["todos"]["items"]["properties"]
     assert model_rule in item_fields["selected_model_id"]["description"]
@@ -440,7 +457,8 @@ def test_todo_rejects_backends_without_atomic_conditional_writes(sandbox_todo_st
 
 
 @pytest.mark.asyncio
-async def test_sandbox_todo_serializes_whole_updates_with_host_lock(sandbox_todo_store):
+@pytest.mark.parametrize("revision_args", [{}, {"revision": ""}], ids=["omitted", "empty"])
+async def test_sandbox_todo_serializes_whole_updates_with_host_lock(sandbox_todo_store, revision_args):
     _, operation, gateway = sandbox_todo_store
     operation.fs().supports_conditional_write = False
     gateway.allow_unconditional = True
@@ -448,7 +466,8 @@ async def test_sandbox_todo_serializes_whole_updates_with_host_lock(sandbox_todo
     first = TodoWriteTool("/sandbox/todos", operation=operation, storage_lock=lambda _path: lock)
     second = TodoWriteTool("/sandbox/todos", operation=operation, storage_lock=lambda _path: lock)
 
-    created = await first.invoke({"todos": [_todo()]}, session=_session())
+    created = await first.invoke({"todos": [_todo()]} | revision_args, session=_session())
+    assert not created.get("conflict")
     revision = created["revision"]
     variants = [dict(_todo(), content="first update"), dict(_todo(), content="second update")]
     results = await asyncio.gather(
