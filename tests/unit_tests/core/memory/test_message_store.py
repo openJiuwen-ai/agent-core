@@ -185,11 +185,8 @@ class TestSqlMessageStore:
         
         assert success
         
-        try:
+        with pytest.raises(ValidationError):
             await sql_message_store.get_message_by_id(message_id)
-            assert False, "Message should have been deleted"
-        except ExecutionError:
-            pass
 
 
 class TestMessageManagerWithStore:
