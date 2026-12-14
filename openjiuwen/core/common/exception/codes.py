@@ -633,6 +633,7 @@ class StatusCode(Enum):
         "failed to register operation for {entity_key}:{schema_version}, reason: {error_msg}"
     )
     MEMORY_MIGRATE_MEMORY_EXECUTION_ERROR = (158010, "failed to migrate memory, reason: {error_msg}")
+    MEMORY_MESSAGE_NOT_FOUND = (158011, "message not found: {message_id}")
 
     # Memory Engine - Common Utility 158200 - 158299
     MEMORY_GRAPH_LANGUAGE_INVALID = (158200, "graph memory language invalid: {error_msg}")

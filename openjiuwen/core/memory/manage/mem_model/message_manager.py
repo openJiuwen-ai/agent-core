@@ -6,10 +6,10 @@ from typing import Any, Dict, Tuple, Optional
 
 from pydantic import BaseModel, Field
 
-from openjiuwen.core.foundation.store.base_message_store import BaseMessageStore
-from openjiuwen.core.foundation.llm import BaseMessage
 from openjiuwen.core.common.exception.codes import StatusCode
-from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.common.exception.errors import BaseError, build_error
+from openjiuwen.core.foundation.llm import BaseMessage
+from openjiuwen.core.foundation.store.base_message_store import BaseMessageStore
 
 
 class MessageAddRequest(BaseModel):
@@ -88,8 +88,10 @@ class MessageManager:
         try:
             message, metadata = await self._store.get_message_by_id(msg_id)
             return message, metadata.timestamp
-        except ValueError:
-            return None
+        except BaseError as exc:
+            if exc.status == StatusCode.MEMORY_MESSAGE_NOT_FOUND:
+                return None
+            raise
 
     async def delete_by_user_and_scope(self, user_id: str, scope_id: str) -> bool:
         message_filter: Dict[str, Any] = {

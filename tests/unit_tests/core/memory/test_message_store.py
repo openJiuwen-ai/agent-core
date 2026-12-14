@@ -17,7 +17,8 @@ from openjiuwen.core.memory.manage.mem_model.db_model import create_tables
 from openjiuwen.core.memory.manage.mem_model.sql_message_store import SqlMessageStore
 from openjiuwen.core.memory.manage.mem_model.message_manager import MessageManager, MessageAddRequest
 from openjiuwen.core.foundation.llm.schema.message import UserMessage, AssistantMessage, SystemMessage
-from openjiuwen.core.common.exception.errors import ExecutionError
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.exception.errors import ExecutionError, build_error
 from openjiuwen.core.memory.long_term_memory import LongTermMemory
 from openjiuwen.core.memory.config.config import MemoryEngineConfig, AgentMemoryConfig
 from openjiuwen.core.foundation.store.kv.in_memory_kv_store import InMemoryKVStore
@@ -425,6 +426,35 @@ class TestLongTermMemoryMessageStore:
             session_id="session_ltm3",
         )
         assert len(recent) == 0
+
+
+class _FailingMessageStore:
+    async def get_message_by_id(self, message_id):
+        raise build_error(
+            StatusCode.MEMORY_GET_MEMORY_EXECUTION_ERROR,
+            memory_type="message",
+            error_msg="database unavailable",
+        )
+
+
+class TestMessageManagerGetById:
+    @pytest.mark.asyncio
+    async def test_missing_message_returns_none(self, message_manager):
+        assert await message_manager.get_by_id("msg_missing") is None
+
+    @pytest.mark.asyncio
+    async def test_other_store_error_is_not_treated_as_missing(self):
+        manager = MessageManager(store=_FailingMessageStore())
+        with pytest.raises(ExecutionError):
+            await manager.get_by_id("msg-x")
+
+    @pytest.mark.asyncio
+    async def test_not_found_error_message_contains_message_id(self, sql_message_store):
+        with pytest.raises(ExecutionError) as exc_info:
+            await sql_message_store.get_message_by_id("msg_missing")
+        text = str(exc_info.value)
+        assert "msg_missing" in text
+        assert "<missing:" not in text
 
 
 if __name__ == "__main__":

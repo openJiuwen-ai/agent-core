@@ -114,8 +114,8 @@ class SqlMessageStore(BaseMessageStore):
         
         if not messages:
             raise build_error(
-                StatusCode.MEMORY_GET_MEMORY_EXECUTION_ERROR,
-                reason=f"Message with id {message_id} not found")
+                StatusCode.MEMORY_MESSAGE_NOT_FOUND,
+                message_id=message_id)
         
         message_data = messages[0]
         
