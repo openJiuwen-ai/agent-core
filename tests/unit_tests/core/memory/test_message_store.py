@@ -18,7 +18,7 @@ from openjiuwen.core.memory.manage.mem_model.sql_message_store import SqlMessage
 from openjiuwen.core.memory.manage.mem_model.message_manager import MessageManager, MessageAddRequest
 from openjiuwen.core.foundation.llm.schema.message import UserMessage, AssistantMessage, SystemMessage
 from openjiuwen.core.common.exception.codes import StatusCode
-from openjiuwen.core.common.exception.errors import ExecutionError, build_error
+from openjiuwen.core.common.exception.errors import ExecutionError, ValidationError, build_error
 from openjiuwen.core.memory.long_term_memory import LongTermMemory
 from openjiuwen.core.memory.config.config import MemoryEngineConfig, AgentMemoryConfig
 from openjiuwen.core.foundation.store.kv.in_memory_kv_store import InMemoryKVStore
@@ -450,7 +450,7 @@ class TestMessageManagerGetById:
 
     @pytest.mark.asyncio
     async def test_not_found_error_message_contains_message_id(self, sql_message_store):
-        with pytest.raises(ExecutionError) as exc_info:
+        with pytest.raises(ValidationError) as exc_info:
             await sql_message_store.get_message_by_id("msg_missing")
         text = str(exc_info.value)
         assert "msg_missing" in text
