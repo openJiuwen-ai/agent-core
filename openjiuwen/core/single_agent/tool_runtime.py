@@ -18,8 +18,9 @@ import anyio
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.tool.base import Tool, ToolBackgroundConfig, ToolCard
-from openjiuwen.core.foundation.tool.registry import ToolRegistry
+from openjiuwen.core.single_agent.tool_registry import ToolRegistry
 from openjiuwen.core.foundation.tool.schema import ToolOutput
+from openjiuwen.core.sys_operation._process_owner import process_tree_ownership_enabled
 from openjiuwen.core.sys_operation.execution_environment import ExecutionEnvironment, execution_environment_scope
 from openjiuwen.core.sys_operation.managed_shell import ManagedShellRun, wait_for_cleanup
 
@@ -158,7 +159,7 @@ class ToolRuntime:
     def _foreground_wait(tool: Tool, policy: ToolBackgroundConfig, inputs: dict[str, Any]) -> float | None:
         if background_request_value(tool, inputs) is True:
             return 0.0
-        if not policy.allow_auto_background:
+        if not policy.allow_auto_background or not process_tree_ownership_enabled():
             return None
         threshold = policy.auto_background_after_ms
         return threshold / 1000 if threshold is not None and threshold > 0 else None

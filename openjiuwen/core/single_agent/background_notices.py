@@ -15,7 +15,7 @@ from openjiuwen.core.foundation.llm.schema.message import (
     ToolMessage,
     UserMessage,
 )
-from openjiuwen.core.foundation.tool.runtime import ToolRuntime, ToolTaskCompleted
+from openjiuwen.core.single_agent.tool_runtime import ToolRuntime, ToolTaskCompleted
 
 if TYPE_CHECKING:
     from openjiuwen.core.context_engine.base import ModelContext

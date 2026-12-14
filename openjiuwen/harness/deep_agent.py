@@ -83,6 +83,7 @@ from openjiuwen.core.session.stream.base import (
 from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
 from openjiuwen.core.single_agent.agents.react_agent import ReActAgent, ReActAgentConfig
 from openjiuwen.core.single_agent.base import BaseAgent
+from openjiuwen.core.single_agent.interrupt.state import INTERRUPTION_KEY
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     AgentCallbackEvent,
@@ -109,7 +110,7 @@ from openjiuwen.harness.schema.config import (
     DeepAgentConfig,
     resolve_inner_react_max_iterations,
 )
-from openjiuwen.core.foundation.tool.runtime import ToolRuntime, ToolTaskCompleted
+from openjiuwen.core.single_agent.tool_runtime import ToolRuntime, ToolTaskCompleted
 from openjiuwen.core.single_agent.background_notices import BackgroundNoticeArbiter
 from openjiuwen.harness.schema.interaction import (
     ActiveInteractionRound,
@@ -4484,6 +4485,7 @@ class DeepAgent(BaseAgent):
         proposal_succeeded = False
         proposal_result = None
         next_work = None
+        waiting_for_input: bool | None = None
         self._invoke_active = True
         try:
             coordinator, controller = await self.prepare_interaction_task_loop(session)
@@ -4539,6 +4541,8 @@ class DeepAgent(BaseAgent):
                         else 600.0
                     )
                     result = await controller.wait_round_completion(timeout=timeout)
+                # The round has resolved its input state even if output delivery later fails.
+                waiting_for_input = result.get("result_type") == "interrupt"
                 result = await self._trigger_turn_complete(ctx, session, result)
                 await self._write_round_result_to_stream(result, session)
                 invoke_inputs.result = result
@@ -4558,12 +4562,13 @@ class DeepAgent(BaseAgent):
             self.save_state(session)
             self.clear_state(session)
             proposal_succeeded = True
-            return RoundOutcome(next_work=next_work, waiting_for_input=result.get("result_type") == "interrupt")
+            return RoundOutcome(next_work=next_work, waiting_for_input=waiting_for_input)
         except Exception as exc:
             logger.exception("[DeepAgent] interaction round execution failed")
             return RoundOutcome(
                 error_code="round_execution_error",
                 error_message=str(exc) or "interaction round execution failed",
+                waiting_for_input=waiting_for_input,
             )
         finally:
             if proposal_binding is not None:
@@ -4759,6 +4764,18 @@ class DeepAgent(BaseAgent):
 
     def _background_round_eligible(self) -> bool:
         return self.has_pending_background_notices() and not self._background_waiting_for_input
+
+    def _sync_background_input_state(self, session: Session, outcome: RoundOutcome | None) -> None:
+        """Use the round result, or check for a pending interrupt after failure or cancellation."""
+        if outcome is not None and outcome.waiting_for_input is not None:
+            self._background_waiting_for_input = outcome.waiting_for_input
+        elif outcome is None or outcome.error_code is not None:
+            # ReAct may have consumed the reply or committed another interrupt
+            # before the model or the output stream failed.
+            try:
+                self._background_waiting_for_input = session.get_state(INTERRUPTION_KEY) is not None
+            except Exception:
+                logger.warning("[DeepAgent] Cannot read interrupt state, keeping previous input status", exc_info=True)
 
     def _request_background_output(self) -> None:
         callback, notices = self._background_turn_wakeup, self._background_notices
@@ -5485,13 +5502,14 @@ class DeepAgent(BaseAgent):
                 if started is None:
                     return
 
-            outcome: RoundOutcome = await self.run_one_round(
-                work, task_id, session
-            )
+            outcome: RoundOutcome | None = None
+            try:
+                outcome = await self.run_one_round(work, task_id, session)
+            finally:
+                if self._is_interaction_running():
+                    self._sync_background_input_state(session, outcome)
             if not self._is_interaction_running():
                 return
-            if outcome.waiting_for_input is not None:
-                self._background_waiting_for_input = outcome.waiting_for_input
             if outcome.next_work is not None and work.kind != "background":
                 self._event_manager.push_user(outcome.next_work)
                 continuation_enqueued = True

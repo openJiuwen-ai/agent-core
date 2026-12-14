@@ -236,12 +236,18 @@ class PosixProcessOwner:
             self._closed = True
 
 
+def process_tree_ownership_enabled() -> bool:
+    """Return whether local commands may run in an owned process tree."""
+    return os.name == "nt" or os.getenv("JW_START_NEW_SESSION", "true").strip().lower() not in {
+        "0", "false", "no", "off",
+    }
+
+
 def create_process_owner() -> ProcessOwner | None:
+    if not process_tree_ownership_enabled():
+        return None
     if os.name == "nt":
         from openjiuwen.core.sys_operation._windows_process_job import WindowsProcessJob
 
         return WindowsProcessJob()
-    if os.getenv("JW_START_NEW_SESSION", "true").strip().lower() in {"0", "false", "no", "off"}:
-        # Preserve the explicit opt-out; never signal the host's shared group.
-        return None
     return PosixProcessOwner()

@@ -24,7 +24,6 @@ from openjiuwen.core.foundation.tool.mcp.client.sse_client import SseClient
 from openjiuwen.core.foundation.tool.mcp.client.stdio_client import StdioClient
 from openjiuwen.core.foundation.tool.mcp.client.openapi_client import OpenApiClient
 from openjiuwen.core.foundation.tool.mcp.client.streamable_http_client import StreamableHttpClient
-from openjiuwen.core.foundation.tool.registry import ToolRegistry
 from openjiuwen.core.foundation.tool.schema import ToolInfo, ToolOutput, ToolTimeoutResult
 from openjiuwen.core.foundation.tool.service_api.restful_api import RestfulApi, RestfulApiCard
 from openjiuwen.core.foundation.tool.tool import tool
@@ -46,7 +45,6 @@ __all__ = [
     # for tool info/tool call
     "ToolCard",
     "ToolBackgroundConfig",
-    "ToolRegistry",
     "ToolExposure",
     "ToolExecution",
     "ClientToolResult",

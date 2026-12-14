@@ -25,9 +25,10 @@ from openjiuwen.core.common.utils.schema_utils import SchemaUtils
 from openjiuwen.core.foundation.llm import ToolMessage, ToolCall
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.foundation.tool import Tool
-from openjiuwen.core.foundation.tool import ToolCard, ToolExposure, ToolRegistry
+from openjiuwen.core.foundation.tool import ToolCard, ToolExposure
 from openjiuwen.core.foundation.tool.base import render_tool_output
-from openjiuwen.core.foundation.tool.runtime import (
+from openjiuwen.core.single_agent.tool_registry import ToolRegistry
+from openjiuwen.core.single_agent.tool_runtime import (
     BackgroundLaunch, ToolExecutionContext, ToolRuntime, background_request_value,
 )
 from openjiuwen.core.foundation.tool.schema import ToolOutput

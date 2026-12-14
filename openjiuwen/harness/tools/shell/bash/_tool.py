@@ -22,7 +22,7 @@ from typing import (
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import sys_operation_logger
 from openjiuwen.core.foundation.tool.base import Tool, ToolBackgroundConfig
-from openjiuwen.core.foundation.tool.runtime import current_tool_execution
+from openjiuwen.core.single_agent.tool_runtime import current_tool_execution
 from openjiuwen.core.sys_operation import SysOperation
 from openjiuwen.core.sys_operation.managed_shell import managed_shell_scope, supports_managed_shell
 from openjiuwen.harness.prompts.tools import build_tool_card
