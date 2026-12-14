@@ -37,6 +37,26 @@ def _expert(root, name, description="Reconcile invoices", **fields):
     return manifest
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("budget", "supported"), [(6, True), (7, True), (8, False)])
+async def test_build_budget_counts_skill_and_expert_metadata(tmp_path, budget, supported):
+    skills, experts = tmp_path / "skills", tmp_path / "experts"
+    experts.mkdir()
+    _skill(skills, "ledger", "one")
+    config = _config(tmp_path, [("skill", skills), ("expert", experts)]).model_dump()
+    config["retrieval"]["prompt"]["context_window_tokens"] = budget * 100
+    runtime = SymphonyRuntime(None, SymphonyConfig.model_validate(config))
+    try:
+        assert not runtime.retrieval.status()["build_supported"]
+        _expert(experts / "ledger", "ledger", "two")
+        # "- ledger: one" and "- ledger: two" occupy 27 characters including the newline.
+        assert runtime.retrieval.status()["build_supported"] is supported
+        assert not runtime.retrieval.status(disabled_capability_ids=["ledger"])["build_supported"]
+        assert not runtime.retrieval.artifact_root.exists()
+    finally:
+        await runtime.aclose()
+
+
 class _HandoffModel(GraphModel):
     model_config = SimpleNamespace(model_name="handoff-fixture")
 

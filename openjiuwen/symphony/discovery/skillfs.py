@@ -488,8 +488,7 @@ class SkillFS:
         if refresh:
             self._refresh()
         documents = tuple(sorted(self._artifact.items, key=lambda item: (item.worker_id.casefold(), item.worker_id)))
-        rendered = "\n".join(f"- {item.worker_id}: {' '.join(item.description.split())}" for item in documents)
-        estimated = _estimate_tokens(rendered)
+        estimated = estimate_candidate_tokens((item.worker_id, item.description) for item in documents)
         small = estimated < self._settings.prompt.candidate_budget_tokens
         selected = documents if small else self._large_prompt_items(documents)
         mode = (
@@ -968,8 +967,10 @@ def _join_path(parent: str, segment: str) -> str:
     return f"/{segment}" if parent == "/" else f"{parent}/{segment}"
 
 
-def _estimate_tokens(value: str) -> int:
-    return max(0, (len(str(value or "")) + 3) // 4)
+def estimate_candidate_tokens(candidates: Iterable[tuple[str, str]]) -> int:
+    """Estimate the token cost of newline-separated candidate metadata rows."""
+    rendered = "\n".join(f"- {identifier}: {' '.join(description.split())}" for identifier, description in candidates)
+    return (len(rendered) + 3) // 4
 
 
 __all__ = [
