@@ -481,3 +481,17 @@ async def test_end_template_019():
     assert result.result.get('response') == "输出:1+2=3", \
         f"Expected '输出:1+2=3' as response, got: {result.result.get('response')}"
     print(result)
+
+
+def test_template_utils_render_template_preserves_boundaries_and_literal_dollars():
+    """TemplateUtils.render_template must keep {{...}} boundaries and not expand literal $vars."""
+    from openjiuwen.core.workflow.components.flow.end_comp import TemplateUtils
+
+    assert TemplateUtils.render_template("{{name}}_id", {"name": "alice"}) == "alice_id"
+    assert TemplateUtils.render_template("{{a}}{{b}}", {"a": "foo", "b": "bar"}) == "foobar"
+    assert (
+        TemplateUtils.render_template("Price: $price for {{item}}", {"price": "99", "item": "book"})
+        == "Price: $price for book"
+    )
+    assert TemplateUtils.render_template("Hello {{missing}}", {}) == "Hello {{missing}}"
+    assert TemplateUtils.render_template("{{a}}", {"a": "{{b}}", "b": "expanded"}) == "{{b}}"

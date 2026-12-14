@@ -477,9 +477,13 @@ class TemplateUtils:
         if not isinstance(inputs, dict):
             raise TypeError("inputs must be a dict")
 
-        template = template.replace("{{", "$").replace("}}", "")
-        t = string.Template(template)
-        return t.safe_substitute(**inputs)
+        def _replace(match: re.Match) -> str:
+            key = match.group(1)
+            if key in inputs:
+                return str(inputs[key])
+            return match.group(0)
+
+        return re.sub(r"\{\{([^{}]+)\}\}", _replace, template)
 
     @staticmethod
     def render_template_to_list(template: str) -> list[str | Any]:
