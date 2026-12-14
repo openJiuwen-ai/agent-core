@@ -292,6 +292,8 @@ Settings written for Chat Completions are translated:
 
 Tools of a type other than `function` (`web_search`, `mcp`, ...) are sent unchanged; whether they work depends on the provider.
 
+`init_model(api_mode=...)` and `ReActAgentConfig.configure_model_client(api_mode=...)` choose the mode; left unset, it is Chat Completions. In Responses mode a GLM Chat Completions base (`.../paas/v4` on `open.bigmodel.cn` or `api.z.ai`) is refused when the client is built, and the error names GLM's Responses base. A 404 or 405 from `/responses` adds a hint to check `api_base`.
+
 **Parameters**:
 
 * **model_config** (ModelRequestConfig): Model request parameters.
