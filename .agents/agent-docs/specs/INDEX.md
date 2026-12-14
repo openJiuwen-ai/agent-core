@@ -18,6 +18,7 @@ generated: true
 | [agent_teams](#module-agent_teams) |
 | [core/context_engine](#module-core-context_engine) |
 | [core/controller](#module-core-controller) |
+| [core/foundation/llm](#module-core-foundation-llm) |
 | [core/runner/drunner/dmessage_queue](#module-core-runner-drunner-dmessage_queue) |
 | [core/session](#module-core-session) |
 | [core/session/checkpointer](#module-core-session-checkpointer) |
@@ -87,6 +88,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_runtime-data-compatibility](core_runtime/S_01_runtime-data-compatibility.md) | S | 运行时身份、持久化与流式结束兼容规约 | alan_cheng | — |
+
+<a id="module-core-foundation-llm"></a>
+
+## core/foundation/llm
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_01_openai-decisions](foundation_llm/S_01_openai-decisions.md) | S | OpenAI 原生 Decisions 客户端 | doujzc | — |
 
 <a id="module-core-runner-drunner-dmessage_queue"></a>
 

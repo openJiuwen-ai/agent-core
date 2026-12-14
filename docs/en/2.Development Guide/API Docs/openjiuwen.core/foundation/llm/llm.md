@@ -10,6 +10,28 @@
 
 ---
 
+## OpenAI Decisions
+
+Install `openjiuwen[openai-decisions]` to use OpenAI's native `POST /v1/decisions`. One request evaluates predicate, choice or score questions against the same input and returns each answer or refusal in question order.
+
+```python
+import os
+
+from openjiuwen.core.foundation.llm.decisions import OpenAIDecisionsClient
+
+
+async def classify():
+    async with OpenAIDecisionsClient(api_key=os.environ["OPENAI_API_KEY"]) as client:
+        result = await client.create(
+            model="gpt-6-luna",
+            input="I was charged twice.",
+            questions=[{"type": "predicate", "name": "billing", "instructions": "Is this a billing issue?"}],
+        )
+        return result.answers[0]
+```
+
+`create()` returns the OpenAI SDK's typed `Decision`, including probabilities and token usage. `create_raw()` returns the original JSON for consumers that validate provider fields themselves. Supply an API base including the version prefix, such as `https://api.openai.com/v1`. A caller-supplied HTTP transport stays open on context exit. The default retry count is zero.
+
 ## Jev System One typed evaluations
 
 `JevSystemOneClient` calls `POST /v1/systemone` directly. System One accepts a shared `state` plus typed `NoulQuestion`, `ChoiceQuestion`, or `ScoreQuestion` objects and returns typed answers. Because this is not the messages-in/assistant-message-out chat protocol, the client is instantiated directly and is not selected through `Model`, `ModelClientConfig`, or the model-client registry.

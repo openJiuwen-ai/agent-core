@@ -125,6 +125,7 @@ jiuwen-memory = ["JiuwenMemory>=0.1.0", "httpx>=0.24"]
 agentarts = ["agentarts-sdk>=0.1.2,<0.2"]
 claude = ["claude-agent-sdk>=0.2.121,<0.3"]
 codex = ["openai-codex>=0.144.4"]
+openai-decisions = ["openai>=3.57.0"]
 # The SDK has only ever published pre-releases; the lower bound names one so
 # PEP 440 lets a resolver pick it up at all. Import name stays `deepseek_harness`.
 dsh = ["deepseek-harness-sdk>=0.1.5rc1"]

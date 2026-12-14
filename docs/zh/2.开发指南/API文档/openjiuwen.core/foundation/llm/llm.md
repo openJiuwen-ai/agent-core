@@ -10,6 +10,28 @@
 
 ---
 
+## OpenAI Decisions
+
+安装 `openjiuwen[openai-decisions]` 后，可通过原生 `POST /v1/decisions` 在一次请求中对同一输入提交 predicate、choice 和 score 问题。结果按问题顺序返回，每题可独立拒答。
+
+```python
+import os
+
+from openjiuwen.core.foundation.llm.decisions import OpenAIDecisionsClient
+
+
+async def classify():
+    async with OpenAIDecisionsClient(api_key=os.environ["OPENAI_API_KEY"]) as client:
+        result = await client.create(
+            model="gpt-6-luna",
+            input="I was charged twice.",
+            questions=[{"type": "predicate", "name": "billing", "instructions": "Is this a billing issue?"}],
+        )
+        return result.answers[0]
+```
+
+`create()` 返回 OpenAI SDK 的 `Decision`，包含各题的答案、概率和 token 用量。`create_raw()` 返回原始 JSON，供调用方自行校验服务端字段。`api_base` 包含版本路径，例如 `https://api.openai.com/v1`。退出上下文时，由调用方传入的 HTTP 连接继续由调用方管理。默认重试次数为零。
+
 ## Jev System One 类型化评估
 
 `JevSystemOneClient` 直接调用 `POST /v1/systemone`。System One 接收共享的 `state`，以及 `NoulQuestion`、`ChoiceQuestion` 或 `ScoreQuestion` 类型化问题，并返回对应的类型化答案。由于它不是“消息输入、AssistantMessage 输出”的聊天协议，因此客户端直接实例化，不通过 `Model`、`ModelClientConfig` 或模型客户端注册表选择。
