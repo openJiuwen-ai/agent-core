@@ -46,6 +46,7 @@ from typing import Any, AsyncIterator, Literal, Optional, Union
 import httpx
 import pytest_asyncio
 
+from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client import OpenAIAccountModelClient
 from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
 
 REDACTED = "<redacted>"
@@ -306,12 +307,17 @@ def install_fake_server(monkeypatch, server: FakeModelServer) -> FakeModelServer
 async def reset_model_client_caches() -> None:
     """Forget shared model connections and image-support verdicts left by other tests.
 
-    A cached OpenAI SDK client keeps the transport it was built with, so a
-    client built before ``install_fake_server`` would miss the fake server.
+    A cached HTTP client keeps the transport it was built with, so a client
+    built before ``install_fake_server`` would miss the fake server, and one
+    built during a test would send a later test's requests to that test's
+    server. This closes every shared model client: Chat's OpenAI SDK clients
+    and the API-key Responses clients (``OpenAIModelClient.aclose``), and the
+    ChatGPT-login Responses clients (``OpenAIAccountModelClient.aclose``).
     """
     from openjiuwen.harness.image_modality_probe import reset_image_support_cache
 
     await OpenAIModelClient.aclose()
+    await OpenAIAccountModelClient.aclose()
     reset_image_support_cache()
 
 

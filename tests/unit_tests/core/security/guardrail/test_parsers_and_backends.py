@@ -139,6 +139,22 @@ class TestBertBinaryParser:
         assert result.risk_level == RiskLevel.SAFE
 
     @staticmethod
+    def test_parse_with_extreme_logits_numerical_stability():
+        """Regression test: large positive/negative logits must not overflow or misclassify as SAFE."""
+        parser = BertBinaryParser()
+        neg_attack = parser.parse({"logits": [-1000.0, -990.0]})
+        assert neg_attack.has_risk is True
+        assert neg_attack.risk_level == RiskLevel.HIGH
+
+        pos_attack = parser.parse({"logits": [0.0, 800.0]})
+        assert pos_attack.has_risk is True
+        assert pos_attack.risk_level == RiskLevel.HIGH
+
+        pos_safe = parser.parse({"logits": [800.0, 0.0]})
+        assert pos_safe.has_risk is False
+        assert pos_safe.risk_level == RiskLevel.SAFE
+
+    @staticmethod
     def test_parse_with_probabilities_attack():
         """Test parsing with probabilities predicting attack."""
         parser = BertBinaryParser()

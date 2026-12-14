@@ -111,6 +111,31 @@ async def test_resume_without_launcher_keeps_ticket():
     assert "wf_1" in ctl._paused  # parked until a launcher exists
 
 
+class _FailingLauncher:
+    def __init__(self):
+        self.relaunched = 0
+
+    def relaunch(self, inputs, session_id):
+        self.relaunched += 1
+        raise RuntimeError("relaunch boom")
+
+
+@pytest.mark.asyncio
+async def test_resume_relaunch_failure_keeps_ticket():
+    """A failed relaunch must keep the ticket parked and report not dispatched."""
+    ctl = BackgroundTaskController()
+    ctl.register(_make_handle("wf_1"))
+    await ctl.pause("wf_1")
+    launcher = _FailingLauncher()
+    ctl.set_launcher(launcher)
+
+    ok = await ctl.resume("wf_1")
+
+    assert ok is False
+    assert launcher.relaunched == 1
+    assert "wf_1" in ctl._paused  # parked for a retry with a working launcher
+
+
 # ---------------------------------------------------------------------------
 # Per-run launcher routing (C3): each run's ticket carries its launching tool;
 # resume routes home instead of always using the single global slot.

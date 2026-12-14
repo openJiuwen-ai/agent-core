@@ -140,6 +140,31 @@ def test_missing_host_version_is_a_distinct_error() -> None:
     assert codes["needs-host"] == StatusCode.EXTENSION_HOST_VERSION_MISSING
 
 
+def test_disabled_package_skips_host_and_dependency_enable_conditions() -> None:
+    from dataclasses import replace
+
+    disabled = replace(
+        make_manifest("disabled", host=">=9.0.0", requires=(PackageDependency("missing", ">=1.0.0"),)),
+        enable=False,
+    )
+    result = resolve_install_set((disabled,), active=(), host_version="1.0.0", conflict_detection=True)
+
+    assert result.rejected == ()
+    assert result.ordered == (disabled,)
+
+
+def test_enabled_package_cannot_use_disabled_batch_dependency() -> None:
+    from dataclasses import replace
+
+    base = replace(make_manifest("base"), enable=False)
+    child = make_manifest("child", requires=(PackageDependency("base", ">=1.0.0"),))
+    result = resolve_install_set((base, child), active=(), host_version="1.0.0", conflict_detection=True)
+
+    assert result.ordered == (base,)
+    assert result.rejected[0].package_id == "child"
+    assert result.rejected[0].error.status == StatusCode.EXTENSION_DEPENDENCY_NOT_MET
+
+
 def test_active_dependency_version_mismatch_is_rejected() -> None:
     active = (make_active("base", "1.0.0"),)
     result = resolve_install_set(

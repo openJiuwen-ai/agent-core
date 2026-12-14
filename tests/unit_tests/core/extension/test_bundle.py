@@ -17,6 +17,8 @@ from openjiuwen.core.extension.bundle import (
     dependency_levels,
     read_bundle_spec,
 )
+from openjiuwen.core.extension.conflicts import detect_conflicts
+from openjiuwen.core.extension.manifest import load_manifest
 
 
 def _write_member(root: Path, package_id: str, *, domain: str = "agentserver", requires=None) -> None:
@@ -100,6 +102,48 @@ def test_bundle_rejects_a_self_dependency(tmp_path: Path) -> None:
     with pytest.raises(ExtensionFailure) as error:
         dependency_levels(spec)
     assert error.value.status is StatusCode.EXTENSION_DEPENDENCY_CYCLE
+
+
+def test_conflict_aware_bundle_defers_disabled_member_dependencies(tmp_path: Path) -> None:
+    root = _write_bundle(tmp_path / "bundle", ["plugins/a", "plugins/b"])
+    _write_member(root / "plugins/a", "demo.a", requires=[("demo.a", ""), ("demo.b", ">=2.0.0")])
+    _write_member(root / "plugins/b", "demo.b")
+    path = root / "plugins/a/manifest.json"
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["enable"] = False
+    path.write_text(json.dumps(raw), encoding="utf-8")
+
+    with pytest.raises(ExtensionFailure) as error:
+        read_bundle_spec(root)
+    assert error.value.status is StatusCode.EXTENSION_DEPENDENCY_NOT_MET
+    spec = read_bundle_spec(root, conflict_detection=True)
+    assert not spec.members[0].enable
+    assert dependency_levels(spec) == (spec.members,)
+
+
+def test_disabled_dependency_precedes_its_version_mismatch(tmp_path: Path) -> None:
+    root = _write_bundle(tmp_path / "bundle", ["plugins/a", "plugins/b"])
+    _write_member(root / "plugins/a", "demo.a", requires=[("demo.b", ">=2.0.0")])
+    _write_member(root / "plugins/b", "demo.b")
+    path = root / "plugins/b/manifest.json"
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["enable"] = False
+    raw["package"]["version"] = "1.5.0"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+
+    with pytest.raises(ExtensionFailure) as error:
+        read_bundle_spec(root)
+    assert error.value.status is StatusCode.EXTENSION_DEPENDENCY_NOT_MET
+    spec = read_bundle_spec(root, conflict_detection=True)
+    assert spec.members[0].requires == (("demo.b", ">=2.0.0"),)
+    issue, = detect_conflicts([load_manifest(member.root) for member in spec.members], {})
+    assert "尚未开启" in issue.public()["message"]
+    assert issue.options == ("demo.a",)
+    raw["enable"] = True
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ExtensionFailure) as error:
+        read_bundle_spec(root, conflict_detection=True)
+    assert error.value.status is StatusCode.EXTENSION_DEPENDENCY_NOT_MET
 
 
 def test_bundle_rejects_a_version_mismatch_between_members(tmp_path: Path) -> None:

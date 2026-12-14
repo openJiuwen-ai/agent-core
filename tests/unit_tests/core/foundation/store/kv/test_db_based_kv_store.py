@@ -1,0 +1,101 @@
+# -*- coding: UTF-8 -*-
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+
+import pytest
+import pytest_asyncio
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from openjiuwen.core.foundation.store import DbBasedKVStore
+
+
+@pytest_asyncio.fixture
+async def kv_store(tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'kv.db'}")
+    store = DbBasedKVStore(engine)
+    yield store
+    await engine.dispose()
+
+
+class TestExclusiveSet:
+    @pytest.mark.asyncio
+    async def test_fresh_key_succeeds(self, kv_store):
+        assert await kv_store.exclusive_set("lock:fresh", "owner-1", expiry=60) is True
+
+    @pytest.mark.asyncio
+    async def test_active_lock_refused(self, kv_store):
+        assert await kv_store.exclusive_set("lock:live", "owner-1", expiry=60) is True
+        assert await kv_store.exclusive_set("lock:live", "owner-2", expiry=60) is False
+
+    @pytest.mark.asyncio
+    async def test_expired_lock_allows_takeover(self, kv_store):
+        assert await kv_store.exclusive_set("lock:expired", "owner-1", expiry=-1) is True
+        assert await kv_store.exclusive_set("lock:expired", "owner-2", expiry=60) is True
+
+    @pytest.mark.asyncio
+    async def test_plain_json_scalar_key_does_not_crash(self, kv_store):
+        """A key last written via set() with a plain JSON scalar holds no
+        exclusive-expiry envelope: exclusive_set must refuse it, not crash."""
+        await kv_store.set("lock:scalar", "42")
+        assert await kv_store.exclusive_set("lock:scalar", "owner-1", expiry=60) is False
+
+    @pytest.mark.asyncio
+    async def test_plain_json_array_key_does_not_crash(self, kv_store):
+        await kv_store.set("lock:array", "[1, 2]")
+        assert await kv_store.exclusive_set("lock:array", "owner-1", expiry=60) is False
+
+    @pytest.mark.asyncio
+    async def test_plain_dict_key_without_envelope_refused(self, kv_store):
+        await kv_store.set("lock:dict", '{"custom": 1}')
+        assert await kv_store.exclusive_set("lock:dict", "owner-1", expiry=60) is False
+
+    @pytest.mark.asyncio
+    async def test_dict_payload_with_non_numeric_expiry_refused(self, kv_store):
+        """A dict payload whose exclusive_expiry is not a number holds no
+        valid envelope: exclusive_set must refuse it, not raise TypeError
+        from the expiry comparison."""
+        await kv_store.set("lock:bad-expiry", '{"exclusive_expiry": "not-a-number"}')
+        assert await kv_store.exclusive_set("lock:bad-expiry", "owner-1", expiry=60) is False
+
+    @pytest.mark.asyncio
+    async def test_dict_payload_with_null_expiry_refused(self, kv_store):
+        await kv_store.set("lock:null-expiry", '{"exclusive_expiry": null}')
+        assert await kv_store.exclusive_set("lock:null-expiry", "owner-1", expiry=60) is False
+
+    @pytest.mark.asyncio
+    async def test_dict_payload_with_array_expiry_refused(self, kv_store):
+        await kv_store.set("lock:array-expiry", '{"exclusive_expiry": []}')
+        assert await kv_store.exclusive_set("lock:array-expiry", "owner-1", expiry=60) is False
+
+    @pytest.mark.asyncio
+    async def test_dict_payload_with_boolean_expiry_refused(self, kv_store):
+        """bool is an int subclass, but a JSON true/false expiry is not a valid
+        numeric expiry: exclusive_set must refuse and leave the plain value
+        untouched instead of silently converting the key into an envelope."""
+        await kv_store.set("lock:bool-expiry", '{"exclusive_expiry": true}')
+        assert await kv_store.exclusive_set("lock:bool-expiry", "owner-1", expiry=60) is False
+        await kv_store.set("lock:bool-expiry", '{"exclusive_expiry": false}')
+        assert await kv_store.exclusive_set("lock:bool-expiry", "owner-1", expiry=60) is False
+        # Refusal must not overwrite: no envelope value was written.
+        assert await kv_store.get("lock:bool-expiry") == ""
+
+    @pytest.mark.asyncio
+    async def test_dict_payload_with_non_finite_expiry_refused(self, kv_store):
+        """json.loads parses the non-standard NaN/Infinity constants into
+        floats: they are not valid finite expiry values, so exclusive_set must
+        refuse them instead of overwriting the plain value with an envelope."""
+        await kv_store.set("lock:nan-expiry", '{"exclusive_expiry": NaN}')
+        assert await kv_store.exclusive_set("lock:nan-expiry", "owner-1", expiry=60) is False
+        await kv_store.set("lock:neginf-expiry", '{"exclusive_expiry": -Infinity}')
+        assert await kv_store.exclusive_set("lock:neginf-expiry", "owner-1", expiry=60) is False
+        await kv_store.set("lock:inf-expiry", '{"exclusive_expiry": Infinity}')
+        assert await kv_store.exclusive_set("lock:inf-expiry", "owner-1", expiry=60) is False
+        # Refusal must not overwrite: no envelope value was written.
+        assert await kv_store.get("lock:nan-expiry") == ""
+
+    @pytest.mark.asyncio
+    async def test_plain_set_overwrites_envelope_then_refused(self, kv_store):
+        assert await kv_store.exclusive_set("lock:live", "owner-1", expiry=60) is True
+        # A plain set() replaces the envelope with a non-JSON value; reading it
+        # back must degrade to "refuse", not crash the caller.
+        await kv_store.set("lock:live", "plain")
+        assert await kv_store.exclusive_set("lock:live", "owner-2", expiry=60) is False

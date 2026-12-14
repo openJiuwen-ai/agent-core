@@ -55,6 +55,21 @@ def _ensure_llm_route_stream_writer_registered() -> None:
     _llm_route_stream_writer_framework_id = framework_id
 
 
+async def _close_client_stream(stream_iterator, stream_iterable) -> None:
+    """Close a client stream the reader has stopped reading.
+
+    Best effort: a failure while closing is logged so it cannot replace the
+    error, if any, that ended the stream.
+    """
+    close = getattr(stream_iterator, "aclose", None) or getattr(stream_iterable, "aclose", None)
+    if not callable(close):
+        return
+    try:
+        await close()
+    except Exception as exc:
+        llm_logger.warning("Failed to close LLM client stream: %s", exc)
+
+
 class Model:
     """Unified LLM invocation entry point
 
@@ -262,28 +277,16 @@ class Model:
             runtime_lease = await KVCacheModelHook.begin(self, kwargs, effective_model_name)
             succeeded = False
             accumulated_chunk: AssistantMessageChunk | None = None
-            stream_iterator: AsyncIterator[AssistantMessageChunk] | None = None
-            stream_iterable: AsyncIterator[AssistantMessageChunk] | None = None
+            stream_iterable = None
+            stream_iterator = None
             stream_closed = False
 
             async def _close_stream() -> None:
-                # Idempotent deterministic teardown of the underlying HTTP SSE
-                # response. Runs on watchdog timeout, consumer abort and
-                # cancellation alike so the connection never waits for GC.
                 nonlocal stream_closed
-                if stream_closed:
+                if stream_closed or (stream_iterator is None and stream_iterable is None):
                     return
                 stream_closed = True
-                close = (
-                    getattr(stream_iterator, "aclose", None)
-                    if stream_iterator is not None else None
-                ) or (
-                    getattr(stream_iterable, "aclose", None)
-                    if stream_iterable is not None else None
-                )
-                if callable(close):
-                    await close()
-
+                await _close_client_stream(stream_iterator, stream_iterable)
             try:
                 stream_iterable = self._client.stream(
                     messages=messages,
@@ -388,21 +391,11 @@ class Model:
                         )
                     yield chunk
             finally:
-                # Deterministic teardown on every abort path (consumer early
-                # exit, watchdog timeout, cancellation): close the underlying
-                # HTTP stream first, but never let a teardown failure or
-                # cancellation skip the KV-cache lease release below.
                 try:
-                    if not succeeded:
-                        try:
-                            await _close_stream()
-                        except Exception as close_error:
-                            llm_logger.debug(
-                                "LLM stream teardown after abort failed.",
-                                event_type=LogEventType.LLM_CALL_ERROR,
-                                model_name=effective_model_name,
-                                exception=str(close_error),
-                            )
+                    # The reader may stop early (break, error, cancel): close the
+                    # provider stream now instead of leaving its connection open
+                    # until garbage collection. A finished stream ignores this.
+                    await _close_stream()
                 finally:
                     await KVCacheModelHook.end(runtime_lease, succeeded=succeeded)
 

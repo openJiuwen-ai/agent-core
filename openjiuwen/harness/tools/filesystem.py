@@ -86,11 +86,11 @@ def _is_decode_error(message: str) -> bool:
     return any(marker in lowered for marker in _DECODE_ERROR_MARKERS)
 
 
-def _read_docx_text(file_path: str) -> str:
-    """Extract paragraphs and tables from a .docx file as Markdown-like text."""
+def _read_docx_text(source: str | bytes) -> str:
+    """Extract paragraphs and tables from a .docx path or raw bytes."""
     from docx import Document
 
-    document = Document(file_path)
+    document = Document(io.BytesIO(source) if isinstance(source, bytes) else source)
     parts: List[str] = []
 
     for paragraph in document.paragraphs:
@@ -124,12 +124,16 @@ def _read_docx_text(file_path: str) -> str:
     return "\n\n".join(parts)
 
 
-def _read_xlsx_text(file_path: str) -> str:
-    """Extract worksheet names, cells and rows from an .xlsx file as text."""
+def _read_xlsx_text(source: str | bytes) -> str:
+    """Extract worksheet names, cells and rows from an .xlsx path or raw bytes."""
     from openpyxl import load_workbook
 
     parts: List[str] = []
-    workbook = load_workbook(file_path, read_only=True, data_only=True)
+    workbook = load_workbook(
+        io.BytesIO(source) if isinstance(source, bytes) else source,
+        read_only=True,
+        data_only=True,
+    )
     try:
         for worksheet in workbook.worksheets:
             table_lines: List[str] = [f"## {worksheet.title}"]
@@ -992,14 +996,23 @@ class ReadFileTool(Tool):
 
     async def _read_office_doc(self, file_path: str, offset: int, limit: int) -> str:
         """Parse a .docx/.xlsx document and return its selected lines as text."""
-        try:
-            byte_len = os.stat(file_path).st_size
-        except OSError:
-            byte_len = 0
-        if byte_len > self.MAX_OFFICE_DOC_SIZE_BYTES:
+        # Read through the fs operation so the same sandbox check as text/PDF/image
+        # applies. Ask for at most MAX_OFFICE_DOC_SIZE_BYTES + 1 bytes; the local
+        # backend can then reject an oversized document without reading it in full.
+        res = await self.operation.fs().read_file(
+            file_path,
+            mode="bytes",
+            chunk_size=self.MAX_OFFICE_DOC_SIZE_BYTES + 1,
+        )
+        if res.code != StatusCode.SUCCESS.code:
+            raise RuntimeError(res.message)
+        raw_content = res.data.content if res.data else b""
+        if not isinstance(raw_content, bytes):
+            raise RuntimeError("Office document content is not bytes")
+        if len(raw_content) > self.MAX_OFFICE_DOC_SIZE_BYTES:
             raise RuntimeError(
                 f"Office document '{os.path.basename(file_path)}' "
-                f"({byte_len // 1024 // 1024} MB) exceeds the maximum allowed size "
+                "exceeds the maximum allowed size "
                 f"({self.MAX_OFFICE_DOC_SIZE_BYTES // 1024 // 1024} MB). "
                 "Office documents are parsed in their entirety and cannot be read in portions. "
                 "Consider splitting the document or converting to a smaller format."
@@ -1008,9 +1021,9 @@ class ReadFileTool(Tool):
         ext = os.path.splitext(file_path.lower())[1]
         try:
             if ext == ".docx":
-                content = await asyncio.to_thread(_read_docx_text, file_path)
+                content = await asyncio.to_thread(_read_docx_text, raw_content)
             elif ext == ".xlsx":
-                content = await asyncio.to_thread(_read_xlsx_text, file_path)
+                content = await asyncio.to_thread(_read_xlsx_text, raw_content)
             else:
                 raise RuntimeError(f"Unsupported Office document format: {ext}")
         except ImportError as exc:

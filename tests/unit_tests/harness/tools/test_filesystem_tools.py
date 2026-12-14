@@ -18,7 +18,7 @@ import pytest_asyncio
 from PIL import Image
 
 from openjiuwen.core.runner import Runner
-from openjiuwen.core.sys_operation import SysOperationCard, OperationMode, LocalWorkConfig
+from openjiuwen.core.sys_operation import SysOperation, SysOperationCard, OperationMode, LocalWorkConfig
 from openjiuwen.core.sys_operation.cwd import get_cwd, set_cwd, set_workspace
 from openjiuwen.harness.prompts.tools.filesystem import (
     get_glob_input_params,
@@ -47,6 +47,18 @@ def temp_dir():
     dir_path = tempfile.mkdtemp()
     yield dir_path
     shutil.rmtree(dir_path)
+
+
+@pytest.fixture
+def sandboxed_sys_op(temp_dir):
+    sandbox = os.path.join(temp_dir, "sandbox")
+    os.makedirs(sandbox)
+    card = SysOperationCard(
+        id="test_ac10_sandbox_op",
+        mode=OperationMode.LOCAL,
+        work_config=LocalWorkConfig(sandbox_root=[sandbox], restrict_to_sandbox=True),
+    )
+    return SysOperation(card), sandbox
 
 
 @pytest_asyncio.fixture(name="sys_op")
@@ -1926,3 +1938,62 @@ async def test_read_file_utf8_skips_encoding_detection(sys_op, temp_dir, monkeyp
 
     assert result.success is True
     assert "第一行" in result.data["content"]
+
+
+def _write_office_document(file_path: str, suffix: str, content: str) -> None:
+    if suffix == ".docx":
+        from docx import Document
+
+        document = Document()
+        document.add_paragraph(content)
+        document.save(file_path)
+        return
+
+    from openpyxl import Workbook
+
+    workbook = Workbook()
+    workbook.active.append([content])
+    workbook.save(file_path)
+
+
+@pytest.mark.parametrize("suffix", [".docx", ".xlsx"])
+@pytest.mark.asyncio
+async def test_read_file_office_document_rejects_outside_sandbox(sandboxed_sys_op, temp_dir, suffix):
+    operation, _ = sandboxed_sys_op
+    outside = os.path.join(temp_dir, "outside")
+    os.makedirs(outside)
+    file_path = os.path.join(outside, f"secret{suffix}")
+    _write_office_document(file_path, suffix, "TOP-SECRET-OFFICE-CONTENT")
+
+    result = await ReadFileTool(operation).invoke({"file_path": file_path})
+
+    assert result.success is False
+    assert "outside sandbox" in (result.error or "")
+    assert "TOP-SECRET-OFFICE-CONTENT" not in str(result.data or "")
+
+
+@pytest.mark.parametrize("suffix", [".docx", ".xlsx"])
+@pytest.mark.asyncio
+async def test_read_file_office_document_inside_sandbox(sandboxed_sys_op, suffix):
+    operation, sandbox = sandboxed_sys_op
+    file_path = os.path.join(sandbox, f"inside{suffix}")
+    _write_office_document(file_path, suffix, "SANDBOX-OFFICE-CONTENT")
+
+    result = await ReadFileTool(operation).invoke({"file_path": file_path})
+
+    assert result.success is True
+    assert "SANDBOX-OFFICE-CONTENT" in result.data["content"]
+
+
+@pytest.mark.parametrize("suffix", [".docx", ".xlsx"])
+@pytest.mark.asyncio
+async def test_read_file_office_document_rejects_oversized(sandboxed_sys_op, monkeypatch, suffix):
+    operation, sandbox = sandboxed_sys_op
+    monkeypatch.setattr(ReadFileTool, "MAX_OFFICE_DOC_SIZE_BYTES", 16)
+    file_path = os.path.join(sandbox, f"large{suffix}")
+    _write_office_document(file_path, suffix, "OVERSIZED-OFFICE-CONTENT")
+
+    result = await ReadFileTool(operation).invoke({"file_path": file_path})
+
+    assert result.success is False
+    assert "exceeds the maximum allowed size" in (result.error or "")

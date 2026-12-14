@@ -222,6 +222,66 @@ async def test_exit_validates_action_value():
 
 
 @pytest.mark.asyncio
+async def test_exit_rejects_stringified_discard_changes():
+    """A stringified "false" is truthy in Python: it would skip the
+    confirmation gate and force-remove the worktree with uncommitted
+    changes (issue #2755). Only a real boolean may reach that path."""
+    set_current_session(
+        WorktreeSession(
+            original_cwd="/tmp",
+            worktree_path="/tmp/wt",
+            worktree_name="wt",
+        )
+    )
+    mgr = WorktreeManager(WorktreeConfig(enabled=True))
+    tool = ExitWorktreeTool(mgr)
+    result = await tool.invoke({"action": "remove", "discard_changes": "false"})
+    assert result.success is False
+    assert "'discard_changes' must be a boolean" in (result.error or "")
+
+
+@pytest.mark.asyncio
+async def test_exit_rejects_non_dict_inputs():
+    set_current_session(
+        WorktreeSession(
+            original_cwd="/tmp",
+            worktree_path="/tmp/wt",
+            worktree_name="wt",
+        )
+    )
+    mgr = WorktreeManager(WorktreeConfig(enabled=True))
+    tool = ExitWorktreeTool(mgr)
+    result = await tool.invoke("remove")
+    assert result.success is False
+    assert "JSON object" in (result.error or "")
+
+
+@pytest.mark.asyncio
+async def test_exit_accepts_real_bool_discard(monkeypatch):
+    """A genuine False keeps the two-phase confirmation available and is
+    forwarded to the manager unchanged."""
+    set_current_session(
+        WorktreeSession(
+            original_cwd="/tmp",
+            worktree_path="/tmp/wt",
+            worktree_name="wt",
+        )
+    )
+    mgr = WorktreeManager(WorktreeConfig(enabled=True))
+    calls = {}
+
+    async def fake_exit(action, discard_changes):
+        calls["discard"] = discard_changes
+        return {"original_cwd": "/tmp", "worktree_path": "/tmp/wt", "branch": "wt", "message": "ok"}
+
+    monkeypatch.setattr(mgr, "exit", fake_exit)
+    tool = ExitWorktreeTool(mgr)
+    result = await tool.invoke({"action": "remove", "discard_changes": False})
+    assert result.success is True
+    assert calls["discard"] is False
+
+
+@pytest.mark.asyncio
 async def test_exit_remove_translates_validation_error_to_tool_output(monkeypatch):
     """ValidationError from manager.exit must surface as ToolOutput.error.
 

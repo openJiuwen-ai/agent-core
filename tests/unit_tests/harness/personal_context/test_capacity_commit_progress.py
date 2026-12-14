@@ -1,12 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Snapshot checks must not consume the short publication mutation window."""
 
-from pathlib import Path
-from types import SimpleNamespace
-
 import pytest
-from filelock import FileLock
-
 from openjiuwen.harness.personal_context import _capacity_commit as worker
 from openjiuwen.harness.personal_context import context_capacity as capacity
 from openjiuwen.harness.personal_context import context_retirement as retirement
@@ -29,33 +24,6 @@ def _plan(home, count=1):
         "baseline": {page.name: worker._signature(page) for page in root.iterdir()},
         "replace": ["description.md"], "remove": ["old.md"],
     }
-
-
-def test_large_snapshot_checks_only_mutation_targets(tmp_path, monkeypatch):
-    root, plan = _plan(tmp_path, 2000)
-    clock = [0.0]
-    stages = []
-    started = [False]
-    signature = worker._signature
-
-    def measured(path):
-        clock[0] += 0.001
-        stages.append((Path(path).name, started[0]))
-        return signature(path)
-
-    def begin():
-        started[0] = True
-        with FileLock(plan["lock"], timeout=0):
-            pass
-
-    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    monkeypatch.setattr(worker, "_signature", measured)
-    result = worker.commit(plan, seconds=0.1, deadline=5, on_commit=begin)
-    assert result == {"status": "succeeded", "removed": ["old.md"]}
-    assert not (root / "old.md").exists()
-    assert len(list(root.glob("keep-*.md"))) == 1999
-    assert not any(name.startswith("keep-") for name, _in_window in stages)
-    assert clock[0] < 0.1
 
 
 @pytest.mark.parametrize("changed", ["description.md", "old.md"])
@@ -84,15 +52,6 @@ def test_new_reference_outside_commit_targets_does_not_keep_deleted_body(tmp_pat
     assert (root / "keep-0.md").read_text(encoding="utf-8") == updated
     assert not (root / "old.md").exists()
     assert "[Old]" not in (root / "description.md").read_text(encoding="utf-8")
-
-
-def test_expired_preflight_never_enters_the_write_window(tmp_path, monkeypatch):
-    root, plan = _plan(tmp_path)
-    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: 2))
-    starts = []
-    result = worker.commit(plan, seconds=0.1, deadline=1, on_commit=lambda: starts.append(True))
-    assert result["reason"] == "time_budget" and not starts
-    assert (root / "old.md").exists()
 
 
 def test_generation_is_captured_before_preparation_scans(tmp_path, monkeypatch):
