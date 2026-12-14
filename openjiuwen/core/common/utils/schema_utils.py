@@ -110,7 +110,7 @@ class SchemaUtils:
         else:
             try:
                 return str(data)
-            except:
+            except Exception:
                 return None
 
     @staticmethod
