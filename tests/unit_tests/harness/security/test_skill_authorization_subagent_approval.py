@@ -296,9 +296,10 @@ def test_singleton_lifecycle() -> None:
 async def test_queued_same_scope_request_times_out_waiting_for_lock() -> None:
     """排队等 session 锁的时间受请求 timeout 约束，不能无限挂起。"""
     registry = SubagentApprovalRegistry(max_pending_per_session=4, max_pending_per_scope=4)
+    first_sent = asyncio.Event()
 
     async def sender(_request) -> None:
-        return None
+        first_sent.set()
 
     first = asyncio.create_task(
         registry.request(
@@ -311,10 +312,7 @@ async def test_queued_same_scope_request_times_out_waiting_for_lock() -> None:
             timeout=5.0,
         )
     )
-    for _ in range(100):
-        if registry.pending_count == 1:
-            break
-        await asyncio.sleep(0.01)
+    await asyncio.wait_for(first_sent.wait(), timeout=1.0)
 
     with pytest.raises(SubagentApprovalTimeout, match="queue wait timed out"):
         await registry.request(
