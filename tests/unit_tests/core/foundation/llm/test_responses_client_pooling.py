@@ -275,6 +275,41 @@ class TestEventLoops:
         assert len(endpoint.requests) == 4
         assert endpoint.loop_mismatches == 0
 
+    def test_aclose_closes_another_running_loops_client_on_that_loop(self):
+        model = _make_model()
+        endpoint = _Endpoint()
+        other_loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=other_loop.run_forever)
+        thread.start()
+
+        async def wait_closed(client):
+            while not client.is_closed:
+                await asyncio.sleep(0.01)
+
+        try:
+            with endpoint.serve():
+                call = model.invoke(messages=[UserMessage(content="hi")])
+                asyncio.run_coroutine_threadsafe(call, other_loop).result(timeout=10)
+            # Closed from this thread's loop, as on a config reload.
+            asyncio.run(OpenAIModelClient.aclose_connections([model.model_client_config]))
+            # The close runs on the loop that owns the client's connections.
+            asyncio.run_coroutine_threadsafe(wait_closed(endpoint.clients[0]), other_loop).result(timeout=5)
+        finally:
+            other_loop.call_soon_threadsafe(other_loop.stop)
+            thread.join(timeout=10)
+            other_loop.close()
+
+    def test_aclose_only_forgets_a_closed_loops_client(self):
+        model = _make_model()
+        endpoint = _Endpoint()
+
+        with endpoint.serve():
+            asyncio.run(model.invoke(messages=[UserMessage(content="hi")]))
+
+        # That loop is gone and can't run a close, so the client is only dropped.
+        assert asyncio.run(OpenAIModelClient._responses_client_cache.aclose()) == 0
+        assert endpoint.clients[0].is_closed is False
+
 
 class TestAcloseConnections:
     @pytest.mark.asyncio

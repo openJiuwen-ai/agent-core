@@ -255,7 +255,7 @@ class openjiuwen.core.foundation.llm.model_clients.openai_model_client.OpenAIMod
 
 Inherits `BaseModelClient`, interfaces with OpenAI-compatible format APIs, uses `ModelClientConfig`'s api_key, api_base, timeout, verify_ssl, ssl_cert, etc.; implements `invoke`, `stream`, supports tool_calls, output_parser.
 
-The client keeps process-wide caches of long-lived HTTP clients, bucketed by `api_key`, `api_base`, `verify_ssl` and `ssl_cert` (in Responses mode, one per event loop), so calls reuse connections. Use `connection_key` to compute a connection identity and `aclose` / `aclose_connections` to close the cached clients; Responses clients of other event loops are dropped rather than closed. With `use_shared_llm_http_client=False`, each call builds its own client and closes it afterwards.
+The client keeps process-wide caches of long-lived HTTP clients, bucketed by `api_key`, `api_base`, `verify_ssl` and `ssl_cert` (in Responses mode, one per event loop), so calls reuse connections. Use `connection_key` to compute a connection identity and `aclose` / `aclose_connections` to close the cached clients; a Responses client of another event loop that is still open is closed on that loop, without waiting for it, and one whose loop has closed is only dropped. With `use_shared_llm_http_client=False`, each call builds its own client and closes it afterwards.
 
 **Parameters**:
 
