@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from datetime import datetime, timezone
 
 from openjiuwen.core.common.exception.codes import StatusCode
-from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.common.exception.errors import BaseError, build_error
 from openjiuwen.core.foundation.llm.schema.message import BaseMessage
 from openjiuwen.core.foundation.store.base_message_store import (
     BaseMessageStore, MessageMetadata,
@@ -40,9 +40,27 @@ class SqlMessageStore(BaseMessageStore):
         self.table_name = table_name
         self._codec = AesStorageCodec(crypto_key)
 
-    def _generate_message_id(self, message: BaseMessage, timestamp: datetime) -> str:
+    def _generate_message_id(
+        self,
+        message: BaseMessage,
+        timestamp: datetime,
+        user_id: str = "",
+        scope_id: str = "",
+        session_id: str = "",
+    ) -> str:
         content_str = json.dumps(message.content, ensure_ascii=False)
-        message_hash = hashlib.sha256(f"{content_str}{timestamp}".encode()).hexdigest()
+        identity = json.dumps(
+            {
+                "user_id": user_id or "",
+                "scope_id": scope_id or "",
+                "session_id": session_id or "",
+                "role": getattr(message, "role", "") or "",
+                "content": content_str,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        message_hash = hashlib.sha256(f"{identity}{timestamp}".encode()).hexdigest()
         return f"msg_{message_hash[:16]}_{int(timestamp.timestamp()*1000)}"
     
     async def add_message(self, message_add: Dict[str, Any]) -> str:
@@ -61,7 +79,7 @@ class SqlMessageStore(BaseMessageStore):
         session_id: str = message_add.get('session_id', '')
         timestamp: datetime = message_add.get('timestamp') or datetime.now(timezone.utc).astimezone()
 
-        message_id = self._generate_message_id(message, timestamp)
+        message_id = self._generate_message_id(message, timestamp, user_id, scope_id, session_id)
         
         content = self._codec.encode(message.content)
         
@@ -95,8 +113,18 @@ class SqlMessageStore(BaseMessageStore):
             List[str]: List of generated message IDs
         """
         message_ids = []
-        for message_add in message_adds:
-            message_id = await self.add_message(message_add)
+        for index, message_add in enumerate(message_adds):
+            try:
+                message_id = await self.add_message(message_add)
+            except BaseError as exc:
+                raise build_error(
+                    StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
+                    memory_type="message",
+                    error_msg=(f"batch add failed at index {index}, "
+                               f"previously written message ids: {message_ids}"),
+                    details={"failed_index": index, "written_message_ids": list(message_ids)},
+                    cause=exc,
+                ) from exc
             message_ids.append(message_id)
 
         return message_ids

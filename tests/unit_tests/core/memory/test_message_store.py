@@ -468,6 +468,39 @@ class TestStoreFailurePropagation:
         assert len(stored) == 1
 
     @pytest.mark.asyncio
+    async def test_same_content_and_timestamp_keeps_distinct_identities(self, sql_message_store):
+        timestamp = datetime.now(timezone.utc)
+        first = self._message_add(timestamp)
+        second = self._message_add(timestamp)
+        second['user_id'] = "u2"
+        second['message'] = AssistantMessage(content="same-content")
+
+        first_id = await sql_message_store.add_message(first)
+        second_id = await sql_message_store.add_message(second)
+
+        assert first_id != second_id
+        stored = await sql_message_store.get_messages({'scope_id': "s1"}, limit=10)
+        assert len(stored) == 2
+
+    @pytest.mark.asyncio
+    async def test_add_messages_reports_written_ids_on_partial_failure(self, sql_message_store):
+        first = self._message_add()
+        second = self._message_add()
+        second['message'] = UserMessage(content="second-content")
+
+        with patch.object(
+            sql_message_store.sql_db_store,
+            "write",
+            new=AsyncMock(side_effect=[True, False]),
+        ):
+            with pytest.raises(ExecutionError) as exc_info:
+                await sql_message_store.add_messages([first, second])
+
+        assert exc_info.value.status == StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR
+        assert exc_info.value.details["failed_index"] == 1
+        assert len(exc_info.value.details["written_message_ids"]) == 1
+
+    @pytest.mark.asyncio
     async def test_delete_messages_raises_when_delete_fails(self, sql_message_store):
         await sql_message_store.add_message(self._message_add(datetime.now(timezone.utc)))
 
