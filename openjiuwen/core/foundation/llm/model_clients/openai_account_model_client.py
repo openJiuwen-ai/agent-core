@@ -6,7 +6,7 @@ import os
 import threading
 from contextlib import aclosing
 from pathlib import Path
-from typing import Any, AsyncIterator, Hashable, Iterable, List, Optional, Tuple, Union
+from typing import Any, AsyncIterator, Dict, Hashable, Iterable, List, Optional, Set, Tuple, Union
 
 from openjiuwen.core.common.logging import LogEventType, llm_logger
 from openjiuwen.core.common.security.ssl_utils import SslUtils
@@ -106,6 +106,13 @@ class OpenAIAccountModelClient(BaseModelClient):
     # like ``OpenAIModelClient._client_cache``, with one client per event loop.
     # The access token is sent per request; the identity holds the account.
     _responses_client_cache: SharedResponsesClients = SharedResponsesClients()
+    # Keys of the clients that built their own manager, by the rest of their key
+    # (address and TLS settings). Each holds the default token store as it
+    # resolved when that client was built: ``OPENJIUWEN_AUTH_FILE`` or
+    # ``OPENJIUWEN_HOME`` may change later, and a relative path follows the
+    # working directory. A config without a manager stands for all of them.
+    _default_store_keys: Dict[Tuple, Set[Tuple]] = {}
+    _default_store_keys_lock = threading.Lock()
 
     def _get_client_name(self) -> str:
         return "OpenAI account client"
@@ -114,12 +121,16 @@ class OpenAIAccountModelClient(BaseModelClient):
         super().__init__(model_config, model_client_config)
         self._base_headers = build_base_headers(custom_headers=model_client_config.custom_headers)
         extra = model_client_config.__pydantic_extra__ or {}
-        self._auth_manager = extra.get("openai_account_auth_manager") or OpenAIAccountAuthManager(
+        configured_manager = extra.get("openai_account_auth_manager")
+        self._auth_manager = configured_manager or OpenAIAccountAuthManager(
             base_url=model_client_config.api_base,
             refresh_timeout_seconds=model_client_config.timeout,
         )
         # Worked out once, from the token store this client's manager uses.
         self._client_key = self._connection_key(model_client_config, self._auth_manager)
+        if not configured_manager:
+            with self._default_store_keys_lock:
+                self._default_store_keys.setdefault(self._client_key[:-1], set()).add(self._client_key)
         self._transport_override = extra.get("openai_account_transport")
         self._request_fallback = RequestParameterFallback(
             model_client_config.client_provider, "OpenAI Responses", retry_without_stop=True,
@@ -647,9 +658,18 @@ class OpenAIAccountModelClient(BaseModelClient):
         """Close and drop cached HTTP clients for exactly the given connection identities.
 
         Everything else is left untouched. Closing is immediate even if a call
-        is in flight; that call surfaces as a normal model-call failure.
+        is in flight; that call surfaces as a normal model-call failure. For a
+        config without an auth manager, the identity covers the default token
+        store wherever it pointed when each of its clients was built.
         """
-        closed = await cls._responses_client_cache.aclose(cls.connection_key(cfg) for cfg in configs)
+        keys = set()
+        for cfg in configs:
+            key = cls.connection_key(cfg)
+            keys.add(key)
+            if not (cfg.__pydantic_extra__ or {}).get("openai_account_auth_manager"):
+                with cls._default_store_keys_lock:
+                    keys |= cls._default_store_keys.get(key[:-1], set())
+        closed = await cls._responses_client_cache.aclose(keys)
         if closed:
             llm_logger.info("Closed %s OpenAI account HTTP client(s) for removed/updated model config", closed)
 

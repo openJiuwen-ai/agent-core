@@ -536,6 +536,30 @@ class TestOpenAIAccountClientPooling:
         assert endpoint.clients[0].is_closed
 
     @pytest.mark.asyncio
+    async def test_aclose_connections_finds_a_default_store_client_after_the_store_moved(
+        self, monkeypatch, tmp_path
+    ):
+        first = tmp_path / "first.json"
+        tokens = OpenAIAccountTokens(access_token="access-token", refresh_token="refresh", expires_at=time.time() + 3600)
+        OpenAIAccountAuthManager(auth_path=first).save_tokens(tokens)
+        monkeypatch.setenv("OPENJIUWEN_AUTH_FILE", str(first))
+        config = _account_config().model_copy(update={"openai_account_auth_manager": None})
+        default_store = OpenAIAccountModelClient(ModelRequestConfig(model="gpt-5.4-mini"), config)
+        other_store = _make_account_client(auth_manager=_FakeAuthManager(auth_path=str(tmp_path / "other.json")))
+        endpoint = _Endpoint()
+
+        with endpoint.serve():
+            await default_store.invoke("hi")
+            await other_store.invoke("hi")
+        # The default store moves, so connection_key(config) now names another file.
+        monkeypatch.setenv("OPENJIUWEN_AUTH_FILE", str(tmp_path / "second.json"))
+        await OpenAIAccountModelClient.aclose_connections([config])
+
+        # The client built while the default store was the first file is closed;
+        # a client with its own manager on another store is not.
+        assert [c.is_closed for c in endpoint.clients] == [True, False]
+
+    @pytest.mark.asyncio
     async def test_auth_manager_without_store_path_is_keyed_by_identity(self):
         @dataclass
         class _DataclassAuthManager:  # eq=True leaves it unhashable
