@@ -14,9 +14,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 from rich.console import Console
 
+from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
 from openjiuwen.core.session.stream.base import (
     OutputSchema,
 )
+from openjiuwen.harness.cli.agent.config import CLIConfig
 from openjiuwen.rsi.harness_rsi.auto_harness.pipelines import (
     EXTENDED_EVOLVE_PIPELINE,
     META_EVOLVE_PIPELINE,
@@ -254,3 +256,49 @@ class TestAutoHarnessRepl:
 
         assert captured_config is not None
         assert captured_config.pipeline_preference == EXTENDED_EVOLVE_PIPELINE
+
+    @pytest.mark.asyncio
+    async def test_subcmd_run_builds_the_model_in_the_config_api_mode(self, tmp_path) -> None:
+        """REPL run 构建的 Model 使用 CLIConfig 中的 api_mode。"""
+        repl = _import_repl_module()
+
+        captured_config = None
+
+        def _capture_create(config, **_kwargs):
+            nonlocal captured_config
+            captured_config = config
+
+            async def _fake_stream(tasks=None):
+                yield OutputSchema(
+                    type="message",
+                    index=0,
+                    payload={"content": "ok"},
+                )
+
+            mock_orch = MagicMock()
+            mock_orch.run_session_stream = _fake_stream
+            mock_orch.results = []
+            return mock_orch
+
+        cfg = CLIConfig(
+            api_key="mock-api-key",
+            api_mode="responses",
+            workspace=str(tmp_path),
+        )
+        with patch(
+            "openjiuwen.rsi.harness_rsi.auto_harness.orchestrator.create_auto_harness_orchestrator",
+            side_effect=_capture_create,
+        ):
+            console = Console(file=open(os.devnull, "w", encoding="utf-8"))
+            data_dir = tmp_path / "auto_harness"
+            data_dir.mkdir(parents=True)
+
+            await repl._subcmd_run(
+                console,
+                ["--goal", "api mode"],
+                str(tmp_path),
+                cfg,
+            )
+
+        assert captured_config is not None
+        assert type(captured_config.model._client) is ResponsesModelClient
