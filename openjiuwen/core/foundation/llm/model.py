@@ -264,7 +264,19 @@ class Model:
                         raise
                     close = getattr(stream_iterator, "aclose", None) or getattr(stream_iterable, "aclose", None)
                     if callable(close):
-                        await close()
+                        try:
+                            await close()
+                        except (Exception, asyncio.CancelledError) as cleanup_error:
+                            if isinstance(cleanup_error, asyncio.CancelledError):
+                                current = asyncio.current_task()
+                                if current is None or current.cancelling():
+                                    raise cleanup_error
+                            # Cleanup is secondary to the expired frame deadline.
+                            # External cancellation must still propagate.
+                            llm_logger.warning(
+                                "LLM stream cleanup failed after frame timeout: %s",
+                                type(cleanup_error).__name__,
+                            )
 
                     now = time.monotonic()
                     total_elapsed_seconds = now - started_at

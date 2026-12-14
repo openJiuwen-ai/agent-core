@@ -19,6 +19,42 @@ from openjiuwen.core.foundation.llm.call_scope import get_current_llm_call_id
 from openjiuwen.core.runner.callback.events import LLMCallEvents
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_timeout", [None, 180])
+async def test_inner_timeout_stays_request_timeout(first_timeout):
+    async def upstream(**kwargs):
+        raise TimeoutError("transport expired")
+        yield
+
+    model = _build_model_with_stream(upstream, first_timeout=first_timeout)
+    with pytest.raises(BaseError) as error:
+        async for _ in model.stream(messages=[]):
+            pass
+    assert error.value.details["stage"] == "request"
+    assert "stage=first_chunk" not in str(error.value)
+    assert isinstance(error.value.__cause__, TimeoutError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [ValueError, asyncio.CancelledError])
+async def test_stream_cleanup_error_does_not_replace_frame_timeout(failure):
+    class Stream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            raise failure("cleanup failed")
+
+    model = _build_model_with_stream(lambda **kwargs: Stream(), first_timeout=0.01)
+    with pytest.raises(BaseError, match="stage=first_chunk") as error:
+        async for _ in model.stream(messages=[]):
+            pass
+    assert isinstance(error.value.__cause__, TimeoutError)
+
+
 def _build_model_with_stream(
         stream_fn,
         *,
@@ -200,3 +236,26 @@ async def test_invoke_timeout_survives_task_failure():
     assert details["error_code"] == 181001
     assert "model_error_code" not in details
     assert details["call_id"]
+
+
+@pytest.mark.asyncio
+async def test_external_cancel_during_frame_cleanup_propagates():
+    closing = asyncio.Event()
+
+    class Stream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            closing.set()
+            await asyncio.Event().wait()
+
+    model = _build_model_with_stream(lambda **kwargs: Stream(), first_timeout=0.01)
+    task = asyncio.create_task(anext(model.stream(messages=[])))
+    await asyncio.wait_for(closing.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task

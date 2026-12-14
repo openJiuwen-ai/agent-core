@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -175,8 +176,8 @@ class AbilityExecutionError(AgentError):
 # 表示豁免外层超时(完全交给工具内部超时管控)。
 DEFAULT_TOOL_CALL_TIMEOUT: float = float(os.getenv("DEFAULT_TOOL_CALL_TIMEOUT", 300.0))
 
-#: 全局绝对硬上限(秒)。即使工具被声明为非幂等或显式豁免(timeout_s=None)，
-#: 也不能超过此上限，防止"合法挂起"。
+#: 参数预算上限及显式豁免的兜底秒数。参数路径另加收尾宽限，
+#: 显式正数卡片预算仍按卡片执行。
 MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT: float = float(
     os.getenv("MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT", "3600.0")
 )
@@ -194,9 +195,9 @@ TOOL_CALL_TIMEOUT_SETTLE_GRACE_S: float = float(
 _TIMEOUT_ARG_KEYS_MS: Tuple[str, ...] = ("timeout_ms", "timeoutMs")
 _TIMEOUT_ARG_KEYS_SECONDS: Tuple[str, ...] = ("timeout_seconds", "timeout_sec", "timeout")
 
-#: 裸 ``timeout`` 超过此值时按毫秒解释。与 relay-claw 侧
-#: ``resolveRelayClawToolTimeoutMs`` 保持同一约定，两仓语义不得分叉。
+#: 未知工具沿用 Relay 的裸 timeout 毫秒推断。bash / powershell / code 按工具契约使用秒。
 _BARE_TIMEOUT_MS_THRESHOLD: float = 10_000.0
+_SECONDS_TIMEOUT_TOOLS = frozenset({"bash", "powershell", "code"})
 
 #: 工具消息文本中内联多模态载荷(data URL)的占位符。结果对象 ``data.multimodal``
 #: 里的像素由 react_agent 提升为 user 消息的 image 块送达模型;消息文本里字符串化
@@ -715,18 +716,22 @@ class AbilityManager:
             return DEFAULT_TOOL_CALL_TIMEOUT
         if declared is None:
             return None
+        if isinstance(declared, bool):
+            return DEFAULT_TOOL_CALL_TIMEOUT
         try:
             value = float(declared)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            return DEFAULT_TOOL_CALL_TIMEOUT
+        if not math.isfinite(value):
             return DEFAULT_TOOL_CALL_TIMEOUT
         return value if value > 0 else None
 
     @staticmethod
-    def _timeout_seconds_from_args(tool_args: Any) -> Optional[float]:
+    def _timeout_seconds_from_args(tool_args: Any, tool_name: str = "") -> Optional[float]:
         """Read the caller-declared tool timeout from ``tool_args``, in seconds.
 
-        Long-running tools (``bash`` / ``powershell`` / ``mcp_exec_command``)
-        carry their own ``timeout`` parameter. That value is the real budget of
+        Native bash, powershell and code use timeout in seconds.
+        mcp_exec_command uses timeout_seconds. That value is the real budget of
         the call, so the outer deadline must be derived from it instead of
         falling back to ``DEFAULT_TOOL_CALL_TIMEOUT`` - otherwise a 420s script
         gets killed at 300s no matter what the caller asked for.
@@ -740,14 +745,12 @@ class AbilityManager:
             # bool is an int subclass; ``True`` must not become 1 second.
             if isinstance(raw_value, bool):
                 return None
-            if isinstance(raw_value, (int, float)):
-                return float(raw_value) if raw_value > 0 else None
-            if isinstance(raw_value, str):
+            if isinstance(raw_value, (int, float, str)):
                 try:
-                    parsed = float(raw_value.strip())
-                except ValueError:
+                    parsed = float(raw_value)
+                except (ValueError, OverflowError):
                     return None
-                return parsed if parsed > 0 else None
+                return parsed if math.isfinite(parsed) and parsed > 0 else None
             return None
 
         for key in _TIMEOUT_ARG_KEYS_MS:
@@ -759,7 +762,7 @@ class AbilityManager:
             value = _positive(tool_args.get(key))
             if value is None:
                 continue
-            if key == "timeout" and value > _BARE_TIMEOUT_MS_THRESHOLD:
+            if key == "timeout" and tool_name not in _SECONDS_TIMEOUT_TOOLS and value > _BARE_TIMEOUT_MS_THRESHOLD:
                 return value / 1000.0
             return value
         return None
@@ -802,8 +805,12 @@ class AbilityManager:
                         card_state = "exempt"
                     else:
                         try:
+                            if isinstance(declared_card, bool):
+                                raise ValueError("boolean timeout")
                             parsed_card = float(declared_card)
-                        except (TypeError, ValueError):
+                            if not math.isfinite(parsed_card):
+                                raise ValueError("non-finite timeout")
+                        except (TypeError, ValueError, OverflowError):
                             card_state = "invalid"
                         else:
                             if parsed_card > 0:
@@ -816,7 +823,7 @@ class AbilityManager:
         if card_state == "positive":
             return card_value
 
-        declared = AbilityManager._timeout_seconds_from_args(tool_args)
+        declared = AbilityManager._timeout_seconds_from_args(tool_args, getattr(tool_card, "name", ""))
         if declared is not None:
             return min(declared, MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT) + TOOL_CALL_TIMEOUT_SETTLE_GRACE_S
 
@@ -838,9 +845,16 @@ class AbilityManager:
         message must therefore name the limiting layer and point at the
         non-blocking escape hatch.
         """
-        declared = AbilityManager._timeout_seconds_from_args(tool_args)
+        declared = AbilityManager._timeout_seconds_from_args(tool_args, tool_name)
         if declared is None:
             layer = "outer tool-call deadline; the arguments declared no timeout"
+        elif declared > MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT and (
+            call_timeout == MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT + TOOL_CALL_TIMEOUT_SETTLE_GRACE_S
+        ):
+            layer = (
+                f"outer tool-call deadline, declared {declared:g}s capped at "
+                f"{MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT:g}s plus settle grace"
+            )
         else:
             layer = (
                 f"outer tool-call deadline, derived from the declared "
