@@ -259,6 +259,8 @@ class openjiuwen.core.foundation.llm.model_clients.openai_model_client.OpenAIMod
 
 继承 `BaseModelClient`，对接兼容OpenAI格式的API，使用 `ModelClientConfig` 的 api_key、api_base、timeout、verify_ssl、ssl_cert 等；实现 `invoke`、`stream`，支持 tool_calls、output_parser。
 
+该客户端维护进程级的长连接 HTTP 客户端缓存，按 `api_key`、`api_base`、`verify_ssl`、`ssl_cert` 分桶（Responses 模式下每个事件循环各一个），调用之间复用连接。可通过 `connection_key` 计算连接标识，通过 `aclose` / `aclose_connections` 关闭缓存的客户端；其他事件循环的 Responses 客户端会被丢弃，而不是关闭。设置 `use_shared_llm_http_client=False` 时，每次调用新建客户端并在调用结束后关闭。
+
 **参数**：
 
 * **model_config**(ModelRequestConfig)：模型请求参数。
@@ -279,6 +281,8 @@ class openjiuwen.core.foundation.llm.model_clients.openai_account_model_client.O
 ```
 
 继承 `BaseModelClient`，对接 OpenAI 账户后端（`chatgpt.com/backend-api/codex`）。该 provider 不要求在 `ModelClientConfig` 中配置 `api_key`，而是在请求时通过 `OpenAIAccountAuthManager` 从本地 OAuth 凭据存储中解析访问令牌，并在令牌过期时自动刷新；实现 `invoke`、`stream`，支持 tool_calls、output_parser。
+
+该客户端维护进程级 httpx 长连接客户端缓存，每个基础地址、`verify_ssl`、`ssl_cert`、令牌存储（`auth_path`）和事件循环各一个，因此位于不同令牌存储中的账户不会共用客户端及其 Cookie。`connection_key`、`aclose`、`aclose_connections` 与 `use_shared_llm_http_client` 的用法与 `OpenAIModelClient` 相同。
 
 **参数**：
 

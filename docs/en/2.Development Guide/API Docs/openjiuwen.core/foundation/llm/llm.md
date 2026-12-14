@@ -255,6 +255,8 @@ class openjiuwen.core.foundation.llm.model_clients.openai_model_client.OpenAIMod
 
 Inherits `BaseModelClient`, interfaces with OpenAI-compatible format APIs, uses `ModelClientConfig`'s api_key, api_base, timeout, verify_ssl, ssl_cert, etc.; implements `invoke`, `stream`, supports tool_calls, output_parser.
 
+The client keeps process-wide caches of long-lived HTTP clients, bucketed by `api_key`, `api_base`, `verify_ssl` and `ssl_cert` (in Responses mode, one per event loop), so calls reuse connections. Use `connection_key` to compute a connection identity and `aclose` / `aclose_connections` to close the cached clients; Responses clients of other event loops are dropped rather than closed. With `use_shared_llm_http_client=False`, each call builds its own client and closes it afterwards.
+
 **Parameters**:
 
 * **model_config** (ModelRequestConfig): Model request parameters.
@@ -275,6 +277,8 @@ class openjiuwen.core.foundation.llm.model_clients.openai_account_model_client.O
 ```
 
 Inherits `BaseModelClient`, interfaces with the OpenAI account backend (`chatgpt.com/backend-api/codex`). This provider does not require `api_key` in `ModelClientConfig`; instead, it resolves an access token at request time via `OpenAIAccountAuthManager` from the local OAuth credential store, and refreshes it automatically when it expires. Implements `invoke`, `stream`, and supports tool_calls, output_parser.
+
+The client keeps a process-wide cache of long-lived httpx clients, one per base address, `verify_ssl`, `ssl_cert`, token store (`auth_path`) and event loop, so accounts in different token stores never share a client or its cookies. `connection_key`, `aclose`, `aclose_connections` and `use_shared_llm_http_client` work as on `OpenAIModelClient`.
 
 **Parameters**:
 
