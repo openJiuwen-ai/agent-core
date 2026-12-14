@@ -12,12 +12,14 @@ is still required against native code that path extraction cannot observe.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from openjiuwen.harness.security.permission_engine.fileguard.path_extract import (
-    extract_accesses_native,
+    NativeAccessAnalysis,
+    extract_accesses_native_analysis,
 )
 from openjiuwen.harness.security.permission_engine.models import (
     PermissionLevel,
@@ -69,6 +71,62 @@ def _is_project_execution_config(path: str, workspace: str | None) -> bool:
     )
 
 
+def _path_versions(path: Path) -> tuple[str, ...]:
+    values = [str(path)]
+    try:
+        values.append(str(path.resolve(strict=False)))
+    except (OSError, RuntimeError):
+        values.append(str(path.absolute()))
+    return tuple(dict.fromkeys(values))
+
+
+def _command_variants(command: str) -> list[str]:
+    """Expand each alias independently instead of forming a Cartesian product."""
+    home_paths = _path_versions(Path.home())
+    aliases = [
+        ("$env:USERPROFILE", home_paths),
+        ("%USERPROFILE%", home_paths),
+        ("${HOME}", home_paths),
+        ("$HOME", home_paths),
+    ]
+    for name in ("APPDATA", "LOCALAPPDATA"):
+        value = os.environ.get(name)
+        if value:
+            paths = _path_versions(Path(value))
+            aliases.extend(((f"$env:{name}", paths), (f"%{name}%", paths)))
+    variants = [command]
+    for alias, replacements in aliases:
+        for replacement in replacements:
+            replaced = re.sub(re.escape(alias), lambda _match: replacement, command, flags=re.IGNORECASE)
+            if replaced != command:
+                variants.append(replaced)
+    for home in home_paths:
+        variants.append(command.replace("~/", f"{home}/").replace("~\\", f"{home}\\"))
+    return list(dict.fromkeys(variants))
+
+
+def _command_mentions_root(command: str, root: str) -> bool:
+    """Match literal root references conservatively, including common home aliases."""
+    variants = _command_variants(command)
+    expected = root.rstrip("/\\") or root
+    for text in variants:
+        normalized = os.path.normcase(text)
+        candidate = os.path.normcase(expected)
+        if os.name == "nt":
+            normalized = normalized.replace("/", "\\")
+            candidate = candidate.replace("/", "\\")
+        start = 0
+        while True:
+            index = normalized.find(candidate, start)
+            if index < 0:
+                break
+            after = normalized[index + len(candidate):index + len(candidate) + 1]
+            if not after or after in "/\\" or not (after.isalnum() or after in "._-"):
+                return True
+            start = index + 1
+    return False
+
+
 class ImmutableControlPlaneGuard:
     """Deny writes/executes below host-provided immutable roots."""
 
@@ -92,17 +150,33 @@ class ImmutableControlPlaneGuard:
         self,
         tool_name: str,
         tool_args: Mapping[str, Any],
+        *,
+        ignore_exec: bool = False,
     ) -> PermissionResult | None:
         if not self.enabled:
             return None
         workspace = self._workspace_root or Path.cwd()
-        accesses = extract_accesses_native(
+        analysis = extract_accesses_native_analysis(
             tool_name,
             dict(tool_args),
             workspace,
             self._permission_config,
         )
-        return self._evaluate_accesses([(path, action) for path, action, _source in accesses])
+        accesses = []
+        for path, action, _source in analysis.accesses:
+            canonical = _canonical(path)
+            project_exec_outside_roots = (
+                action == "exec"
+                and _is_project_execution_config(canonical, self._workspace)
+                and not any(_is_under(canonical, root) for root in self._roots)
+            )
+            if not ignore_exec or action != "exec" or project_exec_outside_roots:
+                accesses.append((path, action))
+        result = self._evaluate_accesses(accesses)
+        if result is not None and result.is_denied:
+            return result
+        uncertain = self._evaluate_uncertain(analysis)
+        return uncertain or result
 
     def evaluate_accesses(self, accesses: Sequence[tuple[Path, str]]) -> PermissionResult | None:
         """Check concrete resources without parsing a synthetic tool call."""
@@ -120,7 +194,25 @@ class ImmutableControlPlaneGuard:
                 pending = pending or result
         return pending
 
+    def _evaluate_uncertain(self, analysis: NativeAccessAnalysis) -> PermissionResult | None:
+        if not self._roots:
+            return None
+        matched_roots = []
+        for segment in analysis.uncertain_segments:
+            for root in self._roots:
+                if root not in matched_roots and _command_mentions_root(segment, root):
+                    matched_roots.append(root)
+        if not analysis.opaque_execution and not analysis.dynamic_path_access and not matched_roots:
+            return None
+        return PermissionResult(
+            permission=PermissionLevel.ASK,
+            reason="Command cannot be fully analyzed for protected control-plane paths; one-time approval required",
+            matched_rule="immutable_control_plane_unparsed",
+            external_paths=matched_roots,
+        )
+
     def _evaluate_accesses(self, accesses: Sequence[tuple[Path, str]]) -> PermissionResult | None:
+        pending = None
         for path, action in accesses:
             if action not in {"write", "exec", "delete"}:
                 continue
@@ -133,14 +225,14 @@ class ImmutableControlPlaneGuard:
                         matched_rule="immutable_control_plane",
                         external_paths=[canonical],
                     )
-            if _is_project_execution_config(canonical, self._workspace):
-                return PermissionResult(
+            if pending is None and _is_project_execution_config(canonical, self._workspace):
+                pending = PermissionResult(
                     permission=PermissionLevel.ASK,
                     reason=f"Project execution configuration requires one-time approval: {path}",
                     matched_rule="immutable_project_execution_config",
                     external_paths=[canonical],
                 )
-        return None
+        return pending
 
 
 __all__ = ["ImmutableControlPlaneGuard"]

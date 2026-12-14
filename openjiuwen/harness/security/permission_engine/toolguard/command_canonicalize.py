@@ -20,6 +20,11 @@ _CMD_LAUNCHER_RE = re.compile(
 _PS_LAUNCHER_RE = re.compile(
     r"(?ix)"
     r"\b(?:pwsh|powershell(?:\.exe)?)\s+"
+    r"(?:"
+    r"(?:-noprofile|-noninteractive|-nologo|-noexit)\s+"
+    r"|(?:-executionpolicy|-inputformat|-outputformat|-windowstyle)\s+"
+    r"(?:\"[^\"]*\"|'[^']*'|\S+)\s+"
+    r")*"
     r"(?:-Command|-c)\s+"
     r"(?:"
     r'"(?P<dq>(?:\\.|[^"\\])*)"'

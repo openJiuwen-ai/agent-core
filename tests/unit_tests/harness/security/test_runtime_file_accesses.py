@@ -171,6 +171,21 @@ async def test_observed_executable_does_not_treat_interpreter_input_as_exec(tmp_
 
 
 @pytest.mark.asyncio
+async def test_observed_executable_preserves_project_execution_ask(tmp_path):
+    engine = PermissionEngine(
+        {"enabled": True, "package_builtin_rules": False, "tools": {"bash": "allow"},
+         "file_guard": {"enabled": False}},
+        workspace_root=tmp_path, immutable_control_roots=[tmp_path / "control"],
+    )
+    args = {"command": f'python "{tmp_path / "setup.py"}"', "shell_type": "bash"}
+
+    result = await engine.check_permission("bash", args, file_accesses=[(tmp_path / "python.exe", "exec")])
+
+    assert result.permission == PermissionLevel.ASK
+    assert result.matched_rule == "immutable_project_execution_config"
+
+
+@pytest.mark.asyncio
 async def test_observed_resources_keep_batch_delete_pipeline(tmp_path):
     paths = [tmp_path / "a.txt", tmp_path / "b.txt"]
     for path in paths:

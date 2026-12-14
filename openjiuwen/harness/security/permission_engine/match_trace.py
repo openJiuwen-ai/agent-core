@@ -32,6 +32,13 @@ def record_match(category: str, target: Any, permission: PermissionLevel, rule_i
             trace.append(item)
 
 
+def clear_recorded_matches() -> None:
+    """Discard ordinary-policy provenance when deferred control-plane ASK replaces it."""
+    trace = _TRACE.get()
+    if trace is not None:
+        trace.clear()
+
+
 F = TypeVar("F", bound=Callable[..., Any])
 
 
