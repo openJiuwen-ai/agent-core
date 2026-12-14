@@ -18,7 +18,6 @@ whitelisted), and anchored addresses (province/city-district chain).
 from __future__ import annotations
 
 import re
-import reprlib
 from typing import Any
 
 PII_MASK = "******"
@@ -105,32 +104,21 @@ def mask_pii_text(text: str, *, mask_paths: bool = True) -> str:
     return masked
 
 
-# 掩码窗口冗余
-_PREVIEW_MASK_EXTRA = 64
+def pii_preview(value: Any, *, expose: int = 0) -> str:
+    """Return a content-free log summary.
 
-
-def pii_preview(value: Any, *, expose: int = 5) -> str:
-    """Minimal-exposure preview: pattern-mask, keep only ``expose`` leading
-    chars plus the length. For log lines that need to show *that* a value
-    exists without carrying its content。
+    ``expose`` is retained only for call-site compatibility and is deliberately
+    ignored: even a short prefix can contain a complete password, memory item or
+    user question. Pattern masking is not a substitute for withholding content.
     """
+    del expose
     if value is None:
         return ""
     if isinstance(value, str):
-        text = value
-        full_len: int | None = len(text)
-    else:
-        # 大对象不整份 str()（内存与 payload 体量解耦）；reprlib 有界 repr，
-        # 长度不可得时用形态标记代替精确长度。
-        text = reprlib.repr(value)
-        full_len = None
-    if not text:
-        return ""
-    masked = mask_pii_text(text[: expose + _PREVIEW_MASK_EXTRA])
-    if len(masked) <= expose:
-        return masked
-    suffix = f"…(len={full_len})" if full_len is not None else "…"
-    return f"{masked[:expose]}{suffix}"
+        return f"…(len={len(value)})" if value else ""
+    # Do not str()/repr() arbitrary payloads: their text can contain an entire
+    # conversation. A type summary is sufficient for control-flow diagnostics.
+    return f"<{type(value).__name__}>"
 
 
 __all__ = ["PII_MASK", "luhn_ok", "mask_pii_text", "pii_preview", "valid_id15_date"]

@@ -35,6 +35,9 @@ from openjiuwen.harness.security.permission_engine.approve.operation_grants impo
     operation_subject,
     scope_options,
 )
+from openjiuwen.harness.security.permission_engine.fileguard.git_control_plane import (
+    is_git_control_plane_result,
+)
 from openjiuwen.harness.security.permission_engine.host import (
     PermissionConfirmationRequest,
     PermissionEvaluationRequest,
@@ -79,8 +82,10 @@ _COMMAND_REQUIRED_TOOLS = frozenset({
 
 
 def _summarize_tool_args_for_log(tool_args: Any) -> Any:
-    """工具入参日志摘要：dict 逐键 5 字符脱敏预览，
-    其余只留脱敏预览形态。permission.rail.resolve 等 INFO 日志不得落明文 args。"""
+    """工具入参日志摘要：dict 逐键只留长度和类型。
+
+    permission.rail.resolve 等 INFO 日志不得落明文 args。
+    """
     if isinstance(tool_args, dict):
         return {str(k): pii_preview(v) for k, v in tool_args.items()}
     return pii_preview(tool_args)
@@ -603,7 +608,9 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                 return payload, "[PERMISSION_DENIED] " + (
                     result.reason or "Policy changed while awaiting approval"
                 ), result
-            if self._requires_one_time_approval(result) and payload.auto_confirm:
+            if self._requires_one_time_approval(result):
+                # Server-side invariant, independent of frontend auto_confirm:
+                # no parent/session/permanent grant is built or persisted.
                 payload = replace(
                     payload, auto_confirm=False, persist_allow=None,
                     authorization_mode="allow", authorization_scope="exact",
@@ -736,6 +743,17 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             inputs.tool_args = serialized
         return bound
 
+    def _scene_approval_bypasses_git(self, tool_name: str, tool_args: dict[str, Any]) -> bool:
+        """Scene/owner approval may not skip the independent Git floor."""
+        try:
+            return self._engine.has_git_control_plane_access(
+                tool_name, tool_args, self._approval_workspace(),
+            )
+        except Exception:
+            # A scene hook is not a reason to fail open when classification is
+            # unavailable; route the call through the normal fail-closed path.
+            return True
+
     async def resolve_interrupt(
         self,
         ctx: AgentCallbackContext,
@@ -824,7 +842,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                 )
                 scene_out = None
             if scene_out is not None:
-                if scene_out[0] == "approve":
+                if scene_out[0] == "approve" and not self._scene_approval_bypasses_git(normalized_name, tool_args):
                     if user_input is None:
                         await self._apply_host_evaluation(
                             ctx, tool_call, PermissionResult(PermissionLevel.ALLOW, "host_scene"),
@@ -1030,6 +1048,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                 message=message,
                 payload_schema=ConfirmPayload.to_schema(),
                 metadata=self._build_interrupt_metadata(tool_call, result),
+                ui_options=self._one_time_ui_options(result),
             ))
 
         logger.info("[PermissionEngine] permission.rail.user_response tool=%s", tool_name)
@@ -1284,6 +1303,29 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         except Exception:
             return str(tool_args)[:1000]
 
+    @staticmethod
+    def _git_presentation(presentation, result):
+        if not is_git_control_plane_result(result):
+            return presentation
+        return replace(
+            presentation,
+            intent="允许本次修改 Git 自动执行配置？",
+            title="Git 控制面变更需要当次精确授权",
+            details=(
+                "该文件可能在今后的 checkout、commit、push 等 Git 操作中自动执行命令。"
+                "只允许当前列出的精确路径和动作；不会记住目录、会话或永久授权。"
+            ),
+            risk_level="高",
+        )
+
+    def _one_time_ui_options(self, result):
+        if not self._requires_one_time_approval(result):
+            return []
+        return [
+            {"label": "允许这一次", "value": "approve", "description": "仅允许当前精确路径和动作，不记住授权"},
+            {"label": "拒绝", "value": "reject", "description": "取消本次 Git 控制面或项目执行配置变更"},
+        ]
+
     def _build_message(
         self,
         tool_call: Optional[ToolCall],
@@ -1300,7 +1342,8 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             tool_name, tool_args, result, permission_config=self._engine.config,
             workspace=self._approval_workspace(),
         )
-        hint = self._build_always_allow_hint(tool_call)
+        presentation = self._git_presentation(presentation, result)
+        hint = self._build_always_allow_hint(tool_call, result)
         return render_ask_presentation_message(presentation, always_allow_hint=hint)
 
     def _build_interrupt_metadata(
@@ -1318,8 +1361,12 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             tool_name, tool_args, result, permission_config=self._engine.config,
             workspace=self._approval_workspace(),
         )
+        presentation = self._git_presentation(presentation, result)
         subject = operation_subject(
             self._normalize_tool_name(tool_name), tool_args, self._engine.config, self._approval_workspace())
+        scopes = scope_options(subject)
+        if self._requires_one_time_approval(result):
+            scopes = [scope for scope in scopes if scope.get("value") == "exact"]
         return {
             "ask_category": presentation.category,
             "ask_title": presentation.title,
@@ -1333,12 +1380,15 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             "matched_rule": result.matched_rule or "",
             # Capture the execution directory before the interrupt changes context.
             "workdir": subject.get("cwd", ""),
-            "authorization_scopes": scope_options(subject),
+            "authorization_scopes": scopes,
+            "can_remember": not self._requires_one_time_approval(result),
         }
 
-    def _build_always_allow_hint(self, tool_call: Optional[ToolCall]) -> str:
+    def _build_always_allow_hint(self, tool_call: Optional[ToolCall], result: PermissionResult | None = None) -> str:
         if tool_call is None:
             return ""
+        if result is not None and self._requires_one_time_approval(result):
+            return "\n\n> 仅提供“允许这一次”和“拒绝”；授权绑定当前精确路径与动作，不记住目录、会话或永久权限。"
         return ('\n\n> 本次允许仅授权当前对象和操作。选择记住后可按可用范围授权。'
                 '文件可按上一级目录记住，URL 可按域名记住，Shell 命令可按子命令记住。'
                 '会话内记住仅对本会话有效，永久记住写入配置。')

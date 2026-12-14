@@ -32,7 +32,7 @@ def test_non_browser_tool_masked_values_preview() -> None:
     cmd = result["masked_values"]["command"]
     assert "Lenovo" not in cmd
     assert "13800138000" not in cmd
-    assert cmd.startswith("rm -r") and "len=46" in cmd
+    assert cmd == "…(len=46)"
     assert result["safe_values"]["timeout"] == 30
 
 

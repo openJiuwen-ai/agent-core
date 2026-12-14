@@ -12,7 +12,6 @@ from datetime import (
 from typing import (
     Any,
     Dict,
-    List,
     Optional,
     Tuple,
 )

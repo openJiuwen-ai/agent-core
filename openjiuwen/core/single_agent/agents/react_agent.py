@@ -1303,6 +1303,7 @@ class ReActAgent(BaseAgent):
             if chunk_index > 0:
                 _raise_truncated_model_response(reason)
             _raise_dead_model_response("stream", reason)
+
         if _is_dead_model_response(ai_message):
             _raise_dead_model_response(
                 "stream", "no content/tool_calls/reasoning, zero token usage"
@@ -1601,7 +1602,7 @@ class ReActAgent(BaseAgent):
         日志治理：原实现只对浏览器工具摘要，其余工具原样返回原始
         args（"Executing tool ... with args" INFO 日志明文落盘，实测
         celia_memory_store 的 content 携用户手机号/地址）。现在所有工具统一
-        走摘要：敏感键 redact、其余键脱敏后只露部分字符预览。
+        走摘要：敏感键只留形态，其余自由文本只记录长度和类型。
         """
         name = str(tool_name or "")
         lowered_name = name.lower()
@@ -1715,13 +1716,12 @@ class ReActAgent(BaseAgent):
             elif key_lower in {
                 "selector", "role", "label", "placeholder", "checked", "timeout", "timeout_ms", "max_items"
             }:
-                # 数值/布尔原样；字符串值预览（对任意工具不原文回显）。
+                # 数值/布尔原样；字符串只记录长度。
                 safe_values[key_str] = (
                     value if isinstance(value, (bool, int, float)) else pii_preview(value)
                 )
             else:
-                # 其余键（command/path/content 等自由文本）：脱敏后只露部分字符
-                # 预览：截断只暴露部分内容字符）。
+                # 其余键（command/path/content 等自由文本）只记录长度和类型。
                 masked_values[key_str] = pii_preview(value)
         if safe_values:
             summary["safe_values"] = safe_values

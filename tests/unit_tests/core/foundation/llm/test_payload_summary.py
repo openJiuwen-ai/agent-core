@@ -22,14 +22,14 @@ def test_summarize_messages_counts_and_last_user_preview() -> None:
     assert summary["messages_chars"] == sum(
         len(m["content"]) for m in messages
     )
-    # 预览取最后一条 user 消息（当前轮）
-    assert summary["last_user_preview"] == "当前轮的问…(len=6)"
+    # 兼容字段保留 preview 名称，但只记录当前轮长度。
+    assert summary["last_user_preview"] == "…(len=6)"
 
 
-def test_summarize_messages_preview_truncated_at_5() -> None:
+def test_summarize_messages_preview_has_no_content() -> None:
     messages = [{"role": "user", "content": "x" * 500}]
     summary = summarize_messages_for_log(messages)
-    assert summary["last_user_preview"] == "xxxxx…(len=500)"
+    assert summary["last_user_preview"] == "…(len=500)"
 
 
 def test_summarize_messages_list_content_form() -> None:
@@ -44,7 +44,7 @@ def test_summarize_messages_list_content_form() -> None:
         }
     ]
     summary = summarize_messages_for_log(messages)
-    assert summary["last_user_preview"] == "看图 什么…(len=7)"
+    assert summary["last_user_preview"] == "…(len=7)"
     assert summary["messages_chars"] == len("看图 什么颜色")
 
 
@@ -71,29 +71,29 @@ def test_summarize_llm_payload_no_tools() -> None:
 def test_summarize_content_for_log() -> None:
     summary = summarize_content_for_log("y" * 250)
     assert summary["content_chars"] == 250
-    assert summary["content_preview"] == "yyyyy…(len=250)"
+    assert summary["content_preview"] == "…(len=250)"
 
 
 def test_summarize_content_for_log_none() -> None:
     assert summarize_content_for_log(None) == {"content_chars": 0, "content_preview": ""}
 
 
-def test_preview_masks_pii_at_source() -> None:
+def test_preview_never_emits_pii_or_other_content() -> None:
     messages = [{"role": "user", "content": "我手机号13800138000，身份证11010519491231002X"}]
     summary = summarize_messages_for_log(messages)
-    # 精确掩码形态：裸截断会是 "我手机号1"，脱敏后截断是 "我手机号*"
-    assert summary["last_user_preview"] == "我手机号*…(len=37)"
+    assert summary["last_user_preview"] == "…(len=37)"
+    assert "我手机号" not in summary["last_user_preview"]
 
 
-def test_preview_masks_bank_card_and_address() -> None:
+def test_preview_length_covers_bank_card_and_address() -> None:
     messages = [{"role": "user", "content": "卡号4242424242424242，住广东省深圳市南山区科技路100号"}]
     summary = summarize_messages_for_log(messages)
-    assert summary["last_user_preview"] == "卡号***…(len=36)"
+    assert summary["last_user_preview"] == "…(len=36)"
 
 
-def test_content_preview_masked_too() -> None:
+def test_content_preview_has_no_content_too() -> None:
     summary = summarize_content_for_log("请联系13800138000")
-    assert summary["content_preview"] == "请联系**…(len=14)"
+    assert summary["content_preview"] == "…(len=14)"
 
 
 def test_summarize_messages_basemessage_objects() -> None:
@@ -105,7 +105,8 @@ def test_summarize_messages_basemessage_objects() -> None:
     assert summary["messages_count"] == 1
     assert summary["messages_chars"] > 0
     assert "13800138000" not in summary["last_user_preview"]
-    assert "当前轮问题" in summary["last_user_preview"]
+    assert "当前轮问题" not in summary["last_user_preview"]
+    assert summary["last_user_preview"] == "…(len=17)"
 
 
 def test_safe_len_type_safety() -> None:
