@@ -306,3 +306,17 @@ class TestToolComponent:
         # Additional validation: ensure the weather data is complete
         assert "temperature" in str(response)
         assert "rainy" in str(response)
+
+
+def test_tool_component_to_executable_without_tool_raises_init_failed(mock_tool):
+    """Issue #3791: to_executable() raises COMPONENT_TOOL_INIT_FAILED when tool_id is None."""
+    from openjiuwen.core.common.exception.codes import StatusCode
+    from openjiuwen.core.common.exception.errors import BaseError
+
+    comp = ToolComponent(ToolComponentConfig())
+    with pytest.raises(BaseError) as exc_info:
+        comp.to_executable()
+    assert exc_info.value.code == StatusCode.COMPONENT_TOOL_INIT_FAILED.code
+
+    executable = comp.bind_tool(mock_tool).to_executable()
+    assert isinstance(executable, ToolExecutable)
