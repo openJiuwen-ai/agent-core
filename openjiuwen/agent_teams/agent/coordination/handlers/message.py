@@ -60,7 +60,7 @@ from openjiuwen.core.session import InteractiveInput
 async def choose_delivery(state, *, group=False):
     from openjiuwen.agent_evolving.attribution.jev import JevClient
 
-    fallback = "steer" if group else "legacy"
+    fallback = "legacy"
     if not any(os.environ.get(key) for key in ("JEV_BASE_URL", "JEV_MODEL", "JEV_API_KEY")):
         return fallback
     try:
@@ -399,8 +399,14 @@ class MessageHandler(BaseCoordinationHandler):
                         if mode == "drop":
                             delivered.append(msg)
                             continue
+                    group_mode = None
                     if not mode and not self._round.has_pending_interrupt():
                         mode = await self._mailbox_delivery_mode(member_name, msg)
+                        group_mode = mode
+                        if mode == "legacy":
+                            mode = "steer"
+                        elif mode == "direct":
+                            mode = "follow_up"
                     if mode == "follow_up" and target_tasks and not resumed_by_leader:
                         active = await self._active_task_versions(member_name)
                         if active.keys() & target_tasks.keys():
@@ -460,6 +466,13 @@ class MessageHandler(BaseCoordinationHandler):
                             self._round.set_leader_stop(stopped)
                         raise
                     delivered.extend([*merged, msg])
+                    if group_mode:
+                        try:
+                            await self._infra.message_manager.db.message.save_delivery_mode(
+                                msg.message_id, member_name, group_mode, {}, handled=True,
+                            )
+                        except Exception as exc:
+                            team_logger.warning("Group receipt {} unavailable: {}", msg.message_id, type(exc).__name__)
                     await self._observe_shown_revision(expanded)
             finally:
                 if delivered:
@@ -485,7 +498,12 @@ class MessageHandler(BaseCoordinationHandler):
             # Install the barrier before cancellation so task-board events and
             # asynchronous completions cannot restart the stopped member.
             await self._round.cancel_agent()
-            discarded = messages[:index + 1]
+            # Only leader input arriving after this mailbox snapshot may resume work.
+            discarded = messages[:index + 1] + [
+                queued for queued in messages[index + 1:]
+                if queued.from_member_name == leader and read_delivery(queued)[0] in ("steer", "follow_up")
+                and not getattr(queued, "broadcast", False) and not message_metadata(queued).get("template")
+            ]
             await self._infra.message_manager.mark_messages_read(discarded, member_name)
             team_logger.info("[{}] aborted; discarded {} pending mailbox inputs; waiting for leader",
                              member_name, len(discarded))
