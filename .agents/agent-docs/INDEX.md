@@ -500,6 +500,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261203_1653_empty-text-provider-boundary](bugfix/core_runtime/B_20261203_1653_empty-text-provider-boundary.md) | B | 模型请求空文本过滤与工具空结果语义保护 | zmingh | 无独立 D：修复已有消息内容与工具结果契约，无独立设计。 |
+
 <a id="module-core-foundation-tool-mcp"></a>
 
 ## core/foundation/tool/mcp
@@ -863,14 +864,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261202_1123_symphony-first-graph-binding](bugfix/openjiuwen/symphony/B_20261202_1123_symphony-first-graph-binding.md) | B | 首次技能图谱构建前的目录绑定 | lin-xiaoyu | 无独立 D：修复首次绑定前读取图谱快照的文件副作用，并兼容旧版本留下的目录。 |
-
-<a id="module-symphony"></a>
-
-## symphony
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [B_20261202_1123_symphony-first-graph-binding](bugfix/openjiuwen/symphony/B_20261202_1123_symphony-first-graph-binding.md) | B | 首次技能图谱构建前的目录绑定 | lin-xiaoyu | 无独立 D：修复首次绑定前读取图谱快照的文件副作用，并兼容旧版本留下的目录。 |
+| [S_01_taxonomy-build-budget](specs/symphony/S_01_taxonomy-build-budget.md) | S | 分类索引构建预算 | lin-xiaoyu | — |
 
 <a id="module-symphony-shared-fingerprint"></a>
 
@@ -900,6 +894,3 @@ generated: true
 | [legacy-documents](designs/legacy-documents.md) | D | 旧格式设计资料 | 待确认 | — |
 | [migration-20261026](designs/migration-20261026.md) | D | 设计文档迁移与跨仓引用 | 待确认 | — |
 | [swarmchat_design](designs/archive/SSD-0012-swarmchat-design/swarmchat_design.md) | D | 群聊设计 | 待确认 | — |
-| [source-14](history/develop-sync-57ee93807/source-14.md) | reference | upstream 原稿：README.zh.md | henry hu | — |
-| [source-29](history/develop-sync-57ee93807/source-29.md) | reference | local-worktree 原稿：README.zh.md | henry hu | — |
-| [source-c9-document-governance-boundaries](history/document-governance/source-c9-document-governance-boundaries.md) | reference | C9 文档资产治理与技能维护边界来源记录 | henry hu | — |
