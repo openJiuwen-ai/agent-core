@@ -205,6 +205,9 @@ class MemUpdateChecker:
                         f"Expected list or dict from JsonOutputParser, got {type(parsed_result).__name__}"
                     )
 
+                if not parsed_result:
+                    raise ValueError("JsonOutputParser returned empty memory check result list")
+
                 # Validate into a fresh list per attempt so partial failures never leak into retries
                 check_results = [MemCheckItem.model_validate(item) for item in parsed_result]
                 succeeded = True

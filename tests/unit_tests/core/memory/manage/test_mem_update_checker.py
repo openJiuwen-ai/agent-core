@@ -290,6 +290,31 @@ class TestMemUpdateChecker:
         assert add_ids == ["1", "2"]
         assert del_ids == ["old1"]
 
+    @pytest.mark.asyncio
+    async def test_check_falls_back_to_add_when_parser_returns_empty_list(
+        self, checker, mock_model_client, mock_prompt_applier
+    ):
+        """An empty list response from the LLM must retry and fall back to ADD instead of dropping memories."""
+        new_memories = {"1": "I like reading"}
+        old_memories = {"2": "I enjoy books"}
+
+        mock_response = Mock()
+        mock_response.content = "[]"
+        mock_model_client.invoke.return_value = mock_response
+
+        with patch("openjiuwen.core.memory.manage.update.mem_update_checker.JsonOutputParser") as mock_parser_class:
+            mock_parser = Mock()
+            mock_parser.parse = AsyncMock(return_value=[])
+            mock_parser_class.return_value = mock_parser
+
+            results = await checker.check(new_memories, old_memories, mock_model_client, retries=2)
+
+        assert mock_model_client.invoke.call_count == 2
+        assert len(results) == 1
+        assert results[0].id == "1"
+        assert results[0].content == "I like reading"
+        assert results[0].status == MemoryStatus.ADD
+
     @staticmethod
     def test_format_input_function():
         """Test the _format_input helper function."""
