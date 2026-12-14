@@ -2,8 +2,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
+import os
 import threading
-from typing import Any, AsyncIterator, List, Optional, Union
+from contextlib import aclosing
+from pathlib import Path
+from typing import Any, AsyncIterator, Hashable, Iterable, List, Optional, Tuple, Union
 
 from openjiuwen.core.common.logging import LogEventType, llm_logger
 from openjiuwen.core.common.security.ssl_utils import SslUtils
@@ -21,17 +24,22 @@ from openjiuwen.extensions.external_provider.openai_auth.openai_account_auth imp
     DEFAULT_OPENAI_ACCOUNT_BASE_URL as _DEFAULT_OPENAI_ACCOUNT_BASE_URL,
     OpenAIAccountAuthError,
     OpenAIAccountAuthManager,
+    default_openai_account_auth_path,
 )
 from openjiuwen.extensions.external_provider.openai_auth.openai_account_models import OpenAIAccountModelCatalog
 from openjiuwen.core.foundation.llm.utils.responses_utils import (
     OpenAIAccountResponsesError,
     build_request_body,
 )
-from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
+from openjiuwen.core.foundation.llm.utils.openai_urls import normalize_openai_base_url
+from openjiuwen.core.foundation.llm.utils.responses_transport import (
+    OpenAIAccountResponsesTransport,
+    SharedResponsesClients,
+)
 from openjiuwen.core.foundation.llm.utils.provider_error import format_provider_exception
 from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
 from openjiuwen.core.foundation.llm.output_parsers.output_parser import BaseOutputParser
-from openjiuwen.core.foundation.llm.schema.config import ProviderType
+from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ProviderType
 from openjiuwen.core.foundation.llm.schema.generation_response import (
     AudioGenerationResponse,
     ImageGenerationResponse,
@@ -48,6 +56,41 @@ DEFAULT_OPENAI_ACCOUNT_BASE_URL = _DEFAULT_OPENAI_ACCOUNT_BASE_URL
 _AUTH_RETRY_STATUS_CODES = {401, 403}
 
 
+class _AuthManagerIdentity:
+    """Connection-key part for an auth manager without ``auth_path``.
+
+    Equal only to the key of the same manager object, and hashable even when
+    the manager is not (a dataclass, for example). It holds the manager, so no
+    other object can take over its identity while the key is cached.
+    """
+
+    __slots__ = ("manager",)
+
+    def __init__(self, manager: Any):
+        self.manager = manager
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _AuthManagerIdentity) and other.manager is self.manager
+
+    def __hash__(self) -> int:
+        return id(self.manager)
+
+
+def _token_store_key(auth_path: Any) -> str:
+    """One spelling per token store: absolute, resolved, case-normalised where the OS ignores case."""
+    return os.path.normcase(str(Path(auth_path).expanduser().resolve()))
+
+
+def _account_key(auth_manager: Any) -> Hashable:
+    if auth_manager is None:
+        # A client without a configured manager builds one on the default store.
+        return _token_store_key(default_openai_account_auth_path())
+    auth_path = getattr(auth_manager, "auth_path", None)
+    if auth_path is not None:
+        return _token_store_key(auth_path)
+    return _AuthManagerIdentity(auth_manager)
+
+
 class OpenAIAccountModelClient(BaseModelClient):
     """OpenAI account backend client.
 
@@ -57,6 +100,12 @@ class OpenAIAccountModelClient(BaseModelClient):
     """
 
     __client_name__ = [ProviderType.OpenAIAccount.value]
+
+    # Process-wide cache of long-lived httpx clients borrowed by this client's
+    # Responses transports, one per connection identity (see ``connection_key``),
+    # like ``OpenAIModelClient._client_cache``, with one client per event loop.
+    # The access token is sent per request; the identity holds the account.
+    _responses_client_cache: SharedResponsesClients = SharedResponsesClients()
 
     def _get_client_name(self) -> str:
         return "OpenAI account client"
@@ -69,6 +118,8 @@ class OpenAIAccountModelClient(BaseModelClient):
             base_url=model_client_config.api_base,
             refresh_timeout_seconds=model_client_config.timeout,
         )
+        # Worked out once, from the token store this client's manager uses.
+        self._client_key = self._connection_key(model_client_config, self._auth_manager)
         self._transport_override = extra.get("openai_account_transport")
         self._request_fallback = RequestParameterFallback(
             model_client_config.client_provider, "OpenAI Responses", retry_without_stop=True,
@@ -242,25 +293,26 @@ class OpenAIAccountModelClient(BaseModelClient):
         final_message = None
         accumulated_for_parser = ""
         try:
-            async for chunk in self._stream_once_with_retry(
+            async with aclosing(self._stream_once_with_retry(
                 body=body,
                 timeout=timeout,
                 session_id=session_id,
                 request_custom_headers=request_custom_headers,
-            ):
-                await trigger(
-                    LLMCallEvents.LLM_RESPONSE_RECEIVED,
-                    model_name=body.get("model"),
-                    model_provider=self.model_client_config.client_provider,
-                )
-                if output_parser and chunk.content:
-                    accumulated_for_parser += str(chunk.content)
-                    parser_content = await self._try_parse_stream_content(accumulated_for_parser, output_parser)
-                    if parser_content is not None:
-                        chunk.parser_content = parser_content
-                        accumulated_for_parser = ""
-                final_message = final_message + chunk if final_message else chunk
-                yield chunk
+            )) as chunks:
+                async for chunk in chunks:
+                    await trigger(
+                        LLMCallEvents.LLM_RESPONSE_RECEIVED,
+                        model_name=body.get("model"),
+                        model_provider=self.model_client_config.client_provider,
+                    )
+                    if output_parser and chunk.content:
+                        accumulated_for_parser += str(chunk.content)
+                        parser_content = await self._try_parse_stream_content(accumulated_for_parser, output_parser)
+                        if parser_content is not None:
+                            chunk.parser_content = parser_content
+                            accumulated_for_parser = ""
+                    final_message = final_message + chunk if final_message else chunk
+                    yield chunk
         except Exception as exc:
             await self._emit_error(body, messages, tools, exc, is_stream=True)
             raise self._wrap_model_error(exc, "stream") from exc
@@ -424,8 +476,9 @@ class OpenAIAccountModelClient(BaseModelClient):
         request_custom_headers: Optional[dict[str, Any]],
     ) -> AssistantMessage:
         access_token = await asyncio.to_thread(self._auth_manager.resolve_access_token)
+        transport = self._get_transport(timeout=timeout)
         try:
-            return await self._get_transport(timeout=timeout).create_response(
+            return await transport.create_response(
                 body=body,
                 access_token=access_token,
                 model_name=str(body.get("model") or ""),
@@ -439,7 +492,7 @@ class OpenAIAccountModelClient(BaseModelClient):
                 lambda: self._auth_manager.resolve_access_token(force_refresh=True)
             )
             try:
-                return await self._get_transport(timeout=timeout).create_response(
+                return await transport.create_response(
                     body=body,
                     access_token=refreshed_token,
                     model_name=str(body.get("model") or ""),
@@ -450,6 +503,8 @@ class OpenAIAccountModelClient(BaseModelClient):
                 if retry_exc.status_code in _AUTH_RETRY_STATUS_CODES:
                     raise self._relogin_required_error(retry_exc) from retry_exc
                 raise
+        finally:
+            await self._release_transport(transport)
 
     async def _stream_once_with_retry(
         self,
@@ -460,15 +515,19 @@ class OpenAIAccountModelClient(BaseModelClient):
         request_custom_headers: Optional[dict[str, Any]],
     ) -> AsyncIterator[AssistantMessageChunk]:
         access_token = await asyncio.to_thread(self._auth_manager.resolve_access_token)
+        transport = self._get_transport(timeout=timeout)
         try:
-            async for chunk in self._get_transport(timeout=timeout).stream_response(
+            # aclosing: when the reader stops early, the HTTP response is
+            # closed at once instead of waiting for garbage collection.
+            async with aclosing(transport.stream_response(
                 body=body,
                 access_token=access_token,
                 model_name=str(body.get("model") or ""),
                 session_id=session_id,
                 extra_headers=self._request_headers(request_custom_headers),
-            ):
-                yield chunk
+            )) as chunks:
+                async for chunk in chunks:
+                    yield chunk
         except OpenAIAccountResponsesError as exc:
             if exc.status_code not in _AUTH_RETRY_STATUS_CODES:
                 raise
@@ -476,29 +535,84 @@ class OpenAIAccountModelClient(BaseModelClient):
                 lambda: self._auth_manager.resolve_access_token(force_refresh=True)
             )
             try:
-                async for chunk in self._get_transport(timeout=timeout).stream_response(
+                async with aclosing(transport.stream_response(
                     body=body,
                     access_token=refreshed_token,
                     model_name=str(body.get("model") or ""),
                     session_id=session_id,
                     extra_headers=self._request_headers(request_custom_headers),
-                ):
-                    yield chunk
+                )) as chunks:
+                    async for chunk in chunks:
+                        yield chunk
             except OpenAIAccountResponsesError as retry_exc:
                 if retry_exc.status_code in _AUTH_RETRY_STATUS_CODES:
                     raise self._relogin_required_error(retry_exc) from retry_exc
                 raise
+        finally:
+            await self._release_transport(transport)
+
+    def _use_shared_client(self) -> bool:
+        """Whether transports borrow the process-wide cached HTTP client (default True).
+
+        Emergency kill-switch: set ``use_shared_llm_http_client=False`` to fall
+        back to a fresh client per call, closed after the call.
+        """
+        return bool(getattr(self.model_client_config, "use_shared_llm_http_client", True))
+
+    @classmethod
+    def connection_key(cls, model_client_config: ModelClientConfig) -> Tuple:
+        """Connection identity used to bucket/reuse cached HTTP clients.
+
+        The key is the base address (cleaned as the request address is), the
+        TLS settings and the account. A shared client keeps the cookies the
+        backend sets, so accounts in different token stores never share one.
+        The auth manager exposes no account id, so the account is its token
+        store (``auth_path``, compared after resolving the path): one store
+        holds one account's tokens. A config without an auth manager is keyed
+        by the default store; a client works its own key out once, from the
+        manager it builds. An auth manager without ``auth_path`` counts as its
+        own account, compared by identity. Reuse such a manager across
+        clients: each one gets its own shared client, kept until :meth:`aclose`.
+        ``api_base`` already determines the proxy, so proxy is not part of the
+        key. Exposed as a classmethod so callers can compute the same key to
+        select connections to close via :meth:`aclose_connections`.
+        """
+        cfg = model_client_config
+        return cls._connection_key(cfg, (cfg.__pydantic_extra__ or {}).get("openai_account_auth_manager"))
+
+    @staticmethod
+    def _connection_key(model_client_config: ModelClientConfig, auth_manager: Any) -> Tuple:
+        cfg = model_client_config
+        return (
+            normalize_openai_base_url(cfg.api_base),
+            cfg.verify_ssl,
+            cfg.ssl_cert,
+            _account_key(auth_manager),
+        )
 
     def _get_transport(self, *, timeout: Optional[float]) -> OpenAIAccountResponsesTransport:
         if self._transport_override is not None:
             return self._transport_override
         effective_timeout = timeout if timeout is not None else self.model_client_config.timeout
+        if not self._use_shared_client():
+            # Owns its client; _release_transport closes it after the call.
+            return self._make_transport(timeout=effective_timeout)
         if effective_timeout == self.model_client_config.timeout:
             with self._default_transport_lock:
                 if self._default_transport is None:
                     self._default_transport = self._make_transport(timeout=effective_timeout)
             return self._default_transport
+        # Borrows the shared client, so a call with its own timeout opens no new pool.
         return self._make_transport(timeout=effective_timeout)
+
+    async def _release_transport(self, transport: OpenAIAccountResponsesTransport) -> None:
+        """Close a client the transport owns (fallback path).
+
+        A borrowed shared client stays open, and a caller-supplied
+        ``openai_account_transport`` is left to its owner.
+        """
+        if transport is not self._transport_override:
+            await transport.aclose()
 
     def _make_transport(self, *, timeout: float) -> OpenAIAccountResponsesTransport:
         verify = (
@@ -506,6 +620,7 @@ class OpenAIAccountModelClient(BaseModelClient):
             if self.model_client_config.verify_ssl
             else False
         )
+        use_shared = self._use_shared_client()
         return OpenAIAccountResponsesTransport(
             base_url=self.model_client_config.api_base,
             timeout_seconds=timeout,
@@ -513,7 +628,30 @@ class OpenAIAccountModelClient(BaseModelClient):
             proxy=UrlUtils.get_global_proxy_url(self.model_client_config.api_base),
             max_retries=0,
             request_fallback=self._request_fallback,
+            shared_clients=self._responses_client_cache if use_shared else None,
+            shared_client_key=self._client_key if use_shared else None,
         )
+
+    @classmethod
+    async def aclose(cls) -> None:
+        """Close all cached HTTP clients and their connection pools.
+
+        Intended for agent/process teardown only. NEVER call this on the request
+        hot path: it tears down the shared client that other in-flight calls
+        rely on.
+        """
+        await cls._responses_client_cache.aclose()
+
+    @classmethod
+    async def aclose_connections(cls, configs: Iterable[ModelClientConfig]) -> None:
+        """Close and drop cached HTTP clients for exactly the given connection identities.
+
+        Everything else is left untouched. Closing is immediate even if a call
+        is in flight; that call surfaces as a normal model-call failure.
+        """
+        closed = await cls._responses_client_cache.aclose(cls.connection_key(cfg) for cfg in configs)
+        if closed:
+            llm_logger.info("Closed %s OpenAI account HTTP client(s) for removed/updated model config", closed)
 
     def _get_model_catalog(self) -> OpenAIAccountModelCatalog:
         if self._model_catalog_override is not None:

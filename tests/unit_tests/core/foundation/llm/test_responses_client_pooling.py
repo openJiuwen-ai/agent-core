@@ -1,11 +1,13 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Tests for the shared HTTP clients behind Responses mode (API key client)."""
+"""Tests for the shared HTTP clients behind Responses mode (API key and OpenAI account clients)."""
 
 import asyncio
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
+from dataclasses import dataclass
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -19,8 +21,20 @@ from openjiuwen.core.foundation.llm import (
     ProviderType,
     UserMessage,
 )
+from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client import (
+    DEFAULT_OPENAI_ACCOUNT_BASE_URL,
+    OpenAIAccountModelClient,
+)
 from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
 from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
+from openjiuwen.extensions.external_provider.openai_auth.openai_account_auth import (
+    OpenAIAccountAuthManager,
+    OpenAIAccountTokens,
+)
+from tests.unit_tests.fixtures.fake_llm_servers import (  # noqa: F401  (fake_model_server is a fixture)
+    fake_model_server,
+    reset_model_client_caches,
+)
 
 _DELTA = b'event: response.output_text.delta\ndata: {"delta":"ok"}\n\n'
 _COMPLETED = (
@@ -47,7 +61,8 @@ class _TrackedBody(httpx.AsyncByteStream):
 class _Endpoint:
     """Fake Responses endpoint that also builds the HTTP clients the transports ask for."""
 
-    def __init__(self, statuses: tuple[int, ...] = (), hang: bool = False):
+    def __init__(self, set_cookie: str | None = None, statuses: tuple[int, ...] = (), hang: bool = False):
+        self.set_cookie = set_cookie
         # Status codes of the first responses, in order; later responses are 200.
         self.statuses = list(statuses)
         # Never answer, so the call waits until it is cancelled.
@@ -69,7 +84,10 @@ class _Endpoint:
             return httpx.Response(self.statuses.pop(0), json={"error": {"message": "failed"}})
         body = _TrackedBody()
         self.bodies.append(body)
-        return httpx.Response(200, stream=body, headers={"content-type": "text/event-stream"})
+        headers = {"content-type": "text/event-stream"}
+        if self.set_cookie:
+            headers["set-cookie"] = self.set_cookie
+        return httpx.Response(200, stream=body, headers=headers)
 
     def make_client(self) -> httpx.AsyncClient:
         built_on = asyncio.get_running_loop()
@@ -107,6 +125,33 @@ def _make_model(use_shared: bool = True, api_key: str = "sk-test") -> Model:
         model_config=ModelRequestConfig(model="gpt-5.4-mini"),
     )
 
+
+class _FakeAuthManager:
+    def __init__(self, auth_path: str | None = None):
+        if auth_path is not None:
+            self.auth_path = auth_path
+
+    def resolve_access_token(self, *, force_refresh: bool = False) -> str:
+        return "access-token"
+
+
+def _account_config(use_shared: bool = True, auth_manager: _FakeAuthManager | None = None) -> ModelClientConfig:
+    return ModelClientConfig(
+        client_provider=ProviderType.OpenAIAccount,
+        api_key="",
+        api_base=DEFAULT_OPENAI_ACCOUNT_BASE_URL,
+        verify_ssl=False,
+        use_shared_llm_http_client=use_shared,
+        openai_account_auth_manager=auth_manager or _FakeAuthManager(),
+    )
+
+
+def _make_account_client(
+    use_shared: bool = True, auth_manager: _FakeAuthManager | None = None
+) -> OpenAIAccountModelClient:
+    return OpenAIAccountModelClient(
+        ModelRequestConfig(model="gpt-5.4-mini"), _account_config(use_shared, auth_manager)
+    )
 
 
 async def _read_all(stream) -> None:
@@ -285,9 +330,13 @@ class TestFallbackClient:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("outcome", ["error", "cancel"])
-    async def test_per_call_client_closed_when_call_fails_or_is_cancelled(self, outcome):
+    @pytest.mark.parametrize("login", [False, True], ids=["api_key", "chatgpt_login"])
+    async def test_per_call_client_closed_when_call_fails_or_is_cancelled(self, login, outcome):
         endpoint = _Endpoint(statuses=(500,), hang=outcome == "cancel")
-        call = _make_model(use_shared=False).invoke(messages=[UserMessage(content="hi")])
+        if login:
+            call = _make_account_client(use_shared=False).invoke("hi")
+        else:
+            call = _make_model(use_shared=False).invoke(messages=[UserMessage(content="hi")])
 
         with endpoint.serve():
             task = asyncio.create_task(call)
@@ -299,3 +348,176 @@ class TestFallbackClient:
 
         assert len(endpoint.clients) == 1
         assert endpoint.clients[0].is_closed is True
+
+
+class TestOpenAIAccountClientPooling:
+    @pytest.mark.asyncio
+    async def test_one_shared_client_serves_calls_with_any_timeout(self):
+        client = _make_account_client()
+        endpoint = _Endpoint()
+
+        with endpoint.serve():
+            await client.invoke("hi")
+            # A timeout other than the config's used to build a new client that was never closed.
+            await client.invoke("hi", timeout=7.5)
+            await _read_all(client.stream("hi", timeout=7.5))
+
+        assert len(endpoint.clients) == 1
+        assert endpoint.clients[0].is_closed is False
+        assert endpoint.read_timeouts() == [client.model_client_config.timeout, 7.5, 7.5]
+        key = OpenAIAccountModelClient.connection_key(client.model_client_config)
+        assert OpenAIAccountModelClient._responses_client_cache.snapshot() == {key: endpoint.clients[0]}
+
+    @pytest.mark.asyncio
+    async def test_stream_closed_early_closes_response_but_keeps_shared_client(self):
+        client = _make_account_client()
+        endpoint = _Endpoint()
+
+        with endpoint.serve():
+            async with aclosing(client.stream("hi")) as chunks:
+                async for _ in chunks:
+                    break
+
+        assert endpoint.bodies[0].closed is True
+        assert endpoint.clients[0].is_closed is False
+
+    @pytest.mark.asyncio
+    async def test_aclose_and_aclose_connections_close_cached_clients(self):
+        client = _make_account_client()
+        other_config = _account_config().model_copy(update={"api_base": "https://other.example/backend-api"})
+        other = OpenAIAccountModelClient(ModelRequestConfig(model="gpt-5.4-mini"), other_config)
+        endpoint = _Endpoint()
+
+        with endpoint.serve():
+            await client.invoke("hi")
+            await other.invoke("hi")
+
+        await OpenAIAccountModelClient.aclose_connections([other_config])
+
+        assert [c.is_closed for c in endpoint.clients] == [False, True]
+        assert list(OpenAIAccountModelClient._responses_client_cache.snapshot()) == [
+            OpenAIAccountModelClient.connection_key(client.model_client_config)
+        ]
+
+        await OpenAIAccountModelClient.aclose()
+
+        assert all(c.is_closed for c in endpoint.clients)
+        assert OpenAIAccountModelClient._responses_client_cache.snapshot() == {}
+
+    @pytest.mark.asyncio
+    async def test_fallback_builds_and_closes_client_per_call(self):
+        client = _make_account_client(use_shared=False)
+        endpoint = _Endpoint()
+
+        with endpoint.serve():
+            await client.invoke("hi")
+            await _read_all(client.stream("hi"))
+
+        assert len(endpoint.clients) == 2
+        assert all(c.is_closed for c in endpoint.clients)
+        assert OpenAIAccountModelClient._responses_client_cache.snapshot() == {}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True], ids=["invoke", "stream"])
+    @pytest.mark.parametrize("use_shared", [True, False], ids=["shared", "per_call"])
+    async def test_auth_retry_reuses_the_call_client_and_releases_it(self, use_shared, stream):
+        client = _make_account_client(use_shared=use_shared)
+        endpoint = _Endpoint(statuses=(401,))
+
+        with endpoint.serve():
+            if stream:
+                await _read_all(client.stream("hi"))
+            else:
+                await client.invoke("hi")
+
+        # The retry after the 401 goes out on the same client; afterwards only
+        # a per-call client is closed.
+        assert len(endpoint.requests) == 2
+        assert len(endpoint.clients) == 1
+        assert endpoint.clients[0].is_closed is not use_shared
+
+    @pytest.mark.asyncio
+    async def test_accounts_never_share_a_client_or_its_cookies(self):
+        # The backend sets a cookie; a shared client would send it with every account's requests.
+        endpoint = _Endpoint(set_cookie="session=first-account")
+        first = _make_account_client(auth_manager=_FakeAuthManager(auth_path="first.json"))
+        second = _make_account_client(auth_manager=_FakeAuthManager(auth_path="second.json"))
+        no_store = _make_account_client(auth_manager=_FakeAuthManager())
+        first_again = _make_account_client(auth_manager=_FakeAuthManager(auth_path="first.json"))
+
+        with endpoint.serve():
+            for client in (first, second, no_store, first_again):
+                await client.invoke("hi")
+
+        # One client per account; the same token store is the same account.
+        assert len(endpoint.clients) == 3
+        cookies = [request.headers.get("cookie") for request in endpoint.requests]
+        assert cookies == [None, None, None, "session=first-account"]
+
+    def test_connection_key_cleans_the_address_and_the_store_path(self, tmp_path):
+        config = _account_config(auth_manager=_FakeAuthManager(auth_path=str(tmp_path / "store" / "auth.json")))
+        messy = _account_config(auth_manager=_FakeAuthManager(auth_path=f"{tmp_path}/store/../store/auth.json"))
+        messy = messy.model_copy(update={"api_base": f" {DEFAULT_OPENAI_ACCOUNT_BASE_URL}/chat/completions/ "})
+
+        assert OpenAIAccountModelClient.connection_key(messy) == OpenAIAccountModelClient.connection_key(config)
+
+    @pytest.mark.asyncio
+    async def test_client_without_a_manager_stays_keyed_by_its_own_store(self, monkeypatch, tmp_path):
+        store = tmp_path / "first.json"
+        tokens = OpenAIAccountTokens(access_token="access-token", refresh_token="refresh", expires_at=time.time() + 3600)
+        OpenAIAccountAuthManager(auth_path=store).save_tokens(tokens)
+        monkeypatch.setenv("OPENJIUWEN_AUTH_FILE", str(store))
+        config = _account_config().model_copy(update={"openai_account_auth_manager": None})
+        client = OpenAIAccountModelClient(ModelRequestConfig(model="gpt-5.4-mini"), config)
+        # The variable changes after the client built its own manager on the first store.
+        monkeypatch.setenv("OPENJIUWEN_AUTH_FILE", str(tmp_path / "second.json"))
+        endpoint = _Endpoint()
+
+        with endpoint.serve():
+            await client.invoke("hi")
+
+        first_store = _account_config(auth_manager=_FakeAuthManager(auth_path=str(store)))
+        assert list(OpenAIAccountModelClient._responses_client_cache.snapshot()) == [
+            OpenAIAccountModelClient.connection_key(first_store)
+        ]
+
+    @pytest.mark.asyncio
+    async def test_auth_manager_without_store_path_is_keyed_by_identity(self):
+        @dataclass
+        class _DataclassAuthManager:  # eq=True leaves it unhashable
+            token: str = "access-token"
+
+            def resolve_access_token(self, *, force_refresh: bool = False) -> str:
+                return self.token
+
+        manager = _DataclassAuthManager()
+        endpoint = _Endpoint()
+
+        with endpoint.serve():
+            await _make_account_client(auth_manager=manager).invoke("hi")
+            await _make_account_client(auth_manager=manager).invoke("hi")
+            await _make_account_client(auth_manager=_DataclassAuthManager()).invoke("hi")
+
+        # The same manager shares a client; an equal but different manager doesn't.
+        assert len(endpoint.clients) == 2
+
+
+class TestFakeServerReset:
+    @pytest.mark.asyncio
+    async def test_reset_model_client_caches_closes_both_responses_caches(self, fake_model_server):
+        # Each client is built with the fake server's transport, so a client left
+        # cached would send a later test's requests to this test's server.
+        await _make_model().invoke(messages=[UserMessage(content="hi")])
+        await _make_account_client().invoke("hi")
+        clients = [
+            *OpenAIModelClient._responses_client_cache.snapshot().values(),
+            *OpenAIAccountModelClient._responses_client_cache.snapshot().values(),
+        ]
+        assert len(clients) == 2
+        assert len(fake_model_server.requests) == 2
+
+        await reset_model_client_caches()
+
+        assert all(c.is_closed for c in clients)
+        assert OpenAIModelClient._responses_client_cache.snapshot() == {}
+        assert OpenAIAccountModelClient._responses_client_cache.snapshot() == {}
