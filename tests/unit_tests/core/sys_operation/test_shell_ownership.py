@@ -12,6 +12,23 @@ from openjiuwen.core.sys_operation import LocalWorkConfig, OperationMode
 from openjiuwen.core.sys_operation import shell_process_registry as registry_module
 from openjiuwen.core.sys_operation._process_owner import ProcessOwner
 from openjiuwen.core.sys_operation.local import shell_operation as shell_module
+from openjiuwen.core.sys_operation.managed_shell import supports_managed_shell
+
+
+def test_managed_shell_requires_builtin_local_backend():
+    class CustomShell(shell_module.ShellOperation):
+        pass
+
+    operation = Mock(mode=OperationMode.SANDBOX)
+    assert not supports_managed_shell(operation)
+    operation.shell.assert_not_called()
+
+    operation.mode = OperationMode.LOCAL
+    config = LocalWorkConfig()
+    operation.shell.return_value = CustomShell("shell", OperationMode.LOCAL, "custom", config)
+    assert not supports_managed_shell(operation)
+    operation.shell.return_value = shell_module.ShellOperation("shell", OperationMode.LOCAL, "local", config)
+    assert supports_managed_shell(operation)
 
 
 @pytest.fixture

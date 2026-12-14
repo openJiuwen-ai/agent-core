@@ -887,6 +887,29 @@ async def test_run_one_round_uses_single_round_path_for_interrupt_resume(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("result_type, waiting", [("answer", False), ("interrupt", True)])
+async def test_resume_preserves_input_status_when_output_fails(
+    monkeypatch: pytest.MonkeyPatch, result_type: str, waiting: bool,
+) -> None:
+    agent = DeepAgent(AgentCard(name="deep", description="test"))
+    session = Session(session_id="resume-output-error")
+    reply = InteractiveInput()
+    reply.update("call-1", {"action": "allow_once"})
+    work = RoundWorkItem.user(request_id="reply", inputs={"query": reply}, reset_loop=False)
+    monkeypatch.setattr(agent, "_ensure_initialized", AsyncMock())
+    monkeypatch.setattr(agent, "prepare_interaction_task_loop", AsyncMock(return_value=(MagicMock(), MagicMock())))
+    monkeypatch.setattr(agent, "_sync_expert_role_attachment", AsyncMock())
+    monkeypatch.setattr(agent, "_run_single_round_invoke", AsyncMock(return_value={"result_type": result_type}))
+    monkeypatch.setattr(agent, "_write_round_result_to_stream", AsyncMock(side_effect=OSError("output failed")))
+
+    outcome = await agent.run_one_round(work, "task-1", session)
+
+    assert outcome.error_code == "round_execution_error"
+    assert outcome.error_message == "output failed"
+    assert outcome.waiting_for_input is waiting
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reason", ["host turn_id must not be rewritten", ""])
 async def test_run_one_round_keeps_exception_text(
     monkeypatch: pytest.MonkeyPatch,
@@ -911,6 +934,7 @@ async def test_run_one_round_keeps_exception_text(
 
     assert outcome.next_work is None
     assert outcome.error_code == "round_execution_error"
+    assert outcome.waiting_for_input is None
     assert outcome.error_message == (reason or "interaction round execution failed")
     assert agent._invoke_active is False
 
