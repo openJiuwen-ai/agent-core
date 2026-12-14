@@ -3,6 +3,8 @@ from unittest.mock import patch, MagicMock, Mock
 
 import pytest
 
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.context_engine import ContextEngineConfig, ContextEngine
 from openjiuwen.core.session import WorkflowSession, NodeSession
 from openjiuwen.core.session.node import Session
@@ -306,3 +308,10 @@ class TestToolComponent:
         # Additional validation: ensure the weather data is complete
         assert "temperature" in str(response)
         assert "rainy" in str(response)
+
+    def test_to_executable_without_tool_id_raises_component_init_error(self):
+        """ToolComponent without tool_id or bind_tool must raise COMPONENT_TOOL_INIT_FAILED."""
+        tool_component = ToolComponent(ToolComponentConfig())
+        with pytest.raises(BaseError) as exc_info:
+            tool_component.to_executable()
+        assert exc_info.value.code == StatusCode.COMPONENT_TOOL_INIT_FAILED.code
