@@ -10,8 +10,10 @@ parsing is handled by :mod:`responses_utils`.
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from contextlib import AsyncExitStack
-from typing import Any, AsyncIterator, Optional, Union
+from typing import Any, AsyncIterator, Callable, Hashable, Iterable, Optional, Union
 
 import httpx
 
@@ -33,12 +35,94 @@ from openjiuwen.core.foundation.llm.utils.responses_utils import (
 )
 
 
+class SharedResponsesClients:
+    """Long-lived Responses HTTP clients, one per connection key and event loop.
+
+    An HTTP client can use its pooled connections only on the event loop that
+    opened them. So each running loop gets its own client for a key: a call
+    in a new ``asyncio.run()``, or in another thread with its own loop, never
+    reuses a client from another loop. Clients of a closed loop are dropped
+    at the next lookup, without awaiting a close their loop can no longer run.
+    """
+
+    def __init__(self) -> None:
+        self._clients: dict[Hashable, dict[asyncio.AbstractEventLoop, httpx.AsyncClient]] = {}
+        # Threads that run their own event loops share one cache.
+        self._lock = threading.Lock()
+
+    def get_or_create(self, key: Hashable, make_client: Callable[[], httpx.AsyncClient]) -> httpx.AsyncClient:
+        """Return the open client for ``key`` on the running loop, building it on first use."""
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            for clients in self._clients.values():
+                for closed_loop in [other for other in clients if other.is_closed()]:
+                    del clients[closed_loop]
+            clients = self._clients.setdefault(key, {})
+            client = clients.get(loop)
+            if client is None or client.is_closed:
+                client = make_client()
+                clients[loop] = client
+                logger.info("Created shared long-lived Responses HTTP client.")
+        return client
+
+    async def aclose(self, keys: Optional[Iterable[Hashable]] = None) -> int:
+        """Close and forget the clients for ``keys`` (all keys when ``None``).
+
+        Clients of the running loop are closed. Clients of other loops are
+        only forgotten, since a client can't be closed from another loop.
+        Returns how many clients were closed.
+        """
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if keys is None:
+                dropped = list(self._clients.values())
+                self._clients.clear()
+            else:
+                dropped = [self._clients.pop(key) for key in set(keys) if key in self._clients]
+        closed = 0
+        for clients in dropped:
+            client = clients.get(loop)
+            if client is None:
+                continue
+            try:
+                await client.aclose()
+                closed += 1
+            except Exception as exc:  # pragma: no cover - defensive cleanup
+                logger.warning("Error closing shared Responses HTTP client: %s", exc)
+        return closed
+
+    def clear(self) -> None:
+        """Forget every client without closing it (for test isolation)."""
+        with self._lock:
+            self._clients.clear()
+
+    def snapshot(self) -> dict[Hashable, httpx.AsyncClient]:
+        """The running loop's open clients by key, for inspection and tests."""
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            return {
+                key: clients[loop]
+                for key, clients in self._clients.items()
+                if loop in clients and not clients[loop].is_closed
+            }
+
+
 class OpenAIAccountResponsesTransport:
     """HTTP-only transport for the OpenAI account Responses API.
 
     Handles streaming, SSE iteration, and auth headers.  Format
     conversion (messages → input items, tools, parsing response
     payloads) lives in :mod:`responses_utils`.
+
+    By default the transport owns one HTTP client and closes it in
+    :meth:`aclose`. With ``shared_clients`` it borrows a long-lived client
+    from that cache instead (one per ``shared_client_key`` and event loop)
+    and never closes it: the cache's owner does. ``timeout_seconds`` is
+    applied to each request, so transports with different timeouts can share
+    a client. The first transport to ask for a key builds the client with its
+    own ``transport``, ``verify`` and ``proxy``; later transports with the
+    same key get that client whatever they pass. So the key must cover every
+    setting that shapes the client.
     """
 
     def __init__(
@@ -51,6 +135,8 @@ class OpenAIAccountResponsesTransport:
         proxy: Optional[str] = None,
         max_retries: int = 0,
         request_fallback: Optional[RequestParameterFallback] = None,
+        shared_clients: Optional[SharedResponsesClients] = None,
+        shared_client_key: Hashable = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
@@ -62,6 +148,8 @@ class OpenAIAccountResponsesTransport:
             "OpenAI", "OpenAI Responses", retry_without_stop=True,
         )
         self._client: Optional[httpx.AsyncClient] = None
+        self._shared_clients = shared_clients
+        self._shared_client_key = shared_client_key
 
     async def create_response(
         self,
@@ -108,7 +196,13 @@ class OpenAIAccountResponsesTransport:
         async with AsyncExitStack() as connection:
             async def open_response(**request_body) -> httpx.Response:
                 response = await connection.enter_async_context(
-                    client.stream("POST", self._responses_url(), json=request_body, headers=headers)
+                    client.stream(
+                        "POST",
+                        self._responses_url(),
+                        json=request_body,
+                        headers=headers,
+                        timeout=self._request_timeout(),
+                    )
                 )
                 if response.status_code >= 400:
                     await response.aread()
@@ -146,7 +240,10 @@ class OpenAIAccountResponsesTransport:
                     yield chunk
 
     async def aclose(self) -> None:
-        """Close the cached HTTP client, if one has been created."""
+        """Close the HTTP client this transport owns, if one has been created.
+
+        A borrowed shared client is left open for the other transports using it.
+        """
         if self._client is not None:
             await self._client.aclose()
             self._client = None
@@ -159,7 +256,12 @@ class OpenAIAccountResponsesTransport:
             return base
         return f"{base}/responses"
 
+    def _request_timeout(self) -> httpx.Timeout:
+        return httpx.Timeout(max(5.0, float(self.timeout_seconds)))
+
     async def _get_client(self) -> httpx.AsyncClient:
+        if self._shared_clients is not None:
+            return self._shared_clients.get_or_create(self._shared_client_key, self._make_client)
         if self._client is None:
             self._client = self._make_client()
         elif self._client.is_closed:
@@ -176,7 +278,7 @@ class OpenAIAccountResponsesTransport:
         return self._client
 
     def _make_client(self) -> httpx.AsyncClient:
-        kwargs: dict[str, Any] = {"timeout": httpx.Timeout(max(5.0, float(self.timeout_seconds)))}
+        kwargs: dict[str, Any] = {"timeout": self._request_timeout()}
         if self._transport is not None:
             kwargs["transport"] = self._transport
         else:
@@ -184,5 +286,12 @@ class OpenAIAccountResponsesTransport:
                 verify=self._verify,
                 proxy=self._proxy,
                 retries=self._max_retries,
+                # Same pool as the Chat client: httpx's default 5s keep-alive
+                # drops idle connections between calls spaced further apart.
+                limits=httpx.Limits(
+                    max_connections=100,
+                    max_keepalive_connections=20,
+                    keepalive_expiry=60.0,
+                ),
             )
         return httpx.AsyncClient(**kwargs)
