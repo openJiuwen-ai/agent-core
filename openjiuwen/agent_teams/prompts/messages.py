@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from openjiuwen.agent_teams.schema.team import TeamRole
+from openjiuwen.agent_teams.user_request import USER_REQUEST_FILENAME, user_request_path
 
 # ---------------------------------------------------------------------------
 # Bilingual labels (message bodies only; section headings live in sections.py)
@@ -52,6 +53,7 @@ _LABELS: dict[str, dict[str, str]] = {
             "用于存放团队共享文件（方案、设计、交付成果），"
             "读写共享文件及交接时，请使用以此目录为根的绝对文件路径"
         ),
+        "user_request": "用户原始需求真源（验收/契约基准，不是执行工单）",
         "members_heading": "# 成员关系",
         "roster_change_heading": "# 成员变更",
         "roster_joined": "加入",
@@ -76,6 +78,9 @@ _LABELS: dict[str, dict[str, str]] = {
         "team_workspace_purpose": (
             "Holds team-shared files (plans, designs, deliverables); "
             "use absolute file paths under this directory for shared file I/O and handoffs"
+        ),
+        "user_request": (
+            "User original request baseline (acceptance/contract reference, not a work order)"
         ),
         "members_heading": "# Relationships",
         "roster_change_heading": "# Roster Change",
@@ -280,6 +285,10 @@ def build_team_info_text(
         lines.append(f"- {labels['team_workspace']}: `{workspace}`")
     if path:
         lines.append(f"  - {labels['team_workspace_purpose']}")
+        req = user_request_path(path)
+        if req.is_file():
+            lines.append(f"- {labels['user_request']}: `{req}`")
+            lines.append(f"  - `{USER_REQUEST_FILENAME}`")
     return "\n".join(lines) + "\n"
 
 
