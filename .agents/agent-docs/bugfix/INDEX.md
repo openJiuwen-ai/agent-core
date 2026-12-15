@@ -14,6 +14,7 @@ generated: true
 
 | 模块 |
 |---|
+| [agent-evolving](#module-agent-evolving) |
 | [agent_teams](#module-agent_teams) |
 | [agent_teams/group_chat](#module-agent_teams-group_chat) |
 | [agent_teams/harness](#module-agent_teams-harness) |
@@ -64,6 +65,14 @@ generated: true
 | [symphony/shared/fingerprint](#module-symphony-shared-fingerprint) |
 | [tests/unit_tests/agent/react_agent](#module-tests-unit_tests-agent-react_agent) |
 | [tooling](#module-tooling) |
+
+<a id="module-agent-evolving"></a>
+
+## agent-evolving
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261215_2050_ppo-cancellation-ownership](agent-evolving/B_20261215_2050_ppo-cancellation-ownership.md) | B | PPO 取消与产物及样本归属一致性 | alan_cheng | 无独立 D：修正既有取消和固定样本批次的实现，保留 Run 枚举与序列化格式。 |
 
 <a id="module-agent_teams"></a>
 

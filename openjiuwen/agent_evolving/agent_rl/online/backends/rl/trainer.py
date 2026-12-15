@@ -60,6 +60,7 @@ class PPOTrainingExecutor(PPOBatchEngine):
         self._active_training_task: asyncio.Task[Optional[LoRAVersionLike]] | None = None
         self._cancel_requested = False
         self._health_error: Exception | None = None
+        self._cancel_cleanup_task: asyncio.Task | None = None
 
     async def aclose(self) -> None:
         """Close the Ray-backed runner and the inference notifier."""
@@ -92,8 +93,8 @@ class PPOTrainingExecutor(PPOBatchEngine):
         ``CANCEL_WAIT_SECONDS``. Returning True is what tells the caller it can
         skip cancelling the task, so a True here while the thread keeps running
         would leave a CANCELED Run whose LoRA still gets published. When the
-        thread does not settle, report False so the caller falls back to
-        cancelling the task itself.
+        thread or actor cleanup does not settle, return False and retain the
+        Run and its sample ownership until background cleanup completes.
         """
 
         if training_run_id != self._active_training_run_id:
@@ -102,20 +103,18 @@ class PPOTrainingExecutor(PPOBatchEngine):
         training_task = self._active_training_task
         if training_task is None or training_task.done():
             return True
-        if not publication_started:
-            await asyncio.to_thread(self.close)
+        cleanup_task = self._ensure_cancel_cleanup(training_task, publication_started)
         # The task is being torn down on purpose, so its failure is expected;
         # log it rather than letting it vanish, because a cancellation that also
         # broke the actor is worth seeing.
         try:
-            await asyncio.wait_for(asyncio.shield(training_task), timeout=CANCEL_WAIT_SECONDS)
+            await asyncio.wait_for(asyncio.shield(cleanup_task), timeout=CANCEL_WAIT_SECONDS)
         except asyncio.TimeoutError:
             # The worker is still winding down (a long Ray step, or a stage
             # that has no cancellation check). Hand control back so the caller
-            # can cancel the task instead of blocking the stop request for the
-            # whole training run.
+            # can return the still-active Run without releasing its samples.
             logger.warning(
-                "Training Run %s did not stop within %.0fs; falling back to task cancellation",
+                "Training Run %s did not stop within %.0fs; retaining background cleanup ownership",
                 training_run_id,
                 CANCEL_WAIT_SECONDS,
             )
@@ -129,6 +128,22 @@ class PPOTrainingExecutor(PPOBatchEngine):
                 exc_info=True,
             )
         return True
+
+    def _ensure_cancel_cleanup(self, training_task: asyncio.Task, publication_started: bool) -> asyncio.Task:
+        """Keep one cleanup owner for both explicit and external cancellation."""
+        if self._cancel_cleanup_task is None:
+            async def cleanup() -> Optional[LoRAVersionLike]:
+                if not publication_started:
+                    await asyncio.to_thread(self.close)
+                try:
+                    return await asyncio.shield(training_task)
+                finally:
+                    if not publication_started:
+                        # Startup can create an actor after the first close.
+                        await asyncio.to_thread(self.close)
+
+            self._cancel_cleanup_task = asyncio.create_task(cleanup())
+        return self._cancel_cleanup_task
 
     def check_health(self) -> None:
         """Raise when the Ray scheduler or actor cannot continue."""
@@ -203,12 +218,18 @@ class PPOTrainingExecutor(PPOBatchEngine):
         except asyncio.CancelledError:
             # All cancellation entrances must close the same publication gate.
             publication_started = self._request_cancel()
-            if not publication_started:
-                await asyncio.to_thread(self.close)
             task = self._active_training_task
             if task is not None:
                 try:
-                    version = await asyncio.shield(task)
+                    cleanup_task = self._ensure_cancel_cleanup(task, publication_started)
+                    while True:
+                        try:
+                            version = await asyncio.shield(cleanup_task)
+                            break
+                        except asyncio.CancelledError:
+                            if cleanup_task.done():
+                                raise
+                            # Repeated outer cancellation cannot release a live worker.
                 except asyncio.CancelledError:
                     logger.info("PPO batch %s cancelled during training", run_dir.name)
                 except Exception:
@@ -234,6 +255,7 @@ class PPOTrainingExecutor(PPOBatchEngine):
             # Clear unconditionally: a task left behind by an early exit would
             # keep the next Run's cancel() from finding its own task.
             self._active_training_task = None
+            self._cancel_cleanup_task = None
             shutil.rmtree(str(run_dir / "fsdp_ckpt"), ignore_errors=True)
 
     async def train(self, **kwargs: Any) -> TrainingArtifact:
@@ -246,6 +268,11 @@ class PPOTrainingExecutor(PPOBatchEngine):
             )
         model_id = str(kwargs["model_id"])
         training_run_id = str(kwargs["training_run_id"])
+        if self._active_training_run_id is not None:
+            raise build_error(
+                StatusCode.AGENT_RL_PPO_EXECUTION_ERROR,
+                error_msg="a PPO Run still owns the executor",
+            )
         self._active_training_run_id = training_run_id
         self._publish_started = False
         self._cancel_requested = False
