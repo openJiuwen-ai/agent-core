@@ -1,20 +1,27 @@
 # -*- coding: utf-8 -*-
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """
-DeepAgent 工具权限与安全提示示例（仅依赖 openjiuwen）。
+DeepAgent 工具权限与安全提示示例（依赖 openjiuwen + openjiuwen-security）。
 
 两层能力：
 
-1. **SecurityRail（提示层）**  
+1. **SecurityRail（提示层）**
    ``create_deep_agent`` 默认会挂载
    :class:`openjiuwen.harness.rails.security.SecurityRail`，在模型调用前注入安全相关系统提示。
 
-2. **工具权限护栏（执行层）**  
+2. **工具权限护栏（执行层）**
    ``DeepAgentConfig.permissions`` 且 ``enabled: true`` 时，会挂载
    :class:`openjiuwen.harness.rails.security.tool_security_rail.PermissionInterruptRail`，
    在 ``before_tool_call`` 上判定 **allow / ask / deny**；``ask`` 走 Confirm 中断（需会话侧继续交互）。
 
-宿主注入：:class:`openjiuwen.harness.security.permission_engine.host.ToolPermissionHost`
+权限判定由 ``agent_shield``（openjiuwen-security 包）的进程级
+:class:`agent_shield.tool_permission.PermissionManager` 统一提供：每个 ``key`` 拥有一份完整
+``permissions`` 配置，护栏构造时把配置登记进 manager（DeepAgent 装配用实例级 key
+``default/agent:<instance_id>``，多实例互不覆盖）。宿主可以直接用
+``get_permission_manager()`` 的 ``update_config`` / ``check_permission`` / ``get_config`` /
+``remove_config`` 做注册、判定、查询与注销，无需构建 Agent。
+
+宿主注入：:class:`openjiuwen.harness.security.host.ToolPermissionHost`
 （``get_permissions_snapshot``、``request_permission_confirmation``、``persist_allow_rule``、
 ``persist_session_allow_rule``、``resolve_workspace_dir``、``permission_yaml_path`` 等）。YAML 落盘路径以
 ``permission_yaml_path`` 为准；未设置则内置 YAML 持久化无法解析路径。不依赖环境变量。
@@ -23,7 +30,7 @@ DeepAgent 工具权限与安全提示示例（仅依赖 openjiuwen）。
 
     uv run python examples/permissions/permission_demo.py
 
-无 **API_KEY** 时：仅跑引擎判定与 DeepAgent 挂载检查。  
+无 **API_KEY** 时：仅跑 manager 判定与 DeepAgent 挂载检查。
 有 **API_KEY** 时：额外跑「自然语言 → ``read_file`` → 权限 ASK 中断 → ``InteractiveInput``
 批准 → 继续执行直至 ``answer``」完整演示（需网络；模型须能输出原生 ``tool_calls``）。
 """
@@ -42,22 +49,25 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from agent_shield.tool_permission import get_permission_manager
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.session import InteractiveInput
 from openjiuwen.core.single_agent.interrupt.response import ToolCallInterruptRequest
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.harness.factory import create_deep_agent
-from openjiuwen.harness.security.core import PermissionEngine
-from openjiuwen.harness.security.permission_engine.fileguard.sensitive_paths import merge_package_sensitive_paths
-from openjiuwen.harness.security.permission_engine.toolguard.builtin_rules import inline_package_command_rules
-from openjiuwen.harness.security.factory import build_permission_interrupt_rail
-from openjiuwen.harness.security.permission_engine.host import ToolPermissionHost
+from openjiuwen.harness.rails.security import PermissionInterruptRail, SecurityRail
 from openjiuwen.harness.rails.sys_operation_rail import SysOperationRail
-from openjiuwen.harness.rails.security import SecurityRail
-from openjiuwen.harness.rails.security import PermissionInterruptRail
+from openjiuwen.harness.security.factory import build_permission_interrupt_rail
+from openjiuwen.harness.security.host import ToolPermissionHost
+
 
 def example_permissions_dict() -> dict:
-    """最小 ``permissions``（分层策略），read_file 为 ASK 以便演示护栏。"""
+    """最小 ``permissions``（分层策略），read_file 为 ASK 以便演示护栏。
+
+    内置安全地板（包内命令规则 + 敏感路径）不再由宿主手动 inline/merge：
+    在配置里设 ``package_builtin_rules: true``（显式 opt-in），agent_shield
+    的 tiered / file_guard 组件会在装载配置时自动合并内置地板。
+    """
     return {
         "enabled": True,
         "schema": "tiered_policy",
@@ -67,13 +77,10 @@ def example_permissions_dict() -> dict:
             "write_file": "deny",
         },
         "defaults": {"*": "allow"},
+        "package_builtin_rules": True,
         "rules": [],
         "approval_overrides": [],
     }
-
-
-def example_effective_permissions() -> dict:
-    return merge_package_sensitive_paths(inline_package_command_rules(example_permissions_dict()))
 
 
 def example_permission_host(workspace: Path, config_yaml: Path | None) -> ToolPermissionHost:
@@ -88,31 +95,66 @@ def example_permission_host(workspace: Path, config_yaml: Path | None) -> ToolPe
     )
 
 
-def demo_sync_permission_engine(workspace: Path) -> None:
-    perms = example_effective_permissions()
-    engine = PermissionEngine(perms, workspace_root=workspace.resolve())
-    level, rule = engine.evaluate_global_policy_directly(
-        "read_file",
-        {"path": str(workspace / "notes.txt")},
-    )
-    print("[Sync] evaluate_global_policy_directly(read_file) ->", level, "| rule:", rule)
+async def demo_manager_decisions(workspace: Path) -> None:
+    """不构建 Agent，直接用进程级 ``PermissionManager`` 演示注册 → 判定 → 查询 → 注销。
+
+    - ``update_config``：登记或整体替换 ``key`` 的配置；非法配置在这里抛错且不影响已登记配置。
+    - ``check_permission(tool, args, key=...)``：按 ``key`` 取引擎判定；未注册的 key
+      直接 ``KeyError``（不回退 default 配置）。
+    - 也可以传一次性 ``config=...``：只为本次调用构造临时引擎，不登记进 manager。
+    - ``remove_config``：注销 ``key``（``default`` 槽常驻、不可注销）。
+    """
+    manager = get_permission_manager()
+    key = "demo:direct"
+    manager.update_config(example_permissions_dict(), key=key)
+    try:
+        result = await manager.check_permission(
+            "read_file",
+            {"path": str(workspace / "notes.txt")},
+            key=key,
+        )
+        print("[Manager] check_permission(read_file) ->", result.permission, "| rule:", result.matched_rule)
+
+        result = await manager.check_permission(
+            "write_file",
+            {"path": str(workspace / "notes.txt")},
+            key=key,
+        )
+        print("[Manager] check_permission(write_file) ->", result.permission, "| rule:", result.matched_rule)
+
+        one_off = {**example_permissions_dict(), "tools": {"write_file": "allow"}}
+        result = await manager.check_permission(
+            "write_file",
+            {"path": str(workspace / "notes.txt")},
+            config=one_off,
+        )
+        print("[Manager] one-off config write_file ->", result.permission)
+
+        demo_keys = [k for k in manager.keys() if k.startswith("demo")]
+        print("[Manager] registered demo keys:", demo_keys)
+        print("[Manager] get_config tools:", dict(manager.get_config(key))["tools"])
+    finally:
+        removed = manager.remove_config(key)
+        print("[Manager] remove_config(%s) -> %s" % (key, removed))
 
 
-async def demo_async_check_permission(workspace: Path) -> None:
-    perms = example_effective_permissions()
-    engine = PermissionEngine(perms, workspace_root=workspace.resolve())
-    result = await engine.check_permission(
-        "read_file",
-        {"path": str(workspace / "notes.txt")},
+def demo_standalone_rail_factory(workspace: Path) -> None:
+    """不经 Agent，用工厂直接构造护栏；配置由护栏构造时登记进 manager。
+
+    传入 ``permission_key`` 避免占用共享的 ``default`` 槽；护栏 ``uninit`` 时会
+    自动 ``remove_config`` 释放登记（``default`` 槽除外，进程级共享、常驻保留）。
+    """
+    key = "demo:factory"
+    rail = build_permission_interrupt_rail(
+        permissions=example_permissions_dict(),
+        host=example_permission_host(workspace, None),
+        workspace_root=workspace.resolve(),
+        permission_key=key,
     )
-    print(
-        "[Async] check_permission ->",
-        result.permission.value,
-        "| matched_rule:",
-        result.matched_rule,
-        "| needs_approval:",
-        result.needs_approval,
-    )
+    assert isinstance(rail, PermissionInterruptRail)
+    assert get_permission_manager().has_config(key)
+    print("[Factory] build_permission_interrupt_rail ->", type(rail).__name__, "| key:", key)
+    print("[Factory] cleanup remove_config ->", get_permission_manager().remove_config(key))
 
 
 async def demo_deep_agent_mounts_rails(workspace: Path) -> None:
@@ -148,7 +190,7 @@ async def demo_deep_agent_mounts_rails(workspace: Path) -> None:
             workspace=str(workspace),
             max_iterations=3,
             language="cn",
-            permissions=example_effective_permissions(),
+            permissions=example_permissions_dict(),
             permission_host=host,
         )
 
@@ -157,19 +199,14 @@ async def demo_deep_agent_mounts_rails(workspace: Path) -> None:
         names = [type(r).__name__ for r in agent._registered_rails]
         print("[DeepAgent] 已注册 rails:", names)
         assert "PermissionInterruptRail" in names
-        assert any(n == "SecurityRail" for n in names)
+        # SecurityRail 是 SafetyPromptRail 的运行时别名（prompt_security_rail.py），按实际类名断言。
+        assert any(n == "SafetyPromptRail" for n in names)
+        perm_rails = [r for r in agent._registered_rails if isinstance(r, PermissionInterruptRail)]
+        # DeepAgent 装配为每个实例分配独立 key（default/agent:<instance_id>），多实例互不覆盖。
+        for rail in perm_rails:
+            print("[DeepAgent] PermissionInterruptRail key:", rail.permission_key)
     finally:
         await Runner.stop()
-
-
-def demo_standalone_rail_factory(workspace: Path) -> None:
-    rail = build_permission_interrupt_rail(
-        permissions=example_effective_permissions(),
-        host=example_permission_host(workspace, None),
-        workspace_root=workspace.resolve(),
-    )
-    assert isinstance(rail, PermissionInterruptRail)
-    print("[Factory] build_permission_interrupt_rail ->", type(rail).__name__)
 
 
 def _nl_summarize_dict_result(prefix: str, result: dict) -> None:
@@ -232,7 +269,7 @@ async def demo_natural_language_triggers_permission_rail(workspace: Path) -> Non
             workspace=str(workspace),
             max_iterations=8,
             language="cn",
-            permissions=example_effective_permissions(),
+            permissions=example_permissions_dict(),
             permission_host=host,
             rails=[SysOperationRail()],
             system_prompt=(
@@ -321,8 +358,7 @@ async def main() -> None:
     )
     print("Workspace:", workspace)
 
-    demo_sync_permission_engine(workspace)
-    await demo_async_check_permission(workspace)
+    await demo_manager_decisions(workspace)
     demo_standalone_rail_factory(workspace)
     await demo_deep_agent_mounts_rails(workspace)
     await demo_natural_language_triggers_permission_rail(workspace)

@@ -23,10 +23,11 @@ from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
 from openjiuwen.core.single_agent.agents.react_agent import ReActAgent, ReActAgentConfig
 from openjiuwen.core.single_agent.rail.base import ToolCallInputs
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+import openjiuwen.harness.rails.security.tool_security_rail as tool_security_rail
 from openjiuwen.harness.deep_agent import DeepAgent
 from openjiuwen.harness.rails.security.tool_security_rail import PermissionInterruptRail
-from openjiuwen.harness.security.permission_engine.host import ToolPermissionHost
-from openjiuwen.harness.security.permission_engine.models import PermissionLevel, PermissionResult
+from openjiuwen.harness.security.host import ToolPermissionHost
+from openjiuwen.harness.security.models import PermissionLevel, PermissionResult
 
 
 def _react_agent() -> ReActAgent:
@@ -55,12 +56,25 @@ def _deep_agent(react_agent: ReActAgent | None, rails: list | None = None) -> Ma
     return deep
 
 
-def _deny_rail() -> PermissionInterruptRail:
+def _deny_rail() -> tuple[PermissionInterruptRail, AsyncMock]:
     rail = PermissionInterruptRail(config={"enabled": True, "tools": {"bash": "ask"}}, host=ToolPermissionHost())
-    rail._engine.check_permission = AsyncMock(
+    check_mock = AsyncMock(
         return_value=PermissionResult(permission=PermissionLevel.DENY, matched_rule="r1", reason="nope")
     )
-    return rail
+    patcher = patch.object(tool_security_rail, "check_tool_permission", check_mock)
+    patcher.start()
+    rail._check_stub_patcher = patcher
+    rail._check_mock = check_mock
+    return rail, check_mock
+
+
+@pytest.fixture(autouse=True)
+def _stop_rail_check_stubs():
+    yield
+    rail = getattr(_stop_rail_check_stubs, "last_rail", None)
+    if rail is not None and getattr(rail, "_check_stub_patcher", None) is not None:
+        rail._check_stub_patcher.stop()
+        rail._check_stub_patcher = None
 
 
 async def _ops(session_context) -> tuple[ExtensionEventBus, EventHandlerOps]:
@@ -117,7 +131,8 @@ async def test_ops_tool_call_runs_one_tool_through_single_item_batch() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_rail", [False, True], ids=["no-rail", "permission-rail"])
 async def test_ops_tool_check_always_triggers_event_with_complete_context(with_rail: bool) -> None:
-    rail = _deny_rail() if with_rail else None
+    rail, check_mock = _deny_rail() if with_rail else (None, None)
+    _stop_rail_check_stubs.last_rail = rail
     session = create_agent_session(session_id=f"ops-tool-check-session-{with_rail}")
     deep = _deep_agent(_react_agent(), [rail] if rail else [])
     get_agent_runtime().bind(session.get_session_id(), deep)
@@ -144,7 +159,7 @@ async def test_ops_tool_check_always_triggers_event_with_complete_context(with_r
     assert callback_ctx.context is None
     assert callback_ctx.extra["session_id"] == session.get_session_id()
     if rail is not None:
-        assert rail._engine.check_permission.await_args.kwargs["tool_args"] == {"command": "ls"}
+        assert check_mock.await_args.args[1] == {"command": "ls"}
 
 
 @pytest.mark.asyncio
@@ -175,7 +190,8 @@ async def test_ops_tool_check_rejects_reentry_from_tool_check_handler() -> None:
             errors.append(exc)
         return await event_next(event)
 
-    rail = _deny_rail()
+    rail, check_mock = _deny_rail()
+    _stop_rail_check_stubs.last_rail = rail
     session = create_agent_session(session_id="ops-tool-check-reentry-session")
     deep = _deep_agent(_react_agent(), [rail])
     get_agent_runtime().bind(session.get_session_id(), deep)
@@ -186,7 +202,7 @@ async def test_ops_tool_check_rejects_reentry_from_tool_check_handler() -> None:
 
     assert len(errors) == 1
     assert output.decision == "deny"
-    assert rail._engine.check_permission.await_count == 1
+    assert check_mock.await_count == 1
 
 
 @pytest.mark.asyncio

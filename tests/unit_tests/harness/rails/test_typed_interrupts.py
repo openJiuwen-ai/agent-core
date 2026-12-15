@@ -28,9 +28,9 @@ from openjiuwen.harness.rails.interrupt.confirm_rail import ConfirmInterruptRail
 from openjiuwen.harness.rails.interrupt.interrupt_base import BaseInterruptRail
 from openjiuwen.harness.rails.security.base_security_rail import BaseSecurityRail, SecurityCheckContext
 from openjiuwen.harness.rails.security.tool_security_rail import PermissionInterruptRail
-from openjiuwen.harness.security.core import PermissionEngine
-from openjiuwen.harness.security.permission_engine.host import ToolPermissionHost
-from openjiuwen.harness.security.permission_engine.models import PermissionLevel, PermissionResult
+from openjiuwen.harness.security.host import ToolPermissionHost
+from openjiuwen.harness.security.models import PermissionLevel, PermissionResult
+from agent_shield.tool_permission.manager import PermissionManager
 from tests.unit_tests.agent.react_agent.interrupt.test_base import NestedAgentConfig, ReadTool, create_nested_agent
 from tests.unit_tests.fixtures.deep_agent_interrupts import (
     APPROVE,
@@ -403,7 +403,7 @@ async def test_deny_rule_added_after_approval_still_wins(tmp_path, runner):
     with scripted(llm):
         [(_, ask)] = pending(await run(agent, "go", "deny-later"))
         [(_, second)] = pending(await run(agent, by_interrupt_id(ask, APPROVE), "deny-later"))
-        with patch.object(PermissionEngine, "check_permission", return_value=denied):
+        with patch.object(PermissionManager, "check_permission", return_value=denied):
             result = await run(agent, by_interrupt_id(second, APPROVE), "deny-later")
 
     assert result["result_type"] == "answer"
@@ -420,7 +420,7 @@ async def test_deny_rule_added_while_the_approval_was_pending_wins(tmp_path, run
     denied = PermissionResult(permission=PermissionLevel.DENY, matched_rule="tools.delete_all", reason="now denied")
     with scripted(llm):
         [(_, ask)] = pending(await run(agent, "go", "deny-pending"))
-        with patch.object(PermissionEngine, "check_permission", return_value=denied):
+        with patch.object(PermissionManager, "check_permission", return_value=denied):
             result = await run(agent, by_interrupt_id(ask, APPROVE), "deny-pending")
 
     assert result["result_type"] == "answer"

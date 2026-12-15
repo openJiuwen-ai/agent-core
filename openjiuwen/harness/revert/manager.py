@@ -1114,8 +1114,9 @@ class RevertManager:
         self, command: str, tool_name: str = SHELL_TOOL, *, session_id: str | None = None,
     ) -> str | None:
         """Check a command again before it runs unattended through ``tool_name``, a shell tool."""
+        from agent_shield.tool_permission import PermissionLevel
+
         from openjiuwen.harness.rails.security.tool_security_rail import PermissionInterruptRail
-        from openjiuwen.harness.security.permission_engine.models import PermissionLevel
 
         # The shell tools check injection themselves only in strict mode; a command run unattended always is.
         if tool_name == SHELL_TOOL:
@@ -1131,7 +1132,7 @@ class RevertManager:
         try:
             for rail in deep_agent.configured_rails():
                 if isinstance(rail, PermissionInterruptRail):
-                    level, rule = rail.evaluate_global_policy_directly(
+                    level, rule = await rail.evaluate_global_policy_directly(
                         tool_name, {"command": command}, session_id=session_id,
                     )
                     if level == PermissionLevel.DENY:
