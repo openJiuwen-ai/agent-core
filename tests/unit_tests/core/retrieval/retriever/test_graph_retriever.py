@@ -52,14 +52,21 @@ def _chroma_where_matches(metadata: dict, where: dict) -> bool:
 
 
 class _FakeChromaCollection:
-    """Chroma collection whose get() applies a where clause; records the last where seen."""
+    """Chroma collection whose get() applies a where clause; records every where seen."""
 
     def __init__(self, docs):
         self.docs = docs
-        self.last_where = None
+        self.wheres = []
+
+    @property
+    def last_where(self):
+        # Back-compat for single-chunk tests; ``_fetch_chunks`` fans chunks out
+        # concurrently via ``asyncio.gather``, so multi-chunk assertions must read
+        # ``wheres`` (a single "last" slot is racy there).
+        return self.wheres[-1] if self.wheres else None
 
     def get(self, where=None, limit=None):
-        self.last_where = where
+        self.wheres.append(where)
         out = []
         for d in self.docs:
             if where is not None and not _chroma_where_matches(d.get("metadata", {}), where):
@@ -830,10 +837,20 @@ class TestGraphRetrieverFilters:
         chunks = await retriever._fetch_chunks(triples, mode="hybrid", filters={"tenant": ["a", "c"]})
 
         # The $in clause made it into the pushed where; c2 (tenant "b") is filtered out by
-        # the fake collection, c1 survives.
-        last_where = collection.last_where
-        assert last_where is not None
-        assert last_where == {"$and": [{"chunk_id": "c1"}, {"tenant": {"$in": ["a", "c"]}}]}
+        # the fake collection, c1 survives. Both chunks are fetched concurrently, so
+        # assert on the full set of pushed clauses (order-independent), not "the last one".
+        expected_wheres = {
+            frozenset([("chunk_id", "c1")]),
+            frozenset([("chunk_id", "c2")]),
+        }
+        assert len(collection.wheres) == 2
+        seen_chunk_ids = set()
+        for where in collection.wheres:
+            assert "$and" in where and len(where["$and"]) == 2
+            clause_a, clause_b = where["$and"]
+            assert clause_b == {"tenant": {"$in": ["a", "c"]}}
+            seen_chunk_ids.add(frozenset(clause_a.items()))
+        assert seen_chunk_ids == expected_wheres
         assert [c.chunk_id for c in chunks] == ["c1"]
 
     @pytest.mark.asyncio
