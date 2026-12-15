@@ -91,7 +91,7 @@ async def test_cancel_gate_preserves_sample_and_artifact_ownership(
         executor._ppo_config = SimpleNamespace(data={})
 
     monkeypatch.setattr(executor, "_init_ppo_trainer", initialize)
-    monkeypatch.setattr(executor, "close", lambda: None)
+    monkeypatch.setattr(executor, "close", lambda: setattr(executor, "_ppo_runner", None))
     monkeypatch.setitem(sys.modules, "ray", SimpleNamespace(get=lambda value: value))
     monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(
         AutoTokenizer=SimpleNamespace(from_pretrained=lambda *args, **kwargs: SimpleNamespace(pad_token_id=0)),
@@ -133,8 +133,70 @@ async def test_cancel_gate_preserves_sample_and_artifact_ownership(
         assert stats["pending_samples"] == 0
     else:
         assert repo.versions == []
+        assert executor._ppo_runner is None
         assert stats["trained_samples"] == 0
         assert stats["pending_samples"] == 2
         next_run = await runner.start()
         assert next_run.run.sample_ids == started.run.sample_ids
         await runner.wait(next_run.run.training_run_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_stage", ["worker", "close"])
+async def test_public_stop_is_bounded_and_keeps_live_worker_ownership(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    blocked_stage: str,
+) -> None:
+    """Timeout returns an active Run; only worker exit releases the sample claim."""
+    from openjiuwen.agent_evolving.agent_rl.online import training_runner as runner_module
+    from openjiuwen.agent_evolving.agent_rl.online.backends.rl import trainer as trainer_module
+
+    monkeypatch.setattr(trainer_module, "CANCEL_WAIT_SECONDS", 0.02)
+    monkeypatch.setattr(runner_module, "STOP_WAIT_SECONDS", 0.03)
+    entered = threading.Event()
+    release = threading.Event()
+    repo = _Repository("none", entered, release)
+    executor = PPOTrainingExecutor(
+        base_model_path="/isolated/model", lora_repo=repo, nproc_per_node=1,
+        training_gpu_ids="", ppo_config_path=None,
+    )
+
+    def worker(**kwargs: object) -> None:
+        entered.set()
+        assert release.wait(5)
+        executor._raise_if_cancelled("blocked worker")
+
+    def close() -> None:
+        if blocked_stage == "close":
+            assert release.wait(5)
+
+    monkeypatch.setattr(executor, "_run_ppo_training_sync", worker)
+    monkeypatch.setattr(executor, "close", close)
+    store = InMemoryTrajectoryStore()
+    await _save_samples(store, 2)
+    runner = TrainingRunner(
+        redis=InMemoryRedis(), trajectory_store=store, ppo=executor, activator=_FakeActivator(),
+        model_id="model-1", base_model_path="/isolated/model", min_samples_for_training=2,
+        max_samples_per_run=2, tmp_root=str(tmp_path),
+    )
+    started = await runner.start()
+    run_id = started.run.training_run_id
+    assert await asyncio.to_thread(entered.wait, 2)
+    try:
+        stopped = await asyncio.wait_for(runner.stop(run_id), timeout=0.2)
+        assert stopped.status == RunStatus.RUNNING
+        assert not runner._tasks[run_id].done()
+        assert executor._active_training_task is not None
+        assert (await store.stats())["pending_samples"] == 0
+        repeated = await asyncio.wait_for(runner.stop(run_id), timeout=0.2)
+        assert repeated.status == RunStatus.RUNNING
+        duplicate = await runner.start()
+        assert duplicate.run.training_run_id == run_id
+        assert repo.versions == []
+    finally:
+        release.set()
+        result = await asyncio.wait_for(runner.wait(run_id), timeout=2)
+    assert result.status == RunStatus.CANCELED
+    assert (await store.stats())["pending_samples"] == 2
+    assert executor._active_training_task is None

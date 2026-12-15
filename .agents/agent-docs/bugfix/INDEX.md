@@ -15,6 +15,7 @@ generated: true
 | 模块 |
 |---|
 | [agent-teams](#module-agent-teams) |
+| [agent-evolving](#module-agent-evolving) |
 | [agent_teams](#module-agent_teams) |
 | [agent_teams/group_chat](#module-agent_teams-group_chat) |
 | [agent_teams/harness](#module-agent_teams-harness) |
@@ -73,6 +74,13 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261216_1145_skill-retrieval-loop](agent_teams/B_20261216_1145_skill-retrieval-loop.md) | B | 成员装配前异步准备检索目录 | lin-xiaoyu | 无独立 D：基于 JiuwenSwarm 反馈定位的跨仓缺陷，沿用现有装配接口与检索契约。 |
+<a id="module-agent-evolving"></a>
+
+## agent-evolving
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261215_2050_ppo-cancellation-ownership](agent-evolving/B_20261215_2050_ppo-cancellation-ownership.md) | B | PPO 取消与产物及样本归属一致性 | alan_cheng | 无独立 D：修正既有取消和固定样本批次的实现，保留 Run 枚举与序列化格式。 |
 
 <a id="module-agent_teams"></a>
 
