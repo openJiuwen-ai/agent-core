@@ -444,7 +444,10 @@ class ContextProcessor(metaclass=MetaContextProcessor):
             # was written. This implementation keeps the original message when
             # the helper returns False.
             result_code = result.get("code") if isinstance(result, dict) else getattr(result, "code", None)
-            return result_code == StatusCode.SUCCESS.code
+            try:
+                return int(result_code) == StatusCode.SUCCESS.code
+            except (TypeError, ValueError):
+                return False
         except Exception:
             return False
 

@@ -35,7 +35,7 @@ async def test_write_returns_true_for_success_code(processor_cls):
     )
 
     written = await processor_cls._write_offload_to_file(
-        object(),
+        processor_cls(None),
         session_id="s1",
         offload_handle="h1",
         offload_path="offload/h1.json",
@@ -54,7 +54,7 @@ async def test_write_returns_false_for_error_code(processor_cls):
     )
 
     written = await processor_cls._write_offload_to_file(
-        object(),
+        processor_cls(None),
         session_id="s1",
         offload_handle="h1",
         offload_path="offload/h1.json",
@@ -69,15 +69,18 @@ async def test_write_returns_false_for_error_code(processor_cls):
 @pytest.mark.parametrize("processor_cls", PROCESSORS)
 async def test_write_accepts_dict_results_and_treats_raises_as_failure(processor_cls):
     dict_ok = _sys_operation({"code": 0, "message": "success", "data": None})
+    dict_ok_text = _sys_operation({"code": "0", "message": "success", "data": None})
     dict_error = _sys_operation({"code": 5, "message": "denied", "data": None})
     raised = _sys_operation(error=OSError("sandbox unavailable"))
 
+    processor = processor_cls(None)
     common = dict(
         session_id="s1",
         offload_handle="h1",
         offload_path="offload/h1.json",
         messages=[UserMessage(content="hello")],
     )
-    assert await processor_cls._write_offload_to_file(object(), sys_operation=dict_ok, **common) is True
-    assert await processor_cls._write_offload_to_file(object(), sys_operation=dict_error, **common) is False
-    assert await processor_cls._write_offload_to_file(object(), sys_operation=raised, **common) is False
+    assert await processor_cls._write_offload_to_file(processor, sys_operation=dict_ok, **common) is True
+    assert await processor_cls._write_offload_to_file(processor, sys_operation=dict_ok_text, **common) is True
+    assert await processor_cls._write_offload_to_file(processor, sys_operation=dict_error, **common) is False
+    assert await processor_cls._write_offload_to_file(processor, sys_operation=raised, **common) is False
