@@ -210,6 +210,41 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         else:
             await self._kv_store.delete(tkey)
 
+    async def _preflight_tracking(
+        self,
+        user_id: str,
+        scope_id: str,
+        mem_types: set[str],
+        status: StatusCode,
+    ) -> None:
+        """Reject corrupt tracking values before any record or vector mutation."""
+        await self._read_tracking_value(self._kv_ids_key(user_id, scope_id), status)
+        for mem_type in mem_types:
+            await self._read_tracking_value(self._kv_ids_key(user_id, scope_id, mem_type), status)
+
+    async def _preflight_delete(self, user_id: str, scope_id: str, ids: list[str]) -> None:
+        """Resolve every index touched by a batch before deleting its first item."""
+        mem_types: set[str] = set()
+        scan_types = False
+        for mid in ids:
+            raw = self._read_kv_value(await self._kv_store.get(self._kv_mem_key(user_id, scope_id, mid)))
+            try:
+                data = json.loads(raw) if raw else None
+            except json.JSONDecodeError:
+                data = None
+            mem_type = data.get("mem_type") if isinstance(data, dict) else None
+            if mem_type:
+                mem_types.add(mem_type)
+            else:
+                scan_types = True
+        if scan_types:
+            prefix = f"{self._KV_PREFIX}{self._KV_SEP}{user_id}{self._KV_SEP}{scope_id}{self._KV_SEP}"
+            for key in await self._kv_store.get_by_prefix(prefix):
+                parts = key.split(self._KV_SEP)
+                if len(parts) == 5 and parts[4] == self._IDS_SUFFIX:
+                    mem_types.add(parts[3])
+        await self._preflight_tracking(user_id, scope_id, mem_types, StatusCode.MEMORY_DELETE_MEMORY_EXECUTION_ERROR)
+
     # ------------------------------------------------------------------ #
     #  Data conversion                                                    #
     # ------------------------------------------------------------------ #
@@ -338,6 +373,9 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         if not memories:
             return
 
+        await self._preflight_tracking(
+            user_id, scope_id, {memory.type for memory in memories}, StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
+        )
         by_type: dict[str, list[MemoryDoc]] = {}
         for m in memories:
             by_type.setdefault(m.type, []).append(m)
@@ -447,6 +485,10 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         if not memories:
             return
         ids = [m.id for m in memories]
+        await self._preflight_tracking(
+            user_id, scope_id, {memory.type for memory in memories}, StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
+        )
+        await self._preflight_delete(user_id, scope_id, ids)
         await self.delete_memories(user_id, scope_id, ids)
         await self.add_memories(user_id, scope_id, memories)
 
@@ -455,6 +497,7 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         if not ids:
             return
 
+        await self._preflight_delete(user_id, scope_id, ids)
         for mid in ids:
             kv_key = self._kv_mem_key(user_id, scope_id, mid)
             raw = self._read_kv_value(await self._kv_store.get(kv_key))
