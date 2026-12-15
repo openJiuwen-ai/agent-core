@@ -281,7 +281,54 @@ class PromptInjectionGuardrail(BaseGuardrail):
         )
 
     @staticmethod
-    def _extract_text_from_content(content: Any) -> str:
+    def _extract_image_url(image_url: Any) -> Optional[str]:
+        """Extract a non-inline image URL string from a dict, object, or raw string."""
+        if isinstance(image_url, dict):
+            url = image_url.get("url")
+        elif isinstance(image_url, str):
+            url = image_url
+        else:
+            url = getattr(image_url, "url", None)
+        if isinstance(url, str) and not url.lower().startswith("data:"):
+            return url
+        return None
+
+    @classmethod
+    def _extract_text_from_block(cls, item: Any) -> Optional[str]:
+        """Extract scannable text from a single multimodal content block without serializing inline payloads."""
+        if isinstance(item, str):
+            return item
+
+        if isinstance(item, dict):
+            text_val = item.get("text")
+            if isinstance(text_val, str):
+                return text_val
+            block_type = item.get("type")
+            if block_type == "image_url" or "image_url" in item:
+                return cls._extract_image_url(item.get("image_url"))
+            if isinstance(block_type, str) and block_type:
+                return f"[{block_type}]"
+            return None
+
+        text_val = getattr(item, "text", None)
+        if isinstance(text_val, str):
+            return text_val
+
+        block_type = getattr(item, "type", None)
+        image_url = getattr(item, "image_url", None)
+        if block_type == "image_url" or image_url is not None:
+            return cls._extract_image_url(image_url)
+
+        if isinstance(block_type, str) and block_type:
+            return f"[{block_type}]"
+
+        if any(getattr(item, attr, None) is not None for attr in ("inline_data", "b64_json", "file_data")):
+            return None
+
+        return str(item)
+
+    @classmethod
+    def _extract_text_from_content(cls, content: Any) -> str:
         """Normalize message content (str, None, multimodal list, or other) into a string."""
         if content is None:
             return ""
@@ -290,23 +337,9 @@ class PromptInjectionGuardrail(BaseGuardrail):
         if isinstance(content, list):
             parts: List[str] = []
             for item in content:
-                if isinstance(item, str):
-                    parts.append(item)
-                elif isinstance(item, dict):
-                    text_val = item.get("text")
-                    if isinstance(text_val, str):
-                        parts.append(text_val)
-                    elif item.get("type") == "image_url":
-                        image_url = item.get("image_url")
-                        url = image_url.get("url") if isinstance(image_url, dict) else image_url
-                        if isinstance(url, str) and not url.lower().startswith("data:"):
-                            parts.append(url)
-                    else:
-                        block_type = item.get("type")
-                        if isinstance(block_type, str) and block_type:
-                            parts.append(f"[{block_type}]")
-                else:
-                    parts.append(str(item))
+                extracted = cls._extract_text_from_block(item)
+                if extracted is not None:
+                    parts.append(extracted)
             return "\n".join(parts)
         return str(content)
 

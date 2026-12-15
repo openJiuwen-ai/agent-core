@@ -1034,6 +1034,31 @@ class TestGuardrailIntegration:
         )
         assert obj_ctx.get_text() == ""
 
+        # Object-style multimodal blocks (e.g. SDK/Pydantic objects) must extract text
+        # and omit inline data URLs instead of falling back to str(item)
+        obj_multimodal_msg = SimpleNamespace(
+            role="user",
+            content=[
+                SimpleNamespace(type="text", text="Describe this object image"),
+                SimpleNamespace(
+                    type="image_url",
+                    image_url=SimpleNamespace(url="data:image/png;base64,act12345as=="),
+                ),
+                SimpleNamespace(type="input_image", image_data="data:image/png;base64,act999as=="),
+            ],
+        )
+        obj_img_ctx = guardrail.extract_context(
+            LLMCallEvents.LLM_INVOKE_INPUT,
+            messages=[obj_multimodal_msg],
+        )
+        assert obj_img_ctx.get_text() == "Describe this object image\n[input_image]"
+        obj_img_result = await guardrail.detect(
+            LLMCallEvents.LLM_INVOKE_INPUT,
+            messages=[obj_multimodal_msg],
+        )
+        assert obj_img_result.is_safe is True
+        assert obj_img_result.risk_level == RiskLevel.SAFE
+
 
 # ========== Configuration Data Classes Tests ==========
 
