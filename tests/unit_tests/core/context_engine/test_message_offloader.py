@@ -1,5 +1,5 @@
 # coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 
 from unittest.mock import MagicMock
 from typing import List
@@ -761,3 +761,33 @@ class TestMessageOffloader:
         result = ctx.get_messages()
         assert not isinstance(result[2], OffloadMixin)
         assert not isinstance(result[4], OffloadMixin)
+
+
+@pytest.mark.asyncio
+async def test_no_final_reply_offloads_old_user_round_and_preserves_active_tools() -> None:
+    """A new user boundary makes interrupted old results eligible for offload."""
+    config = MessageOffloaderConfig(
+        messages_threshold=4,
+        large_message_threshold=30,
+        trim_size=10,
+        offload_message_type=["tool"],
+        messages_to_keep=None,
+        keep_last_round=True,
+    )
+    ctx = await create_context_with_offloader(config)
+    old = "OLD_" + "X" * 100
+    active = "ACTIVE_" + "Y" * 100
+    messages = [
+        UserMessage(content="first"),
+        AssistantMessage(tool_calls=create_tool_call_list(["old"])),
+        ToolMessage(content=old, tool_call_id="old"),
+        UserMessage(content="second"),
+        AssistantMessage(tool_calls=create_tool_call_list(["active"])),
+        ToolMessage(content=active, tool_call_id="active"),
+    ]
+    await ctx.add_messages(messages)
+    result = ctx.get_messages()
+    assert isinstance(result[2], OffloadMixin)
+    assert_offload_saved(ctx, result[2], old)
+    assert not isinstance(result[5], OffloadMixin)
+    assert result[5].content == active
