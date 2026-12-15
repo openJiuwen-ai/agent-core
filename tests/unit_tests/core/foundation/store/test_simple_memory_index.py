@@ -988,6 +988,51 @@ class TestSimpleMemoryIndexCorruptTrackingIndex:
         ids_val = ids_raw.decode("utf-8") if isinstance(ids_raw, bytes) else ids_raw
         assert ids_val == _make_id(1) + _make_id(2)
 
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_update_refuses_corrupt_type_index_keeping_old_record(kv, vec, emb):
+        """update_memories must pre-validate the tracking indexes it touches:
+        a corrupt type index refuses the whole update BEFORE the old record is
+        deleted, leaving the record readable and both indexes byte-identical
+        (issue #2776, !4455 follow-up entry 1)."""
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        old = TestSimpleMemoryIndexCorruptTrackingIndex._new_doc()
+        await idx.add_memories(_UID, _SID, [old])
+
+        ids_key = f"UMD/{_UID}/{_SID}/ids"
+        tkey = f"UMD/{_UID}/{_SID}/{_MEM_TYPE}/ids"
+        corrupt = TestSimpleMemoryIndexCorruptTrackingIndex._corrupt_ids_bytes()
+        await kv.set(tkey, corrupt)
+        gval_before = await kv.get(ids_key)
+
+        with pytest.raises(BaseError):
+            await idx.update_memories(_UID, _SID, [TestSimpleMemoryIndexCorruptTrackingIndex._new_doc()])
+
+        # The old record is still readable and both indexes are untouched.
+        assert (await idx.get_by_id(_UID, _SID, old.id)).text == old.text
+        assert await kv.get(tkey) == corrupt
+        assert await kv.get(ids_key) == gval_before
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_delete_missing_id_not_blocked_by_unrelated_corrupt_type_index(kv, vec, emb):
+        """A missing id (and any healthy record in the same call) must delete
+        normally even when an unrelated per-type index is corrupt: the recovery
+        scan skips indexes it cannot parse instead of aborting the whole
+        deletion (issue #2776, !4455 follow-up entry 2)."""
+        idx = SimpleMemoryIndex(kv, vec, emb)
+        good = TestSimpleMemoryIndexCorruptTrackingIndex._new_doc()
+        await idx.add_memories(_UID, _SID, [good])
+
+        corrupt = TestSimpleMemoryIndexCorruptTrackingIndex._corrupt_ids_bytes()
+        await kv.set(f"UMD/{_UID}/{_SID}/OTHER_TYPE/ids", corrupt)
+        missing_id = _make_id(9)
+
+        await idx.delete_memories(_UID, _SID, [missing_id, good.id])
+
+        assert await idx.get_by_id(_UID, _SID, good.id) is None
+        assert await kv.get(idx._kv_mem_key(_UID, _SID, missing_id)) is None
+
 
 if __name__ == "__main__":
     pytest.main([__file__])

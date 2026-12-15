@@ -481,7 +481,15 @@ class TestLongTermMemoryIndexIntegration:
             "source_id": "src_1",
         }).encode()
         # First calls return data (for get_by_id), later calls return None (for ID tracking during add)
-        mock_kv_store.get.side_effect = [kv_data, kv_data, None, None, None, None]
+        # Pre-validation (issue #2776) reads the record and tracking keys an extra
+        # time before mutating, so the mock answers by key instead of by call count.
+        def _kv_get_side_effect(key, *args, **kwargs):
+            key_str = key.decode() if isinstance(key, bytes) else str(key)
+            if key_str.endswith("ltm_update_id_1"):
+                return kv_data
+            return None
+
+        mock_kv_store.get.side_effect = _kv_get_side_effect
 
         # SimpleMemoryIndex.delete_memories uses list_collection_names
         mock_vector_store.list_collection_names.return_value = [
