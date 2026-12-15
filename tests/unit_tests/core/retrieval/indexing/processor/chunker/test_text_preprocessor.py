@@ -194,6 +194,24 @@ class TestURLEmailRemover:
         assert "http://example.com" in result
 
     @staticmethod
+    def test_disable_email_removal_keeps_emails():
+        """Emails are kept when email removal is disabled, while URLs are still removed (#2632)"""
+        remover = URLEmailRemover(remove_urls=True, remove_emails=False)
+        assert remover.process("Contact help@example.com for details.") == "Contact help@example.com for details."
+        assert (
+            remover.process("See https://example.com and mail help@example.com or www.test.org")
+            == "See  and mail help@example.com or "
+        )
+        # Multiple emails are restored in order
+        assert remover.process("a@example.com b@test.net") == "a@example.com b@test.net"
+
+    @staticmethod
+    def test_url_removal_still_removes_urls_with_userinfo():
+        """URLs carrying userinfo are still removed when email removal is disabled"""
+        remover = URLEmailRemover(remove_urls=True, remove_emails=False)
+        assert remover.process("open https://user@example.com/x now") == "open  now"
+
+    @staticmethod
     def test_process_empty_string():
         """Test processing empty string"""
         remover = URLEmailRemover()
