@@ -236,7 +236,7 @@ _SHELL_QUERY_OR_HTTP_PREFIX_RE = re.compile(
 )
 
 _SHELL_HELP_OR_VERSION_RE = re.compile(r"(?:^|\s)(?:--help|-h|--version)(?:\s|$)", re.IGNORECASE)
-_SHELL_COMMAND_SUBSTITUTION_RE = re.compile(r"\$\(|`")
+_SHELL_COMMAND_SUBSTITUTION_RE = re.compile(r"(?:\$\(|[<>]\(|`)")
 _URL_QUERY_BEFORE_AMPERSAND_RE = re.compile(r"(?:https?|wss?)://[^\s\"']*\?[^\s\"']*$", re.IGNORECASE)
 _SHELL_PLAYWRIGHT_PACKAGE_RE = re.compile(
     r"(?:@playwright/(?:test|mcp|runner)|playwright(?:-mcp)?(?:@[\w.-]+)?(?:\.cmd|\.exe|\.js)?(?:\s|$)|"
