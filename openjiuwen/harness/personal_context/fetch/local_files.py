@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pdfplumber
+from pydantic import ValidationError
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.harness.personal_context.config import PersonalContextFetchServiceConfig
@@ -143,14 +144,7 @@ class LocalFilesFetchService(ContextFetchService):
                     except BaseError as exc:
                         if exc.code != StatusCode.CONTEXT_PROACTIVE_FILE_EXECUTION_ERROR.code:
                             raise
-                        failures.append(
-                            {
-                                "offset": offset,
-                                "item_ref": item_ref,
-                                "code": StatusCode.CONTEXT_PROACTIVE_FILE_EXECUTION_ERROR.code,
-                                "message": "文件读取或解析失败",
-                            }
-                        )
+                        failures.append(_file_failure(offset, item_ref))
                         continue
                     content = materialized.get("content")
                     if not isinstance(content, str):
@@ -227,7 +221,12 @@ class LocalFilesFetchService(ContextFetchService):
                     if not content.strip():
                         skipped_offsets.append(offset)
                         continue
-                    items.append(_change_item(root, materialized))
+                    try:
+                        item = _change_item(root, materialized)
+                    except ValidationError:
+                        failures.append(_file_failure(offset, item_ref))
+                        continue
+                    items.append(item)
                     success_offsets.append(offset)
                 yield FetchBatch(
                     batch_id=f"batch-{batch_index}",
@@ -249,6 +248,15 @@ class LocalFilesFetchService(ContextFetchService):
                 error_msg="local files fetch failed",
                 cause=exc,
             ) from None
+
+
+def _file_failure(offset: int, item_ref: str) -> dict[str, object]:
+    return {
+        "offset": offset,
+        "item_ref": item_ref,
+        "code": StatusCode.CONTEXT_PROACTIVE_FILE_EXECUTION_ERROR.code,
+        "message": "文件读取或解析失败",
+    }
 
 
 def _file_error(message: str, cause: BaseException | None = None) -> BaseError:
@@ -606,24 +614,17 @@ def _change_item(root: Path, change: Mapping[str, object]) -> RawChangeItem:
         "content_truncated": bool(change.get("content_truncated", False)),
     }
     metadata.update(cast(dict[str, object], change.get("conversion_metadata", {})))
-    try:
-        raw_snapshot = cast(str | bytes | None, change.get("raw_snapshot"))
-        return RawChangeItem(
-            logical_id=_logical_id(root, path),
-            revision_id=str(change["content_revision_id"]),
-            operation="upsert",
-            title=path,
-            content=str(change["content"]),
-            original_ref=str(absolute_path),
-            metadata=metadata,
-            raw_snapshot=raw_snapshot,
-            images=cast(tuple[dict[str, object], ...], change.get("images", ())),
-            text_content=cast(str | None, change.get("text_content")),
-            visual_text=cast(str | None, change.get("visual_text")),
-        )
-    except asyncio.CancelledError:
-        raise
-    except BaseError:
-        raise
-    except Exception as exc:
-        raise _file_error("local file change is invalid", exc) from None
+    raw_snapshot = cast(str | bytes | None, change.get("raw_snapshot"))
+    return RawChangeItem(
+        logical_id=_logical_id(root, path),
+        revision_id=str(change["content_revision_id"]),
+        operation="upsert",
+        title=path,
+        content=str(change["content"]),
+        original_ref=str(absolute_path),
+        metadata=metadata,
+        raw_snapshot=raw_snapshot,
+        images=cast(tuple[dict[str, object], ...], change.get("images", ())),
+        text_content=cast(str | None, change.get("text_content")),
+        visual_text=cast(str | None, change.get("visual_text")),
+    )

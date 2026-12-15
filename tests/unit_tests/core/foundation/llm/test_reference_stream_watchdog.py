@@ -215,13 +215,15 @@ async def test_continuous_output_renews_idle_independently_of_observer(native, o
 @pytest.mark.asyncio
 async def test_nonempty_tool_name_satisfies_first_output_and_arguments_renew_idle(native):
     model, options, _, _, _, _ = native
-    options["items"] = [(0, _start()), (0.02, _frame("content_block_start", index=0,
+    # Scale the delays and budgets together so the idle-renewal semantics stay
+    # the same while leaving enough margin for a loaded parallel test runner.
+    options["items"] = [(0, _start()), (0.2, _frame("content_block_start", index=0,
         content_block={"type": "tool_use", "id": "tool-1", "name": "lookup", "input": {}})),
-        (0.04, _frame("content_block_delta", index=0, delta={"type": "input_json_delta", "partial_json": '{"a":'})),
-        (0.04, _frame("content_block_delta", index=0, delta={"type": "input_json_delta", "partial_json": '1}'})),
+        (0.4, _frame("content_block_delta", index=0, delta={"type": "input_json_delta", "partial_json": '{"a":'})),
+        (0.4, _frame("content_block_delta", index=0, delta={"type": "input_json_delta", "partial_json": '1}'})),
         (0, _frame("content_block_stop", index=0) + _end("tool_use"))]
     response = await model.invoke("issue", reference_stream_contract=ReferenceStreamContract(
-        first_output_timeout=0.05, idle_timeout=0.07,
+        first_output_timeout=0.5, idle_timeout=0.7,
     ))
     assert response.tool_calls[0].name == "lookup" and response.tool_calls[0].arguments == '{"a": 1}'
 

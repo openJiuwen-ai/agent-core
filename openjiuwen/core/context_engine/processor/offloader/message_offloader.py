@@ -204,15 +204,17 @@ class MessageOffloader(ContextProcessor):
             )
 
     def _get_offload_range(self, messages: List[BaseMessage]) -> int:
-        last_ai_msg_index = None
-        if self.config.keep_last_round:
-            last_ai_msg_index = ContextUtils.find_last_ai_message_without_tool_call(messages)
         keep_index = (
             len(messages)
             if not self.config.messages_to_keep
-            else len(messages) - self.config.messages_to_keep
+            else max(0, len(messages) - self.config.messages_to_keep)
         )
-        return keep_index if last_ai_msg_index is None else min(last_ai_msg_index, keep_index)
+        if self.config.keep_last_round:
+            last_ai_msg_index = ContextUtils.find_last_ai_message_without_tool_call(messages)
+            if last_ai_msg_index is None:
+                return 0
+            return min(last_ai_msg_index, keep_index)
+        return keep_index
 
     def _has_offload_candidate(self, messages: List[BaseMessage], context: ModelContext) -> bool:
         offload_range = self._get_offload_range(messages)

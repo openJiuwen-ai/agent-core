@@ -8,6 +8,7 @@ import pytest
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.context_engine import ContextEngine, ContextEngineConfig
+from openjiuwen.core.context_engine.context.context_utils import ContextUtils
 from openjiuwen.core.context_engine.processor.offloader.message_offloader import (
     MessageOffloaderConfig,
     OMIT_STRING,
@@ -687,3 +688,76 @@ class TestMessageOffloader:
         tool_msg = result[2]
         assert not isinstance(tool_msg, OffloadMixin)
         assert tool_msg.content == long_content
+
+    def test_find_last_ai_message_without_tool_call_skips_tool_call_messages(self):
+        """Assistant messages with tool_calls must not be treated as final replies."""
+        msgs_only_tool_calls = [
+            UserMessage(content="u1"),
+            AssistantMessage(content="call-1", tool_calls=create_tool_call_list(["tc-1"])),
+            ToolMessage(content="T" * 100, tool_call_id="tc-1"),
+            AssistantMessage(content="call-2", tool_calls=create_tool_call_list(["tc-2"])),
+            ToolMessage(content="T" * 100, tool_call_id="tc-2"),
+        ]
+        assert ContextUtils.find_last_ai_message_without_tool_call(msgs_only_tool_calls) is None
+
+        msgs_with_prior_final = [
+            UserMessage(content="u1"),
+            AssistantMessage(content="final-1"),
+            UserMessage(content="u2"),
+            AssistantMessage(content="call-2", tool_calls=create_tool_call_list(["tc-2"])),
+            ToolMessage(content="T" * 100, tool_call_id="tc-2"),
+        ]
+        assert ContextUtils.find_last_ai_message_without_tool_call(msgs_with_prior_final) == 1
+
+    @pytest.mark.asyncio
+    async def test_keep_last_round_protects_active_tool_round_after_prior_final_reply(self):
+        """keep_last_round must not offload tool outputs from an ongoing multi-step tool round."""
+        config = MessageOffloaderConfig(
+            messages_threshold=4,
+            large_message_threshold=30,
+            trim_size=10,
+            offload_message_type=["tool"],
+            messages_to_keep=None,
+            keep_last_round=True,
+        )
+        ctx = await create_context_with_offloader(config)
+        msgs = [
+            UserMessage(content="u1"),
+            AssistantMessage(content="call-0", tool_calls=create_tool_call_list(["tc-0"])),
+            ToolMessage(content="OLD_TOOL_" + "X" * 100, tool_call_id="tc-0"),
+            AssistantMessage(content="final-1"),
+            UserMessage(content="u2"),
+            AssistantMessage(content="call-1", tool_calls=create_tool_call_list(["tc-1"])),
+            ToolMessage(content="ACTIVE_TOOL_1_" + "Y" * 100, tool_call_id="tc-1"),
+            AssistantMessage(content="call-2", tool_calls=create_tool_call_list(["tc-2"])),
+            ToolMessage(content="ACTIVE_TOOL_2_" + "Z" * 100, tool_call_id="tc-2"),
+        ]
+        await ctx.add_messages(msgs)
+        result = ctx.get_messages()
+        assert isinstance(result[2], OffloadMixin)
+        assert not isinstance(result[6], OffloadMixin)
+        assert not isinstance(result[8], OffloadMixin)
+
+    @pytest.mark.asyncio
+    async def test_keep_last_round_protects_first_active_tool_round_without_prior_final_reply(self):
+        """When no prior final assistant reply exists, keep_last_round must protect the active round."""
+        config = MessageOffloaderConfig(
+            messages_threshold=4,
+            large_message_threshold=30,
+            trim_size=10,
+            offload_message_type=["tool"],
+            messages_to_keep=None,
+            keep_last_round=True,
+        )
+        ctx = await create_context_with_offloader(config)
+        msgs = [
+            UserMessage(content="u1"),
+            AssistantMessage(content="call-1", tool_calls=create_tool_call_list(["tc-1"])),
+            ToolMessage(content="ACTIVE_TOOL_1_" + "Y" * 100, tool_call_id="tc-1"),
+            AssistantMessage(content="call-2", tool_calls=create_tool_call_list(["tc-2"])),
+            ToolMessage(content="ACTIVE_TOOL_2_" + "Z" * 100, tool_call_id="tc-2"),
+        ]
+        await ctx.add_messages(msgs)
+        result = ctx.get_messages()
+        assert not isinstance(result[2], OffloadMixin)
+        assert not isinstance(result[4], OffloadMixin)

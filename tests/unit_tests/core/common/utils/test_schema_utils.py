@@ -27,6 +27,23 @@ class UserModel(BaseModel):
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
+def test_skip_none_preserves_empty_containers_and_list_positions():
+    data = {"items": [None, [], {}, False, 0, ""], "options": {}, "missing": None}
+    assert SchemaUtils.remove_none_values(data) == {"items": [[], {}, False, 0, ""], "options": {}}
+    assert SchemaUtils.remove_none_values([None]) is None
+    assert SchemaUtils.remove_none_values({"missing": None}) is None
+
+
+def test_skip_none_distinguishes_empty_list_from_omitted_default():
+    data = {"name": "test", "tags": []}
+    assert SchemaUtils.format_with_schema(data, UserModel, skip_none_value=True)["tags"] == []
+    assert SchemaUtils.format_with_schema({"name": "test"}, UserModel, skip_none_value=True)["tags"] == ["new_user"]
+    required = {"name": "Jane Doe", "email": "jane@example.com", "age": 25}
+    assert SchemaUtils.format_with_schema(required, USER_SCHEMA, skip_none_value=True)["tags"] == ["new_user"]
+    with pytest.raises(ValidationError):
+        SchemaUtils.format_with_schema({**required, "tags": []}, USER_SCHEMA, skip_none_value=True)
+
+
 USER_SCHEMA = {
     "type": "object",
     "title": "User",

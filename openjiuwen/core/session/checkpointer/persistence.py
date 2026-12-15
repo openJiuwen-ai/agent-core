@@ -1071,6 +1071,15 @@ class PersistenceCheckpointer(Checkpointer):
     def settle_agent_steps(self, session: BaseSession) -> None:
         self._step_storage.settle(session)
 
+    def forget_agent_steps(self, session_id: str) -> None:
+        """Drop idle in-memory step baselines without deleting durable KV records.
+
+        Refuses tracks that are still ``active`` / ``resume_pending`` /
+        ``interrupted`` so ``post_agent_execute`` can still observe
+        ``has_records`` and clear step keys after merging the blob.
+        """
+        self._step_storage.forget_session(session_id, force=False)
+
 
 def _enable_sqlite_wal(engine: AsyncEngine) -> None:
     """

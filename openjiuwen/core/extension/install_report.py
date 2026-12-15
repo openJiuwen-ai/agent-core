@@ -52,6 +52,11 @@ class PackageOperationToken:
     operation_id: str
     #: Host-managed instances already checked dependencies outside this report.
     skip_dependencies: bool = False
+    #: Conflict-aware hosts only poll pending dependencies during startup.
+    startup: bool = False
+    #: Removing an inactive copy must preserve the running instance of this id.
+    retained_version: str | None = None
+    retained_root: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,10 +93,6 @@ def _report_error(reason: str) -> None:
     _fail(StatusCode.EXTENSION_REPORT_FAILED, reason=reason)
 
 
-def _requirements(manifest: Manifest) -> dict[str, str]:
-    return {item.package_id: item.version for item in manifest.requires_packages}
-
-
 def _is_positive_finite_number(value: object) -> bool:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
@@ -108,6 +109,7 @@ class PackageInstallReport:
         poll_interval: float = 0.5,
         dependency_timeout: float = 300.0,
         lock_timeout: float = 5.0,
+        conflict_detection: bool = False,
     ) -> None:
         for value in (poll_interval, dependency_timeout, lock_timeout):
             if not _is_positive_finite_number(value):
@@ -119,6 +121,7 @@ class PackageInstallReport:
         self.poll_interval = poll_interval
         self.dependency_timeout = dependency_timeout
         self.lock_timeout = lock_timeout
+        self.conflict_detection = conflict_detection
         self.install_dir: Path | None = None
         self.domain: str | None = None
         self.process_id = uuid.uuid4().hex
@@ -139,7 +142,7 @@ class PackageInstallReport:
 
     async def _transaction(
         self, change: Callable[[dict[str, Any]], _T], *, write: bool = True,
-        timeout: float | None = None,
+        timeout: float | None = None, allow_install_dir_mismatch: bool = False,
     ) -> _T:
         def operate() -> _T:
             try:
@@ -148,7 +151,7 @@ class PackageInstallReport:
                     timeout=self.lock_timeout if timeout is None else timeout,
                     check_interval=min(0.05, self.lock_timeout),
                 ):
-                    data = self._read()
+                    data = self._read(allow_install_dir_mismatch=allow_install_dir_mismatch)
                     result = change(data)
                     if write:
                         self._write(data)
@@ -160,7 +163,7 @@ class PackageInstallReport:
 
         return await run_file_operation(operate)
 
-    def _read(self) -> dict[str, Any]:
+    def _read(self, *, allow_install_dir_mismatch: bool = False) -> dict[str, Any]:
         if self.path.is_symlink():
             _report_error("report path is a symbolic link")
         if not self.path.exists():
@@ -209,8 +212,21 @@ class PackageInstallReport:
                 if not isinstance(pending.get("requires"), dict):
                     _report_error("invalid pending dependencies")
         if self.install_dir is not None and Path(data["install_dir"]).resolve() != self.install_dir:
-            _report_error("report belongs to another installation directory")
+            if not allow_install_dir_mismatch:
+                _report_error("report belongs to another installation directory")
         return data
+
+    def _backup_orphan_report(self) -> None:
+        if not self.path.exists():
+            return
+        backup = self.path.with_name(f"{self.path.name}.bak-{uuid.uuid4().hex[:8]}")
+        try:
+            os.replace(self.path, backup)
+        except OSError as exc:
+            raise ExtensionFailure(
+                StatusCode.EXTENSION_REPORT_FAILED,
+                reason=f"cannot back up stale report: {exc}",
+            ) from exc
 
     def _write(self, data: dict[str, Any]) -> None:
         raw = yaml.safe_dump(data, allow_unicode=True, sort_keys=False).encode("utf-8")
@@ -266,6 +282,13 @@ class PackageInstallReport:
             held = any(self._locked(path) for path in self.lock_directory.glob("*.lock"))
             if not data and held:
                 _report_error("report missing while an installation owner is alive")
+            if data.get("install_dir") and Path(data["install_dir"]).resolve() != self.install_dir:
+                if live or held:
+                    _report_error(
+                        "report belongs to another installation directory: "
+                        f"report install_dir={data['install_dir']}, current={self.install_dir}"
+                    )
+                self._backup_orphan_report()
             duplicate_scope = any(
                 owner["domain"] == domain or owner["domain"] is None or domain is None
                 for owner in live.values()
@@ -310,7 +333,7 @@ class PackageInstallReport:
             self.run_id = data["run_id"]
 
         try:
-            await self._transaction(register)
+            await self._transaction(register, allow_install_dir_mismatch=True)
         except BaseException:
             if self._owner_lock is not None:
                 self._owner_lock.release()
@@ -341,15 +364,18 @@ class PackageInstallReport:
 
         return await self._transaction(read, write=False)
 
-    @staticmethod
-    def _pending(manifest: Manifest, operation: str) -> dict[str, Any]:
-        return {"operation_id": uuid.uuid4().hex, "operation": operation,
-                "version": manifest.version, "requires": _requirements(manifest), "enable": manifest.enable}
+    def _requirements(self, manifest: Manifest) -> dict[str, str]:
+        if self.conflict_detection and not manifest.enable:
+            return {}
+        return {item.package_id: item.version for item in manifest.requires_packages}
 
-    @classmethod
-    def _row(cls, manifest: Manifest) -> dict[str, Any]:
+    def _pending(self, manifest: Manifest, operation: str) -> dict[str, Any]:
+        return {"operation_id": uuid.uuid4().hex, "operation": operation,
+                "version": manifest.version, "requires": self._requirements(manifest), "enable": manifest.enable}
+
+    def _row(self, manifest: Manifest) -> dict[str, Any]:
         return {"domain": manifest.domain, "process_id": None, "active_version": None, "requires": {},
-                "status": "pending", "reason": None, "pending": cls._pending(manifest, "install")}
+                "status": "pending", "reason": None, "pending": self._pending(manifest, "install")}
 
     async def prepare_startup(
         self,
@@ -379,7 +405,10 @@ class PackageInstallReport:
                         manifest.package_id != root.parent.name or manifest.version != root.name
                     ):
                         _fail(StatusCode.EXTENSION_MANIFEST_INVALID, reason=f"manifest does not match directory {root}")
-                    if not manifest.enable:
+                    if self.conflict_detection:
+                        if manifest.is_bundle:
+                            continue
+                    elif not manifest.enable:
                         continue
                     manifests.append(manifest)
                 except ExtensionFailure as exc:
@@ -392,7 +421,7 @@ class PackageInstallReport:
             data["processes"][self.process_id]["state"] = "starting"
             order = data["startup_order"]
             if order is not None:
-                available = build_startup_plan(manifests, states).ordered
+                available = build_startup_plan(manifests, states, conflict_detection=self.conflict_detection).ordered
                 by_version = {(item.package_id, item.version): item for item in (*manifests, *available)}
                 existing = []
                 for package_id in order:
@@ -409,12 +438,12 @@ class PackageInstallReport:
                         _report_error(f"startup source disappeared: {package_id}/{version}")
                     requires = row["pending"]["requires"] if row["pending"] else row["requires"]
                     domain_changed = manifest.domain != row["domain"]
-                    dependencies_changed = version is not None and _requirements(manifest) != requires
+                    dependencies_changed = version is not None and self._requirements(manifest) != requires
                     if domain_changed or dependencies_changed:
                         _report_error(f"startup source changed: {package_id}")
                     existing.append(manifest)
                 manifests = existing
-            plan = build_startup_plan(manifests, states)
+            plan = build_startup_plan(manifests, states, conflict_detection=self.conflict_detection)
             plan = type(plan)(plan.ordered, (*plan.rejected, *errors))
             selected = {item.package_id: item for item in plan.ordered}
             if order is None:
@@ -449,32 +478,77 @@ class PackageInstallReport:
                 reason=f"package {manifest.package_id} belongs to {manifest.domain!r}",
             )
 
-    def _check_dependents(self, data: dict[str, Any], manifest: Manifest, operation: str) -> None:
+    async def check_disable(self, package_id: str, version: str) -> None:
+        """Check a peer-owned copy before publishing a request to stop it.
+
+        This read does not take ownership. The owner still validates the actual
+        removal under its operation token.
+        """
+        def check(data: dict[str, Any]) -> None:
+            self._require_owner(data)
+            row = data["packages"].get(package_id)
+            if row and row["active_version"] == version and self._owner_alive(data, row["process_id"]):
+                self._check_dependents(data, package_id, version, "uninstall")
+
+        await self._transaction(check, write=False)
+
+    def _check_dependents(self, data: dict[str, Any], target: str, version: str, operation: str) -> None:
         if operation == "install":
             return
         for package_id, row in data["packages"].items():
-            if package_id == manifest.package_id or not self._owner_alive(data, row["process_id"]):
+            if package_id == target or not self._owner_alive(data, row["process_id"]):
                 continue
             pending = row["pending"]
-            if pending and manifest.package_id in pending["requires"]:
+            if pending and target in pending["requires"]:
                 _fail(
                     StatusCode.EXTENSION_PACKAGE_BUSY,
-                    package_id=manifest.package_id,
+                    package_id=target,
                     reason=f"reserved by {package_id}",
                 )
-            required = row["requires"].get(manifest.package_id) if row["active_version"] else None
+            required = row["requires"].get(target) if row["active_version"] else None
             if required is None:
                 continue
             if operation == "uninstall":
-                _fail(StatusCode.EXTENSION_PACKAGE_IN_USE, package_id=manifest.package_id, dependents=package_id)
-            if not specifier_matches(manifest.version, required):
-                _fail(StatusCode.EXTENSION_DEPENDENT_INCOMPATIBLE, package_id=manifest.package_id,
-                      dependent=package_id, required=required, version=manifest.version)
+                _fail(StatusCode.EXTENSION_PACKAGE_IN_USE, package_id=target, dependents=package_id)
+            if not specifier_matches(version, required):
+                _fail(StatusCode.EXTENSION_DEPENDENT_INCOMPATIBLE, package_id=target,
+                      dependent=package_id, required=required, version=version)
+
+    def _check_retained_instance(
+        self, manifest: Manifest, operation: PackageOperation, row: Mapping[str, Any] | None,
+        active: ActivePackageRecord, removal_root: Path | None,
+    ) -> None:
+        """Only removal of a distinct copy can leave live dependents untouched."""
+        if not self.conflict_detection or operation != "uninstall" or row is None:
+            _report_error("retained package requires a local uninstall operation")
+        if row["process_id"] != self.process_id or row["active_version"] != active.version:
+            _report_error("retained package does not match this host's active instance")
+        if active.package_id != manifest.package_id or active.domain != manifest.domain:
+            _report_error("retained package identity does not match the uninstall target")
+        if removal_root is None:
+            if manifest.version == active.version:
+                _report_error("retained package requires a distinct removal root for the same version")
+            return
+        # A standalone copy and an active bundle member may share id and version.
+        target = self.install_dir / manifest.package_id / manifest.version
+        if removal_root.resolve() != target or not target.is_dir():
+            _report_error("retained package requires a verified standalone removal target")
+        running = active.root.resolve()
+        if running.is_relative_to(target) or target.is_relative_to(running) or not running.is_dir():
+            _report_error("retained package must be separate from the removal target")
 
     async def begin_operation(
         self, manifest: Manifest, operation: PackageOperation, *, startup: bool = False,
         skip_dependencies: bool = False,
+        retained_active: ActivePackageRecord | None = None,
+        removal_root: Path | None = None,
     ) -> PackageOperationToken:
+        """Reserve the package before changing its runtime or files.
+
+        When removing a different copy, the host can identify the exact
+        instance that stays active. The report must confirm local ownership.
+        Same-version copies also require the standalone directory being removed.
+        """
         self._check_manifest(manifest)
         issued: list[PackageOperationToken] = []
 
@@ -495,7 +569,7 @@ class PackageInstallReport:
                 missing_plan = planned is None or planned["pending"] is None
                 plan_changed = not missing_plan and (
                     planned["pending"]["version"] != manifest.version
-                    or planned["pending"]["requires"] != _requirements(manifest)
+                    or planned["pending"]["requires"] != self._requirements(manifest)
                 )
                 if not_selected or missing_plan or plan_changed:
                     _report_error("package does not match the published startup plan")
@@ -543,7 +617,10 @@ class PackageInstallReport:
                 if operation == "install" and row["active_version"]:
                     _fail(StatusCode.EXTENSION_PACKAGE_EXISTS, package_id=manifest.package_id,
                           display_name=manifest.display_name or manifest.package_id)
-            self._check_dependents(data, manifest, operation)
+            if retained_active is None:
+                self._check_dependents(data, manifest.package_id, manifest.version, operation)
+            else:
+                self._check_retained_instance(manifest, operation, row, retained_active, removal_root)
             if row is None:
                 row = self._row(manifest)
                 data["packages"][manifest.package_id] = row
@@ -560,7 +637,10 @@ class PackageInstallReport:
                 if item["pending"]:
                     dependencies.update(item["pending"]["requires"])
                 graph[package_id] = dependencies
-            stack = list(graph.get(manifest.package_id, ()))
+            # Disabling or removing a cyclic package breaks its outgoing edges.
+            # Incoming reservations and live dependents were checked above.
+            removing = self.conflict_detection and operation == "uninstall"
+            stack = [] if removing else list(graph.get(manifest.package_id, ()))
             seen = set()
             while stack:
                 current = stack.pop()
@@ -575,6 +655,9 @@ class PackageInstallReport:
                 manifest.package_id,
                 pending["operation_id"],
                 skip_dependencies=skip_dependencies,
+                startup=startup,
+                retained_version=retained_active.version if retained_active is not None else None,
+                retained_root=retained_active.root if retained_active is not None else None,
             )
             self._tokens[token.operation_id] = token
             issued.append(token)
@@ -639,6 +722,11 @@ class PackageInstallReport:
                         package_id=token.package_id,
                         reason=f"dependency {package_id} is not enabled",
                     )
+                # A published startup plan can reference a host that has not
+                # started yet. An interactive operation must not poll that plan.
+                if self.conflict_detection and not token.startup:
+                    _fail(StatusCode.EXTENSION_DEPENDENCY_NOT_MET, package_id=token.package_id,
+                          reason=f"dependency {package_id} is not ready")
                 row["status"] = "waiting" if pending["operation"] == "install" else "reloading"
                 return False
             row["status"] = "installing" if pending["operation"] == "install" else "reloading"
@@ -663,9 +751,12 @@ class PackageInstallReport:
             pending = row["pending"]
             if pending["operation"] != operation or pending["version"] != manifest.version:
                 _report_error("operation does not match the manifest or plan")
-            if pending["requires"] != _requirements(manifest):
+            if pending["requires"] != self._requirements(manifest):
                 _report_error("dependencies changed after admission")
-            self._check_dependents(data, manifest, operation)
+            if token.retained_version is None:
+                self._check_dependents(data, manifest.package_id, manifest.version, operation)
+            elif operation != "uninstall" or row["active_version"] != token.retained_version:
+                _report_error("retained package changed after admission")
             if operation != "uninstall" and not token.skip_dependencies:
                 self._require_dependencies(data, pending["requires"], token.package_id)
 
@@ -760,7 +851,14 @@ class PackageInstallReport:
                 row.update(status="unknown", reason={"code": "UNKNOWN", "message": "query local runtime before retry"})
                 return
             if report.status == "SUCCESS" and report.operation == "uninstall":
-                del data["packages"][token.package_id]
+                if token.retained_version is None:
+                    del data["packages"][token.package_id]
+                elif active is None or active.package_id != token.package_id or active.domain != row["domain"]:
+                    _report_error("retained package no longer matches the local runtime")
+                elif active.version != token.retained_version or active.root != token.retained_root:
+                    _report_error("retained package copy changed during uninstall")
+                else:
+                    row.update(status="success", reason=None, pending=None)
                 return
             pending = row["pending"]
             disabled_operation = _is_disabled_operation(report, pending)

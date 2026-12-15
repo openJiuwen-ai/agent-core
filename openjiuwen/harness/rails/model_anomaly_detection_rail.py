@@ -21,6 +21,7 @@ from openjiuwen.core.foundation.llm import (
     ToolMessage,
     UserMessage,
 )
+from openjiuwen.core.foundation.llm.utils.responses_utils import ResponsesStreamInterruptedError
 from openjiuwen.core.runner.callback.errors import AbortError
 from openjiuwen.core.single_agent.rail.base import (
     MODEL_VISIBLE_OUTPUT_EMITTED_KEY,
@@ -461,7 +462,7 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
             self._request_retry_or_reset(ctx, "stream_timeout")
             return
 
-        if ctx.extra.get(MODEL_VISIBLE_OUTPUT_EMITTED_KEY):
+        if ctx.extra.get(MODEL_VISIBLE_OUTPUT_EMITTED_KEY) and not self._is_broken_stream_before_answer_text(ctx):
             return
 
         decision = _classify_transient_failure(ctx.exception)
@@ -598,6 +599,19 @@ class ModelAnomalyDetectionRail(DeepAgentRail):
             delay,
         )
         ctx.request_retry(delay_seconds=delay)
+
+    @staticmethod
+    def _is_broken_stream_before_answer_text(ctx: AgentCallbackContext) -> bool:
+        """Whether a Responses stream broke after reasoning was shown but before any answer text.
+
+        Reasoning models stream their reasoning first, so a broken stream is retried as long as
+        no answer text was shown; only the reasoning is shown again. Other failures keep the
+        visible-output rule.
+        """
+        if not any(isinstance(item, ResponsesStreamInterruptedError) for item in _exception_chain(ctx.exception)):
+            return False
+        state = ctx.extra.get(_MODEL_ANOMALY_STATE_KEY)
+        return isinstance(state, dict) and not state.get("content")
 
     @staticmethod
     def _is_repeat_exception(exc: Optional[BaseException]) -> bool:

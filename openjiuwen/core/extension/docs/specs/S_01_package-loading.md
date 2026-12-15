@@ -7,7 +7,7 @@
 | 类型 | spec |
 | 编号 / slug | `S_01 / package-loading` |
 | 关联模块 | `openjiuwen/core/extension/`；消费方包括管理事件 Core Handler 与宿主启动逻辑 |
-| 最近一次修订日期 | 2026-12-02 |
+| 最近一次修订日期 | 2026-12-12 |
 | 关联 feature | [F_01](../features/F_01_package-source.md)、[F_02](../features/F_02_plan-runtime.md)、[F_06](../features/F_06_package-enable.md) |
 | 设计依据 | [设计概览](../designs/extension-overview.md)、[详细架构](../designs/extension-architecture.md)、[开发计划](../designs/extension-development-plan.md) |
 
@@ -56,13 +56,37 @@
 5. `requires.host` 可选；若存在，为空白分隔的版本条件，表示宿主版本要求，不参与包拓扑排序。
 6. 通过检查的包落在安装副本路径；来源已是该路径时就地使用。
 7. 解压 zip 使用新建临时目录；关闭打开结果时只删除该临时目录。ZIP 可将包根置于根目录，或经一层版本目录、两层包 ID/版本目录包装；包装链必须唯一，最多两层，`.DS_Store`、`._*` 和 `__MACOSX` 不参与包装层判定。其它多候选、夹带普通同级文件或更深包装均拒绝。任何安装失败清理与卸载都不删除用户来源。
-8. 同一 ID 可以有多个磁盘版本，但只能属于一个 domain。启动选最高合法版本；仍存活进程中的包使用实际生效版本。选中版本失败不自动降级。显式安装批次中重复 ID 仍整批拒绝。
+8. 同一 ID 可以有多个磁盘版本，但只能属于一个 domain。默认启动时只在启用的版本中选最高合法版本。接入冲突检测的宿主先选最高合法版本，再判断它是否开启。仍存活进程中的包使用实际生效版本。选中版本失败不自动降级。显式安装批次中重复 ID 仍整批拒绝。
 9. 可选的 `mcp.json` 与 `manifest.json` 同级。顶层只允许 `mcpServers`，其下每个 server 名匹配 `^[a-z][a-z0-9_-]{0,63}$`；条目允许 `client_type`、`server_path`、`params`、`auth_headers`、`auth_query_params`、`include_image_content`，未知字段或非法值使安装失败。`client_type` 默认 `sse`；`stdio` 必须提供非空 `params.command`，非 `stdio` 必须提供 `server_path`。文件缺失表示本包不使用 MCP。
 10. `enable` 是可选布尔字段，省略时按 `true` 处理。它表示安装副本是否参与当前进程的加载与 Handler 发布；`false` 的包保留在安装目录中，但不导入包模块、不登记 Handler 或 MCP 声明。非布尔值使声明非法。
 
 安装来源中省略 `enable` 时，安装副本会补写 `"enable": true`；启动扫描到的旧安装副本也会在加载前补写该字段。该补写只作用于受管安装副本，不修改用户提供的来源目录或 zip。
 
 `package.domain` 为可选字符串；设置 `domain` 或 `allowed_domains` 后必须填写非空字符串。匹配保留大小写和首尾字符，不自动修正。`allowed_domains` 由宿主指定；SDK 不固定产品域名。显式安装归属不匹配报 `EXTENSION_DOMAIN_MISMATCH`，启动只过滤合法的其它域包。
+
+#### 宿主如何接入冲突检测
+
+宿主通过 `Registry.open_install_dir(..., conflict_detection=True)` 接入。自行管理安装报告、解析批次和组合包的宿主，应在 `PackageInstallReport`、`resolve_install_set`、`read_bundle_spec` 等相应入口显式传入同一参数。默认值为 `False`，旧宿主沿用原安装条件、启动选版和依赖等待规则。
+
+接入后，`enable=false` 的包仍校验清单结构、包身份、宿主域和入口文件，但跳过 `requires.host`、包依赖可用性与版本、依赖环检查，也不导入模块。它不能作为其他包的可用依赖。重新开启时完整检查启用条件。关闭或卸载一个尚未加载的包时，它自身的依赖环不再阻止处理，其他生效包对它的依赖仍受保护。
+
+同一 ID 有多个版本时，按 ID 关闭操作针对当前生效副本。没有运行实例、最高版本已关闭但旧版仍开启时，Core 要求宿主用 `root` 指定要关闭的独立副本，保留其他版本的开关。
+
+卸载未运行的副本时，宿主可在 `begin_operation` 中传入 `retained_active`。Core 核对进程、宿主域、包 ID 和生效版本。若版本号也相同，必须用 `removal_root` 明确指定要删除的独立副本目录，并确认它与运行目录互不包含。例如组合包成员正在运行，可以删除同 ID、同版本的独立备用副本。缺少目录证明或指向运行副本时，拒绝操作。卸载完成后再次核对保留实例的版本和目录。卸载生效实例仍须通过反向依赖检查。
+
+在组合包中，A 依赖已关闭的 B 时，保留 A 对 B 的依赖声明，先报告 B 尚未开启。即使 B 的版本偏低，也不会在读取组合包时提前失败。B 开启后再检查版本。未接入冲突检测的宿主沿用原有版本校验。
+
+宿主在启动、安装和重新开启前调用 `conflicts.detect_conflicts`，对合法且准备启用的包检查宿主版本、依赖可用性、依赖版本和依赖环。基础校验失败不产生冲突问题。宿主调用 Core 的 `ConflictDiagnostics` 按宿主域持久化稳定问题 ID 和中英文简短原因，面向界面只提供本地化 `message`，不暴露错误码。此流程不增加插件可调用的 Ops 或普通事件。宿主负责暂存候选，并在用户选择关闭或卸载后重新检测。后续扩展能力涉及冲突时，应接入这套检测和诊断快照机制。
+
+当 A 依赖 B 时，检测范围内没有 B 的清单就提示“未找到这个插件”。有 B 的清单但未开启时，提示“它尚未开启”。两种情况使用不同的问题 ID，且只能处理依赖方 A。
+
+依赖环按相互依赖的包组上报，问题 ID 包含组内各包版本、宿主域和依赖要求。任一相关事实变化后，旧问题 ID 不再适用。快照可携带 `package_names` 供界面展示插件名称，名称变化不改变问题 ID。宿主版本缺失或无法解析时，声明了宿主要求的启用包仍需处理。启动选版包含关闭的版本，最高版本为关闭状态时不会回退加载较低版本。
+
+暂存期间拒绝重复包身份，已丢失的候选目录不再阻止重新上传。暂存目录不能经符号链接重定向到其他工作区，复制失败时清理本次产生的部分目录。完成重放时按具体容器根清理，保留后来加入的候选。重放异常或取消时不得清空候选。
+
+启动冲突未处理完时，宿主通过 `set_startup_pending(domain, true)` 持久化本域状态；`startup_pending()` 汇总所有宿主，任一域仍待处理就拒绝新安装，提示“请先处理启动时发现的插件冲突。”，英文为“Please resolve the plugin conflicts found at startup first.”。适配层将 `StartupConflictPendingError.message(locale)` 作为原因返回，不附内部错误码。暂存提交在同一文件锁内再次检查该状态，避免另一个宿主在复制期间发现启动冲突后仍接纳候选。各宿主只在自身启动冲突解决并完成启动加载后清除本域状态；失败或进程重启不能清除另一域的待处理事实。旧暂存候选保留，待两域启动冲突均处理完后再检测和恢复，不能混入启动目录快照来满足依赖。
+
+共享诊断快照保存待开启插件的身份与版本、已取消的暂存操作标识。待开启请求不记录工作区绝对路径。用户目录被复制时，Core 只负责校验并重建自己的孤立安装报告。宿主须在打开报告前处理产品安装记录、组合包路径和恢复历史。宿主完成目录准备、打开报告后，再通过 `set_host_version(..., install_dir=当前安装目录)` 写入独立的 `workspace_install_dir` 标记，供下次启动识别工作区。
 
 ### 2.2 打开与复制
 
@@ -116,6 +140,9 @@ bundle 根与普通包共用 `<install_dir>/<package.id>/<version>/` 布局，�
 - Core 解析 bundle 根时放宽 domain 要求并强制 `enable=false`：启动能够发现该副本，但不会把它当作可加载包。`package.parse` 拒绝 bundle 根，bundle 只由宿主容器层安装。
 - 成员不复制到独立安装副本。宿主把当前允许加载的成员根通过 `PackageManager.register_managed_root()` 注册为 managed root；`unregister_managed_root()` 释放。`list_installed()`、`version_dir()`、`managed_versions()` 与启动快照识别这些根，`copy_into_store()` 就地返回，`remove_installed()` 不删除宿主所有的副本。
 - 启动快照和 `normalize_legacy_enable()` 接受已注册的深层 managed root；未注册的深层目录仍按非法启动根拒绝。宿主必须在 `load_installed()` 前完成注册。
+- 需要共用跨域启动计划时，各宿主可通过 `register_managed_root(..., match_domain=False)` 注册对端成员。仍须满足 `allowed_domains`、路径及身份校验。对端成员只参与计划和依赖排序，本进程只加载本域成员。默认仍要求成员属于本域。
+- 预检收集组合包成员时，可使用 `read_bundle_spec(..., validate_dependencies=False)` 暂缓成员间版本判断，保留清单、身份和路径校验。开启冲突检测后，关闭成员的依赖不参与版本判断和排序，重新启用前须重新读取清单。
+- 宿主通过 `detect_conflicts(..., bundles=...)` 按成员 ID 传入所属组合包的 `id`、`name`、`version` 和 `staged`。快照只保留可处理选项对应的组合包。组合包身份、版本和是否暂存共同决定问题 ID，防止把放弃新安装的旧请求用于卸载已安装的版本。展示名变更不改变问题 ID。
 - bundle 成员依赖由宿主容器层检查；宿主对已检查的成员调用 `begin_operation(..., skip_dependencies=True)` 时，Core 跳过安装报告中的依赖等待与校验。普通包不传该标记，依赖语义不变。
 
 ## 3. 依赖、排序与选择

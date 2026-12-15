@@ -10,8 +10,6 @@ import binascii
 import json
 from typing import Any
 
-from google.protobuf import json_format
-from opentelemetry.exporter.otlp.proto.common._internal.trace_encoder import encode_spans
 from opentelemetry.sdk.trace import ReadableSpan
 
 from openjiuwen.core.common.logging import logger
@@ -59,10 +57,19 @@ def _fix_hex_ids(node: Any) -> None:
             _fix_hex_ids(item)
 
 
-def _encode_readable_span(span: ReadableSpan) -> bytes:
+def _span_payload(span: ReadableSpan) -> dict[str, Any]:
+    # Trajectory collection imports the attribute keys without the observability extra.
+    from google.protobuf import json_format
+    from opentelemetry.exporter.otlp.proto.common._internal.trace_encoder import encode_spans
+
     request = encode_spans([span])
     payload = json_format.MessageToDict(request, use_integers_for_enums=True)
     _fix_hex_ids(payload)
+    return payload
+
+
+def _encode_readable_span(span: ReadableSpan) -> bytes:
+    payload = _span_payload(span)
     _materialize_addressed_attributes(payload)
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
@@ -129,9 +136,7 @@ def encode_span_with_addressed_sequences(
         The OTLP JSON carrying references, and every sequence it referenced.
         A reader needs those sequences to rebuild the span.
     """
-    request = encode_spans([span])
-    payload = json_format.MessageToDict(request, use_integers_for_enums=True)
-    _fix_hex_ids(payload)
+    payload = _span_payload(span)
     sequences: list[AddressedSequence] = []
     for attribute in addressable_attributes(payload, ADDRESSED_ATTRIBUTE_KEYS):
         value = attribute.get("value")

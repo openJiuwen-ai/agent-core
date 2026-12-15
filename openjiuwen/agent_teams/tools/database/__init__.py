@@ -6,7 +6,7 @@
 ``TeamDatabase`` owns the engine lifecycle and cross-table transactions
 that span more than one DAO. Single-table operations live on the DAO
 instances exposed as attributes (``team`` / ``member`` / ``task`` /
-``message``) — call them directly instead of going through the facade.
+``message`` / ``meeting``) — call them directly instead of going through the facade.
 Model definitions live in models.py.
 """
 
@@ -61,6 +61,7 @@ from openjiuwen.agent_teams.tools.database.graph import (
 from openjiuwen.agent_teams.tools.database.graph import (
     detect_cycle_in_adjacency as detect_cycle_in_adjacency,
 )
+from openjiuwen.agent_teams.tools.database.meeting_dao import MeetingDao as MeetingDao
 from openjiuwen.agent_teams.tools.database.member_dao import MemberDao as MemberDao
 from openjiuwen.agent_teams.tools.database.member_dao import (
     MemberExecutionUpdateResult as MemberExecutionUpdateResult,
@@ -93,7 +94,7 @@ class TeamDatabase:
 
     Owns the engine lifecycle and cross-table transactions. Single-table
     operations live on the DAO attributes (``team`` / ``member`` /
-    ``task`` / ``message`` / ``session_settings``) — call them directly.
+    ``task`` / ``message`` / ``meeting`` / ``session_settings``) — call them directly.
     """
 
     def __init__(self, config: DatabaseConfig):
@@ -123,6 +124,7 @@ class TeamDatabase:
         self.member: Optional[MemberDao] = None
         self.task: Optional[TaskDao] = None
         self.message: Optional[MessageDao] = None
+        self.meeting: MeetingDao | None = None
 
     async def claim_approval_restart(
         self, team_name: str, member_name: str, leader: str, expected_ids: frozenset[str],
@@ -210,6 +212,7 @@ class TeamDatabase:
         self.member = MemberDao(sessions)
         self.task = TaskDao(sessions, file_store=file_store)
         self.message = MessageDao(sessions, file_store=file_store)
+        self.meeting = MeetingDao(sessions)
 
         self._maybe_start_checkpointer()
 
@@ -344,8 +347,7 @@ class TeamDatabase:
         if session_id:
             cleanup_success = await remove_session_worktrees(team_name, session_id)
 
-        await self.team.delete_team(team_name)
-
+        # Drop speech requests before the team row can cascade to their source messages.
         try:
             await _drop_cur_session_tables(self._sessions)
         except Exception as e:
@@ -356,6 +358,7 @@ class TeamDatabase:
             )
             return False
 
+        await self.team.delete_team(team_name)
         team_logger.info("Force deleted team session data for %s", team_name)
         return cleanup_success
 
@@ -407,6 +410,7 @@ class TeamDatabase:
         self.member = None
         self.task = None
         self.message = None
+        self.meeting = None
 
     async def _ensure_initialized(self) -> None:
         """Initialize on first call; idempotent thereafter."""

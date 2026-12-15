@@ -638,7 +638,9 @@ class AnthropicModelClient(BaseModelClient):
     # in a loop or explicit close. Anthropic transports otherwise belong to
     # their event loop and are separate from the OpenAI pool.
     _client_cache: Dict[Tuple, "anthropic.AsyncAnthropic"] = {}
-    _loop_client_pool: SharedAsyncClientPool["anthropic.AsyncAnthropic"] = SharedAsyncClientPool("AsyncAnthropic client")
+    _loop_client_pool: SharedAsyncClientPool["anthropic.AsyncAnthropic"] = SharedAsyncClientPool(
+        "AsyncAnthropic client"
+    )
 
     def __init__(self, model_config: ModelRequestConfig, model_client_config: ModelClientConfig):
         super().__init__(model_config, model_client_config)

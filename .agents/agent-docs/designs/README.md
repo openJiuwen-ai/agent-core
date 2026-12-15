@@ -3,14 +3,14 @@ title: 设计资产
 author: null
 author_note: 历史作者待确认；缺少原 owner 和可靠创建署名
 id: README
-type: D
+type: reference
 modules: []
 files: []
 ---
 
 # 设计资产
 
-本目录保存 core 各模块及跨仓设计。JiuwenSwarm 应用设计已迁出，当前维护位置见 [迁移说明](migration-20261026.md)。设计规则与模板由
+本目录保存 core 各模块及跨仓设计。JiuwenSwarm 应用设计已迁出，当前维护位置见 [文档历史导航](../DOCUMENT_HISTORY_INDEX.md)。设计规则与模板由
 [`jw-design`](../../skills/jw-design/SKILL.md) 提供，开发记忆与交付生命周期由
 [`jw-dev`](../../skills/jw-dev/SKILL.md) 维护。
 
@@ -21,11 +21,11 @@ files: []
 | `archive/` | 已交付、被取代或终止的设计及历史资料 |
 | `agent_teams/` | 从模块 docs 迁入的总体设计 |
 | `INDEX.md` | 自动生成的模块目录索引，模块内按生命周期展示 |
-| `REGISTRY.md` | 旧 SDD 编号历史台账，新设计不取号 |
+| [历史 SDD 编号台账](../history/document-governance/sdd-id-registry.md) | 保存历史编号、作者和日期，不分配新编号 |
 
 新设计使用 `D-YYYYMMDD-HHMM-<slug>/design.md`，时间为 Asia/Singapore、精确到分钟。
 主题属于完整标识，建档后不随评审或阶段迁移改名。原 SDD、SSD 及散落历史资料保持文件名、状态和内容。
-有标准 frontmatter 的阶段设计进入自动索引；旧格式资料见 [legacy-documents.md](legacy-documents.md)。
+有标准 frontmatter 的阶段设计进入自动索引；旧格式资料见 [文档总索引](../INDEX.md)。
 原始来源为 `swarm-design-docs` 子模块，首轮集成保留源仓库，未删除子模块。
 新工作以 core 内资产为维护入口，原仓库后续变更需另行明确同步范围。
 

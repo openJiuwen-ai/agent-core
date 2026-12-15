@@ -4,15 +4,15 @@ from abc import ABC, abstractmethod
 
 from openjiuwen.core.common.constants.constant import INTERACTIVE_INPUT
 from openjiuwen.core.common.exception.codes import StatusCode
-from openjiuwen.core.common.exception.errors import BaseError, build_error
-from openjiuwen.core.common.logging import session_logger, LogEventType
+from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.common.logging import LogEventType, session_logger
 from openjiuwen.core.graph.store import (
     Serializer,
     Store,
     create_serializer,
 )
 from openjiuwen.core.session.checkpointer import Checkpointer
-from openjiuwen.core.session.checkpointer.base import Storage
+from openjiuwen.core.session.checkpointer.base import Storage, safe_agent_id
 from openjiuwen.core.session.constants import FORCE_DEL_WORKFLOW_STATE_KEY
 from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
 from openjiuwen.core.session.session import BaseSession
@@ -62,13 +62,13 @@ class InMemoryCheckpointer(Checkpointer):
                 return
             if session.config().get_env(FORCE_DEL_WORKFLOW_STATE_KEY, False):
                 session_logger.info(
-                    f"Begin to clear all of current workflow's checkpoints forcefully before workflow execute",
+                    "Begin to clear all of current workflow's checkpoints forcefully before workflow execute",
                     event_type=LogEventType.CHECKPOINT_CLEAR, **log_message
                 )
                 try:
                     await self._graph_store.delete(session_id, workflow_id)
                     session_logger.info(
-                        f"Succeed to clear all of current workflow's checkpoints forcefully before workflow execute",
+                        "Succeed to clear all of current workflow's checkpoints forcefully before workflow execute",
                         event_type=LogEventType.CHECKPOINT_CLEAR, **log_message
                     )
                 except Exception as e:
@@ -102,7 +102,7 @@ class InMemoryCheckpointer(Checkpointer):
                     self._workflow_stores.pop(session_id, None)
                     self._session_to_workflow_ids.pop(session_id, None)
                     session_logger.info(
-                        f"Remove workflow checkpoint store on workflow execute completion",
+                        "Remove workflow checkpoint store on workflow execute completion",
                         event_type=LogEventType.CHECKPOINTER_STORE_REMOVE,
                         session_id=session_id,
                         workflow_id=workflow_id,
@@ -172,7 +172,7 @@ class InMemoryCheckpointer(Checkpointer):
         return storage.state_blobs.get(agent_id) if storage is not None else None
 
     async def pre_agent_execute(self, session: BaseSession, inputs):
-        agent_id = session.agent_id() if hasattr(session, "agent_id") else 'Na'
+        agent_id = safe_agent_id(session) or 'Na'
         session_id = session.session_id()
         is_new_agent_store = session_id not in self._agent_stores
         agent_store = self._agent_stores.setdefault(session_id, AgentStorage())
@@ -222,7 +222,7 @@ class InMemoryCheckpointer(Checkpointer):
             session.state().update_global({INTERACTIVE_INPUT: [inputs]})
 
     async def interrupt_agent_execute(self, session: BaseSession):
-        agent_id = session.agent_id()
+        agent_id = safe_agent_id(session) or 'Na'
         session_id = session.session_id()
         agent_store = self._agent_stores.get(session_id)
         if agent_store is None:
@@ -251,7 +251,7 @@ class InMemoryCheckpointer(Checkpointer):
             raise
 
     async def post_agent_execute(self, session: BaseSession):
-        agent_id = session.agent_id()
+        agent_id = safe_agent_id(session) or 'Na'
         session_id = session.session_id()
         agent_store = self._agent_stores.get(session_id)
         if agent_store is None:
@@ -365,7 +365,7 @@ class InMemoryCheckpointer(Checkpointer):
             removed = self._workflow_stores.pop(session_id, None)
             if removed:
                 session_logger.info(
-                    f"Remove workflow checkpoint store on manually release",
+                    "Remove workflow checkpoint store on manually release",
                     event_type=LogEventType.CHECKPOINTER_STORE_REMOVE,
                     agent_id=agent_id,
                     session_id=session_id,
@@ -379,7 +379,7 @@ class InMemoryCheckpointer(Checkpointer):
                 removed = self._agent_stores.pop(sid, None)
                 if removed:
                     session_logger.info(
-                        f"Remove agent checkpoint store on manually release",
+                        "Remove agent checkpoint store on manually release",
                         event_type=LogEventType.CHECKPOINTER_STORE_REMOVE,
                         session_id=sid,
                         agent_id=agent_id,
@@ -389,7 +389,7 @@ class InMemoryCheckpointer(Checkpointer):
             removed = self._agent_team_stores.pop(session_id, None)
             if removed:
                 session_logger.info(
-                    f"Remove agent team checkpoint store on manually release",
+                    "Remove agent team checkpoint store on manually release",
                     event_type=LogEventType.CHECKPOINTER_STORE_REMOVE,
                     session_id=session_id,
                     metadata={"storage_type": "inmemory"}
@@ -408,7 +408,9 @@ class BaseSingleStateStorage(Storage, ABC):
         self.serde: Serializer = create_serializer("pickle")
 
     @abstractmethod
-    def _get_entity_id(self, session: BaseSession) -> str:
+    def _get_entity_id(self, session: BaseSession) -> str | None:
+        """Return the storage key for the session, or None when the session
+        has no stable identity and must be treated as non-persistent."""
         ...
 
     @abstractmethod
@@ -421,6 +423,11 @@ class BaseSingleStateStorage(Storage, ABC):
 
     async def save(self, session: BaseSession):
         entity_id = self._get_entity_id(session)
+        if entity_id is None:
+            # No stable entity id (e.g. a card-less agent session): treat as
+            # non-persistent, aligned with the persistence backend which
+            # refuses to store under a fabricated identity.
+            return
         state = self._get_state_to_save(session)
         state_blob = self.serde.dumps_typed(state)
         if state_blob:
@@ -428,6 +435,8 @@ class BaseSingleStateStorage(Storage, ABC):
 
     async def recover(self, session: BaseSession, inputs: InteractiveInput = None):
         entity_id = self._get_entity_id(session)
+        if entity_id is None:
+            return
         state_blob = self.state_blobs.get(entity_id)
         if state_blob is None:
             return
@@ -438,12 +447,18 @@ class BaseSingleStateStorage(Storage, ABC):
         self.state_blobs.pop(entity_id, None)
 
     async def exists(self, session: BaseSession) -> bool:
-        return self.state_blobs.get(self._get_entity_id(session)) is not None
+        entity_id = self._get_entity_id(session)
+        if entity_id is None:
+            return False
+        return self.state_blobs.get(entity_id) is not None
 
 
 class AgentStorage(BaseSingleStateStorage):
-    def _get_entity_id(self, session: BaseSession) -> str:
-        return session.agent_id()
+    def _get_entity_id(self, session: BaseSession) -> str | None:
+        # Card-less sessions have no agent id and are non-persistent: return
+        # None instead of a placeholder so save/recover skip them, matching
+        # the persistence backend. 'Na' remains a log-only placeholder.
+        return safe_agent_id(session)
 
     def _get_state_to_save(self, session: BaseSession):
         return session.state().get_state(copied=False)

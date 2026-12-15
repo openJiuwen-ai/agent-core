@@ -901,7 +901,11 @@ class AsyncCallbackFramework:
         Unlike :meth:`trigger`, this method runs only callbacks registered with
         ``callback_type="transform"``.  When no such callbacks exist, returns the
         sentinel :data:`_TRANSFORM_NOOP` so callers can detect a no-op and pass
-        through the original value unchanged.
+        through the original value unchanged.  Registered filters are applied to
+        each callback (``SKIP`` skips it, ``STOP`` ends processing, ``MODIFY``
+        replaces its arguments), and callbacks registered with ``once=True`` are
+        disabled after they run.  If every callback is skipped or stopped before
+        any runs, :data:`_TRANSFORM_NOOP` is returned.
 
         Args:
             event: Event name to trigger.
@@ -920,9 +924,34 @@ class AsyncCallbackFramework:
             return _TRANSFORM_NOOP
         result: Any = _TRANSFORM_NOOP
         for info in callbacks:
-            narrowed_args, narrowed_kwargs = _narrow_call(info.callback, args, kwargs)
-            _inject_session_if_needed(info.callback, narrowed_args, narrowed_kwargs)
-            result = await info.callback(*narrowed_args, **narrowed_kwargs)
+            callback = info.callback
+
+            # Apply filters the same way trigger() does, so per-callback
+            # filters registered on transform callbacks are honoured.
+            filter_result = await self._apply_filters(event, callback, args, kwargs)
+            if filter_result.action == FilterAction.STOP:
+                if self.enable_logging:
+                    self.logger.info(f"Filter stopped transform processing: {event}")
+                break
+            if filter_result.action == FilterAction.SKIP:
+                if self.enable_logging:
+                    self.logger.debug(
+                        f"Filter skipped transform callback {callback.__name__}: "
+                        f"{filter_result.reason}"
+                    )
+                continue
+
+            final_args, final_kwargs = _resolve_filtered_args(
+                filter_result.modified_args, args,
+                filter_result.modified_kwargs, kwargs,
+            )
+            narrowed_args, narrowed_kwargs = _narrow_call(callback, final_args, final_kwargs)
+            _inject_session_if_needed(callback, narrowed_args, narrowed_kwargs)
+            result = await callback(*narrowed_args, **narrowed_kwargs)
+
+            # Handle once-only callbacks
+            if info.once:
+                info.enabled = False
         return result
 
     async def register(

@@ -20,6 +20,8 @@ from typing import Any, Callable, Dict, Iterable, Optional
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urljoin, urlsplit
 from weakref import WeakSet
 
+from pydantic import BaseModel
+
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError, build_error
 from openjiuwen.core.common.logging import logger
@@ -30,6 +32,7 @@ from openjiuwen.core.common.logging.browser_context import (
 from openjiuwen.core.common.utils.schema_utils import SchemaUtils
 from openjiuwen.core.foundation.llm import SystemMessage, ToolMessage
 from openjiuwen.core.foundation.tool import McpServerConfig
+from openjiuwen.core.foundation.tool.base import tool_result_image_items
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent.prompts.builder import PromptSection
 from openjiuwen.core.single_agent.rail.base import (
@@ -37,6 +40,7 @@ from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     AgentRail,
 )
+from openjiuwen.harness.browser_task_deadline import browser_task_budget_s, browser_task_type
 from openjiuwen.harness.rails._multimodal import (
     should_enable_read_image_multimodal,
 )
@@ -105,8 +109,6 @@ _BROWSER_ACTION_GROUP_RESULTS_KEY = "__browser_action_group_results__"
 _BROWSER_SKIP_TOOL_CALLS_KEY = "_skip_tool_calls"
 _BROWSER_TASK_DEADLINE_KEY = "__browser_task_deadline__"
 _BROWSER_INVOCATION_DEADLINE_KEY = "__browser_invocation_deadline__"
-_BROWSER_SIMPLE_TASK_DEADLINE_S = 240.0
-_BROWSER_COMPLEX_TASK_DEADLINE_S = 600.0
 _BROWSER_MODEL_RETRY_LIMIT = 1
 _BROWSER_MODEL_PROTOCOL_RETRY_LIMIT = 1
 _BROWSER_TASK_RESUME_LIMIT = 1
@@ -348,7 +350,7 @@ _BROWSER_ZERO_COMMENT_RE = re.compile(
     re.IGNORECASE,
 )
 _BROWSER_IMAGE_CAPABILITY_GUIDANCE = {
-    True: {
+    "screenshot_tool": {
         "en": (
             "The current model can inspect image input. Use browser_take_screenshot only when "
             "pixel-level visual evidence is required and DOM probes, accessibility snapshots, "
@@ -359,17 +361,19 @@ _BROWSER_IMAGE_CAPABILITY_GUIDANCE = {
             "定向脚本无法解决时，才使用 browser_take_screenshot。"
         ),
     },
-    False: {
+    "no_screenshot_tool": {
         "en": (
-            "Image input is unavailable or unverified for this run. Do not request screenshots, "
-            "including browser_take_screenshot or browser_batch_interact with op=screenshot. "
+            "The current model can inspect image input, but no screenshot tool is offered in this run. "
+            "Use DOM probes, accessibility snapshots, and targeted evaluation."
+        ),
+        "cn": "当前模型可以理解图片输入，但本次运行未提供截图工具。请使用 DOM 探测、无障碍快照和定向脚本。",
+    },
+    "no_image_input": {
+        "en": (
+            "Image input is unavailable or unverified for this run. Do not request screenshots. "
             "Use DOM probes, accessibility snapshots, and targeted evaluation instead."
         ),
-        "cn": (
-            "本次运行的图片输入能力不可用或尚未确认。不要请求截图，包括 "
-            "browser_take_screenshot 或 browser_batch_interact 的 op=screenshot；"
-            "请改用 DOM 探测、无障碍快照和定向脚本。"
-        ),
+        "cn": "本次运行的图片输入能力不可用或尚未确认。不要请求截图，请改用 DOM 探测、无障碍快照和定向脚本。",
     },
 }
 _BROWSER_PHASE_DEFINITIONS = {
@@ -2804,6 +2808,10 @@ class BrowserRuntimeRail(AgentRail):
         super().__init__()
         self._runtime = runtime
         self._recall_tool = recall_tool
+        # Decided in before_invoke from the browser DeepAgent; see _image_input_supported.
+        self._image_input_answer: bool | None = None
+        # Whether browser_take_screenshot is in this run's tool list; set with the answer above.
+        self._screenshot_tool_offered = False
         self._status_logger = BrowserSubagentStatusLogger() if is_browser_subagent_status_log_enabled() else None
         browser_agent_log_info(
             "[BROWSER_SUBAGENT_BOOT] enabled=%s logger=%s",
@@ -2842,14 +2850,17 @@ class BrowserRuntimeRail(AgentRail):
             raise
 
     async def _start_browser_invoke(self, ctx: AgentCallbackContext) -> None:
+        started_at = time.time()
         if isinstance(getattr(ctx, "extra", None), dict):
             ctx.extra[_BROWSER_LOG_CONTEXT_TOKEN_KEY] = set_browser_agent_log_context(True)
-            try:
-                timeout_s = max(1, int(self._runtime.service.guardrails.timeout_s))
-            except (TypeError, ValueError, AttributeError):
-                timeout_s = 600
-            ctx.extra.setdefault(_BROWSER_TASK_DEADLINE_KEY, time.monotonic() + timeout_s)
             run_context = self._browser_run_context(ctx)
+            shared_deadline = run_context.get("browser_query_deadline_at")
+            if shared_deadline:
+                remaining = max(0.0, float(shared_deadline) - time.time())
+            else:
+                query = getattr(getattr(ctx, "inputs", None), "query", "")
+                remaining = browser_task_budget_s(ctx.agent, browser_task_type(query))
+            ctx.extra.setdefault(_BROWSER_TASK_DEADLINE_KEY, time.monotonic() + remaining)
             if run_context.get("browser_resume") is True:
                 ctx.extra["_browser_resume_requested"] = True
         if ctx.steering_queue is None:
@@ -2871,7 +2882,7 @@ class BrowserRuntimeRail(AgentRail):
                 resume=bool(ctx.extra.get("_browser_resume_requested")),
                 original_goal=self._browser_run_context(ctx).get("browser_original_user_goal"),
             )
-            self._bind_shared_task_deadline(ctx, session, state)
+            self._bind_shared_task_deadline(ctx, session, state, started_at=started_at)
 
     def _bind_observation_recall(self, session: Any) -> None:
         if self._recall_tool is None:
@@ -2940,11 +2951,14 @@ class BrowserRuntimeRail(AgentRail):
         if str(state.get("status") or "").strip().lower() not in _BROWSER_TERMINAL_STATUSES:
             builder.remove_section("browser_terminal_synthesis")
 
-        image_input_supported = self._image_input_supported(ctx.agent)
+        if not self._image_input_supported(ctx.agent):
+            guidance = "no_image_input"
+        else:
+            guidance = "screenshot_tool" if self._screenshot_tool_offered else "no_screenshot_tool"
         builder.add_section(
             PromptSection(
                 name=_BROWSER_IMAGE_CAPABILITY_SECTION_NAME,
-                content=_BROWSER_IMAGE_CAPABILITY_GUIDANCE[image_input_supported],
+                content=_BROWSER_IMAGE_CAPABILITY_GUIDANCE[guidance],
                 priority=85,
             )
         )
@@ -3539,15 +3553,21 @@ class BrowserRuntimeRail(AgentRail):
         normalized_args = self._normalize_playwright_ref_args(tool_name, tool_args)
         if normalized_args is not tool_args:
             inputs.tool_args = normalized_args
-        if "browser_batch_interact" in tool_name.strip().lower() and not self._image_input_supported(
-            getattr(ctx, "agent", None)
-        ):
+        if "browser_batch_interact" in tool_name.strip().lower():
             batch_args = self._coerce_tool_args(normalized_args)
             steps = batch_args.get("steps")
             if any(
                 isinstance(step, dict) and str(step.get("op") or "").strip().lower() == "screenshot"
                 for step in (steps if isinstance(steps, list) else [])
             ):
+                # A batch step's screenshot never reaches the model as an image.
+                if self._image_input_supported(getattr(ctx, "agent", None)):
+                    raise ValueError(
+                        "browser_batch_interact cannot show screenshots to the model. Remove the screenshot "
+                        "batch step and " + ("call browser_take_screenshot to see the page."
+                                             if self._screenshot_tool_offered
+                                             else "use DOM probes or structured extraction.")
+                    )
                 raise ValueError(
                     "Screenshot input is unavailable for this browser agent. "
                     "Remove the screenshot batch step and use DOM probes or "
@@ -3713,6 +3733,123 @@ class BrowserRuntimeRail(AgentRail):
                 "observation_invalidated": invalidated, "observation_error": result.get("observation_error")})
 
     async def after_tool_call(self, ctx: AgentCallbackContext) -> None:
+        # The rail copies the result into the tool message text, receipts and
+        # evidence. Keep screenshot images out of all of those, and hand them
+        # back afterwards so the agent still sends them to the model.
+        inputs = getattr(ctx, "inputs", None)
+        images = self._take_tool_result_images(inputs)
+        try:
+            await self._after_browser_tool_call(ctx)
+        finally:
+            if images:
+                self._put_back_tool_result_images(inputs, images)
+        if images:
+            await self._record_screenshot_observation(ctx)
+
+    async def _record_screenshot_observation(self, ctx: AgentCallbackContext) -> None:
+        """Count a page screenshot the model is shown as an observation of the page.
+
+        Every image still goes to the model, diagnostic ones included. Only a
+        successful capture by this browser's own screenshot tool, whose receipt
+        says it ran, with at least one image the model receives, counts. A
+        screenshot that Playwright only saved to a file (``filename`` given)
+        returns no image and records nothing.
+
+        The screenshot result names no page, so the source is the tab that is
+        current right after the capture, asked once. When that lookup fails,
+        nothing is recorded: the last page seen before may not be the one shown.
+        """
+        session = getattr(ctx, "session", None)
+        if self._open_phase_state(session) is None:
+            return
+        inputs = getattr(ctx, "inputs", None)
+        if not self._is_browser_capture_tool(getattr(inputs, "tool_name", "")):
+            return
+        result = getattr(inputs, "tool_result", None)
+        result = result if isinstance(result, dict) else {}
+        images = tool_result_image_items(result)
+        if not images or result.get("executed") is not True:
+            return
+        if not BrowserAgentRuntime.classify_tool_result(result)["success"]:
+            return
+        page = await self._current_tab_page()
+        if not page.get("url"):
+            return
+        # Read the state again: a parallel tool call may have saved it during the lookup.
+        state = self._open_phase_state(session)
+        if state is None:
+            return
+        variant, source = self._evidence_variant_and_url(state, {"page_state": page}, {})
+        image_data = "".join(str(item["data_url"]) for item in images)
+        record = {
+            "kind": "screenshot_observation",
+            "source": source,
+            "variant": variant,
+            "preview": f"{len(images)} screenshot image(s) shown to the model",
+            "content_hash": hashlib.sha256(image_data.encode("utf-8")).hexdigest()[:20],
+            "provenance": {"tool": str(getattr(inputs, "tool_name", "") or "")},
+            "query_id": str(state.get("query_id") or state.get("task_id") or ""),
+            "observed_at_ms": int(time.time() * 1000),
+        }
+        stored = state.setdefault("structured_evidence", [])
+        signature = self._evidence_signature(record)
+        stored[:] = [
+            item for item in stored if not isinstance(item, dict) or self._evidence_signature(item) != signature
+        ]
+        stored.append(record)
+        stored[:] = bounded_source_records(stored, 20)
+        save_phase(session, state)
+
+    @staticmethod
+    def _open_phase_state(session: Any) -> Optional[Dict[str, Any]]:
+        """The browser phase state while its task is still open; None otherwise."""
+        state = session.get_state(_BROWSER_PHASE_STATE_KEY) if session is not None else None
+        if not isinstance(state, dict):
+            return None
+        if str(state.get("status") or "").strip().lower() in _BROWSER_TERMINAL_STATUSES:
+            return None
+        return state
+
+    async def _current_tab_page(self) -> Dict[str, str]:
+        """The tab Playwright reports as current, from one ``browser_tabs`` list call; empty when unknown."""
+        try:
+            tabs = await self._runtime.call_playwright_tool("browser_tabs", {"action": "list"})
+        except Exception as exc:
+            # The screenshot already reached the model; only its evidence is skipped.
+            logger.warning("Browser screenshot page lookup failed: %s", exc)
+            return {}
+        return BrowserAgentRuntime.extract_result_page(tabs)
+
+    def _is_browser_capture_tool(self, tool_name: Any) -> bool:
+        """Whether the call is a screenshot tool of this browser's own Playwright MCP server."""
+        server_name = str(getattr(self._runtime.service.mcp_cfg, "server_name", "") or "").strip().lower()
+        prefix = f"mcp_{server_name}_"
+        name = str(tool_name or "").strip().lower()
+        return bool(server_name) and name.startswith(prefix) and name[len(prefix):] in _BROWSER_SCREENSHOT_TOOL_NAMES
+
+    @staticmethod
+    def _take_tool_result_images(inputs: Any) -> list[Any]:
+        """Remove the ``multimodal`` items from the tool result and return them."""
+        result = getattr(inputs, "tool_result", None)
+        data = result if isinstance(result, dict) else getattr(result, "data", None)
+        if not isinstance(data, dict) or not isinstance(data.get("multimodal"), list):
+            return []
+        text_only = {key: value for key, value in data.items() if key != "multimodal"}
+        if isinstance(result, BaseModel):
+            inputs.tool_result = result.model_copy(update={"data": text_only})
+        else:
+            inputs.tool_result = text_only
+        return data["multimodal"]
+
+    @staticmethod
+    def _put_back_tool_result_images(inputs: Any, images: list[Any]) -> None:
+        result = getattr(inputs, "tool_result", None)
+        if isinstance(result, dict):
+            inputs.tool_result = {**result, "multimodal": images}
+        elif isinstance(result, BaseModel) and isinstance(getattr(result, "data", None), dict):
+            inputs.tool_result = result.model_copy(update={"data": {**result.data, "multimodal": images}})
+
+    async def _after_browser_tool_call(self, ctx: AgentCallbackContext) -> None:
         self._emit_status("after_tool_call", ctx)
         inputs = getattr(ctx, "inputs", None)
         tool_name = str(getattr(inputs, "tool_name", "") or "").strip()
@@ -4947,6 +5084,8 @@ class BrowserRuntimeRail(AgentRail):
         ctx: AgentCallbackContext,
         session: Any,
         state: Dict[str, Any],
+        *,
+        started_at: float | None = None,
     ) -> float:
         if session is None or not isinstance(state, dict) or not state:
             return 0.0
@@ -4956,16 +5095,12 @@ class BrowserRuntimeRail(AgentRail):
         budget_s = float(
             state.get("deadline_budget_s")
             or context_budget_s
-            or (
-                _BROWSER_COMPLEX_TASK_DEADLINE_S
-                if str(state.get("task_type") or "") == "complex"
-                else _BROWSER_SIMPLE_TASK_DEADLINE_S
-            )
+            or browser_task_budget_s(ctx.agent, state.get("task_type", "simple"))
         )
         now = time.time()
         context_started_at = float(shared_context.get("browser_query_started_at") or 0.0)
         context_deadline_at = float(shared_context.get("browser_query_deadline_at") or 0.0)
-        started_at = float(state.get("deadline_started_at") or context_started_at or now)
+        started_at = float(state.get("deadline_started_at") or context_started_at or started_at or now)
         deadline_at = float(state.get("deadline_at") or context_deadline_at or started_at + budget_s)
         if context_deadline_at:
             deadline_at = min(deadline_at, context_deadline_at)
@@ -5112,56 +5247,7 @@ class BrowserRuntimeRail(AgentRail):
 
     @staticmethod
     def _build_phase_state(task: str) -> Dict[str, Any]:
-        normalized = str(task or "").lower()
-        complex_tokens = (
-            "form",
-            "filter",
-            "sort",
-            "compare",
-            "book",
-            "checkout",
-            "register",
-            "login",
-            "purchase",
-            "choose",
-            "select",
-            "fill",
-            "submit",
-            "switch",
-            "cart",
-            "basket",
-            "add to cart",
-            # Buying/booking wording, so purchase flows get form and filtering budgets.
-            "buy",
-            "order",
-            "reserve",
-            "pay",
-            "\u8ba2",  # \u8ba2 (\u9884\u8ba2/\u8ba2\u9152\u5e97)
-            "\u4ed8\u6b3e",  # \u4ed8\u6b3e
-            "\u652f\u4ed8",  # \u652f\u4ed8
-            "\u4e70",  # \u4e70 (\u8d2d\u4e70 alone missed \u5e2e\u6211\u4e70)
-            "\u4e0b\u5355",  # \u4e0b\u5355
-            "\u8868\u5355",
-            "\u7b5b\u9009",
-            "\u6392\u5e8f",
-            "\u6bd4\u8f83",
-            "\u5bf9\u6bd4",
-            "\u9009\u62e9",
-            "\u586b\u5199",
-            "\u63d0\u4ea4",
-            "\u5207\u6362",
-            "\u8bbe\u7f6e",
-            "\u65e5\u671f",
-            "\u9884\u8ba2",
-            "\u767b\u5f55",
-            "\u6ce8\u518c",
-            "\u7ed3\u8d26",
-            "\u8d2d\u4e70",
-            "\u8d2d\u7269\u8f66",
-            "\u52a0\u8d2d",
-            "\u52a0\u5165\u8d2d\u7269\u8f66",
-        )
-        task_type = "complex" if any(token in normalized for token in complex_tokens) else "simple"
+        task_type = browser_task_type(task)
         phase_names = tuple(_BROWSER_PHASE_DEFINITIONS) if task_type == "complex" else ("navigation", "extraction")
         phases = {
             name: {
@@ -5840,6 +5926,9 @@ class BrowserRuntimeRail(AgentRail):
             if record.get("observation_status") == "not_observed":
                 continue
             if record.get("raw_text") and record.get("source"):
+                return True
+            # A screenshot the model was shown is evidence for what it read from it.
+            if record.get("kind") == "screenshot_observation" and record.get("source"):
                 return True
             if record.get("value") not in (None, "", [], {}):
                 return True
@@ -7414,8 +7503,17 @@ class BrowserRuntimeRail(AgentRail):
             }
         )
 
-    @staticmethod
-    def _image_input_supported(agent: Any) -> bool:
+    def _image_input_supported(self, agent: Any) -> bool:
+        """Whether the browser agent's model may receive screenshots.
+
+        Decided once per run in ``before_invoke``, on the browser DeepAgent.
+        Model and tool hooks get the inner ReActAgent, which has no
+        ``deep_config`` and would always answer False, so they reuse that
+        answer: the tool list, the system prompt and the batch-screenshot
+        check agree.
+        """
+        if self._image_input_answer is not None:
+            return self._image_input_answer
         return should_enable_read_image_multimodal(agent)
 
     async def _effective_browser_tool_allowlist(
@@ -7432,6 +7530,12 @@ class BrowserRuntimeRail(AgentRail):
 
     async def _ensure_browser_mcp_ability(self, ctx: AgentCallbackContext) -> None:
         agent = getattr(ctx, "agent", None)
+        # before_invoke runs on the browser DeepAgent: decide its image support once
+        # for this run. The later model and tool hooks only see the inner ReActAgent,
+        # and the worker that browser_task starts has no rail, so both use this answer.
+        self._image_input_answer = should_enable_read_image_multimodal(agent)
+        self._runtime.service.image_input_supported = self._image_input_answer
+        self._screenshot_tool_offered = False
         ability_manager = getattr(agent, "ability_manager", None)
         if ability_manager is None:
             return
@@ -7443,3 +7547,4 @@ class BrowserRuntimeRail(AgentRail):
         )
         if allowed_tool_names is not None:
             ability_manager.set_mcp_tool_allowlist(mcp_cfg, allowed_tool_names)
+        self._screenshot_tool_offered = any(name in _BROWSER_SCREENSHOT_TOOL_NAMES for name in allowed_tool_names or ())

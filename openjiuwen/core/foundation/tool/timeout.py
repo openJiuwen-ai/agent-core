@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
 DEFAULT_TOOL_CALL_TIMEOUT: float = float(os.getenv("DEFAULT_TOOL_CALL_TIMEOUT", 300.0))
 CallTimeout = Annotated[float, Field(gt=0, allow_inf_nan=False)] | None
+TierTimeout = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)] | None
 
 
 class ToolCallTimeouts(BaseModel):
@@ -25,6 +26,9 @@ class SubagentTimeouts(BaseModel):
     model_config = ConfigDict(extra="forbid")
     task_timeout_s: CallTimeout = None
     turn_timeout_s: CallTimeout = None
+    # Opt-in budgets for dispatchers that distinguish simple and complex tasks.
+    simple_task_timeout_s: TierTimeout = None
+    complex_task_timeout_s: TierTimeout = None
 
     @model_serializer(mode="wrap")
     def serialize_explicit_deadlines(self, handler):
@@ -34,7 +38,7 @@ class SubagentTimeouts(BaseModel):
 
 
 def resolve_subagent_timeout(parent, subagent_type: str, field: str, default: float) -> float:
-    """Resolve a per-type deadline, preserving omission versus explicit None."""
+    """Resolve a tier default or a per-type deadline (explicit None uses the hard limit)."""
     config = getattr(parent, "deep_config", None)
     settings = getattr(config, "subagent_timeouts", {})
     entry = settings.get(subagent_type) if isinstance(settings, dict) else None
@@ -45,6 +49,8 @@ def resolve_subagent_timeout(parent, subagent_type: str, field: str, default: fl
         return default
     value = getattr(entry, field)
     if value is None:
+        if field in {"simple_task_timeout_s", "complex_task_timeout_s"}:
+            return default
         from openjiuwen.core.single_agent.ability_manager import MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
 
         return MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT

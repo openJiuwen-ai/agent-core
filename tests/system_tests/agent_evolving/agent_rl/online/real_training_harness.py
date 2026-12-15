@@ -4,6 +4,8 @@ import hashlib
 import hmac
 import json
 import os
+import random
+import re
 import shlex
 import signal
 import socket
@@ -18,6 +20,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import IO, Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 import yaml
@@ -25,8 +28,100 @@ import yaml
 AgentKind = Literal["jiuwenswarm", "claude_code"]
 
 _HMAC_KEY = b"real-training-system-test-key-00"
-_POSITIVE_MARKER = "TRAINING_GOOD"
-_NEGATIVE_MARKER = "TRAINING_BAD"
+# Models occasionally wrap the answer in punctuation despite the instruction.
+# Compare on the bare answer so the check tests the content, not formatting.
+_REPLY_TRAILING = " \t\n.,;:!?\"'`*"
+# Prefix the RL Service uses for every key it writes; used to tell its own
+# leftovers apart from another tenant's data before reclaiming a database.
+_REDIS_KEY_PREFIX = "rl:"
+
+
+# A hex answer can be letters only ("BBB"), so "contains a digit" is not a
+# A reply carries an answer when it contains at least one hex-looking token.
+# The model usually wraps it in a sentence ("1896 in hexadecimal is 768."), so
+# the capture-time check has to accept prose; ``_hard_reward`` decides whether
+# the conversion was right.
+_HEX_TOKEN = re.compile(r"\b[0-9A-F]{1,8}\b")
+
+
+def _reply_matches(output: str, target: str) -> bool:
+    """Return whether the reply contains a hex-looking answer token.
+
+    ``target`` is unused for the shape check but kept so callers can pass the
+    problem they asked about; ``_hard_reward`` does the comparison.
+    """
+
+    cleaned = output.strip().strip(_REPLY_TRAILING).upper().replace("0X", "")
+    return bool(_HEX_TOKEN.search(cleaned))
+
+
+def _hard_reward(target: str, output: str) -> float:
+    """Score the reply against the hex answer recorded in ``target``.
+
+    ``target`` is packed as "decimal=HEX". The model often wraps the answer in
+    a sentence ("1896 in hexadecimal is 768."), so a matching token anywhere in
+    the reply counts. Comparison is exact: lowercasing hex away or dropping
+    leading zeros would let an unrelated word through, and short hex values
+    collide with English words ("BAD", "ACE", "BEE").
+    """
+
+    expected = target.rsplit("=", 1)[-1].upper()
+    if not expected:
+        return 0.0
+    tokens = re.findall(r"\b[0-9A-F]{1,8}\b", output.upper().replace("0X", ""))
+    return 1.0 if expected in tokens else 0.0
+
+
+# Hex values that spell an English word. A reply like "this is a bad
+# conversion" would otherwise be scored as the answer "BAD", so such problems
+# are never drawn.
+_HEX_WORDS = frozenset(
+    {
+        "BAD",
+        "ACE",
+        "ABC",
+        "ADD",
+        "BED",
+        "BEE",
+        "CAB",
+        "CAD",
+        "DAD",
+        "DEAD",
+        "FACE",
+        "FADE",
+        "FEE",
+        "BEEF",
+        "CAFE",
+        "BABE",
+        "BEAD",
+        "FED",
+        "EBB",
+    }
+)
+
+
+def _number_target(rng: "random.Random") -> str:
+    """Return a decimal-to-hex problem packed as "decimal=HEX".
+
+    Measured on Qwen3-4B at temperature 0, this task is answered correctly
+    roughly half the time: the model knows what hex is but converts wrong, and
+    the wrong answers are close to the right ones. Arithmetic, sorting and JSON
+    lookup were solved every time, so a batch drawn from them contained no
+    failures to contrast against.
+    """
+
+    while True:
+        value = rng.randint(200, 4000)
+        hex_value = format(value, "X")
+        if hex_value not in _HEX_WORDS:
+            return f"{value}={hex_value}"
+
+
+def _build_prompt(target: str) -> str:
+    """Return the instruction for one attempt."""
+
+    value = target.split("=", 1)[0]
+    return f"Do not call tools. Convert {value} to hexadecimal and reply with only the hex digits, uppercase."
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +134,12 @@ class TrainingEffect:
     rewarded_samples: int
     unrewarded_samples: int
     preference_margin_gain: float
+    # The post-training Task was bound to the freshly published policy. This is
+    # the end-to-end activation check and is asserted by the STs.
+    post_policy_bound: bool
+    # The post-training Task also answered a fresh problem correctly. A small
+    # batch does not teach the conversion itself, so this is reported, not
+    # asserted.
     post_training_task_passed: bool
 
 
@@ -52,6 +153,50 @@ def _free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def _empty_redis_url(url: str) -> str:
+    """Return ``url`` pointed at a database index this test may own.
+
+    The repository starts a throwaway Redis container per run. When the caller
+    supplies an external instance instead, the run has to avoid an index that
+    already holds samples, because a Training Run claims pending samples per
+    model rather than per session and would train on another run's turns.
+
+    Prefer an empty index. When every index is occupied, reclaim one that only
+    holds this service's own keys, so repeated local runs do not need manual
+    cleanup. Deletion is key-by-key over the owned prefix, never ``FLUSHDB``: a
+    shared instance may host another service's data in the same index.
+    """
+    parsed = urlsplit(url)
+    if not parsed.scheme.startswith("redis"):
+        return url
+    from redis import Redis
+
+    client = Redis.from_url(urlunsplit(parsed._replace(path="")), decode_responses=True)
+    try:
+        database_count = int(client.config_get("databases").get("databases", 16))
+        candidates = [index for index in range(database_count) if index != 0]
+        for database in candidates:
+            client.execute_command("SELECT", database)
+            if client.dbsize() == 0:
+                return urlunsplit(parsed._replace(path=f"/{database}"))
+        for database in candidates:
+            client.execute_command("SELECT", database)
+            keys = client.keys("*")
+            if keys and all(str(key).startswith(_REDIS_KEY_PREFIX) for key in keys):
+                # Delete only what this service wrote. A shared instance can be
+                # reused by another run or another service; wiping the whole
+                # index would take their data with it.
+                for key in keys:
+                    client.delete(key)
+                return urlunsplit(parsed._replace(path=f"/{database}"))
+    finally:
+        client.close()
+    raise RuntimeError(
+        "ONLINE_RL_TRAINING_REDIS_URL points at an instance with no reusable "
+        "database; start a dedicated Redis or clear one database first"
+    )
 
 
 def _tail(path: Path, lines: int = 100) -> str:
@@ -145,7 +290,7 @@ class _ProcessGroup:
 
 
 class _AgentAdapter:
-    def run(self, marker: str) -> _AgentRun:
+    def run(self, target: str) -> _AgentRun:
         raise NotImplementedError
 
     def close(self) -> None:
@@ -161,9 +306,20 @@ class _SessionHeaderProxyHandler(BaseHTTPRequestHandler):
         headers = {
             name: value
             for name, value in self.headers.items()
-            if name.lower() not in {"connection", "content-length", "host", "transfer-encoding"}
+            if name.lower() not in {"connection", "content-length", "host", "transfer-encoding", "x-agent-session-id"}
         }
-        headers["X-Agent-Session-Id"] = self.server.session_id  # type: ignore[attr-defined]
+        try:
+            request_json = json.loads(body or b"{}")
+        except (TypeError, ValueError):
+            request_json = {}
+        # Only the main streaming chat is an RL Task turn. Jiuwenswarm also
+        # issues non-streaming auxiliary completions on the same model (memory,
+        # and the "suggest the next user message" prompt). Drop any inbound
+        # session header and re-add it only for the main chat; otherwise those
+        # replies are captured as Task turns, inherit the Task's terminal
+        # reward, and dominate the PPO batch with unrelated long responses.
+        if request_json.get("stream") is True:
+            headers["X-Agent-Session-Id"] = self.server.session_id  # type: ignore[attr-defined]
         response = requests.post(
             f"{self.server.target_url}{self.path}",  # type: ignore[attr-defined]
             headers=headers,
@@ -209,15 +365,18 @@ class _ClaudeCodeAdapter(_AgentAdapter):
         self._workspace = workspace
         self._cli = os.getenv("CLAUDE_CODE_CLI", "claude")
 
-    def run(self, marker: str) -> _AgentRun:
+    def run(self, target: str) -> _AgentRun:
         cli_session_id = str(uuid.uuid4())
-        prompt = f"Do not call tools. Reply with exactly {marker} and nothing else."
+        prompt = _build_prompt(target)
         env = dict(os.environ)
         env.update(
             {
                 "ANTHROPIC_API_KEY": "online-rl-system-test",
                 "ANTHROPIC_AUTH_TOKEN": "online-rl-system-test",
                 "ANTHROPIC_BASE_URL": self._gateway_url,
+                # This adapter runs one non-interactive turn and issues no
+                # auxiliary completions, so it is safe to stamp the Task session
+                # header here instead of going through the streaming proxy.
                 "ANTHROPIC_CUSTOM_HEADERS": f"X-Agent-Session-Id: {self._session_id}",
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
                 "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
@@ -258,7 +417,7 @@ class _ClaudeCodeAdapter(_AgentAdapter):
         if completed.returncode != 0:
             raise RuntimeError(f"Claude Code failed\nstdout:\n{completed.stdout}\nstderr:\n{completed.stderr}")
         output = self._result_text(completed.stdout)
-        return _AgentRun(output=output, passed=output.strip() == marker)
+        return _AgentRun(output=output, passed=_reply_matches(output, target))
 
     @staticmethod
     def _result_text(stdout: str) -> str:
@@ -283,12 +442,21 @@ class _JiuwenSwarmAdapter(_AgentAdapter):
         data_dir: Path,
         processes: _ProcessGroup,
         repo_root: Path,
+        python_bin: str | None = None,
+        chat_mode: str = "agent",
+        disable_background: bool = False,
     ) -> None:
         self._model_id = model_id
         self._session_id = session_id
         self._workspace = workspace
         self._data_dir = data_dir
         self._repo_root = repo_root
+        # Jiuwenswarm may live in its own environment; default to the
+        # interpreter running this test, which matches the single-environment
+        # setup the repository assumes.
+        self._python = python_bin or sys.executable
+        self._chat_mode = chat_mode
+        self._disable_background = disable_background
         self._swarm_repo = (
             Path(os.getenv("JIUWENSWARM_REPO", str(repo_root.parent / "jiuwenswarm"))).expanduser().resolve()
         )
@@ -298,36 +466,18 @@ class _JiuwenSwarmAdapter(_AgentAdapter):
             self._ports = {name: _free_port() for name in ("agent_server", "web", "tui")}
             self._env = self._build_env()
             self._initialize_workspace(self._session_proxy.url)
-            agent_server = processes.start(
-                "jiuwenswarm-agentserver",
-                [
-                    sys.executable,
-                    "-m",
-                    "jiuwenswarm.server.app_agentserver",
-                    "--port",
-                    str(self._ports["agent_server"]),
-                ],
+            # Use the same supervisor entrypoint as a normal `jiuwenswarm-start app`
+            # launch. Starting AgentServer and Gateway by hand skips its runtime
+            # workspace/gateway initialization and produces session churn.
+            swarm_app = processes.start(
+                "jiuwenswarm-app",
+                [self._python, "-m", "jiuwenswarm.app"],
                 cwd=self._swarm_repo,
                 env=self._env,
             )
-            processes.wait_tcp("jiuwenswarm-agentserver", agent_server, self._ports["agent_server"], timeout=300)
-            swarm_gateway = processes.start(
-                "jiuwenswarm-gateway",
-                [
-                    sys.executable,
-                    "-m",
-                    "jiuwenswarm.gateway.app_gateway",
-                    "--agent-server-url",
-                    f"ws://127.0.0.1:{self._ports['agent_server']}",
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    str(self._ports["web"]),
-                ],
-                cwd=self._swarm_repo,
-                env=self._env,
-            )
-            processes.wait_tcp("jiuwenswarm-gateway", swarm_gateway, self._ports["tui"], timeout=300)
+            processes.wait_tcp("jiuwenswarm-agentserver", swarm_app, self._ports["agent_server"], timeout=300)
+            self._wait_agent_runtime_ready(swarm_app)
+            processes.wait_tcp("jiuwenswarm-gateway", swarm_app, self._ports["tui"], timeout=300)
         except BaseException:
             self._session_proxy.close()
             raise
@@ -387,11 +537,31 @@ class _JiuwenSwarmAdapter(_AgentAdapter):
         archive_path.unlink()
         return sdk_root
 
+    def _wait_agent_runtime_ready(self, process: subprocess.Popen[str]) -> None:
+        """Wait until AgentServer can serve chat, not merely until its port is bound."""
+        deadline = time.monotonic() + float(os.getenv("JIUWENSWARM_READY_TIMEOUT", "300"))
+        logs = (
+            self._data_dir / "logs" / "agent_server.log",
+            self._data_dir / "logs" / "agent" / "agent_server.log",
+            self._data_dir / "logs" / "full.log",
+        )
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError(f"JiuwenSwarm app exited before runtime ready: {process.returncode}")
+            for log_path in logs:
+                if not log_path.exists():
+                    continue
+                text = log_path.read_text(encoding="utf-8", errors="replace")
+                if "startup stage=ready" in text or "runtime_started" in text:
+                    return
+            time.sleep(0.5)
+        raise TimeoutError("JiuwenSwarm AgentServer runtime did not become ready")
+
     def _initialize_workspace(self, gateway_url: str) -> None:
         self._data_dir.mkdir(parents=True, exist_ok=True)
         initialized = subprocess.run(
             [
-                sys.executable,
+                self._python,
                 "-c",
                 (
                     "from jiuwenswarm.common.utils import prepare_workspace; "
@@ -417,10 +587,22 @@ class _JiuwenSwarmAdapter(_AgentAdapter):
                 "model_name": self._model_id,
                 "client_provider": "OpenAI",
                 "verify_ssl": False,
-                "custom_headers": {"X-Agent-Session-Id": self._session_id},
             }
         )
-        config["react"]["enable_read_image_multimodal"] = False
+        react_config = config.setdefault("react", {})
+        react_config["enable_read_image_multimodal"] = False
+        if self._disable_background:
+            # Keep the single-turn acceptance flow deterministic; opt-in only.
+            react_config["enable_task_loop"] = False
+            react_config["max_iterations"] = 1
+            react_config.setdefault("subagent_runtime", {})["enabled"] = False
+            subagents = react_config.get("subagents")
+            if isinstance(subagents, dict):
+                for subagent in subagents.values():
+                    if isinstance(subagent, dict) and "enabled" in subagent:
+                        subagent["enabled"] = False
+            recommendation = config.setdefault("recommendation", {})
+            recommendation["prompt_enabled"] = False
         config_path.write_text(yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8")
         (self._data_dir / "config" / ".env").write_text(
             "\n".join(
@@ -438,46 +620,72 @@ class _JiuwenSwarmAdapter(_AgentAdapter):
             encoding="utf-8",
         )
 
-    def run(self, marker: str) -> _AgentRun:
-        prompt = f"Do not call tools. Reply with exactly {marker} and nothing else."
-        completed = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "jiuwenswarm.cli.main",
-                "chat",
-                prompt,
-                "--mode",
-                "agent",
-                "--session",
-                f"training-st-{uuid.uuid4()}",
-                "--cwd",
-                str(self._workspace),
-                "--project-dir",
-                str(self._workspace),
-                "--trusted-dir",
-                str(self._workspace),
-                "--gateway-url",
-                f"ws://127.0.0.1:{self._ports['tui']}/tui",
-                "--json",
-                "--timeout",
-                os.getenv("ONLINE_RL_TRAINING_AGENT_TIMEOUT", "900"),
-            ],
-            cwd=self._swarm_repo,
-            env=self._env,
-            stdin=subprocess.DEVNULL,
-            text=True,
-            capture_output=True,
-            timeout=float(os.getenv("ONLINE_RL_TRAINING_AGENT_TIMEOUT", "900")) + 60,
-            check=False,
+    def run(self, target: str) -> _AgentRun:
+        prompt = _build_prompt(target)
+        retry_timeout = float(
+            os.getenv(
+                "ONLINE_RL_TRAINING_AGENT_RETRY_TIMEOUT",
+                os.getenv("ONLINE_RL_TRAINING_AGENT_WARMUP_TIMEOUT", "180"),
+            )
         )
-        if completed.returncode != 0:
-            raise RuntimeError(f"JiuwenSwarm failed\nstdout:\n{completed.stdout}\nstderr:\n{completed.stderr}")
-        payload = self._last_json(completed.stdout)
-        if payload.get("ok") is not True:
-            raise RuntimeError(f"JiuwenSwarm returned a failed result: {payload}")
+        retry_deadline = time.monotonic() + retry_timeout
+        max_retries = max(0, int(os.getenv("ONLINE_RL_TRAINING_AGENT_MAX_RETRIES", "10")))
+        retries = 0
+        while True:
+            completed = subprocess.run(
+                [
+                    self._python,
+                    "-m",
+                    "jiuwenswarm.cli.main",
+                    "chat",
+                    prompt,
+                    "--mode",
+                    self._chat_mode,
+                    "--session",
+                    f"training-st-{uuid.uuid4()}",
+                    "--cwd",
+                    str(self._workspace),
+                    "--project-dir",
+                    str(self._workspace),
+                    "--trusted-dir",
+                    str(self._workspace),
+                    "--gateway-url",
+                    f"ws://127.0.0.1:{self._ports['tui']}/tui",
+                    "--json",
+                    "--timeout",
+                    os.getenv("ONLINE_RL_TRAINING_AGENT_TIMEOUT", "900"),
+                ],
+                cwd=self._swarm_repo,
+                env=self._env,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                capture_output=True,
+                timeout=float(os.getenv("ONLINE_RL_TRAINING_AGENT_TIMEOUT", "900")) + 60,
+                check=False,
+                # Isolate the interactive CLI from pytest/shell SIGINT; otherwise
+                # it turns the signal into chat.interrupt and churns sessions.
+                start_new_session=True,
+            )
+            payload = self._last_json(completed.stdout) if completed.stdout.strip() else None
+            error_text = str(payload.get("error", "")) if payload is not None else ""
+            # The CLI JSON renderer only forwards the human-readable error text,
+            # so no structured readiness code is available here. Retry the two
+            # conditions the runtime reports while it is still coming up: the
+            # Front admission and supervisor paths say "still warming", and a
+            # request that arrives before any worker is schedulable is answered
+            # with "No available worker instance".
+            retryable = "still warming" in error_text or "No available worker instance" in error_text
+            if retryable and retries < max_retries and time.monotonic() < retry_deadline:
+                retries += 1
+                time.sleep(2)
+                continue
+            if completed.returncode != 0:
+                raise RuntimeError(f"JiuwenSwarm failed\nstdout:\n{completed.stdout}\nstderr:\n{completed.stderr}")
+            if payload is None or payload.get("ok") is not True:
+                raise RuntimeError(f"JiuwenSwarm returned a failed result: {payload}")
+            break
         output = str(payload.get("content") or "")
-        return _AgentRun(output=output, passed=output.strip() == marker)
+        return _AgentRun(output=output, passed=_reply_matches(output, target))
 
     def close(self) -> None:
         self._session_proxy.close()
@@ -547,25 +755,147 @@ class RealOnlineRLTrainingSystem:
         del exc_type, exc, traceback
         self.close()
 
-    def train_and_measure(self, agent_kind: AgentKind) -> TrainingEffect:
+    @staticmethod
+    def _attempts() -> int:
+        """Number of collected attempts; the sample threshold follows it.
+
+        Eight attempts (four rewarded, four unrewarded) is the smallest count
+        that kept the measured preference gain positive across every observed
+        run. Four attempts stayed inside the noise floor and sixteen pushed
+        training far enough that the post-training Task sometimes failed.
+        """
+
+        return max(2, int(os.getenv("ONLINE_RL_ATTEMPTS", "8")))
+
+    def train_and_measure(
+        self,
+        agent_kind: AgentKind,
+        *,
+        python_bin: str | None = None,
+        chat_mode: str = "agent",
+        disable_background: bool = False,
+    ) -> TrainingEffect:
         session_id = f"{agent_kind}-training-st-{uuid.uuid4().hex}"
         workspace = self._work_dir / f"{agent_kind}-workspace"
         workspace.mkdir(parents=True, exist_ok=True)
-        adapter = self._agent_adapter(agent_kind, session_id=session_id, workspace=workspace)
+        adapter = self._agent_adapter(
+            agent_kind,
+            session_id=session_id,
+            workspace=workspace,
+            python_bin=python_bin,
+            chat_mode=chat_mode,
+            disable_background=disable_background,
+        )
         try:
-            for marker, reward in (
-                (_POSITIVE_MARKER, 1.0),
-                (_POSITIVE_MARKER, 1.0),
-                (_NEGATIVE_MARKER, 0.0),
-                (_NEGATIVE_MARKER, 0.0),
-            ):
-                self._collect_attempt(adapter, session_id=session_id, marker=marker, reward=reward)
-
+            # Every attempt asks for a different decimal-to-hex conversion, so
+            # a memorised answer cannot cover the batch. Whether a reply earns
+            # reward is decided by the conversion, not by the attempt index,
+            # which is what makes the batch carry a real signal.
+            #
+            # The model answers roughly half of these correctly, so a fixed
+            # number of attempts sometimes yields only one outcome and the
+            # batch has nothing to contrast. Top up until both are present,
+            # bounded so a task the model cannot do at all still fails fast.
+            attempts = self._attempts()
+            rng = random.Random(int(os.getenv("ONLINE_RL_HARD_SEED", "17")))
+            for _ in range(attempts):
+                self._collect_attempt(
+                    adapter,
+                    session_id=session_id,
+                    target=_number_target(rng),
+                )
             samples = self._trajectory_details()
+            top_up_budget = int(os.getenv("ONLINE_RL_TOP_UP_ATTEMPTS", str(attempts)))
+            for _ in range(top_up_budget):
+                scores = {float(sample["judge"]["score"]) for sample in samples if "judge" in sample}
+                if {0.0, 1.0} <= scores:
+                    break
+                self._collect_attempt(
+                    adapter,
+                    session_id=session_id,
+                    target=_number_target(rng),
+                )
+                samples = self._trajectory_details()
+            # A Training Run claims pending samples per model, not per session,
+            # so a stale or shared sample store would put another run's turns
+            # into this batch and train them with this Task's reward.
+            foreign = [sample for sample in samples if str(sample.get("session_id")) != session_id]
+            if foreign:
+                detail = [(str(s.get("session_id")), str(s.get("sample_id"))) for s in foreign]
+                raise AssertionError(f"training batch captured turns from another session: {detail}")
+            unscored = [sample for sample in samples if "judge" not in sample]
+            if unscored:
+                raise AssertionError(
+                    f"training batch has samples without a judge score: {[str(s.get('sample_id')) for s in unscored]}"
+                )
+            # Only the main streaming chat carries the Task session header, so a
+            # captured turn with no hex-looking content means an auxiliary
+            # completion leaked in. That is a harness bug, not a supported mode.
+            # The check is deliberately loose (any hex token counts): the model
+            # often answers in a sentence, and a stricter shape rule would flag
+            # legitimate turns. What it still catches is a reply with no digits
+            # or hex letters at all, which is what an unrelated completion looks
+            # like.
+            off_answer = [
+                sample
+                for sample in samples
+                if not _reply_matches(str((sample.get("trajectory") or {}).get("response_text") or ""), "")
+            ]
+            if off_answer:
+                detail = [
+                    (
+                        str(sample.get("sample_id")),
+                        str((sample.get("trajectory") or {}).get("response_text") or "")[:80],
+                    )
+                    for sample in off_answer
+                ]
+                raise AssertionError(
+                    "training batch captured replies with no answer-like content; "
+                    f"an auxiliary completion leaked into the Task: {detail}"
+                )
             rewarded = [sample for sample in samples if float(sample["judge"]["score"]) == 1.0]
             unrewarded = [sample for sample in samples if float(sample["judge"]["score"]) == 0.0]
             if not rewarded or not unrewarded:
                 raise AssertionError("training ST requires both rewarded and unrewarded samples")
+
+            # The label has to agree with the rule applied to the reply.
+            # Otherwise the batch teaches nothing and a positive margin
+            # would only reflect how often a string happened to appear.
+            # The prompt is read back out of each trajectory instead of
+            # relying on positional pairing, which breaks as soon as one extra
+            # turn (the post-training check) shares the session.
+            def _target_of(sample: dict[str, Any]) -> str:
+                trajectory = sample.get("trajectory") or {}
+                sources = [str(trajectory.get("prompt_text") or "")]
+                for message in (sample.get("request") or {}).get("messages") or []:
+                    sources.append(str(message.get("content") or ""))
+                for text in sources:
+                    found = re.findall(r"Convert (\d+) to hexadecimal", text)
+                    if found:
+                        return f"{found[-1]}={format(int(found[-1]), 'X')}"
+                return ""
+
+            mismatched = [
+                (
+                    str(sample.get("sample_id")),
+                    float(sample["judge"]["score"]),
+                    _hard_reward(
+                        _target_of(sample),
+                        str((sample.get("trajectory") or {}).get("response_text") or ""),
+                    ),
+                )
+                for sample in samples
+                if _target_of(sample)
+                and float(sample["judge"]["score"])
+                != _hard_reward(
+                    _target_of(sample),
+                    str((sample.get("trajectory") or {}).get("response_text") or ""),
+                )
+            ]
+            if mismatched:
+                raise AssertionError(
+                    f"training labels disagree with the reward rule (sample, label, rule): {mismatched}"
+                )
 
             started = self._signed_request("POST", "/v1/rl/training/runs", json={})
             self._require_status(started, {200, 201}, "start Training Run")
@@ -581,11 +911,25 @@ class RealOnlineRLTrainingSystem:
                 unrewarded=unrewarded,
                 trained_policy=trained_policy,
             )
+            # Print unconditionally: the value is the measurement under study,
+            # and a passing run hides it otherwise.
+            print(f"[margin] gain={preference_margin_gain:+.8f} rewarded={len(rewarded)} unrewarded={len(unrewarded)}")
 
             post_task = self._start_task(session_id)
-            post_run = adapter.run(_POSITIVE_MARKER)
+            # A fresh, unseen problem shows what the update actually
+            # generalised to. Eight to thirty-two samples cannot teach the
+            # conversion itself, so a failure here is expected and is reported
+            # rather than asserted; the margin above is what the ST requires.
+            post_target = _number_target(rng)
+            post_run = adapter.run(post_target)
+            post_passed_reply = _hard_reward(post_target, post_run.output) == 1.0
             self._stop_task(str(post_task["rl_task_id"]))
-            post_passed = post_task["policy_lora_name"] == trained_policy and post_run.passed
+            post_policy_bound = post_task["policy_lora_name"] == trained_policy
+            post_passed = post_policy_bound and post_passed_reply
+            print(
+                f"[post] policy={post_task['policy_lora_name']} target={post_target} "
+                f"output={post_run.output.strip()!r} correct={post_passed_reply}"
+            )
             return TrainingEffect(
                 training_run_status=str(run["status"]),
                 base_policy="base",
@@ -595,6 +939,7 @@ class RealOnlineRLTrainingSystem:
                 rewarded_samples=len(rewarded),
                 unrewarded_samples=len(unrewarded),
                 preference_margin_gain=preference_margin_gain,
+                post_policy_bound=post_policy_bound,
                 post_training_task_passed=post_passed,
             )
         finally:
@@ -614,6 +959,14 @@ class RealOnlineRLTrainingSystem:
             raise AssertionError("training ST HMAC key must be 32 bytes")
 
     def _start_redis(self) -> None:
+        # The repository starts a throwaway container per run. An external
+        # instance is accepted for hosts where Docker loopback publishing does
+        # not work, but then the caller owns its lifetime and it must have an
+        # empty database available.
+        override = os.getenv("ONLINE_RL_TRAINING_REDIS_URL", "").strip()
+        if override:
+            self._redis_url = _empty_redis_url(override)
+            return
         name = f"online-rl-training-st-{uuid.uuid4().hex[:12]}"
         created = subprocess.run(
             [
@@ -718,8 +1071,9 @@ class RealOnlineRLTrainingSystem:
             "model_id": self._model_id,
             "base_model_path": str(self._model_path),
             "aigw_endpoint": self._gateway_url,
-            "min_samples_for_training": 4,
-            "max_samples_per_run": 32,
+            "min_samples_for_training": int(os.getenv("ONLINE_RL_MIN_SAMPLES", str(self._attempts()))),
+            "max_samples_per_run": int(os.getenv("ONLINE_RL_MAX_SAMPLES", "64")),
+            "ppo_samples_per_step": int(os.getenv("ONLINE_RL_PPO_SAMPLES_PER_STEP", "0")),
             "nproc_per_node": len(self._training_gpu_ids()),
             "training_gpu_ids": ",".join(self._training_gpu_ids()),
             "lora_repository_path": str(lora_root),
@@ -763,13 +1117,27 @@ class RealOnlineRLTrainingSystem:
                         "reservedBlockNumber": 8,
                         "minMatchedLength": 1,
                     },
+                    # skipInstanceConnection means AIGW never connects to the
+                    # engine, so it never receives REQUEST_IS_FINISHED and its
+                    # own request counter only grows. Once that counter reaches
+                    # loadBalancer.batchSize the scheduler finds no candidate
+                    # and answers 503 "No available worker instance" forever.
+                    # kvAdmission replaces that gate with the engine's own
+                    # /metrics, so admission follows real load. It needs an ERR
+                    # pending queue, hence errScheduler with queueSize > 0.
+                    "errScheduler": {"errSchedulerType": "fifo", "queueSize": 64},
+                    "kvAdmission": {
+                        "mode": "signal",
+                        "metricsUrl": f"http://127.0.0.1:{self._vllm_port}/metrics",
+                        "pollMs": 500,
+                    },
                 }
             ],
             "limits": {
                 "totalInsNum": 2,
                 "insNumPerModel": 2,
                 "modelNum": 1,
-                "concurrency": 4,
+                "concurrency": max(1, int(os.getenv("ONLINE_RL_AIGW_CONCURRENCY", "4"))),
                 "maxPromptRunes": 131072,
             },
             "predictor": {"predictType": "none"},
@@ -783,6 +1151,8 @@ class RealOnlineRLTrainingSystem:
                     sys.executable,
                     "-m",
                     "openjiuwen.agent_evolving.agent_rl.online.service",
+                    "--tmp-root",
+                    str(self._work_dir / "runs"),
                 ],
                 "configPath": str(self._service_config),
                 "endpoint": f"http://127.0.0.1:{self._service_port}",
@@ -801,6 +1171,8 @@ class RealOnlineRLTrainingSystem:
     def _start_aigw(self) -> None:
         binary = Path(os.getenv("AIGW_BIN", str(self._aigw_repo / "output" / "aigw" / "aigw")))
         env = dict(os.environ)
+        # Never let the AIGW-owned RL Service import Jiuwenswarm's pinned SDK.
+        env["PYTHONPATH"] = str(self._repo_root)
         env.update(
             {
                 "CUDA_VISIBLE_DEVICES": ",".join(self._training_gpu_ids()),
@@ -812,6 +1184,10 @@ class RealOnlineRLTrainingSystem:
                 "ONLINE_RL_PPO_MINI_BATCH_SIZE": "4",
                 "ONLINE_RL_PPO_MICRO_BATCH_SIZE_PER_GPU": "1",
                 "ONLINE_RL_ACTOR_LEARNING_RATE": "0.0001",
+                # Two passes over the batch keeps the preference gain clear of
+                # the noise floor; one pass left it inside it, three pushed the
+                # post-training Task into failure on some runs.
+                "ONLINE_RL_PPO_EPOCHS": "2",
                 "ONLINE_RL_ACTOR_PPO_MAX_TOKEN_LEN_PER_GPU": "4096",
                 "ONLINE_RL_LOG_PROB_MICRO_BATCH_SIZE_PER_GPU": "1",
                 "ONLINE_RL_REF_LOG_PROB_MAX_TOKEN_LEN_PER_GPU": "4096",
@@ -821,7 +1197,7 @@ class RealOnlineRLTrainingSystem:
         process = self._processes.start(
             "aigw",
             [str(binary), f"--config={self._gateway_config}"],
-            cwd=self._aigw_repo,
+            cwd=self._aigw_repo if self._aigw_repo.is_dir() else binary.parent,
             env=env,
         )
         self._processes.wait_http("aigw", process, f"{self._gateway_url}/aigw/v1/health", timeout=180)
@@ -850,7 +1226,16 @@ class RealOnlineRLTrainingSystem:
         if response.json().get("status") != "running":
             raise AssertionError(f"RL Service did not enter running state: {response.text}")
 
-    def _agent_adapter(self, agent_kind: AgentKind, *, session_id: str, workspace: Path) -> _AgentAdapter:
+    def _agent_adapter(
+        self,
+        agent_kind: AgentKind,
+        *,
+        session_id: str,
+        workspace: Path,
+        python_bin: str | None = None,
+        chat_mode: str = "agent",
+        disable_background: bool = False,
+    ) -> _AgentAdapter:
         if agent_kind == "claude_code":
             return _ClaudeCodeAdapter(
                 gateway_url=self._gateway_url,
@@ -867,14 +1252,32 @@ class RealOnlineRLTrainingSystem:
                 data_dir=self._work_dir / "jiuwenswarm-data",
                 processes=self._processes,
                 repo_root=self._repo_root,
+                python_bin=python_bin,
+                chat_mode=chat_mode,
+                disable_background=disable_background,
             )
         raise ValueError(f"unsupported training ST agent: {agent_kind}")
 
-    def _collect_attempt(self, adapter: _AgentAdapter, *, session_id: str, marker: str, reward: float) -> None:
+    def _collect_attempt(
+        self,
+        adapter: _AgentAdapter,
+        *,
+        session_id: str,
+        target: str,
+    ) -> None:
         task = self._start_task(session_id)
-        run = adapter.run(marker)
-        if not run.passed:
-            raise AssertionError(f"Agent did not produce the controlled marker {marker!r}: {run.output!r}")
+        run = adapter.run(target)
+        # A malformed reply is a wrong answer, not a broken test. Failing the
+        # attempt here would abort the whole run on one bad sample -- and the
+        # model's output varies run to run, so the suite would pass or fail by
+        # luck. Score it: _hard_reward returns 0 for anything that is not the
+        # expected hex value, which is exactly the signal PPO should learn from.
+        reward = _hard_reward(target, run.output)
+        # Printed per attempt so a run's accuracy is readable without
+        # correlating two interleaved log files. The note marks a reply with no
+        # hex token at all: still scored 0, but worth seeing in the log.
+        note = "" if run.passed else "  (no hex token)"
+        print(f"[attempt] target={target} output={run.output.strip()!r} reward={reward:.0f}{note}")
         task_id = str(task["rl_task_id"])
         self._stop_task(task_id)
         rewarded = self._signed_request("POST", f"/v1/rl/tasks/{task_id}/reward", json={"reward": reward})
