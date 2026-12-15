@@ -33,6 +33,7 @@ generated: true
 | [core/single_agent](#module-core-single_agent) |
 | [core/single_agent/agents](#module-core-single_agent-agents) |
 | [core/sys_operation](#module-core-sys_operation) |
+| [extension-management](#module-extension-management) |
 | [extensions.tracer_otel](#module-extensions-tracer_otel) |
 | [extensions/observability](#module-extensions-observability) |
 | [extensions/tracer_otel](#module-extensions-tracer_otel) |
@@ -369,6 +370,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261104_1720_tool-execution-environment](F_20261104_1720_tool-execution-environment.md) | F | 工具执行环境作用域 | alan_cheng | 无独立 D：无独立 D；在现有 harness 工具调用与 team 会话存储契约上的小范围扩展。 |
+
+<a id="module-extension-management"></a>
+
+## extension-management
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261215_2310_builtin_system_plugins](F_20261215_2310_builtin_system_plugins.md) | F | 系统插件开关与只读安装目录 | lizhiyuan | 无独立 D：依据已确认的仓外《内置系统插件设计》，本仓没有单独的设计编号。 |
 
 <a id="module-extensions-tracer_otel"></a>
 
