@@ -98,6 +98,8 @@ async def execute_single_component(
             self.io_configs = SimpleIOConfig(inputs_schema, outputs_schema)
             self.abilities = [ComponentAbility.INVOKE]
             self.max_retries = 0
+            self.retry_delay = 0.0
+            self.retry_backoff = 1.0
             # Align with the real NodeSpec surface read by Vertex on error
             # paths (_run_error_recovery / _build_timeout_error access these
             # unconditionally); missing attributes would mask the component's
@@ -192,6 +194,8 @@ class BaseWorkflow:
             stream_outputs_schema: dict | Transformer = None,
             comp_ability: list[ComponentAbility] = None,
             max_retries: int = 0,
+            retry_delay: float = 0.0,
+            retry_backoff: float = 1.0,
             timeout: float = -1.0,
             exception_config: "ExceptionConfig" = None,
             name: str = None,
@@ -204,6 +208,8 @@ class BaseWorkflow:
             stream_io_configs=CompIOConfig(inputs_schema=stream_inputs_schema, outputs_schema=stream_outputs_schema),
             abilities=comp_ability if comp_ability is not None else [],
             max_retries=max_retries,
+            retry_delay=retry_delay,
+            retry_backoff=retry_backoff,
             timeout=timeout,
             exception_config=exception_config,
             name=name)
