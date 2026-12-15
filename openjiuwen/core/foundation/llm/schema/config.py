@@ -147,7 +147,17 @@ class ModelClientConfig(BaseModel):
         gt=0,
         description="HTTP request timeout in seconds (must be greater than 0). Kept >= "
                     "stream_first_chunk_timeout so the transport layer never times out before "
-                    "the application-level stream timeout."
+                    "the application-level stream timeout. For non-streaming compaction calls, "
+                    "set compaction_timeout to bound stalls independently."
+    )
+    compaction_timeout: Optional[float] = Field(
+        default=None,
+        gt=0,
+        description="Optional HTTP request timeout in seconds for non-streaming context compaction "
+                    "calls (request_purpose='compaction'). Overrides timeout for non-streaming "
+                    "compaction without lowering the global timeout needed by long streaming turns. "
+                    "None inherits timeout. Model clients that do not forward per-request timeouts "
+                    "(such as IntelliRouterModelClient) currently ignore this override."
     )
     stream_first_chunk_timeout: Optional[float] = Field(
         default=300.0,

@@ -138,6 +138,11 @@ class Model:
         """Resolve a stream timeout option from the client config."""
         return getattr(self.model_client_config, name, None) if self.model_client_config is not None else None
 
+    def _resolve_compaction_timeout(self) -> Optional[float]:
+        """Resolve the non-streaming compaction timeout option from the client config."""
+        client_config = getattr(self, "model_client_config", None)
+        return getattr(client_config, "compaction_timeout", None) if client_config is not None else None
+
     def supports_reference_streaming(self) -> bool:
         """Whether this client implements the explicit reference-only invoke contract."""
         capability = getattr(self._client, "supports_reference_streaming", None)
@@ -188,17 +193,18 @@ class Model:
                     StatusCode.MODEL_CALL_FAILED, error_msg="Reference streaming is unsupported by this client",
                 )
         stamp_context_compression_model_kwargs(kwargs)
+        if timeout is None and kwargs.get("request_purpose") == "compaction":
+            timeout = self._resolve_compaction_timeout()
 
         # Identify this request for the whole callback chain (input event,
         # the client's own LLM_OUTPUT trigger, output event, error event) so
         # observers can attribute what they receive to this call and not to
         # another one running concurrently. See ``call_scope``.
         with LlmCallScope(unified_completion=True):
-            model_config = getattr(self, "model_config", None)
             runtime_lease = await KVCacheModelHook.begin(
                 self,
                 kwargs,
-                model or getattr(model_config, "model_name", None),
+                model or getattr(getattr(self, "model_config", None), "model_name", None),
             )
             succeeded = False
             try:
@@ -273,6 +279,14 @@ class Model:
             accumulated_chunk: AssistantMessageChunk | None = None
             stream_iterable = None
             stream_iterator = None
+            stream_closed = False
+
+            async def _close_stream() -> None:
+                nonlocal stream_closed
+                if stream_closed or (stream_iterator is None and stream_iterable is None):
+                    return
+                stream_closed = True
+                await _close_client_stream(stream_iterator, stream_iterable)
             try:
                 stream_iterable = self._client.stream(
                     messages=messages,
@@ -316,9 +330,7 @@ class Model:
                         succeeded = True
                         break
                     except asyncio.TimeoutError as exc:
-                        close = getattr(stream_iterator, "aclose", None) or getattr(stream_iterable, "aclose", None)
-                        if callable(close):
-                            await close()
+                        await _close_stream()
 
                         now = time.monotonic()
                         total_elapsed_seconds = now - started_at
@@ -383,8 +395,7 @@ class Model:
                     # The reader may stop early (break, error, cancel): close the
                     # provider stream now instead of leaving its connection open
                     # until garbage collection. A finished stream ignores this.
-                    if stream_iterator is not None:
-                        await _close_client_stream(stream_iterator, stream_iterable)
+                    await _close_stream()
                 finally:
                     await KVCacheModelHook.end(runtime_lease, succeeded=succeeded)
 

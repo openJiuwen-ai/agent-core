@@ -56,6 +56,8 @@ _STOP_FIELD = re.compile(r"(?<![a-z0-9_])stop(?![a-z0-9_])")
 _MAX_STOP_CACHE_ENTRIES = 128
 _TOP_P_FIELD = re.compile(r"(?<![a-z0-9_])top_p(?![a-z0-9_])")
 _MAX_TOP_P_CACHE_ENTRIES = 128
+_STREAM_OPTIONS_FIELD = re.compile(r"(?<![a-z0-9_])stream_options(?![a-z0-9_])")
+_MAX_STREAM_OPTIONS_CACHE_ENTRIES = 128
 _MAX_TEMPERATURE_CACHE_ENTRIES = 128
 _TEMPERATURE_FIELD = re.compile(r"\btemperature\b")
 _UNSUPPORTED_TEMPERATURE = re.compile(
@@ -81,7 +83,9 @@ class RequestParameterFallback:
     (OpenAI) reject the field while others (e.g. Qwen and DeepSeek via OpenRouter)
     honour it, so it is sent as configured and dropped only after a refusal.
     ``retry_without_temperature`` and ``retry_without_top_p`` do the same for a
-    refused ``temperature`` or ``top_p``.
+    refused ``temperature`` or ``top_p``. ``retry_without_stream_options`` drops
+    a refused ``stream_options`` (strict OpenAI-compatible proxies reject it as
+    an unknown parameter) while still streaming.
     """
 
     def __init__(
@@ -92,20 +96,29 @@ class RequestParameterFallback:
         retry_without_stop: bool = False,
         retry_without_temperature: bool = False,
         retry_without_top_p: bool = False,
+        retry_without_stream_options: bool = False,
     ) -> None:
         self._provider = provider
         self._api_label = api_label
         self._retry_without_stop = retry_without_stop
         self._retry_without_temperature = retry_without_temperature
         self._retry_without_top_p = retry_without_top_p
+        self._retry_without_stream_options = retry_without_stream_options
         self._models_rejecting_disabled_thinking: set[str] = set()
         self._models_rejecting_stop: OrderedDict[str, None] = OrderedDict()
+        self._models_rejecting_stream_options: OrderedDict[str, None] = OrderedDict()
         self._rejected_temperatures: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._rejected_top_p: OrderedDict[tuple[str, str], None] = OrderedDict()
 
     def apply_cached(self, params: dict[str, Any]) -> dict[str, Any]:
         if self._retry_without_stop and "stop" in params and self._model_key(params) in self._models_rejecting_stop:
             params = self._without_stop(params)
+        if (
+            self._retry_without_stream_options
+            and self._has_field(params, "stream_options")
+            and self._model_key(params) in self._models_rejecting_stream_options
+        ):
+            params = self._without_field(params, "stream_options")
         if (
             self._retry_without_top_p
             and self._has_field(params, "top_p")
@@ -131,7 +144,13 @@ class RequestParameterFallback:
     ) -> Any:
         scoped = is_disabled_thinking_fallback_allowed()
         retry_temperature = scoped or self._retry_without_temperature
-        if not retry_temperature and not self._retry_without_stop and not self._retry_without_top_p:
+        has_any_retry = any((
+            retry_temperature,
+            self._retry_without_stop,
+            self._retry_without_top_p,
+            self._retry_without_stream_options,
+        ))
+        if not has_any_retry:
             return await create(**params)
 
         request_params = self.apply_cached(params)
@@ -139,6 +158,7 @@ class RequestParameterFallback:
         rejected_temperature = None
         rejected_top_p = None
         rejected_stop = False
+        rejected_stream_options = False
         # Each recovery removes the fields it matches, so it can run only once.
         while True:
             try:
@@ -148,6 +168,14 @@ class RequestParameterFallback:
                     request_params = self._without_stop(request_params)
                     rejected_stop = True
                     rejected_option = "stop"
+                elif (
+                    self._retry_without_stream_options
+                    and self._has_field(request_params, "stream_options")
+                    and self._rejects_stream_options(exc)
+                ):
+                    request_params = self._without_field(request_params, "stream_options")
+                    rejected_stream_options = True
+                    rejected_option = "stream_options"
                 elif retry_temperature and self._rejects_temperature(exc):
                     if self._exception_status_code(exc) != 400 or not self._has_field(request_params, "temperature"):
                         raise exc
@@ -177,19 +205,38 @@ class RequestParameterFallback:
                     is_stream=is_stream,
                 )
             else:
-                if rejected_stop and model_key:
-                    self._models_rejecting_stop[model_key] = None
-                    if len(self._models_rejecting_stop) > _MAX_STOP_CACHE_ENTRIES:
-                        self._models_rejecting_stop.popitem(last=False)
-                if rejected_temperature is not None:
-                    self._rejected_temperatures[rejected_temperature] = None
-                    if len(self._rejected_temperatures) > _MAX_TEMPERATURE_CACHE_ENTRIES:
-                        self._rejected_temperatures.popitem(last=False)
-                if rejected_top_p is not None:
-                    self._rejected_top_p[rejected_top_p] = None
-                    if len(self._rejected_top_p) > _MAX_TOP_P_CACHE_ENTRIES:
-                        self._rejected_top_p.popitem(last=False)
+                self._cache_successful_rejections(
+                    model_key=model_key,
+                    rejected_stop=rejected_stop,
+                    rejected_stream_options=rejected_stream_options,
+                    rejected_temperature=rejected_temperature,
+                    rejected_top_p=rejected_top_p,
+                )
                 return result
+
+    @staticmethod
+    def _remember_lru(cache: OrderedDict, key: Any, limit: int) -> None:
+        cache[key] = None
+        if len(cache) > limit:
+            cache.popitem(last=False)
+
+    def _cache_successful_rejections(
+        self,
+        *,
+        model_key: Optional[str],
+        rejected_stop: bool,
+        rejected_stream_options: bool,
+        rejected_temperature: Optional[tuple[str, str]],
+        rejected_top_p: Optional[tuple[str, str]],
+    ) -> None:
+        if rejected_stop and model_key:
+            self._remember_lru(self._models_rejecting_stop, model_key, _MAX_STOP_CACHE_ENTRIES)
+        if rejected_stream_options and model_key:
+            self._remember_lru(self._models_rejecting_stream_options, model_key, _MAX_STREAM_OPTIONS_CACHE_ENTRIES)
+        if rejected_temperature is not None:
+            self._remember_lru(self._rejected_temperatures, rejected_temperature, _MAX_TEMPERATURE_CACHE_ENTRIES)
+        if rejected_top_p is not None:
+            self._remember_lru(self._rejected_top_p, rejected_top_p, _MAX_TOP_P_CACHE_ENTRIES)
 
     @staticmethod
     def _without_stop(params: Mapping[str, Any]) -> dict[str, Any]:
@@ -206,7 +253,18 @@ class RequestParameterFallback:
         return cls._rejects_field(exc, "top_p", _TOP_P_FIELD)
 
     @classmethod
-    def _rejects_field(cls, exc: BaseException, name: str, pattern: re.Pattern) -> bool:
+    def _rejects_stream_options(cls, exc: BaseException) -> bool:
+        return cls._rejects_field(exc, "stream_options", _STREAM_OPTIONS_FIELD, allow_nested=True)
+
+    @classmethod
+    def _rejects_field(
+        cls,
+        exc: BaseException,
+        name: str,
+        pattern: re.Pattern,
+        *,
+        allow_nested: bool = False,
+    ) -> bool:
         """Return whether ``exc`` says the endpoint does not accept the field ``name`` at all.
 
         A structured error that names the field in ``param`` counts only with an
@@ -224,7 +282,8 @@ class RequestParameterFallback:
         details = error if isinstance(error, Mapping) else {}
         field = str(details.get("param") or "").strip().lower()
         if field:
-            if field != name:
+            matched = field == name or (allow_nested and field.startswith(f"{name}."))
+            if not matched:
                 return False
             code = str(details.get("code") or "").lower()
             message = str(details.get("message") or "").lower()

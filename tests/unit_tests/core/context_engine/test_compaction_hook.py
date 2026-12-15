@@ -323,33 +323,54 @@ async def test_forked_executor_keeps_live_response_and_applies_draft_instruction
         CompressionError,
         CompressionRequest,
     )
+    from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
 
-    response = AssistantMessage(content="summary")
-    model = SimpleNamespace(invoke=AsyncMock(return_value=response))
-    processor = DialogueCompressor(DialogueCompressorConfig())
+    streamed = [AssistantMessageChunk(content="summary")]
+    stream_kwargs: list[dict] = []
+
+    def stream(*args, **kwargs):
+        stream_kwargs.append(kwargs)
+        messages = kwargs.get("messages", args[0] if args else None)
+
+        async def _gen():
+            for message in messages or []:
+                if isinstance(message.content, str) and "provider failed" in message.content:
+                    raise OSError("provider failed")
+            for chunk in streamed:
+                yield chunk
+
+        return _gen()
+
+    model = SimpleNamespace(stream=stream)
+    processor = DialogueCompressor(DialogueCompressorConfig(enable_streaming_compaction=True))
     processor.rebind_model(model=model)
     live_executor = processor._compression_executor
     request = CompressionRequest(prompt="summarize", context_messages=[UserMessage(content="history")])
-    await live_executor.invoke(request)
+    result = await live_executor.invoke(request)
+    assert result.response.content == "summary"
+    assert live_executor.last_response.content == "summary"
 
     failures = []
     candidate = processor.fork_compaction("retain API contracts", failures)
     draft_executor = candidate._compression_executor
     assert draft_executor is not live_executor
     assert draft_executor.last_response is None
-    assert live_executor.last_response is response
+    assert live_executor.last_response is not None
+    assert live_executor.last_response.content == "summary"
 
     await draft_executor.invoke(request)
-    draft_messages = model.invoke.call_args.kwargs["messages"]
+    draft_messages = stream_kwargs[-1]["messages"]
     assert "retain API contracts" in draft_messages[0].content
     assert request.context_messages[0].content == "history"
 
-    model.invoke.side_effect = OSError("provider failed")
+    failing_request = CompressionRequest(
+        prompt="summarize", context_messages=[UserMessage(content="provider failed")]
+    )
     with pytest.raises(CompressionError, match="provider failed"):
-        await draft_executor.invoke(request)
+        await draft_executor.invoke(failing_request)
     assert len(failures) == 1
     assert isinstance(failures[0], OSError)
-    assert live_executor.last_response is response
+    assert live_executor.last_response.content == "summary"
 
 
 @pytest.mark.asyncio

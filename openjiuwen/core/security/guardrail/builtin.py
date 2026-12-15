@@ -227,6 +227,7 @@ class PromptInjectionGuardrail(BaseGuardrail):
 
         Handles:
         - LLMCallEvents.LLM_INVOKE_INPUT: Extracts from messages/kwargs
+        - LLMCallEvents.LLM_STREAM_INPUT: Extracts from messages/kwargs
         - ToolCallEvents.TOOL_INVOKE_OUTPUT: Extracts from tool result
 
         Supports both event objects and string event names.
@@ -242,9 +243,13 @@ class PromptInjectionGuardrail(BaseGuardrail):
         metadata = {"event_source": str(event)}
         event_str = self._normalize_event(event)
         llm_input_str = self._normalize_event(LLMCallEvents.LLM_INVOKE_INPUT)
+        llm_stream_input_str = self._normalize_event(LLMCallEvents.LLM_STREAM_INPUT)
         tool_output_str = self._normalize_event(ToolCallEvents.TOOL_INVOKE_OUTPUT)
 
-        if event_str == llm_input_str or event == LLMCallEvents.LLM_INVOKE_INPUT:
+        if (
+            event_str in (llm_input_str, llm_stream_input_str)
+            or event in (LLMCallEvents.LLM_INVOKE_INPUT, LLMCallEvents.LLM_STREAM_INPUT)
+        ):
             messages = kwargs.get("messages", [])
             if messages:
                 last_msg = messages[-1]
