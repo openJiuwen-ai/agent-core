@@ -22,6 +22,7 @@ from typing import Awaitable, Callable
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.common.logging import logger
 from openjiuwen.core.session.vcs import constants as const
 from openjiuwen.core.session.vcs.backend import VersioningBackend
 from openjiuwen.core.session.vcs.delta import (
@@ -68,6 +69,7 @@ class VersioningManager:
         self._last: dict = {"context": {}, "state": {}}
         self._appends_since_snapshot = 0
         self._loaded = False
+        self._hole_at: int | None = None
 
     async def _ensure_loaded(self) -> None:
         if self._loaded:
@@ -75,8 +77,48 @@ class VersioningManager:
         head = await self._backend.get_head()
         if head is not None:
             self._head = head
-            self._last = await self._restore_at_event(head.event_id)
+            self._last, self._hole_at, reached = await self._replay(head.event_id)
+            if self._hole_at is not None:
+                # Degraded startup: replay stopped before the hole. Mutating
+                # entries refuse below; rewind keeps working as the repair
+                # path, so the session never becomes permanently unusable.
+                logger.warning(
+                    "vcs WAL for session %s has a hole at event_id %s; "
+                    "replay stopped before it, rewind to the last continuous event to repair",
+                    self._session_id,
+                    self._hole_at,
+                )
+            elif reached < head.event_id:
+                # A crash between the HEAD fsync and the log write (torn
+                # tail under FSYNC_BATCH) leaves the persisted head ahead
+                # of the real log tail. Roll the head back to the last
+                # continuous event: the next append then continues at
+                # reached+1 instead of writing over a gap that would show
+                # up as a permanent hole on the next restart. No valid log
+                # line is touched, so this is lossless — only events whose
+                # log records never reached the disk drop off the
+                # watermark.
+                logger.warning(
+                    "vcs WAL for session %s ends at event_id %d but head claims %d; "
+                    "head rolled back to the log tail",
+                    self._session_id,
+                    reached,
+                    head.event_id,
+                )
+                self._head = head.model_copy(update={"event_id": reached})
+                await self._backend.put_head(self._head)
         self._loaded = True
+
+    def _require_consistent(self) -> None:
+        """Refuse state-building operations while the WAL has a hole."""
+        if self._hole_at is not None:
+            raise build_error(
+                StatusCode.CONTEXT_EXECUTION_ERROR,
+                error_msg=(
+                    f"vcs WAL has a hole at event_id {self._hole_at}; operation refused; "
+                    f"rewind to the last continuous event to repair"
+                ),
+            )
 
     def current_head(self) -> Head:
         """Return this session's linear head; in-memory, no IO."""
@@ -85,6 +127,7 @@ class VersioningManager:
     async def append(self) -> str:
         """Diff the live snapshot vs last-known and append the resulting deltas."""
         await self._ensure_loaded()
+        self._require_consistent()
         current = await self._snapshot_provider()
         context_deltas = diff_context(self._last.get("context", {}), current.get("context", {}))
         state_delta = diff_state(self._last.get("state", {}), current.get("state", {}))
@@ -121,6 +164,7 @@ class VersioningManager:
     async def snapshot(self) -> str:
         """Persist a full snapshot of the head state to speed future replay."""
         await self._ensure_loaded()
+        self._require_consistent()
         snap = Snapshot(
             snapshot_id=self._id_factory(),
             event_id_high=self._head.event_id,
@@ -139,6 +183,39 @@ class VersioningManager:
         return await self._restore_at_event(target)
 
     async def _restore_at_event(self, target: int) -> dict:
+        """Rebuild the full {context, state} at target; refuse on a WAL hole."""
+        restored, hole, reached = await self._replay(target)
+        if hole is not None:
+            raise build_error(
+                StatusCode.CONTEXT_EXECUTION_ERROR,
+                error_msg=(
+                    f"vcs WAL has a hole at event_id {hole} before event {target}; "
+                    f"replay refused; rewind to the last continuous event to repair"
+                ),
+            )
+        if reached < target:
+            # _ensure_loaded already rolls a torn-tail head back, so a short
+            # replay here means the ref points past the real log tail (a
+            # stale commit record survives its own event). Refuse instead of
+            # returning the state of an earlier event as if it were the
+            # requested one.
+            raise build_error(
+                StatusCode.CONTEXT_EXECUTION_ERROR,
+                error_msg=(
+                    f"vcs WAL ends at event_id {reached} before event {target}; "
+                    f"replay refused; the head has been rolled back to the log tail"
+                ),
+            )
+        return restored
+
+    async def _replay(self, target: int) -> tuple[dict, int | None, int]:
+        """Replay deltas up to target.
+
+        Returns the state, the first missing event_id (None if continuous)
+        and the last continuous event_id actually reached — which may be
+        less than target when the persisted head is ahead of the log tail
+        (torn tail under FSYNC_BATCH).
+        """
         snap = await self._backend.latest_snapshot(at_event_id=target)
         if snap is not None:
             context = deepcopy(snap.context)
@@ -146,12 +223,27 @@ class VersioningManager:
             since = snap.event_id_high
         else:
             context, state, since = {}, {}, 0
+        expected = since + 1
+        hole: int | None = None
         for entry in await self._backend.read_log(since_event_id=since):
             if entry.event_id > target:
                 break
+            if entry.event_id < expected:
+                # A crash between append_log and put_head makes the next
+                # append reuse the same event_id; keep the first record
+                # instead of reporting a bogus hole.
+                continue
+            if entry.event_id > expected:
+                # The jsonl backend skips corrupt lines, so a damaged record
+                # shows up as a missing event_id. Replaying deltas past their
+                # missing predecessors would silently build an inconsistent
+                # state; stop here and report the hole.
+                hole = expected
+                break
+            expected += 1
             context = apply_context(context, entry.context)
             state = apply_state(state, entry.state)
-        return {"context": context, "state": state}
+        return {"context": context, "state": state}, hole, expected - 1
 
     async def _resolve_event_id(self, at: str) -> int:
         suffix = at[len(const.EVENT_REF_PREFIX):]
@@ -172,16 +264,43 @@ class VersioningManager:
         raise build_error(StatusCode.CONTEXT_EXECUTION_ERROR, error_msg=f"unknown vcs ref: {at}")
 
     async def rewind(self, at: str) -> dict:
-        """Overwrite-rewind this session to `at`: truncate after it, reload live state."""
+        """Overwrite-rewind to `at`: truncate after it, reload live state; also the repair path for a holed WAL."""
         await self._ensure_loaded()
         target = await self._resolve_event_id(at)
-        restored = await self._restore_at_event(target)
+        restored, hole, reached = await self._replay(target)
+        if hole is not None:
+            # The hole sits before `at`, so the full state there is
+            # unrecoverable; fall back to the last continuous event before
+            # the hole. This keeps rewind usable when every other entry is
+            # refused, so the session never needs manual file edits.
+            target = hole - 1
+            restored, _, reached = await self._replay(target)
+            logger.warning(
+                "vcs WAL for session %s has a hole before %s; rewound to the last continuous event %s instead",
+                self._session_id,
+                at,
+                target,
+            )
+        if reached < target:
+            # A stale commit can point past the real log tail (its event_id
+            # survives the torn-tail head rollback). Rewinding to it would
+            # silently land on an earlier event, so refuse with the same
+            # explicitness as restore.
+            raise build_error(
+                StatusCode.CONTEXT_EXECUTION_ERROR,
+                error_msg=(
+                    f"vcs WAL ends at event_id {reached} before event {target}; "
+                    f"rewind refused; rewind to the last continuous event instead"
+                ),
+            )
         await self._backend.truncate(after_event_id=target)
         commit_id = await self._latest_commit_id(target)
         self._head = Head(event_id=target, commit_id=commit_id, forked_from=self._head.forked_from)
         await self._backend.put_head(self._head)
         await self._applier(restored)
         self._last = deepcopy(restored)
+        # the hole (if any) was truncated away; the WAL is continuous again
+        self._hole_at = None
         self._appends_since_snapshot = 0
         return restored
 

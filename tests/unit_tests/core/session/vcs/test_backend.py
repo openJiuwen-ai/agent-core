@@ -103,3 +103,76 @@ async def test_truncate_drops_after(kind, tmp_path):
     assert await backend.get_snapshot("s_low") is not None
     assert await backend.get_snapshot("s_high") is None
     assert {c.commit_id for c in await backend.list_commits()} == {"c_low"}
+
+@pytest.mark.asyncio
+async def test_jsonl_append_recovers_after_torn_tail(tmp_path):
+    """A torn write (partial line, no newline) must not poison later appends.
+
+    Regression for _append_line appending after an unterminated trailing
+    line, which glued new events onto the corrupt line and made _read_log
+    drop every event after it.
+    """
+    backend = _backend("jsonl", tmp_path)
+    await backend.append_log(_entry(1))
+    # Simulate a crash mid-append: a partial line without a trailing newline.
+    with open(backend._log_path, "a", encoding="utf-8") as handle:
+        handle.write('{"event_id": 3, "kind": "stat')
+    # Later events must stay readable after the torn tail is isolated.
+    await backend.append_log(_entry(4))
+    await backend.append_log(_entry(5))
+    entries = await backend.read_log()
+    assert [e.event_id for e in entries] == [1, 4, 5]
+
+@pytest.mark.asyncio
+async def test_jsonl_truncate_keeps_events_after_corrupt_line(tmp_path):
+    """Truncate must share the read recovery semantics: a corrupt line is
+    skipped, not a stop boundary, otherwise rewind would permanently drop
+    valid events that sit after a torn tail (regression)."""
+    backend = _backend("jsonl", tmp_path)
+    await backend.append_log(_entry(1))
+    # Simulate a crash mid-append: a partial line without a trailing newline.
+    with open(backend._log_path, "a", encoding="utf-8") as handle:
+        handle.write('{"event_id": 3, "kind": "stat')
+    await backend.append_log(_entry(4))
+    await backend.append_log(_entry(5))
+
+    await backend.truncate(after_event_id=5)
+
+    entries = await backend.read_log()
+    assert [e.event_id for e in entries] == [1, 4, 5]
+
+@pytest.mark.asyncio
+async def test_jsonl_read_skips_torn_multibyte_tail(tmp_path):
+    """A torn write that cuts a multi-byte UTF-8 character in half must not
+    raise UnicodeDecodeError out of the read: the undecodable line is
+    skipped like any other corrupt record and later events stay readable."""
+    backend = _backend("jsonl", tmp_path)
+    await backend.append_log(_entry(1, "中文内容"))
+    # Simulate a crash mid-append that cuts a multi-byte character in half.
+    with open(backend._log_path, "ab") as handle:
+        handle.write('{"中'.encode("utf-8")[:-1])
+    await backend.append_log(_entry(4))
+    await backend.append_log(_entry(5))
+    entries = await backend.read_log()
+    assert [e.event_id for e in entries] == [1, 4, 5]
+
+@pytest.mark.asyncio
+async def test_jsonl_truncate_skips_undecodable_lines(tmp_path):
+    """Undecodable bytes (torn multi-byte tail) share the corrupt-line skip
+    semantics in both read and truncate: later valid events survive the
+    rewrite instead of being physically dropped."""
+    backend = _backend("jsonl", tmp_path)
+    await backend.append_log(_entry(1))
+    # An undecodable line in the middle of the file.
+    with open(backend._log_path, "ab") as handle:
+        handle.write(b"\xff\xfe\xff\n")
+    await backend.append_log(_entry(4))
+    # A torn trailing line that cuts a multi-byte character in half.
+    with open(backend._log_path, "ab") as handle:
+        handle.write('{"中'.encode("utf-8")[:-1])
+    await backend.append_log(_entry(5))
+
+    await backend.truncate(after_event_id=5)
+
+    entries = await backend.read_log()
+    assert [e.event_id for e in entries] == [1, 4, 5]
