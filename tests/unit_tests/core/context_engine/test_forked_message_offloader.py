@@ -25,6 +25,7 @@ async def create_context(
     default_window_message_num: int = 100,
     workspace=None,
     token_counter=None,
+    sys_operation=None,
 ):
     engine = ContextEngine(
         ContextEngineConfig(
@@ -33,6 +34,7 @@ async def create_context(
             enable_tiktoken_counter=True,
         ),
         workspace=workspace,
+        sys_operation=sys_operation,
     )
     return await engine.create_context(
         "test_ctx",
@@ -208,6 +210,31 @@ class TestMessageOffloaderAddTrigger:
         message = context.get_messages()[0]
         assert not isinstance(message, OffloadMixin)
         assert message.content == "x" * 61
+        assert "[[OFFLOAD:" not in message.content
+
+    @pytest.mark.asyncio
+    async def test_keeps_original_message_when_filesystem_returns_error_code(self, tmp_path):
+        """The fs result code, not only a raised exception, must keep the message."""
+        written_paths = []
+
+        class _FailingFs:
+            async def write_file(self, path, content, **kwargs):
+                written_paths.append(path)
+                return SimpleNamespace(code=1, message="permission denied")
+
+        context = await create_context(
+            context_window_tokens=100,
+            workspace=_Workspace(str(tmp_path / "workspace")),
+            sys_operation=SimpleNamespace(fs=lambda: _FailingFs()),
+        )
+
+        content = "y" * 61
+        await context.add_messages(ToolMessage(content=content, tool_call_id="tc-error-code"))
+
+        assert written_paths, "the offload write should have been attempted"
+        message = context.get_messages()[0]
+        assert not isinstance(message, OffloadMixin)
+        assert message.content == content
         assert "[[OFFLOAD:" not in message.content
 
     @pytest.mark.asyncio

@@ -439,9 +439,10 @@ class ContextProcessor(metaclass=MetaContextProcessor):
                 return True
             result = await sys_operation.fs().write_file(file_path, content_json)
             # The fs API reports failures through the result code instead of
-            # raising. Returning True unconditionally would skip the caller's
-            # in-memory fallback and drop the messages that were replaced by
-            # the offload handle.
+            # raising. Returning True unconditionally would make the caller
+            # replace the message with an offload handle even though nothing
+            # was written. This implementation keeps the original message when
+            # the helper returns False.
             result_code = result.get("code") if isinstance(result, dict) else getattr(result, "code", None)
             return result_code == StatusCode.SUCCESS.code
         except Exception:
