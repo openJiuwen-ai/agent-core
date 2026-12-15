@@ -129,6 +129,22 @@ class TestRowsToDocuments:
         assert row_doc.text == "Name: Alice, Age: 30"
 
     @staticmethod
+    def test_empty_header_cells_keep_row_values():
+        """Empty header cells fall back to Column N without dropping row values."""
+        rows = [["", "Score", ""], ["Alice", "0", "pass"]]
+        docs = _rows_to_documents(rows, "S", "b", 0)
+        row_doc = next(d for d in docs if d.metadata["source_type"] == "row")
+        assert row_doc.text == "Column 1: Alice, Score: 0, Column 3: pass"
+
+    @staticmethod
+    def test_all_empty_headers_keep_row_doc():
+        """A row with data is kept even when every header cell is empty."""
+        rows = [["", "", ""], ["Alice", "0", "pass"]]
+        docs = _rows_to_documents(rows, "S", "b", 0)
+        row_doc = next(d for d in docs if d.metadata["source_type"] == "row")
+        assert row_doc.text == "Column 1: Alice, Column 2: 0, Column 3: pass"
+
+    @staticmethod
     def test_column_text_format():
         """Column text should list all values."""
         rows = [["City"], ["Beijing"], ["Shanghai"]]
