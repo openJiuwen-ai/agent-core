@@ -221,10 +221,28 @@ class TestSafeDatetimeFromTimestamp:
 
     @staticmethod
     def test_negative_timestamp_with_tz_none_returns_naive_local_datetime():
-        """tz=None must work for negative timestamps without raising OSError on Windows."""
+        """tz=None must work for negative timestamps and preserve native historical rules when supported."""
         dt = graph_utils.safe_datetime_from_timestamp(-86400, tz=None)
         assert dt.tzinfo is None
         assert dt.year == 1969 or (dt.year == 1970 and dt.month == 1 and dt.day == 1)
+
+    @staticmethod
+    def test_negative_timestamp_fallback_when_fromtimestamp_raises_oserror(monkeypatch):
+        """When OS fromtimestamp raises OSError (e.g. Windows pre-1970), fallback preserves UTC and non-UTC offsets."""
+
+        class _FailingDatetime(datetime):
+            @classmethod
+            def fromtimestamp(cls, timestamp, tz=None):
+                raise OSError("Errno 22: Invalid argument")
+
+        monkeypatch.setattr(graph_utils, "datetime", _FailingDatetime)
+        tz_plus8 = timezone(timedelta(hours=8))
+        assert graph_utils.safe_datetime_from_timestamp(-3600, tz=tz_plus8) == datetime(
+            1970, 1, 1, 7, 0, 0, tzinfo=tz_plus8
+        )
+        assert graph_utils.safe_datetime_from_timestamp(-86400, tz=timezone.utc) == datetime(
+            1969, 12, 31, 0, 0, 0, tzinfo=timezone.utc
+        )
 
 
 class TestGetCurrentUtcTimestamp:
