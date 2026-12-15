@@ -24,7 +24,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from openjiuwen.core.common.exception.codes import StatusCode
-from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.common.exception.errors import BaseError, build_error
 from openjiuwen.core.common.logging import memory_logger
 from openjiuwen.core.common.logging.events import LogEventType
 from openjiuwen.core.foundation.store.base_kv_store import BaseKVStore
@@ -170,20 +170,27 @@ class SimpleMemoryIndex(BaseMemoryIndex):
 
     async def _remove_id_from_tracking(
         self, user_id: str, scope_id: str, mem_id: str, mem_type: str | None,
+        skip_types: set[str] | None = None,
     ) -> None:
         await self._remove_id_from_global_tracking(user_id, scope_id, mem_id)
         if mem_type:
+            if skip_types and mem_type in skip_types:
+                return
             await self._remove_id_from_type_tracking(user_id, scope_id, mem_id, mem_type)
             return
         # The record's type is unrecoverable (corrupt payload or a missing
         # mem_type field): clean the id from every per-type index of the scope
-        # so no dangling entry is left behind.
+        # so no dangling entry is left behind. Types listed in ``skip_types``
+        # failed the pre-validation read and are left untouched instead of
+        # aborting the delete they are unrelated to.
         prefix = (f"{self._KV_PREFIX}{self._KV_SEP}{user_id}{self._KV_SEP}"
                   f"{scope_id}{self._KV_SEP}")
         all_kv = await self._kv_store.get_by_prefix(prefix)
         for key in all_kv:
             parts = key.split(self._KV_SEP)
             if len(parts) == 5 and parts[4] == self._IDS_SUFFIX:
+                if skip_types and parts[3] in skip_types:
+                    continue
                 await self._remove_id_from_type_tracking(user_id, scope_id, mem_id, parts[3])
 
     async def _remove_id_from_global_tracking(self, user_id: str, scope_id: str, mem_id: str) -> None:
@@ -342,6 +349,18 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         for m in memories:
             by_type.setdefault(m.type, []).append(m)
 
+        # Pre-validate the tracking indexes this add round appends to, so an
+        # index corruption refuses the add before any vector or KV write lands
+        # (issue #2776: add_memories used to leave partial writes behind).
+        await self._read_tracking_value(
+            self._kv_ids_key(user_id, scope_id), StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
+        )
+        for mem_type in by_type:
+            await self._read_tracking_value(
+                self._kv_ids_key(user_id, scope_id, mem_type),
+                StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
+            )
+
         for mem_type, docs in by_type.items():
             col = self._get_collection_name(user_id, scope_id, mem_type)
             texts = [d.text for d in docs]
@@ -447,13 +466,105 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         if not memories:
             return
         ids = [m.id for m in memories]
+        # Pre-validate every tracking index the delete+add round will touch
+        # before the old record is removed: a corruption now refuses the whole
+        # update with the old record and both indexes intact (issue #2776,
+        # !4455 follow-up entry 1).
+        await self._prevalidate_tracking_for_delete(user_id, scope_id, ids)
+        await self._read_tracking_value(
+            self._kv_ids_key(user_id, scope_id), StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
+        )
+        for m in memories:
+            await self._read_tracking_value(
+                self._kv_ids_key(user_id, scope_id, m.type),
+                StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
+            )
         await self.delete_memories(user_id, scope_id, ids)
         await self.add_memories(user_id, scope_id, memories)
+
+    async def _prevalidate_tracking_for_delete(
+        self, user_id: str, scope_id: str, ids: list[str],
+    ) -> set[str]:
+        """Pre-read every tracking index a delete round will touch, before any
+        data is mutated.
+
+        Corruption in the global index or in a directly-resolvable type index
+        refuses the whole operation (BaseError) while the data is still intact.
+        Unrelated type indexes met during the recovery scan (record payload
+        corrupt or missing, so mem_type is unrecoverable) are tolerated and
+        reported in the returned ``skip_types`` set instead: their cleanup is
+        skipped later, but a healthy delete must not be blocked by an index it
+        cannot parse (issue #2776, !4455 follow-up entry 2).
+        """
+        skip_types: set[str] = set()
+        for mid in ids:
+            kv_key = self._kv_mem_key(user_id, scope_id, mid)
+            raw = self._read_kv_value(await self._kv_store.get(kv_key))
+
+            mem_type = None
+            if raw:
+                try:
+                    data = json.loads(raw)
+                except json.JSONDecodeError:
+                    memory_logger.warning(
+                        "Deleting corrupt memory record without type info: invalid JSON payload",
+                        event_type=LogEventType.MEMORY_STORE,
+                        scope_id=scope_id,
+                        metadata={"mem_id": mid},
+                    )
+                else:
+                    if isinstance(data, dict):
+                        mem_type = data.get("mem_type")
+                    else:
+                        memory_logger.warning(
+                            "Deleting corrupt memory record without type info: non-object JSON payload",
+                            event_type=LogEventType.MEMORY_STORE,
+                            scope_id=scope_id,
+                            metadata={"mem_id": mid},
+                        )
+
+            await self._read_tracking_value(
+                self._kv_ids_key(user_id, scope_id),
+                StatusCode.MEMORY_DELETE_MEMORY_EXECUTION_ERROR,
+            )
+            if mem_type:
+                await self._read_tracking_value(
+                    self._kv_ids_key(user_id, scope_id, mem_type),
+                    StatusCode.MEMORY_DELETE_MEMORY_EXECUTION_ERROR,
+                )
+            else:
+                # The record's type is unrecoverable: the cleanup scans every
+                # per-type index of the scope. Corrupt ones cannot be cleaned —
+                # skip them instead of aborting the delete they are unrelated to.
+                prefix = (f"{self._KV_PREFIX}{self._KV_SEP}{user_id}{self._KV_SEP}"
+                          f"{scope_id}{self._KV_SEP}")
+                all_kv = await self._kv_store.get_by_prefix(prefix)
+                for key in all_kv:
+                    parts = key.split(self._KV_SEP)
+                    if len(parts) == 5 and parts[4] == self._IDS_SUFFIX:
+                        try:
+                            await self._read_tracking_value(
+                                self._kv_ids_key(user_id, scope_id, parts[3]),
+                                StatusCode.MEMORY_DELETE_MEMORY_EXECUTION_ERROR,
+                            )
+                        except BaseError:
+                            skip_types.add(parts[3])
+                            memory_logger.warning(
+                                "Skipping corrupt type index during recovery delete",
+                                event_type=LogEventType.MEMORY_STORE,
+                                scope_id=scope_id,
+                                metadata={"mem_id": mid, "mem_type": parts[3]},
+                            )
+        return skip_types
 
     async def delete_memories(self, user_id: str, scope_id: str, ids: list[str]) -> None:
         """Delete memory documents from both KV and vector stores."""
         if not ids:
             return
+
+        # Validate all tracking indexes this round touches before deleting
+        # anything, so a corruption refuses the operation with the data intact.
+        skip_types = await self._prevalidate_tracking_for_delete(user_id, scope_id, ids)
 
         for mid in ids:
             kv_key = self._kv_mem_key(user_id, scope_id, mid)
@@ -482,7 +593,7 @@ class SimpleMemoryIndex(BaseMemoryIndex):
                         )
 
             await self._kv_store.delete(kv_key)
-            await self._remove_id_from_tracking(user_id, scope_id, mid, mem_type)
+            await self._remove_id_from_tracking(user_id, scope_id, mid, mem_type, skip_types)
 
         cols = await self._collections_for(user_id, scope_id)
         for col in cols:
