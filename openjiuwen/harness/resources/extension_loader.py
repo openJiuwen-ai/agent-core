@@ -312,7 +312,12 @@ def _load_plugin_legacy_yaml(manifest: Path) -> PluginSpec:
     )
 
 
-def _load_agent_subtemplate(subagent_dir: Path, *, package_root: Path) -> AgentTemplateSpec:
+def _load_agent_subtemplate(
+    subagent_dir: Path,
+    *,
+    package_root: Path,
+    allow_builtin_rails: bool = False,
+) -> AgentTemplateSpec:
     manifest = subagent_dir / _SUBAGENT_MANIFEST_NAME
     if not manifest.is_file():
         raise FileNotFoundError(f"{_SUBAGENT_MANIFEST_NAME} not found for subagent template: {subagent_dir}")
@@ -345,7 +350,12 @@ def _load_agent_subtemplate(subagent_dir: Path, *, package_root: Path) -> AgentT
         ),
         tools=_build_tool_specs(payload.get("tools"), base_dir=base_dir, package_root=package_root),
         mcps=_build_mcp_specs(payload.get("mcps"), base_dir=base_dir, package_root=package_root),
-        rails=_build_rail_specs(payload.get("rails"), base_dir=base_dir, package_root=package_root),
+        rails=_build_rail_specs(
+            payload.get("rails"),
+            base_dir=base_dir,
+            package_root=package_root,
+            allow_builtin=allow_builtin_rails,
+        ),
         skills=_build_skill_specs(payload.get("skills"), base_dir=base_dir, package_root=package_root),
     )
 
@@ -657,11 +667,27 @@ def _build_tool_specs(items: Any, *, base_dir: Path, package_root: Path) -> list
     return specs
 
 
-def _build_rail_specs(items: Any, *, base_dir: Path, package_root: Path) -> list[RailSpec]:
+def _build_rail_specs(
+    items: Any,
+    *,
+    base_dir: Path,
+    package_root: Path,
+    allow_builtin: bool = False,
+) -> list[RailSpec]:
+    """Turn manifest ``rails`` into specs.
+
+    An entry is ``{"file", "class"}`` for a rail in the package. With
+    ``allow_builtin`` it may also be ``{"type", "params"}`` naming a registered
+    rail such as ``core.sys_operation``.
+    """
     specs: list[RailSpec] = []
     for item in _as_list(items):
         if not isinstance(item, dict) or "file" not in item:
-            raise ValueError(f"rail entry must be a mapping with 'file': {item!r}")
+            if allow_builtin and isinstance(item, dict) and "type" in item:
+                specs.append(_builtin_rail_spec(item))
+                continue
+            expected = "'file' or 'type'" if allow_builtin else "'file'"
+            raise ValueError(f"rail entry must be a mapping with {expected}: {item!r}")
         file_path = _resolve_new_manifest_path(
             str(item["file"]), base_dir=base_dir, package_root=package_root, must_be_dir=False
         )
@@ -673,6 +699,21 @@ def _build_rail_specs(items: Any, *, base_dir: Path, package_root: Path) -> list
             )
         )
     return specs
+
+
+def _builtin_rail_spec(item: dict[str, Any]) -> RailSpec:
+    """Build the spec for a ``{"type", "params"}`` rail entry; the type must be registered."""
+    from openjiuwen.harness.manifest import ensure_builtin_elements_registered
+    from openjiuwen.harness.schema.deep_agent_spec import _RAIL_PROVIDER_REGISTRY
+
+    ensure_builtin_elements_registered()
+    rail_type = item["type"]
+    if not isinstance(rail_type, str) or rail_type not in _RAIL_PROVIDER_REGISTRY:
+        raise ValueError(f"unknown rail type {rail_type!r}; registered types: {sorted(_RAIL_PROVIDER_REGISTRY)}")
+    params = item.get("params") or {}
+    if not isinstance(params, dict):
+        raise ValueError(f"rail params must be a mapping: {item!r}")
+    return RailSpec(type=rail_type, params=dict(params))
 
 
 def _build_skill_specs(items: Any, *, base_dir: Path, package_root: Path) -> list[SkillSpec]:

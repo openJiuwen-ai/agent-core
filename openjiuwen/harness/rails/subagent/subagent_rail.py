@@ -19,7 +19,7 @@ from openjiuwen.harness.tools.browser_move.playwright_runtime.browser_capabiliti
     DEFAULT_BROWSER_CAPABILITIES,
 )
 from openjiuwen.harness.tools.subagent._control_registry import release_all_subagent_controls
-from openjiuwen.harness.tools.subagent.subagent_tools import build_subagent_tools
+from openjiuwen.harness.tools.subagent.subagent_tools import SubagentListTool, build_subagent_tools
 from openjiuwen.harness.tools.subagent.task_tool import BROWSER_PARENT_QUERY_STATE_KEY, EXECUTION_DEADLINE_STATE_KEY
 
 if TYPE_CHECKING:
@@ -167,6 +167,8 @@ class SubagentRail(DeepAgentRail):
             mode = "sync task"
 
         for tool in self.tools:
+            if isinstance(tool, SubagentListTool):
+                tool.bind_dispatch_tools(self.tools)
             agent.ability_manager.add_ability(tool.card, tool)
 
         logger.info(
@@ -188,6 +190,9 @@ class SubagentRail(DeepAgentRail):
         use_runtime = self._runtime_mode()
         refreshed = []
         for tool in self.tools:
+            if isinstance(tool, SubagentListTool):
+                tool.bind_dispatch_tools(self.tools)
+                continue
             card = getattr(tool, "card", None)
             name = getattr(card, "name", None)
             if name not in self._REFRESHABLE_TOOL_NAMES:
