@@ -48,14 +48,13 @@ class SqlMessageStore(BaseMessageStore):
         scope_id: str = "",
         session_id: str = "",
     ) -> str:
-        content_str = json.dumps(message.content, ensure_ascii=False)
         identity = json.dumps(
             {
                 "user_id": user_id or "",
                 "scope_id": scope_id or "",
                 "session_id": session_id or "",
                 "role": getattr(message, "role", "") or "",
-                "content": content_str,
+                "content": message.content,
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -131,8 +130,8 @@ class SqlMessageStore(BaseMessageStore):
                 raise build_error(
                     StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR,
                     memory_type="message",
-                    error_msg=(f"batch add failed at index {index}, "
-                               f"previously written message ids: {message_ids}"),
+                    error_msg=(f"batch add failed at index {index} after "
+                               f"{len(message_ids)} successful write(s)"),
                     details={"failed_index": index, "written_message_ids": list(message_ids)},
                     cause=exc,
                 ) from exc
