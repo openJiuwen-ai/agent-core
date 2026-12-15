@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import http.cookiejar
+import re
 import threading
 from contextlib import AsyncExitStack
 from typing import Any, AsyncIterator, Callable, Hashable, Iterable, Optional, Union
@@ -31,9 +32,13 @@ from openjiuwen.core.foundation.llm.utils.responses_utils import (
     message_from_stream_chunk,
     OpenAIAccountResponsesError,
     parse_sse_block,
+    ResponsesStreamInterruptedError,
     ResponsesStreamParser,
     raise_for_http_error,
 )
+
+# How much of a body with no events goes into the missing-closing-event error.
+_BODY_SAMPLE_CHARS = 200
 
 
 async def _close_quietly(client: httpx.AsyncClient) -> bool:
@@ -227,6 +232,12 @@ class OpenAIAccountResponsesTransport:
         """Stream response chunks from the Responses API.
 
         ``access_token=None`` sends no ``Authorization`` header (see :func:`build_headers`).
+
+        Raises:
+            ResponsesStreamInterruptedError: When the stream breaks before its closing
+                event: the connection drops, the stream ends early, or an event is garbled.
+            OpenAIAccountResponsesError: When the request is refused, or the stream
+                reports a failed or cancelled response.
         """
         stream_body = dict(body)
         stream_body["stream"] = True
@@ -263,21 +274,49 @@ class OpenAIAccountResponsesTransport:
                 retry_count=None,
             )
             parser = ResponsesStreamParser(model_name=effective_model)
-            buffer: list[str] = []
-            async for line in response.aiter_lines():
-                if line == "":
-                    event = parse_sse_block(buffer)
-                    buffer = []
-                    chunk = parser.parse(event)
-                    if chunk:
-                        yield chunk
+            reader = _SSEBlockReader()
+            read_error: Optional[httpx.HTTPError] = None
+            try:
+                async for text in response.aiter_text():
+                    for block in reader.feed(text):
+                        chunk = _parse_block(parser, reader, block)
+                        if chunk:
+                            yield chunk
+            except ResponsesStreamInterruptedError as exc:
+                # A garbled event: parse_sse_block cannot know what came before it.
+                exc.partial = parser.partial_output()
+                raise
+            except (httpx.TransportError, httpx.DecodingError) as exc:
+                read_error = exc
+
+            # The last block has no blank line after it: the body ended, or the connection
+            # dropped, right after it. It may still hold the closing event.
+            try:
+                chunk = _parse_block(parser, reader, reader.flush())
+            except ResponsesStreamInterruptedError as exc:
+                if read_error is not None:
+                    chunk = None  # The drop cut this block short; the drop is the reason.
                 else:
-                    buffer.append(line)
-            if buffer:
-                event = parse_sse_block(buffer)
-                chunk = parser.parse(event)
-                if chunk:
-                    yield chunk
+                    raise ResponsesStreamInterruptedError(
+                        "Responses stream ended in the middle of an event, before its closing event.",
+                        reason=ResponsesStreamInterruptedError.MISSING_CLOSING_EVENT,
+                        partial=parser.partial_output(),
+                    ) from exc
+            if chunk:
+                yield chunk
+
+            if read_error is not None:
+                if not parser.finished:
+                    raise _read_error(read_error, parser.partial_output()) from read_error
+                logger.debug("Ignored a Responses stream read error after the closing event: %s", read_error)
+            elif not parser.finished:
+                # Without its closing event the reply may be cut short, for example in the
+                # middle of a tool call's arguments, so it must not count as an answer.
+                raise ResponsesStreamInterruptedError(
+                    _missing_closing_event_message(response, reader),
+                    reason=ResponsesStreamInterruptedError.MISSING_CLOSING_EVENT,
+                    partial=parser.partial_output(),
+                )
 
     async def aclose(self) -> None:
         """Close the HTTP client this transport owns, if one has been created.
@@ -343,3 +382,101 @@ class OpenAIAccountResponsesTransport:
                 ),
             )
         return httpx.AsyncClient(**kwargs)
+
+
+class _SSEBlockReader:
+    """Split a Responses stream body into SSE blocks (the lines between blank lines).
+
+    Lines end only at ``\\r\\n``, ``\\n`` or ``\\r``, as the SSE format says. httpx's
+    ``aiter_lines`` also splits at U+2028, U+2029, U+0085 and the other characters
+    ``str.splitlines`` treats as line breaks. JSON allows those unescaped inside strings,
+    so a valid event would be cut in two.
+    """
+
+    _LINE_BREAK = re.compile(r"\r\n|\r|\n")
+
+    def __init__(self) -> None:
+        self._line: list[str] = []
+        self._block: list[str] = []
+        # A "\r" ended the last piece, so a "\n" starting the next one belongs to it.
+        self._after_cr = False
+        # The start of the body and whether any event was read, for the missing-closing-event error.
+        self.body_start = ""
+        self.saw_event = False
+
+    def feed(self, text: str) -> list[list[str]]:
+        """Read the next piece of the body; return the blocks it completes."""
+        if len(self.body_start) < _BODY_SAMPLE_CHARS:
+            self.body_start += text[:_BODY_SAMPLE_CHARS - len(self.body_start)]
+        if self._after_cr and text.startswith("\n"):
+            # That "\r\n" is complete now, even if nothing else is left of this piece.
+            text = text[1:]
+            self._after_cr = False
+        if not text:
+            return []
+        self._after_cr = text.endswith("\r")
+        if "\n" not in text and "\r" not in text:
+            self._line.append(text)
+            return []
+        lines = self._LINE_BREAK.split("".join(self._line) + text)
+        self._line = [lines.pop()]
+        blocks: list[list[str]] = []
+        for line in lines:
+            if line:
+                self._block.append(line)
+            elif self._block:
+                blocks.append(self._block)
+                self._block = []
+        return blocks
+
+    def flush(self) -> list[str]:
+        """Return the lines of the last block, which had no blank line after it."""
+        line = "".join(self._line)
+        self._line = []
+        if line:
+            self._block.append(line)
+        block, self._block = self._block, []
+        return block
+
+
+def _parse_block(
+    parser: ResponsesStreamParser, reader: _SSEBlockReader, lines: list[str]
+) -> Optional[AssistantMessageChunk]:
+    """Parse one SSE block; blocks after the closing event are ignored, even garbled ones."""
+    if parser.finished:
+        if any(line.strip() and not line.startswith(":") for line in lines):
+            event_line = next((line for line in lines if line.startswith("event:")), "event: (none)")
+            logger.debug("Ignored a Responses stream event after the closing event (%s).", event_line[:100])
+        return None
+    event = parse_sse_block(lines)
+    if event is not None:
+        reader.saw_event = True
+    return parser.parse(event)
+
+
+def _read_error(exc: httpx.HTTPError, partial: Optional[AssistantMessageChunk]) -> ResponsesStreamInterruptedError:
+    """The broken-stream error for an error while the body was being read."""
+    detail = str(exc).strip()
+    described = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+    if isinstance(exc, httpx.DecodingError):
+        return ResponsesStreamInterruptedError(
+            f"Responses stream body could not be decoded before the response finished ({described}).",
+            reason=ResponsesStreamInterruptedError.GARBLED_EVENT,
+            partial=partial,
+        )
+    return ResponsesStreamInterruptedError(
+        f"Responses stream connection was lost or timed out before the response finished ({described}).",
+        reason=ResponsesStreamInterruptedError.CONNECTION_LOST,
+        partial=partial,
+    )
+
+
+def _missing_closing_event_message(response: httpx.Response, reader: _SSEBlockReader) -> str:
+    message = "Responses stream ended before its closing event (response.completed)."
+    if reader.saw_event:
+        return message
+    # Nothing was read as an event: the reply is probably not an event stream (an error body,
+    # a whole JSON reply, an HTML page), so show what it was.
+    content_type = response.headers.get("content-type") or "none"
+    body_start = " ".join(reader.body_start.split())
+    return f"{message} No event was received (content type: {content_type}; body starts with: {body_start!r})."

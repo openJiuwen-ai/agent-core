@@ -257,6 +257,8 @@ Inherits `BaseModelClient`, interfaces with OpenAI-compatible format APIs, uses 
 
 The client keeps process-wide caches of long-lived HTTP clients, bucketed by `api_key`, `api_base`, `verify_ssl` and `ssl_cert` (in Responses mode, one per event loop), so calls reuse connections. Use `connection_key` to compute a connection identity and `aclose` / `aclose_connections` to close the cached clients; a Responses client of another event loop that is still open is closed on that loop, without waiting for it, and one whose loop has closed is only dropped. With `use_shared_llm_http_client=False`, each call builds its own client and closes it afterwards.
 
+In Responses mode, a stream that breaks before `response.completed` (cut off, dropped or garbled) fails with a `MODEL_CALL_FAILED` error caused by `ResponsesStreamInterruptedError` (`openjiuwen.core.foundation.llm.utils`, with `reason` and `partial`); `OpenAIAccountModelClient` does the same.
+
 **Parameters**:
 
 * **model_config** (ModelRequestConfig): Model request parameters.
