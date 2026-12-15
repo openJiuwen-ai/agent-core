@@ -107,8 +107,8 @@ READ_FILE_PARAMS: Dict[str, Dict[str, str]] = {
     "offset": {
         "cn": "先跳过的行数，默认0表示从第1行读取。返回行号为原文件绝对行号；读完第N行后，使用offset=N继续。",
         "en": (
-            "Lines to skip (default 0). Results keep source line numbers; "
-            "after line N, continue with offset=N."
+            "Number of lines to skip; defaults to 0 (read from line 1). "
+            "Returned line numbers refer to the original file. After line N, continue with offset=N."
         ),
     },
     "limit": {

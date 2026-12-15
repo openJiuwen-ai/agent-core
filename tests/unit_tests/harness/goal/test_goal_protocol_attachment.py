@@ -212,6 +212,7 @@ async def test_no_goal_manager_skips_protocol_even_on_goal_run_kind() -> None:
 
 def test_init_inherits_goal_manager_from_agent() -> None:
     added: list[str] = []
+    removed: list[str] = []
     manager = object()
     agent = SimpleNamespace(
         prompt_attachment_manager=PromptAttachmentManager(),
@@ -219,6 +220,7 @@ def test_init_inherits_goal_manager_from_agent() -> None:
         agent_id="agent-1",
         ability_manager=SimpleNamespace(
             add_ability=lambda card, _tool: added.append(card.name),
+            remove_ability=removed.append,
         ),
     )
     rail = TaskCompletionRail()
@@ -227,6 +229,44 @@ def test_init_inherits_goal_manager_from_agent() -> None:
 
     assert rail._goal_manager is manager
     assert added == ["submit_goal_report", "get_current_goal"]
+    assert not rail.owns_goal_tools(agent)
+
+    rail.uninit(agent)
+
+    assert removed == added
+
+
+def test_goal_tool_ownership_tolerates_a_missing_ability_manager() -> None:
+    agent = SimpleNamespace(
+        goal_manager=object(),
+        ability_manager=SimpleNamespace(add_ability=lambda *_args: None, get=lambda _name: None),
+    )
+    rail = TaskCompletionRail()
+    rail.init(agent)
+    assert rail._goal_tools
+
+    assert not rail.owns_goal_tools(SimpleNamespace())
+    assert not rail.owns_goal_tools(SimpleNamespace(ability_manager=None))
+
+
+def test_uninit_preserves_a_replaced_goal_tool_card() -> None:
+    cards = {}
+    agent = SimpleNamespace(
+        goal_manager=object(),
+        ability_manager=SimpleNamespace(
+            add_ability=lambda card, _tool: cards.update({card.name: card}),
+            get=cards.get,
+            remove_ability=cards.pop,
+        ),
+    )
+    rail = TaskCompletionRail()
+    rail.init(agent)
+    replacement = object()
+    cards["get_current_goal"] = replacement
+
+    rail.uninit(agent)
+
+    assert cards == {"get_current_goal": replacement}
 
 
 def test_init_without_goal_manager_on_rail_or_agent_skips_tools() -> None:

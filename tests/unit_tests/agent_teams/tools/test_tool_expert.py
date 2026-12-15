@@ -1251,6 +1251,20 @@ def test_inline_member_offers_cli_fields_only_when_cli_kinds_are_declared(
 
 @pytest.mark.level0
 @pytest.mark.usefixtures("inline_members_on")
+def test_cli_agent_enum_lists_the_declared_kinds(db: TeamDatabase, catalog: FakeCatalog) -> None:
+    """The cli_agent enum is the declared kind set — the leader sees the legal values."""
+    kinds = [ExternalCliAgentSpec(cli_agent="claude"), ExternalCliAgentSpec(cli_agent="acme.my_agent")]
+    backend = _backend(db, *kinds)
+    teammate = SpawnTeammateTool(backend, make_translator("en")).card.input_params["properties"]
+    assert teammate["cli_agent"]["enum"] == ["acme.my_agent", "claude"]
+
+    tool = _scheduled_create_task(backend, catalog)
+    member = tool.card.input_params["properties"]["tasks"]["items"]["properties"]["member"]["properties"]
+    assert member["cli_agent"]["enum"] == ["acme.my_agent", "claude"]
+
+
+@pytest.mark.level0
+@pytest.mark.usefixtures("inline_members_on")
 @pytest.mark.parametrize("builtin_models", [[], [ExternalCliBuiltinModel(name="sonnet")]])
 def test_spawn_teammate_cli_fields_match_the_inline_member(
     db: TeamDatabase, catalog: FakeCatalog, builtin_models: list[ExternalCliBuiltinModel]

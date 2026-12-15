@@ -114,7 +114,9 @@ Skill 和子智能体编排均以 `graph.metadata.status=ready` 返回有效任�
 
 ## 管理构建与产物
 
-通过 `runtime.retrieval.status()` 和 `runtime.orchestration.status()` 查看索引与图的状态。两者都支持 `read()` 读取当前产物，关系图还可用 `read(version)` 读取指定版本。首次构建会绑定技能来源，旧版本留下的空图目录或仅含空发布锁的图目录可以继续使用。构建可传 `progress` 接收进度，用 `await cancel_build()` 取消。默认配置下，重建失败或取消时仍可读取上次成功发布的版本。
+通过 `runtime.retrieval.status()` 和 `runtime.orchestration.status()` 查看索引与图的状态。两者都支持 `read()` 读取当前产物，关系图还可用 `read(version)` 读取指定版本。首次构建会绑定技能来源，旧版本留下的空图目录或仅含空发布锁的图目录可以继续使用，检查时忽略普通的 Finder 元数据文件 `.DS_Store`。构建可传 `progress` 接收进度，用 `await cancel_build()` 取消。默认配置下，重建失败或取消时仍可读取上次成功发布的版本。
+
+分类树和图谱并发写同一指纹目录时，后到的构建会等待写入完成。等待期间可取消该构建，持锁任务可继续。增量构建取得锁后按现有规则复用指纹。
 
 如需随构建发布宿主附属文件，可传入 `prepare_artifact(version_dir)` 回调，在收到的目录中写入文件。
 

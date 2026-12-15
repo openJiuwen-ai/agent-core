@@ -60,7 +60,7 @@ from openjiuwen.core.session import InteractiveInput
 async def choose_delivery(state, *, group=False):
     from openjiuwen.agent_evolving.attribution.jev import JevClient
 
-    fallback = "steer" if group else "legacy"
+    fallback = "legacy"
     if not any(os.environ.get(key) for key in ("JEV_BASE_URL", "JEV_MODEL", "JEV_API_KEY")):
         return fallback
     try:
@@ -297,17 +297,8 @@ class MessageHandler(BaseCoordinationHandler):
                     )
                     resumed_by_leader = False
                     if stopped:
-                        meta = message_metadata(msg)
                         leader = await backend.resolve_leader_member_name() if backend is not None else None
-                        explicit_leader_input = (
-                            msg.from_member_name == leader and not getattr(msg, "broadcast", False)
-                            and not (
-                                isinstance(meta, dict) and (meta.get("template") or meta.get("type") == "group_chat")
-                            )
-                            and getattr(msg, "timestamp", 0) > stopped.get("timestamp", 0)
-                            and read_delivery(msg)[0] != "abort"
-                        )
-                        if not explicit_leader_input:
+                        if not self._can_resume(msg, leader, stopped):
                             continue
                         resumed_by_leader = True
                     approval_data = self._try_parse_approval_payload(msg)
@@ -399,8 +390,14 @@ class MessageHandler(BaseCoordinationHandler):
                         if mode == "drop":
                             delivered.append(msg)
                             continue
+                    group_mode = None
                     if not mode and not self._round.has_pending_interrupt():
                         mode = await self._mailbox_delivery_mode(member_name, msg)
+                        group_mode = mode
+                        if mode == "legacy":
+                            mode = "steer"
+                        elif mode == "direct":
+                            mode = "follow_up"
                     if mode == "follow_up" and target_tasks and not resumed_by_leader:
                         active = await self._active_task_versions(member_name)
                         if active.keys() & target_tasks.keys():
@@ -460,12 +457,31 @@ class MessageHandler(BaseCoordinationHandler):
                             self._round.set_leader_stop(stopped)
                         raise
                     delivered.extend([*merged, msg])
+                    if group_mode:
+                        try:
+                            await self._infra.message_manager.db.message.save_delivery_mode(
+                                msg.message_id, member_name, group_mode, {},
+                            )
+                        except Exception as exc:
+                            team_logger.warning("Group receipt {} unavailable: {}", msg.message_id, type(exc).__name__)
                     await self._observe_shown_revision(expanded)
             finally:
                 if delivered:
                     await self._infra.message_manager.mark_messages_read(delivered, member_name)
             if interrupted:
                 return
+
+    @staticmethod
+    def _can_resume(msg: Any, leader: str | None, stopped: dict) -> bool:
+        meta = message_metadata(msg)
+        return (
+            leader is not None and msg.from_member_name == leader
+            and not getattr(msg, "broadcast", False)
+            and not meta.get("template") and meta.get("type") != "group_chat"
+            and meta.get("delivery_source") != "system"
+            and getattr(msg, "timestamp", 0) > stopped.get("timestamp", 0)
+            and read_delivery(msg)[0] != "abort"
+        )
 
     async def _stop_for_abort(self, member_name: str, messages: list[Any]) -> bool:
         backend = self._infra.team_backend
@@ -485,7 +501,11 @@ class MessageHandler(BaseCoordinationHandler):
             # Install the barrier before cancellation so task-board events and
             # asynchronous completions cannot restart the stopped member.
             await self._round.cancel_agent()
-            discarded = messages[:index + 1]
+            # Only leader input arriving after this mailbox snapshot may resume work.
+            discarded = messages[:index + 1] + [
+                queued for queued in messages[index + 1:]
+                if self._can_resume(queued, leader, marker)
+            ]
             await self._infra.message_manager.mark_messages_read(discarded, member_name)
             team_logger.info("[{}] aborted; discarded {} pending mailbox inputs; waiting for leader",
                              member_name, len(discarded))
@@ -510,6 +530,7 @@ class MessageHandler(BaseCoordinationHandler):
         versions = {task.task_id: task.updated_at for task in active}
         body = getattr(msg, "content", "") or ""
         if not body.strip() or msg.from_member_name == member_name:
+            await self._record_broadcast_mode(msg.message_id, member_name, "drop", {})
             return "drop", {}
         snapshot_getter = getattr(self._round, "active_input_snapshot", None)
         snapshot = snapshot_getter() if callable(snapshot_getter) else None
@@ -526,16 +547,29 @@ class MessageHandler(BaseCoordinationHandler):
             ],
         })
         if mode == "legacy":
+            await self._record_broadcast_mode(
+                msg.message_id, member_name, "legacy", {},
+            )
             return None, {}
         if mode == "steer" and versions != await self._active_task_versions(member_name):
             team_logger.info("Broadcast {} for {} changed from steer to follow_up: task changed",
                              msg.message_id, member_name)
             mode = "follow_up"
-        if mode == "follow_up":
-            await self._infra.message_manager.db.message.save_delivery_mode(
-                msg.message_id, member_name, mode, versions,
-            )
+        await self._record_broadcast_mode(
+            msg.message_id, member_name, mode or "legacy", versions,
+        )
         return mode, versions
+
+    async def _record_broadcast_mode(self, message_id: str, member_name: str, mode: str, versions: dict) -> None:
+        try:
+            await self._infra.message_manager.db.message.save_delivery_mode(
+                message_id, member_name, mode, versions,
+            )
+        except Exception:
+            # A deferred decision is routing state; other modes are only observations.
+            if mode == "follow_up":
+                raise
+            team_logger.warning("Could not record broadcast mode {} for {}: {}", mode, member_name, message_id)
 
     async def _active_task_versions(self, member_name: str) -> dict:
         manager = self._infra.task_manager

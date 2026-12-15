@@ -216,7 +216,7 @@ async def test_members_without_an_agent_runtime_cannot_be_notified(group, member
 
 
 @pytest.mark.asyncio
-async def test_build_team_leader_with_default_teammate_role_cannot_be_notified(tmp_path):
+async def test_build_team_leader_row_cannot_be_notified(tmp_path):
     home = set_task_openjiuwen_home(tmp_path)
     token = set_session_id("session-real-leader-notify")
     db = TeamDatabase(DatabaseConfig(connection_string=":memory:"))
@@ -233,7 +233,7 @@ async def test_build_team_leader_with_default_teammate_role_cannot_be_notified(t
         leader_name = await backend.resolve_leader_member_name()
         leader_row = await db.member.get_member(leader_name, "group-real")
         assert leader_row is not None
-        assert leader_row.role == TeamRole.TEAMMATE.value
+        assert leader_row.role == TeamRole.LEADER.value
 
         result = await backend.append_group_message("user", "hello", client_message_id="hello-1", mentions=[])
         with pytest.raises(ValueError, match="Member cannot be notified"):

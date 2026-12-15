@@ -233,6 +233,27 @@ class TestTaskManager(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result), 3)  # parent + child + grandchild (with_children is recursive)
         self.assertEqual({t.task_id for t in result}, {"parent", "child", "grandchild"})
 
+    async def test_update_task_to_submitted_fires_notification(self):
+        """update_task re-submitting a task must fire the submitted callback"""
+        task = Task(
+            session_id="session1",
+            task_id="paused_task",
+            task_type="test_task",
+            description="Paused task",
+            priority=1,
+            status=TaskStatus.PAUSED
+        )
+        await self.task_manager.add_task(task)
+
+        notifications = []
+        self.task_manager.set_on_task_submitted(lambda: notifications.append("notify"))
+
+        task.status = TaskStatus.SUBMITTED
+        success = await self.task_manager.update_task(task)
+
+        self.assertTrue(success)
+        self.assertEqual(notifications, ["notify"])
+
     async def test_get_all_tasks(self):
         """Test getting all tasks when no filter is provided"""
         await self.task_manager.add_task(self.sample_tasks)
@@ -289,6 +310,36 @@ class TestTaskManager(unittest.IsolatedAsyncioTestCase):
         success = await self.task_manager.update_task(self.sample_task)
         self.assertFalse(success)
         self.assertNotIn("task1", self.task_manager.tasks)
+
+    async def test_update_task_stores_copy(self):
+        """update_task must not alias the caller's object: later external
+        mutation must not leak into internal state nor desync the priority
+        index (regression for update_task storing the passed object by
+        reference while add_task stores a copy)."""
+        self.sample_task.metadata = {}
+        await self.task_manager.add_task(self.sample_task)
+
+        self.sample_task.priority = 9
+        success = await self.task_manager.update_task(self.sample_task)
+        self.assertTrue(success)
+
+        stored = self.task_manager.tasks["task1"]
+        self.assertEqual(stored.priority, 9)
+
+        # Container fields must be isolated as well, not only scalars.
+        self.sample_task.metadata["x"] = 1
+        self.assertNotIn("x", stored.metadata)
+
+        # External mutation after the update must not leak into the manager.
+        self.sample_task.priority = 1
+        self.sample_task.status = TaskStatus.WORKING
+        self.assertEqual(self.task_manager.tasks["task1"].priority, 9)
+
+        # The priority index must track the updated priority.
+        by_new = await self.task_manager.get_task(TaskFilter(priority=9))
+        self.assertEqual([t.task_id for t in by_new], ["task1"])
+        by_old = await self.task_manager.get_task(TaskFilter(priority=1))
+        self.assertEqual([t.task_id for t in by_old], [])
 
     # ==================== Remove Task Tests ====================
     async def test_remove_task_by_id(self):
@@ -883,4 +934,137 @@ class TestTaskManager(unittest.IsolatedAsyncioTestCase):
         # Verify final state is consistent
         all_tasks = await self.task_manager.get_task(task_filter=None)
         self.assertGreaterEqual(len(all_tasks), 3)  # At least original 3 tasks
+
+    # ==================== Memory / copy optimization Tests ====================
+    async def test_get_task_deep_copy_false_returns_same_object(self):
+        await self.task_manager.add_task(self.sample_task)
+        tasks = await self.task_manager.get_task(
+            task_filter=TaskFilter(task_id="task1"),
+            deep_copy=False,
+        )
+        self.assertIs(tasks[0], self.task_manager.tasks["task1"])
+
+    async def test_get_task_deep_copy_true_returns_copy(self):
+        await self.task_manager.add_task(self.sample_task)
+        tasks = await self.task_manager.get_task(
+            task_filter=TaskFilter(task_id="task1"),
+            deep_copy=True,
+        )
+        self.assertIsNot(tasks[0], self.task_manager.tasks["task1"])
+        self.assertEqual(tasks[0].task_id, "task1")
+
+    async def test_list_task_views(self):
+        await self.task_manager.add_task(self.sample_tasks)
+        views = await self.task_manager.list_task_views(
+            task_filter=TaskFilter(status=TaskStatus.SUBMITTED)
+        )
+        self.assertEqual(len(views), 1)
+        self.assertEqual(views[0].task_id, "task1")
+        self.assertEqual(views[0].status, TaskStatus.SUBMITTED)
+
+    async def test_list_task_views_statuses_filter(self):
+        await self.task_manager.add_task(self.sample_tasks)
+        views = await self.task_manager.list_task_views(
+            task_filter=TaskFilter(
+                session_id="session1",
+                statuses=[TaskStatus.SUBMITTED, TaskStatus.WORKING],
+            )
+        )
+        self.assertEqual({v.task_id for v in views}, {"task1", "task2"})
+
+    async def test_prune_finished_keep_last(self):
+        tasks = []
+        for i in range(5):
+            tasks.append(
+                Task(
+                    session_id="session1",
+                    task_id=f"done_{i}",
+                    task_type="test_task",
+                    description=f"done {i}",
+                    priority=1,
+                    status=TaskStatus.COMPLETED,
+                )
+            )
+        await self.task_manager.add_task(tasks)
+        removed = await self.task_manager.prune_finished(keep_last=2)
+        self.assertEqual(removed, 3)
+        remaining = [
+            tid for tid, task in self.task_manager.tasks.items()
+            if task.status == TaskStatus.COMPLETED
+        ]
+        self.assertEqual(remaining, ["done_3", "done_4"])
+
+    async def test_update_terminal_shrinks_but_does_not_auto_prune(self):
+        self.task_manager.config = {
+            "default_task_priority": 1,
+            "task_history_limit": 1,
+            "task_description_max_chars": 8,
+        }
+        heavy = Task.model_construct(
+            session_id="session1",
+            task_id="deep_1",
+            task_type="deep_agent_task",
+            description="abcdefghijklmnop",
+            priority=1,
+            inputs=["payload"],
+            outputs=["chunk"],
+            status=TaskStatus.WORKING,
+            parent_task_id=None,
+            context_id=None,
+            input_required_fields=None,
+            error_message=None,
+            metadata=None,
+            extensions=None,
+        )
+        older = Task(
+            session_id="session1",
+            task_id="deep_0",
+            task_type="deep_agent_task",
+            description="old",
+            priority=1,
+            status=TaskStatus.COMPLETED,
+        )
+        await self.task_manager.add_task([older, heavy])
+        await self.task_manager.update_task_status("deep_1", TaskStatus.COMPLETED)
+
+        # Just-finished task must remain readable for event publish.
+        self.assertIn("deep_0", self.task_manager.tasks)
+        self.assertIn("deep_1", self.task_manager.tasks)
+        kept = self.task_manager.tasks["deep_1"]
+        self.assertEqual(kept.inputs, [])
+        self.assertEqual(kept.outputs, [])
+        self.assertEqual(kept.description, "abcdefgh")
+
+        removed = await self.task_manager.prune_finished(
+            keep_last=1, session_id="session1"
+        )
+        self.assertEqual(removed, 1)
+        self.assertNotIn("deep_0", self.task_manager.tasks)
+        self.assertIn("deep_1", self.task_manager.tasks)
+
+    async def test_remove_task_respects_statuses_filter(self):
+        await self.task_manager.add_task(self.sample_tasks)
+        await self.task_manager.remove_task(
+            task_filter=TaskFilter(
+                session_id="session1",
+                statuses=[TaskStatus.COMPLETED],
+            )
+        )
+        # session1 has submitted+working only in sample_tasks; completed is session2
+        self.assertIn("task1", self.task_manager.tasks)
+        self.assertIn("task2", self.task_manager.tasks)
+        self.assertIn("task3", self.task_manager.tasks)
+
+        await self.task_manager.remove_task(
+            task_filter=TaskFilter(
+                session_id="session2",
+                statuses=[TaskStatus.COMPLETED],
+            )
+        )
+        self.assertNotIn("task3", self.task_manager.tasks)
+        self.assertIn("task1", self.task_manager.tasks)
+
+    async def test_empty_statuses_rejected(self):
+        with self.assertRaises(Exception):
+            TaskFilter(session_id="session1", statuses=[])
 

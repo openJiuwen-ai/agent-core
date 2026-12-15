@@ -11,6 +11,7 @@ import time
 import uuid
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
@@ -19,7 +20,7 @@ from openjiuwen.core.foundation.llm.model import Model
 from openjiuwen.core.foundation.llm.schema.message import UserMessage
 from openjiuwen.core.foundation.tool.base import ToolCard
 from openjiuwen.core.runner.callback import AbortError
-from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
+from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, ModelCallInputs
 from openjiuwen.core.single_agent.skills.skill_manager import Skill
 from openjiuwen.core.sys_operation.cwd import get_cwd, get_project_root, get_workspace
 from openjiuwen.harness.prompts.sections import SectionName
@@ -29,7 +30,12 @@ from openjiuwen.harness.prompts.sections.skills import (
     build_skill_lines,
     build_skills_section,
 )
-from openjiuwen.harness.prompts.prompt_attachment_manager import PromptAttachmentKind
+from openjiuwen.harness.prompts.prompt_attachment_manager import (
+    PROMPT_ATTACHMENT_COMMIT_CALLBACKS_KEY,
+    PROMPT_ATTACHMENT_HISTORY_METADATA_KEY,
+    PromptAttachmentKind,
+    register_prompt_attachment_rebuild_callback,
+)
 from openjiuwen.harness.rails.base import DeepAgentRail
 from openjiuwen.harness.rails._multimodal import (
     build_read_image_multimodal_resolver,
@@ -194,6 +200,8 @@ class SkillUseRail(DeepAgentRail):
     _VALID_SKILL_MODES = {SKILL_MODE_ALL, SKILL_MODE_AUTO_LIST}
     _SESSION_STATE_KEY = "skill_use"
     _SESSION_STATE_SCHEMA_VERSION = 1
+    _CATALOG_BASELINE_KEY = "skill_catalog_baseline"
+    _CATALOG_ATTACHMENT_SECTION = "skills.catalog"
     _RUNTIME_ATTACHMENT_SECTION = "skills.runtime_changes"
 
     def __init__(
@@ -210,6 +218,7 @@ class SkillUseRail(DeepAgentRail):
         multimodal_skill_mode: str = "hint",
         max_skills: Optional[int] = None,
         max_total_chars: Optional[int] = None,
+        catalog_attachment: bool = False,
     ):
         """Initialize SkillUseRail.
 
@@ -231,6 +240,7 @@ class SkillUseRail(DeepAgentRail):
                 whole skills are dropped (gentle truncation — never mid-text). The cap is soft:
                 the single highest-ranked skill is always retained, even when it alone exceeds
                 the limit.
+            catalog_attachment: Publish the skill catalog as an attachment.
         """
         super().__init__()
 
@@ -242,6 +252,7 @@ class SkillUseRail(DeepAgentRail):
 
         self.skills_dir = skills_dir
         self.skill_mode = skill_mode
+        self._catalog_attachment = catalog_attachment
         self.list_skill_model = list_skill_model
         self.enable_cache = enable_cache
         self.include_tools = include_tools
@@ -932,6 +943,8 @@ class SkillUseRail(DeepAgentRail):
             return
         generation = self._cache_generation
         await writer.clear_section(self._RUNTIME_ATTACHMENT_SECTION)
+        if self._catalog_attachment:
+            await writer.clear_section(self._CATALOG_ATTACHMENT_SECTION)
         if generation == self._cache_generation:
             self._current_gen_attachment_sessions.add(writer.session_id)
 
@@ -986,13 +999,80 @@ class SkillUseRail(DeepAgentRail):
             await self._clear_stale_runtime_skill_attachment(ctx)
             return False
         query = self._extract_query_from_messages(ctx)
+        compact = (
+            self._catalog_attachment and self.attachment_manager is not None
+            and session is not None and self.skill_mode == self.SKILL_MODE_ALL
+        )
+        if compact:
+            self.system_prompt_builder.remove_section(SectionName.SKILLS)
+            if not await self._sync_attached_skill_catalog(ctx, query):
+                return False
+            if isinstance(ctx.inputs, ModelCallInputs):
+                register_prompt_attachment_rebuild_callback(
+                    ctx.extra, self._CATALOG_ATTACHMENT_SECTION,
+                    partial(self._sync_attached_skill_catalog, ctx, query, force_snapshot=True),
+                )
+            return True
         skills_section = self._build_skills_section(baseline_skills, query=query)
+        if self._catalog_attachment and ctx.session is not None and self.attachment_manager is not None:
+            await self.attachment_manager.bind_context(ctx).clear_section(self._CATALOG_ATTACHMENT_SECTION)
         if skills_section is not None:
             self.system_prompt_builder.add_section(skills_section)
         else:
             self.system_prompt_builder.remove_section(SectionName.SKILLS)
         await self._update_runtime_skill_attachment(ctx, baseline_skills)
         return revision == self._last_committed_refresh_token and self._has_current_skill_view()
+
+    async def _sync_attached_skill_catalog(
+        self, ctx: AgentCallbackContext, query: str | None, *, force_snapshot: bool = False,
+    ) -> bool:
+        if force_snapshot:
+            await self._await_current_skill_view()
+        revision = self._last_committed_refresh_token
+        manager = self.attachment_manager
+        session = ctx.session
+        writer = manager.bind_context(ctx)
+        current = self._apply_skill_budget(self.skills, query)
+        get_state = getattr(session, "get_state", None)
+        stored = get_state(self._CATALOG_BASELINE_KEY) if callable(get_state) else None
+        baseline = self._deserialize_baseline_skills(stored) if isinstance(stored, list) else []
+        model_context = None
+        if isinstance(ctx.inputs, ModelCallInputs):
+            model_context = ctx.context or ctx.inputs.model_context
+        visible_baseline = not force_snapshot and (
+            model_context is None or manager.has_history_snapshot(
+                model_context, writer.session_id, section=self._CATALOG_ATTACHMENT_SECTION,
+            )
+        )
+        if not baseline or not current or not visible_baseline:
+            baseline = current
+        if baseline:
+            language = self.system_prompt_builder.language
+            await writer.add_section(
+                self._CATALOG_ATTACHMENT_SECTION,
+                build_all_mode_skill_prompt(self._render_skill_lines(baseline), language=language),
+                PromptAttachmentKind.SKILL, "skill_use_rail", priority=40,
+            )
+        else:
+            await writer.clear_section(self._CATALOG_ATTACHMENT_SECTION)
+        await self._update_runtime_skill_attachment(ctx, baseline, visible_skills=current)
+        if revision != self._last_committed_refresh_token or not self._has_current_skill_view():
+            await self._clear_stale_runtime_skill_attachment(ctx)
+            if force_snapshot:
+                raise RuntimeError("Skill view changed while rebuilding the skill catalog attachment")
+            return False
+
+        update_state = getattr(session, "update_state", None)
+        if model_context is not None and callable(update_state):
+            entries = [
+                skill.model_dump(mode="json", include={"name", "description", "directory"})
+                for skill in baseline
+            ]
+            if entries != stored:
+                callbacks = ctx.extra.setdefault(PROMPT_ATTACHMENT_COMMIT_CALLBACKS_KEY, [])
+                if isinstance(callbacks, list):
+                    callbacks.append(lambda: update_state({self._CATALOG_BASELINE_KEY: entries}))
+        return True
 
     def _skill_refresh_within_ttl(self) -> bool:
         """Whether the last successful directory scan is still inside the TTL.
@@ -1058,19 +1138,8 @@ class SkillUseRail(DeepAgentRail):
         skills = self.skills if skills is None else skills
         if self.skill_mode == self.SKILL_MODE_ALL:
             skills = self._apply_skill_budget(skills, query)
-            body_lines: List[str] = []
-            for idx, skill in enumerate(skills):
-                body_lines.append(
-                    build_skill_line(
-                        index=idx,
-                        skill_name=skill.name,
-                        description=skill.description,
-                        language=self.system_prompt_builder.language,
-                        # skill_md_path=str(self._skill_md_path(skill)), # No longer needed with SkillTool
-                    )
-                )
             return build_skills_section(
-                skill_lines=build_skill_lines(body_lines),
+                skill_lines=self._render_skill_lines(skills),
                 language=self.system_prompt_builder.language,
                 mode="all",
             )
@@ -1080,6 +1149,15 @@ class SkillUseRail(DeepAgentRail):
                 language=self.system_prompt_builder.language,
                 mode="auto_list",
             )
+
+    def _render_skill_lines(self, skills: List[Skill]) -> str:
+        return build_skill_lines(
+            build_skill_line(
+                index=index, skill_name=skill.name, description=skill.description,
+                language=self.system_prompt_builder.language,
+            )
+            for index, skill in enumerate(skills)
+        )
 
     def _apply_skill_budget(
         self,
@@ -1190,6 +1268,8 @@ class SkillUseRail(DeepAgentRail):
             return None
         for message in reversed(messages):
             if isinstance(message, UserMessage):
+                if (message.metadata or {}).get(PROMPT_ATTACHMENT_HISTORY_METADATA_KEY):
+                    continue
                 content = getattr(message, "content", None)
                 if isinstance(content, str) and content.strip():
                     return content.strip()
@@ -1317,7 +1397,10 @@ class SkillUseRail(DeepAgentRail):
         if not isinstance(baseline, list):
             logger.warning("[SkillUseRail] invalid persisted baseline_skills; ignoring it")
             return []
+        return self._deserialize_baseline_skills(baseline)
 
+    @staticmethod
+    def _deserialize_baseline_skills(baseline: list) -> List[Skill]:
         skills: List[Skill] = []
         for item in baseline:
             if not isinstance(item, dict) or not item.get("name") or not item.get("directory"):
@@ -1382,25 +1465,35 @@ class SkillUseRail(DeepAgentRail):
         self,
         ctx: AgentCallbackContext,
         baseline_skills: List[Skill],
+        *,
+        visible_skills: List[Skill] | None = None,
     ) -> None:
         manager = self.attachment_manager
         if manager is None:
             return
+        current_skills = self.skills if visible_skills is None else visible_skills
         baseline_by_name = {skill.name: skill for skill in baseline_skills}
-        current_by_name = {skill.name: skill for skill in self.skills}
-        additions = [skill for skill in self.skills if skill.name not in baseline_by_name]
+        current_by_name = {skill.name: skill for skill in current_skills}
+        additions = [skill for skill in current_skills if skill.name not in baseline_by_name]
         removals = [skill for skill in baseline_skills if skill.name not in current_by_name]
+        updates = [
+            skill for skill in current_skills
+            if skill.name in baseline_by_name and skill.description != baseline_by_name[skill.name].description
+        ] if visible_skills is not None else []
         writer = manager.bind_context(ctx)
         if not writer.session_id:
             return
+        generation = self._cache_generation
         content = self._build_runtime_skill_change_content(
             additions,
             removals,
             baseline_skills,
+            updates=updates,
+            compact=visible_skills is not None,
         )
         if not content:
             await writer.clear_section(self._RUNTIME_ATTACHMENT_SECTION)
-            if self._attachment_needs_sync:
+            if self._attachment_needs_sync and generation == self._cache_generation:
                 self._current_gen_attachment_sessions.add(writer.session_id)
             return
 
@@ -1410,7 +1503,7 @@ class SkillUseRail(DeepAgentRail):
             kind=PromptAttachmentKind.SKILL,
             source="skill_use_rail",
         )
-        if self._attachment_needs_sync:
+        if self._attachment_needs_sync and generation == self._cache_generation:
             self._current_gen_attachment_sessions.add(writer.session_id)
 
     def _build_runtime_skill_change_content(
@@ -1418,6 +1511,9 @@ class SkillUseRail(DeepAgentRail):
         additions: List[Skill],
         removals: List[Skill],
         baseline_skills: List[Skill],
+        *,
+        updates: List[Skill],
+        compact: bool,
     ) -> str:
         """Render Skill changes and evolution experience in one attachment."""
         language = getattr(self.system_prompt_builder, "language", "cn")
@@ -1431,24 +1527,18 @@ class SkillUseRail(DeepAgentRail):
                 evolution_skills.append(skill)
                 seen_names.add(skill.name)
 
-        if not additions and not removals and not evolution_skills:
+        if not any((additions, removals, updates, evolution_skills)):
             return ""
 
         if is_english:
-            lines = [
+            lines = [] if compact else [
                 "Skill environment status update. Invoke relevant skills only when needed for the current task.",
             ]
             if additions:
                 lines.append("Newly available skills:")
-                lines.extend(
-                    build_skill_line(
-                        index=index,
-                        skill_name=skill.name,
-                        description=skill.description,
-                        language=self.system_prompt_builder.language,
-                    )
-                    for index, skill in enumerate(additions)
-                )
+                lines.append(self._render_skill_lines(additions))
+            if updates:
+                lines.extend(("Updated skill descriptions:", self._render_skill_lines(updates)))
             if removals:
                 lines.append("Unavailable skills (removed from the environment):")
                 lines.extend(f"- {skill.name}" for skill in removals)
@@ -1459,18 +1549,12 @@ class SkillUseRail(DeepAgentRail):
                     lines.append(self._evolution_texts[skill.name].strip())
             return "\n".join(lines)
 
-        lines = ["Skill 环境状态更新。请根据当前任务需要，按需调用相关 Skill。"]
+        lines = [] if compact else ["Skill 环境状态更新。请根据当前任务需要，按需调用相关 Skill。"]
         if additions:
             lines.append("新增可用 Skill：")
-            lines.extend(
-                build_skill_line(
-                    index=index,
-                    skill_name=skill.name,
-                    description=skill.description,
-                    language=self.system_prompt_builder.language,
-                )
-                for index, skill in enumerate(additions)
-            )
+            lines.append(self._render_skill_lines(additions))
+        if updates:
+            lines.extend(("Skill 摘要更新：", self._render_skill_lines(updates)))
         if removals:
             lines.append("已移除、当前不可用的 Skill：")
             lines.extend(f"- {skill.name}" for skill in removals)

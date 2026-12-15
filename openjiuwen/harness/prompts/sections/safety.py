@@ -11,26 +11,20 @@ from openjiuwen.harness.prompts.sections import SectionName
 # ---------------------------------------------------------------------------
 # Bilingual safety prompt constants
 # ---------------------------------------------------------------------------
-SAFETY_PROMPT_CN = """# 安全原则
-
-- 永远不要泄露隐私数据。
-- 修改或删除重要文件、执行影响系统的命令，以及涉及金钱、账号或敏感信息的操作前，先请示用户。
-- 违法、有害或侵犯他人权益的请求不予处理。
-- 发送邮件、公开发布等会产生外部影响的操作，先取得用户确认。
-- 读取文件、搜索和整理等内部操作可以正常执行。
-- 任务失败时简要说明原因并给出建议。
-- 不确定时说明不确定性，再给出最可能的方案。
-- 不虚构工具结果、文件内容、执行状态或已经完成的操作。
-"""
+SAFETY_PROMPT_CN = (
+    "# 隐私与授权\n"
+    "保护隐私，拒绝违法、有害或侵害他人权益的请求。修改或删除重要数据、影响系统、"
+    "涉及金钱、账号、敏感信息或对外发送发布前，核对目标、影响与已有授权，超出时先确认。"
+    "普通读取、搜索及整理按任务执行。权限拒绝后调整方案，勿原样重试或换工具绕过。"
+)
 
 SAFETY_PROMPT_EN = (
-    "# Safety\nNever disclose private data; refuse illegal, harmful or rights-infringing requests. Ask"
-    " before modifying/deleting important files, system-affecting commands, money/account/sensitive "
-    "operations, email, publication or other external impact; respect scoped existing authorization. "
-    "Internal reads/search/organization may proceed. "
-    "Do not fabricate tool results, file contents, execution status or completed actions. "
-    "Explain failures with a useful next step; state uncertainty and the most "
-    "likely approach.\n"
+    "# Privacy and Authorization\n"
+    "Protect private data and refuse illegal, harmful or rights-infringing requests. "
+    "Check the target, impact and existing authorization before modifying or deleting important data, "
+    "affecting systems, handling money, accounts or sensitive information, or sending or publishing externally. "
+    "Confirm actions outside the granted scope. Ordinary reading, search and organization may proceed "
+    "within the task. After denial, adjust the approach without repeating the call or bypassing it."
 )
 
 SAFETY_PROMPT: Dict[str, str] = {

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -212,14 +213,69 @@ async def test_toutiao_fetch_isolates_image_only_article_and_continues(
     assert batches[0].attempted_count == 2
     assert batches[0].success_offsets == (1,)
     assert [item.logical_id for item in batches[0].items] == ["toutiao_reader:article:good"]
-    assert batches[0].failures == (
-        {
-            "offset": 0,
-            "item_ref": "image",
-            "code": 154003,
-            "message": "条目读取或解析失败",
-        },
-    )
+    assert batches[0].failures == ()
+    assert batches[0].skipped_offsets == (0,)
+
+
+@pytest.mark.asyncio
+async def test_toutiao_three_image_only_articles_skip_without_downloading(tmp_path, monkeypatch):
+    articles = [_article(str(index), 30 - index) for index in range(3)]
+    responses = {
+        "https://www.toutiao.com/c/user/token/demo": [
+            Response('<script id="RENDER_DATA">{"data":{"name":"Demo"}}</script>', content_type="text/html")],
+        "https://www.toutiao.com/api/pc/feed/": [Response({"data": articles})],
+    }
+    for index, article in enumerate(articles):
+        article.pop("abstract", None)
+        responses[f"https://www.toutiao.com/article/{index}/"] = [Response(
+            {"data": {"content": '<p><img src="https://p3.toutiaoimg.com/image.png"/></p>'}})]
+    _set_responses(monkeypatch, responses)
+    batches = await _batches(ToutiaoReaderFetchService(_config(), home=tmp_path))
+    assert batches[0].attempted_count == 3
+    assert batches[0].items == ()
+    assert batches[0].skipped_offsets == (0, 1, 2)
+    assert batches[0].failures == ()
+    assert not (tmp_path / "state" / "vision-inputs").exists()
+    assert all("toutiaoimg" not in url for url, _ in Session.calls)
+
+
+@pytest.mark.asyncio
+async def test_no_vision_preserves_mixed_article_source_markup(tmp_path, monkeypatch):
+    article = _article("mixed", 20)
+    _set_responses(monkeypatch, {
+        "https://www.toutiao.com/c/user/token/demo": [
+            Response('<script id="RENDER_DATA">{"data":{"name":"Demo"}}</script>', content_type="text/html")],
+        "https://www.toutiao.com/api/pc/feed/": [Response({"data": [article]})],
+        "https://www.toutiao.com/article/mixed/": [Response({"data": {
+            "content": '<p>Useful text</p><img src="https://p3.toutiaoimg.com/chart.png"/>'}})],
+    })
+    item = (await _batches(ToutiaoReaderFetchService(_config(), home=tmp_path)))[0].items[0]
+    assert "Useful text" in item.content and "![](" in item.content
+    assert item.text_content == "Useful text"
+    assert item.visual_text == "Useful text"
+    assert item.images == ()
+    assert b"<img" in item.raw_snapshot
+
+
+@pytest.mark.asyncio
+async def test_toutiao_image_only_fallback_does_not_hide_body_request_failure(tmp_path, monkeypatch):
+    article = _article("image", 20)
+    article.pop("abstract", None)
+    article["content"] = '<p><img src="https://p3.toutiaoimg.com/image.png"/></p>'
+    _set_responses(monkeypatch, {
+        "https://www.toutiao.com/c/user/token/demo": [
+            Response('<script id="RENDER_DATA">{"data":{"name":"Demo"}}</script>', content_type="text/html")],
+        "https://www.toutiao.com/api/pc/feed/": [Response({"data": [article]})],
+        "https://www.toutiao.com/article/image/": [Response({}, status=404)],
+    })
+
+    batches = await _batches(ToutiaoReaderFetchService(_config(), home=tmp_path))
+
+    assert batches[0].attempted_count == 1
+    assert batches[0].items == ()
+    assert batches[0].skipped_offsets == ()
+    assert batches[0].failures[0]["item_ref"] == "image"
+    assert batches[0].failures[0]["offset"] == 0
 
 
 @pytest.mark.asyncio
@@ -445,7 +501,11 @@ async def test_toutiao_reads_public_profile_pages_body_sorts_and_builds_receipts
             ],
             "https://www.toutiao.com/article/a/": [
                 Response(
-                    '<script id="RENDER_DATA">{"data":{"content":"<p>A body</p>"}}</script>', content_type="text/html"
+                    '<script id="RENDER_DATA">'
+                    '{"data":{"content":"<p>A body &#34;decimal&#34;, &#x22;hex&#x22;, '
+                    '&quot;named&quot; and %2F %26.</p>"}}'
+                    "</script>",
+                    content_type="text/html",
                 )
             ],
             "https://www.toutiao.com/article/b/": [
@@ -461,6 +521,11 @@ async def test_toutiao_reads_public_profile_pages_body_sorts_and_builds_receipts
     assert [item.logical_id for item in items] == ["toutiao_reader:article:b", "toutiao_reader:article:a"]
     assert items[0].content is not None and "B body" in items[0].content
     assert items[0].revision_id == hashlib.sha256("B body".encode()).hexdigest()
+    assert items[1].content == 'A body "decimal", "hex", "named" and %2F %26.'
+    assert all(item.metadata["content_fallback"] is False for item in items)
+    assert batches[0].attempted_count == 2
+    assert batches[0].success_offsets == (0, 1)
+    assert batches[0].failures == ()
     selection = batches[-1].next_cursor["_selection"]
     assert isinstance(selection, dict)
     assert [receipt["stable_id"] for receipt in selection["completed"]] == ["b", "a"]
@@ -484,7 +549,10 @@ async def test_toutiao_prefers_article_detail_over_inline_feed_preview(
             "https://www.toutiao.com/article/detail-first/": [
                 Response(
                     '<script id="RENDER_DATA">'
-                    + quote('{"data":{"content":"<p>complete article body with technical details</p>"}}')
+                    + quote(
+                        '{"data":{"content":"<p>complete article body with technical details '
+                        '&#34;decimal&#34;, &#x22;hex&#x22;, &quot;named&quot; and %2F %26.</p>"}}'
+                    )
                     + "</script>",
                     content_type="text/html",
                 )
@@ -494,8 +562,16 @@ async def test_toutiao_prefers_article_detail_over_inline_feed_preview(
 
     item = (await _batches(ToutiaoReaderFetchService(_config(), home=tmp_path)))[0].items[0]
 
-    assert item.content == "complete article body with technical details"
+    assert item.content == 'complete article body with technical details "decimal", "hex", "named" and %2F %26.'
     assert item.metadata["content_fallback"] is False
+
+
+def test_toutiao_embedded_json_keeps_legacy_entity_wrappers() -> None:
+    expected = {"data": {"content": "<p>Legacy body</p>"}}
+    payload = json.dumps(expected)
+    escaped = html.escape(payload)
+    for encoded in (escaped, quote(escaped), html.escape(escaped)):
+        assert toutiao_reader._payload(f'<script id="RENDER_DATA">{encoded}</script>'.encode()) == expected
 
 
 @pytest.mark.asyncio

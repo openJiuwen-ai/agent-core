@@ -284,6 +284,7 @@ class _SandboxTodoGateway:
         self.read_error = None
         self.write_error = None
         self.concurrent_item = None
+        self.allow_unconditional = False
 
     async def invoke(self, op_type, method, **params):
         assert op_type == "fs"
@@ -309,7 +310,10 @@ class _SandboxTodoGateway:
                 self.concurrent_item = None
             condition = params["options"]
             current = self.files.get(path)
-            if condition.get("create_if_absent"):
+            if condition is None:
+                assert self.allow_unconditional
+                conflict = False
+            elif condition.get("create_if_absent"):
                 conflict = current is not None
             else:
                 assert "expected_content_sha256" in condition
@@ -433,6 +437,66 @@ def test_todo_rejects_backends_without_atomic_conditional_writes(sandbox_todo_st
     with pytest.raises(ValueError, match="atomic conditional writes"):
         TodoWriteTool("/sandbox/todos", operation=operation)
     assert gateway.files == {}
+
+
+@pytest.mark.asyncio
+async def test_sandbox_todo_serializes_whole_updates_with_host_lock(sandbox_todo_store):
+    _, operation, gateway = sandbox_todo_store
+    operation.fs().supports_conditional_write = False
+    gateway.allow_unconditional = True
+    lock = asyncio.Lock()
+    first = TodoWriteTool("/sandbox/todos", operation=operation, storage_lock=lambda _path: lock)
+    second = TodoWriteTool("/sandbox/todos", operation=operation, storage_lock=lambda _path: lock)
+
+    created = await first.invoke({"todos": [_todo()]}, session=_session())
+    revision = created["revision"]
+    variants = [dict(_todo(), content="first update"), dict(_todo(), content="second update")]
+    results = await asyncio.gather(
+        first.invoke({"todos": [variants[0]], "revision": revision}, session=_session()),
+        second.invoke({"todos": [variants[1]], "revision": revision}, session=_session()),
+    )
+
+    winner, = [result for result in results if not result.get("conflict")]
+    conflict, = [result for result in results if result.get("conflict")]
+    assert conflict["revision"] == winner["revision"]
+    assert await second.load_snapshot(_session().get_session_id()) == winner
+    writes = [request for method, request in gateway.calls if method == "write_file"]
+    assert len(writes) == 2
+    assert all(request["options"] is None for request in writes)
+
+
+@pytest.mark.asyncio
+async def test_sandbox_todo_holds_host_lock_until_cancelled_write_finishes(sandbox_todo_store, monkeypatch):
+    _, operation, gateway = sandbox_todo_store
+    operation.fs().supports_conditional_write = False
+    gateway.allow_unconditional = True
+    lock = asyncio.Lock()
+    tool = TodoWriteTool("/sandbox/todos", operation=operation, storage_lock=lambda _path: lock)
+    write_started = asyncio.Event()
+    allow_write = asyncio.Event()
+    invoke = gateway.invoke
+
+    async def slow_gateway(op_type, method, **params):
+        if method == "write_file":
+            write_started.set()
+            await allow_write.wait()
+        return await invoke(op_type, method, **params)
+
+    monkeypatch.setattr(gateway, "invoke", slow_gateway)
+    writer = asyncio.create_task(tool.invoke({"todos": [_todo()]}, session=_session()))
+    await asyncio.wait_for(write_started.wait(), timeout=1)
+    writer.cancel()
+    await asyncio.sleep(0)
+    try:
+        assert lock.locked()
+        assert not writer.done()
+    finally:
+        allow_write.set()
+        with pytest.raises(asyncio.CancelledError):
+            await writer
+
+    assert not lock.locked()
+    assert await tool.load_snapshot(_session().get_session_id()) is not None
 
 
 @pytest.mark.usefixtures("close_todo_storage_locks")

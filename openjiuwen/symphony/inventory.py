@@ -43,10 +43,15 @@ def _entries_without_finder_metadata(directory: Path) -> list[Path]:
 
 def _is_unbound_graph_scaffold(path: Path) -> bool:
     """Recognize the directory and lock left by older snapshot readers."""
-    directory = path.lstat()
-    if not stat.S_ISDIR(directory.st_mode) or _is_reparse_point(directory):
-        return False
-    for entry in path.iterdir():
+    try:
+        directory = path.lstat()
+        if not stat.S_ISDIR(directory.st_mode) or _is_reparse_point(directory):
+            return False
+        entries = _entries_without_finder_metadata(path)
+    except FileNotFoundError:
+        # The graph entry was removed after the runtime directory was listed.
+        return True
+    for entry in entries:
         if entry.name != ".publish.lock":
             return False
         try:

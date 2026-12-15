@@ -3,6 +3,7 @@
 
 """Unit tests for AgentTeam module"""
 
+import json
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from unittest.mock import (
 )
 
 import pytest
+from openjiuwen.core.sys_operation.config import LocalWorkConfig
 import pytest_asyncio
 
 from openjiuwen.agent_teams.agent.agent_configurator import _validate_member_worktree_isolation
@@ -218,6 +220,7 @@ class TestApprovePlan:
         submit_result = await member_task_manager.submit_plan(
             task.task_id,
             plan_path=str(plan_path),
+            work_config=LocalWorkConfig(),
         )
         assert submit_result["success"] is True
         return task, submit_result["plan_id"]
@@ -751,6 +754,7 @@ class TestCancelTask:
         assert len(messages) == 1
         message = messages[0]
         assert "cancelled" in message.content.lower()
+        assert json.loads(message.meta)["delivery_source"] == "system"
         assert "Test Task" in message.content
         assert message.from_member_name == "leader1"
         assert message.to_member_name == "member1"

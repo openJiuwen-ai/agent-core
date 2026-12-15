@@ -174,7 +174,6 @@ async def test_member_evolution_captures_scheduled_harness_round(tmp_path, monke
         harness = NativeHarness(
             DeepAgentSpec(card=card, model=model_config, enable_sys_operation=False),
             extra_rails=[TeamObservabilityRail(), AgentObservabilityRail(), rail],
-            is_team_agent=True,
         )
         harness_cleanup.push_async_callback(harness.stop)
         session = Session(session_id=session_id, card=card)

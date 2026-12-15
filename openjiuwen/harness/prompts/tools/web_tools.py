@@ -10,10 +10,14 @@ from openjiuwen.harness.prompts.tools.base import ToolMetadataProvider
 
 def _schema_free_search(lang: str) -> Dict[str, Any]:
     desc = {
-        "cn": "搜索查询文本。保留实体及意图（例如股票代码和股价）；需要时添加日期，但日期关键词不能替代来源时间核验。",
+        "cn": (
+            "保留查询的实体及意图。时效查询按本轮可信时间按需加日期，优先遵循用户指定的历史区间。"
+            "日期关键词不能替代来源时间核验。"
+        ),
         "en": (
             "Free search query with the entity and intent (for example a ticker and stock price). "
-            "Add dates when useful; date keywords do not verify source freshness."
+            "For time-sensitive queries, add dates when useful based on a trusted timestamp for this turn. "
+            "Honor a user-specified historical range. Date keywords do not verify source freshness."
         ),
     }[lang]
     max_desc = {"cn": "最大结果数（1-20）。", "en": "Maximum number of results (1-20)."}[lang]
@@ -130,14 +134,16 @@ class PaidSearchMetadataProvider(ToolMetadataProvider):
             "cn": (
                 "配置 API 时这是首选联网搜索工具；对搜索、最新、当前信息任务应先调用 paid_search，再考虑 free_search 兜底。"
                 f"付费搜索，可用 provider={choices}；优先使用 auto，不要指定未列出的供应商。"
-                "当用户询问最新、当前、今年、实时、近期等信息时，query 必须使用系统提示中的当前年份或日期；"
+                "查询最新、当前、今年、实时或近期信息时，在 query 中用本轮可信时间的年份或日期。"
+                "用户指定历史区间时按该区间查询；缺少可信时间时先确认日期。"
             ),
             "en": (
                 f"Paid search with provider={choices}. Prefer auto; do not select unlisted providers. "
                 "When available, this is the preferred web search tool; call it before free_search for search, latest, "
                 "current, or recent-information tasks. "
-                "For latest/current/this-year/recent information, the query must use the current year "
-                "or date from the system prompt. "
+                "For latest/current/this-year/recent information, put the year or date from this turn's "
+                "trusted timestamp in the query. Honor a user-specified historical range. "
+                "Establish the date first if no trusted timestamp is available."
             ),
         }[language]
 

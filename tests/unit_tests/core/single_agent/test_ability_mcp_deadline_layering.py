@@ -206,7 +206,7 @@ def test_timeout_error_carries_client_message(monkeypatch, registered: bool) -> 
     text = _timeout_text(asyncio.run(_run()))
 
     assert client.expired == "client"
-    assert f"Tool 'solve' timed out after {_CARD_TIMEOUT_SECONDS}s" in text
+    assert f"Tool 'solve' execution failed: timed out after {_CARD_TIMEOUT_SECONDS}s" in text
     assert "stdio call_tool 'solve' did not complete within 0.3s" in text
 
 
@@ -226,7 +226,9 @@ def test_timeout_error_falls_back_when_client_message_is_empty(monkeypatch, regi
     text = _timeout_text(asyncio.run(_run()))
 
     assert client.expired == "client"
-    assert text == f"Tool 'solve' timed out after {_CARD_TIMEOUT_SECONDS}s"
+    assert text == (
+        f"Tool 'solve' execution failed: timed out after {_CARD_TIMEOUT_SECONDS}s."
+    )
 
 
 @pytest.mark.parametrize("registered", [True, False], ids=["registered", "resource_mgr_fallback"])
@@ -316,9 +318,14 @@ _JITTER_SECONDS = 0.25
             _CARD_TIMEOUT_SECONDS,
             _CARD_TIMEOUT_SECONDS,
             0.05,
-            f"Tool 'solve' timed out after {_CARD_TIMEOUT_SECONDS}s",
+            f"Tool 'solve' execution failed: timed out after {_CARD_TIMEOUT_SECONDS}s.",
         ),
-        (None, _HARD_LIMIT_SECONDS, 1.0, f"Tool 'solve' timed out after {_HARD_LIMIT_SECONDS}s"),
+        (
+            None,
+            _HARD_LIMIT_SECONDS,
+            1.0,
+            f"Tool 'solve' execution failed: timed out after {_HARD_LIMIT_SECONDS}s.",
+        ),
     ],
     ids=["declared_budget", "exempt_hard_limit"],
 )
@@ -422,6 +429,6 @@ def test_real_stdio_client_reports_its_own_timeout_through_the_manager(monkeypat
     text = _timeout_text(asyncio.run(_run()))
 
     assert text == (
-        f"Tool 'solve' timed out after {_CARD_TIMEOUT_SECONDS}s "
-        f"(stdio call_tool 'solve' did not complete within {_CARD_TIMEOUT_SECONDS:g}s)"
+        f"Tool 'solve' execution failed: timed out after {_CARD_TIMEOUT_SECONDS}s "
+        f"(stdio call_tool 'solve' did not complete within {_CARD_TIMEOUT_SECONDS:g}s)."
     )

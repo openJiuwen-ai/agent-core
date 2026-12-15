@@ -316,11 +316,13 @@ class ProposalModel:
         state = active_moa.get()
         if state is None or not state.accepts_result(state.proposals.epoch):
             return _ProposalRequest(messages)
+        if state.persist_reference_proposals:
+            return _ProposalRequest(messages)
         if state.active_key is None:
             return _ProposalRequest(messages)
         state.proposals.activate(state.active_key)
         batch = state.proposals.active
-        if batch is None:
+        if batch is None or not batch.sources:
             return _ProposalRequest(messages)
         # Target records the initial decision; task ownership permits later reuse.
         # Promotion already prevents a ready refresh from replacing a same-turn retry.

@@ -17,29 +17,40 @@ author_email: yangzequ1@huawei.com
 | 项 | 值 |
 |---|---|
 | 类型 | spec |
-| 关联模块 | `openjiuwen/harness/security/`（14 文件）、`openjiuwen/harness/rails/security/` |
-| 最近一次修订日期 | 2026-11-30 |
+| 关联模块 | `openjiuwen/harness/security/`（宿主契约层，20 文件）、`openjiuwen/harness/rails/security/`；判定引擎 `agent_shield`（`openjiuwen-security` 包，另仓维护） |
+| 最近一次修订日期 | 2026-12-14 |
 | 关联 feature | F_21_cua-desktop-subagent |
 
 ## 范围 / 边界
 
 本规约定义 harness 的安全引擎：权限模型、文件守卫、层级策略、宿主接口。
-`security/` 是工具执行的安全面，`rails/security/` 是把它挂接到 `S_04` rail 体系的桥。
+权限判定引擎在 `agent_shield`（`openjiuwen-security` 包，另仓维护：tiered policy /
+file_guard / net_guard / shell AST / meta-tool 展开等判定组件）；core 的 `security/`
+只保留宿主契约层（参数/结果适配、allow 合并、落盘与宿主协议），`rails/security/`
+是把它挂接到 `S_04` rail 体系的桥。
 
-具体覆盖：
+具体覆盖（core 宿主契约层，经 `agent_shield.tool_permission` 消费引擎）：
 
-- `security/models.py`：`PermissionLevel`（ALLOW / ASK / DENY）、`PermissionResult`、
-  `PermissionsSection` / `FileGuardSection` / `FileGuardPathEntry` / `FileGuardDefaults` /
-  `ApprovalOverrideEntry`。
-- `security/core.py`：`PermissionEngine`（`check_permission` / 全局策略求值 / trusted dirs /
-  config 更新）。
-- `security/file_guard.py`：`FileGuardChecker` + 路径规则编译 + action 提取。
-- `security/tiered_policy.py`：内置规则 YAML + `severity_to_decision` / `strictest` /
-  `_tool_category`。
-- `security/checker.py`：`ExternalDirectoryChecker`（外部路径校验）。
+- `security/models.py`：`PermissionConfirmResponse`、`ApprovalOverrideEntry` /
+  `FileGuardPathEntry` / `FileGuardDefaults` / `FileGuardSection` / `NetGuardSection` /
+  `ShellGuardSection` / `SoftDeleteSection` / `PermissionsSection` 等配置与结果形态
+  （`PermissionLevel` / `PermissionResult` 由 agent_shield 提供）。
+- `security/permission_checks.py`：`check_tool_permission`（判定入口适配）/
+  `merge_permission_results`（多结果取最严）/ `fail_closed_permission_callback`。
+- `security/approval_rules.py`：外部 allow 合并唯一路径（`merge_*` 系列）。
+- `security/patterns.py`：`match_wildcard` / `PathMatcher` 通配匹配与权限落盘
+  （`write_permissions_section_to_agent_config_yaml` / `persist_cli_trusted_directory`）。
 - `security/host.py`：`ToolPermissionHost` / `PermissionConfirmationRequest` / `PermissionSceneHookInput`
   / `RequestPermissionConfirmationHook`。
 - `security/factory.py`：`build_permission_interrupt_rail` 等装配。
+- `security/builtin_rules.py`：包内内置权限数据（命令规则 / `sensitive_paths` /
+  `net_urls`）的唯一读取入口，数据源 `harness/resources/builtin_rules.yaml`；
+  只提供数据，不做 allow / ask / deny 判定。
+- `security/permission_key.py` / `shell_path_context.py` / `tool_catalog.py` /
+  `literal_shell.py` / `ask_presentation.py`：Manager key 装配、shell 路径上下文、
+  工具目录、字面命令解析与确认呈现。
+- `security/skill_authorization/`：skill 授权（grant_store / manifest / composer /
+  schema / subagent_approval_registry）。
 - `rails/security/`：`BaseSecurityRail` / `PermissionInterruptRail` / `SafetyPromptRail` /
   `SecurityRail`（决策类型见 `S_04`）。
 
@@ -87,6 +98,17 @@ author_email: yangzequ1@huawei.com
    匹配）。这些名字是裸名，其他代理也可能有同名工具（如 mobile_gui 的 `type_text`）：类别本身
    不改变任何判定，只有指向这些工具的规则才生效，而桌面规则只合入 cua 代理自己的权限配置
    （见下文），不在包内置规则里。
+10. **内置数据归 core、判定归 shield**：`security/builtin_rules.py` 持有包内数据，
+    `PermissionInterruptRail.update_config` 发布给 manager 的**副本**附带这些数据供
+    shield 计算——`rules` 以 `layer="builtin"` 置于用户规则之前、`builtin.sensitive_paths`
+    与 `builtin.net_urls` 为路径 / URL 底线（shield 端以上游数据**替换**其内嵌兜底，
+    用户 `net_guard.urls` 仍按 shield 原生叠加语义处理）；`package_builtin_rules`
+    关闭时不附带。上游数据通道与开关解耦：宿主显式传的非空 `builtin.*` 数据在开关关闭时
+    仍生效（开关只控制是否附带 / 回退包内兜底，不得静默丢弃宿主数据）。宿主快照 `_static_config` 保持宿主配置原样，内置数据不回流到宿主落盘与
+    控制面：读回已发布配置的 `_registered_config()` 以 `_static_config` 为准，只有本 rail
+    从未发布过时才回退 manager。宿主自带的 `builtin.sensitive_paths` 独有项与
+    `layer="builtin"` 规则（shield 的 override 面）原样保留，同路径以包内底线为准。
+    core 侧不做任何判定。
 
 ## 接口契约
 
@@ -103,9 +125,13 @@ class PermissionEngine:
     def trusted_dirs(self) -> list[Path]
     def update_llm(self, llm: Any, model_name: str | None) -> None
     def set_permission_checks_active(self, fn: Callable[[], bool] | None) -> None
-    def check_tool_permission_directly(self, ...) -> PermissionResult
-    def evaluate_global_policy_directly(self, ...) -> PermissionResult
+    def check_tool_permission_directly(self, ...) -> tuple[PermissionLevel | None, str | None]
+    def evaluate_global_policy_directly(self, ...) -> tuple[PermissionLevel | None, str | None]
     async def check_permission(self, ...) -> PermissionResult
+
+class PermissionInterruptRail:
+    # 执行已确认的撤销命令前，按会话读取宿主权限快照，返回全局权限级别与命中规则。
+    def evaluate_global_policy_directly(self, tool_name, tool_args, *, session_id=None) -> tuple[PermissionLevel | None, str | None]
 
 class FileGuardChecker:
     def enabled(self) -> bool

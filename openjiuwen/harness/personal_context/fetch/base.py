@@ -17,6 +17,11 @@ class ContextFetchService(ABC):
     def __init__(self, config: PersonalContextFetchServiceConfig, *, home: Path) -> None:
         self._config = config
         self._home = home
+        self._vision_enabled = False
+
+    def set_vision_enabled(self, enabled: bool) -> None:
+        """Set the non-secret input policy before preparing one run."""
+        self._vision_enabled = enabled
 
     @abstractmethod
     async def prepare_run(

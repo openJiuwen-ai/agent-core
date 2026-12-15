@@ -74,6 +74,39 @@ async def test_interrupt_appends_record_and_skips_blob():
 
 
 @pytest.mark.asyncio
+async def test_forget_agent_steps_drops_idle_baseline_keeps_kv_and_busy_tracks():
+    kv = MockKVStore()
+    cp = PersistenceCheckpointer(kv)
+
+    idle = make_session("s-idle", "agent-1")
+    cp.begin_agent_steps(idle)
+    set_msgs(idle, ["q", "a1"])
+    await cp.save_agent_step(idle, 0, query="q")
+    await cp.end_agent_steps(idle, interrupted=False)
+    assert cp._step_storage.status(idle) == "idle"
+    before = list(keys(kv, "s-idle"))
+
+    active = make_session("s-active", "agent-1")
+    cp.begin_agent_steps(active)
+    set_msgs(active, ["q"])
+    await cp.save_agent_step(active, 0, query="q")
+    assert cp._step_storage.status(active) == "active"
+
+    cp.forget_agent_steps("s-idle")
+    cp.forget_agent_steps("s-active")
+
+    assert cp._step_storage.has_records(idle) is False
+    assert keys(kv, "s-idle") == before
+    assert cp._step_storage.has_records(active) is True
+    assert cp._step_storage.status(active) == "active"
+
+    rebuilt = make_session("s-idle", "agent-1")
+    await cp.pre_agent_execute(rebuilt, None)
+    assert contents(rebuilt) == ["q", "a1"]
+    assert cp._step_storage.has_records(rebuilt) is True
+
+
+@pytest.mark.asyncio
 async def test_settle_agent_steps_lets_switch_off_run_commit_after_a_crash():
     kv = MockKVStore()
     writer = PersistenceCheckpointer(kv)

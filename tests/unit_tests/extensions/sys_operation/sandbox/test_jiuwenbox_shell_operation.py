@@ -9,6 +9,7 @@ a live sandbox.
 
 from __future__ import annotations
 
+import base64
 import os
 import shutil
 from pathlib import Path
@@ -82,6 +83,106 @@ def _build_card(
             timeout_seconds=30,
         ),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runtime", ["windows", "process"])
+async def test_explicit_powershell_uses_native_argv_only_for_windows_sandbox(monkeypatch, runtime):
+    card = _build_card(
+        card_id="test-powershell",
+        base_url="http://localhost:8321",
+        sandbox_id="sandbox",
+        extra_params={"api_sandbox_runtime": runtime},
+    )
+    gateway_config = SysOperation(card).sandbox_gateway_config
+    assert gateway_config is card.gateway_config
+    provider = jb.JiuwenBoxShellProvider(
+        SandboxEndpoint(base_url="http://localhost:8321"), gateway_config,
+    )
+    pipeline = AsyncMock(return_value=({}, None))
+    monkeypatch.setattr(provider, "_run_exec_pipeline", pipeline)
+    client = MagicMock()
+    monkeypatch.setattr(provider, "_get_client", lambda: client)
+    run_on_host = AsyncMock(side_effect=AssertionError("PowerShell exclusion must not run on the host"))
+    monkeypatch.setattr(jb, "_run_local_subprocess", run_on_host)
+
+    command = "Get-Item -LiteralPath 'C:/path with spaces'"
+    await provider.execute_cmd(command, shell_type="powershell")
+    pipeline.await_args.kwargs["sandbox_op"]("sandbox")
+
+    run_on_host.assert_not_awaited()
+    argv = client.exec.call_args.args[1]
+    if runtime == "windows":
+        assert argv[:4] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand"]
+        assert base64.b64decode(argv[4]).decode("utf-16-le").endswith(command)
+    else:
+        assert argv == ["bash", "-lc", command]
+
+
+@pytest.mark.asyncio
+async def test_powershell_exclude_hit_pre_routes_to_host(monkeypatch):
+    """windows + powershell 命中 excluded_commands：按排除语义走宿主，不进沙箱。"""
+    card = _build_card(
+        card_id="test-powershell-exclude",
+        base_url="http://localhost:8321",
+        sandbox_id="sandbox",
+        extra_params={"api_sandbox_runtime": "windows", "excluded_commands": ["Get-Item"]},
+    )
+    gateway_config = SysOperation(card).sandbox_gateway_config
+    provider = jb.JiuwenBoxShellProvider(
+        SandboxEndpoint(base_url="http://localhost:8321"), gateway_config,
+    )
+    pipeline = AsyncMock(
+        side_effect=AssertionError("excluded powershell command must not reach the sandbox")
+    )
+    monkeypatch.setattr(provider, "_run_exec_pipeline", pipeline)
+    client = MagicMock()
+    monkeypatch.setattr(provider, "_get_client", lambda: client)
+    run_on_host = AsyncMock(return_value={"stdout": "ok", "stderr": "", "exit_code": 0, "local": True})
+    monkeypatch.setattr(jb, "_run_local_subprocess", run_on_host)
+
+    command = "Get-Item -LiteralPath 'C:/path with spaces'"
+    result = await provider.execute_cmd(command, shell_type="powershell")
+
+    pipeline.assert_not_awaited()
+    client.exec.assert_not_called()
+    run_on_host.assert_awaited_once()
+    argv = run_on_host.await_args.args[0]
+    assert argv[:4] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand"]
+    assert base64.b64decode(argv[4]).decode("utf-16-le").endswith(command)
+    assert result.data is not None
+    assert result.data.stdout == "ok"
+    assert result.data.exit_code == 0
+
+
+@pytest.mark.asyncio
+async def test_powershell_exclude_miss_stays_on_sandbox(monkeypatch):
+    """windows + powershell 未命中 excluded_commands：仍走沙箱原路径。"""
+    card = _build_card(
+        card_id="test-powershell-keep",
+        base_url="http://localhost:8321",
+        sandbox_id="sandbox",
+        extra_params={"api_sandbox_runtime": "windows", "excluded_commands": ["Remove-Item"]},
+    )
+    gateway_config = SysOperation(card).sandbox_gateway_config
+    provider = jb.JiuwenBoxShellProvider(
+        SandboxEndpoint(base_url="http://localhost:8321"), gateway_config,
+    )
+    pipeline = AsyncMock(return_value=({}, None))
+    monkeypatch.setattr(provider, "_run_exec_pipeline", pipeline)
+    client = MagicMock()
+    monkeypatch.setattr(provider, "_get_client", lambda: client)
+    run_on_host = AsyncMock(side_effect=AssertionError("non-excluded command must not run on the host"))
+    monkeypatch.setattr(jb, "_run_local_subprocess", run_on_host)
+
+    command = "Get-Item -LiteralPath 'C:/path with spaces'"
+    await provider.execute_cmd(command, shell_type="powershell")
+
+    run_on_host.assert_not_awaited()
+    pipeline.await_args.kwargs["sandbox_op"]("sandbox")
+    argv = client.exec.call_args.args[1]
+    assert argv[:4] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand"]
+    assert base64.b64decode(argv[4]).decode("utf-16-le").endswith(command)
 
 
 @pytest.fixture

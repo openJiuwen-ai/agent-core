@@ -1,7 +1,10 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 
+import asyncio
 import json
+import os
+import threading
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import (
@@ -58,6 +61,7 @@ from openjiuwen.core.foundation.llm.utils.endpoint_profiles import (
     apply_message_transforms,
     model_requires_reasoning_content,
 )
+from openjiuwen.core.foundation.llm.utils.openai_urls import is_openai_api_host, normalize_openai_base_url
 from openjiuwen.core.foundation.llm.utils.provider_error import (
     format_provider_exception,
     summarize_provider_error_text,
@@ -65,8 +69,12 @@ from openjiuwen.core.foundation.llm.utils.provider_error import (
 from openjiuwen.core.foundation.llm.utils.request_encoding import create_encoding_aware_openai_client
 from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
 from openjiuwen.core.foundation.llm.utils.request_sanitizer import json_arguments, sanitize_chat_request
-from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
+from openjiuwen.core.foundation.llm.utils.responses_transport import (
+    OpenAIAccountResponsesTransport,
+    SharedResponsesClients,
+)
 from openjiuwen.core.foundation.llm.utils.responses_utils import build_request_body
+from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.runner.callback import trigger
 from openjiuwen.core.runner.callback.events import LLMCallEvents
@@ -115,6 +123,16 @@ DASHSCOPE_LANGUAGE_TYPE = frozenset({
 })
 _KV_ACTIONS = {"evict", "offload", "prefetch"}
 _KV_TARGETS = {"messages", "tools", "session"}
+
+_STREAM_STAGE_LLM_INPUT = "llm_input"
+_STREAM_STAGE_CLIENT_ACQUIRE = "client_acquire"
+_STREAM_STAGE_REQUEST = "request"
+_STREAM_STAGE_AFFINITY = "affinity_stream"
+_STREAM_STAGE_RESPONSE_STARTED = "response_started_callback"
+_STREAM_STAGE_READ = "stream_read"
+_STREAM_STAGE_FINALIZE = "finalize"
+_STREAM_STAGE_LLM_OUTPUT = "llm_output_callback"
+
 _OPENAI_EXTRA_BODY_EXTENSION_FIELDS = {
     "agent_hint",
     "cache_salt",
@@ -266,6 +284,20 @@ def _format_exception_detail(exc: BaseException) -> str:
     return format_provider_exception(exc)
 
 
+def _async_client_log_context(client: object | None) -> dict[str, Any]:
+    """Identify the process, loop and client without logging connection credentials."""
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        loop_id = None
+    return {
+        "process_id": os.getpid(),
+        "thread_id": threading.get_ident(),
+        "event_loop_id": loop_id,
+        "client_id": id(client) if client is not None else None,
+    }
+
+
 def _first_text(*values: Any) -> Optional[str]:
     for value in values:
         if isinstance(value, str) and value:
@@ -282,23 +314,24 @@ def _should_omit_authorization(model_client_config: ModelClientConfig) -> bool:
     return False
 
 
-def _normalize_openai_base_url(api_base: str) -> str:
-    """Return an OpenAI SDK base_url without inventing a ``/v1`` suffix.
-
-    Caller-provided ``api_base`` is passed through after trimming whitespace
-    and a trailing slash. If the value is a full chat-completions URL, strip
-    that path so the SDK (or affinity HTTP client) can append endpoint paths.
-    """
-    base = str(api_base or "").strip().rstrip("/")
-    if not base:
-        return base
-    if base.endswith("/chat/completions"):
-        base = base[: -len("/chat/completions")].rstrip("/")
-    return base
-
-
 def _chat_completions_url(api_base: str) -> str:
-    return f"{_normalize_openai_base_url(api_base)}/chat/completions"
+    return f"{normalize_openai_base_url(api_base)}/chat/completions"
+
+
+async def _close_openai_stream(response_stream: Any) -> None:
+    """Close an OpenAI SDK stream and its HTTP response; a no-op once it was read to the end.
+
+    Best effort: a failure while closing is logged so it cannot replace the
+    error, if any, that ended the stream.
+    """
+    from openai import AsyncStream
+
+    if not isinstance(response_stream, AsyncStream):
+        return
+    try:
+        await response_stream.close()
+    except Exception as exc:
+        llm_logger.warning("Failed to close OpenAI SDK stream: %s", exc)
 
 
 def _resolved_api_key_for_config(model_client_config: ModelClientConfig) -> str:
@@ -375,18 +408,22 @@ def _parse_gateway_stream_line(
     )
     raw_tool_calls = delta.get("tool_calls") or message.get("tool_calls") or []
     tool_calls = []
-    for fallback_index, raw_tool_call in enumerate(raw_tool_calls):
+    for raw_tool_call in raw_tool_calls:
         if not isinstance(raw_tool_call, dict):
             continue
         function = raw_tool_call.get("function")
         if not isinstance(function, dict):
             continue
+        # Keep the provider's index and leave it unset when the provider omits
+        # it. A frame-local position is not a stable identifier across frames:
+        # a one-call frame would report 0 for every call, so later fragments
+        # would be matched to the first call that happens to carry index 0.
         tool_calls.append(ToolCall(
             id=str(raw_tool_call.get("id") or ""),
             type=str(raw_tool_call.get("type") or "function"),
             name=str(function.get("name") or ""),
             arguments=str(function.get("arguments") or ""),
-            index=raw_tool_call.get("index", fallback_index),
+            index=raw_tool_call.get("index"),
         ))
     finish_reason = choice.get("finish_reason") or "null"
     return AssistantMessageChunk(
@@ -411,6 +448,10 @@ class OpenAIModelClient(BaseModelClient):
     # build/close). Shared across subclasses (OpenRouter/DashScope/DeepSeek) on
     # purpose: one cache per process.
     _client_cache: Dict[Tuple, "openai.AsyncOpenAI"] = {}
+    # The same for Responses mode (``api_mode="responses"``): long-lived httpx
+    # clients borrowed by each per-call Responses transport, keyed by
+    # ``connection_key`` like ``_client_cache``, with one client per event loop.
+    _responses_client_cache: SharedResponsesClients = SharedResponsesClients()
 
     def __init__(self, model_config: ModelRequestConfig, model_client_config: ModelClientConfig):
         super().__init__(model_config, model_client_config)
@@ -476,7 +517,7 @@ class OpenAIModelClient(BaseModelClient):
         # a literal "EMPTY" key, without adding auth_mode/omit as extra fields.
         return (
             None if _should_omit_authorization(cfg) else cfg.api_key,
-            _normalize_openai_base_url(cfg.api_base),
+            normalize_openai_base_url(cfg.api_base),
             cfg.verify_ssl,
             cfg.ssl_cert,
         )
@@ -1184,6 +1225,7 @@ class OpenAIModelClient(BaseModelClient):
                 event_type=LogEventType.LLM_CALL_START,
                 timeout=self.model_client_config.timeout,
                 max_retries=0,
+                metadata=_async_client_log_context(client),
             )
         return client
 
@@ -1226,7 +1268,7 @@ class OpenAIModelClient(BaseModelClient):
 
         return create_encoding_aware_openai_client(
             api_key=self._resolved_api_key(),
-            base_url=_normalize_openai_base_url(self.model_client_config.api_base),
+            base_url=normalize_openai_base_url(self.model_client_config.api_base),
             http_client=http_client,
             timeout=final_timeout,
             max_retries=0,
@@ -1238,7 +1280,7 @@ class OpenAIModelClient(BaseModelClient):
 
         Intended for agent/process teardown only. NEVER call this on the request
         hot path: it tears down the shared client that other in-flight calls
-        rely on.
+        rely on. Covers both the Chat and the Responses caches.
         """
         clients = list(cls._client_cache.values())
         cls._client_cache.clear()
@@ -1248,6 +1290,7 @@ class OpenAIModelClient(BaseModelClient):
                 await client.close()
             except Exception as e:  # pragma: no cover - defensive cleanup
                 logger.warning(f"Error closing cached AsyncOpenAI client: {e}")
+        await cls._responses_client_cache.aclose()
 
     @classmethod
     async def aclose_connections(cls, configs: Iterable[ModelClientConfig]) -> None:
@@ -1277,6 +1320,10 @@ class OpenAIModelClient(BaseModelClient):
                 logger.warning(f"Error closing AsyncOpenAI client: {e}")
         if closed:
             logger.info(f"Closed {closed} AsyncOpenAI client(s) for removed/updated model config")
+
+        responses_closed = await cls._responses_client_cache.aclose(keys)
+        if responses_closed:
+            logger.info("Closed %s Responses HTTP client(s) for removed/updated model config", responses_closed)
 
     def _uses_responses_api(self) -> bool:
         """Whether this client talks to the OpenAI Responses endpoint (``/responses``)."""
@@ -1372,11 +1419,20 @@ class OpenAIModelClient(BaseModelClient):
         )
 
     def _make_responses_transport(self, *, timeout: Optional[float]) -> OpenAIAccountResponsesTransport:
+        """Build a per-call Responses transport.
+
+        Default (shared) path: the transport borrows the process-wide client
+        for this connection identity, so closing the transport after the call
+        leaves the connection pool open. Emergency fallback path
+        (``use_shared_llm_http_client=False``): the transport owns a fresh
+        client, which the caller closes after the call.
+        """
         verify = (
             SslUtils.create_strict_ssl_context(self.model_client_config.ssl_cert)
             if self.model_client_config.verify_ssl
             else False
         )
+        use_shared = self._use_shared_client()
         return OpenAIAccountResponsesTransport(
             base_url=self.model_client_config.api_base,
             timeout_seconds=timeout if timeout is not None else self.model_client_config.timeout,
@@ -1384,7 +1440,19 @@ class OpenAIModelClient(BaseModelClient):
             proxy=UrlUtils.get_global_proxy_url(self.model_client_config.api_base),
             max_retries=0,
             request_fallback=self._responses_request_fallback,
+            shared_clients=self._responses_client_cache if use_shared else None,
+            shared_client_key=self._client_cache_key() if use_shared else None,
         )
+
+    def _responses_access_token(self) -> Optional[str]:
+        """Bearer token for Responses requests; None sends no ``Authorization`` header, as Chat mode does."""
+        if _should_omit_authorization(self.model_client_config):
+            return None
+        return self.model_client_config.api_key
+
+    def _sends_responses_session_headers(self) -> bool:
+        """Whether ``session_id`` / ``x-client-request-id`` headers go out: only to OpenAI's own API hosts."""
+        return is_openai_api_host(self.model_client_config.api_base)
 
     async def _parse_responses_content(self, content: str, output_parser: BaseOutputParser) -> Any:
         try:
@@ -1453,12 +1521,14 @@ class OpenAIModelClient(BaseModelClient):
             is_stream=False,
         )
 
+        transport = None
         try:
-            response = await self._make_responses_transport(timeout=timeout).create_response(
+            transport = self._make_responses_transport(timeout=timeout)
+            response = await transport.create_response(
                 body=body,
-                access_token=self._resolved_api_key(),
+                access_token=self._responses_access_token(),
                 model_name=str(body.get("model") or ""),
-                session_id=session_id,
+                session_id=session_id if self._sends_responses_session_headers() else None,
                 extra_headers=request_headers,
             )
         except Exception as exc:
@@ -1467,6 +1537,11 @@ class OpenAIModelClient(BaseModelClient):
                 StatusCode.MODEL_CALL_FAILED,
                 error_msg=f"Responses API invoke error: {_format_exception_detail(exc)}",
             ) from exc
+        finally:
+            # Closes only a client the transport owns (fallback path); a
+            # borrowed shared client stays open.
+            if transport is not None:
+                await transport.aclose()
 
         llm_logger.info(
             "Responses API response received.",
@@ -1548,35 +1623,45 @@ class OpenAIModelClient(BaseModelClient):
 
         final_message = None
         accumulated_for_parser = ""
+        transport = None
         try:
-            async for chunk in self._make_responses_transport(timeout=timeout).stream_response(
+            transport = self._make_responses_transport(timeout=timeout)
+            # closing_quietly: when the reader stops early, the HTTP response
+            # is closed at once instead of waiting for garbage collection.
+            async with closing_quietly(transport.stream_response(
                 body=body,
-                access_token=self._resolved_api_key(),
+                access_token=self._responses_access_token(),
                 model_name=str(body.get("model") or ""),
-                session_id=session_id,
+                session_id=session_id if self._sends_responses_session_headers() else None,
                 extra_headers=request_headers,
-            ):
-                await trigger(
-                    LLMCallEvents.LLM_RESPONSE_RECEIVED,
-                    model_name=body.get("model"),
-                    model_provider=self.model_client_config.client_provider,
-                )
-                if output_parser and chunk.content:
-                    accumulated_for_parser += str(chunk.content)
-                    parser_content = await self._try_parse_responses_stream_content(
-                        accumulated_for_parser, output_parser
+            )) as chunks:
+                async for chunk in chunks:
+                    await trigger(
+                        LLMCallEvents.LLM_RESPONSE_RECEIVED,
+                        model_name=body.get("model"),
+                        model_provider=self.model_client_config.client_provider,
                     )
-                    if parser_content is not None:
-                        chunk.parser_content = parser_content
-                        accumulated_for_parser = ""
-                final_message = final_message + chunk if final_message else chunk
-                yield chunk
+                    if output_parser and chunk.content:
+                        accumulated_for_parser += str(chunk.content)
+                        parser_content = await self._try_parse_responses_stream_content(
+                            accumulated_for_parser, output_parser
+                        )
+                        if parser_content is not None:
+                            chunk.parser_content = parser_content
+                            accumulated_for_parser = ""
+                    final_message = final_message + chunk if final_message else chunk
+                    yield chunk
         except Exception as exc:
             await self._emit_responses_error(body, messages, tools, exc, is_stream=True)
             raise build_error(
                 StatusCode.MODEL_CALL_FAILED,
                 error_msg=f"Responses API stream error: {_format_exception_detail(exc)}",
             ) from exc
+        finally:
+            # Closes only a client the transport owns (fallback path); a
+            # borrowed shared client stays open.
+            if transport is not None:
+                await transport.aclose()
 
         if tracer_record_data:
             await tracer_record_data(llm_response=final_message)
@@ -1840,7 +1925,7 @@ class OpenAIModelClient(BaseModelClient):
         # Responses API mode: go through the dedicated /responses transport
         # instead of the chat-completions SDK path.
         if self._uses_responses_api():
-            async for chunk in self._stream_responses_api(
+            async with closing_quietly(self._stream_responses_api(
                 messages=messages,
                 tools=tools,
                 temperature=temperature,
@@ -1853,8 +1938,9 @@ class OpenAIModelClient(BaseModelClient):
                 tracer_record_data=tracer_record_data,
                 request_custom_headers=request_custom_headers,
                 **kwargs,
-            ):
-                yield chunk
+            )) as chunks:
+                async for chunk in chunks:
+                    yield chunk
             return
 
         # Build request parameters
@@ -1892,6 +1978,10 @@ class OpenAIModelClient(BaseModelClient):
             await tracer_record_data(llm_params=params)
 
         async_client = None
+        sdk_client_used = False
+        failure_stage = _STREAM_STAGE_LLM_INPUT
+        output_emitted = False
+        response_stream = None
         try:
             await trigger(
                 LLMCallEvents.LLM_INPUT,
@@ -1907,7 +1997,9 @@ class OpenAIModelClient(BaseModelClient):
                 stop=params.get("stop"),
                 is_stream=True)
 
+            failure_stage = _STREAM_STAGE_CLIENT_ACQUIRE
             async_client = self._create_async_openai_client(timeout=timeout)
+            failure_stage = _STREAM_STAGE_REQUEST
 
             # Per-request timeout override; cached shared client is never rebuilt
             # just to change the timeout.
@@ -1916,32 +2008,40 @@ class OpenAIModelClient(BaseModelClient):
 
             final_message = None
             if self._uses_affinity_gateway() and not output_parser:
-                async for parsed_chunk in self._iter_affinity_gateway_stream(
+                failure_stage = _STREAM_STAGE_AFFINITY
+                # closing_quietly: when the reader stops early, the gateway's HTTP
+                # client is closed at once instead of waiting for garbage collection.
+                async with closing_quietly(self._iter_affinity_gateway_stream(
                         params,
                         timeout=timeout,
-                ):
-                    await trigger(
-                        LLMCallEvents.LLM_RESPONSE_RECEIVED,
-                        model_name=params.get("model"),
-                        model_provider=self.model_client_config.client_provider)
-                    if final_message:
-                        final_message = final_message + parsed_chunk
-                    else:
-                        final_message = parsed_chunk
-                    yield parsed_chunk
+                )) as gateway_chunks:
+                    async for parsed_chunk in gateway_chunks:
+                        await trigger(
+                            LLMCallEvents.LLM_RESPONSE_RECEIVED,
+                            model_name=params.get("model"),
+                            model_provider=self.model_client_config.client_provider)
+                        if final_message:
+                            final_message = final_message + parsed_chunk
+                        else:
+                            final_message = parsed_chunk
+                        output_emitted = True
+                        yield parsed_chunk
             else:
+                sdk_client_used = True
                 response_stream = await self._chat_request_fallback.call(
                     async_client.chat.completions.create,
                     params,
                     is_stream=True,
                 )
                 # The awaited create returns once the response headers arrive.
+                failure_stage = _STREAM_STAGE_RESPONSE_STARTED
                 await trigger(
                     LLMCallEvents.LLM_RESPONSE_STARTED,
                     model_name=params.get("model"),
                     model_provider=self.model_client_config.client_provider,
                     retry_count=self._sdk_retry_count(getattr(response_stream, "response", None)),
                 )
+                failure_stage = _STREAM_STAGE_READ
                 if output_parser:
                     async for parsed_result in self._astream_with_parser(response_stream, output_parser):
                         await trigger(
@@ -1952,6 +2052,7 @@ class OpenAIModelClient(BaseModelClient):
                             final_message = final_message + parsed_result
                         else:
                             final_message = parsed_result
+                        output_emitted = True
                         yield parsed_result
                 else:
                     async for chunk in response_stream:
@@ -1965,11 +2066,14 @@ class OpenAIModelClient(BaseModelClient):
                                 final_message = final_message + parsed_chunk
                             else:
                                 final_message = parsed_chunk
+                            output_emitted = True
                             yield parsed_chunk
 
+            failure_stage = _STREAM_STAGE_FINALIZE
             if tracer_record_data:
                 await tracer_record_data(llm_response=final_message)
 
+            failure_stage = _STREAM_STAGE_LLM_OUTPUT
             await trigger(
                 LLMCallEvents.LLM_OUTPUT,
                 model_name=params.get("model"),
@@ -1981,19 +2085,14 @@ class OpenAIModelClient(BaseModelClient):
                 tool_calls=final_message.tool_calls if final_message else None)
 
         except Exception as e:
-            # Many stream-layer exceptions (httpx.RemoteProtocolError,
-            # APIConnectionError wrappers, asyncio.CancelledError) return an
-            # empty str(), which leaves the error log unactionable. Always
-            # surface the exception type so the cause is identifiable.
+            # Keep the original traceback: transport, parsing and callbacks can
+            # all fail, including after output was emitted.
             error_detail = _format_exception_detail(e)
-            await trigger(
-                LLMCallEvents.LLM_CALL_ERROR,
-                model_name=params.get("model"),
-                model_provider=self.model_client_config.client_provider,
-                is_stream=True,
-                error=e,
-                error_message=error_detail if not str(e).strip() else None)
-            llm_logger.error(
+            diagnostic_context = _async_client_log_context(async_client if sdk_client_used else None)
+            diagnostic_context["stage"] = failure_stage
+            diagnostic_context["output_emitted"] = output_emitted
+            diagnostic_context["shared_client"] = sdk_client_used and self._use_shared_client()
+            llm_logger.exception(
                 "OpenAI API async stream error.",
                 event_type=LogEventType.LLM_CALL_ERROR,
                 model_name=params.get("model"),
@@ -2004,8 +2103,16 @@ class OpenAIModelClient(BaseModelClient):
                 top_p=params.get("top_p"),
                 max_tokens=params.get("max_tokens"),
                 is_stream=True,
-                exception=error_detail
+                exception=error_detail,
+                metadata=diagnostic_context,
             )
+            await trigger(
+                LLMCallEvents.LLM_CALL_ERROR,
+                model_name=params.get("model"),
+                model_provider=self.model_client_config.client_provider,
+                is_stream=True,
+                error=e,
+                error_message=error_detail if not str(e).strip() else None)
             if isinstance(e, ValidationError) and getattr(e, "details", None) == {"stage": "request_encoding"}:
                 raise
             raise build_error(
@@ -2013,6 +2120,10 @@ class OpenAIModelClient(BaseModelClient):
                 error_msg=f"openAI API async stream error: {error_detail}"
             ) from e
         finally:
+            # Close the SDK stream at once, so a stream the reader stopped early
+            # releases its connection now, not when it is garbage collected.
+            if response_stream is not None:
+                await _close_openai_stream(response_stream)
             # Only close clients we own (fallback path). Shared/pooled clients
             # are long-lived; closing them on the hot path would tear down the
             # shared transport.

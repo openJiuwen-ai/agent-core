@@ -12,7 +12,7 @@ author_email: chengshuo5@huawei.com
 
 # S_18 Harness 交互契约（HarnessProtocol / MemberRuntime）
 
-最近一次修订日期：2026-11-23
+最近一次修订日期：2026-12-01
 
 本 spec 定义 agent_teams harness 层的对外交互契约。阶段 1（NativeHarness 接管 task
 loop）的实现细节见 [[F_27_native-harness-task-loop]]；阶段 B（NativeHarness 收编
@@ -131,6 +131,9 @@ StreamController 经 `subscribe(on_state=_map_state, on_round=_map_round)` 一�
   DeepAgent 完全一致。构造即配置：`__init__` 末尾同步跑 `_prepare_config()`（forward
   construction：resolve_parts + apply_deep_agent_parts），异步初始化在
   `_prepare()`（ensure_initialized）+ `start(session)`，二者均私有/内部，外部不再可见。
+  supervisor 接收首轮输入前将当前 NativeHarness 按 `(session_id, agent_id)` 登记到
+  `AgentRuntime`。supervisor 停止或异常退出时释放当前实例的绑定，同一会话的其他成员继续可用。
+  流式 Agent Loop 通过该绑定解析 `prompt.compose` 的当前成员。
 - **TeamHarness**：组合单个 `NativeHarness`（per-cycle）。build 时只构造 native——native
   在构造函数内已同步配好（configurator 可立即读 workspace / sys_operation）；
   `start(team_session)` 建 child agent_session（复用 team session_id，
@@ -277,9 +280,11 @@ replace 使用 expected_version 做 CAS。平台应在成员执行前初始化�
 
 ## Team 文档记忆生命周期
 
-NativeHarness.dispose 永久退出时调用 close_team_memory，排空该回答者 JiuwenTeamMemoryRail 的写入，
-注销其主/子 Agent 使用者并关闭 Provider。TeamHarness.start/run_once 替换 TERMINATED 实例前也执行
-该清理，但不释放新周期复用的 sys_operation。stop/pause 保留记忆引用；清理幂等且单个 Rail 失败不阻断其他资源清理。
+CoordinationKernel.pause/stop 不等待 Jiuwen 记忆写入；原生 memory_manager 的抽取规则不变。
+NativeHarness.dispose 永久退出、TeamHarness.start/run_once 替换 TERMINATED 实例时，
+close_team_memory 调用该回答者 Rail 的 close_in_background，立即交接已有任务，后台注销使用者、
+排空写入并关闭 Provider。团队收尾和下一轮重建不等待记忆完成；新周期使用新的 Rail。
+普通轮次 stop/pause 保留仍可复用的记忆引用。清理幂等，失败被观察且不阻断其他资源清理。
 每位回答者独立持有 Rail/Provider，共享 Runtime 的最后引用释放由宿主持有者判断，Core 不直接关闭共享 Runtime。
 
 任务完成或提交评审后，任务管理器将已提交的任务 ID 和版本关联到执行者当前回合。验收通知以任务修订号和评审轮次标识同一版本，原作者的记忆 Rail 可将该轮成功回复与验收材料合并。

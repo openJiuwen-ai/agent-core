@@ -160,14 +160,16 @@ async def test_abort_clears_mailbox_and_only_new_leader_input_resumes(delivery_h
     h._round.cancel_agent.assert_not_awaited()
     h._round.deliver_input.assert_not_awaited()
     pending = [delivery_mail("later", "follow_up"), delivery_mail("now", "steer"),
-               delivery_mail("stop", "abort", timestamp=2)]
+               delivery_mail("stop", "abort", timestamp=2), delivery_mail("queued", "steer", timestamp=3),
+               delivery_mail("default", timestamp=3), delivery_mail("queued-later", "follow_up", timestamp=3)]
     h._read_all_unread.return_value = pending
     await h._process_unread_messages("dev-1")
     h._round.cancel_agent.assert_awaited_once()
     h._infra.message_manager.mark_messages_read.assert_awaited_with(pending, "dev-1")
     blocked = [delivery_mail("peer", sender="peer", timestamp=3),
                delivery_mail("broadcast", timestamp=3, receiver_routed=True),
-               delivery_mail("scheduler", timestamp=3, template="task_assigned")]
+               delivery_mail("scheduler", timestamp=3, template="task_assigned"),
+               delivery_mail("notification", timestamp=3, delivery_source="system")]
     h._read_all_unread.return_value = blocked
     await h._process_unread_messages("dev-1")
     h._round.deliver_input.assert_not_awaited()
@@ -191,7 +193,8 @@ async def test_deferred_broadcast_does_not_block_newer_inputs(delivery_handler, 
     older, newer = [delivery_mail(name, receiver_routed=True) for name in ("older", "newer")]
     private = delivery_mail("private")
     async def save(message_id, member, mode, tasks):
-        older.meta["delivery_feedback"] = {member: {"mode": mode, "target_tasks": tasks}}
+        target = older if message_id == older.message_id else newer
+        target.meta["delivery_feedback"] = {member: {"mode": mode, "target_tasks": tasks}}
     h._infra.message_manager.db = SimpleNamespace(message=SimpleNamespace(save_delivery_mode=save))
     choose = AsyncMock(side_effect=["follow_up", choice])
     monkeypatch.setattr("openjiuwen.agent_teams.agent.coordination.handlers.message.choose_delivery", choose)
@@ -219,7 +222,7 @@ async def test_jev_unavailable_falls_back(monkeypatch, group, configured):
         monkeypatch.setenv("JEV_BASE_URL", "http://unit-test.invalid")
     client = SimpleNamespace(system_one=AsyncMock(side_effect=TimeoutError), close=AsyncMock())
     monkeypatch.setattr("openjiuwen.agent_evolving.attribution.jev.JevClient", lambda **_: client)
-    assert await choose_delivery({}, group=group) == ("steer" if group else "legacy")
+    assert await choose_delivery({}, group=group) == "legacy"
 
 
 @pytest.mark.asyncio
@@ -229,7 +232,7 @@ async def test_jev_invalid_stop_choice_falls_back(monkeypatch, group):
     monkeypatch.setenv("JEV_BASE_URL", "http://unit-test.invalid")
     client = SimpleNamespace(system_one=AsyncMock(return_value={"delivery": {"choice": "abort"}}), close=AsyncMock())
     monkeypatch.setattr("openjiuwen.agent_evolving.attribution.jev.JevClient", lambda **_: client)
-    assert await choose_delivery({}, group=group) == ("steer" if group else "legacy")
+    assert await choose_delivery({}, group=group) == "legacy"
 
 
 @pytest.mark.asyncio
@@ -245,3 +248,54 @@ async def test_disabled_modes_deliver_legacy_input_without_jev_or_stop(delivery_
     assert h._round.deliver_input.call_args.kwargs["use_steer"] is True
     h._stop_for_abort.assert_not_awaited()
     h._broadcast_mode.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice", ["steer", "drop", "follow_up", "legacy"])
+async def test_broadcast_decision_is_recorded_for_display(delivery_handler, monkeypatch, choice):
+    h = delivery_handler
+    h._active_task_versions.return_value = {}
+    h._infra.task_manager = SimpleNamespace(get_tasks_by_assignee=AsyncMock(return_value=[]))
+    save = AsyncMock()
+    h._infra.message_manager.db = SimpleNamespace(message=SimpleNamespace(save_delivery_mode=save))
+    monkeypatch.setattr("openjiuwen.agent_teams.agent.coordination.handlers.message.choose_delivery",
+                        AsyncMock(return_value=choice))
+    result, _ = await h._broadcast_mode("dev-1", delivery_mail("display", receiver_routed=True))
+    assert result == (None if choice == "legacy" else choice)
+    save.assert_awaited_once_with("display", "dev-1", choice, {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice", ["steer", "drop", "follow_up", "legacy"])
+async def test_observation_failure_preserves_delivery_mode(delivery_handler, monkeypatch, choice):
+    h = delivery_handler
+    h._active_task_versions.return_value = {}
+    h._infra.task_manager = SimpleNamespace(get_tasks_by_assignee=AsyncMock(return_value=[]))
+    h._infra.message_manager.db = SimpleNamespace(message=SimpleNamespace(
+        save_delivery_mode=AsyncMock(side_effect=RuntimeError("database locked")),
+    ))
+    monkeypatch.setattr("openjiuwen.agent_teams.agent.coordination.handlers.message.choose_delivery",
+                        AsyncMock(return_value=choice))
+    if choice == "follow_up":
+        # Follow-up persistence already controls deferral; do not bypass its failure.
+        with pytest.raises(RuntimeError, match="database locked"):
+            await h._broadcast_mode("dev-1", delivery_mail("display", receiver_routed=True))
+    else:
+        result, _ = await h._broadcast_mode("dev-1", delivery_mail("display", receiver_routed=True))
+        assert result == (None if choice == "legacy" else choice)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty", [True, False])
+async def test_automatic_broadcast_drop_is_recorded(delivery_handler, empty):
+    h = delivery_handler
+    h._infra.task_manager = SimpleNamespace(get_tasks_by_assignee=AsyncMock(return_value=[]))
+    save = AsyncMock()
+    h._infra.message_manager.db = SimpleNamespace(message=SimpleNamespace(save_delivery_mode=save))
+    msg = delivery_mail("auto-drop", receiver_routed=True)
+    if empty:
+        msg.content = " "
+    else:
+        msg.from_member_name = "dev-1"
+    assert await h._broadcast_mode("dev-1", msg) == ("drop", {})
+    save.assert_awaited_once_with("auto-drop", "dev-1", "drop", {})

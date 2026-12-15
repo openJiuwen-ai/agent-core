@@ -698,6 +698,13 @@ async def external_cli_spawn(
     # Resolve the static launch config declared on the spec for this CLI kind.
     cli_cfg = _external_cli_config_for_member(spec, member_name, ctx.cli_agent, ctx.template_external_cli)
 
+    # Host extension wiring: hand the bus to the harness creation chain.
+    creation_bus = None
+    if spec.build_context is not None:
+        from openjiuwen.agent_teams.rails.team_context import get_extension_bus
+
+        creation_bus = get_extension_bus(spec.build_context)
+
     external_model_config, fallback_external_model_config = _resolve_member_models(ctx, cli_cfg)
 
     async def promote_fallback_model() -> bool:
@@ -754,6 +761,7 @@ async def external_cli_spawn(
             ssh_transport=cli_cfg.ssh_transport,
             resume_external_backend=resume_external_backend,
             member_agent_id=card.id,
+            extension_bus=creation_bus,
         )
     else:
         cwd, add_dirs = _resolve_external_paths(
@@ -772,6 +780,7 @@ async def external_cli_spawn(
             system_prompt=system_prompt,
             resume_external_backend=resume_external_backend,
             member_agent_id=card.id,
+            extension_bus=creation_bus,
         )
 
     teammate = _TeamAgent(card)

@@ -1,11 +1,12 @@
 # coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 
 """
 Unit tests for CoroutineTaskManager
 """
 
 import asyncio
+import gc
 import logging
 
 import pytest
@@ -1397,6 +1398,240 @@ class TestEdgeCases:
         assert "parent [completed]" in tree
         assert "child [cancelled] (reason: manual_cancel)" in tree
         assert "grandchild [cancelled] (cancelled by: child, reason: parent_cancelled)" in tree
+
+    @pytest.mark.asyncio
+    async def test_as_completed_yields_all_results(self, manager):
+        """as_completed yields every finished task result exactly once"""
+
+        release_slow = asyncio.Event()
+
+        async def slow_work() -> str:
+            await release_slow.wait()
+            return "slow"
+
+        async def fast_work() -> str:
+            return "fast"
+
+        async with manager.task_group():
+            slow = await manager.create_task(slow_work())
+            fast = await manager.create_task(fast_work())
+            results = manager.as_completed([slow, fast], timeout=2)
+            try:
+                assert await anext(results) == (fast, "fast")
+                release_slow.set()
+                assert await anext(results) == (slow, "slow")
+                with pytest.raises(StopAsyncIteration):
+                    await anext(results)
+            finally:
+                release_slow.set()
+                await results.aclose()
+
+    @pytest.mark.asyncio
+    async def test_as_completed_yields_exceptions_as_values(self, manager):
+        """as_completed surfaces a failed task as an exception value, not a crash"""
+
+        async def ok():
+            return "ok"
+
+        async def boom():
+            raise RuntimeError("boom")
+
+        async with manager.task_group():
+            good = await manager.create_task(ok())
+            bad = await manager.create_task(boom(), catch_exceptions=True)
+
+        got = {}
+        async for task, result in manager.as_completed([good, bad]):
+            got[task.task_id] = result
+        assert got[good.task_id] == "ok"
+        assert isinstance(got[bad.task_id], RuntimeError)
+
+    @pytest.mark.asyncio
+    async def test_as_completed_timeout_raises_timeout_error(self, manager):
+        """as_completed(timeout=) raises TimeoutError when nothing finishes in time"""
+
+        async def hang():
+            await asyncio.sleep(30)
+
+        async with manager.task_group():
+            task = await manager.create_task(hang())
+            try:
+                with pytest.raises(TimeoutError):
+                    async for _ in manager.as_completed([task], timeout=0.05):
+                        pass
+            finally:
+                await task.cancel(reason="test cleanup")
+
+    @pytest.mark.asyncio
+    async def test_as_completed_empty_input(self, manager):
+        """as_completed over an empty list terminates without yielding"""
+        yielded = []
+        async for item in manager.as_completed([]):
+            yielded.append(item)
+        assert yielded == []
+
+    @pytest.mark.asyncio
+    async def test_as_completed_task_cancelled_mid_iteration_keeps_results(self, manager):
+        """某任务迭代中被 cancel_all 取消：产出 (task, 取消结果) 且已收条目不丢、无 cancel scope 噪音"""
+        async def work(value: str, delay: float):
+            await asyncio.sleep(delay)
+            return value
+
+        async def hang():
+            await asyncio.sleep(30)
+
+        got = []
+        errors = []
+        loop = asyncio.get_running_loop()
+        original_handler = loop.get_exception_handler()
+
+        def handler(l, ctx):
+            errors.append(ctx)
+
+        try:
+            loop.set_exception_handler(handler)
+            async with manager.task_group():
+                fast = await manager.create_task(work("fast", 0.01))
+                slow = await manager.create_task(work("slow", 0.05))
+                hanging = await manager.create_task(hang())
+                async for task, result in manager.as_completed([fast, slow, hanging]):
+                    got.append((task, result))
+                    if len(got) == 1:
+                        await manager.cancel_all()
+                    if len(got) == 2:
+                        break
+        finally:
+            gc.collect()
+            await asyncio.sleep(0.1)
+            loop.set_exception_handler(original_handler)
+
+        assert got[0][0] is fast
+        assert got[0][1] == "fast"
+        assert got[1][1] is None or isinstance(got[1][1], BaseException)
+        for ctx in errors:
+            exc = ctx.get("exception")
+            assert not isinstance(exc, (RuntimeError, asyncio.CancelledError)), repr(ctx)
+
+    @pytest.mark.asyncio
+    async def test_as_completed_abandoned_generator_is_cleaned_up(self, manager):
+        """生成器被遗弃（break 后不 aclose）：无跨 task cancel scope 噪音、无残留任务"""
+        async def hang():
+            await asyncio.sleep(30)
+
+        async def fast():
+            return "first"
+
+        async def consume_first(agen):
+            async for _, result in agen:
+                return result
+
+        errors = []
+        loop = asyncio.get_running_loop()
+        original_handler = loop.get_exception_handler()
+
+        def handler(l, ctx):
+            errors.append(ctx)
+
+        task = None
+        try:
+            loop.set_exception_handler(handler)
+            async with manager.task_group():
+                task = await manager.create_task(hang())
+                first = await manager.create_task(fast())
+                agen = manager.as_completed([task, first])
+                assert await consume_first(agen) == "first"
+                del agen
+                await asyncio.sleep(0)
+                await task.cancel(reason="test cleanup")
+        finally:
+            gc.collect()
+            await asyncio.sleep(0.2)
+            loop.set_exception_handler(original_handler)
+
+        bad = [
+            ctx for ctx in errors
+            if isinstance(ctx.get("exception"), (RuntimeError, asyncio.CancelledError))
+            or "cancel scope" in str(ctx.get("message", "")).lower()
+        ]
+        assert bad == [], f"unexpected task noise: {bad}"
+        leaked = [
+            t for t in asyncio.all_tasks()
+            if t is not asyncio.current_task() and not t.done()
+        ]
+        assert leaked == [], f"leaked tasks: {leaked}"
+
+
+@pytest.mark.asyncio
+async def test_as_completed_timeout_applies_after_first_result() -> None:
+    """The first result does not reset the deadline for the remaining tasks."""
+    manager = TaskManager()
+
+    async def work(delay: float) -> float:
+        await asyncio.sleep(delay)
+        return delay
+
+    async with manager.task_group():
+        first = await manager.create_task(work(0.1))
+        second = await manager.create_task(work(0.3))
+        results = manager.as_completed([second, first], timeout=0.25)
+        assert await anext(results) == (first, 0.1)
+        with pytest.raises(TimeoutError):
+            await anext(results)
+        await second.cancel(reason="test cleanup")
+
+
+@pytest.mark.asyncio
+async def test_as_completed_keeps_results_finished_before_deadline() -> None:
+    """A slow consumer may still read tasks already completed within the batch budget."""
+    manager = TaskManager()
+    ready = asyncio.Event()
+
+    async def first_work() -> str:
+        return "first"
+
+    async def second_work() -> str:
+        await ready.wait()
+        return "second"
+
+    async with manager.task_group():
+        first = await manager.create_task(first_work())
+        second = await manager.create_task(second_work())
+        results = manager.as_completed([second, first], timeout=0.2)
+        try:
+            assert await anext(results) == (first, "first")
+            ready.set()
+            await asyncio.sleep(0.25)
+            assert await anext(results) == (second, "second")
+        finally:
+            ready.set()
+            await results.aclose()
+
+
+@pytest.mark.asyncio
+async def test_as_completed_closes_pending_waiters_without_cancelling_work() -> None:
+    manager = TaskManager()
+    release = asyncio.Event()
+
+    async def wait_for_release() -> str:
+        await release.wait()
+        return "released"
+
+    async def finish_first() -> str:
+        return "first"
+
+    async with manager.task_group():
+        slow = await manager.create_task(wait_for_release())
+        fast = await manager.create_task(finish_first())
+        existing_tasks = asyncio.all_tasks()
+        completed = manager.as_completed([slow, fast])
+        try:
+            assert await anext(completed) == (fast, "first")
+            await completed.aclose()
+            assert not (asyncio.all_tasks() - existing_tasks)
+            assert slow.status == TaskStatus.RUNNING
+        finally:
+            release.set()
+        assert await slow.wait() == "released"
 
 
 if __name__ == "__main__":

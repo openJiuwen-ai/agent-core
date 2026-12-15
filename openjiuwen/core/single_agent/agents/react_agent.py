@@ -55,12 +55,15 @@ from openjiuwen.core.events.builtins.event_types.prompt_compose import (
 )
 from openjiuwen.core.foundation.llm import (
     OPENJIUWEN_MESSAGE_ORIGIN_EXTERNAL_USER,
+    OPENJIUWEN_MESSAGE_ORIGIN_HARNESS_INTERNAL,
     OPENJIUWEN_MESSAGE_ORIGIN_METADATA,
     OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA,
+    OPENJIUWEN_MESSAGE_SOURCE_KIND_TOOL_RESULT_IMAGES,
     AssistantMessage,
     Model,
     SystemMessage,
     ToolMessage,
+    UsageMetadata,
     UserMessage,
 )
 from openjiuwen.core.foundation.llm.schema.config import (
@@ -68,8 +71,10 @@ from openjiuwen.core.foundation.llm.schema.config import (
     ModelRequestConfig,
 )
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
+from openjiuwen.core.foundation.llm.utils.stream_closing import closing_quietly
 from openjiuwen.core.foundation.prompt import PromptTemplate
 from openjiuwen.core.foundation.tool import ToolInfo
+from openjiuwen.core.foundation.tool.base import tool_result_image_items
 from openjiuwen.core.kv_cache.kv_cache_config import KVCacheAffinityConfig
 from openjiuwen.core.kv_cache.kv_cache_metadata import (
     KV_CACHE_AFFINITY_PARENT_SESSION_ID_ENV,
@@ -79,7 +84,7 @@ from openjiuwen.core.session.agent import Session, create_agent_session
 from openjiuwen.core.session.checkpointer.step_storage import StepResume
 from openjiuwen.core.session.interaction.base import AgentInterrupt
 from openjiuwen.core.session.stream import OutputSchema
-from openjiuwen.core.session.stream.base import StreamMode
+from openjiuwen.core.session.stream.base import StreamMode, stream_mode_for_chunk
 from openjiuwen.core.single_agent.base import BaseAgent
 from openjiuwen.core.single_agent.interrupt.exception import ToolInterruptException
 from openjiuwen.core.single_agent.interrupt.handler import ResumeContext, ToolInterruptHandler
@@ -105,6 +110,7 @@ from openjiuwen.core.single_agent.rail.base import (
     ModelCallInputs,
     SteeringDrainInputs,
     UserMessageInputs,
+    _NonRetryableRailError,
     bind_usage_attribution,
     bind_usage_invocation_id,
     claim_terminal_frame,
@@ -142,6 +148,7 @@ _SKILLS_SECTION = "legacy_skills"
 _IDENTITY_SECTION_PRIORITY = 10
 _SKILLS_SECTION_PRIORITY = 90
 _PROMPT_ATTACHMENT_COMMIT_CALLBACKS_KEY = "_openjiuwen_prompt_attachment_commit_callbacks"
+_PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY = "_openjiuwen_prompt_attachment_rebuild_callbacks"
 _IMAGE_INPUT_SCAN_MAX_DEPTH = 8
 # UserMessage metadata: content indexes of tool images the model sees only until
 # it answers (multimodal item ``"keep_in_context": False``).
@@ -500,7 +507,9 @@ class ReActAgentConfig(BaseModel):
         api_key: str,
         api_base: str,
         model_name: str,
-        verify_ssl: bool = False,
+        verify_ssl: bool = True,
+        *,
+        ssl_cert: str | None = None,
     ) -> "ReActAgentConfig":
         """Configure model client for LLM initialization
 
@@ -512,7 +521,8 @@ class ReActAgentConfig(BaseModel):
             api_key: API key
             api_base: API base URL
             model_name: Model name
-            verify_ssl: Whether to verify SSL (default False)
+            verify_ssl: Whether to verify SSL (default True)
+            ssl_cert: Optional CA bundle path for verified HTTPS connections.
 
         Returns:
             self (supports chaining)
@@ -527,6 +537,7 @@ class ReActAgentConfig(BaseModel):
             api_key=api_key,
             api_base=api_base,
             verify_ssl=verify_ssl,
+            ssl_cert=ssl_cert,
             custom_headers=self.custom_headers,
         )
         if self.model_config_obj is None:
@@ -603,6 +614,10 @@ class _AbortPersistResult:
     steps_closed: bool = False
 
 
+class _PromptAttachmentRecoveryError(_NonRetryableRailError):
+    """The final request could not recover its required attachment snapshot."""
+
+
 class ReActAgent(BaseAgent):
     """ReAct paradigm Agent implementation
     ReAct loop: Reasoning -> Acting -> Observation -> Repeat
@@ -643,7 +658,6 @@ class ReActAgent(BaseAgent):
         self._llm = None
         self.prompt_builder: SystemPromptBuilder = SystemPromptBuilder()
         self.system_prompt_builder: SystemPromptBuilder = self.prompt_builder
-        self._is_team_agent = False
         self._usage_build_context: Any = None
         self._usage_agent_id: str | None = None
         super().__init__(card)
@@ -674,24 +688,13 @@ class ReActAgent(BaseAgent):
         """
         self._final_request_check = check
 
-    @property
-    def is_team_agent(self) -> bool:
-        """Whether this agent is running as a member of an agent team."""
-        return self._is_team_agent
-
     def set_runtime_context(
         self,
         *,
-        is_team_agent: bool,
         usage_build_context: Any = None,
         usage_agent_id: str | None = None,
     ) -> None:
-        """Set host-owned runtime metadata for nested harness execution.
-
-        Harnesses use this public boundary to configure prompt composition mode
-        and usage attribution without reaching into private agent state.
-        """
-        self._is_team_agent = is_team_agent
+        """Set host-owned usage attribution for nested harness execution."""
         self._usage_build_context = usage_build_context
         self._usage_agent_id = usage_agent_id
 
@@ -1052,7 +1055,9 @@ class ReActAgent(BaseAgent):
             ctx.inputs = previous_inputs
         if not parts:
             return
-        await self._sync_prompt_attachments(ctx, context)
+        attachment_manager = getattr(self, "prompt_attachment_manager", None)
+        if getattr(attachment_manager, "group_after_user_message", False) is not True:
+            await self._sync_prompt_attachments(ctx, context)
         body = "\n".join(parts)
         await context.add_messages(
             UserMessage(
@@ -1150,6 +1155,8 @@ class ReActAgent(BaseAgent):
         rail_attempt_cap = {"_rail_max_attempts": 1} if finalizing else {}
         try:
             ai_message = await self._railed_model_call(ctx, **rail_attempt_cap)
+        except _PromptAttachmentRecoveryError:
+            raise
         except Exception as exc:
             if ctx.extra.get("_model_exception_recovery_attempted"):
                 raise
@@ -1181,6 +1188,8 @@ class ReActAgent(BaseAgent):
                 react_iteration=int(ctx.extra.get("_react_iteration", 0) or 0),
             )
             ai_message = await self._railed_model_call(ctx, **rail_attempt_cap)
+        finally:
+            ctx.extra.pop(_PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY, None)
 
         if not isinstance(ai_message, AssistantMessage):
             return ai_message
@@ -1338,25 +1347,33 @@ class ReActAgent(BaseAgent):
         self,
         ctx: AgentCallbackContext,
         context: ModelContext,
+        *,
+        force_snapshot: bool = False,
     ) -> None:
         """Append changed prompt attachments to conversation history."""
         manager = getattr(self, "prompt_attachment_manager", None)
         sync_to_context = getattr(manager, "sync_to_context", None)
         if not callable(sync_to_context):
             return
-        session_id = ctx.session.get_session_id() if ctx.session is not None else context.session_id()
-        try:
-            if self._is_team_agent:
-                await sync_to_context(context, session_id, trigger_events=False)
-            else:
-                await sync_to_context(context, session_id)
-        except Exception as exc:  # noqa: BLE001 - attachment updates must not block the model
-            logger.warning(
-                "[ReActAgent] prompt attachment history sync failed: %s",
-                exc,
-                exc_info=True,
-            )
-            return
+        session = ctx.session
+        session_id = session.get_session_id() if session is not None else context.session_id()
+        agent_id = session.get_agent_id() if isinstance(session, Session) else None
+        if force_snapshot or await self._needs_prompt_attachment_recovery(ctx, context):
+            await self._rebuild_prompt_attachments(ctx)
+            try:
+                await sync_to_context(context, session_id, agent_id=agent_id or None, force_snapshot=True)
+            except Exception as exc:  # noqa: BLE001 - propagate a request preparation failure
+                raise _PromptAttachmentRecoveryError(f"failed to write prompt attachment snapshot: {exc}") from exc
+        else:
+            try:
+                await sync_to_context(context, session_id, agent_id=agent_id or None)
+            except Exception as exc:  # noqa: BLE001 - preserve legacy best-effort updates
+                logger.warning(
+                    "[ReActAgent] prompt attachment history sync failed: %s",
+                    exc,
+                    exc_info=True,
+                )
+                return
 
         callbacks = ctx.extra.pop(_PROMPT_ATTACHMENT_COMMIT_CALLBACKS_KEY, [])
         if not isinstance(callbacks, list):
@@ -1375,20 +1392,53 @@ class ReActAgent(BaseAgent):
                     exc_info=True,
                 )
 
+    @staticmethod
+    async def _rebuild_prompt_attachments(ctx: AgentCallbackContext) -> None:
+        callbacks = ctx.extra.get(_PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY, {})
+        if not isinstance(callbacks, dict):
+            cause = TypeError(f"expected a dict, got {type(callbacks).__name__}")
+            raise _PromptAttachmentRecoveryError(
+                f"invalid prompt attachment rebuild callback registry: {cause}"
+            ) from cause
+        for section, rebuild in tuple(callbacks.items()):
+            try:
+                if not callable(rebuild):
+                    raise TypeError("callback is not callable")
+                result = rebuild()
+                if not inspect.isawaitable(result):
+                    raise TypeError("callback must return an awaitable")
+                if await result is False:
+                    raise RuntimeError("provider did not rebuild the section")
+            except Exception as exc:  # noqa: BLE001 - identify the failed section
+                raise _PromptAttachmentRecoveryError(
+                    f"prompt attachment rebuild callback for {section!r} failed: {exc}"
+                ) from exc
+
+    async def _needs_prompt_attachment_recovery(
+        self, ctx: AgentCallbackContext, context: ModelContext, *, window: ContextWindow | None = None,
+    ) -> bool:
+        manager = getattr(self, "prompt_attachment_manager", None)
+        if getattr(manager, "group_after_user_message", False) is not True:
+            return False
+        session_id = ctx.session.get_session_id() if ctx.session is not None else context.session_id()
+        try:
+            return await manager.needs_compaction_recovery(context, session_id, window=window)
+        except Exception as exc:  # noqa: BLE001 - a failed check cannot authorize a request
+            raise _PromptAttachmentRecoveryError(f"failed to check prompt attachment snapshot: {exc}") from exc
+
     async def _build_model_context_window(
         self,
         ctx: AgentCallbackContext,
         *,
         model_client_config: Any = None,
         compose: bool = True,
+        commit_attachments: bool = True,
+        force_attachment_snapshot: bool = False,
     ) -> tuple[ContextWindow, tuple[tuple[ContextCategory, str, str], ...]]:
         """Build the final context window used by a model request.
 
-        Keep this preparation shared by the provider call and out-of-band
-        context operations that need to report the usage of the next request.
-        In particular, usage must observe the same prompt attachment sync,
-        context processors, truncation, and window mutators as the request
-        path instead of assembling a second approximate window.
+        Out-of-band usage keeps the same window projection but skips attachment
+        commits and processors that can rewrite context.
         """
         # Enforce the finalization boundary after BEFORE_MODEL_CALL rails, which
         # can otherwise reintroduce tools even when _call_model receives None.
@@ -1404,12 +1454,18 @@ class ReActAgent(BaseAgent):
             final_prompt = self.prompt_builder.render_sections(section.text for section in compose_output.sections)
             usage_prompt_sections = tuple(self._context_usage_prompt_sections(compose_output.sections))
         final_system = [SystemMessage(content=final_prompt)]
-        await self._sync_prompt_attachments(ctx, ctx.context)
+        if commit_attachments:
+            if force_attachment_snapshot:
+                await self._sync_prompt_attachments(ctx, ctx.context, force_snapshot=True)
+            else:
+                await self._sync_prompt_attachments(ctx, ctx.context)
 
         context_window_kwargs = self._build_context_window_kwargs(
             ctx,
             final_system,
         )
+        if not commit_attachments:
+            context_window_kwargs["run_processors"] = False
         attachment_manager = getattr(self, "prompt_attachment_manager", None)
         build_window_mutator = getattr(attachment_manager, "build_model_window_mutator", None)
         if callable(build_window_mutator):
@@ -1420,10 +1476,15 @@ class ReActAgent(BaseAgent):
                 model_client_config = getattr(self._llm, "model_client_config", None)
             if model_client_config is None:
                 model_client_config = getattr(self._config, "model_client_config", None)
+            compaction_options = (
+                {"track_compaction": True}
+                if getattr(attachment_manager, "group_after_user_message", False) is True else {}
+            )
             context_window_kwargs["window_mutators"] = [
                 build_window_mutator(
                     session_id=attachment_session_id,
                     model_client_config=model_client_config,
+                    **compaction_options,
                 )
             ]
         context_window_kwargs.setdefault("window_mutators", []).append(self._hide_answered_images_shown_once)
@@ -1438,32 +1499,30 @@ class ReActAgent(BaseAgent):
         return context_window, usage_prompt_sections
 
     async def _compose_prompt_sections(self, ctx: AgentCallbackContext) -> PromptComposeOutput | None:
-        """Trigger prompt composition at the final post-rail render boundary.
-
-        Team members already have their own builder populated by
-        ``TeamPolicyRail``. They share a session id, so the CORE
-        ``prompt.compose`` handler cannot use that id to identify the current
-        member without risking another member's builder being rendered here.
-        """
-        if self._is_team_agent:
-            return None
-
-        from openjiuwen.core.events import Event
+        """Trigger prompt composition at the final post-rail render boundary."""
+        from openjiuwen.core.events import Event, SessionContext
         from openjiuwen.core.runner import Runner
 
         bus = Runner.get_extension_bus()
-        if bus is None:
-            return None
-        if ctx.session is None:
+        session = ctx.session
+        if bus is None or not isinstance(session, Session):
             return None
 
         from openjiuwen.core.single_agent.agent_runtime import get_agent_runtime
 
-        session_id = ctx.session.get_session_id()
-        bound_agent = get_agent_runtime().get(session_id)
+        session_context = SessionContext(
+            session.get_session_id(),
+            agent_id=session.get_agent_id() or None,
+        )
+        bound_agent = get_agent_runtime().get(session_context.session_id, agent_id=session_context.agent_id)
         if bound_agent is None or not callable(getattr(bound_agent, "compose_prompt_sections", None)):
             # Standalone ReActAgent callers can publish the Bus for unrelated
             # events without having a DeepAgent composition owner.
+            return None
+        if getattr(bound_agent, "react_agent", None) is not self:
+            # The resolved composition owner must be this very agent: an
+            # explicit id can still alias another member (duplicate card ids),
+            # while a session-only lookup can select another owner.
             return None
 
         prompt_mode = getattr(self.prompt_builder, "mode", None)
@@ -1485,7 +1544,7 @@ class ReActAgent(BaseAgent):
         )
         output = await bus.trigger(
             Event(PROMPT_COMPOSE, compose_input),
-            ctx.session,
+            session_context,
         )
         if not isinstance(output, PromptComposeOutput):
             raise_error(StatusCode.EVENTS_PAYLOAD_INVALID, reason="prompt.compose returned an invalid output")
@@ -1937,10 +1996,12 @@ class ReActAgent(BaseAgent):
         if isinstance(attribution, dict):
             ctx.context_usage_attribution.update(attribution)
 
+        attachment_manager = getattr(self, "prompt_attachment_manager", None)
         context_window, usage_prompt_sections = await self._build_model_context_window(
             ctx,
             model_client_config=getattr(self._llm, "model_client_config", None),
             compose=False,
+            commit_attachments=getattr(attachment_manager, "group_after_user_message", False) is not True,
         )
 
         if isinstance(request_id, str) and request_id.strip():
@@ -2019,29 +2080,50 @@ class ReActAgent(BaseAgent):
             llm,
             self._config.kv_cache_affinity_config,
         )
-        for rebuild_attempt in range(2):
-            context_window, usage_prompt_sections = await self._build_model_context_window(
-                ctx,
-                model_client_config=getattr(llm, "model_client_config", None),
-            )
-            self._last_model_tools = list(ctx.inputs.tools or [])
+        rebuild_attachments = False
+        try:
+            for rebuild_attempt in range(2):
+                try:
+                    context_window, usage_prompt_sections = await self._build_model_context_window(
+                        ctx,
+                        model_client_config=getattr(llm, "model_client_config", None),
+                        force_attachment_snapshot=rebuild_attachments,
+                    )
+                except _PromptAttachmentRecoveryError:
+                    if rebuild_attempt:
+                        raise
+                    rebuild_attachments = True
+                    continue
 
-            # The final request is now known; an installed check may finish the round or
-            # replace the context and request one fresh build before the provider is called.
-            ctx.extra["_final_request_context_window"] = context_window
-            try:
-                finish = await self._final_request_finish(ctx)
-            finally:
-                ctx.extra.pop("_final_request_context_window", None)
-            rebuild = ctx.consume_context_rebuild_request()
-            if finish is not None:
-                if rebuild:
-                    raise RuntimeError("final request check cannot finish and rebuild the same model call")
-                return finish
-            if not rebuild:
-                break
-            if rebuild_attempt:
-                raise RuntimeError("final request check requested more than one context rebuild")
+                self._last_model_tools = list(ctx.inputs.tools or [])
+                rebuild_attachments = await self._needs_prompt_attachment_recovery(
+                    ctx, ctx.context, window=context_window,
+                )
+                if not rebuild_attachments:
+                    # The final check may finish the round or request one fresh build.
+                    ctx.extra["_final_request_context_window"] = context_window
+                    try:
+                        finish = await self._final_request_finish(ctx)
+                    finally:
+                        ctx.extra.pop("_final_request_context_window", None)
+                    rebuild = ctx.consume_context_rebuild_request()
+                    if finish is not None:
+                        if rebuild:
+                            raise RuntimeError("final request check cannot finish and rebuild the same model call")
+                        return finish
+                    rebuild_attachments = await self._needs_prompt_attachment_recovery(
+                        ctx, ctx.context, window=context_window,
+                    )
+                    if not rebuild and not rebuild_attachments:
+                        break
+                if rebuild_attempt:
+                    if rebuild_attachments:
+                        raise _PromptAttachmentRecoveryError(
+                            "compacted context is missing its prompt attachment snapshot"
+                        )
+                    raise RuntimeError("final request check requested more than one context rebuild")
+        finally:
+            ctx.extra.pop(_PROMPT_ATTACHMENT_REBUILD_CALLBACKS_KEY, None)
 
         # Freeze the final-window report before the provider call.  The same
         # request-local object is used by post_call; post_call must not ask the
@@ -2144,24 +2226,11 @@ class ReActAgent(BaseAgent):
                 if image_input_present and self._is_image_input_unsupported_error(exc):
                     ai_message = self._build_image_input_unsupported_message()
                     ctx.extra["_last_image_unsupported"] = True
-                else:
-                    await self._emit_context_usage(
-                        ctx,
-                        context_window,
-                        phase="post_call",
-                    )
-                    raise
+                    ctx.inputs.response = ai_message
+                    return ai_message
+                raise
             ctx.inputs.response = ai_message
-            await self._emit_context_usage(
-                ctx,
-                context_window,
-                phase="post_call",
-                usage_metadata=getattr(ai_message, "usage_metadata", None),
-            )
-            self._raise_for_model_response_error(
-                ai_message,
-                configured_output_limit=self._has_configured_output_limit(),
-            )
+            await self._report_model_response(ctx, context_window, ai_message)
             return ai_message
 
         # Streaming path: accumulate chunks via __add__, write to session in real-time
@@ -2174,63 +2243,84 @@ class ReActAgent(BaseAgent):
         ctx.extra["_stream_chunks_emitted"] = 0
         ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = False
         try:
-            async for chunk in llm.stream(
+            chunks = llm.stream(
                 model=self._config.model_name,
                 messages=ctx.inputs.messages,
                 tools=cast(ModelCallInputs, ctx.inputs).tools or None,
                 **extra_kwargs,
-            ):
-                if accumulated_chunk is None:
-                    accumulated_chunk = chunk
-                else:
-                    accumulated_chunk = accumulated_chunk + chunk
+            )
+            # Close the model stream as soon as this loop stops (an inspector or
+            # session write fails, or the task is cancelled), so its connection
+            # is not left open until garbage collection.
+            async with closing_quietly(chunks) as stream:
+                async for chunk in stream:
+                    if accumulated_chunk is None:
+                        accumulated_chunk = chunk
+                    else:
+                        accumulated_chunk = accumulated_chunk + chunk
 
-                if call_first_token_time is None:
-                    call_first_token_time = time.monotonic()
-                call_last_token_time = time.monotonic()
-                call_chunk_count += 1
-                ctx.extra["_stream_chunks_emitted"] = call_chunk_count
+                    if call_first_token_time is None:
+                        call_first_token_time = time.monotonic()
+                    call_last_token_time = time.monotonic()
+                    call_chunk_count += 1
+                    ctx.extra["_stream_chunks_emitted"] = call_chunk_count
 
-                inspectors = ctx.extra.get("_stream_chunk_inspectors") or []
-                if isinstance(inspectors, dict):
-                    inspectors = inspectors.values()
-                for inspector in list(inspectors):
-                    if not callable(inspector):
-                        continue
-                    inspect_result = inspector(ctx, chunk)
-                    if asyncio.iscoroutine(inspect_result):
-                        await inspect_result
+                    inspectors = ctx.extra.get("_stream_chunk_inspectors") or []
+                    if isinstance(inspectors, dict):
+                        inspectors = inspectors.values()
+                    for inspector in list(inspectors):
+                        if not callable(inspector):
+                            continue
+                        inspect_result = inspector(ctx, chunk)
+                        if asyncio.iscoroutine(inspect_result):
+                            await inspect_result
 
-                if chunk.reasoning_content:
-                    ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = True
-                    await session.write_stream(
-                        OutputSchema(
-                            type="llm_reasoning",
-                            index=chunk_index,
-                            payload={"content": chunk.reasoning_content, "result_type": "answer"},
+                    if chunk.reasoning_content:
+                        ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = True
+                        await session.write_stream(
+                            OutputSchema(
+                                type="llm_reasoning",
+                                index=chunk_index,
+                                payload={"content": chunk.reasoning_content, "result_type": "answer"},
+                            )
                         )
-                    )
-                    chunk_index += 1
-                if chunk.content:
-                    ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = True
-                    await session.write_stream(
-                        OutputSchema(
-                            type="llm_output",
-                            index=chunk_index,
-                            payload={"content": chunk.content, "result_type": "answer"},
+                        chunk_index += 1
+                    if chunk.content:
+                        ctx.extra[MODEL_VISIBLE_OUTPUT_EMITTED_KEY] = True
+                        await session.write_stream(
+                            OutputSchema(
+                                type="llm_output",
+                                index=chunk_index,
+                                payload={"content": chunk.content, "result_type": "answer"},
+                            )
                         )
-                    )
-                    chunk_index += 1
+                        chunk_index += 1
+                    if chunk.tool_calls:
+                        tool_call_deltas = [
+                            tc.model_dump() for tc in chunk.tool_calls if tc.name or tc.arguments
+                        ]
+                        if tool_call_deltas:
+                            # Tool-call deltas are keyed by id and safe to retry; do not set
+                            # MODEL_VISIBLE_OUTPUT_EMITTED_KEY so transient retries still run.
+                            await session.write_stream(
+                                OutputSchema(
+                                    type="llm_output",
+                                    index=chunk_index,
+                                    payload={
+                                        "tool_calls": tool_call_deltas,
+                                        "result_type": "answer",
+                                    },
+                                )
+                            )
+                            chunk_index += 1
         except Exception as exc:
+            usage = getattr(accumulated_chunk, "usage_metadata", None)
+            if self._has_reported_input_tokens(usage):
+                await self._emit_context_usage(ctx, context_window, phase="post_call", usage_metadata=usage)
             if image_input_present and self._is_image_input_unsupported_error(exc):
                 ai_message = self._build_image_input_unsupported_message()
                 ctx.inputs.response = ai_message
                 ctx.extra["_last_image_unsupported"] = True
-                await self._emit_context_usage(
-                    ctx,
-                    context_window,
-                    phase="post_call",
-                )
                 await session.write_stream(
                     OutputSchema(
                         type="llm_output",
@@ -2239,11 +2329,6 @@ class ReActAgent(BaseAgent):
                     )
                 )
                 return ai_message
-            await self._emit_context_usage(
-                ctx,
-                context_window,
-                phase="post_call",
-            )
             raise
 
         if accumulated_chunk is None:
@@ -2261,16 +2346,7 @@ class ReActAgent(BaseAgent):
                 logprobs=accumulated_chunk.logprobs,
             )
         ctx.inputs.response = ai_message
-        await self._emit_context_usage(
-            ctx,
-            context_window,
-            phase="post_call",
-            usage_metadata=ai_message.usage_metadata,
-        )
-        self._raise_for_model_response_error(
-            ai_message,
-            configured_output_limit=self._has_configured_output_limit(),
-        )
+        await self._report_model_response(ctx, context_window, ai_message)
         if ai_message.usage_metadata:
             perf_metrics = {}
             call_latency = (time.monotonic() - call_start_time) * 1000
@@ -2323,6 +2399,23 @@ class ReActAgent(BaseAgent):
         if isinstance(model_config, dict):
             return model_config.get("max_tokens") is not None
         return getattr(model_config, "max_tokens", None) is not None
+
+    @staticmethod
+    def _has_reported_input_tokens(usage: UsageMetadata | None) -> bool:
+        # Adapters normalize missing input counts to zero. Only positive counts are unambiguous.
+        return usage is not None and usage.input_tokens > 0
+
+    async def _report_model_response(
+        self, ctx: AgentCallbackContext, context_window: ContextWindow, message: AssistantMessage,
+    ) -> None:
+        usage = getattr(message, "usage_metadata", None)
+        try:
+            self._raise_for_model_response_error(message, configured_output_limit=self._has_configured_output_limit())
+        except BaseError:
+            if self._has_reported_input_tokens(usage):
+                await self._emit_context_usage(ctx, context_window, phase="post_call", usage_metadata=usage)
+            raise
+        await self._emit_context_usage(ctx, context_window, phase="post_call", usage_metadata=usage)
 
     @staticmethod
     def _raise_for_model_response_error(
@@ -2814,7 +2907,11 @@ class ReActAgent(BaseAgent):
             ]
             content.insert(0, {"type": "text", "text": "\n".join(summary_lines)})
 
-        metadata = {}
+        # Mark the message as framework-made, so nothing reads its caption as a user request.
+        metadata: dict[str, Any] = {
+            OPENJIUWEN_MESSAGE_ORIGIN_METADATA: OPENJIUWEN_MESSAGE_ORIGIN_HARNESS_INTERNAL,
+            OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA: OPENJIUWEN_MESSAGE_SOURCE_KIND_TOOL_RESULT_IMAGES,
+        }
         if shown_once:
             metadata[_IMAGE_PARTS_SHOWN_ONCE_METADATA] = [
                 index for index, part in enumerate(content) if id(part) in shown_once
@@ -2823,26 +2920,7 @@ class ReActAgent(BaseAgent):
 
     @staticmethod
     def _iter_multimodal_image_items(tool_result: Any) -> List[dict[str, Any]]:
-        data = getattr(tool_result, "data", None)
-        if not isinstance(data, dict):
-            return []
-
-        multimodal_items = data.get("multimodal")
-        if not isinstance(multimodal_items, list):
-            return []
-
-        image_items: List[dict[str, Any]] = []
-        for item in multimodal_items:
-            if not isinstance(item, dict) or item.get("type") != "image":
-                continue
-
-            data_url = item.get("data_url")
-            if not isinstance(data_url, str) or not data_url.startswith("data:image/"):
-                continue
-
-            image_items.append(item)
-
-        return image_items
+        return tool_result_image_items(tool_result)
 
     def _is_interrupted(self, tool_result: Any) -> bool:
         """Detect whether a tool result signals workflow interruption."""
@@ -3930,10 +4008,10 @@ class ReActAgent(BaseAgent):
         Args:
             inputs: User input
             session: Session object (if None, auto create)
-            stream_modes: Stream output modes (optional)
+            stream_modes: Native writer channels to yield. None yields all frames, [] yields none.
 
         Yields:
-            OutputSchema objects from stream_iterator
+            Session writer envelopes for the selected channels.
         """
         # Auto-create session when not provided
         need_cleanup = False
@@ -3967,7 +4045,8 @@ class ReActAgent(BaseAgent):
             )
         ) as chunks:
             async for chunk in chunks:
-                yield chunk
+                if stream_modes is None or stream_mode_for_chunk(chunk) in stream_modes:
+                    yield chunk
 
     @with_session()
     async def _inner_stream(self, session, inputs, need_cleanup, _background_task_lifecycle=None):

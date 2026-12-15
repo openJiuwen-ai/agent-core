@@ -27,7 +27,7 @@ from openjiuwen.harness.schema.task import (
     TodoItem,
     TodoStatus,
 )
-from openjiuwen.harness.tools.todo import TodoWriteTool
+from openjiuwen.harness.tools.todo import TodoStorageLock, TodoWriteTool
 from openjiuwen.harness.workspace.workspace import WorkspaceNode
 
 # Snapshot of the authoritative todo.json taken at each completed ReAct
@@ -70,6 +70,7 @@ class TaskPlanningRail(DeepAgentRail):
         """
         super().__init__()
         self.tools = None
+        self.todo_storage_lock: TodoStorageLock | None = None
         self.enable_progress_repeat = enable_progress_repeat
         self.list_tool_call_interval = list_tool_call_interval
         self.inject_prompt = inject_prompt
@@ -117,6 +118,7 @@ class TaskPlanningRail(DeepAgentRail):
                     agent.ability_manager.remove_ability(ability.name)
             tool = TodoWriteTool(
                 workspace=workspace_dir, language=language, agent_id=agent_id, operation=self.sys_operation,
+                storage_lock=self.todo_storage_lock,
             )
             agent.ability_manager.add_ability(tool.card, tool)
             self.tools = [tool]
@@ -319,7 +321,12 @@ class TaskPlanningRail(DeepAgentRail):
             return
         session_id = ctx.session.get_session_id()
         path = tool.get_file_path(session_id)
-        snapshot = await self._read_todo_file(tool, path)
+        try:
+            async with tool.lock_file(path):
+                snapshot = await self._read_todo_file(tool, path)
+        except OSError as exc:
+            logger.warning("TaskPlanningRail: todo snapshot unavailable for session %s: %s", session_id, exc)
+            return
         if snapshot is None:
             logger.debug(
                 "TaskPlanningRail: todo file state unknown session_id=%s", session_id
@@ -353,28 +360,15 @@ class TaskPlanningRail(DeepAgentRail):
         if tool is None:
             return
         session_id = ctx.session.get_session_id()
-        path = tool.get_file_path(session_id)
         content = snapshot.get("content") or ""
 
-        current = await self._read_todo_file(tool, path)
-        if current is not None and current[0] and current[1] == content:
-            return
         try:
-            write = await tool.fs.write_file(
-                path, content, mode="text", prepend_newline=False
-            )
+            await tool.restore_file(session_id, content)
         except Exception:
             logger.warning(
                 "TaskPlanningRail: failed to roll back todo.json session_id=%s",
                 session_id,
                 exc_info=True,
-            )
-            return
-        if getattr(write, "code", -1) != 0:
-            logger.warning(
-                "TaskPlanningRail: todo.json rollback write returned code=%s session_id=%s",
-                getattr(write, "code", None),
-                session_id,
             )
             return
         self._todos_cache.pop(session_id, None)

@@ -150,6 +150,50 @@ class TestContextEngine:
         assert ctx1 is ctx2
 
     @pytest.mark.asyncio
+    async def test_save_contexts_partial_save_keeps_other_contexts(self, engine, session):
+        await engine.create_context(
+            context_id="ctx_a", session=session, history_messages=[UserMessage(content="a")]
+        )
+        await engine.create_context(
+            context_id="ctx_b", session=session, history_messages=[UserMessage(content="b")]
+        )
+        await engine.save_contexts(session)
+
+        await engine.save_contexts(session, context_ids=["ctx_a"])
+
+        states = session.get_state("context")
+        assert "ctx_a" in states
+        assert "ctx_b" in states
+
+    @pytest.mark.asyncio
+    async def test_save_contexts_keeps_persisted_but_not_loaded_contexts(self, engine, session):
+        """Requesting a context that is persisted but not loaded in the
+        engine must preserve its persisted snapshot instead of erasing it
+        (regression: save_contexts dropped persisted-but-unloaded entries
+        from the mapping it rewrote)."""
+        await engine.create_context(
+            context_id="ctx_a", session=session, history_messages=[UserMessage(content="a")]
+        )
+        await engine.create_context(
+            context_id="ctx_b", session=session, history_messages=[UserMessage(content="b")]
+        )
+        await engine.save_contexts(session)
+        old_b = session.get_state("context")["ctx_b"]
+
+        # A fresh engine with the same session has ctx_b persisted but not
+        # loaded, and a re-created ctx_a with different history.
+        reloaded_engine = ContextEngine(ContextEngineConfig(default_window_message_num=5))
+        await reloaded_engine.create_context(
+            context_id="ctx_a", session=session, history_messages=[UserMessage(content="new-a")]
+        )
+        await reloaded_engine.save_contexts(session, context_ids=["ctx_a", "ctx_b"])
+
+        states = session.get_state("context")
+        assert states["ctx_b"] == old_b
+        assert states["ctx_a"] != old_b
+        assert [m.content for m in states["ctx_a"]["messages"]] == ["new-a"]
+
+    @pytest.mark.asyncio
     async def test_create_context_uses_string_counter_when_tiktoken_is_disabled(self, session):
         engine = ContextEngine(ContextEngineConfig(enable_tiktoken_counter=False))
 

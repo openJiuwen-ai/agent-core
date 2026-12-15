@@ -454,13 +454,31 @@ def test_popup_landing_receipt_requires_the_shared_native_tab_to_be_selected(sel
 
 @pytest.mark.parametrize("operation,cap", [("browser_evaluate", 15.0), ("browser_navigate", 30.0)])
 def test_browser_call_uses_existing_resilience_and_keeps_shorter_timeout(operation, cap):
-    tool = SimpleNamespace(properties={}, input_params=None)
+    from openjiuwen.core.foundation.tool import ToolCard
+
+    tool = ToolCard(name=operation)
     context = SimpleNamespace(agent=SimpleNamespace(ability_manager=SimpleNamespace(get=lambda name: tool)))
     Rail._validate_model_tool_args(context, operation, {})
-    assert tool.properties["resilience"]["timeout_s"] == cap
-    tool.properties["resilience"]["timeout_s"] = 3
+    assert tool.call_timeout == cap
+    tool.call_timeout = 3
     Rail._validate_model_tool_args(context, operation, {})
-    assert tool.properties["resilience"]["timeout_s"] == 3
+    assert tool.call_timeout == 3
+
+
+@pytest.mark.parametrize("configured,expected", [(120, 30), (3, 3), (None, 30)])
+def test_browser_runtime_limit_applies_to_agent_override_without_replacing_card(configured, expected):
+    from openjiuwen.core.foundation.tool import ToolCard
+    from openjiuwen.core.single_agent.ability_manager import AbilityManager
+
+    manager = AbilityManager()
+    card = ToolCard(name="browser_navigate", call_timeout=50)
+    manager.set_tool_call_timeouts({"tools": {card.name: configured}})
+    manager.add(card)
+    context = SimpleNamespace(agent=SimpleNamespace(ability_manager=manager))
+    Rail._validate_model_tool_args(context, card.name, {})
+    assert manager.get(card.name) is card
+    assert card.call_timeout == 50
+    assert manager.get_tool_call_timeout(SimpleNamespace(card=card), {}) == expected
 
 
 def test_fixed_reader_tolerates_layout_change_but_rejects_another_document(dom_page):

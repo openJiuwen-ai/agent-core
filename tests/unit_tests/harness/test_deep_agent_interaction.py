@@ -53,7 +53,7 @@ async def test_start_initializes_context_before_scheduler_tasks(
 ) -> None:
     """A scheduler created during start shares the pre-created mutable holder."""
     agent = DeepAgent(AgentCard(name="deep", description="test"))
-    agent._task_completion_rail = object()  # type: ignore[assignment]
+    monkeypatch.setattr(agent, "register_rail", AsyncMock())
 
     scheduler_release = asyncio.Event()
     scheduler_task: asyncio.Task[None] | None = None
@@ -449,11 +449,10 @@ async def test_stop_waits_for_in_progress_start_setup(
     monkeypatch.setattr(agent, "register_rail", register)
     monkeypatch.setattr(agent, "_forward_session_stream", AsyncMock())
     monkeypatch.setattr(agent, "_ensure_supervisor_running", MagicMock())
-    agent._task_completion_rail = None if blocked_stage == "register" else object()  # type: ignore[assignment]
     start_task = asyncio.create_task(
         agent.start(session=None if blocked_stage == "pre_run" else session)
     )
-    await entered.wait()
+    await asyncio.wait_for(entered.wait(), timeout=5)
 
     stop_task = asyncio.create_task(agent.stop())
     await asyncio.sleep(0)

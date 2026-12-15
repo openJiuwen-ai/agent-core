@@ -40,7 +40,8 @@ class SafetyPromptRail(BaseSecurityRail):
         if self.system_prompt_builder is None:
             return self.allow()
 
-        safety_section = build_safety_section(self.system_prompt_builder.language)
+        language = self.system_prompt_builder.language
+        safety_section = build_safety_section(language)
         if safety_section is not None:
             self.system_prompt_builder.add_section(safety_section)
         return self.allow()

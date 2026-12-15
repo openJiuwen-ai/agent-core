@@ -101,7 +101,7 @@ class BrowserPageActionTool(Tool):
                     "ms": {"type": "integer", "minimum": 100, "maximum": 1000},
                 },
             },
-            properties={"resilience": {"timeout_s": 30}},
+            call_timeout=30,
             parallel_safe=False,
         ))
         self._runtime = runtime

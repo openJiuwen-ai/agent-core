@@ -45,6 +45,7 @@ from openjiuwen.core.foundation.llm.schema.message import (
     OPENJIUWEN_MESSAGE_ORIGIN_METADATA,
     OPENJIUWEN_MESSAGE_PROVENANCE_METADATA,
     OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA,
+    OPENJIUWEN_MESSAGE_SOURCE_KIND_TOOL_RESULT_IMAGES,
     BaseMessage,
     AssistantMessage,
     UserMessage,
@@ -54,6 +55,13 @@ from openjiuwen.core.foundation.llm.schema.message import (
 )
 from openjiuwen.core.foundation.llm.schema.message_chunk import (
     AssistantMessageChunk,
+)
+
+from openjiuwen.core.foundation.llm.schema.reference_stream import (
+    ReferenceStreamContract,
+    ReferenceStreamEvent,
+    ReferenceStreamTimeoutError,
+    IncompleteReferenceStreamError,
 )
 
 # Tools
@@ -74,6 +82,10 @@ _CORE_CLASSES = [
     "init_model",
     "BaseModelClient",
     "BaseOutputParser",
+    "ReferenceStreamContract",
+    "ReferenceStreamEvent",
+    "ReferenceStreamTimeoutError",
+    "IncompleteReferenceStreamError",
 ]
 
 # Configuration classes
@@ -128,6 +140,7 @@ _MESSAGE_METADATA_CONSTANTS = [
     "OPENJIUWEN_MESSAGE_ORIGIN_METADATA",
     "OPENJIUWEN_MESSAGE_PROVENANCE_METADATA",
     "OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA",
+    "OPENJIUWEN_MESSAGE_SOURCE_KIND_TOOL_RESULT_IMAGES",
 ]
 
 # Streaming message classes

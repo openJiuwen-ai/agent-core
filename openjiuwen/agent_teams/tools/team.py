@@ -23,6 +23,7 @@ from typing import (
 
 if TYPE_CHECKING:
     from openjiuwen.agent_teams.fork import ForkContext
+    from openjiuwen.agent_teams.meeting.coordinator import MeetingCoordinator
     from openjiuwen.agent_teams.models.allocator import Allocation
     from openjiuwen.agent_teams.organization.message_service import OrgMessageService
     from openjiuwen.agent_teams.organization.task_pool import OrgTaskManager
@@ -37,6 +38,7 @@ from openjiuwen.agent_teams.interaction.bridge_protocol import BridgeProtocolAda
 from openjiuwen.agent_teams.messager import Messager
 from openjiuwen.agent_teams.schema.events import (
     EventMessage,
+    MeetingStateChangedEvent,
     MemberCanceledEvent,
     MemberShutdownEvent,
     MemberSpawnedEvent,
@@ -45,6 +47,7 @@ from openjiuwen.agent_teams.schema.events import (
     TeamTopic,
     ToolApprovalResultEvent,
 )
+from openjiuwen.agent_teams.schema.meeting import MeetingScope, MeetingStatus
 from openjiuwen.agent_teams.schema.status import (
     MEMBER_SETTLED_STATUSES,
     ExecutionStatus,
@@ -73,6 +76,8 @@ from openjiuwen.agent_teams.tools.database import (
 )
 from openjiuwen.agent_teams.tools.message_manager import TeamMessageManager
 from openjiuwen.agent_teams.tools.task_manager import TeamTaskManager
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.exception.errors import raise_error
 from openjiuwen.core.common.logging import team_logger
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 
@@ -279,6 +284,8 @@ class TeamBackend:
         self.group_chat_spec = None
         self.group_session_id = ""
         self._group_conversation = None
+        self.meeting: "MeetingCoordinator | None" = None
+        self.meeting_enabled = False
         self.member_name = member_name
         self.is_leader = is_leader
         self.leader_member_name = str(leader_member_name or (member_name if is_leader else "")).strip()
@@ -292,6 +299,22 @@ class TeamBackend:
         self._leader_name_cache: str | None = None
         self.db = db
         self.messager = messager
+        # Deferred publish window: while active (a list), the build-time
+        # event publish sites collect (topic, message) pairs instead of
+        # publishing immediately. Managed exclusively by ``build_team`` —
+        # open only inside its deferred tail, so no failure path can leave
+        # it latched open. A successful build hands its buffer to
+        # ``_pending_build_events``; a failed build discards it (no team
+        # row, nothing to notify).
+        self._deferred_events: list[tuple[str, EventMessage]] | None = None
+        # Build-time events waiting to be published once the leader's topic
+        # subscriptions are up. Framework bootstrap builds the team before
+        # the kernel has subscribed, and the message bus drops
+        # subscriber-less publishes without replay. The buffer survives a
+        # mid-``start`` failure on this backend instance: the next
+        # ``start`` — recovery included — flushes whatever a previous run
+        # left here. Cleared by ``flush_pending_build_events``.
+        self._pending_build_events: list[tuple[str, EventMessage]] = []
         self.teammate_mode = teammate_mode
         self.predefined_members = predefined_members or []
         self._model_allocator = model_allocator
@@ -615,10 +638,90 @@ class TeamBackend:
 
     def bind_group_session(self, session_id: str) -> None:
         if not isinstance(session_id, str) or not session_id.strip():
-            raise ValueError("Group chat requires a nonempty runtime session_id")
+            raise ValueError("Team runtime requires a nonempty session_id")
         if self._group_conversation is not None and self.group_session_id != session_id:
             raise ValueError("A group backend cannot switch sessions; stop and rebuild the team")
+        if self.group_session_id != session_id:
+            self.meeting = None
+            self.meeting_enabled = False
         self.group_session_id = session_id
+
+    def _meeting_session_id(self) -> str:
+        if not self.group_session_id:
+            raise_error(StatusCode.AGENT_TEAM_STATE_INVALID, reason="Bind the Team session before using meeting")
+        return self.group_session_id
+
+    def _meeting_scope(self, meeting_id: str) -> MeetingScope:
+        if not isinstance(meeting_id, str) or not meeting_id.strip():
+            raise_error(StatusCode.AGENT_TEAM_CONFIG_INVALID, reason="Meeting ID must be a nonempty string")
+        return MeetingScope(self._meeting_session_id(), self.team_name, meeting_id)
+
+    def _meeting_coordinator(self, scope: MeetingScope) -> "MeetingCoordinator":
+        from openjiuwen.agent_teams.meeting.coordinator import MeetingCoordinator
+
+        if self.meeting is None or self.meeting.scope != scope:
+            self.meeting = MeetingCoordinator(
+                self.db, scope, messager=self.messager, on_state_change=self._on_meeting_state_change,
+            )
+        return self.meeting
+
+    async def enable_meeting(self, *, meeting_id: str | None = None) -> "MeetingCoordinator":
+        """Create or resume the Team/session meeting without changing text delivery."""
+        if not self.is_leader:
+            raise_error(StatusCode.AGENT_TEAM_CONFIG_INVALID, reason="Only the Team leader may enable meeting")
+        session_id = self._meeting_session_id()
+        if meeting_id is not None:
+            self._meeting_scope(meeting_id)
+        await self.db.initialize()
+        row = await self.db.meeting.enable_team_meeting(session_id, self.team_name, meeting_id=meeting_id)
+        meeting = self._meeting_coordinator(self._meeting_scope(row.meeting_id))
+        await self._on_meeting_state_change()
+        await meeting.notify_queue_changed()
+        return meeting
+
+    async def _on_meeting_state_change(self) -> None:
+        await self.get_meeting()
+        if self.messager is not None:
+            try:
+                await self.messager.publish(
+                    topic_id=TeamTopic.TEAM.build(self._meeting_session_id(), self.team_name),
+                    message=EventMessage.from_event(MeetingStateChangedEvent(team_name=self.team_name)),
+                )
+            except Exception as exc:
+                team_logger.warning("Meeting state wake failed for %s: %s", self.team_name, exc)
+
+    async def get_meeting(self) -> "MeetingCoordinator | None":
+        """Refresh the locally cached handle and enabled flag from the Team database."""
+        session_id = self._meeting_session_id()
+        await self.db.initialize()
+        row = await self.db.meeting.get_team_meeting(session_id, self.team_name)
+        if row is None:
+            self.meeting = None
+            self.meeting_enabled = False
+            return None
+        meeting = self._meeting_coordinator(self._meeting_scope(row.meeting_id))
+        self.meeting_enabled = row.status == MeetingStatus.ACTIVE
+        return meeting
+
+    async def disable_meeting(self, *, meeting_id: str) -> bool:
+        """Stop admitting or granting speech while retaining queued requests and any lease."""
+        if not self.is_leader:
+            raise_error(StatusCode.AGENT_TEAM_CONFIG_INVALID, reason="Only the Team leader may disable meeting")
+        scope = self._meeting_scope(meeting_id)
+        meeting = await self.get_meeting()
+        if meeting is None or meeting.scope != scope:
+            return False
+        return await meeting.disable()
+
+    async def close_meeting(self, *, meeting_id: str) -> bool:
+        """Permanently close this meeting; the host remains responsible for stopping audio."""
+        if not self.is_leader:
+            raise_error(StatusCode.AGENT_TEAM_CONFIG_INVALID, reason="Only the Team leader may close meeting")
+        scope = self._meeting_scope(meeting_id)
+        meeting = await self.get_meeting()
+        if meeting is None or meeting.scope != scope:
+            return False
+        return await meeting.close()
 
     async def group_conversation(self):
         if self._group_conversation is None:
@@ -1449,6 +1552,7 @@ class TeamBackend:
             content=approval_payload,
             to_member_name=member_name,
             protocol="json",
+            meta={"delivery_source": "system"},
         )
         if not message_id:
             team_logger.error("Failed to persist tool approval for {} / {}", member_name, tool_call_id)
@@ -1666,6 +1770,7 @@ class TeamBackend:
             msg_id = await self.message_manager.send_message(
                 content=t("team.shutdown_request_content"),
                 to_member_name=member_name,
+                meta={"delivery_source": "system"},
             )
             if not msg_id:
                 team_logger.warning(f"Failed to send shutdown request message to member {member_name}")
@@ -1757,7 +1862,8 @@ class TeamBackend:
             team_logger.info(f"Reset {reset_count} tasks from member {member_name}")
 
         success = await self.message_manager.send_message(
-            content=t("team.cancel_request_content"), to_member_name=member_name
+            content=t("team.cancel_request_content"), to_member_name=member_name,
+            meta={"delivery_source": "system"},
         )
         if not success:
             team_logger.error(f"Failed to send cancel request message to member {member_name}")
@@ -2309,6 +2415,7 @@ class TeamBackend:
             success = await self.message_manager.send_message(
                 content=content,
                 to_member_name=task.assignee,
+                meta={"delivery_source": "system"},
             )
             if not success:
                 team_logger.warning(f"Failed to send cancellation notification to assignee {task.assignee}")
@@ -2411,6 +2518,8 @@ class TeamBackend:
         leader_display_name: str,
         leader_desc: str,
         overrides: Optional[CapabilityOverrides] = None,
+        *,
+        defer_event_publish: bool = False,
     ):
         """Create a team and register the leader as a member.
 
@@ -2436,6 +2545,15 @@ class TeamBackend:
                 each flag inherits its spec ceiling. ``dispatch_mode`` follows
                 the F_62 rule instead: None -> "autonomous", "scheduled" must
                 be explicit and requires the spec ceiling.
+            defer_event_publish: Buffer the build-time events (member_spawned
+                for identity-only members, then team_created) instead of
+                publishing them here. Only the framework bootstrap branch of
+                ``CoordinationKernel.start`` sets this: it builds the team
+                before its own topic subscriptions exist, and the message bus
+                drops subscriber-less publishes without replay. The buffered
+                events are handed to ``_pending_build_events`` and published by
+                ``flush_pending_build_events`` once the subscriptions are up —
+                this start, or the next one when anything in between fails.
         """
         # Step 0: a team that already exists is taken over, not rebuilt. The
         # case this exists for is NEW_TEAM_IN_SESSION -- a fresh session
@@ -2457,9 +2575,6 @@ class TeamBackend:
         enable_task_verification = overrides.enable_task_verification if overrides is not None else None
         # Step A: enforce spec ceiling
         if enable_hitt is True and not self._spec_enable_hitt:
-            from openjiuwen.core.common.exception.codes import StatusCode
-            from openjiuwen.core.common.exception.errors import raise_error
-
             raise_error(
                 StatusCode.AGENT_TEAM_CONFIG_INVALID,
                 reason=(
@@ -2469,9 +2584,6 @@ class TeamBackend:
                 ),
             )
         if enable_bridge is True and not self._spec_enable_bridge:
-            from openjiuwen.core.common.exception.codes import StatusCode
-            from openjiuwen.core.common.exception.errors import raise_error
-
             raise_error(
                 StatusCode.AGENT_TEAM_CONFIG_INVALID,
                 reason=(
@@ -2537,7 +2649,13 @@ class TeamBackend:
         # desc (the prompt column is currently write-only, see build_team).
         self._write_team_identity(team_name, desc)
 
-        # Register leader as a member — starts busy/running immediately
+        # Register leader as a member — starts busy/running immediately. The
+        # row must carry role='leader': every DB-backed reader (MemberInfo /
+        # ops.team members / monitor views) echoes the stored role, and the
+        # leader identity is NOT derivable from the row alone (the team
+        # table's leader_member_name is the only other carrier). Missing the
+        # role= here used to persist 'teammate' and mislabel the leader in
+        # every consumer.
         leader_card_id = f"{team_name}_{leader_member_name}"
         leader_card = AgentCard(
             id=leader_card_id,
@@ -2554,6 +2672,7 @@ class TeamBackend:
             execution_status=ExecutionStatus.RUNNING,
             mode=MemberMode.BUILD_MODE,
             allocation=self.leader_allocation,
+            role=TeamRole.LEADER,
         )
 
         # Register predefined teammates (UNSTARTED, launched later via broadcast).
@@ -2639,49 +2758,72 @@ class TeamBackend:
         # Passive humans ride the same gate: predefined PASSIVE_HUMAN specs
         # register (as READY roster identities) only when HITT is engaged.
         passive_specs = [m for m in self.predefined_members if m.role_type == TeamRole.PASSIVE_HUMAN]
-        if effective_enable_hitt:
-            for passive_spec in passive_specs:
-                await self.spawn_passive_human(
-                    member_name=passive_spec.member_name,
-                    display_name=passive_spec.display_name,
-                    desc=passive_spec.desc,
-                )
-        elif passive_specs:
-            team_logger.warning(
-                "Skipped %d predefined PASSIVE_HUMAN(s) for team %s because "
-                "build_team(enable_hitt=False) overrode the spec capability",
-                len(passive_specs),
-                team_name,
-            )
-
-        if self._on_team_built is not None:
-            try:
-                await self._on_team_built()
-            except Exception as e:
-                team_logger.error(f"on_team_built callback failed for team {team_name}: {e}")
-
-        for member in host_members:
-            await self._publish_host_managed_registration(member.member_name)
-
-        # Publish team created event
-        session_id = get_session_id()
+        # From here on, the build-time events fire: member_spawned for
+        # passive humans and host-managed members, then team_created. Under
+        # ``defer_event_publish`` they are buffered (see
+        # ``_publish_or_defer``) — publishing now would drop them on the
+        # topicless bus, because the framework bootstrapper has not
+        # subscribed to its topics yet. Activation and cleanup live in this
+        # try/finally so no failure path leaves the buffer latched open.
+        deferred_events: list[tuple[str, EventMessage]] = []
+        if defer_event_publish:
+            self._deferred_events = deferred_events
         try:
-            await self.messager.publish(
-                topic_id=TeamTopic.TEAM.build(session_id, team_name),
-                message=EventMessage.from_event(
-                    TeamCreatedEvent(
-                        team_name=team_name,
-                        display_name=display_name,
-                        leader_member_name=leader_member_name,
-                        created=TeamDatabase.get_current_time(),
+            if effective_enable_hitt:
+                for passive_spec in passive_specs:
+                    await self.spawn_passive_human(
+                        member_name=passive_spec.member_name,
+                        display_name=passive_spec.display_name,
+                        desc=passive_spec.desc,
                     )
-                ),
-            )
-            team_logger.debug(f"Team created event published: {team_name}")
-        except Exception as e:
-            team_logger.error(f"Failed to publish team created event for {team_name}: {e}")
+            elif passive_specs:
+                team_logger.warning(
+                    "Skipped %d predefined PASSIVE_HUMAN(s) for team %s because "
+                    "build_team(enable_hitt=False) overrode the spec capability",
+                    len(passive_specs),
+                    team_name,
+                )
 
-        team_logger.info(f"Team {team_name} created successfully")
+            if self._on_team_built is not None:
+                try:
+                    await self._on_team_built()
+                except Exception as e:
+                    team_logger.error(f"on_team_built callback failed for team {team_name}: {e}")
+
+            for member in host_members:
+                await self._publish_host_managed_registration(member.member_name)
+
+            # Publish team created event
+            session_id = get_session_id()
+            try:
+                buffered = await self._publish_or_defer(
+                    topic_id=TeamTopic.TEAM.build(session_id, team_name),
+                    message=EventMessage.from_event(
+                        TeamCreatedEvent(
+                            team_name=team_name,
+                            display_name=display_name,
+                            leader_member_name=leader_member_name,
+                            created=TeamDatabase.get_current_time(),
+                        ),
+                    ),
+                )
+                if not buffered:
+                    team_logger.debug(f"Team created event published: {team_name}")
+            except Exception as e:
+                team_logger.error(f"Failed to publish team created event for {team_name}: {e}")
+
+            team_logger.info(f"Team {team_name} created successfully")
+            # Hand the buffer over to the pending list — the single channel
+            # the kernel reads. A failure anywhere between here and the
+            # kernel's flush (workspace init, memory toolkit, bus start,
+            # transport subscription) leaves it parked on the backend, and
+            # the next start — recovery included — flushes it after its own
+            # subscriptions are up.
+            if defer_event_publish:
+                self._pending_build_events.extend(deferred_events)
+        finally:
+            if defer_event_publish:
+                self._deferred_events = None
 
     async def spawn_human_agent(
         self,
@@ -2788,9 +2930,44 @@ class TeamBackend:
             mode=MemberMode.BUILD_MODE, role=TeamRole.HOST_MANAGED,
         )
 
+    async def _publish_or_defer(self, topic_id: str, message: EventMessage) -> bool:
+        """Publish one team event now, or buffer it while deferral is active.
+
+        Returns True when the event was appended to the deferred buffer
+        instead of being published — only framework bootstrap activates the
+        buffer inside ``build_team``, and the buffered events are handed to
+        ``_pending_build_events`` and published by
+        :meth:`flush_pending_build_events` once the leader's transport
+        subscriptions are up. Callers keep their own best-effort error
+        handling around this call: buffering itself cannot fail.
+        """
+        if self._deferred_events is not None:
+            self._deferred_events.append((topic_id, message))
+            return True
+        await self.messager.publish(topic_id=topic_id, message=message)
+        return False
+
+    async def flush_pending_build_events(self) -> None:
+        """Publish build-time events buffered by ``build_team``.
+
+        Called by the leader kernel once ``subscribe_transport`` succeeded —
+        on every start, so events a mid-``start`` failure left parked on the
+        backend are flushed by the next (recovery) start too. Each publish
+        keeps the build-path best-effort semantics: a failure is logged and
+        the loop moves on. The buffer is cleared for the whole pass — every
+        event gets at most one publish attempt, no retries that would
+        duplicate notices already delivered.
+        """
+        pending, self._pending_build_events = self._pending_build_events, []
+        for topic_id, message in pending:
+            try:
+                await self.messager.publish(topic_id=topic_id, message=message)
+            except Exception as e:
+                team_logger.error("Failed to publish deferred event on topic {}: {}", topic_id, e)
+
     async def _publish_host_managed_registration(self, member_name: str) -> None:
         try:
-            await self.messager.publish(
+            await self._publish_or_defer(
                 topic_id=TeamTopic.TEAM.build(get_session_id(), self.team_name),
                 message=EventMessage.from_event(MemberSpawnedEvent(
                     team_name=self.team_name, member_name=member_name,
@@ -2915,7 +3092,7 @@ class TeamBackend:
             return result
 
         try:
-            await self.messager.publish(
+            buffered = await self._publish_or_defer(
                 topic_id=TeamTopic.TEAM.build(get_session_id(), self.team_name),
                 message=EventMessage.from_event(
                     MemberSpawnedEvent(
@@ -2924,7 +3101,8 @@ class TeamBackend:
                     ),
                 ),
             )
-            team_logger.debug("Member spawned event published: {}", member_name)
+            if not buffered:
+                team_logger.debug("Member spawned event published: {}", member_name)
         except Exception as e:
             team_logger.error("Failed to publish member spawned event for {}: {}", member_name, e)
 
@@ -3575,13 +3753,15 @@ class TeamBackend:
                 the member resident.
 
         Returns:
-            ``MemberOpResult`` — failure if the backend name is unknown, its
-            optional SDK is not installed, or the underlying ``spawn_member``
-            rejects the registration.
+            ``MemberOpResult`` — failure if the kind is not declared on the
+            spec, its optional SDK is not installed, or the underlying
+            ``spawn_member`` rejects the registration. A declared name the
+            known backends do not recognize is deferred, not rejected here:
+            it resolves through the ``team.create_harness`` extension chain
+            at creation time and fails explicitly there when no plugin
+            supplies a harness.
         """
         from openjiuwen.agent_teams.external.cli_agent.backends import (
-            available_backends,
-            is_known_backend,
             missing_sdk_requirement,
         )
 
@@ -3594,8 +3774,6 @@ class TeamBackend:
                 f"cli_agent '{cli_agent}' is not declared in TeamAgentSpec.external_cli_agents "
                 f"(declared: {declared}); add a static config entry for it first"
             )
-        if not is_known_backend(cli_agent):
-            return MemberOpResult.fail(f"Unknown cli_agent '{cli_agent}'; known: {', '.join(available_backends())}")
         # Fail at registration rather than at the lazy startup triggered by the
         # first message: the SDK is only imported when the member process is
         # spawned, which would otherwise surface as an opaque send failure.

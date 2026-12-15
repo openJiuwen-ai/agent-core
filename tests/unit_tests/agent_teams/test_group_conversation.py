@@ -71,7 +71,7 @@ async def test_group_mention_selects_delivery_without_discarding(group, monkeypa
     else:
         client.system_one.return_value = {"delivery": {"choice": choice}}
     monkeypatch.setattr("openjiuwen.agent_evolving.attribution.jev.JevClient", lambda **kwargs: client)
-    await post(group, "change the current draft", ["alice"] if mentioned else ["bob"])
+    result = await post(group, "change the current draft", ["alice"] if mentioned else ["bob"])
     await group.handler.on_poll_mailbox(None)
 
     if busy and mentioned:
@@ -81,6 +81,12 @@ async def test_group_mention_selects_delivery_without_discarding(group, monkeypa
     if mentioned:
         group.host.deliver_input.assert_awaited_once()
         assert group.host.deliver_input.call_args.kwargs["use_steer"] is steers
+        saved = await group.db.message.get_message(result.message.message_id)
+        feedback = json.loads(saved.meta)["delivery_feedback"]["alice"]
+        expected = choice if choice in ("steer", "follow_up") else "legacy"
+        assert feedback["mode"] == (expected if busy else "direct")
+        assert feedback["handled"] is True
+        assert feedback["state"] == "submitted"
         assert await group.db.message.get_broadcast_read_at("group", "alice") == 10
     else:
         group.host.deliver_input.assert_not_awaited()
@@ -137,7 +143,7 @@ async def test_history_jsonl_keeps_multiline_content_in_one_record(group):
         group.clock["timestamp"] += 10
     await post(group, contents[0])
     log = await group.backend.group_conversation()
-    lines = log.history_path.read_text().split("\n")
+    lines = log.history_path.read_text(encoding="utf-8").split("\n")
     assert log.history_path.name == "history.jsonl"
     assert lines[-1] == ""
     assert len(lines[:-1]) == 2
@@ -154,7 +160,7 @@ async def test_no_mentions_broadcasts_and_archives_without_consuming(group):
     assert await group.db.message.get_broadcast_read_at("group", "alice") == 0
     assert await group.db.message.get_messages("group", "alice") == []
     log = await group.backend.group_conversation()
-    records = [json.loads(line) for line in log.history_path.read_text().splitlines()]
+    records = [json.loads(line) for line in log.history_path.read_text(encoding="utf-8").splitlines()]
     assert records[0]["content"] == "discussion"
     assert result.message.message_id == records[0]["message_id"]
     assert not (log.path / ".notified.json").exists()
@@ -452,7 +458,7 @@ async def test_group_mentions_reject_leader(tmp_path, sender):
         leader_name = await backend.resolve_leader_member_name()
         leader_row = await db.member.get_member(leader_name, "group-real")
         assert leader_row is not None
-        assert leader_row.role == TeamRole.TEAMMATE.value
+        assert leader_row.role == TeamRole.LEADER.value
 
         with pytest.raises(ValueError, match="Group leader cannot be mentioned"):
             await backend.append_group_message(

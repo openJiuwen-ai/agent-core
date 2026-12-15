@@ -110,6 +110,7 @@ class SessionModelContext(ModelContext):
         self._compaction_uncertain = False
         self._compaction_window: ContextWindow | None = None
         self._last_compaction: dict[str, Any] = {}
+        self.summary_compaction_id: str | None = None
         self._last_context_window_access_at: float | None = None
         self._last_llm_bound_context_window: ContextWindow | None = None
         self._offload_message_buffer = OffloadMessageBuffer()
@@ -807,11 +808,12 @@ class SessionModelContext(ModelContext):
             )
 
             call_window_mutators = kwargs.pop("window_mutators", None) or []
+            run_processors = kwargs.pop("run_processors", True)
             kwargs.update({"window_size": window_size})
             kwargs.setdefault("sys_operation", self._sys_operation)
             # TODO(compact): Automatic GET integration is deferred.
             # compaction_handled = False
-            for processor in self._processors:
+            for processor in (self._processors or ()) if run_processors else ():
                 # TODO(compact): Retain original processor iteration until automatic GET integration.
                 # if compaction_handled and self._is_summary_processor(processor):
                 #     continue
@@ -1741,6 +1743,13 @@ class SessionModelContext(ModelContext):
     ) -> None:
         if self._compaction_draft:
             return
+        if state_input.status == "completed":
+            summary_operation = state_input.reason == "compaction_committed" or (
+                state_input.processor is not None and self._is_summary_processor(state_input.processor)
+            )
+            after_messages = state_input.after_messages
+            if summary_operation and after_messages is not None and state_input.before_messages != after_messages:
+                self.summary_compaction_id = state_input.operation_id
         state = self._processor_state_recorder.build_state(state_input)
         await self._processor_state_recorder.emit(self, state)
 
@@ -1842,14 +1851,19 @@ class SessionModelContext(ModelContext):
         self._offload_message_buffer.offload(offload_handle, "in_memory", messages)
 
     def save_state(self) -> Dict[str, Any]:
-        return {
+        state = {
             "messages": self._message_buffer.get_back(),
             "offload_messages": self._offload_message_buffer.get_all(),
             "last_context_window_access_at": self._last_context_window_access_at,
         }
+        if self.summary_compaction_id is not None:
+            state["summary_compaction_id"] = self.summary_compaction_id
+        return state
 
     def load_state(self, state: Dict[str, Any]):
         context_state = state.get(self._context_id, {})
+        operation_id = context_state.get("summary_compaction_id")
+        self.summary_compaction_id = operation_id if isinstance(operation_id, str) else None
         messages = context_state.get("messages", [])
         ContextUtils.validate_messages(messages)
         messages = ContextUtils.ensure_context_message_ids(messages)

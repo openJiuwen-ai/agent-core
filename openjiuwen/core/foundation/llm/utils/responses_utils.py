@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import uuid
 from typing import Any, Iterable, Optional, Union
@@ -30,19 +31,70 @@ from openjiuwen.core.foundation.tool import ToolInfo
 
 # Cap for provider error metadata copied into error text (e.g. OpenRouter's error.metadata.raw).
 _MAX_ERROR_METADATA_CHARS = 500
+# Caps for the error raised on a stream event that is not valid JSON.
+_MAX_GARBLED_EVENT_MESSAGE_CHARS = 500
+_MAX_GARBLED_EVENT_SAMPLE_CHARS = 200
 
 
 class OpenAIAccountResponsesError(Exception):
-    """Raised when Responses API data cannot be prepared or parsed."""
+    """Raised when Responses API data cannot be prepared or parsed.
 
-    def __init__(self, message: str, *, status_code: Optional[int] = None, body: Any = None):
+    ``details`` is optional extra information for retry logic. For example,
+    ``{"should_retry": False}`` tells the model-call retry rail not to retry.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        body: Any = None,
+        details: Optional[dict[str, Any]] = None,
+    ):
         super().__init__(message)
         self.message = message
         self.status_code = status_code
         self.body = body
+        self.details = details
 
     def __str__(self) -> str:
         return self.message
+
+
+class ResponsesStreamInterruptedError(OpenAIAccountResponsesError):
+    """Raised when a Responses stream breaks before its closing event.
+
+    ``reason`` says how the stream broke:
+
+    - :attr:`CONNECTION_LOST`: the connection dropped while the reply was streaming.
+    - :attr:`MISSING_CLOSING_EVENT`: the stream ended without ``response.completed``
+      or ``response.incomplete``.
+    - :attr:`GARBLED_EVENT`: an event could not be read.
+
+    ``partial`` holds what the stream delivered before it broke (text, reasoning
+    and tool calls merged into one chunk), or None if nothing arrived. The reply
+    is unfinished, so it must not be used as an answer.
+    """
+
+    CONNECTION_LOST = "connection_lost"
+    MISSING_CLOSING_EVENT = "missing_closing_event"
+    GARBLED_EVENT = "garbled_event"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        partial: Optional[AssistantMessageChunk] = None,
+    ):
+        super().__init__(message)
+        self.reason = reason
+        self.partial = partial
+
+    def __reduce__(self):
+        # ``reason`` is keyword-only, so the default rebuild from ``args`` alone would fail
+        # in copy, deepcopy and pickle.
+        return functools.partial(type(self), reason=self.reason), (self.message,), self.__dict__
 
 
 @diagnostic_request
@@ -162,16 +214,21 @@ def _text_format_from_response_format(response_format: Any) -> Optional[dict[str
 
 def build_headers(
     *,
-    access_token: str,
+    access_token: Optional[str],
     session_id: Optional[str] = None,
     extra_headers: Optional[dict[str, str]] = None,
 ) -> dict[str, str]:
-    """Create HTTP headers for an account-backed Responses request."""
-    if not access_token:
+    """Create HTTP headers for a Responses request.
+
+    ``access_token=None`` means the server needs no key: no ``Authorization`` header is
+    sent, as in Chat Completions mode. An empty token is still an error.
+    """
+    if access_token is not None and not access_token:
         raise OpenAIAccountResponsesError("OpenAI account Responses request requires an access token.")
 
     headers = sanitize_headers(extra_headers)
-    headers["Authorization"] = f"Bearer {access_token}"
+    if access_token is not None:
+        headers["Authorization"] = f"Bearer {access_token}"
     headers["Accept"] = "application/json"
     headers["Content-Type"] = "application/json"
     if session_id:
@@ -186,7 +243,17 @@ def convert_messages(messages: Union[str, list[BaseMessage], list[dict]]) -> tup
     inputs: list[dict[str, Any]] = []
     fallback_tool_call_index = 0
 
-    for message in normalize_model_messages(_message_dicts(messages)):
+    message_dicts = _message_dicts(messages)
+    ready_made = [_ready_made_item(message) for message in message_dicts]
+    # Empty text in Chat-style messages is cleaned (see request_sanitizer). A ready-made item is
+    # left out of the cleaning (None is skipped), so it goes as it is, with no content added.
+    cleaned = normalize_model_messages([None if item else message for message, item in zip(message_dicts, ready_made)])
+    for message, item in zip(cleaned, ready_made):
+        if item is not None:
+            # Already a Responses item (reasoning, function_call, a Responses message, ...): send it as is.
+            inputs.append(item)
+            continue
+
         role = str(message.get("role") or "user")
         content_text = _content_as_text(message.get("content"))
 
@@ -261,22 +328,56 @@ class ResponsesStreamParser:
     ``response.function_call_arguments.delta`` extends it), so a long tool
     call shows progress instead of arriving all at once when its item
     completes; that progress is what time to first token and the stream idle
-    timeout observe. ``response.output_item.done`` repeats the full arguments,
-    and streamed chunks are concatenated downstream, so the parser remembers
-    what it already emitted per item and the done event only contributes the
-    part that was never streamed. A backend that skips the delta events still
-    yields the complete call from the done event.
+    timeout observe. ``response.output_item.done`` repeats the full item, and
+    streamed chunks are concatenated downstream, so the parser remembers what
+    it already emitted per item and the done event only contributes the part
+    that was never streamed. This holds for tool-call arguments, answer text
+    (including refusals) and reasoning, so a backend that skips the delta
+    events still yields the complete item from the done event.
+
+    Each tool-call fragment carries the position of its call (``index``) and
+    its call id, so calls written at the same time stay apart when the chunks
+    are merged.
+    Reasoning parts (summary parts, ``reasoning_text`` parts, reasoning items)
+    are separated by a newline, as :func:`parse_response` joins them.
+
+    The stream ends with ``response.completed`` or ``response.incomplete``
+    (:attr:`finished`); later events are ignored. ``response.failed``, ``error``
+    and ``response.cancelled`` raise :class:`OpenAIAccountResponsesError`.
 
     One parser instance serves exactly one response stream.
     """
 
     def __init__(self, *, model_name: str = "") -> None:
         self._model_name = model_name
-        # Response item id -> (tool call id, arguments emitted so far).
-        self._streamed_calls: dict[str, tuple[str, str]] = {}
+        # Response item id -> (tool call id, the added event's own call id (may be empty),
+        # arguments emitted so far, position of the call).
+        self._streamed_calls: dict[str, tuple[str, str, str, int]] = {}
+        # Tool call id (else item id) -> position of the call among this response's function calls.
+        self._call_indexes: dict[str, int] = {}
+        self._call_count = 0
         # Whether a function call was emitted, so the terminal event can report
         # ``tool_calls`` as Chat Completions does.
         self._has_function_call = False
+        # Text pieces emitted for each message or reasoning item.
+        self._streamed_text = _StreamedItems()
+        self._streamed_reasoning = _StreamedItems()
+        # Item key -> what the ``output_item.done`` event that closed it held, so a repeat adds nothing.
+        self._closed_items: dict[str, tuple[str, str, str]] = {}
+        # The reasoning part the last reasoning delta belonged to; a new part starts on a new line.
+        self._reasoning_part: Optional[tuple[int, str, Any]] = None
+        self._reasoning_emitted = False
+        self._finished = False
+        self._partial = _PartialOutput()
+
+    @property
+    def finished(self) -> bool:
+        """Whether the closing event (``response.completed`` or ``response.incomplete``) was parsed."""
+        return self._finished
+
+    def partial_output(self) -> Optional[AssistantMessageChunk]:
+        """Return what this stream has delivered so far as one chunk, or None if nothing came."""
+        return self._partial.chunk()
 
     def parse(self, event: Optional[dict[str, Any]]) -> Optional[AssistantMessageChunk]:
         """Turn one Responses SSE event into an ``AssistantMessageChunk``.
@@ -285,19 +386,25 @@ class ResponsesStreamParser:
             event: One decoded SSE event, or None for an empty block.
 
         Returns:
-            The chunk the event contributes, or None when it carries nothing.
+            The chunk the event contributes, or None when it carries nothing
+            or arrives after the closing event.
 
         Raises:
-            OpenAIAccountResponsesError: When the event reports a failed response.
+            OpenAIAccountResponsesError: When the event reports a failed or cancelled response.
         """
-        if not event:
+        if not event or self._finished:
             return None
+        chunk = self._parse_event(event)
+        if chunk is not None:
+            self._partial.add(chunk)
+        return chunk
 
+    def _parse_event(self, event: dict[str, Any]) -> Optional[AssistantMessageChunk]:
         event_type = str(event.get("type") or event.get("event") or "")
         if event_type in {"response.output_text.delta", "response.refusal.delta"}:
-            return _text_delta_chunk(event)
+            return self._text_delta_chunk(event)
         if event_type in {"response.reasoning_text.delta", "response.reasoning_summary_text.delta"}:
-            return _reasoning_delta_chunk(event)
+            return self._reasoning_delta_chunk(event, event_type=event_type)
         if event_type == "response.output_item.added":
             return self._added_function_call_chunk(event)
         if event_type == "response.function_call_arguments.delta":
@@ -305,6 +412,7 @@ class ResponsesStreamParser:
         if event_type == "response.output_item.done":
             return self._done_output_item_chunk(event)
         if event_type in {"response.completed", "response.incomplete"}:
+            self._finished = True
             return _terminal_stream_chunk(
                 event,
                 event_type=event_type,
@@ -313,7 +421,45 @@ class ResponsesStreamParser:
             )
         if event_type in {"response.failed", "error"}:
             raise OpenAIAccountResponsesError(_stream_error_message(event))
+        if not event_type and isinstance(event.get("error"), dict):
+            # Some OpenAI-compatible proxies send an error Chat-style: data: {"error": {...}}, with no type.
+            raise OpenAIAccountResponsesError(_stream_error_message(event))
+        if event_type == "response.cancelled":
+            # Someone stopped this response on purpose; asking again would not help.
+            raise OpenAIAccountResponsesError(
+                "Responses stream was cancelled before the response finished.",
+                details={"should_retry": False},
+            )
         return None
+
+    def _text_delta_chunk(self, event: dict[str, Any]) -> Optional[AssistantMessageChunk]:
+        delta = str(event.get("delta") or "")
+        if not delta:
+            return None
+        self._streamed_text.pieces_for(event).append(delta)
+        return AssistantMessageChunk(content=delta, finish_reason="null")
+
+    def _reasoning_delta_chunk(self, event: dict[str, Any], *, event_type: str) -> Optional[AssistantMessageChunk]:
+        delta = str(event.get("delta") or "")
+        if not delta:
+            return None
+        item_pieces = self._streamed_reasoning.pieces_for(event)
+        index_field = "summary_index" if event_type == "response.reasoning_summary_text.delta" else "content_index"
+        index = event.get(index_field)
+        previous = self._reasoning_part
+        if index is None and previous is not None and previous[:2] == (id(item_pieces), event_type):
+            # A delta without its index continues the part before it.
+            index = previous[2]
+        part = (id(item_pieces), event_type, index)
+        separator = "\n" if self._reasoning_emitted and part != self._reasoning_part else ""
+        if item_pieces:
+            item_pieces.extend((separator, delta))
+        else:
+            # A separator before an item's first part sits between items, not inside this one.
+            item_pieces.append(delta)
+        self._reasoning_part = part
+        self._reasoning_emitted = True
+        return AssistantMessageChunk(content="", reasoning_content=separator + delta, finish_reason="null")
 
     def _added_function_call_chunk(self, event: dict[str, Any]) -> Optional[AssistantMessageChunk]:
         item = event.get("item")
@@ -324,10 +470,12 @@ class ResponsesStreamParser:
             # Without an item id the deltas cannot be attributed; the done
             # event will deliver the whole call instead.
             return None
-        tool_call = _tool_call_from_response_item(item, index=0)
+        own_call_id = str(item.get("call_id") or "")
+        call_index = self._call_index(own_call_id or item_id)
+        tool_call = _tool_call_from_response_item(item, index=call_index)
         initial_arguments = _json_argument_string(item.get("arguments") or "")
         tool_call.arguments = initial_arguments
-        self._streamed_calls[item_id] = (tool_call.id or "", initial_arguments)
+        self._streamed_calls[item_id] = (tool_call.id or "", own_call_id, initial_arguments, call_index)
         self._has_function_call = True
         return AssistantMessageChunk(content="", tool_calls=[tool_call], finish_reason="null")
 
@@ -337,8 +485,8 @@ class ResponsesStreamParser:
         streamed = self._streamed_calls.get(item_id)
         if streamed is None or not delta:
             return None
-        call_id, emitted_arguments = streamed
-        self._streamed_calls[item_id] = (call_id, emitted_arguments + delta)
+        call_id, own_call_id, emitted_arguments, call_index = streamed
+        self._streamed_calls[item_id] = (call_id, own_call_id, emitted_arguments + delta, call_index)
         return AssistantMessageChunk(
             content="",
             tool_calls=[
@@ -347,7 +495,7 @@ class ResponsesStreamParser:
                     type="function",
                     name="",
                     arguments=delta,
-                    index=0,
+                    index=call_index,
                     response_item_id=item_id,
                 ),
             ],
@@ -356,14 +504,59 @@ class ResponsesStreamParser:
 
     def _done_output_item_chunk(self, event: dict[str, Any]) -> Optional[AssistantMessageChunk]:
         item = event.get("item")
-        if not isinstance(item, dict) or item.get("type") != "function_call":
+        if not isinstance(item, dict):
             return None
+        if self._is_repeated_done(event, item):
+            logger.debug("Ignoring a repeated Responses output_item.done event for item %s.", item.get("id"))
+            return None
+        item_type = item.get("type")
+        if item_type == "function_call":
+            return self._done_function_call_chunk(item)
+        if item_type == "message":
+            full = "".join(_message_content_text(item))
+            streamed = self._streamed_text.pop(event, item, full)
+            rest = _unstreamed_rest(streamed, full, item=item)
+            return AssistantMessageChunk(content=rest, finish_reason="null") if rest else None
+        if item_type == "reasoning":
+            full = "\n".join(_reasoning_text(item))
+            streamed = self._streamed_reasoning.pop(event, item, full)
+            # The item is closed, so the next reasoning delta starts a new part.
+            self._reasoning_part = None
+            rest = _unstreamed_rest(streamed, full, item=item)
+            if not rest:
+                return None
+            if streamed is None and self._reasoning_emitted:
+                rest = "\n" + rest
+            self._reasoning_emitted = True
+            return AssistantMessageChunk(content="", reasoning_content=rest, finish_reason="null")
+        return None
 
-        tool_call = _tool_call_from_response_item(item, index=0)
+    def _is_repeated_done(self, event: dict[str, Any], item: dict[str, Any]) -> bool:
+        """Whether this ``output_item.done`` event repeats the one that already closed this item.
+
+        An item is recognised by its item id or its output index. A gateway may reuse those for
+        another item, so the event is a repeat only if it also has the same type, call id and
+        content (text, reasoning or arguments) as the earlier one.
+        """
+        keys = [key for key in _item_keys(item.get("id"), event.get("output_index")) if key]
+        signature = _done_item_signature(item)
+        if any(self._closed_items.get(key) == signature for key in keys):
+            return True
+        for key in keys:
+            self._closed_items[key] = signature
+        return False
+
+    def _done_function_call_chunk(self, item: dict[str, Any]) -> AssistantMessageChunk:
         item_id = str(item.get("id") or "").strip()
-        streamed = self._streamed_calls.pop(item_id, None)
+        own_call_id = str(item.get("call_id") or "")
+        streamed_key = self._streamed_call_key(item_id, own_call_id)
+        streamed = self._streamed_calls.pop(streamed_key, None) if streamed_key is not None else None
+        # A streamed call keeps its position; one sent only here gets the next free one.
+        call_index = streamed[3] if streamed is not None else self._call_index(own_call_id or item_id)
+        tool_call = _tool_call_from_response_item(item, index=call_index)
+        tool_calls: Optional[list[ToolCall]] = [tool_call]
         if streamed is not None:
-            _, emitted_arguments = streamed
+            _, _, emitted_arguments, _ = streamed
             if not tool_call.arguments.startswith(emitted_arguments):
                 # The streamed fragments are already concatenated downstream
                 # and cannot be retracted; keep them rather than duplicate.
@@ -375,14 +568,162 @@ class ResponsesStreamParser:
                 remainder = ""
             else:
                 remainder = tool_call.arguments[len(emitted_arguments):]
-            tool_call.name = ""
-            tool_call.arguments = remainder
+            if remainder:
+                tool_call.name = ""
+                tool_call.arguments = remainder
+            else:
+                # Omit empty tool_calls so deferred done events do not append ghost calls in __add__.
+                tool_calls = None
         self._has_function_call = True
         return AssistantMessageChunk(
             content="",
-            tool_calls=[tool_call],
+            tool_calls=tool_calls,
             finish_reason="tool_calls",
         )
+
+    def _streamed_call_key(self, item_id: str, call_id: str) -> Optional[str]:
+        """Item id under which the call a done event closes was streamed, if it was.
+
+        ``call_id`` is the done event's own call id, which may be empty. Normally the call is the
+        one streamed under the done event's item id; a call id that only one of the two events
+        carries doesn't make it another call. If a gateway changed the item id, or reused it for
+        a call with another call id, the call is found by its call id instead.
+        """
+        streamed = self._streamed_calls.get(item_id)
+        if streamed is not None and not (call_id and streamed[1] and streamed[1] != call_id):
+            return item_id
+        if call_id:
+            return next((key for key, found in self._streamed_calls.items() if found[1] == call_id), None)
+        return None
+
+    def _call_index(self, call_key: str) -> int:
+        """Position of a function call in this response, in the order calls first appeared.
+
+        ``call_key`` is the tool call id, else the item id; an empty key always starts a new call.
+        """
+        if call_key in self._call_indexes:
+            return self._call_indexes[call_key]
+        index = self._call_count
+        self._call_count += 1
+        if call_key:
+            self._call_indexes[call_key] = index
+        return index
+
+
+class _PartialOutput:
+    """Text, reasoning and tool calls one stream has delivered so far.
+
+    Pieces are kept in lists, so a long stream costs no repeated copying. They are
+    joined into one chunk only when a broken stream reports what it delivered.
+    """
+
+    def __init__(self) -> None:
+        self._content: list[str] = []
+        self._reasoning: list[str] = []
+        # Call index -> (first fragment of the call, its argument pieces), in the order calls appeared.
+        self._calls: dict[Optional[int], tuple[ToolCall, list[str]]] = {}
+
+    def add(self, chunk: AssistantMessageChunk) -> None:
+        if isinstance(chunk.content, str) and chunk.content:
+            self._content.append(chunk.content)
+        if chunk.reasoning_content:
+            self._reasoning.append(chunk.reasoning_content)
+        for call in chunk.tool_calls or ():
+            # The parser gives every fragment of a call that call's index (also its provider
+            # index, which AssistantMessageChunk.__add__ matches fragments by).
+            if call.index not in self._calls:
+                self._calls[call.index] = (call, [call.arguments])
+                continue
+            first, arguments = self._calls[call.index]
+            arguments.append(call.arguments)
+            if not first.name and call.name:
+                self._calls[call.index] = (first.model_copy(update={"name": call.name}), arguments)
+
+    def chunk(self) -> Optional[AssistantMessageChunk]:
+        if not (self._content or self._reasoning or self._calls):
+            return None
+        tool_calls = [
+            call.model_copy(update={"arguments": "".join(arguments)}) for call, arguments in self._calls.values()
+        ]
+        return AssistantMessageChunk(
+            content="".join(self._content),
+            reasoning_content="".join(self._reasoning) or None,
+            tool_calls=tool_calls or None,
+            finish_reason="null",
+        )
+
+
+def _done_item_signature(item: dict[str, Any]) -> tuple[str, str, str]:
+    """Type, call id and content of a done item, to tell a repeated done event from a new item."""
+    item_type = str(item.get("type") or "")
+    if item_type == "message":
+        content = "".join(_message_content_text(item))
+    elif item_type == "reasoning":
+        content = "\n".join(_reasoning_text(item))
+    else:
+        content = _json_argument_string(item.get("arguments") or "")
+    return item_type, str(item.get("call_id") or ""), content
+
+
+def _item_keys(item_id: Any, output_index: Any) -> list[str]:
+    """Keys an output item can be found by: its item id and its output index, or ``""`` for neither."""
+    keys = []
+    if str(item_id or "").strip():
+        keys.append(f"id:{str(item_id).strip()}")
+    if output_index is not None:
+        keys.append(f"index:{output_index}")
+    return keys or [""]
+
+
+class _StreamedItems:
+    """Text pieces streamed for each message or reasoning item.
+
+    A delta's pieces are filed under every key the delta carries (item id and output index), so
+    a done event can find them by either: a gateway may leave the item id out of one of them, or
+    change it. As a last resort, the one open item whose text starts the done event's text is used.
+    """
+
+    def __init__(self) -> None:
+        self._pieces: dict[str, list[str]] = {}
+
+    def pieces_for(self, event: dict[str, Any]) -> list[str]:
+        """The piece list of the item a delta event belongs to (empty for a new item)."""
+        keys = _item_keys(event.get("item_id"), event.get("output_index"))
+        pieces = next((self._pieces[key] for key in keys if key in self._pieces), [])
+        for key in keys:
+            self._pieces.setdefault(key, pieces)
+        return pieces
+
+    def pop(self, event: dict[str, Any], item: dict[str, Any], full: str) -> Optional[str]:
+        """Remove and return the text already streamed for the item an ``output_item.done`` event closes."""
+        keys = _item_keys(item.get("id"), event.get("output_index")) + [""]
+        pieces = next((self._pieces[key] for key in keys if key in self._pieces), None)
+        if pieces is None:
+            open_items = {id(found): found for found in self._pieces.values()}.values()
+            candidates = [found for found in open_items if full.startswith("".join(found))]
+            pieces = candidates[0] if len(candidates) == 1 else None
+        if pieces is None:
+            return None
+        for key in [key for key, found in self._pieces.items() if found is pieces]:
+            del self._pieces[key]
+        return "".join(pieces)
+
+
+def _unstreamed_rest(streamed: Optional[str], full: str, *, item: dict[str, Any]) -> str:
+    """Part of an item's full text that the deltas did not already deliver."""
+    if streamed is None:
+        return full
+    if full.startswith(streamed):
+        return full[len(streamed):]
+    if not streamed.startswith(full):
+        # The streamed pieces are already concatenated downstream and cannot be
+        # taken back; keep them rather than repeat the text.
+        logger.warning(
+            "Responses %s item %s text differs from the streamed deltas; keeping the streamed text.",
+            item.get("type"),
+            item.get("id"),
+        )
+    return ""
 
 
 def iter_sse_events(lines: Iterable[str]) -> Iterable[dict[str, Any]]:
@@ -405,7 +746,12 @@ def iter_sse_events(lines: Iterable[str]) -> Iterable[dict[str, Any]]:
 
 
 def parse_sse_block(lines: list[str]) -> Optional[dict[str, Any]]:
-    """Decode a single SSE block."""
+    """Decode a single SSE block.
+
+    Raises:
+        ResponsesStreamInterruptedError: When the block's data is not valid JSON
+            (reason :attr:`ResponsesStreamInterruptedError.GARBLED_EVENT`).
+    """
     event_type = ""
     data_parts: list[str] = []
 
@@ -435,7 +781,15 @@ def parse_sse_block(lines: list[str]) -> Optional[dict[str, Any]]:
     try:
         parsed = json.loads(raw_data)
     except json.JSONDecodeError as exc:
-        raise OpenAIAccountResponsesError(f"Invalid OpenAI account SSE JSON: {raw_data}") from exc
+        if event_type in {"error", "response.failed"}:
+            # Some gateways send their error as plain text: keep it, it is the provider's message.
+            raise OpenAIAccountResponsesError(
+                _bounded_event_text(f"Responses stream sent an '{event_type}' event that is not JSON: ", raw_data)
+            ) from exc
+        raise ResponsesStreamInterruptedError(
+            _garbled_event_message(event_type, raw_data),
+            reason=ResponsesStreamInterruptedError.GARBLED_EVENT,
+        ) from exc
 
     if not isinstance(parsed, dict):
         return None
@@ -520,6 +874,40 @@ def _message_dicts(messages: Union[str, list[BaseMessage], list[dict]]) -> list[
     return converted
 
 
+# Content part types of a Responses ``message`` item. Audio parts are not sent yet, so a
+# message that has one is still converted (and the audio dropped).
+_RESPONSES_MESSAGE_PART_TYPES = frozenset({"input_text", "input_image", "input_file", "output_text", "refusal"})
+
+
+def _ready_made_item(message: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Return ``message`` as a ready-made Responses input item, or None if it must be converted.
+
+    Two shapes are ready-made and sent unchanged, in their place:
+
+    - a dict with a ``type`` and no ``role`` (``reasoning``, ``function_call``, ``item_reference``,
+      ...). An empty ``role`` key (``None`` or ``""``) is left out;
+    - a ``message`` item whose content is a list of Responses parts (``input_text``,
+      ``output_text``, ...), so its ``id``, ``status``, ``phase`` and ``annotations`` are kept.
+
+    Chat-style messages (no ``type``, string content, or Chat parts) are converted as before.
+    """
+    item_type = message.get("type")
+    if not isinstance(item_type, str) or not item_type:
+        return None
+    if not message.get("role"):
+        return {key: value for key, value in message.items() if key != "role"}
+    if item_type == "message" and _is_responses_content(message.get("content")):
+        return message
+    return None
+
+
+def _is_responses_content(content: Any) -> bool:
+    """Whether ``content`` is a non-empty list of Responses message parts only."""
+    return isinstance(content, list) and bool(content) and all(
+        isinstance(part, dict) and part.get("type") in _RESPONSES_MESSAGE_PART_TYPES for part in content
+    )
+
+
 def _content_as_text(content: Any) -> str:
     if isinstance(content, str):
         return content
@@ -550,9 +938,10 @@ def _content_part_text(part: Any) -> str:
 
 
 def _user_content_parts(content: Any, content_text: str) -> list[dict[str, Any]]:
-    """Map user content to Responses ``input_text`` and ``input_image`` parts in their original order.
+    """Map user content to Responses parts in their original order.
     Adjacent text parts are merged into one ``input_text``.
-    Parts that are neither text nor images are dropped.
+    Image and file parts are kept (see :func:`_input_media_part`).
+    Other parts (Chat-style ``file`` parts, audio, video) are dropped.
     """
     if not isinstance(content, list):
         return [{"type": "input_text", "text": content_text}]
@@ -566,10 +955,10 @@ def _user_content_parts(content: Any, content_text: str) -> list[dict[str, Any]]
             pending_text.clear()
 
     for part in content:
-        image = _input_image_part(part)
-        if image is not None:
+        media = _input_media_part(part)
+        if media is not None:
             flush_text()
-            parts.append(image)
+            parts.append(media)
             continue
         text = _content_part_text(part)
         if text:
@@ -577,6 +966,40 @@ def _user_content_parts(content: Any, content_text: str) -> list[dict[str, Any]]
     flush_text()
 
     return parts or [{"type": "input_text", "text": ""}]
+
+
+def _input_media_part(part: Any) -> Optional[dict[str, Any]]:
+    """Map an image or file part to its Responses form; None for any other part.
+
+    ``input_image`` and ``input_file`` parts are already in Responses form and are copied unchanged.
+    Chat-style ``image_url`` parts and agent-core's own ``image`` parts become ``input_image``.
+    """
+    if not isinstance(part, dict):
+        return None
+    part_type = part.get("type")
+    if part_type in {"input_image", "input_file"}:
+        return dict(part)
+    if part_type == "image":
+        return _agent_image_part(part)
+    return _input_image_part(part)
+
+
+def _agent_image_part(part: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Convert agent-core's ``{"type": "image", ...}`` part to a Responses ``input_image`` part.
+
+    The image is ``data_url``, or a ``source`` dict of type ``base64`` (``media_type`` and ``data``)
+    or ``url``. Without a usable image the part is dropped.
+    """
+    image_url = part.get("data_url")
+    source = part.get("source")
+    if not image_url and isinstance(source, dict):
+        if source.get("type") == "base64" and source.get("media_type") and source.get("data"):
+            image_url = f"data:{source['media_type']};base64,{source['data']}"
+        elif source.get("type") == "url":
+            image_url = source.get("url")
+    if not isinstance(image_url, str) or not image_url:
+        return None
+    return {"type": "input_image", "image_url": image_url}
 
 
 def _input_image_part(part: Any) -> Optional[dict[str, Any]]:
@@ -734,23 +1157,39 @@ def _message_content_text(item: dict[str, Any]) -> list[str]:
     for part in content:
         if not isinstance(part, dict):
             continue
-        if part.get("type") in {"output_text", "text"} and part.get("text") is not None:
+        part_type = part.get("type")
+        if part_type in {"output_text", "text"} and part.get("text") is not None:
             texts.append(str(part.get("text")))
+        elif part_type == "refusal" and part.get("refusal") is not None:
+            # Streamed refusals (``response.refusal.delta``) are answer text too.
+            texts.append(str(part.get("refusal")))
     return texts
 
 
 def _reasoning_text(item: dict[str, Any]) -> list[str]:
+    """Readable reasoning of a reasoning item, one entry per non-empty part.
+
+    Some providers (DeepSeek and GLM, for example) send it as ``content[]`` ``reasoning_text``
+    parts, others as ``summary`` parts. An item with both usually holds the same reasoning twice,
+    or a summary of the raw text, so ``content`` is used when it has text, else ``summary``.
+    """
     texts: list[str] = []
+    content = item.get("content")
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "reasoning_text" and part.get("text"):
+                texts.append(str(part.get("text")))
+
     summary = item.get("summary")
-    if isinstance(summary, list):
+    if not texts and isinstance(summary, list):
         for part in summary:
-            if isinstance(part, str):
+            if isinstance(part, str) and part:
                 texts.append(part)
-            elif isinstance(part, dict) and part.get("text") is not None:
+            elif isinstance(part, dict) and part.get("text"):
                 texts.append(str(part.get("text")))
 
     text = item.get("text")
-    if text is not None:
+    if text:
         texts.append(str(text))
     return texts
 
@@ -766,20 +1205,6 @@ def _tool_call_from_response_item(item: dict[str, Any], *, index: int) -> ToolCa
         index=index,
         response_item_id=response_item_id,
     )
-
-
-def _text_delta_chunk(event: dict[str, Any]) -> Optional[AssistantMessageChunk]:
-    delta = str(event.get("delta") or "")
-    if not delta:
-        return None
-    return AssistantMessageChunk(content=delta, finish_reason="null")
-
-
-def _reasoning_delta_chunk(event: dict[str, Any]) -> Optional[AssistantMessageChunk]:
-    delta = str(event.get("delta") or "")
-    if not delta:
-        return None
-    return AssistantMessageChunk(content="", reasoning_content=delta, finish_reason="null")
 
 
 def _terminal_stream_chunk(
@@ -835,6 +1260,28 @@ def _stream_error_message(event: dict[str, Any]) -> str:
             message = f"{message} (metadata: {metadata})"
     code = (error or {}).get("code") or next((item["code"] for item in errors if item.get("code")), None)
     return f"Error code: {code} - {message}" if code else message
+
+
+def _garbled_event_message(event_type: str, raw_data: str) -> str:
+    """Short error text for a stream event that is not valid JSON: the event name and a short sample."""
+    name = f"'{event_type}'" if event_type else "without an event name"
+    return _bounded_event_text(
+        f"Responses stream event {name} is not valid JSON: ", raw_data, sample_chars=_MAX_GARBLED_EVENT_SAMPLE_CHARS
+    )
+
+
+def _bounded_event_text(prefix: str, raw_data: str, *, sample_chars: Optional[int] = None) -> str:
+    """``prefix`` and as much of ``raw_data`` as fits in the 500-character limit (or ``sample_chars``)."""
+    if sample_chars is None:
+        # Leave room for the "... [N chars]" marker.
+        sample_chars = max(0, _MAX_GARBLED_EVENT_MESSAGE_CHARS - len(prefix) - 20)
+    sample = raw_data
+    if len(sample) > sample_chars:
+        sample = f"{sample[:sample_chars]}... [{len(raw_data)} chars]"
+    message = prefix + sample
+    if len(message) > _MAX_GARBLED_EVENT_MESSAGE_CHARS:
+        message = f"{message[:_MAX_GARBLED_EVENT_MESSAGE_CHARS - 3]}..."
+    return message
 
 
 def _error_metadata_summary(*sources: Any) -> Optional[str]:

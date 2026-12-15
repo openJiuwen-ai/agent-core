@@ -154,7 +154,15 @@ class SubagentStatusKind(str, Enum):
 | `* → CLOSED` | `close` / `cancel_all` |
 | `* → NOT_FOUND` | 查询未知 id |
 
-## 与其它 spec 的关系
+## 按类型配置时间上限
+
+`DeepAgentConfig.subagent_timeouts[类型]` 支持 `task_timeout_s` 和 `turn_timeout_s`，只填写需要覆盖的字段。未填写时分别保留 task_tool 的 720 秒和运行时的 2400 秒默认值；显式 `None` 使用框架硬上限，默认 3600 秒。数值必须是有限正数。
+
+`task_timeout_s` 由 TaskTool 的输入相关预算选取，覆盖派发到结果返回的全过程；常驻实例创建和恢复时使用相应 `turn_timeout_s`，到点仍走既有取消和 `ERRORED/TIMEOUT` 路径。子 agent 的内部工具继承父 agent 的 `tool_call_timeouts`，实际调用还受本轮剩余时间限制。
+
+`subagent_spawn` 的调用预算只覆盖创建和提交，未修改 300 秒默认值。`subagent_wait` 使用规范化后的等待时间（10000～3600000 毫秒，默认 2400000）再加 10 秒作为外层预算；等待到期返回状态，不取消子 agent。
+
+## 关联规约
 
 - 子代理工具消费本运行时 —— `S_05`；`DeepAgent.abort` 收尾 —— `S_02`。
 - 预设子代理（`subagents/`）被 manifest 构建器（`S_12`）注册、被

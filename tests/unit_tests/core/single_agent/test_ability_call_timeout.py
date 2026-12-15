@@ -438,7 +438,9 @@ def test_timeout_error_carries_tool_message_for_llm() -> None:
             # the timeout error carries a tool_message that
             # execute()'s rewrite path will return to the LLM.
             assert raised.tool_message is not None
-            assert "timed out" in str(raised.tool_message.content)
+            assert raised.tool_message.content == (
+                "Tool 'hang_e2e' execution failed: timed out after 0.5s."
+            )
             assert raised.tool_message.tool_call_id == "tc-hang_e2e"
         finally:
             am.remove_ability("hang_e2e")

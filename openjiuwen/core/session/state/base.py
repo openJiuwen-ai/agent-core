@@ -130,7 +130,7 @@ class InMemoryStateLike(StateLike):
         return deepcopy(self._state)
 
     def set_state(self, state: dict) -> None:
-        if state:
+        if state is not None:
             self._state = state
 
 
@@ -188,7 +188,7 @@ class InMemoryCommitState(CommitStateLike):
         return deepcopy(self._updates)
 
     def set_updates(self, updates: dict):
-        if updates:
+        if updates is not None:
             self._updates = updates
 
     def get_state(self, **kwargs) -> dict:

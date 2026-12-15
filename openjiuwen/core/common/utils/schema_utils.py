@@ -115,7 +115,8 @@ class SchemaUtils:
             This method traverses through dictionaries and lists, removing any None values
             while preserving the structure for non-None values. This is useful when
             validating data against schemas where None values should be treated as
-            "not provided" rather than explicit null values.
+            "not provided" rather than explicit null values. Explicitly empty
+            containers are values; containers emptied by filtering still collapse to None.
 
             Args:
                 data: The input data to clean. Can be of any type including dict, list,
@@ -138,7 +139,7 @@ class SchemaUtils:
                 cleaned_value = SchemaUtils.remove_none_values(value)
                 if cleaned_value is not None:
                     cleaned_dict[key] = cleaned_value
-            return cleaned_dict if cleaned_dict else None
+            return cleaned_dict if cleaned_dict or not data else None
 
         elif isinstance(data, list):
             cleaned_list = []
@@ -146,7 +147,7 @@ class SchemaUtils:
                 cleaned_item = SchemaUtils.remove_none_values(item)
                 if cleaned_item is not None:
                     cleaned_list.append(cleaned_item)
-            return cleaned_list if cleaned_list else None
+            return cleaned_list if cleaned_list or not data else None
 
         elif isinstance(data, (str, int, float, bool)):
             return data
@@ -154,7 +155,7 @@ class SchemaUtils:
         else:
             try:
                 return str(data)
-            except:
+            except Exception:
                 return None
 
     @staticmethod

@@ -59,6 +59,7 @@ dev-stable 与 develop 长期分叉，本记录是同一特性在 develop 的落
 7. **检视回合补充（2026-11-28，CR-1/CR-2）**：新增 `settle_agent_steps`（`AgentStepStorage` → `PersistenceCheckpointer` → `Session`），只把回放出的 `resume_pending` track 置为 idle，不写盘；`ReActAgent` 在开关关闭、存在遗留续跑点且已通过参数校验后调用它。HITL interrupt 路径保持不受开关约束，按 CR-2 的文档方案显式记录该例外，不改 `interrupt_agent_execute` 的写盘方式。
 8. **检视回合补充（2026-12-01 检视意见，2026-12-02 处理）**：HITL 中断的 abort 收尾透传 `interrupted`，不再落 `final`；abort 已提交并清理后 `invoke` 的 `finally` 跳过二次收尾。宿主传入的 SQLite `db_client` 也挂 `PRAGMA synchronous=FULL`。blob 写成功后 step 清理失败只告警，不让已完成任务报错。总索引按 `sync_documents.py` 重新生成，移除手工插入的重复段。
 9. **总结检视补充（2026-12-02）**：PostgreSQL `synchronous_commit` 仅 `on` / `local` 视为本地持久，`remote_write` / `remote_apply` 也告警。`state_full` 回退在同一 track 首次触发时告警。快照编码抽为不拷贝的 `encode_step_snapshot`，`append` 与 `build_step_snapshot` 共用。S_02 明确同一 `(session_id, agent_id)` 单写者、预算用尽后的续跑行为，以及单测未覆盖真实重启/外部 engine/多写者。
+10. **宿主联调补充（2026-12-07）**：jiuwenswarm develop 新增的 `ContextCheckpointer` 包装层未转发五个 step 方法，导致 core 的 step 调用落到 `Checkpointer` 基类空实现，宿主验证时 SQLite 没有 `agent-step` 键。core 侧在 `Session._step_checkpointer()` 中沿一层 `delegate` 找到真实 checkpointer，五个 step 方法统一走该 helper；宿主无需改动即可恢复落盘。新增包装层转发单测；宿主原样回归验证：崩溃前出现 step 键，同 session 再拉起从下一轮继续，请求结束后 step 键清空。包装层正式的 delegation 仍建议由 jiuwenswarm 后续补齐，避免以后新增 Checkpointer 方法再次被吞。
 
 ## 与设计的偏差
 
@@ -74,6 +75,7 @@ dev-stable 与 develop 长期分叉，本记录是同一特性在 develop 的落
 | 2026-11-28 检视修改（CR-1/CR-2） | develop 分支工作区，Windows 11 / Python 3.11 | `pytest tests/unit_tests/core/session/checkpointer`、`pytest tests/unit_tests/core/session`、`pytest tests/unit_tests/core/single_agent`，以及 step-resume 定向批次 | 72 / 509 / 250 passed；定向批次 119 passed | 未跑全仓 UT |
 | 2026-12-02 检视修改与索引重生成 | 合并 `upstream/develop` 后的工作区，Windows 11 / Python 3.11 | `pytest tests/unit_tests/core/session/checkpointer/test_persistence_step_checkpoint.py tests/unit_tests/core/single_agent/agents/test_react_agent_step_resume.py tests/unit_tests/agent/react_agent/test_react_agent_cancel_context.py` | 59 passed | 另跑 checkpointer 目录时上游新增的导入隔离用例在本机因 Windows 子进程缺 `SystemRoot` 失败，非本分支代码问题 |
 | 2026-12-02 总结检视补充 | 同上 | `pytest tests/unit_tests/core/session/checkpointer tests/unit_tests/core/single_agent/agents/test_react_agent_step_resume.py tests/unit_tests/agent/react_agent/test_react_agent_cancel_context.py` | 110 passed，2 failed | 2 条失败仍为上游导入隔离子进程缺 `SystemRoot` 的 Windows 环境问题 |
+| 2026-12-07 宿主包装层兼容修复 | `upstream/develop` 工作区，Windows 11 / Python 3.11；jiuwenswarm develop 验证 worktree | `pytest tests/unit_tests/core/session/checkpointer/test_session_checkpointer_injection.py`、`pytest tests/unit_tests/core/session tests/unit_tests/core/single_agent`；jiuwenswarm 服务 + SQLite 崩溃续跑 | 定向 52 passed；core 回归 809 passed，3 failed（已知 Windows 环境问题）；宿主原样：崩溃前出现 `agent-step` 键，同 session 再拉起从下一轮继续，结束后 step 键清空 | 未做真实 OS kill -9/容器重启；宿主 `ContextCheckpointer` 的正式 delegation 仍建议后续补齐 |
 
 ### 可见行为、副作用与证据有效范围
 

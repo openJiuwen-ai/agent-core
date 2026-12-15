@@ -52,7 +52,13 @@ class CronToolBackend(Protocol):
     ) -> dict[str, Any]:
         ...
 
-    async def delete_job(self, job_id: str) -> bool:
+    async def delete_job(self, job_id: str) -> bool | dict[str, Any]:
+        """Delete a job: ``True`` once the job is gone, ``False`` when it was not deleted.
+
+        For unconfirmed submission, return a receipt such as ``{"status": "pending"}``,
+        or expose ``delete_job_receipt(job_id)`` alongside this method. The tools
+        prefer that receipt method when present.
+        """
         ...
 
     async def toggle_job(self, job_id: str, enabled: bool) -> dict[str, Any]:
@@ -86,6 +92,34 @@ class CronToolBackend(Protocol):
         mode: str | None = None,
     ) -> dict[str, Any]:
         ...
+
+
+DELETE_STATUSES = ("deleted", "pending", "not_deleted")
+"""``deleted``: the job is confirmed gone. ``pending``: the delete was submitted and is not confirmed,
+so the job may still exist. ``not_deleted``: the job was not deleted."""
+
+
+def delete_receipt(job_id: str, value: Any) -> dict[str, Any]:
+    """What deleting ``job_id`` did, from a backend's ``delete_job`` return value.
+
+    ``True`` and ``False`` are a backend's confirmed answer; a mapping is taken as a
+    receipt with one of ``DELETE_STATUSES``. A receipt without a known status counts
+    as not confirmed.
+    """
+    if isinstance(value, dict):
+        status = str(value.get("status") or "")
+        message = str(value.get("message") or "")
+        if status not in DELETE_STATUSES:
+            status, message = "pending", message or "the backend did not say whether the job was deleted"
+    else:
+        status = "deleted" if value is True else "not_deleted"
+        message = "" if value is True else "the backend did not delete the job"
+    return {"job_id": job_id, "status": status, "deleted": status == "deleted", "message": message}
+
+
+async def _delete_with_receipt(backend: CronToolBackend, job_id: str) -> dict[str, Any]:
+    delete = getattr(backend, "delete_job_receipt", None) or backend.delete_job
+    return delete_receipt(job_id, await delete(job_id))
 
 
 def _tool_scope(context: CronToolContext | None) -> str:
@@ -187,7 +221,7 @@ async def _dispatch_cron_action(
     if action_name == "remove":
         if not target_job_id:
             raise ValueError("jobId is required")
-        return {"deleted": await backend.delete_job(target_job_id)}
+        return await _delete_with_receipt(backend, target_job_id)
     if action_name == "run":
         if not target_job_id:
             raise ValueError("jobId is required")
@@ -231,8 +265,8 @@ def create_cron_tools(
     async def update_job_wrapper(job_id: str, patch: dict[str, Any]) -> dict[str, Any]:
         return await backend.update_job(job_id, patch, context=context)
 
-    async def delete_job_wrapper(job_id: str) -> bool:
-        return await backend.delete_job(job_id)
+    async def delete_job_wrapper(job_id: str) -> dict[str, Any]:
+        return await _delete_with_receipt(backend, job_id)
 
     async def toggle_job_wrapper(job_id: str, enabled: bool) -> dict[str, Any]:
         return await backend.toggle_job(job_id, enabled)

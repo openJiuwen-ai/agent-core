@@ -1,10 +1,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Real composition and local DOM checks for the optional browser policy."""
 
+import asyncio
 import json
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -13,6 +14,7 @@ from openjiuwen.core.foundation.llm import Model, ModelClientConfig, ModelReques
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.harness.deep_agent import DeepAgent
+from openjiuwen.harness.factory import create_deep_agent
 from openjiuwen.harness.schema.config import DeepAgentConfig
 from openjiuwen.harness.subagents.browser_agent import create_browser_agent
 from openjiuwen.harness.tools.browser_move.decision.action_space import build_menu
@@ -24,13 +26,10 @@ from openjiuwen.harness.tools.browser_move.playwright_runtime.browser_state_cont
 )
 from openjiuwen.harness.tools.browser_move.playwright_runtime.page_state import BrowserPageState
 from openjiuwen.harness.tools.browser_move.playwright_runtime.probes import build_interactive_probe_js
+from openjiuwen.harness.tools.browser_move.playwright_runtime.runtime import BrowserRuntimeRail
 from tests.unit_tests.harness.tools.browser_move.test_browser_jev_policy import setup_policy
 from tests.unit_tests.harness.tools.browser_move.test_browser_september17_contracts import dom_page as shared_dom_page
-from tests.unit_tests.harness.tools.browser_move.test_create_browser_agent import (
-    _capture_create_deep_agent,
-    _fake_settings,
-    _patch_all,
-)
+from tests.unit_tests.harness.tools.browser_move.test_create_browser_agent import _fake_settings
 
 dom_page = shared_dom_page
 
@@ -40,21 +39,40 @@ def model(name):
                                    api_base="https://example.invalid/v1"), ModelRequestConfig(model=name))
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["llm", "shadow", "hybrid"])
-def test_factory_wires_one_policy_to_model_context_runtime_and_cleanup(mode):
-    calls, fake = _capture_create_deep_agent()
+async def test_factory_wires_one_policy_to_model_context_runtime_and_cleanup(mode, tmp_path, monkeypatch):
     settings = replace(_fake_settings(), decision=BrowserDecisionConfig(mode=mode))
-    ctx, runtime_cls, _, _ = _patch_all(fake)
-    with ctx:
-        agent = create_browser_agent(model("original"), settings=settings)
-    chosen = calls[0]["model"]
-    assert isinstance(chosen, BrowserPolicyModel)
-    assert chosen.decision_config.mode == mode
-    assert calls[0]["parallel_tool_calls"] is False
-    assert runtime_cls.return_value.decision_policy is chosen
-    assert agent.register_task_resource_cleanup.call_count == 2
-    configs = [config for rail in calls[0]["rails"] for _, config in getattr(rail, "_user_processors", [])]
-    assert any(getattr(config, "decision_policy", None) is chosen for config in configs)
+    with patch("openjiuwen.harness.subagents.browser_agent.create_deep_agent", wraps=create_deep_agent) as factory:
+        agent = create_browser_agent(
+            model("original"), settings=settings, workspace=str(tmp_path), auto_create_workspace=False,
+            enable_sys_operation=False, enable_read_image_multimodal=False,
+        )
+    try:
+        wired = factory.call_args.kwargs
+        chosen = wired["model"]
+        assert isinstance(chosen, BrowserPolicyModel)
+        assert chosen.decision_config.mode == mode
+        assert wired["parallel_tool_calls"] is False
+        assert chosen.runtime.decision_policy is chosen
+        configs = [cfg for rail in wired["rails"] for _, cfg in getattr(rail, "_user_processors", [])]
+        assert any(getattr(cfg, "decision_policy", None) is chosen for cfg in configs)
+        close_client = AsyncMock(wraps=chosen.jev.aclose)
+        monkeypatch.setattr(chosen.jev, "aclose", close_client)
+        rail = next(rail for rail in wired["rails"] if isinstance(rail, BrowserRuntimeRail))
+        monkeypatch.setattr(rail, "_start_browser_invoke", AsyncMock())
+        await agent.prepare_task_resources()
+        try:
+            assert chosen.runtime.task_resources_acquired
+            ctx = SimpleNamespace(extra={})
+            await asyncio.wait_for(rail.before_invoke(ctx), timeout=3)
+            assert "_browser_owns_task_turn" not in ctx.extra
+        finally:
+            await agent.cleanup_task_resources()
+        close_client.assert_awaited_once_with()
+        assert not chosen.runtime.task_resources_acquired
+    finally:
+        await agent.aclose()
 
 
 def test_hot_reload_keeps_policy_and_replaces_only_its_llm_delegate():

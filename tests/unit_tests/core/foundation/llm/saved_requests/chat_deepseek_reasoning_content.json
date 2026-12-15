@@ -1,0 +1,71 @@
+[
+  {
+    "body": {
+      "messages": [
+        {
+          "content": "What is the weather in Paris?",
+          "role": "user"
+        },
+        {
+          "content": null,
+          "reasoning_content": "I should look it up.",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"city\": \"Paris\"}",
+                "name": "get_weather"
+              },
+              "id": "call_1",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "Sunny, 21 C.",
+          "role": "tool",
+          "tool_call_id": "call_1"
+        },
+        {
+          "content": "It is sunny.",
+          "reasoning_content": "",
+          "role": "assistant"
+        },
+        {
+          "content": "And tomorrow?",
+          "role": "user"
+        }
+      ],
+      "model": "deepseek-v4-pro",
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "function": {
+            "description": "Look up the weather in a city.",
+            "name": "get_weather",
+            "parameters": {
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "headers": {
+      "accept": "application/json",
+      "authorization": "<redacted>",
+      "content-type": "application/json"
+    },
+    "method": "POST",
+    "url": "https://api.deepseek.com/chat/completions"
+  }
+]

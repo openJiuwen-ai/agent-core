@@ -2,21 +2,26 @@
 """Session todo storage and whole-list replacement tool."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager, nullcontext
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
 from uuid import NAMESPACE_URL, uuid5
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.foundation.tool import Input, Output, Tool
 from openjiuwen.core.sys_operation import OperationMode, SysOperation, SysOperationCard
+from openjiuwen.core.sys_operation.result.fs_operation_result import WriteFileResult
 from openjiuwen.harness.prompts.tools import build_tool_card
 from openjiuwen.harness.schema.task import TodoItem, TodoStatus
 
 _WRITABLE_FIELDS = frozenset({"id", "content", "status", "description", "selected_model_id"})
 _ACTIVE_STATUSES = frozenset({TodoStatus.PENDING, TodoStatus.IN_PROGRESS})
+TodoStorageLock = Callable[[str], AbstractAsyncContextManager[None]]
 
 
 class TodoWriteTool(Tool):
@@ -24,12 +29,16 @@ class TodoWriteTool(Tool):
 
     def __init__(
         self, workspace: str | Path, language: str = "cn", agent_id: str | None = None,
-        *, operation: SysOperation | None = None,
+        *, operation: SysOperation | None = None, storage_lock: TodoStorageLock | None = None,
     ) -> None:
         super().__init__(build_tool_card("todo_write", "TodoWriteTool", language, agent_id=agent_id))
         self.operation = operation if operation is not None else SysOperation(SysOperationCard(id="todo-local"))
         self.fs = self.operation.fs()
-        if getattr(self.fs, "supports_conditional_write", False) is not True:
+        supports_conditional_write = getattr(self.fs, "supports_conditional_write", False) is True
+        self._storage_lock = None if supports_conditional_write else storage_lock
+        if not supports_conditional_write and (
+            self.operation.mode != OperationMode.SANDBOX or self._storage_lock is None
+        ):
             raise ValueError("Todo storage requires a filesystem backend with atomic conditional writes")
         path_type = PurePosixPath if self.operation.mode == OperationMode.SANDBOX else Path
         self.workspace = (
@@ -48,6 +57,10 @@ class TodoWriteTool(Tool):
     def get_file_path(self, session_id: str) -> str:
         """Expose the todo file path to step-resume coordination helpers."""
         return self._path(session_id)
+
+    def lock_file(self, path: str) -> AbstractAsyncContextManager[None]:
+        """Use the host's shared lock when the sandbox cannot conditionally write."""
+        return self._storage_lock(path) if self._storage_lock is not None else nullcontext()
 
     async def _read(self, path: str) -> tuple[list[TodoItem], str | None]:
         try:
@@ -84,10 +97,36 @@ class TodoWriteTool(Tool):
             todos.append(TodoItem.from_dict(record))
         return todos, hashlib.sha256(data).hexdigest()
 
+    async def _write(
+        self, path: str, content: str | bytes, *,
+        mode: Literal["text", "bytes"], options: dict[str, str | bool] | None = None,
+    ) -> WriteFileResult:
+        write = self.fs.write_file(path, content, mode=mode, prepend_newline=False, options=options)
+        if self._storage_lock is None:
+            return await write
+
+        # A cancelled caller may leave a sandbox request running. Hold the
+        # lock until the in-flight write settles.
+        pending = asyncio.gather(write, return_exceptions=True)
+        try:
+            (result,) = await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            while not pending.done():
+                try:
+                    await asyncio.shield(pending)
+                except asyncio.CancelledError:
+                    continue
+            raise
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
     async def _save(self, path: str, todos: list[TodoItem], revision: str | None) -> str | None:
         data = json.dumps([todo.to_dict() for todo in todos], ensure_ascii=False, indent=2).encode("utf-8")
-        condition = {"create_if_absent": True} if revision is None else {"expected_content_sha256": revision}
-        result = await self.fs.write_file(path, data, mode="bytes", prepend_newline=False, options=condition)
+        condition = None
+        if self._storage_lock is None:
+            condition = {"create_if_absent": True} if revision is None else {"expected_content_sha256": revision}
+        result = await self._write(path, data, mode="bytes", options=condition)
         if result.code == StatusCode.SYS_OPERATION_FILE_VERSION_CONFLICT.code:
             return None
         if result.code != StatusCode.SUCCESS.code:
@@ -103,13 +142,32 @@ class TodoWriteTool(Tool):
 
     async def load_todos(self, session_id: str) -> list[TodoItem]:
         """Read persisted items, including metadata used by the task loop."""
-        todos, _ = await self._read(self._path(session_id))
+        path = self._path(session_id)
+        async with self.lock_file(path):
+            todos, _ = await self._read(path)
         return todos
 
     async def load_snapshot(self, session_id: str) -> dict[str, Any] | None:
         """Read the complete model-visible list and the version of that exact list."""
-        todos, revision = await self._read(self._path(session_id))
+        path = self._path(session_id)
+        async with self.lock_file(path):
+            todos, revision = await self._read(path)
         return self._snapshot(todos, revision) if revision is not None else None
+
+    async def restore_file(self, session_id: str, content: str) -> None:
+        """Restore the raw checkpoint snapshot while protecting its write."""
+        path = self._path(session_id)
+        async with self.lock_file(path):
+            try:
+                current = await self.fs.read_file(path, mode="text")
+            except Exception:
+                current = None
+            if current is not None and current.code == StatusCode.SUCCESS.code and current.data is not None:
+                if current.data.content == content:
+                    return
+            result = await self._write(path, content, mode="text")
+            if result.code != StatusCode.SUCCESS.code:
+                raise OSError(f"Failed to restore todo storage: {result.message}")
 
     @staticmethod
     def _build_todos(items: list[dict[str, Any]], current: list[TodoItem]) -> list[TodoItem]:
@@ -176,12 +234,16 @@ class TodoWriteTool(Tool):
         raise OSError("Todo storage changed repeatedly while synchronizing statuses; retry later")
 
     async def sync_statuses(self, session_id: str, statuses: dict[str, TodoStatus]) -> list[TodoItem]:
-        """Merge task-loop statuses into the latest stored list using conditional writes."""
-        return await self._update_statuses(self._path(session_id), statuses)
+        """Merge task-loop statuses into the latest stored list."""
+        path = self._path(session_id)
+        async with self.lock_file(path):
+            return await self._update_statuses(path, statuses)
 
     async def cancel_pending(self, session_id: str) -> list[TodoItem]:
         """Cancel active todos without changing completed or already cancelled items."""
-        return await self._update_statuses(self._path(session_id), None)
+        path = self._path(session_id)
+        async with self.lock_file(path):
+            return await self._update_statuses(path, None)
 
     async def invoke(self, inputs: Input, **kwargs) -> Output:
         session = kwargs.get("session")
@@ -195,7 +257,9 @@ class TodoWriteTool(Tool):
         if revision is not None and not isinstance(revision, str):
             raise build_error(StatusCode.TOOL_TODOS_VALIDATION_INVALID, reason="Provide a valid revision")
         try:
-            return await self._replace(self._path(session.get_session_id()), items, revision)
+            path = self._path(session.get_session_id())
+            async with self.lock_file(path):
+                return await self._replace(path, items, revision)
         except ValueError as exc:
             raise build_error(StatusCode.TOOL_TODOS_VALIDATION_INVALID, reason=str(exc)) from exc
         except OSError as exc:

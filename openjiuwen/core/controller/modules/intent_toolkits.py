@@ -19,7 +19,8 @@ class IntentToolkits:
                 "function": {
                     "name": "create_task",
                     "description": "Create a new task. Use this method when the user "
-                                   "wants to start a new task or activity.",
+                                   "wants to start a new task or activity. To express "
+                                   "task dependencies, use create_dependent_task instead.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -32,11 +33,6 @@ class IntentToolkits:
                                 "type": "string",
                                 "description": "Detailed description of the task, specifying what the "
                                                "user wants to accomplish"
-                            },
-                            "dependent_task_id": {
-                                "type": "string",
-                                "description": "Optional parameter specifying the ID of the predecessor "
-                                               "task on which this task depends, used for task dependencies"
                             }
                         },
                         "required": ["confidence", "task_description"],
@@ -351,19 +347,18 @@ class IntentToolkits:
     async def modify_task(self, confidence: float, task_id: str, new_task_description: str) -> Tuple[Intent, str]:
         if confidence < self.confidence_threshold:
             return self._low_confidence_intent(confidence)
-        target_task_id = str(uuid.uuid4())
         return Intent(
             intent_type=IntentType.MODIFY_TASK,
             event=self.event,
-            target_task_id=target_task_id,
+            target_task_id=task_id,
             target_task_description=new_task_description,
-            depend_task_id=[task_id],
+            depend_task_id=[],
             supplementary_info=None,
             modification_details=new_task_description,
             confidence=confidence,
             clarification_prompt=None,
-        ), (f"Task ID: {target_task_id}, Task Description: {new_task_description}, "
-            f"Current Status: Created and submitted for execution")
+        ), (f"Task ID: {task_id}, Task Description: {new_task_description}, "
+            f"Current Status: Modified and submitted for update")
 
     async def supplement_task(self, confidence: float, task_id: str, supplement_info: str) -> Tuple[Intent, str]:
         if confidence < self.confidence_threshold:
