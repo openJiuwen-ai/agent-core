@@ -449,6 +449,39 @@ class TestSearch:
         assert len(result[ENTITY_COLLECTION]) == 1
         assert result[ENTITY_COLLECTION][0]["uuid"] == "e1"
 
+    @pytest.mark.asyncio
+    @staticmethod
+    async def test_search_non_bfs_forwards_query_embedding_and_min_score(store):
+        """Default non-BFS search() must forward precomputed query_embedding and min_score to _raw_hybrid_search."""
+        precomputed = [0.25] * 64
+        store.client.hybrid_search = MagicMock(
+            return_value=[
+                [
+                    {"entity": {"uuid": "high"}, "distance": 0.9},
+                    {"entity": {"uuid": "low"}, "distance": 0.2},
+                ]
+            ]
+        )
+        with patch.object(store, "_query_embedding", new_callable=AsyncMock) as embed_mock:
+            with patch.object(store, "_get_search_req", wraps=store._get_search_req) as search_req_spy:
+                with patch.object(
+                    store,
+                    "_get_ranker_and_reqs",
+                    return_value=(MagicMock(), [MagicMock(), MagicMock(), MagicMock()]),
+                ):
+                    result = await store.search(
+                        "q",
+                        k=5,
+                        collection=ENTITY_COLLECTION,
+                        ranker_config=WeightedRankConfig(),
+                        query_embedding=precomputed,
+                        min_score=0.8,
+                    )
+        embed_mock.assert_not_called()
+        search_req_spy.assert_called_once()
+        assert search_req_spy.call_args.kwargs["query_embedding"] == precomputed
+        assert [r["uuid"] for r in result[ENTITY_COLLECTION]] == ["high"]
+
 
 class TestSearchBfs:
     """Tests for search() with bfs_depth > 0 (graph expansion path)."""
