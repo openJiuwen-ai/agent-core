@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -48,6 +49,40 @@ for capability_spec in DEFAULT_BROWSER_CAPABILITIES:
     _playwright_mcp_capability_names.append(capability_spec.name)
 PLAYWRIGHT_MCP_CAPABILITY_NAMES = tuple(_playwright_mcp_capability_names)
 
+# Internal MCP config param selecting the per-client retry policy (never passed
+# to child processes or written to os.environ).
+BROWSER_MCP_RETRY_POLICY_PARAM = "_browser_retry_policy"
+
+_EXTERNAL_CONFLICTING_ENV_KEYS = frozenset(
+    {
+        "BROWSER_DRIVER",
+        "PLAYWRIGHT_MCP_EXTENSION",
+        "PLAYWRIGHT_MCP_EXTENSION_TOKEN",
+        "PLAYWRIGHT_MCP_CDP_ENDPOINT",
+        "PLAYWRIGHT_CDP_URL",
+        "PLAYWRIGHT_MCP_CDP_HEADERS",
+        "PLAYWRIGHT_CDP_HEADERS",
+        "PLAYWRIGHT_MCP_CDP_TIMEOUT",
+        "PLAYWRIGHT_CDP_TIMEOUT_MS",
+        "PLAYWRIGHT_MCP_DEVICE",
+    }
+)
+_EXTERNAL_CONFLICTING_VALUE_FLAGS = frozenset(
+    {
+        "--cdp-endpoint",
+        "--cdp-header",
+        "--config",
+        "--user-data-dir",
+    }
+)
+_EXTERNAL_CONFLICTING_BOOL_FLAGS = frozenset(
+    {
+        "--extension",
+        "--headless",
+        "--isolated",
+    }
+)
+
 
 @dataclass
 class BrowserRunGuardrails:
@@ -76,10 +111,75 @@ class BrowserInstanceConfig:
     profile_name: str = ""  # "" -> key, then env BROWSER_PROFILE_NAME
     cdp_url: str = ""  # remote mode: explicit CDP endpoint
     browser_binary: str = ""  # optional Chrome path override
+    resource_provider: str = ""  # external runtime resource provider name ("" -> local driver)
+    scope_namespace: str = ""  # tenant/workspace namespace prefix ("" for single-tenant)
+    owner_scope: str = ""  # root ownership key (optional at prewarm, required at runtime)
 
     def sanitized_key(self) -> str:
         """Return the key reduced to id-safe characters (``[A-Za-z0-9_-]``)."""
         return re.sub(r"[^A-Za-z0-9_-]+", "-", (self.key or "").strip()).strip("-")
+
+
+def derive_scoped_mcp_ids(slot_key: str, *, revision: int = 0) -> tuple[str, str, str]:
+    """Derive deterministic, fixed-length ``(short_key, server_id, server_name)``.
+
+    Length-prefixing ``slot_key`` avoids delimiter collisions even when the slot
+    key itself contains ``#``. Both ``server_id`` and ``server_name`` are scoped
+    so concurrent slots or rebuilt revisions never collide in ``ToolMgr``.
+    """
+    normalized_slot = str(slot_key or "").strip()
+    if not normalized_slot:
+        raise ValueError("slot_key must be non-empty when deriving scoped MCP IDs")
+    raw = f"{len(normalized_slot)}:{normalized_slot}#{int(revision)}".encode("utf-8")
+    short_key = "s" + hashlib.sha256(raw).hexdigest()[:16]
+    server_id = f"playwright_official_stdio__{short_key}"
+    server_name = f"playwright-official-{short_key}"
+    return short_key, server_id, server_name
+
+
+def _strip_conflicting_connection_args(args: Iterable[str]) -> list[str]:
+    """Drop connection/profile CLI flags that conflict with external leases."""
+    arg_list = list(args)
+    cleaned: list[str] = []
+    index = 0
+    while index < len(arg_list):
+        arg = str(arg_list[index])
+        if arg in _EXTERNAL_CONFLICTING_VALUE_FLAGS:
+            if index + 1 < len(arg_list) and not str(arg_list[index + 1]).startswith("--"):
+                index += 2
+            else:
+                index += 1
+            continue
+        if any(arg.startswith(f"{flag}=") for flag in _EXTERNAL_CONFLICTING_VALUE_FLAGS):
+            index += 1
+            continue
+        if arg in _EXTERNAL_CONFLICTING_BOOL_FLAGS or any(
+            arg.startswith(f"{flag}=") for flag in _EXTERNAL_CONFLICTING_BOOL_FLAGS
+        ):
+            index += 1
+            continue
+        cleaned.append(arg)
+        index += 1
+    return cleaned
+
+
+def sanitize_external_mcp_params(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a copy of MCP ``params`` stripped of conflicting local env/args."""
+    cleaned = dict(params or {})
+    if "args" in cleaned and cleaned["args"] is not None:
+        cleaned["args"] = _strip_conflicting_connection_args(cleaned["args"])
+    raw_env = cleaned.get("env")
+    if isinstance(raw_env, dict):
+        filtered_env = {
+            str(k): str(v)
+            for k, v in raw_env.items()
+            if str(k) not in _EXTERNAL_CONFLICTING_ENV_KEYS
+        }
+        if filtered_env:
+            cleaned["env"] = filtered_env
+        else:
+            cleaned.pop("env", None)
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -176,8 +276,7 @@ def build_playwright_mcp_config(
         capabilities_to_enable,
     )
     cwd = resolve_playwright_mcp_cwd()
-    driver_mode = (os.getenv("BROWSER_DRIVER") or "").strip().lower()
-    extension_mode = driver_mode == "extension" or is_truthy_env(os.getenv("PLAYWRIGHT_MCP_EXTENSION") or "")
+    uses_external_provider = bool(instance is not None and (instance.resource_provider or "").strip())
     timeout_s = resolve_int_env(
         "PLAYWRIGHT_MCP_TIMEOUT_S",
         "BROWSER_TIMEOUT_S",
@@ -206,34 +305,40 @@ def build_playwright_mcp_config(
         except json.JSONDecodeError as exc:
             raise ValueError(f"Invalid PLAYWRIGHT_MCP_ENV_JSON: {exc}") from exc
 
-    if extension_mode:
-        env_map["PLAYWRIGHT_MCP_EXTENSION"] = "true"
-        extension_token = first_non_empty_env("PLAYWRIGHT_MCP_EXTENSION_TOKEN")
-        if extension_token:
-            env_map["PLAYWRIGHT_MCP_EXTENSION_TOKEN"] = extension_token
-        if "--extension" not in args:
-            args.append("--extension")
+    if uses_external_provider:
+        args = _strip_conflicting_connection_args(args)
+        env_map = {k: v for k, v in env_map.items() if k not in _EXTERNAL_CONFLICTING_ENV_KEYS}
     else:
-        # CDP support for official Playwright MCP server. An explicit per-instance
-        # cdp_url (remote mode) wins over the shared env endpoint.
-        instance_cdp = instance.cdp_url.strip() if instance and instance.cdp_url else ""
-        cdp_endpoint = instance_cdp or first_non_empty_env("PLAYWRIGHT_MCP_CDP_ENDPOINT", "PLAYWRIGHT_CDP_URL")
-        cdp_headers = first_non_empty_env("PLAYWRIGHT_MCP_CDP_HEADERS", "PLAYWRIGHT_CDP_HEADERS")
-        cdp_timeout = first_non_empty_env("PLAYWRIGHT_MCP_CDP_TIMEOUT", "PLAYWRIGHT_CDP_TIMEOUT_MS")
-        browser_name = first_non_empty_env("PLAYWRIGHT_MCP_BROWSER")
-        device_name = first_non_empty_env("PLAYWRIGHT_MCP_DEVICE")
+        driver_mode = (os.getenv("BROWSER_DRIVER") or "").strip().lower()
+        extension_mode = driver_mode == "extension" or is_truthy_env(os.getenv("PLAYWRIGHT_MCP_EXTENSION") or "")
+        if extension_mode:
+            env_map["PLAYWRIGHT_MCP_EXTENSION"] = "true"
+            extension_token = first_non_empty_env("PLAYWRIGHT_MCP_EXTENSION_TOKEN")
+            if extension_token:
+                env_map["PLAYWRIGHT_MCP_EXTENSION_TOKEN"] = extension_token
+            if "--extension" not in args:
+                args.append("--extension")
+        else:
+            # CDP support for official Playwright MCP server. An explicit per-instance
+            # cdp_url (remote mode) wins over the shared env endpoint.
+            instance_cdp = instance.cdp_url.strip() if instance and instance.cdp_url else ""
+            cdp_endpoint = instance_cdp or first_non_empty_env("PLAYWRIGHT_MCP_CDP_ENDPOINT", "PLAYWRIGHT_CDP_URL")
+            cdp_headers = first_non_empty_env("PLAYWRIGHT_MCP_CDP_HEADERS", "PLAYWRIGHT_CDP_HEADERS")
+            cdp_timeout = first_non_empty_env("PLAYWRIGHT_MCP_CDP_TIMEOUT", "PLAYWRIGHT_CDP_TIMEOUT_MS")
+            browser_name = first_non_empty_env("PLAYWRIGHT_MCP_BROWSER")
+            device_name = first_non_empty_env("PLAYWRIGHT_MCP_DEVICE")
 
-        if cdp_endpoint:
-            if device_name:
-                raise ValueError("PLAYWRIGHT_MCP_DEVICE is not supported with CDP endpoint mode.")
-            env_map["PLAYWRIGHT_MCP_CDP_ENDPOINT"] = cdp_endpoint
-            if not browser_name:
-                # CDP mode is Chromium-only.
-                env_map["PLAYWRIGHT_MCP_BROWSER"] = "chrome"
-        if cdp_headers:
-            env_map["PLAYWRIGHT_MCP_CDP_HEADERS"] = cdp_headers
-        if cdp_timeout:
-            env_map["PLAYWRIGHT_MCP_CDP_TIMEOUT"] = cdp_timeout
+            if cdp_endpoint:
+                if device_name:
+                    raise ValueError("PLAYWRIGHT_MCP_DEVICE is not supported with CDP endpoint mode.")
+                env_map["PLAYWRIGHT_MCP_CDP_ENDPOINT"] = cdp_endpoint
+                if not browser_name:
+                    # CDP mode is Chromium-only.
+                    env_map["PLAYWRIGHT_MCP_BROWSER"] = "chrome"
+            if cdp_headers:
+                env_map["PLAYWRIGHT_MCP_CDP_HEADERS"] = cdp_headers
+            if cdp_timeout:
+                env_map["PLAYWRIGHT_MCP_CDP_TIMEOUT"] = cdp_timeout
 
     params: Dict[str, Any] = {
         "command": command,
@@ -245,14 +350,19 @@ def build_playwright_mcp_config(
     if env_map:
         params["env"] = env_map
 
-    # Isolate the MCP registration per browser identity. Same key -> same
-    # server_id (intentional sharing); different key -> isolated server.
+    # Isolate the MCP registration per browser identity. External providers use
+    # hashed (slot_key, revision) IDs; legacy drivers keep sanitized_key suffix.
     server_id = "playwright_official_stdio"
     server_name = "playwright-official"
-    instance_key = instance.sanitized_key() if instance else ""
-    if instance_key:
-        server_id = f"{server_id}__{instance_key}"
-        server_name = f"{server_name}-{instance_key}"
+    if uses_external_provider and instance is not None:
+        raw_slot = (instance.key or "").strip()
+        if raw_slot:
+            _, server_id, server_name = derive_scoped_mcp_ids(raw_slot, revision=0)
+    else:
+        instance_key = instance.sanitized_key() if instance else ""
+        if instance_key:
+            server_id = f"{server_id}__{instance_key}"
+            server_name = f"{server_name}-{instance_key}"
 
     return McpServerConfig(
         server_id=server_id,

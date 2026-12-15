@@ -18,6 +18,7 @@ from openjiuwen.core.common.logging.browser_context import (
     reset_browser_agent_log_context,
     set_browser_agent_log_context,
 )
+from openjiuwen.core.foundation.runtime_resource import RuntimeResourceNonRetryableError
 from openjiuwen.core.foundation.tool import McpServerConfig
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.single_agent.prompts.builder import PromptSection
@@ -45,7 +46,12 @@ from .probes import (
     build_interactive_probe_js,
 )
 from .page_state import BrowserPageState, BrowserTarget
-from .service import MAX_ITERATION_MESSAGE, BrowserService, BrowserTaskProgressState
+from .service import (
+    ExternalNoticeDeliveryError,
+    MAX_ITERATION_MESSAGE,
+    BrowserService,
+    BrowserTaskProgressState,
+)
 from .site_profiles import builtin_site_profiles, get_selector_cache
 from .status_logging import BrowserSubagentStatusLogger, is_browser_subagent_status_log_enabled
 
@@ -83,6 +89,82 @@ _BROWSER_REF_TARGET_KEYS = frozenset(
         "endRef",
     }
 )
+_BROWSER_TAB_LINE_RE = re.compile(
+    r"^\s*(?:-\s*)?(\d+)\s*:\s*(?:\((current)\)\s*)?(?:\[([^\]]*)\]\(([^)]*)\)|(\S.*))$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_tab_entry(entry: Any) -> Optional[Dict[str, Any]]:
+    """Normalize one tab record; return None for empty/invalid entries."""
+    if isinstance(entry, dict):
+        url = str(entry.get("url") or "").strip()
+        title = str(entry.get("title") or "").strip()
+        index = entry.get("index")
+        tab_id = str(entry.get("id") or "").strip()
+        if not url and not title and index is None and not tab_id:
+            return None
+        return {
+            "index": index,
+            "url": url,
+            "title": title,
+            "current": bool(entry.get("current") or entry.get("active")),
+        }
+    if isinstance(entry, str) and entry.strip():
+        return {"url": entry.strip(), "title": "", "current": False}
+    return None
+
+
+def _parse_browser_tabs_list(raw: Any) -> list[Dict[str, Any]]:
+    """Parse ``browser_tabs(action='list')`` output into live tab records."""
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        return [tab for item in raw if (tab := _normalize_tab_entry(item)) is not None]
+    if isinstance(raw, dict):
+        if isinstance(raw.get("tabs"), list):
+            return [tab for item in raw["tabs"] if (tab := _normalize_tab_entry(item)) is not None]
+        return []
+    if not isinstance(raw, str):
+        return []
+
+    text = raw.strip()
+    if not text:
+        return []
+    if text.startswith("[") or text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, (list, dict)):
+                return _parse_browser_tabs_list(parsed)
+        except json.JSONDecodeError:
+            pass
+
+    tabs: list[Dict[str, Any]] = []
+    for line in text.splitlines():
+        match = _BROWSER_TAB_LINE_RE.match(line)
+        if not match:
+            continue
+        idx_str, current_flag, title, url, fallback = match.groups()
+        resolved_url = (url or fallback or "").strip()
+        resolved_title = (title or "").strip()
+        if not resolved_url and not resolved_title:
+            continue
+        tabs.append(
+            {
+                "index": int(idx_str),
+                "current": bool(current_flag),
+                "title": resolved_title,
+                "url": resolved_url,
+            }
+        )
+    return tabs
+
+
+def _raise_if_mcp_tool_error(tool_name: str, result: Any) -> None:
+    """Raise RuntimeError when an MCPTool result preserves ``is_error=True``."""
+    if isinstance(result, dict) and result.get("is_error") is True:
+        err_text = str(result.get("result") or "").strip() or "unknown MCP tool error"
+        raise RuntimeError(f"{tool_name} returned MCP error: {err_text}")
 _BATCH_MODEL_LOCATOR_KEYS = frozenset(
     {"target_id", "ref", "selector", "role", "name", "label", "placeholder", "text", "testid"}
 )
@@ -731,6 +813,7 @@ class BrowserAgentRuntime:
             max(0.0, (time.perf_counter() - invoke_started_at) * 1000)
         )
 
+        _raise_if_mcp_tool_error(tool_name, result)
         success = getattr(result, "success", None)
         if success is False:
             error = str(getattr(result, "error", "") or "").strip()
@@ -741,6 +824,7 @@ class BrowserAgentRuntime:
             payload = data
         else:
             payload = result
+        _raise_if_mcp_tool_error(tool_name, payload)
         transport_response_size_bytes = len(
             str(payload).encode("utf-8", "ignore")
         )
@@ -768,6 +852,7 @@ class BrowserAgentRuntime:
         tool = await self._get_playwright_mcp_tool(tool_name)
         result = await tool.invoke(inputs)
 
+        _raise_if_mcp_tool_error(tool_name, result)
         success = getattr(result, "success", None)
         if success is False:
             error = str(getattr(result, "error", "") or "").strip()
@@ -775,12 +860,15 @@ class BrowserAgentRuntime:
 
         data = getattr(result, "data", None)
         if data is not None:
+            _raise_if_mcp_tool_error(tool_name, data)
             return data
         return result
 
-    async def ensure_runtime_ready(self) -> None:
-        _ACTIVE_BROWSER_RUNTIMES.add(self)
-        await self._service.ensure_runtime_ready()
+    def _reset_page_observation_state(self) -> None:
+        self._advance_page_generation()
+        self._last_observed_url = ""
+
+    def _bind_code_executor_if_needed(self) -> None:
         if self._code_executor is not None:
             return
 
@@ -791,10 +879,76 @@ class BrowserAgentRuntime:
         self._controller.bind_code_executor(_direct_code_executor)
         self._controller.register_builtin_actions()
 
+    async def _verify_external_page_ready(self) -> None:
+        """Verify an external browser has live tabs and a readable current page."""
+        self._reset_page_observation_state()
+        self._bind_code_executor_if_needed()
+
+        raw_tabs = await self._call_playwright_tool("browser_tabs", {"action": "list"})
+        unwrapped_tabs = self._unwrap_mcp_text_result(raw_tabs)
+        tabs = _parse_browser_tabs_list(unwrapped_tabs)
+        if not tabs:
+            raise RuntimeError("Cloud browser readiness failed: no live tabs reported")
+
+        state = await self._capture_browser_state_connected()
+        if not state.get("ok") or state.get("dom_error"):
+            err = state.get("error") or state.get("dom_error") or "page observation failed"
+            raise RuntimeError(f"Cloud browser readiness failed: {err}")
+        reported_tabs = state.get("tabs")
+        if not isinstance(reported_tabs, list) or len(reported_tabs) == 0:
+            raise RuntimeError("Cloud browser readiness failed: no live tabs reported")
+        has_page_content = bool(
+            str(state.get("dom") or "").strip()
+            or str(state.get("url") or "").strip()
+            or str(state.get("title") or "").strip()
+        )
+        if not has_page_content:
+            raise RuntimeError("Cloud browser readiness failed: current page is unreadable")
+
+    async def ensure_runtime_ready(self) -> None:
+        _ACTIVE_BROWSER_RUNTIMES.add(self)
+        if not self._service.uses_external_resource_provider:
+            await self._service.ensure_runtime_ready()
+            self._bind_code_executor_if_needed()
+            return
+
+        if self._service.started and self._service.lease_delivered:
+            self._bind_code_executor_if_needed()
+            return
+
+        if self._service.active_lease is None:
+            await self._service.acquire_external_lease()
+
+        replaced_once = False
+        while True:
+            lease = self._service.active_lease
+            previously_delivered = bool(lease is not None and lease.metadata.get("previously_delivered"))
+            try:
+                await self._service.ensure_external_mcp_connected()
+                await self._verify_external_page_ready()
+                await self._service.mark_external_lease_ready()
+                self._service.activate_external_binding()
+                self._bind_code_executor_if_needed()
+                return
+            except (asyncio.CancelledError, RuntimeResourceNonRetryableError, ExternalNoticeDeliveryError):
+                await self._service.cleanup_failed_external_attempt()
+                raise
+            except Exception as exc:
+                if previously_delivered or replaced_once:
+                    await self._service.cleanup_failed_external_attempt()
+                    raise
+                replaced_once = True
+                await self._service.replace_undelivered_external_lease(
+                    reason=f"initial_connect_failed:{type(exc).__name__}",
+                )
+
     async def capture_browser_state(self) -> Dict[str, Any]:
         """Capture a fresh, non-cached browser observation for the next model call."""
         await self.ensure_runtime_ready()
+        return await self._capture_browser_state_connected()
 
+    async def _capture_browser_state_connected(self) -> Dict[str, Any]:
+        """Capture browser state assuming the MCP server is already connected."""
         dom = ""
         dom_error = None
         snapshot_captured = False
@@ -840,7 +994,7 @@ class BrowserAgentRuntime:
             self._register_snapshot_refs(dom, replace=True)
 
         errors = [error for error in (dom_error, metadata_error) if error]
-        return {
+        state: Dict[str, Any] = {
             "ok": not errors,
             "error": "; ".join(errors) or None,
             "url": metadata.get("url") or "",
@@ -850,10 +1004,17 @@ class BrowserAgentRuntime:
             "dom": dom,
             "dom_error": dom_error,
         }
+        service = getattr(self, "_service", None)
+        recreated_notice = str(getattr(service, "pending_recreated_notice", "") or "").strip()
+        if recreated_notice:
+            state["recreated_notice"] = recreated_notice
+        return state
 
     async def acquire_task_resources(self) -> None:
         """Acquire one task reference before invoking a reusable subagent."""
         _ACTIVE_BROWSER_RUNTIMES.add(self)
+        if self._service.uses_external_resource_provider:
+            await self._service.acquire_external_lease()
         self._service.acquire_task_binding()
 
     async def ensure_started(self) -> None:
@@ -913,13 +1074,22 @@ class BrowserAgentRuntime:
         request_id: Optional[str] = None,
         timeout_s: Optional[int] = None,
     ) -> Dict[str, Any]:
-        await self.ensure_started()
-        return await self._service.run_task(
-            task=task,
-            session_id=session_id,
-            request_id=request_id,
-            timeout_s=timeout_s,
+        acquired_here = (
+            self._service.uses_external_resource_provider and self._service.active_lease is None
         )
+        try:
+            if acquired_here:
+                await self.acquire_task_resources()
+            await self.ensure_started()
+            return await self._service.run_task(
+                task=task,
+                session_id=session_id,
+                request_id=request_id,
+                timeout_s=timeout_s,
+            )
+        finally:
+            if acquired_here:
+                await self.release_task_resources()
 
     async def _materialize_ax_target(self, target: BrowserTarget) -> BrowserTarget:
         """Convert an MCP AX ref into a temporary DOM marker without model translation."""
@@ -1476,8 +1646,7 @@ class BrowserAgentRuntime:
         """Release task bindings while preserving Chrome and its profile."""
         fully_released = await self._service.release_task_binding()
         if fully_released:
-            self._advance_page_generation()
-            self._last_observed_url = ""
+            self._reset_page_observation_state()
 
     async def reset(self) -> None:
         """Release the current browser and restart lazily on the next task."""

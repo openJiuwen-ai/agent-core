@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextvars
+import copy
 import json
 import mimetypes
 import os
@@ -19,6 +20,14 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 from urllib.request import urlopen
 
+from openjiuwen.core.common.logging import logger
+from openjiuwen.core.foundation.runtime_resource import (
+    RuntimeResourceError,
+    RuntimeResourceLease,
+    RuntimeResourceScope,
+    SessionRuntimeResourceProvider,
+    SessionRuntimeResourceRegistry,
+)
 from openjiuwen.core.foundation.store.base_kv_store import BaseKVStore
 from openjiuwen.core.foundation.store.kv.in_memory_kv_store import InMemoryKVStore
 from openjiuwen.core.foundation.tool import McpServerConfig
@@ -28,7 +37,14 @@ from openjiuwen.core.single_agent.agents.react_agent import ReActAgent
 from ..drivers.managed_browser import ManagedBrowserDriver, _default_chrome_user_data_dir
 from ..utils.parsing import extract_json_object
 from .agents import build_browser_worker_agent
-from .config import BrowserInstanceConfig, BrowserRunGuardrails, parse_command_args, resolve_playwright_mcp_cwd
+from .config import (
+    BROWSER_MCP_RETRY_POLICY_PARAM,
+    BrowserInstanceConfig,
+    BrowserRunGuardrails,
+    derive_scoped_mcp_ids,
+    parse_command_args,
+    resolve_playwright_mcp_cwd,
+)
 from .profiles import BrowserProfile, BrowserProfileStore
 from .service_registry import BROWSER_SERVICE_REGISTRY, BrowserServiceIdentity
 
@@ -41,6 +57,10 @@ _ctx_observer_request_id: contextvars.ContextVar[str] = contextvars.ContextVar(
     "playwright_runtime_observer_request_id",
     default="",
 )
+
+
+class ExternalNoticeDeliveryError(RuntimeError):
+    """Raised when the host notice emitter fails to confirm a recreated notice."""
 
 
 @dataclass
@@ -138,6 +158,13 @@ class BrowserService:
         self.mcp_cfg = mcp_cfg
         self.guardrails = guardrails
         self._instance = instance or BrowserInstanceConfig()
+        self._resource_provider_name: str = (self._instance.resource_provider or "").strip()
+        self._owner_scope: str = (self._instance.owner_scope or "").strip()
+        self._slot_key: str = (self._instance.key or "").strip()
+        self._mcp_cfg_template: McpServerConfig = copy.deepcopy(mcp_cfg)
+        self._active_lease: Optional[RuntimeResourceLease] = None
+        self._lease_delivered: bool = False
+        self._pending_recreated_notice: str = ""
         self._allowed_tool_names = (
             None
             if allowed_tool_names is None
@@ -196,6 +223,26 @@ class BrowserService:
     def last_heartbeat_ok(self) -> Optional[float]:
         return self._last_heartbeat_ok
 
+    @property
+    def uses_external_resource_provider(self) -> bool:
+        """Return True when this service acquires browser sessions via a resource provider."""
+        return bool(self._resource_provider_name)
+
+    @property
+    def active_lease(self) -> Optional[RuntimeResourceLease]:
+        """Return the active external resource lease for the current task, if any."""
+        return self._active_lease
+
+    @property
+    def lease_delivered(self) -> bool:
+        """Return True once the current external lease passed readiness and mark_ready."""
+        return self._lease_delivered
+
+    @property
+    def pending_recreated_notice(self) -> str:
+        """Return the host-confirmed recreated notice to inject into page context."""
+        return self._pending_recreated_notice
+
     def _resolve_profile_store_path(self) -> Path:
         configured = (os.getenv("BROWSER_PROFILE_STORE_PATH") or "").strip()
         if configured:
@@ -231,6 +278,8 @@ class BrowserService:
         return name or "jiuwenclaw"
 
     def _resolve_driver_mode(self) -> str:
+        if self.uses_external_resource_provider:
+            return "remote"
         explicit = (self._instance.driver_mode or "").strip().lower() if self._instance else ""
         if not explicit:
             explicit = (os.getenv("BROWSER_DRIVER") or "").strip().lower()
@@ -244,6 +293,21 @@ class BrowserService:
         """Build the process resource identity for this browser instance."""
         instance = self._instance
         browser_key = instance.sanitized_key() if instance else ""
+        server_id = (self.mcp_cfg.server_id or "").strip() or self.mcp_cfg.server_name
+        if self.uses_external_resource_provider:
+            provider_marker = f"provider:{self._resource_provider_name}"
+            return BrowserServiceIdentity(
+                browser_key=browser_key,
+                profile_name=self._profile_name,
+                driver_mode="remote",
+                display_mode="remote",
+                managed_args=(),
+                browser_binary="",
+                user_data_dir=provider_marker,
+                cdp_endpoint=provider_marker,
+                server_id=server_id,
+                owner_scope=self._owner_scope,
+            )
         managed_args = tuple(parse_command_args(os.getenv("BROWSER_MANAGED_ARGS") or ""))
         headless = any(
             arg == "--headless" or arg.startswith("--headless=")
@@ -266,7 +330,6 @@ class BrowserService:
             if explicit_user_data_dir
             else f"profile:{self._profile_name}"
         )
-        server_id = (self.mcp_cfg.server_id or "").strip() or self.mcp_cfg.server_name
         return BrowserServiceIdentity(
             browser_key=browser_key,
             profile_name=self._profile_name,
@@ -279,6 +342,7 @@ class BrowserService:
             user_data_dir=normalized_user_data_dir,
             cdp_endpoint=self._configured_cdp_endpoint(),
             server_id=server_id,
+            owner_scope=self._owner_scope,
         )
 
     @property
@@ -295,6 +359,191 @@ class BrowserService:
         """Acquire one task reference to the shared browser process resources."""
         self._task_binding_ref_count += 1
         self._acquire_registry_lease()
+
+    @staticmethod
+    def _ensure_mcp_command_available(command: Any) -> None:
+        """Verify the configured MCP launcher command exists and is executable."""
+        cmd = str(command or "").strip() or "npx"
+        has_path_sep = os.path.isabs(cmd) or os.sep in cmd or (bool(os.altsep) and os.altsep in cmd)
+        if has_path_sep:
+            is_exec = os.path.isfile(cmd) and (os.name == "nt" or os.access(cmd, os.X_OK))
+            if not is_exec:
+                raise RuntimeError(f"MCP command not found or not executable: {cmd}")
+            return
+        if shutil.which(cmd) is None:
+            if cmd == "npx":
+                raise RuntimeError("npx not found in PATH. Install Node.js first.")
+            raise RuntimeError(f"MCP command '{cmd}' not found in PATH.")
+
+    def _require_resource_provider(self) -> SessionRuntimeResourceProvider:
+        return SessionRuntimeResourceRegistry.require(self._resource_provider_name)
+
+    def apply_lease_to_mcp_config(self, lease: RuntimeResourceLease) -> McpServerConfig:
+        """Build a task-private MCP config from the clean template and ``lease``."""
+        cfg = copy.deepcopy(self._mcp_cfg_template)
+        _, server_id, server_name = derive_scoped_mcp_ids(lease.slot_key, revision=lease.revision)
+        cfg.server_id = server_id
+        cfg.server_name = server_name
+        params: Dict[str, Any] = dict(cfg.params or {})
+        if lease.command:
+            params["command"] = lease.command
+        if lease.args is not None:
+            params["args"] = list(lease.args)
+        else:
+            params["args"] = [*list(params.get("args") or []), *list(lease.extra_args)]
+        if lease.env:
+            merged_env = dict(params.get("env") or {})
+            merged_env.update(lease.env)
+            params["env"] = merged_env
+        params[BROWSER_MCP_RETRY_POLICY_PARAM] = "read_only_once"
+        cfg.params = params
+        return cfg
+
+    async def acquire_external_lease(self) -> RuntimeResourceLease:
+        """Acquire an exclusive external resource lease for this task."""
+        if self._active_lease is not None:
+            return self._active_lease
+        if not self._owner_scope or not self._slot_key:
+            raise RuntimeResourceError("Missing owner_scope/slot_key for runtime resource provider")
+        provider = self._require_resource_provider()
+        scope = RuntimeResourceScope(owner_scope=self._owner_scope, slot_key=self._slot_key)
+        lease = await provider.acquire(scope)
+        self.mcp_cfg = self.apply_lease_to_mcp_config(lease)
+        self._active_lease = lease
+        self._lease_delivered = False
+        self._pending_recreated_notice = ""
+        self._lifecycle_identity = self._build_lifecycle_identity()
+        return lease
+
+    async def ensure_external_mcp_connected(self) -> None:
+        """Connect the task-private Playwright MCP server for an external lease."""
+        if self._active_lease is None:
+            await self.acquire_external_lease()
+        if self._task_binding_ref_count <= 0:
+            self.acquire_task_binding()
+        self._acquire_registry_lease()
+
+        command = (self.mcp_cfg.params or {}).get("command", "npx")
+        self._ensure_mcp_command_available(command)
+
+        from .browser_tools import ensure_browser_runtime_client_patch
+
+        ensure_browser_runtime_client_patch()
+        self._ensure_screenshots_dir()
+        await Runner.start()
+
+        register_result = await Runner.resource_mgr.add_mcp_server(self.mcp_cfg, tag="browser.service")
+        if register_result is not None and not getattr(register_result, "is_ok", lambda: False)():
+            if hasattr(register_result, "error") and callable(register_result.error):
+                error_value = register_result.error()
+            elif hasattr(register_result, "msg") and callable(register_result.msg):
+                error_value = register_result.msg()
+            else:
+                error_value = getattr(register_result, "value", register_result)
+            if "already exist" not in str(error_value):
+                raise RuntimeError(f"Failed to register Playwright MCP server: {error_value}")
+
+        self._registered_cdp_endpoint = f"provider:{self._resource_provider_name}"
+        self.started = True
+
+    async def mark_external_lease_ready(self) -> None:
+        """Confirm recreated notice (if any) with the host, then call ``mark_ready``."""
+        if not self.uses_external_resource_provider or self._active_lease is None:
+            return
+        if self._lease_delivered:
+            return
+        lease = self._active_lease
+        notice_msg = (lease.recreated_notice or "").strip()
+        if notice_msg:
+            emitter = SessionRuntimeResourceRegistry.get_notice_emitter()
+            if emitter is None:
+                raise ExternalNoticeDeliveryError(
+                    "RuntimeResourceNoticeEmitter is not registered; cannot confirm recreated notice"
+                )
+            notice_id = str(lease.metadata.get("notice_id") or "").strip() or lease.use_id
+            try:
+                confirmed = await emitter.emit_notice(
+                    lease.owner_scope,
+                    lease.slot_key,
+                    notice_id,
+                    notice_msg,
+                )
+            except Exception as exc:
+                raise ExternalNoticeDeliveryError(
+                    f"Host notice emitter raised {type(exc).__name__}"
+                ) from exc
+            if confirmed is not True:
+                raise ExternalNoticeDeliveryError("Host notice emitter did not confirm recreated notice")
+            self._pending_recreated_notice = notice_msg
+
+        provider = self._require_resource_provider()
+        await provider.mark_ready(lease.slot_key, lease.use_id)
+        self._lease_delivered = True
+
+    def activate_external_binding(self) -> None:
+        """Activate registry binding and start heartbeat after external delivery."""
+        if BROWSER_SERVICE_REGISTRY.activate_binding(self._lifecycle_identity, self):
+            self._start_heartbeat()
+
+    async def cleanup_failed_external_attempt(self) -> None:
+        """Tear down a half-initialized local MCP connection without releasing the lease."""
+        try:
+            await self._remove_registered_mcp_server()
+        except Exception:
+            pass
+        await self.detach_lifecycle_resources()
+
+    async def replace_undelivered_external_lease(self, *, reason: str = "") -> RuntimeResourceLease:
+        """Replace a never-delivered external instance at most once without leaking bindings.
+
+        Order: remove old MCP -> release old registry identity (preserving
+        ``_task_binding_ref_count``) -> invalidate + finish_use old lease ->
+        acquire replacement lease -> register new identity.
+        """
+        old_lease = self._active_lease
+        old_identity = self._lifecycle_identity
+
+        await self.cleanup_failed_external_attempt()
+        if self._registry_acquired:
+            BROWSER_SERVICE_REGISTRY.release(old_identity, self)
+            self._registry_acquired = False
+
+        self._active_lease = None
+        self._lease_delivered = False
+        self._pending_recreated_notice = ""
+
+        if old_lease is not None:
+            provider = self._require_resource_provider()
+            try:
+                await provider.invalidate(
+                    old_lease.slot_key,
+                    lease_id=old_lease.lease_id,
+                    use_id=old_lease.use_id,
+                    reason=reason,
+                )
+            finally:
+                await provider.finish_use(
+                    old_lease.slot_key,
+                    old_lease.use_id,
+                    reason="initial_connect_replace",
+                )
+
+        new_lease = await self.acquire_external_lease()
+        self._acquire_registry_lease()
+        return new_lease
+
+    async def finish_external_lease(self, *, reason: str = "") -> None:
+        """Return exclusive use of the external lease unconditionally."""
+        lease = self._active_lease
+        self._active_lease = None
+        self._lease_delivered = False
+        self._pending_recreated_notice = ""
+        if lease is None:
+            return
+        provider = SessionRuntimeResourceRegistry.get(self._resource_provider_name)
+        if provider is None:
+            return
+        await provider.finish_use(lease.slot_key, lease.use_id, reason=reason)
 
     @staticmethod
     def _allocate_free_port() -> int:
@@ -728,6 +977,12 @@ class BrowserService:
         return sid
 
     async def ensure_runtime_ready(self) -> None:
+        if self.uses_external_resource_provider:
+            if self.started and self._lease_delivered:
+                return
+            await self.ensure_external_mcp_connected()
+            return
+
         if self._task_binding_ref_count <= 0:
             # Standalone BrowserAgentRuntime usage has no outer TaskTool hook.
             self.acquire_task_binding()
@@ -740,8 +995,8 @@ class BrowserService:
                 self._browser_agent = None
             return
 
-        if shutil.which("npx") is None:
-            raise RuntimeError("npx not found in PATH. Install Node.js first.")
+        command = (self.mcp_cfg.params or {}).get("command", "npx")
+        self._ensure_mcp_command_available(command)
 
         from .browser_tools import ensure_browser_runtime_client_patch
 
@@ -839,11 +1094,16 @@ class BrowserService:
         await self._restart_browser_runtime()
 
     async def _remove_registered_mcp_server(self) -> None:
+        from .browser_tools import unregister_registered_client
+
         server_resource_id = (self.mcp_cfg.server_id or "").strip() or self.mcp_cfg.server_name
-        await Runner.resource_mgr.remove_mcp_server(
-            server_id=server_resource_id,
-            ignore_exception=True,
-        )
+        try:
+            await Runner.resource_mgr.remove_mcp_server(
+                server_id=server_resource_id,
+                ignore_exception=True,
+            )
+        finally:
+            unregister_registered_client(server_resource_id)
 
     async def _refresh_mcp_server_binding(self) -> None:
         await self._remove_registered_mcp_server()
@@ -900,38 +1160,48 @@ class BrowserService:
             self._task_binding_ref_count -= 1
         if self._task_binding_ref_count > 0:
             return False
-        if not self._registry_acquired:
+
+        try:
+            if not self._registry_acquired:
+                if self.uses_external_resource_provider and self.started:
+                    try:
+                        await self._remove_registered_mcp_server()
+                    except Exception:
+                        pass
+                await self._stop_heartbeat()
+                self._clear_task_scoped_state()
+                self.started = False
+                self._registered_cdp_endpoint = ""
+                self._connection_healthy = False
+                self._last_heartbeat_ok = None
+                return True
+
+            release = BROWSER_SERVICE_REGISTRY.release(
+                self._lifecycle_identity,
+                self,
+            )
+            self._registry_acquired = False
             await self._stop_heartbeat()
-            self._clear_task_scoped_state()
+
+            if release.close_mcp_binding or (self.uses_external_resource_provider and self.started):
+                try:
+                    await self._remove_registered_mcp_server()
+                except Exception:
+                    pass
+
             self.started = False
             self._registered_cdp_endpoint = ""
             self._connection_healthy = False
             self._last_heartbeat_ok = None
+            self._clear_task_scoped_state()
+
+            next_owner = release.next_heartbeat_owner
+            if next_owner is not None and next_owner.started:
+                next_owner.start_heartbeat_if_started()
             return True
-
-        release = BROWSER_SERVICE_REGISTRY.release(
-            self._lifecycle_identity,
-            self,
-        )
-        self._registry_acquired = False
-        await self._stop_heartbeat()
-
-        if release.close_mcp_binding:
-            try:
-                await self._remove_registered_mcp_server()
-            except Exception:
-                pass
-
-        self.started = False
-        self._registered_cdp_endpoint = ""
-        self._connection_healthy = False
-        self._last_heartbeat_ok = None
-        self._clear_task_scoped_state()
-
-        next_owner = release.next_heartbeat_owner
-        if next_owner is not None and next_owner.started:
-            next_owner.start_heartbeat_if_started()
-        return True
+        finally:
+            if self.uses_external_resource_provider:
+                await self.finish_external_lease(reason="task_release")
 
     @property
     def managed_driver(self) -> Optional[ManagedBrowserDriver]:
@@ -1000,6 +1270,50 @@ class BrowserService:
         for service in services:
             service.clear_managed_browser_resources()
         return bool(services or drivers)
+
+    @classmethod
+    async def close_mcp_bindings_for_owner(cls, owner_scope: str) -> int:
+        """Close local MCP subprocesses & heartbeats for ``owner_scope``.
+
+        Never invokes remote provider release; intended for disconnect cleanup
+        and as the ``on_close_local`` callback during session deletion.
+        """
+        normalized_owner = str(owner_scope or "").strip()
+        if not normalized_owner:
+            return 0
+
+        from .browser_tools import unregister_registered_client
+
+        identities = BROWSER_SERVICE_REGISTRY.find_identities_by_owner_scope(normalized_owner)
+        closed_server_ids: set[str] = set()
+        for identity in identities:
+            try:
+                snapshot = BROWSER_SERVICE_REGISTRY.begin_reset(identity)
+                for service in snapshot.services:
+                    try:
+                        await service.detach_lifecycle_resources()
+                    except Exception as exc:
+                        logger.warning(
+                            "[BrowserService] detach_lifecycle_resources failed: error_type=%s",
+                            type(exc).__name__,
+                        )
+                server_id = str(identity.server_id or "").strip()
+                if server_id:
+                    try:
+                        await Runner.resource_mgr.remove_mcp_server(
+                            server_id=server_id,
+                            ignore_exception=True,
+                        )
+                    finally:
+                        unregister_registered_client(server_id)
+                    closed_server_ids.add(server_id)
+            except Exception as exc:
+                logger.warning(
+                    "[BrowserService] close_mcp_bindings_for_owner failed: server_id=%s error_type=%s",
+                    identity.server_id,
+                    type(exc).__name__,
+                )
+        return len(closed_server_ids)
 
     async def reset(self) -> None:
         """Reset one shared browser identity and restart lazily on next use."""
@@ -1590,7 +1904,7 @@ class BrowserService:
         timeout_deadline = (
             asyncio.get_running_loop().time() + float(effective_timeout)
         )
-        attempts = 2 if self.guardrails.retry_once else 1
+        attempts = 1 if self.uses_external_resource_provider else (2 if self.guardrails.retry_once else 1)
         base_task = (task or "").strip()
         previous_failure_summary = self._failure_context_by_session.get(sid, "")
 
@@ -1681,9 +1995,13 @@ class BrowserService:
                                 attempt=attempt_idx,
                                 progress_state=self._progress_by_session.get(sid),
                             )
-                            should_restart = self._is_retryable_transport_message(
-                                failure_summary
-                            ) or self._should_restart_after_runtime_result(parsed)
+                            should_restart = (
+                                not self.uses_external_resource_provider
+                                and (
+                                    self._is_retryable_transport_message(failure_summary)
+                                    or self._should_restart_after_runtime_result(parsed)
+                                )
+                            )
                             if should_restart:
                                 try:
                                     await self._restart()

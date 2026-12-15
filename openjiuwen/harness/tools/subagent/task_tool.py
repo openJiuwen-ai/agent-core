@@ -30,6 +30,7 @@ from openjiuwen.harness.subagent_lifecycle import (
 from openjiuwen.harness.tools.base_tool import ToolOutput
 from openjiuwen.harness.prompts.tools import ToolCardBuildOptions, build_tool_card
 from openjiuwen.harness.tools.subagent.type_aliases import (
+    browser_parent_session_id,
     canonicalize_subagent_type,
     subagent_type_allowed,
 )
@@ -239,6 +240,9 @@ class TaskTool(Tool):
             create_kwargs = {}
             if task_model is not None:
                 create_kwargs["model"] = task_model
+            root_session_id = browser_parent_session_id(create_type, parent_session_id)
+            if root_session_id is not None:
+                create_kwargs["parent_session_id"] = root_session_id
 
             try:
                 if browser_capabilities is None:

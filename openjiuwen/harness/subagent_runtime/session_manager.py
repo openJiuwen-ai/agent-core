@@ -120,10 +120,13 @@ class SubagentSessionManager:
         subagent_id: str,
         browser_capabilities: list[str] | None,
         options: SubagentCreateOptions,
+        *,
+        parent_session_id: str | None = None,
     ) -> Any:
         # Deferred: tools.subagent imports the runtime control, which imports this module.
         from openjiuwen.harness.tools.subagent.task_tool import resolve_task_tool_model
         from openjiuwen.harness.tools.subagent.thinking_hook import apply_subagent_thinking
+        from openjiuwen.harness.tools.subagent.type_aliases import browser_parent_session_id
 
         create_kwargs: dict[str, Any] = {}
         model = resolve_task_tool_model(
@@ -133,6 +136,9 @@ class SubagentSessionManager:
         )
         if model is not None:
             create_kwargs["model"] = model
+        root_session_id = browser_parent_session_id(subagent_type, parent_session_id)
+        if root_session_id is not None:
+            create_kwargs["parent_session_id"] = root_session_id
         subagent = self._parent_agent.create_subagent(
             subagent_type,
             subagent_id,
@@ -163,6 +169,7 @@ class SubagentSessionManager:
             subagent_id,
             browser_capabilities,
             create_options or SubagentCreateOptions(),
+            parent_session_id=parent_session_id,
         )
 
         envs: dict[str, Any] = {}

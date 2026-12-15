@@ -1299,6 +1299,7 @@ class DeepAgent(BaseAgent):
         subsession_id: str,
         browser_capabilities: Optional[List[str]] = None,
         model: Optional[Model] = None,
+        parent_session_id: Optional[str] = None,
     ) -> "DeepAgent":
         """Create a subagent instance (shared by TaskTool and SessionSpawnExecutor).
 
@@ -1308,6 +1309,10 @@ class DeepAgent(BaseAgent):
             browser_capabilities: Task-scoped browser capability categories.
             model: Optional per-call model override. When set, takes priority over
                 ``spec.model`` and the parent ``deep_config.model``.
+            parent_session_id: Optional root session identity. Only forwarded to
+                ``browser_agent`` / ``browser_runtime`` factories, and never
+                overrides a non-empty ``parent_session_id`` already present in
+                ``spec.factory_kwargs``.
 
         Returns:
             Configured DeepAgent instance.
@@ -1463,6 +1468,10 @@ class DeepAgent(BaseAgent):
                 factory_kwargs = dict(spec.factory_kwargs or {})
                 if browser_capabilities is not None:
                     factory_kwargs["browser_capabilities"] = list(browser_capabilities)
+                if isinstance(parent_session_id, str) and parent_session_id.strip():
+                    host_identity = factory_kwargs.get("parent_session_id")
+                    if not (isinstance(host_identity, str) and host_identity.strip()):
+                        factory_kwargs["parent_session_id"] = parent_session_id.strip()
                 return self._bind_inherited_artifact_root(
                     create_browser_agent(
                         **{**create_kwargs, **factory_kwargs},

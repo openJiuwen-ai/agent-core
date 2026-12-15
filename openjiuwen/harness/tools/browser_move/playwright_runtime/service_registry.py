@@ -23,6 +23,7 @@ class BrowserServiceIdentity:
     user_data_dir: str
     cdp_endpoint: str
     server_id: str
+    owner_scope: str = ""
 
 
 @dataclass(frozen=True)
@@ -230,6 +231,31 @@ class BrowserServiceRegistry:
                     continue
                 matches.append(identity)
             return tuple(matches)
+
+    def find_identities_by_owner_scope(self, owner_scope: str) -> tuple[BrowserServiceIdentity, ...]:
+        """Return a snapshot of every registered identity matching ``owner_scope``."""
+        normalized_owner = str(owner_scope or "").strip()
+        if not normalized_owner:
+            return ()
+        with self._lock:
+            return tuple(
+                identity
+                for identity in self._entries
+                if isinstance(identity, BrowserServiceIdentity)
+                and identity.owner_scope == normalized_owner
+            )
+
+    def find_server_ids_by_owner_scope(self, owner_scope: str) -> tuple[str, ...]:
+        """Return unique, order-preserved MCP ``server_id``s matching ``owner_scope``."""
+        identities = self.find_identities_by_owner_scope(owner_scope)
+        seen: set[str] = set()
+        server_ids: list[str] = []
+        for identity in identities:
+            server_id = str(identity.server_id or "").strip()
+            if server_id and server_id not in seen:
+                seen.add(server_id)
+                server_ids.append(server_id)
+        return tuple(server_ids)
 
     def clear(self) -> None:
         """Clear metadata for isolated tests after their resources are stopped."""

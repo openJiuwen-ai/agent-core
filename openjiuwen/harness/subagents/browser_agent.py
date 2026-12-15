@@ -13,6 +13,7 @@ from openjiuwen.core.common.logging import logger
 from openjiuwen.core.context_engine import ToolResultWindowProcessorConfig
 from openjiuwen.core.foundation.llm.model import Model
 from openjiuwen.core.foundation.llm.schema.config import ModelRequestConfig
+from openjiuwen.core.foundation.runtime_resource import RuntimeResourceError
 from openjiuwen.core.foundation.tool import McpServerConfig, Tool, ToolCard
 from openjiuwen.core.single_agent.rail.base import AgentRail
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
@@ -37,6 +38,8 @@ from openjiuwen.harness.tools.browser_move.playwright_runtime.config import (
     build_browser_guardrails,
     build_playwright_mcp_config,
     build_runtime_settings,
+    derive_scoped_mcp_ids,
+    sanitize_external_mcp_params,
 )
 from openjiuwen.harness.tools.browser_move.playwright_runtime.browser_capabilities import (
     DEFAULT_BROWSER_CAPABILITIES,
@@ -358,6 +361,85 @@ def build_browser_agent_config(
     )
 
 
+def _resolve_external_runtime_settings(
+    resolved_settings: RuntimeSettings,
+    parent_session_id: Optional[str],
+) -> tuple[RuntimeSettings, bool]:
+    """Normalize ``(owner_scope, slot_key)`` and deep-copy private MCP config.
+
+    Returns ``(settings, uses_external_provider)``. Never mutates the caller's
+    ``resolved_settings`` or ``resolved_settings.mcp_cfg``.
+    """
+    base_instance = resolved_settings.instance
+    if base_instance is None or not (base_instance.resource_provider or "").strip():
+        return resolved_settings, False
+
+    ns = (base_instance.scope_namespace or "").strip()
+    pid = parent_session_id.strip() if isinstance(parent_session_id, str) else ""
+    owner_scope = (base_instance.owner_scope or "").strip() or (f"{ns}::{pid}" if ns and pid else pid)
+    raw_key = (base_instance.key or "").strip()
+    if raw_key:
+        slot_key = f"{ns}::{raw_key}" if (ns and not raw_key.startswith(f"{ns}::")) else raw_key
+    else:
+        slot_key = owner_scope
+    if not owner_scope or not slot_key:
+        raise RuntimeResourceError("Missing owner_scope/slot_key for runtime resource provider")
+
+    scoped_instance = dataclasses.replace(base_instance, key=slot_key, owner_scope=owner_scope)
+    private_mcp_cfg = copy.deepcopy(resolved_settings.mcp_cfg)
+    private_mcp_cfg.params = sanitize_external_mcp_params(private_mcp_cfg.params or {})
+    _, server_id, server_name = derive_scoped_mcp_ids(slot_key, revision=0)
+    private_mcp_cfg.server_id = server_id
+    private_mcp_cfg.server_name = server_name
+    scoped_settings = dataclasses.replace(
+        resolved_settings,
+        mcp_cfg=private_mcp_cfg,
+        instance=scoped_instance,
+    )
+    return scoped_settings, True
+
+
+def _browser_tool_scope(
+    agent: Any,
+    injected_tools: List[Any],
+    *,
+    browser_backend: BrowserAgentRuntime,
+    tool_owner_id: str,
+):
+    """Build task-scoped prepare/cleanup hooks for browser helper & MCP tools."""
+    del tool_owner_id
+
+    async def _prepare_tools() -> None:
+        ability_manager = getattr(agent, "ability_manager", None)
+        add_ability = getattr(ability_manager, "add_ability", None)
+        if not callable(add_ability):
+            return
+        for tool in injected_tools:
+            tool_card = getattr(tool, "card", None)
+            if tool_card is not None:
+                add_ability(tool_card, tool)
+
+    async def _cleanup_tools() -> None:
+        ability_manager = getattr(agent, "ability_manager", None)
+        if ability_manager is None:
+            return
+        service = getattr(browser_backend, "service", None)
+        mcp_cfg = getattr(service, "mcp_cfg", None)
+        server_name = str(getattr(mcp_cfg, "server_name", "") or "").strip()
+        remove = getattr(ability_manager, "remove", None)
+        if server_name and callable(remove):
+            remove(server_name)
+        remove_ability = getattr(ability_manager, "remove_ability", None)
+        if callable(remove_ability):
+            for tool in injected_tools:
+                tool_card = getattr(tool, "card", None)
+                tool_name = str(getattr(tool_card, "name", "") or "").strip()
+                if tool_name:
+                    remove_ability(tool_name)
+
+    return _prepare_tools, _cleanup_tools
+
+
 def create_browser_agent(
     model: Model,
     *,
@@ -380,6 +462,7 @@ def create_browser_agent(
     browser_key: Optional[str] = None,
     browser_instance: Optional[BrowserInstanceConfig | Dict[str, Any]] = None,
     browser_capabilities: Optional[List[str]] = None,
+    parent_session_id: Optional[str] = None,
     **config_kwargs: Any,
 ) -> DeepAgent:
     """Create the browser subagent with task-scoped capability context.
@@ -416,6 +499,10 @@ def create_browser_agent(
     instance = _coerce_browser_instance(browser_instance, browser_key)
     browser_model = _browser_model_with_temperature(model, temperature)
     resolved_settings = _resolve_runtime_settings(browser_model, settings, instance)
+    resolved_settings, uses_external_provider = _resolve_external_runtime_settings(
+        resolved_settings,
+        parent_session_id,
+    )
 
     final_card = card or AgentCard(
         id=BROWSER_AGENT_CARD_ID,
@@ -496,7 +583,7 @@ def create_browser_agent(
 
     # The card id must stay stable for checkpoint recovery, but each live
     # browser agent owns a separate set of stateful tools in Runner.resource_mgr.
-    config_kwargs.setdefault("tool_owner_id", f"{final_card.id}:{uuid4().hex}")
+    tool_owner_id = str(config_kwargs.setdefault("tool_owner_id", f"{final_card.id}:{uuid4().hex}"))
 
     agent = create_deep_agent(
         model=browser_model,
@@ -516,10 +603,20 @@ def create_browser_agent(
         prompt_mode=prompt_mode,
         **config_kwargs,
     )
-    agent.register_task_resource_cleanup(
-        browser_backend.release_task_resources,
-        prepare=browser_backend.acquire_task_resources,
-    )
+    register_cleanup = getattr(agent, "register_task_resource_cleanup", None)
+    if callable(register_cleanup):
+        register_cleanup(
+            browser_backend.release_task_resources,
+            prepare=browser_backend.acquire_task_resources,
+        )
+        if uses_external_provider:
+            prepare_tools, cleanup_tools = _browser_tool_scope(
+                agent,
+                injected_tools,
+                browser_backend=browser_backend,
+                tool_owner_id=tool_owner_id,
+            )
+            register_cleanup(cleanup_tools, prepare=prepare_tools)
     return agent
 
 
