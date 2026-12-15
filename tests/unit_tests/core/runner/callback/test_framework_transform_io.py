@@ -628,3 +628,93 @@ async def test_transform_io_events_generator_mode_sync_gen(framework):
 
     items = [item async for item in sync_gen()]
     assert items == [0, 2, 4]
+
+
+@pytest.mark.asyncio
+async def test_trigger_transform_respects_filters_skip_and_noop(framework):
+    """Transform callbacks skipped by filters must not overwrite earlier results."""
+    from openjiuwen.core.runner.callback.enums import FilterAction
+    from openjiuwen.core.runner.callback.filters import EventFilter
+    from openjiuwen.core.runner.callback.models import FilterResult
+
+    class RunIdFilter(EventFilter):
+        def __init__(self, target_run_id: str):
+            self.target_run_id = target_run_id
+
+        async def filter(self, event, callback, *args, **kwargs):
+            if kwargs.get("run_id") == self.target_run_id:
+                return FilterResult(FilterAction.CONTINUE)
+            return FilterResult(FilterAction.SKIP, reason="run_id mismatch")
+
+    @framework.on(
+        "llm_input",
+        callback_type="transform",
+        priority=10,
+        filters=[RunIdFilter("run_a")],
+    )
+    async def transform_run_a(*args, **kwargs):
+        return args, {**kwargs, "prompt": "from_run_a"}
+
+    @framework.on(
+        "llm_input",
+        callback_type="transform",
+        priority=0,
+        filters=[RunIdFilter("run_b")],
+    )
+    async def transform_run_b(*args, **kwargs):
+        return args, {**kwargs, "prompt": "from_run_b"}
+
+    @framework.transform_io(input_event="llm_input")
+    async def invoke(run_id: str, prompt: str = "orig"):
+        return f"{run_id}:{prompt}"
+
+    assert await invoke(run_id="run_a") == "run_a:from_run_a"
+    assert await invoke(run_id="run_b") == "run_b:from_run_b"
+    assert await invoke(run_id="run_c") == "run_c:orig"
+
+
+@pytest.mark.asyncio
+async def test_trigger_transform_respects_once(framework):
+    """Transform callback with once=True executes once and then passes through."""
+    calls = 0
+
+    @framework.on("out_once", callback_type="transform", once=True)
+    async def add_ten(result):
+        nonlocal calls
+        calls += 1
+        return result + 10
+
+    @framework.transform_io(output_event="out_once")
+    async def echo(x: int):
+        return x
+
+    assert await echo(5) == 15
+    assert await echo(5) == 5
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_trigger_transform_respects_filter_stop(framework):
+    """FilterAction.STOP halts subsequent transform callbacks."""
+    from openjiuwen.core.runner.callback.enums import FilterAction
+    from openjiuwen.core.runner.callback.filters import EventFilter
+    from openjiuwen.core.runner.callback.models import FilterResult
+
+    class StopFilter(EventFilter):
+        async def filter(self, event, callback, *args, **kwargs):
+            return FilterResult(FilterAction.STOP, reason="halt")
+
+    ran = False
+
+    @framework.on("out_stop", callback_type="transform", filters=[StopFilter()])
+    async def never_runs(result):
+        nonlocal ran
+        ran = True
+        return result * 100
+
+    @framework.transform_io(output_event="out_stop")
+    async def echo(x: int):
+        return x
+
+    assert await echo(7) == 7
+    assert ran is False

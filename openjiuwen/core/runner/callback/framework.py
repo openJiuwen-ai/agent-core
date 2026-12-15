@@ -920,9 +920,32 @@ class AsyncCallbackFramework:
             return _TRANSFORM_NOOP
         result: Any = _TRANSFORM_NOOP
         for info in callbacks:
-            narrowed_args, narrowed_kwargs = _narrow_call(info.callback, args, kwargs)
+            filter_result = await self._apply_filters(
+                event, info.callback, args, kwargs
+            )
+            if filter_result.action == FilterAction.STOP:
+                if self.enable_logging:
+                    self.logger.info(f"Filter stopped transform event processing: {event}")
+                break
+            elif filter_result.action == FilterAction.SKIP:
+                if self.enable_logging:
+                    self.logger.debug(
+                        f"Filter skipped transform callback {info.callback.__name__}: "
+                        f"{filter_result.reason}"
+                    )
+                continue
+
+            final_args, final_kwargs = _resolve_filtered_args(
+                filter_result.modified_args, args,
+                filter_result.modified_kwargs, kwargs,
+            )
+            narrowed_args, narrowed_kwargs = _narrow_call(
+                info.callback, final_args, final_kwargs
+            )
             _inject_session_if_needed(info.callback, narrowed_args, narrowed_kwargs)
             result = await info.callback(*narrowed_args, **narrowed_kwargs)
+            if info.once:
+                info.enabled = False
         return result
 
     async def register(
