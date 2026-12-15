@@ -227,7 +227,10 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         mem_types: set[str] = set()
         scan_types = False
         for mid in ids:
-            raw = self._read_kv_value(await self._kv_store.get(self._kv_mem_key(user_id, scope_id, mid)))
+            stored = await self._kv_store.get(self._kv_mem_key(user_id, scope_id, mid))
+            if stored is None:
+                continue
+            raw = self._read_kv_value(stored)
             try:
                 data = json.loads(raw) if raw else None
             except json.JSONDecodeError:
@@ -500,7 +503,11 @@ class SimpleMemoryIndex(BaseMemoryIndex):
         await self._preflight_delete(user_id, scope_id, ids)
         for mid in ids:
             kv_key = self._kv_mem_key(user_id, scope_id, mid)
-            raw = self._read_kv_value(await self._kv_store.get(kv_key))
+            stored = await self._kv_store.get(kv_key)
+            if stored is None:
+                await self._remove_id_from_global_tracking(user_id, scope_id, mid)
+                continue
+            raw = self._read_kv_value(stored)
 
             mem_type = None
             if raw:
