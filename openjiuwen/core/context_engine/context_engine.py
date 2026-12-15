@@ -611,7 +611,8 @@ class ContextEngine:
             noop_count = 0
         return pool_key, noop_count, message_count
 
-    def _recovery_pool_key(self, context_id: str, session: Session = None) -> str:
+    @staticmethod
+    def _recovery_pool_key(context_id: str, session: Session = None) -> str:
         """Pool key shared with ``get_context``: every context is session-scoped."""
         resolved_session_id = session.get_session_id() if session else "default_session_id"
         return f"{resolved_session_id}_{context_id}"
