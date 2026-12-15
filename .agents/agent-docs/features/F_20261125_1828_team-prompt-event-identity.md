@@ -16,7 +16,7 @@ designs: [D-20261125-1725-team-prompt-event-identity]
 
 # Team 成员 Prompt 事件的身份隔离
 
-归档日期为 2026-11-25。方案见 [D-20261125-1725-team-prompt-event-identity](../designs/active/D-20261125-1725-team-prompt-event-identity/design.md)，当前行为见 [Events S_01](../../../openjiuwen/core/events/docs/specs/S_01_events-contract.md)、[Harness S_06](../specs/harness/S_06_prompts-and-l10n.md)和 [Agent Teams S_09](../specs/agent_teams/S_09_prompts-and-rails.md)。
+归档日期为 2026-11-25。方案见 [D-20261125-1725-team-prompt-event-identity](../designs/active/D_20261125_1725_team-prompt-event-identity/design.md)，当前行为见 [Events S_01](../../../openjiuwen/core/events/docs/specs/S_01_events-contract.md)、[Harness S_06](../specs/harness/S_06_prompts-and-l10n.md)和 [Agent Teams S_09](../specs/agent_teams/S_09_prompts-and-rails.md)。
 
 ## 实施与取舍
 
