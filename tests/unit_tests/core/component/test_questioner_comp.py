@@ -555,6 +555,55 @@ class TestQuestionComp:
             }
         }
 
+    @patch("openjiuwen.core.workflow.components.llm.questioner_comp."
+           "QuestionerDirectReplyHandler._invoke_llm_for_extraction")
+    @patch("openjiuwen.core.workflow.components.llm.questioner_comp.QuestionerDirectReplyHandler._build_llm_inputs")
+    @patch("openjiuwen.core.workflow.components.llm.questioner_comp.QuestionerExecutable._init_prompt")
+    @patch("openjiuwen.core.foundation.llm.model.Model")
+    def test_questioner_preserves_literal_string_default_values(
+        self, mock_get_model, mock_init_prompt, mock_llm_inputs, mock_extraction
+    ):
+        """Author-configured string defaults are trusted verbatim: literal
+        "None"/" null " defaults must reach state and output instead of being
+        dropped as model non-extraction markers (issue #2776, !4437 follow-up)."""
+        mock_get_model.return_value = MockLLMModel()
+        mock_init_prompt.return_value = PromptTemplate(name="test", content=[])
+        mock_llm_inputs.return_value = []
+        mock_extraction.return_value = {}
+
+        context = Session(session_id="test_string_defaults")
+        flow = Workflow()
+        key_fields = [
+            FieldInfo(field_name="owner", description="Owner", required=True, default_value="None"),
+            FieldInfo(field_name="note", description="Note", required=True, default_value=" null "),
+        ]
+        questioner_config = QuestionerConfig(
+            model_config=_create_model_request_config(),
+            model_client_config=_create_model_client_config(),
+            question_content="",
+            extract_fields_from_response=True,
+            field_names=key_fields,
+            with_chat_history=False,
+            accept_language="en",
+        )
+        questioner_component = QuestionerComponent(questioner_comp_config=questioner_config)
+        flow.set_start_comp("s", Start(), inputs_schema={"query": "${query}"})
+        flow.set_end_comp(
+            "e",
+            End(),
+            inputs_schema={
+                "owner": "${questioner.owner}",
+                "note": "${questioner.note}",
+            },
+        )
+        flow.add_workflow_comp("questioner", questioner_component, inputs_schema={"query": "${s.query}"})
+        flow.add_connection("s", "questioner")
+        flow.add_connection("questioner", "e")
+
+        result = self.invoke_workflow({"query": "use the configured defaults"}, context, flow)
+        assert result.state == WorkflowExecutionState.COMPLETED
+        assert result.result == {"output": {"owner": "None", "note": " null "}}
+
 
 class TestQuestionerStream:
 

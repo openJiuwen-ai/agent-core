@@ -680,9 +680,22 @@ class QuestionerDirectReplyHandler:
         for param in self._config.field_names:
             param_name = param.field_name
             default_value = param.default_value
-            if QuestionerUtils.is_valid_value(default_value) and param_name not in extracted_key_fields:
+            # default_value is author-configured and trusted verbatim. Two
+            # values mean "no default": None and FieldInfo's implicit ""
+            # placeholder. is_valid_value must NOT gate this path — it treats
+            # literal strings like "None"/" null " as model non-extraction
+            # markers, which silently dropped legitimate string defaults
+            # (issue #2776, !4437 follow-up).
+            if default_value not in (None, "") and param_name not in extracted_key_fields:
                 result.update({param_name: default_value})
         output.key_fields.update(result)
+        # Merge defaults into the state directly: the model-output filter in
+        # _update_state_of_key_fields would otherwise strip them again, and a
+        # required field kept out of the state makes the round keep asking
+        # for a value the author already provided.
+        self._state.extracted_key_fields.update(
+            {k: v for k, v in result.items() if k not in self._state.extracted_key_fields}
+        )
 
     def _increment_state_of_response_num(self):
         self._state.response_num += 1
