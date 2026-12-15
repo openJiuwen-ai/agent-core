@@ -19,7 +19,10 @@ _FOREIGN_CLOSE_TIMEOUT_SECONDS = 5.0
 
 
 class _AsyncClient(Protocol):
-    async def close(self) -> None: ...
+    """Protocol for asynchronous SDK clients managed by SharedAsyncClientPool."""
+
+    async def close(self) -> None:
+        """Close the client and release underlying network resources."""
 
 
 ClientT = TypeVar("ClientT", bound=_AsyncClient)
