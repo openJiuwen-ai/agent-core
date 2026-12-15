@@ -336,22 +336,23 @@ class TeamMessageManager:
         pairs = list(zip(message_ids, to_member_names)) if message_ids is not None else [
             (str(uuid.uuid4()), to) for to in to_member_names
         ]
+        meta = {"delivery_source": "default"}
         missing = []
         for message_id, to in pairs:
             if message_ids is None or not await self._publication_exists(
-                message_id, sender, content, to, False, protocol,
+                message_id, sender, content, to, False, protocol, meta,
             ):
                 missing.append((message_id, to))
         created = await self.db.message.create_direct_messages(
             team_name=self.team_name, from_member_name=sender, content=content,
-            recipients=missing, protocol=protocol,
+            recipients=missing, protocol=protocol, meta=meta,
         ) if missing else 0
         if created != len(missing):
             if message_ids is None:
                 team_logger.error("Multicast batch write failed for team %s", self.team_name)
                 return []
             for message_id, to in missing:
-                if not await self._publication_exists(message_id, sender, content, to, False, protocol):
+                if not await self._publication_exists(message_id, sender, content, to, False, protocol, meta):
                     team_logger.error(
                         "Multicast batch write failed for team %s: message %s missing", self.team_name, message_id,
                     )
