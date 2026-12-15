@@ -32,6 +32,15 @@ class BaseResponseParser(ABC):
         return data.decode(encoding)
 
     @staticmethod
+    def _get_header(headers: Dict[str, Any], name: str, default: str = "") -> str:
+        """Return a header value matched case-insensitively."""
+        target = name.lower()
+        for key, value in headers.items():
+            if key.lower() == target and value is not None:
+                return str(value)
+        return default
+
+    @staticmethod
     def _extract_charset_from_content_type(content_type: str) -> Optional[str]:
         if not content_type:
             return None
@@ -77,7 +86,7 @@ class JsonResponseParser(BaseResponseParser):
         if not content_type:
             # No Content-Type header, check Accept header as fallback
             if status_code == 200:
-                accept = kwargs.get('Accept', '').lower()
+                accept = self._get_header(kwargs, 'Accept').lower()
                 if 'application/json' in accept or 'json' in accept:
                     return True
             return False
@@ -119,7 +128,7 @@ class JsonResponseParser(BaseResponseParser):
         Raises:
             ValueError: If JSON parsing fails
         """
-        content_type = kwargs.get('Content-Type', '')
+        content_type = self._get_header(kwargs, 'Content-Type')
 
         if not response_data:
             return {}
@@ -142,7 +151,7 @@ class TextResponseParser(BaseResponseParser):
         # If no Content-Type but status is OK, check Accept header
         if not content_type:
             if status_code == 200:
-                accept = kwargs.get('Accept', '').lower()
+                accept = self._get_header(kwargs, 'Accept').lower()
                 if 'text/' in accept or 'html' in accept or 'xml' in accept:
                     return True
             return False
@@ -180,7 +189,7 @@ class TextResponseParser(BaseResponseParser):
 
     def parse(self, response_data: bytes, encoding: Optional[str] = None, **kwargs) -> Union[str, Dict[str, Any]]:
         """Parse text response data"""
-        content_type = kwargs.get('Content-Type', '')
+        content_type = self._get_header(kwargs, 'Content-Type')
 
         # Handle empty response
         if not response_data:
