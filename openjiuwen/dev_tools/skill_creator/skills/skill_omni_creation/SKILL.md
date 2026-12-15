@@ -61,9 +61,9 @@ skills/<slug>/references/img_NN.ext
 
 1. 接收用户提供的 URL，先确定页面要表达的主要任务；如果用户没有提供标题，就从页面标题或文章主标题推断一个简短任务名。
 
-2. 用 Playwright 打开并完整渲染该 URL，等待动态内容加载完成，必要时关闭 cookie banner 或同意弹窗。读取页面正文、标题层级、列表项、图片、iframe 和嵌入视频链接。
+2. 用普通 HTTP 请求读取该 URL 的静态 HTML，不启动浏览器、不执行页面脚本。读取页面正文、标题层级、列表项、图片、iframe 和嵌入视频链接；需要客户端脚本才能显示的内容无法通过此方式获取。
 
-3. 从渲染后的页面中整理 `section_tree`：保留主内容区的标题、段落和列表项，去掉导航、页脚、广告、登录入口、隐私条款、站点菜单等与任务无关的文本。
+3. 从静态 HTML 中整理 `section_tree`：保留主内容区的标题、段落和列表项，去掉导航、页脚、广告、登录入口、隐私条款、站点菜单等与任务无关的文本。
 
 4. 为页面中的每张内容图片建立记录。记录图片 URL、alt 文本、上方最近标题、图片前后的正文片段，以及 figcaption、aria-describedby、表格同行文字或“见图 N”这类远程引用。
 
@@ -148,7 +148,6 @@ python stage_05_generate.py work/067_advanced_prototyping_examples/stage_04_save
 ## 运行环境
 
 - Python 3.11+
-- 依赖包：`playwright`、`beautifulsoup4`、`Pillow`、`requests`、`openai`、`python-dotenv`
+- 依赖包：`beautifulsoup4`、`Pillow`、`requests`、`openai`、`python-dotenv`
 - 外部工具：`ffmpeg`、`ffprobe`、`yt-dlp`
 - 环境变量：`API_BASE`、`API_KEY`、`MODEL_NAME`
-- Playwright 需要安装 Chromium：`playwright install chromium`

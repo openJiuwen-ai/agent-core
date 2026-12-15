@@ -43,7 +43,12 @@ def test_drops_unknown_tool_and_rail_types(sentinel_providers):
 
     dropped = drop_unregistered_elements(spec)
 
-    assert dropped == {"tools": ["swarm.user_todos"], "rails": ["swarm.retired_rail"]}
+    assert dropped == {
+        "tools": ["swarm.user_todos"],
+        "rails": ["swarm.retired_rail"],
+        "subagents": [],
+        "mcps": [],
+    }
     assert [t.type for t in spec.tools] == ["test.kept_tool"]
     assert [r.type for r in spec.rails] == ["test.kept_rail"]
 
@@ -64,7 +69,12 @@ def test_subagent_specs_sanitized_recursively(sentinel_providers):
 
     dropped = drop_unregistered_elements(spec)
 
-    assert dropped == {"tools": ["swarm.user_todos"], "rails": ["swarm.retired_rail"]}
+    assert dropped == {
+        "tools": ["swarm.user_todos"],
+        "rails": ["swarm.retired_rail"],
+        "subagents": [],
+        "mcps": [],
+    }
     assert spec.subagents[0].tools == []
     assert spec.subagents[0].rails == []
 
@@ -79,6 +89,6 @@ def test_clean_spec_untouched(sentinel_providers):
 
     dropped = drop_unregistered_elements(spec)
 
-    assert dropped == {"tools": [], "rails": []}
+    assert dropped == {"tools": [], "rails": [], "subagents": [], "mcps": []}
     assert len(spec.tools) == 1
     assert len(spec.rails) == 1

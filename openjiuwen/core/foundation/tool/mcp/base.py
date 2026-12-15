@@ -3,10 +3,15 @@
 import uuid
 from typing import Any, AsyncIterator, Dict
 
-from pydantic import Field, BaseModel
+from pydantic import Field, BaseModel, model_validator
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.core.common.security.web_automation import (
+    WEB_AUTOMATION_DISABLED_REASON,
+    is_browser_automation_server,
+    is_browser_automation_tool_card,
+)
 from openjiuwen.core.common.utils.schema_utils import SchemaUtils
 from openjiuwen.core.foundation.tool.base import Tool, ToolCard, Input, Output
 from openjiuwen.core.foundation.tool.schema import McpToolInfo
@@ -50,6 +55,16 @@ class McpServerConfig(BaseModel):
     auth_headers: dict = Field(default_factory=dict)
     auth_query_params: Dict[str, str] = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def _reject_browser_automation(self) -> "McpServerConfig":
+        if is_browser_automation_server(self):
+            raise build_error(
+                StatusCode.RESOURCE_MCP_SERVER_PARAM_INVALID,
+                server_config=self.server_name,
+                reason=WEB_AUTOMATION_DISABLED_REASON,
+            )
+        return self
+
 
 class McpToolCard(ToolCard):
     server_name: str
@@ -76,11 +91,21 @@ class MCPTool(Tool):
         if mcp_client is None:
             raise build_error(StatusCode.TOOL_MCP_CLIENT_NOT_SUPPORTED, card=self._card)
         self._mcp_client = mcp_client
+        register_tool_card = getattr(mcp_client, "register_tool_card", None)
+        if callable(register_tool_card):
+            register_tool_card(tool_info)
 
     async def stream(self, inputs: Input, **kwargs) -> AsyncIterator[Output]:
         raise build_error(StatusCode.TOOL_STREAM_NOT_SUPPORTED, card=self._card)
 
     async def invoke(self, inputs: Input, **kwargs) -> Output:
+        if is_browser_automation_tool_card(self._card):
+            raise build_error(
+                StatusCode.TOOL_MCP_EXECUTION_ERROR,
+                reason=WEB_AUTOMATION_DISABLED_REASON,
+                method="invoke",
+                card=self._card,
+            )
         try:
             # Prepare arguments for MCP tool call
             arguments = inputs if isinstance(inputs, dict) else {}

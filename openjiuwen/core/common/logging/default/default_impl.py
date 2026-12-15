@@ -24,7 +24,6 @@ from typing import (
     Optional,
 )
 
-from openjiuwen.core.common.logging.browser_context import is_browser_agent_log_context
 from openjiuwen.core.common.logging.base_impl import (
     format_log_filename,
     resolve_log_type_label,
@@ -541,19 +540,6 @@ class DefaultLogger(DefaultStructuredLoggerMixin, LoggerProtocol):
         extra = {"exc_info": exc_info} if exc_info is not None else {}
         formatted_msg = self._auto_format_message(msg, args)
         processed_msg = self._process_log_message(log_level, formatted_msg, event_type, event, **kwargs)
-        if is_browser_agent_log_context():
-            browser_logger = logging.getLogger("openjiuwen.browser_agent")
-            getattr(browser_logger, level)(processed_msg, stacklevel=stacklevel, **extra)
-            mirror_common = (
-                os.getenv(
-                    "OPENJIUWEN_BROWSER_AGENT_LOG_MIRROR_COMMON",
-                    "0",
-                )
-                .strip()
-                .lower()
-            )
-            if mirror_common not in {"1", "true", "yes", "on"}:
-                return
         getattr(self._logger, level)(processed_msg, stacklevel=stacklevel, **extra)
 
     def debug(self, msg: str, *args: Any, **kwargs: Any) -> None:

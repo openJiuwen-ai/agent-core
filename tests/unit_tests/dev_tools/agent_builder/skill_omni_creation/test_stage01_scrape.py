@@ -1,7 +1,6 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from bs4 import BeautifulSoup
@@ -343,34 +342,44 @@ class TestDetectVideoUrls:
 
 
 @pytest.mark.unit
-class TestScrapeOnePage(IsolatedAsyncioTestCase):
-    async def test_returns_html_on_success(self):
-        page = MagicMock()
-        page.goto = AsyncMock(return_value=MagicMock(status=200))
-        page.wait_for_timeout = AsyncMock()
-        page.evaluate = AsyncMock(return_value=[])
-        page.eval_on_selector_all = AsyncMock(return_value=[])
-        page.query_selector = AsyncMock(return_value=None)
-        page.content = AsyncMock(return_value="<html><body><h1>Hello</h1></body></html>")
+class TestScrapeOnePage:
+    @staticmethod
+    def test_returns_static_html_title_video_and_subpage_links():
+        response = MagicMock()
+        response.raise_for_status = MagicMock()
+        response.text = (
+            "<html><head><title>Guide</title></head><body><main>"
+            '<a href="/next">Next step</a>'
+            '<iframe src="https://www.youtube.com/embed/abc123"></iframe>'
+            "</main></body></html>"
+        )
 
-        html, video_urls, subpage_links = await s1.scrape_one_page(page, "https://example.com")
+        with patch.object(s1.requests, "get", return_value=response) as get:
+            html, video_urls, subpage_links, title = s1.scrape_one_page("https://example.com/guide")
 
         assert "<html>" in html
+        assert title == "Guide"
+        assert video_urls == ["https://www.youtube.com/watch?v=abc123"]
+        assert subpage_links == ["https://example.com/next"]
+        get.assert_called_once()
+        assert get.call_args.kwargs["timeout"] == 30
 
-    async def test_returns_empty_on_http_error(self):
-        page = MagicMock()
-        page.goto = AsyncMock(return_value=MagicMock(status=404))
-        page.wait_for_timeout = AsyncMock()
+    @staticmethod
+    def test_returns_empty_on_http_error():
+        with patch.object(
+            s1.requests,
+            "get",
+            side_effect=s1.requests.exceptions.RequestException("network error"),
+        ):
+            assert s1.scrape_one_page("https://example.com") == ("", [], [], "")
 
-        html, video_urls, subpage_links = await s1.scrape_one_page(page, "https://example.com/missing")
+    @staticmethod
+    def test_subpage_extraction_ignores_utility_external_and_duplicate_links():
+        html = (
+            "<main>"
+            '<a href="/next">Next</a><a href="/next">Duplicate</a>'
+            '<a href="/login">Login</a><a href="https://other.example/next">External</a>'
+            "</main>"
+        )
 
-        assert html == ""
-
-    async def test_returns_empty_on_exception(self):
-        page = MagicMock()
-        page.goto = AsyncMock(side_effect=Exception("network error"))
-        page.wait_for_timeout = AsyncMock()
-
-        html, video_urls, subpage_links = await s1.scrape_one_page(page, "https://example.com")
-
-        assert html == ""
+        assert s1._extract_subpage_links(html, "https://example.com/guide") == ["https://example.com/next"]

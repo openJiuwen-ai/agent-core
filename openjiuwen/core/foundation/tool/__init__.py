@@ -8,7 +8,6 @@ from openjiuwen.core.foundation.tool.mcp.base import (
     McpToolCard, McpServerConfig,
 )
 from openjiuwen.core.foundation.tool.mcp.client.mcp_client import McpClient
-from openjiuwen.core.foundation.tool.mcp.client.playwright_client import PlaywrightClient
 from openjiuwen.core.foundation.tool.mcp.client.sse_client import SseClient
 from openjiuwen.core.foundation.tool.mcp.client.stdio_client import StdioClient
 from openjiuwen.core.foundation.tool.mcp.client.openapi_client import OpenApiClient
@@ -41,7 +40,6 @@ __all__ = [
     "SseClient",
     "StdioClient",
     "OpenApiClient",
-    "PlaywrightClient",
     "StreamableHttpClient",
     # tool form handler and handler manager
     "FormHandler",
