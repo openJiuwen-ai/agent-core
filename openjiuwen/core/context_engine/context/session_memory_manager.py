@@ -6,7 +6,7 @@ import asyncio
 import shutil
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Literal
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Literal
 
 from pydantic import BaseModel, Field
 
@@ -281,27 +281,62 @@ class SessionMemoryUpdateAgent:
             CompressionRequest,
         )
 
-        context_messages = list(full_context_messages)
-        context_messages = self._trim_context_messages_for_budget(
-            context_messages=context_messages,
-            system_messages=([] if self._inherited_system_prompt else list(system_messages or [])),
-            prompt=query,
+        budget_system_messages = (
+            [] if self._inherited_system_prompt else list(system_messages or [])
         )
-        request = CompressionRequest(
+        agent = self._agent
+
+        async def send(messages: List[BaseMessage]) -> None:
+            await agent.invoke(
+                CompressionRequest(
+                    prompt=query,
+                    context_messages=messages,
+                    system_messages=budget_system_messages,
+                    tools=list(tools or []),
+                )
+            )
+
+        await self._invoke_with_overflow_degrade(
+            full_context_messages=full_context_messages,
+            system_messages=budget_system_messages,
             prompt=query,
-            context_messages=context_messages,
-            system_messages=([] if self._inherited_system_prompt else list(system_messages or [])),
-            tools=list(tools or []),
+            send=send,
+        )
+
+    async def _invoke_with_overflow_degrade(
+        self,
+        *,
+        full_context_messages: List[BaseMessage],
+        system_messages: List[BaseMessage],
+        prompt: str,
+        send: Callable[[List[BaseMessage]], Awaitable[Any]],
+    ) -> Any:
+        """Send one memory-update request and degrade instead of failing on overflow.
+
+        The prompt embeds the notes file, so a large enough notes file alone can
+        exceed the model window. The pre-check trims completed API rounds first;
+        a 400 then gets exactly one trimmed retry; a second overflow (or an
+        untrimmable prompt) skips this round instead of raising, because the
+        round must close while the pending notes stay for the next attempt.
+
+        ``send`` performs the actual call for the given context messages, which
+        keeps the agent-backed and direct-replace modes on one implementation.
+        Returns whatever ``send`` returned, or ``None`` when this round skipped.
+        """
+        context_messages = self._trim_context_messages_for_budget(
+            context_messages=list(full_context_messages),
+            system_messages=system_messages,
+            prompt=prompt,
         )
         try:
-            await self._agent.invoke(request)
+            return await send(context_messages)
         except Exception as exc:
             if not self._is_context_overflow_exception(exc):
                 raise
             trimmed_retry = self._trim_context_messages_for_budget(
                 context_messages=context_messages,
-                system_messages=([] if self._inherited_system_prompt else list(system_messages or [])),
-                prompt=query,
+                system_messages=system_messages,
+                prompt=prompt,
                 force_trim=True,
             )
             if len(trimmed_retry) == len(context_messages):
@@ -310,35 +345,29 @@ class SessionMemoryUpdateAgent:
                     "budget (estimated_tokens=%s, budget_tokens=%s); no trimmable context messages",
                     self._estimate_prompt_tokens(
                         context_messages=context_messages,
-                        system_messages=([] if self._inherited_system_prompt else list(system_messages or [])),
-                        prompt=query,
+                        system_messages=system_messages,
+                        prompt=prompt,
                     ),
                     self._resolve_budget_tokens(),
                 )
-                return
+                return None
             logger.warning(
                 "[SessionMemory] context overflow on session memory update; retrying once with trimmed "
                 "context messages (%s -> %s)",
                 len(full_context_messages),
                 len(trimmed_retry),
             )
-            request = CompressionRequest(
-                prompt=query,
-                context_messages=trimmed_retry,
-                system_messages=([] if self._inherited_system_prompt else list(system_messages or [])),
-                tools=list(tools or []),
-            )
             try:
-                await self._agent.invoke(request)
+                return await send(trimmed_retry)
             except Exception as retry_exc:
                 if not self._is_context_overflow_exception(retry_exc):
-                    raise retry_exc
+                    raise
                 logger.warning(
                     "[SessionMemory] update skipped due to context overflow: retry with trimmed context "
                     "messages still failed (%s messages), giving up this round",
                     len(trimmed_retry),
                 )
-                return
+                return None
 
     def _resolve_budget_tokens(self) -> int:
         model_config = self._config.model
@@ -426,48 +455,19 @@ class SessionMemoryUpdateAgent:
             prompt_messages.append(UserMessage(content=prompt))
             return prompt_messages
 
-        context_messages = self._trim_context_messages_for_budget(
-            context_messages=list(full_context_messages),
+        async def send(messages: List[BaseMessage]) -> Any:
+            return await self._invoke_direct_model_with_retry(
+                model=model, prompt_messages=_build_request_messages(messages)
+            )
+
+        response = await self._invoke_with_overflow_degrade(
+            full_context_messages=list(full_context_messages),
             system_messages=system_messages,
             prompt=prompt,
+            send=send,
         )
-        try:
-            response = await self._invoke_direct_model_with_retry(
-                model=model, prompt_messages=_build_request_messages(context_messages)
-            )
-        except Exception as exc:
-            if not self._is_context_overflow_exception(exc):
-                raise
-            trimmed_retry = self._trim_context_messages_for_budget(
-                context_messages=context_messages,
-                system_messages=system_messages,
-                prompt=prompt,
-                force_trim=True,
-            )
-            if len(trimmed_retry) == len(context_messages):
-                logger.warning(
-                    "[SessionMemory] update skipped due to context overflow: prompt itself exceeds budget; "
-                    "no trimmable context messages"
-                )
-                return
-            logger.warning(
-                "[SessionMemory] context overflow on session memory update; retrying once with trimmed "
-                "context messages (%s -> %s)",
-                len(full_context_messages),
-                len(trimmed_retry),
-            )
-            try:
-                response = await self._invoke_direct_model_with_retry(
-                    model=model, prompt_messages=_build_request_messages(trimmed_retry)
-                )
-            except Exception as retry_exc:
-                if not self._is_context_overflow_exception(retry_exc):
-                    raise retry_exc
-                logger.warning(
-                    "[SessionMemory] update skipped due to context overflow: retry with trimmed context "
-                    "messages still failed, giving up this round"
-                )
-                return
+        if response is None:
+            return
         content = self._normalize_direct_response_content(response.content)
         if not content:
             raise RuntimeError("Session memory direct replace returned empty content")
