@@ -21,12 +21,14 @@ from openjiuwen.core.events.builtins.event_types.turn import (
     TurnStartInput,
     TurnStartOutput,
 )
+from openjiuwen.core.events.types import HandlerLevel
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.session import InteractiveInput
 from openjiuwen.core.session import get_current_session as get_current_agent_session
 from openjiuwen.core.session.agent import Session
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.harness.deep_agent import DeepAgent
+from openjiuwen.harness.goal.schema import GoalStatus
 from openjiuwen.harness.schema.config import DeepAgentConfig
 from openjiuwen.harness.schema.interaction import (
     ActiveInteractionRound,
@@ -45,6 +47,7 @@ from openjiuwen.harness.tools.worktree.session import (
 from tests.unit_tests.agent_teams.harness.fixtures import (
     FakeReactAgent,
 )
+from tests.unit_tests.core.events.conftest import build_extension_bus, harness_runner
 
 
 @pytest.mark.asyncio
@@ -913,6 +916,79 @@ async def test_run_one_round_keeps_exception_text(
     assert outcome.error_code == "round_execution_error"
     assert outcome.error_message == (reason or "interaction round execution failed")
     assert agent._invoke_active is False
+
+
+@pytest.mark.asyncio
+async def test_forged_turn_start_returns_one_error_answer() -> None:
+    """A rejected user turn must reach the answer stream before the model runs."""
+    async def forge_id(event, ops, event_next):
+        return TurnStartOutput(turn_id="forged")
+
+    bus = await build_extension_bus()
+    bus.register_event_handler(TURN_START, forge_id, {}, HandlerLevel.USER)
+    async with harness_runner(bus=bus):
+        agent = DeepAgent(AgentCard(name="forged-turn", description="test"))
+        agent.configure(DeepAgentConfig(enable_task_loop=True))
+        fake = FakeReactAgent(agent.card)
+        agent.set_react_agent(fake, initialized=True)
+        try:
+            await agent.start()
+            stream = await agent.attach_output()
+            assert stream is not None
+            await agent.send_input(SendInputRequest(request_id="first", inputs={"query": "hello"}))
+            chunks = [chunk async for chunk in stream]
+            assert fake.invocations == []
+            assert [chunk.type for chunk in chunks] == ["answer"]
+            assert chunks[0].payload["result_type"] == "error"
+            assert "turn.start cannot rewrite turn_id" in chunks[0].payload["output"]
+        finally:
+            await agent.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["goal", "active_goal", "queued", "pending_input", "follow_up", "no_writer", "write_failure"],
+)
+async def test_turn_start_failure_keeps_execution_error_for_shared_or_unwritable_stream(
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    agent = DeepAgent(AgentCard(name="deep", description="test"))
+    agent._interaction_started = True
+    agent._interaction_session = Session(session_id="shared-turn")
+    await agent._interaction_output.attach()
+    inputs = {"query": "hello"}
+    work = RoundWorkItem.user(request_id="user", inputs=inputs, reset_loop=case != "follow_up")
+    if case in {"goal", "active_goal"}:
+        agent.goal_manager = MagicMock()
+        agent.goal_manager.begin_attempt = AsyncMock()
+        agent.goal_manager.get_store.return_value.load.return_value.status = GoalStatus.ACTIVE
+        if case == "goal":
+            work = RoundWorkItem.goal(inputs=inputs, goal_id="goal", revision=1, session_id="shared-turn")
+    if case == "queued":
+        agent._event_manager.push_user(RoundWorkItem.user(request_id="next", inputs=inputs))
+    if case == "pending_input":
+        agent._loop_controller = MagicMock()
+        agent._loop_controller.has_follow_up.return_value = True
+    writer = AsyncMock(side_effect=RuntimeError("write failed"))
+    if case != "no_writer":
+        agent._react_agent = MagicMock(write_invoke_result_to_stream=writer)
+    monkeypatch.setattr(agent, "_ensure_initialized", AsyncMock())
+    monkeypatch.setattr(agent, "prepare_interaction_task_loop", AsyncMock(return_value=(MagicMock(), MagicMock())))
+    monkeypatch.setattr(agent, "_bind_turn_state", AsyncMock(side_effect=ValueError("binding failed")))
+    monkeypatch.setattr(agent, "_emit_round_boundary", AsyncMock(return_value=True))
+    errors = []
+    monkeypatch.setattr(agent, "_emit_interaction_event", errors.append)
+
+    await agent._execute_round(work)
+
+    if case == "write_failure":
+        writer.assert_awaited_once()
+    else:
+        writer.assert_not_awaited()
+    assert [event.payload for event in errors] == [{"code": "round_execution_error", "message": "binding failed"}]
+    if agent.goal_manager is not None:
+        agent.goal_manager.ensure_active_goal_work_locked.assert_not_called()
 
 
 @pytest.mark.asyncio
