@@ -13,7 +13,7 @@
 C0 任务执行质量（agent-core 侧）：
 
 1. **Q1** 将用户原始需求落盘为共享区 `USER_REQUEST.md`（验收/契约基准）。  
-2. **Q2** `create_task` 软契约：路径 / 形状 / DoD / 回指真源；Leader 策略同步。
+2. **Q2** `create_task` 软契约：路径 / 形状 / 验收标准 / 回指用户原话（原始请求）；Leader 策略同步。
 
 不包含：常驻 verifier 历史注入（C1）、硬校验字段（C2）、ask_user / is_team 改动。
 

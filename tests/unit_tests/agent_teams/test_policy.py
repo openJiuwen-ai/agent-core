@@ -107,6 +107,8 @@ def test_leader_policy_requires_blocking_user_decision_gate(language):
         assert 'update_task(status="cancelled")' in policy
         assert "任务契约贴真源" in policy
         assert "USER_REQUEST.md" in policy
+        assert "用户原话（原始请求）" in policy
+        assert "验收标准" in policy
     else:
         assert "User-decision gate" in policy
         assert "ask_user" in policy
@@ -115,3 +117,4 @@ def test_leader_policy_requires_blocking_user_decision_gate(language):
         assert 'update_task(status="cancelled")' in policy
         assert "Task contracts track the user request" in policy
         assert "USER_REQUEST.md" in policy
+        assert "acceptance criteria" in policy

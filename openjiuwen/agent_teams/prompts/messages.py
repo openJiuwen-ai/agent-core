@@ -53,7 +53,7 @@ _LABELS: dict[str, dict[str, str]] = {
             "用于存放团队共享文件（方案、设计、交付成果），"
             "读写共享文件及交接时，请使用以此目录为根的绝对文件路径"
         ),
-        "user_request": "用户原始需求真源（验收/契约基准，不是执行工单）",
+        "user_request": "用户原话（原始请求）真源（验收/契约基准，不是执行工单）",
         "members_heading": "# 成员关系",
         "roster_change_heading": "# 成员变更",
         "roster_joined": "加入",

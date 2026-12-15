@@ -57,6 +57,6 @@ def test_team_info_mentions_user_request_when_present(tmp_path: Path):
         language="cn",
     )
     assert body is not None
-    assert "用户原始需求真源" in body
+    assert "用户原话（原始请求）真源" in body
     assert USER_REQUEST_FILENAME in body
     assert str(user_request_path(tmp_path)) in body
