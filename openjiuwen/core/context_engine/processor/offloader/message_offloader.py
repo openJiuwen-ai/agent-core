@@ -1,5 +1,5 @@
 # coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 
 import fnmatch
 import json
@@ -212,7 +212,13 @@ class MessageOffloader(ContextProcessor):
         if self.config.keep_last_round:
             last_ai_msg_index = ContextUtils.find_last_ai_message_without_tool_call(messages)
             if last_ai_msg_index is None:
-                return 0
+                # A new user message closes older interrupted tool rounds even
+                # when none of them produced a final assistant response.
+                user_index = next((
+                    index for index in range(len(messages) - 1, -1, -1)
+                    if messages[index].role == "user"
+                ), 0)
+                return min(user_index, keep_index)
             return min(last_ai_msg_index, keep_index)
         return keep_index
 
