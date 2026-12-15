@@ -219,7 +219,7 @@ class MessageDao:
     async def save_delivery_mode(
         self, message_id: str, member_name: str, mode: str, target_tasks: dict, *, handled: bool = False,
     ) -> None:
-        """Remember the receiver decision; read state stays in mark_read."""
+        """Record routing decisions and acknowledge group mentions after successful submission."""
         async with self._sessions.write() as session:
             model = _get_message_model()
             row = (await session.execute(select(model).where(
@@ -230,6 +230,8 @@ class MessageDao:
                 entry.update(mode=mode, target_tasks=target_tasks)
                 if handled:
                     entry["handled"] = True
+                    if entry.get("state") == "pending":
+                        entry["state"] = "submitted"
                 row.meta = json.dumps(meta, ensure_ascii=False)
                 await session.commit()
 
