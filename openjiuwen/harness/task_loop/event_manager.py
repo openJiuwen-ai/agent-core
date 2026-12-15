@@ -25,10 +25,19 @@ class EventManager:
         self._dequeued: Optional[RoundWorkItem] = None
         self._active: Optional[RoundWorkItem] = None
 
-    def push_user(self, work: RoundWorkItem) -> None:
+    def push_user(self, work: RoundWorkItem, *, first: bool = False) -> None:
         if work.kind != "user":
             raise ValueError("push_user requires a user RoundWorkItem")
-        self._user_queue.append(work)
+        if first:
+            self._user_queue.appendleft(work)
+        else:
+            self._user_queue.append(work)
+
+    def take_continuation(self, work: RoundWorkItem) -> RoundWorkItem | None:
+        """Take the exact queued continuation if it still belongs to the output."""
+        if self._user_queue and self._user_queue[0] is work:
+            return self.next_work()
+        return None
 
     def push_goal(self, work: RoundWorkItem) -> bool:
         """Queue a goal item unless its goal id/revision already exists.

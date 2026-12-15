@@ -395,7 +395,7 @@ class TaskLoopEventHandler(EventHandler):
         if turn_number is not None:
             task_metadata["_turn_number"] = turn_number
         if event.metadata:
-            for key in ("_moa_work_binding", "_moa_input_origin"):
+            for key in ("_moa_work_binding", "_moa_input_origin", "_execution_bound"):
                 if key in event.metadata:
                     task_metadata[key] = event.metadata[key]
 
@@ -751,13 +751,15 @@ class TaskLoopEventHandler(EventHandler):
         
         return template.format(task_description=task_description, detail=detail)
 
-    async def on_abort(self) -> None:
+    async def on_abort(self, *, task_id: str | None = None) -> None:
         """Signal abort to the outer loop.
 
         Resolves the current round's Future with an
         error dict so wait_completion() returns
         immediately.
         """
+        if task_id is not None and self._round_task_ids.get(self._round_id) != task_id:
+            return
         self._resolve_future(
             {"error": "aborted"}, self._round_id,
         )
