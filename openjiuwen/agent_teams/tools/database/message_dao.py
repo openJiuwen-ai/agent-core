@@ -216,10 +216,8 @@ class MessageDao:
             "submitted", "dropped", "withdrawn", "stopped", "cleared", "held", "merged",
         }
 
-    async def save_delivery_mode(
-        self, message_id: str, member_name: str, mode: str, target_tasks: dict, *, handled: bool = False,
-    ) -> None:
-        """Record routing decisions and acknowledge group mentions after successful submission."""
+    async def save_delivery_mode(self, message_id: str, member_name: str, mode: str, target_tasks: dict) -> None:
+        """Remember the receiver decision; read state stays in mark_read."""
         async with self._sessions.write() as session:
             model = _get_message_model()
             row = (await session.execute(select(model).where(
@@ -228,10 +226,6 @@ class MessageDao:
                 meta = json.loads(row.meta)
                 entry = meta.setdefault("delivery_feedback", {}).setdefault(member_name, {})
                 entry.update(mode=mode, target_tasks=target_tasks)
-                if handled:
-                    entry["handled"] = True
-                    if entry.get("state") == "pending":
-                        entry["state"] = "submitted"
                 row.meta = json.dumps(meta, ensure_ascii=False)
                 await session.commit()
 
@@ -858,6 +852,13 @@ class MessageDao:
                 await session.flush()
             elif read_status.read_at is None or message.timestamp > read_status.read_at:
                 read_status.read_at = message.timestamp
+            # Commit the group receipt and read watermark in the same transaction.
+            meta = json.loads(message.meta or "{}")
+            if meta.get("type") == "group_chat":
+                entry = meta.get("delivery_feedback", {}).get(member_name)
+                if entry and entry.get("mode") and entry.get("state") == "pending":
+                    entry.update(handled=True, state="submitted")
+                    message.meta = json.dumps(meta, ensure_ascii=False)
             notification_model = _get_group_notification_model()
             pending = (
                 notification_model.team_name == message.team_name,

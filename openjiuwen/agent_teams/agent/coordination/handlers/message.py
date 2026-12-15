@@ -297,17 +297,8 @@ class MessageHandler(BaseCoordinationHandler):
                     )
                     resumed_by_leader = False
                     if stopped:
-                        meta = message_metadata(msg)
                         leader = await backend.resolve_leader_member_name() if backend is not None else None
-                        explicit_leader_input = (
-                            msg.from_member_name == leader and not getattr(msg, "broadcast", False)
-                            and not (
-                                isinstance(meta, dict) and (meta.get("template") or meta.get("type") == "group_chat")
-                            )
-                            and getattr(msg, "timestamp", 0) > stopped.get("timestamp", 0)
-                            and read_delivery(msg)[0] != "abort"
-                        )
-                        if not explicit_leader_input:
+                        if not self._can_resume(msg, leader, stopped):
                             continue
                         resumed_by_leader = True
                     approval_data = self._try_parse_approval_payload(msg)
@@ -469,7 +460,7 @@ class MessageHandler(BaseCoordinationHandler):
                     if group_mode:
                         try:
                             await self._infra.message_manager.db.message.save_delivery_mode(
-                                msg.message_id, member_name, group_mode, {}, handled=True,
+                                msg.message_id, member_name, group_mode, {},
                             )
                         except Exception as exc:
                             team_logger.warning("Group receipt {} unavailable: {}", msg.message_id, type(exc).__name__)
@@ -479,6 +470,18 @@ class MessageHandler(BaseCoordinationHandler):
                     await self._infra.message_manager.mark_messages_read(delivered, member_name)
             if interrupted:
                 return
+
+    @staticmethod
+    def _can_resume(msg: Any, leader: str | None, stopped: dict) -> bool:
+        meta = message_metadata(msg)
+        return (
+            leader is not None and msg.from_member_name == leader
+            and not getattr(msg, "broadcast", False)
+            and not meta.get("template") and meta.get("type") != "group_chat"
+            and meta.get("delivery_source") != "system"
+            and getattr(msg, "timestamp", 0) > stopped.get("timestamp", 0)
+            and read_delivery(msg)[0] != "abort"
+        )
 
     async def _stop_for_abort(self, member_name: str, messages: list[Any]) -> bool:
         backend = self._infra.team_backend
@@ -501,8 +504,7 @@ class MessageHandler(BaseCoordinationHandler):
             # Only leader input arriving after this mailbox snapshot may resume work.
             discarded = messages[:index + 1] + [
                 queued for queued in messages[index + 1:]
-                if queued.from_member_name == leader and read_delivery(queued)[0] in ("steer", "follow_up")
-                and not getattr(queued, "broadcast", False) and not message_metadata(queued).get("template")
+                if self._can_resume(queued, leader, marker)
             ]
             await self._infra.message_manager.mark_messages_read(discarded, member_name)
             team_logger.info("[{}] aborted; discarded {} pending mailbox inputs; waiting for leader",
