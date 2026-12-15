@@ -1,3 +1,5 @@
+# coding: utf-8
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 from __future__ import annotations
 
 import hashlib
@@ -20,7 +22,6 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import IO, Any, Literal
-from urllib.parse import urlsplit, urlunsplit
 
 import requests
 import yaml
@@ -31,9 +32,6 @@ _HMAC_KEY = b"real-training-system-test-key-00"
 # Models occasionally wrap the answer in punctuation despite the instruction.
 # Compare on the bare answer so the check tests the content, not formatting.
 _REPLY_TRAILING = " \t\n.,;:!?\"'`*"
-# Prefix the RL Service uses for every key it writes; used to tell its own
-# leftovers apart from another tenant's data before reclaiming a database.
-_REDIS_KEY_PREFIX = "rl:"
 
 
 # A hex answer can be letters only ("BBB"), so "contains a digit" is not a
@@ -156,46 +154,10 @@ def _free_port() -> int:
 
 
 def _empty_redis_url(url: str) -> str:
-    """Return ``url`` pointed at a database index this test may own.
-
-    The repository starts a throwaway Redis container per run. When the caller
-    supplies an external instance instead, the run has to avoid an index that
-    already holds samples, because a Training Run claims pending samples per
-    model rather than per session and would train on another run's turns.
-
-    Prefer an empty index. When every index is occupied, reclaim one that only
-    holds this service's own keys, so repeated local runs do not need manual
-    cleanup. Deletion is key-by-key over the owned prefix, never ``FLUSHDB``: a
-    shared instance may host another service's data in the same index.
-    """
-    parsed = urlsplit(url)
-    if not parsed.scheme.startswith("redis"):
-        return url
-    from redis import Redis
-
-    client = Redis.from_url(urlunsplit(parsed._replace(path="")), decode_responses=True)
-    try:
-        database_count = int(client.config_get("databases").get("databases", 16))
-        candidates = [index for index in range(database_count) if index != 0]
-        for database in candidates:
-            client.execute_command("SELECT", database)
-            if client.dbsize() == 0:
-                return urlunsplit(parsed._replace(path=f"/{database}"))
-        for database in candidates:
-            client.execute_command("SELECT", database)
-            keys = client.keys("*")
-            if keys and all(str(key).startswith(_REDIS_KEY_PREFIX) for key in keys):
-                # Delete only what this service wrote. A shared instance can be
-                # reused by another run or another service; wiping the whole
-                # index would take their data with it.
-                for key in keys:
-                    client.delete(key)
-                return urlunsplit(parsed._replace(path=f"/{database}"))
-    finally:
-        client.close()
+    """Reject external Redis because an empty database does not prove ownership."""
     raise RuntimeError(
-        "ONLINE_RL_TRAINING_REDIS_URL points at an instance with no reusable "
-        "database; start a dedicated Redis or clear one database first"
+        "ONLINE_RL_TRAINING_REDIS_URL is not supported without verifiable exclusive ownership; "
+        "unset it so the harness creates a dedicated disposable Redis container"
     )
 
 
@@ -959,10 +921,8 @@ class RealOnlineRLTrainingSystem:
             raise AssertionError("training ST HMAC key must be 32 bytes")
 
     def _start_redis(self) -> None:
-        # The repository starts a throwaway container per run. An external
-        # instance is accepted for hosts where Docker loopback publishing does
-        # not work, but then the caller owns its lifetime and it must have an
-        # empty database available.
+        # Only containers created by this run have verifiable exclusive ownership.
+        # An external empty database may be claimed concurrently by another run.
         override = os.getenv("ONLINE_RL_TRAINING_REDIS_URL", "").strip()
         if override:
             self._redis_url = _empty_redis_url(override)
