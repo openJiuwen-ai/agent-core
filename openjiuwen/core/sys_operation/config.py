@@ -22,16 +22,24 @@ class LocalWorkConfig(BaseModel):
 
     sandbox_root: Optional[List[str]] = Field(
         default=None,
-        description="Security boundary for fs operations.  Paths outside every entry are "
-                    "rejected when restrict_to_sandbox is True.  When None (default), the "
-                    "effective list falls back to [workspace, project_root] read from the "
-                    "per-agent CwdState ContextVar.  Independent of CWD -- CWD can move "
-                    "freely while the sandbox stays fixed.")
+        description="Security boundary for local fs, shell, and code operations.  Paths outside "
+                    "every entry are rejected when restrict_to_sandbox is True.  When None "
+                    "(default), the effective list falls back to [workspace, project_root, cwd] "
+                    "read from the per-agent CwdState ContextVar.")
 
     restrict_to_sandbox: bool = Field(
         default=False,
-        description="When True, fs operations reject paths outside every sandbox_root entry. "
-                    "If sandbox_root is None, falls back to [workspace, project_root] defaults.")
+        description="When True, local fs, shell, and code operations enforce defense-in-depth "
+                    "isolation against sandbox_root (Linux 5.13+ Landlock when available plus "
+                    "runtime/command guards).  If sandbox_root is None, falls back to "
+                    "[workspace, project_root, cwd] defaults.  For hard multi-tenant isolation "
+                    "on platforms without Landlock, use container mode or set require_os_sandbox=True.")
+
+    require_os_sandbox: bool = Field(
+        default=False,
+        description="When True alongside restrict_to_sandbox=True, fail closed unless OS-level "
+                    "kernel sandbox enforcement (Linux Landlock) is active; local shell and "
+                    "JavaScript execution are rejected (use container mode for those paths).")
 
     dangerous_patterns: Optional[List[str]] = Field(
         default=None,
