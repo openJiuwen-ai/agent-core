@@ -364,7 +364,9 @@ async def test_connection_error_without_status_is_retryable():
     [
         (400, "bad request"),
         (401, "unauthorized"),
+        (402, "payment required"),
         (429, "insufficient_quota"),
+        (429, "Insufficient Balance"),
         (400, "maximum context length exceeded"),
     ],
 )
