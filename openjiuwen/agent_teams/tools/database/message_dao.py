@@ -309,6 +309,7 @@ class MessageDao:
         content: str,
         recipients: List[tuple[str, str]],
         protocol: str = "plain",
+        meta: dict | None = None,
     ) -> int:
         """Insert N point-to-point messages (same content) in ONE transaction.
 
@@ -376,6 +377,7 @@ class MessageDao:
                                 timestamp=timestamp,
                                 broadcast=False,
                                 protocol=protocol,
+                                meta=json.dumps(meta, ensure_ascii=False) if meta else None,
                                 is_read=False,
                             )
                         )
