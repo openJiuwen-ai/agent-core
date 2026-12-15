@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import Any, Optional
 from ....storage.lora_repo import LoRAPublishRequest, LoRARepository
 from ...abstract.lora import LoRARepositoryProtocol, LoRAVersionLike
 
-logger = logging.getLogger("online_rl.scheduler")
+logger = logging.getLogger("online_rl.backends.rl")
 
 
 class PPOBatchEngine:
@@ -92,7 +93,7 @@ class PPOBatchEngine:
 
         from openjiuwen.agent_evolving.agent_rl.optimizer.task_runner import OnlineTaskRunner, get_ppo_ray_runtime_env
 
-        from ...scheduler.ppo_config import compose_online_ppo_config
+        from .ppo_config import compose_online_ppo_config
 
         if not ray.is_initialized():
             runtime_env = get_ppo_ray_runtime_env()
@@ -138,7 +139,11 @@ class PPOBatchEngine:
 
         if not samples:
             raise ValueError("PPO training requires at least one sample")
+        self._raise_if_cancelled("startup")
         self._init_ppo_trainer(init_lora_adapter_path=init_lora_adapter_path)
+        # Ray may have taken seconds to come up; the actor exists now, but the
+        # caller may already be gone.
+        self._raise_if_cancelled("trainer init")
 
         pad_token_id = 0
         try:
@@ -190,6 +195,7 @@ class PPOBatchEngine:
             self.ppo_samples_per_step or "all",
         )
         for step_index, chunk in enumerate(chunks, start=1):
+            self._raise_if_cancelled(f"PPO step {step_index}/{len(chunks)}")
             data_proto = converter.convert_samples(chunk)
             logger.info(
                 "Converted PPO chunk %d/%d: samples=%d batch_size=%d prompt_width=%d "
@@ -213,6 +219,9 @@ class PPOBatchEngine:
             step_metrics.append(numeric_metrics)
             logger.info("PPO train_step %d/%d metrics: %s", step_index, len(chunks), numeric_metrics)
 
+        # Do not publish an artifact for a Run the caller already cancelled;
+        # the samples have been restored to the queue.
+        self._raise_if_cancelled("LoRA export")
         peft_dir = ray.get(self._ppo_runner.export_lora.remote(str(run_dir), self.base_model_path))
         if self.lora_repo is None:
             return None
@@ -242,6 +251,19 @@ class PPOBatchEngine:
         )
         logger.info("Published PPO LoRA user=%s version=%s avg_score=%.3f", user_id, version.version, avg_score)
         return version
+
+    def _raise_if_cancelled(self, stage: str) -> None:
+        """Abort the worker thread when cancel() was called meanwhile.
+
+        ``cancel()`` can only kill a Ray actor that already exists. While the
+        thread is still starting Ray or composing the config there is nothing to
+        kill, so the thread has to notice the request itself; otherwise it runs
+        the whole PPO job, publishes a LoRA, and cancel() only returns once the
+        work it was supposed to stop has finished.
+        """
+
+        if getattr(self, "_cancel_requested", False):
+            raise asyncio.CancelledError(f"PPO training cancelled during {stage}")
 
     def _sample_chunks(self, samples: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
         if self.ppo_samples_per_step <= 0 or self.ppo_samples_per_step >= len(samples):

@@ -8,13 +8,12 @@
 | 路径 | 职责 |
 |---|---|
 | `abstract/` | LoRA、Rail、rollouter、store、trainer、workflow 端口 |
-| `core/` | factory、Rail、scheduler、uploader、training process 与运行时装配 |
-| `backends/rl/` | RL collector、converter、store、trainer 和 Rail 实现 |
+| `core/` | factory、Rail、uploader、training process 与运行时装配 |
+| `backends/rl/` | RL collector、converter、store、PPO trainer/config/plugins 和 Rail 实现 |
 | `backends/sft/` | SFT sample、converter、store、trainer、rollouter 实现 |
 | `backends/rollouter/` | Docker 和任务 rollout backend |
 | `gateway/` | OpenAI/Anthropic 请求入口、上游转发、采集和 trajectory persistence |
 | `judge/` | evaluator、scorer 和 judge server |
-| `scheduler/` | 在线训练 scheduler、plugin 与 PPO executor |
 | `launcher/` | CLI、workspace 和多服务启动编排 |
 | `inference/` | 推理侧版本通知 |
 
@@ -26,7 +25,7 @@ environment、evaluation、reward 和 cleanup 顺序。
 
 - `abstract/` 只定义端口和共享值，不导入 `core/` 或具体 backend。
 - `core/` 依赖 abstract 并负责编排；backend 实现端口。不要让 core 根据 backend 私有字段
-  分支，也不要让 backend 反向控制全局 scheduler 生命周期。
+  分支，也不要让 backend 反向控制全局 run 生命周期。
 - Gateway route 只处理协议、校验和请求上下文；上游转发归 `gateway/upstream/`，采集与持久化
   分别归 `gateway/collector/` 和 `gateway/trajectory/`，judge 和训练不能复制进 route handler。
 - 生产入口是 uvicorn factory
@@ -37,7 +36,7 @@ environment、evaluation、reward 和 cleanup 顺序。
 
 ```text
 client request → upstream response → trajectory/sample normalization
-→ persistence → judge/reward → training scheduler → trainer
+→ persistence → judge/reward → training runner → trainer
 → LoRA artifact → inference notification
 ```
 
@@ -48,7 +47,7 @@ client request → upstream response → trajectory/sample normalization
   Anthropic route 只做协议适配，不能产生语义不同的训练样本。
 - Redis/local/in-memory store 的一致性由 abstract contract 约束。测试替代实现不能泄漏为
   生产默认，也不能依赖进程内对象身份表达持久状态。
-- scheduler 负责样本门槛、active training task 和状态推进；trainer 执行训练，notifier 负责
+- runner 负责样本门槛、active training task 和状态推进；trainer 执行训练，LaRA activator 负责
   将产物加载到推理服务。修改停止、重启或通知重试时，必须覆盖样本状态和资源清理。
 
 ## 配置与安全
@@ -62,7 +61,7 @@ client request → upstream response → trajectory/sample normalization
 ## 修改与测试
 
 - Gateway：运行 `uv run pytest tests/unit_tests/agent_evolving/agent_rl/online/gateway -q`。
-- core/backend/scheduler：运行对应 online unit test 子目录，覆盖空批次、重复事件、失败重试、
+- core/backend：运行对应 online unit test 子目录，覆盖空批次、重复事件、失败重试、
   重启恢复和并发门禁。
 - 协议变化同时覆盖 OpenAI/Anthropic 非流式、流式、错误映射和取消；涉及 Redis、容器、真实
   judge/trainer 或 LoRA 发布时，将 unit evidence 与 integration/system evidence 分开报告。

@@ -6,7 +6,7 @@ from pathlib import Path
 
 class _AsyncEvaler:
     async def evaluate(self, request):
-        from openjiuwen.agent_evolving.agent_rl.online.scheduler.plugins import EvalResult
+        from openjiuwen.agent_evolving.agent_rl.online.backends.plugins import EvalResult
 
         assert request.lora_id == "u1:v1"
         return EvalResult(passed=False, score=0.1, target_score=0.8, reason="too low")
@@ -50,7 +50,7 @@ def test_evaler_result_marks_lora_unavailable(tmp_path):
 
 
 def test_plugin_coercion_accepts_dict_results():
-    from openjiuwen.agent_evolving.agent_rl.online.scheduler.plugins import (
+    from openjiuwen.agent_evolving.agent_rl.online.backends.plugins import (
         coerce_eval_result,
         coerce_rollout_result,
     )
