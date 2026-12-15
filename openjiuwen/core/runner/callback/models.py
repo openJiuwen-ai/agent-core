@@ -234,3 +234,20 @@ class CallbackInfo:
             Hash value based on callback id
         """
         return hash(id(self.callback))
+
+    def claim_once(self) -> bool:
+        """Atomically claim a once-only callback before awaiting it.
+
+        Returns True when the caller may run the callback. A ``once`` callback
+        is claimed by flipping ``enabled`` to False before the invocation, so
+        a concurrent trigger finds it disabled and skips it. The claim holds
+        even if the invocation raises or exhausts retries later: running once
+        includes running unsuccessfully. Non-once callbacks always return
+        True.
+        """
+        if not self.once:
+            return True
+        if not self.enabled:
+            return False
+        self.enabled = False
+        return True

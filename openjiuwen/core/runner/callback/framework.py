@@ -953,6 +953,8 @@ class AsyncCallbackFramework:
             if not info.enabled:
                 continue
             if info.once:
+                if not info.enabled:
+                    continue
                 info.enabled = False
             result = await callback(*narrowed_args, **narrowed_kwargs)
         return result
@@ -1209,6 +1211,10 @@ class AsyncCallbackFramework:
                 start_time = time.time()
 
                 # Call callback (might return coroutine or async generator)
+                # Claim once-only callbacks atomically before awaiting so two
+                # concurrent triggers cannot both run the same once callback.
+                if not callback_info.claim_once():
+                    continue
                 narrowed_args, narrowed_kwargs = _narrow_call(callback, final_args, final_kwargs)
                 _inject_session_if_needed(callback, narrowed_args, narrowed_kwargs)
                 callback_result = callback(*narrowed_args, **narrowed_kwargs)
@@ -1250,10 +1256,6 @@ class AsyncCallbackFramework:
                     )
 
                 results.append(result)
-
-                # Handle once-only callbacks
-                if callback_info.once:
-                    callback_info.enabled = False
 
             except AbortError as e:
                 execution_time = time.time() - start_time
@@ -1439,16 +1441,18 @@ class AsyncCallbackFramework:
                     # registered callback. Use the per-task default argument instead.
                     _inject_session_if_needed(cb, final_args, final_kwargs)
 
+                    # Claim once-only callbacks atomically before awaiting so
+                    # two concurrent triggers cannot both run the same once
+                    # callback. Already-claimed ones are skipped.
+                    if not cb_info.claim_once():
+                        return None
+
                     # Execute with timeout if specified
                     if cb_info.timeout:
                         with anyio.fail_after(cb_info.timeout):
                             result = await cb(*final_args, **final_kwargs)
                     else:
                         result = await cb(*final_args, **final_kwargs)
-
-                    # Handle once-only callbacks
-                    if cb_info.once:
-                        cb_info.enabled = False
 
                     return result
 
@@ -1525,6 +1529,11 @@ class AsyncCallbackFramework:
                 elif filter_result.action == FilterAction.SKIP:
                     continue
 
+                # Claim once-only callbacks atomically before awaiting: two
+                # concurrent triggers must not both run the same once callback.
+                if not callback_info.claim_once():
+                    continue
+
                 final_args, final_kwargs = _resolve_filtered_args(
                     filter_result.modified_args, args,
                     filter_result.modified_kwargs, kwargs,
@@ -1542,15 +1551,7 @@ class AsyncCallbackFramework:
                             f"Condition satisfied by {callback.__name__}: {result}"
                         )
 
-                    # Handle once-only callbacks
-                    if callback_info.once:
-                        callback_info.enabled = False
-
                     return result
-
-                # Handle once-only callbacks even if condition not met
-                if callback_info.once:
-                    callback_info.enabled = False
 
             except Exception as e:
                 if self.enable_logging:
@@ -1711,6 +1712,12 @@ class AsyncCallbackFramework:
                             )
                         continue
 
+                    # Claim once-only callbacks atomically before awaiting: two
+                    # concurrent triggers must not both run the same once
+                    # callback (a claimed generator still yields its items).
+                    if not callback_info.claim_once():
+                        continue
+
                     final_args, final_kwargs = _resolve_filtered_args(
                         filter_result.modified_args, args,
                         filter_result.modified_kwargs, kwargs,
@@ -1747,10 +1754,6 @@ class AsyncCallbackFramework:
                     if self.enable_metrics:
                         key = f"{event}:{callback.__name__}"
                         self._metrics[key].update(execution_time, is_error=False)
-
-                    # Handle once-only callbacks
-                    if callback_info.once:
-                        callback_info.enabled = False
 
                 except Exception as e:
                     execution_time = time.time() - start_time
