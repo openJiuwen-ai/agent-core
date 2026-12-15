@@ -323,12 +323,19 @@ def _extract_status_code(error: BaseException) -> int | None:
             # 504 is misread as a transient failure and retried.
             failures = container.get("failures")
             if isinstance(failures, list):
-                for failure in failures:
-                    if not isinstance(failure, dict):
-                        continue
-                    code = _coerce_status_code(failure.get("status_code"))
-                    if code is not None:
-                        return code
+                codes = [
+                    code
+                    for failure in failures
+                    if isinstance(failure, dict)
+                    for code in (_coerce_status_code(failure.get("status_code")),)
+                    if code is not None
+                ]
+                if codes:
+                    # Prefer 504: it is the one code that changes the verdict
+                    # (gateway gave up waiting -> fast fail). A router that
+                    # reports a mix of failures must not be downgraded to the
+                    # transient 502 branch just because 502 came first.
+                    return 504 if 504 in codes else codes[0]
         current = getattr(current, "cause", None) or getattr(current, "__cause__", None)
     return None
 

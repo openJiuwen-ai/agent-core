@@ -7,6 +7,7 @@ from openjiuwen.core.context_engine.processor.forked.compressor.base import (
 )
 from openjiuwen.core.context_engine.processor.forked.compressor.support.compression_executor import (
     CompressionErrorKind,
+    _extract_status_code,
     classify_compression_error,
 )
 
@@ -44,7 +45,30 @@ def test_504_in_aggregated_failures_is_gateway_timeout():
         }
     )
 
+    # Assert on the code path, not the text fallback: str(details) also carries
+    # "504", so only a direct probe proves the failures branch itself wins.
+    assert _extract_status_code(error) == 504
     assert classify_compression_error(error).kind is CompressionErrorKind.GATEWAY_TIMEOUT
+
+
+def test_failures_prefers_504_over_earlier_502():
+    """A mixed router report must not be downgraded to the transient 502 branch."""
+    error = _status_error(
+        details={
+            "failures": [
+                {"provider": "a", "status_code": 502},
+                {"provider": "b", "status_code": 504},
+            ]
+        }
+    )
+
+    assert _extract_status_code(error) == 504
+
+
+def test_failures_without_504_keeps_first_code():
+    error = _status_error(details={"failures": [{"status_code": 502}, {"status_code": 503}]})
+
+    assert _extract_status_code(error) == 502
 
 
 def test_status_code_in_details_is_honoured():
