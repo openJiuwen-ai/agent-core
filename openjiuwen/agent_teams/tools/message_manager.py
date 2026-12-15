@@ -281,12 +281,14 @@ class TeamMessageManager:
             team_logger.warning("Multicast rejected for host-managed recipients %s", sorted(blocked))
             return []
         pairs = [(str(uuid.uuid4()), to) for to in to_member_names]
+        meta = {"delivery_source": "default"}
         created = await self.db.message.create_direct_messages(
             team_name=self.team_name,
             from_member_name=sender,
             content=content,
             recipients=pairs,
             protocol=protocol,
+            meta=meta,
         )
         if created != len(pairs):
             team_logger.error("Failed to batch-create multicast messages from %s", sender)

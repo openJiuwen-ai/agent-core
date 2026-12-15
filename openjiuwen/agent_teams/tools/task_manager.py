@@ -1281,6 +1281,7 @@ class TeamTaskManager:
             return await message_manager.send_message(
                 content=self._render_plan_review_message(plan_record),
                 to_member_name=leader_member_name,
+                meta={"delivery_source": "system"},
             )
         except Exception as exc:
             team_logger.warning(

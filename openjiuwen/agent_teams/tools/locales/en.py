@@ -655,7 +655,8 @@ STRINGS: dict[str, str] = {
     "send_message.content": "Message content with clear action guidance or information",
     "send_message.summary": "5-10 word summary for message preview and logging",
     "send_message.broadcast_receipt_pending": (
-        "Broadcast recorded. Each recipient decides when to receive it or whether to discard it. "
+        "Broadcast recorded. This does not confirm Jev ran or predict any routing choice. "
+        "If Jev is unavailable, normal delivery applies. Do not resend privately just to confirm receipt. "
         "This result confirms no recipient's receipt. Without explicit acknowledgment, report receipt as "
         "unconfirmed. Task completion does not confirm receipt."
     ),

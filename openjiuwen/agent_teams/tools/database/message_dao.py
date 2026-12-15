@@ -309,6 +309,7 @@ class MessageDao:
         content: str,
         recipients: List[tuple[str, str]],
         protocol: str = "plain",
+        meta: dict | None = None,
     ) -> int:
         """Insert N point-to-point messages (same content) in ONE transaction.
 
@@ -376,6 +377,7 @@ class MessageDao:
                                 timestamp=timestamp,
                                 broadcast=False,
                                 protocol=protocol,
+                                meta=json.dumps(meta, ensure_ascii=False) if meta else None,
                                 is_read=False,
                             )
                         )
@@ -852,6 +854,13 @@ class MessageDao:
                 await session.flush()
             elif read_status.read_at is None or message.timestamp > read_status.read_at:
                 read_status.read_at = message.timestamp
+            # Commit the group receipt and read watermark in the same transaction.
+            meta = json.loads(message.meta or "{}")
+            if meta.get("type") == "group_chat":
+                entry = meta.get("delivery_feedback", {}).get(member_name)
+                if entry and entry.get("mode") and entry.get("state") == "pending":
+                    entry.update(handled=True, state="submitted")
+                    message.meta = json.dumps(meta, ensure_ascii=False)
             notification_model = _get_group_notification_model()
             pending = (
                 notification_model.team_name == message.team_name,

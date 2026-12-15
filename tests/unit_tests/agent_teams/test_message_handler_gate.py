@@ -161,17 +161,19 @@ async def test_abort_clears_mailbox_and_only_new_leader_input_resumes(delivery_h
     h._round.deliver_input.assert_not_awaited()
     pending = [delivery_mail("later", "follow_up"), delivery_mail("now", "steer"),
                delivery_mail("stop", "abort", timestamp=2)]
-    h._read_all_unread.return_value = pending
+    resume = delivery_mail("resume", "follow_up", timestamp=7)
+    blocked = [delivery_mail("peer", sender="peer", timestamp=3),
+               delivery_mail("broadcast", timestamp=4, receiver_routed=True),
+               delivery_mail("scheduler", timestamp=5, template="task_assigned"),
+               delivery_mail("notification", timestamp=6, delivery_source="system")]
+    h._read_all_unread.return_value = [*pending, *blocked, resume]
     await h._process_unread_messages("dev-1")
     h._round.cancel_agent.assert_awaited_once()
     h._infra.message_manager.mark_messages_read.assert_awaited_with(pending, "dev-1")
-    blocked = [delivery_mail("peer", sender="peer", timestamp=3),
-               delivery_mail("broadcast", timestamp=3, receiver_routed=True),
-               delivery_mail("scheduler", timestamp=3, template="task_assigned")]
     h._read_all_unread.return_value = blocked
     await h._process_unread_messages("dev-1")
     h._round.deliver_input.assert_not_awaited()
-    h._read_all_unread.return_value = [delivery_mail("resume", "follow_up", timestamp=4)]
+    h._read_all_unread.return_value = [resume]
     h._round.deliver_input.side_effect = RuntimeError("admission rejected")
     with pytest.raises(RuntimeError, match="admission rejected"):
         await h._process_unread_messages("dev-1")
@@ -220,7 +222,7 @@ async def test_jev_unavailable_falls_back(monkeypatch, group, configured):
         monkeypatch.setenv("JEV_BASE_URL", "http://unit-test.invalid")
     client = SimpleNamespace(system_one=AsyncMock(side_effect=TimeoutError), close=AsyncMock())
     monkeypatch.setattr("openjiuwen.agent_evolving.attribution.jev.JevClient", lambda **_: client)
-    assert await choose_delivery({}, group=group) == ("steer" if group else "legacy")
+    assert await choose_delivery({}, group=group) == "legacy"
 
 
 @pytest.mark.asyncio
@@ -230,7 +232,7 @@ async def test_jev_invalid_stop_choice_falls_back(monkeypatch, group):
     monkeypatch.setenv("JEV_BASE_URL", "http://unit-test.invalid")
     client = SimpleNamespace(system_one=AsyncMock(return_value={"delivery": {"choice": "abort"}}), close=AsyncMock())
     monkeypatch.setattr("openjiuwen.agent_evolving.attribution.jev.JevClient", lambda **_: client)
-    assert await choose_delivery({}, group=group) == ("steer" if group else "legacy")
+    assert await choose_delivery({}, group=group) == "legacy"
 
 
 @pytest.mark.asyncio
