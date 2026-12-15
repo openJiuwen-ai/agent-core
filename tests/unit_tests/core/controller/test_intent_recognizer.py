@@ -5,18 +5,32 @@ import json
 import unittest
 
 from openjiuwen.core.context_engine import ContextEngine
-from openjiuwen.core.controller import ControllerConfig, IntentRecognizer, TaskManager, InputEvent, TextDataFrame, \
-    IntentType, Task, TaskStatus, Intent
+from openjiuwen.core.controller import (
+    ControllerConfig,
+    InputEvent,
+    Intent,
+    IntentRecognizer,
+    IntentType,
+    JsonDataFrame,
+    Task,
+    TaskManager,
+    TaskStatus,
+    TextDataFrame,
+)
 from openjiuwen.core.foundation.llm import (
-    ModelClientConfig, ModelRequestConfig, Model, AssistantMessage, ToolCall, UsageMetadata
+    AssistantMessage,
+    Model,
+    ModelClientConfig,
+    ModelRequestConfig,
+    ToolCall,
+    UsageMetadata,
 )
 from openjiuwen.core.runner import Runner
-from openjiuwen.core.single_agent import create_agent_session
-from openjiuwen.core.single_agent import AbilityManager
+from openjiuwen.core.single_agent import AbilityManager, create_agent_session
 from tests.unit_tests.fixtures.mock_llm import (
-    mock_llm_context,
-    create_tool_call_response,
     create_text_response,
+    create_tool_call_response,
+    mock_llm_context,
 )
 
 
@@ -159,3 +173,117 @@ class TestIntentRecognizer(unittest.IsolatedAsyncioTestCase):
 
         # Mock LLM responses for the second input event
         intents = await self.intent_recognizer.recognize(input_events[1], session)
+
+    async def test_continue_task_intent_skips_missing_context(self):
+        """CONTINUE_TASK reads contexts synchronously and skips missing ones
+        instead of awaiting a sync call and crashing on None. Tasks store the
+        full pool key "<session_id>_<task_id>", so the prefix-stripping branch
+        runs on the miss path too, and no frame is appended when nothing hits."""
+        session = create_agent_session(session_id="continue-ctx-missing")
+        task_id = "task-with-dead-context"
+        pool_key = f"{session.get_session_id()}_{task_id}"
+        await self.task_manager.add_task(Task(
+            session_id=session.get_session_id(),
+            task_id=task_id,
+            task_type="custom",
+            description="old task",
+            priority=1,
+            context_id=pool_key,
+            status=TaskStatus.WORKING,
+        ))
+        event = InputEvent(input_data=[TextDataFrame(text="continue please")])
+        intent = Intent(
+            intent_type=IntentType.CONTINUE_TASK,
+            event=event,
+            target_task_id="continued-task",
+            target_task_description="continued",
+            depend_task_id=[task_id],
+        )
+
+        from openjiuwen.core.controller.modules.intent_recognizer import EventHandlerWithIntentRecognition
+        handler = EventHandlerWithIntentRecognition()
+        handler._config = ControllerConfig(enable_intent_recognition=True)
+        handler._task_manager = self.task_manager
+        handler._context_engine = self.context_engine
+        handler._ability_manager = self.ability_manager
+        await handler._process_continue_task_intent(intent, session)
+
+        assert not [f for f in event.input_data if isinstance(f, JsonDataFrame)]
+
+    async def test_continue_task_intent_skips_tasks_without_context_id(self):
+        """Task.context_id is Optional[str]: a dependency task created by an
+        external or legacy path without one must be skipped, not crash the
+        whole turn with AttributeError on None."""
+        session = create_agent_session(session_id="continue-ctx-null")
+        task_id = "task-without-context"
+        await self.task_manager.add_task(Task(
+            session_id=session.get_session_id(),
+            task_id=task_id,
+            task_type="custom",
+            description="old task",
+            priority=1,
+            context_id=None,
+            status=TaskStatus.WORKING,
+        ))
+        event = InputEvent(input_data=[TextDataFrame(text="continue please")])
+        intent = Intent(
+            intent_type=IntentType.CONTINUE_TASK,
+            event=event,
+            target_task_id="continued-task",
+            target_task_description="continued",
+            depend_task_id=[task_id],
+        )
+
+        from openjiuwen.core.controller.modules.intent_recognizer import EventHandlerWithIntentRecognition
+        handler = EventHandlerWithIntentRecognition()
+        handler._config = ControllerConfig(enable_intent_recognition=True)
+        handler._task_manager = self.task_manager
+        handler._context_engine = self.context_engine
+        handler._ability_manager = self.ability_manager
+        await handler._process_continue_task_intent(intent, session)
+
+        assert not [f for f in event.input_data if isinstance(f, JsonDataFrame)]
+
+    async def test_continue_task_intent_collects_existing_context_messages(self):
+        session = create_agent_session(session_id="continue-ctx-existing")
+        session_id = session.get_session_id()
+        task_id = "task-with-context"
+        # Production tasks store the full context-engine pool key
+        # "<session_id>_<task_id>"; the handler must strip the session prefix
+        # before get_context, so create the context under the short task id.
+        pool_key = f"{session_id}_{task_id}"
+        await self.context_engine.create_context(
+            task_id,
+            session,
+            history_messages=[AssistantMessage(content="old answer")],
+        )
+        await self.task_manager.add_task(Task(
+            session_id=session_id,
+            task_id=task_id,
+            task_type="custom",
+            description="old task",
+            priority=1,
+            context_id=pool_key,
+            status=TaskStatus.WORKING,
+        ))
+        event = InputEvent(input_data=[TextDataFrame(text="continue please")])
+        intent = Intent(
+            intent_type=IntentType.CONTINUE_TASK,
+            event=event,
+            target_task_id="continued-task",
+            target_task_description="continued",
+            depend_task_id=[task_id],
+        )
+
+        from openjiuwen.core.controller.modules.intent_recognizer import EventHandlerWithIntentRecognition
+        handler = EventHandlerWithIntentRecognition()
+        handler._config = ControllerConfig(enable_intent_recognition=True)
+        handler._task_manager = self.task_manager
+        handler._context_engine = self.context_engine
+        handler._ability_manager = self.ability_manager
+        await handler._process_continue_task_intent(intent, session)
+
+        frames = [f for f in event.input_data
+                  if isinstance(f, JsonDataFrame) and pool_key in getattr(f, "data", {})]
+        assert len(frames) == 1
+        assert frames[0].data[pool_key]
