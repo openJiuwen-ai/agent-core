@@ -9,7 +9,7 @@ import pytest
 from openjiuwen.core.retrieval.common.config import RetrievalConfig
 from openjiuwen.core.retrieval.common.retrieval_result import RetrievalResult, SearchResult
 from openjiuwen.core.retrieval.retriever.agentic_retriever import AgenticRetriever
-from openjiuwen.core.retrieval.retriever.graph_retriever import GraphRetriever
+from openjiuwen.core.retrieval.retriever.graph_retriever import GraphRetriever, TripleBeamSearch
 from openjiuwen.core.retrieval.retriever.hybrid_retriever import HybridRetriever
 from openjiuwen.core.retrieval.retriever.sparse_retriever import SparseRetriever
 from openjiuwen.core.retrieval.retriever.vector_retriever import VectorRetriever
@@ -128,7 +128,6 @@ class TestRetrieverFilterPropagation:
         graph_retriever = GraphRetriever(
             chunk_retriever=chunk_retriever,
             triple_retriever=triple_retriever,
-            index_type="bm25",
         )
 
         await graph_retriever.retrieve("hello", top_k=_TOP_K, mode="sparse", filters=_SAMPLE_FILTER)
@@ -136,6 +135,35 @@ class TestRetrieverFilterPropagation:
         assert chunk_retriever.retrieve.await_count == 2
         for call in chunk_retriever.retrieve.await_args_list:
             assert call.kwargs["filters"] == _SAMPLE_FILTER
+
+    @pytest.mark.asyncio
+    async def test_graph_expansion_enforces_filters_in_beam_search_and_expanded_chunks(self):
+        """TripleBeamSearch forwards filters and graph_expansion filters out non-matching chunks."""
+        triple_retriever = AsyncMock(spec=HybridRetriever)
+        triple_retriever.embed_model = _make_embedder()
+        triple_retriever.retrieve = AsyncMock(return_value=[])
+
+        beam_search = TripleBeamSearch(
+            retriever=triple_retriever,
+            retrieve_mode="hybrid",
+            filters=_SAMPLE_FILTER,
+        )
+        seed_triple = RetrievalResult(
+            text="Alice knows Bob",
+            score=0.9,
+            metadata={"triple": '["Alice", "knows", "Bob"]'},
+        )
+        await beam_search._search_candidates([seed_triple])  # pylint: disable=protected-access
+        assert triple_retriever.retrieve.await_args.kwargs["filters"] == _SAMPLE_FILTER
+
+        allowed_chunk = RetrievalResult(text="same tenant", score=0.8, metadata={"tenant": "acme", "lang": "en"})
+        foreign_chunk = RetrievalResult(text="other tenant", score=0.95, metadata={"tenant": "other", "lang": "en"})
+        filtered = GraphRetriever._filter_expanded_chunks(  # pylint: disable=protected-access
+            [allowed_chunk, foreign_chunk],
+            _SAMPLE_FILTER,
+        )
+        assert [c.text for c in filtered] == ["same tenant"]
+        assert not GraphRetriever._filter_expanded_chunks([allowed_chunk], object())  # pylint: disable=protected-access
 
     @pytest.mark.asyncio
     async def test_agentic_retriever_passes_filters_to_wrapped_retriever(self):

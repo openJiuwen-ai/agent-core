@@ -32,6 +32,7 @@ class TripleBeamSearch:
         max_length: int = 2,
         encoder_batch_size: int = 256,
         retrieve_mode: Optional[str] = None,
+        filters: Optional[Any] = None,
         **kwargs,
     ) -> None:
         if max_length < 1:
@@ -48,6 +49,7 @@ class TripleBeamSearch:
         self.embed_model = retriever.embed_model if hasattr(retriever, "embed_model") else None
         # HybridRetriever / VectorRetriever from get_retriever_for_mode lack index_type; graph passes this.
         self.retrieve_mode = retrieve_mode
+        self.filters = filters
 
     @staticmethod
     def _cosine_scores(query_vec, cand_vecs):
@@ -203,6 +205,7 @@ class TripleBeamSearch:
             query=query_str,
             top_k=self.num_candidates_per_beam,
             mode=mode,
+            filters=self.filters,
         )
 
         ret = []
@@ -496,6 +499,7 @@ class GraphRetriever(Retriever):
             triple_beam_search = TripleBeamSearch(
                 retriever=triple_retriever,
                 retrieve_mode=mode,
+                filters=filters,
                 **kwargs,
             )
             beams = await triple_beam_search.beam_search(query, triples)
@@ -516,8 +520,9 @@ class GraphRetriever(Retriever):
                     continue
                 expanded_triples.append(beam[col])
 
-        # Fetch chunks based on expanded triples
+        # Fetch chunks based on expanded triples and enforce filters before fusion
         new_chunks = await self._fetch_chunks(expanded_triples, mode)
+        new_chunks = self._filter_expanded_chunks(new_chunks, filters)
         logger.info(
             "[graph] Graph expansion beam results: triples=%d additional_chunks=%d",
             len(expanded_triples),
@@ -531,6 +536,27 @@ class GraphRetriever(Retriever):
             fused = chunks
 
         return fused[:topk] if topk else fused
+
+    @staticmethod
+    def _filter_expanded_chunks(
+        chunks: List[RetrievalResult],
+        filters: Optional[Any],
+    ) -> List[RetrievalResult]:
+        """Enforce metadata filters on graph-expanded chunks before fusion."""
+        if not filters or not chunks:
+            return chunks
+        if not isinstance(filters, dict):
+            logger.warning(
+                "[graph] Skipping unverified graph-expanded chunks for non-dict filter type %s",
+                type(filters).__name__,
+            )
+            return []
+        filtered: List[RetrievalResult] = []
+        for chunk in chunks:
+            meta = chunk.metadata or {}
+            if all(meta.get(k) == v for k, v in filters.items()):
+                filtered.append(chunk)
+        return filtered
 
     def _is_chroma_client(self, client) -> bool:
         """Check if client is a Chroma client."""
