@@ -37,7 +37,7 @@ design_note: null
 
 ## 关联依据
 
-- 设计：[D-20261110-1903-team-goal-mode](../designs/active/D-20261110-1903-team-goal-mode/design.md)。
+- 设计：[D-20261110-1903-team-goal-mode](../designs/active/D_20261110_1903_team-goal-mode/design.md)。
 - spec：agent_teams `S_03`（完成判定约束）、`S_08`（任务工具与 `spawn_teammate`）、`S_09`（`TeamGoalRail`）、
   `S_12`（配置面）、`S_18`（Goal round）；harness `S_11`（第二个宿主与两个新入口）。
 - 日期：2026-11-10。
