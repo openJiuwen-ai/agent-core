@@ -977,7 +977,8 @@ class SessionMemoryManager:
         # Size the trigger from the model that will actually be called: a
         # model-level override bound to another model would inflate the budget
         # and postpone compression past the real window of the called model.
-        call_model = getattr(context, "_active_call_model_name", None)
+        resolve_call_model = getattr(context, "_effective_call_model_name", None)
+        call_model = resolve_call_model() if callable(resolve_call_model) else None
         if not isinstance(call_model, str) or not call_model:
             call_model = None
         fallback_for_call = getattr(context, "_fallback_window_for_call", None)

@@ -476,18 +476,25 @@ class SessionModelContext(ModelContext):
             self._active_call_model_name = model_name.strip()
             self._active_call_model_bound_model = self._model_name
 
-    def _resolve_context_model_name(self, kwargs: dict) -> Optional[str]:
-        explicit = kwargs.get("model_name")
-        if explicit:
-            return explicit
-        # A recorded call model only describes the current engine binding; after
-        # the engine is rebound to another model it is stale and must not win.
+    def _effective_call_model_name(self) -> Optional[str]:
+        """Return the recorded call model only while it matches the binding.
+
+        A recorded call model describes the current engine binding; once the
+        engine is rebound to another model the record is stale and must not
+        size windows or compression thresholds for the new model.
+        """
         if (
             self._active_call_model_name
             and self._active_call_model_bound_model == self._model_name
         ):
             return self._active_call_model_name
-        return self._model_name
+        return None
+
+    def _resolve_context_model_name(self, kwargs: dict) -> Optional[str]:
+        explicit = kwargs.get("model_name")
+        if explicit:
+            return explicit
+        return self._effective_call_model_name() or self._model_name
 
     def _fallback_window_for_call(self, model_name: Optional[str]) -> Optional[int]:
         """Return the window override that legitimately applies to this call.

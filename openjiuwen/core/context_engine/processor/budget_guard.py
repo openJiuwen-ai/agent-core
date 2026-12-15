@@ -45,7 +45,8 @@ def effective_context_budget(
     # The request may be served by a model other than the engine-bound one;
     # a model-level window override belongs to the bound model and must not
     # size this call.
-    call_model = getattr(context, "_active_call_model_name", None)
+    resolve_call_model = getattr(context, "_effective_call_model_name", None)
+    call_model = resolve_call_model() if callable(resolve_call_model) else None
     if not isinstance(call_model, str) or not call_model:
         call_model = None
     fallback_for_call = getattr(context, "_fallback_window_for_call", None)

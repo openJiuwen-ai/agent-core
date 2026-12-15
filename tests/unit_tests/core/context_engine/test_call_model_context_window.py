@@ -75,9 +75,32 @@ def test_budget_guard_uses_active_call_model():
 
     assert effective_context_budget(context, model_config=model_config) == BOUND_WINDOW
 
-    context._active_call_model_name = SMALLER_MODEL
+    context._remember_call_model({"model_name": SMALLER_MODEL})
 
     assert effective_context_budget(context, model_config=model_config) == DEFAULT_WINDOW
+
+
+def test_budget_guard_ignores_stale_call_model_after_rebind():
+    """A rebind must not let the old call model size budget or compression."""
+    context = _context()
+    context._remember_call_model({"model_name": SMALLER_MODEL})
+    model_config = SimpleNamespace(model_name="deepseek-v4-pro")
+
+    context._model_name = "other-model"
+
+    assert effective_context_budget(context, model_config=model_config) == BOUND_WINDOW
+    assert context._context_max_for_call({}) == BOUND_WINDOW
+
+
+def test_compression_trigger_ignores_stale_call_model_after_rebind():
+    """Session memory must not size the trigger from the pre-rebind model."""
+    context = _context()
+    context._remember_call_model({"model_name": SMALLER_MODEL})
+    assert context._context_max_for_call({}) == DEFAULT_WINDOW
+
+    context._model_name = "other-model"
+
+    assert context._context_max_for_call({}) == BOUND_WINDOW
 
 
 def test_react_agent_reports_call_model_for_context_window():
