@@ -98,6 +98,7 @@ def _make_controller(
     execution_updater: Callable[[ExecutionStatus], Any] | None = None,
     wake_mailbox_callback: Callable[[], Any] | None = None,
     request_completion_poll_callback: Callable[[], Any] | None = None,
+    flush_pending_board_survey_callback: Callable[[], Any] | None = None,
 ) -> StreamController:
     """Wire a StreamController against a fake runtime with overridable hooks."""
     blueprint = SimpleNamespace(member_name=member_name, role=role)
@@ -113,7 +114,15 @@ def _make_controller(
         execution_updater=execution_updater or _noop,
         wake_mailbox_callback=wake_mailbox_callback,
         request_completion_poll_callback=request_completion_poll_callback,
+        flush_pending_board_survey_callback=flush_pending_board_survey_callback,
     )
+
+
+async def _await_idle_followup(sc: StreamController) -> None:
+    """Wait for the deferred idle flush/completion task, if one was scheduled."""
+    task = sc._idle_followup_task
+    if task is not None:
+        await task
 
 
 def _task_failed_chunk(text: str) -> Any:
@@ -566,6 +575,7 @@ async def test_map_state_idle_sets_ready_and_settles() -> None:
     sc.stream_queue = asyncio.Queue()
 
     await sc._map_state(HarnessState.IDLE)
+    await _await_idle_followup(sc)
 
     assert statuses == [MemberStatus.READY]
     assert polls == [None]  # idle-settled fired the completion poll
@@ -936,8 +946,95 @@ async def test_idle_settled_wakes_mailbox_and_polls() -> None:
     sc.stream_queue = asyncio.Queue()
 
     await sc._map_state(HarnessState.IDLE)
+    assert order == ["wake"]  # poll is deferred off the on_state path
+    await _await_idle_followup(sc)
 
     assert order == ["wake", "poll"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_idle_settle_schedules_board_flush_off_supervisor_path() -> None:
+    """F_85 flush must not await harness.send inside ``_on_idle_settled``.
+
+    Mirrors ``test_idle_settle_schedules_deferred_drain_delivery``: an inline
+    send on the supervisor ``on_state`` callback deadlocks waiting for an ack
+    the supervisor can only resolve after the callback returns.
+    """
+    runtime = _FakeRuntime()
+    runtime.state = HarnessState.IDLE
+    order: list[str] = []
+
+    async def _flush() -> None:
+        order.append("flush")
+        await runtime.send("board-survey", immediate=False)
+
+    async def _poll() -> None:
+        order.append("poll")
+
+    sc = _make_controller(
+        runtime,
+        flush_pending_board_survey_callback=_flush,
+        request_completion_poll_callback=_poll,
+    )
+
+    await sc._on_idle_settled()
+
+    assert sc._idle_followup_task is not None
+    assert runtime.sent == []
+    assert order == []
+
+    await sc._idle_followup_task
+
+    assert order == ["flush", "poll"]
+    assert runtime.sent == [("board-survey", False)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.level0
+async def test_idle_followup_skips_when_no_longer_idle() -> None:
+    """A deferred follow-up must not flush after the harness left IDLE."""
+    runtime = _FakeRuntime()
+    runtime.state = HarnessState.IDLE
+    flushed = False
+
+    async def _flush() -> None:
+        nonlocal flushed
+        flushed = True
+
+    sc = _make_controller(runtime, flush_pending_board_survey_callback=_flush)
+    await sc._on_idle_settled()
+    assert sc._idle_followup_task is not None
+    runtime.state = HarnessState.RUNNING
+    await sc._idle_followup_task
+    assert flushed is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.level1
+async def test_cancel_detaches_idle_followup_before_abort() -> None:
+    """Cancel must stop a blocked idle flush so teardown cannot hang on send."""
+    runtime = _FakeRuntime()
+    runtime.state = HarnessState.IDLE
+    flush_started = asyncio.Event()
+
+    async def blocked_flush() -> None:
+        flush_started.set()
+        await asyncio.Event().wait()
+
+    sc = _make_controller(runtime, flush_pending_board_survey_callback=blocked_flush)
+    await sc._on_idle_settled()
+    followup = sc._idle_followup_task
+    assert followup is not None
+    await flush_started.wait()
+    try:
+        await asyncio.wait_for(sc.cancel_agent(), timeout=0.5)
+        assert followup.cancelled()
+        assert sc._idle_followup_task is None
+        assert runtime.abort_calls == [True]
+    finally:
+        followup.cancel()
+        await asyncio.gather(followup, return_exceptions=True)
 
 
 # ----------------------------------------------------------------------

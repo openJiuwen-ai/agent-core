@@ -19,5 +19,5 @@ All created tasks enter `pending`; tasks with unfinished dependencies appear as 
 
 ## Required Workflow
 
-1. **Before creating**: when setting `assignee_display_name`, the owner must already exist and must not be the leader (`spawn_teammate` first); you MUST call `view_task` to inspect the current task board — prevents duplicates, surfaces missing dependencies, and reveals reusable task IDs
+1. **Before creating**: the team must already be `build_team`'d (with no team-context, the first team tool must be `build_team` — never `create_task` first); when setting `assignee_display_name`, the owner must already exist and must not be the leader (`spawn_teammate` first); you MUST call `view_task` to inspect the current task board — prevents duplicates, surfaces missing dependencies, and reveals reusable task IDs
 2. **After creating, before putting members to work**: call `view_task` again to verify titles, dependencies, and assignees. Only then `send_message(to="*")` so members can `claim_task` (shared pool or their reserved pending tasks)

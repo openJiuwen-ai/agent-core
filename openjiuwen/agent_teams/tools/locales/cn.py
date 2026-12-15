@@ -262,7 +262,11 @@ STRINGS: dict[str, str] = {
     "send_message.final_report": (
         "仅在思辨结束、以名册中 Leader 的真实 member_name 作为字符串收件人发送最终要点汇报时设为 true；"
         "不要把 'leader' 当作角色别名（仅当它确实是该 member_name 时才有效），也不要使用数组或广播，"
-        "普通沟通保持 false"
+        "普通沟通保持 false；该最终汇报不受思辨互发上限约束，触顶后仍可发送"
+    ),
+    "send_message.debate_invite": (
+        "仅思辨分支启动讨论时设为 true：系统据此显式登记思辨轮（邀请、计次与单次收束）。"
+        "任务派单、进度汇报、收口通报等一切业务消息保持 false"
     ),
     "send_message.error_leader_to_user": "Leader 不能 send_message 给 'user'。请直接用普通回复输出给用户。",
     "send_message.error_content_too_long": (
