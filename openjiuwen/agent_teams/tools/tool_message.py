@@ -237,6 +237,8 @@ class _SendMessageBase(TeamTool, ABC):
                 tasks = await self._team.task_manager.get_tasks_by_assignee(to)
                 target_tasks = {task.task_id: task.updated_at for task in tasks if task.status in ACTIVE_TASKS}
             options["meta"] = {MODE_KEY: mode, "target_tasks": target_tasks}
+        elif to != USER_PSEUDO_MEMBER_NAME:
+            options["meta"] = {"delivery_source": "default"}
         await self._auto_start_members()
         if to != USER_PSEUDO_MEMBER_NAME:
             await self._wake_recipients([to])
