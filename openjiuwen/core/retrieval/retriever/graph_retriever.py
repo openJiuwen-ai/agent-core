@@ -383,6 +383,7 @@ class GraphRetriever(Retriever):
         top_k: int = 5,
         score_threshold: Optional[float] = None,
         mode: Literal["vector", "sparse", "hybrid"] = "hybrid",
+        filters: Optional[Any] = None,
         **kwargs,
     ) -> List[RetrievalResult]:
         """
@@ -393,6 +394,7 @@ class GraphRetriever(Retriever):
             top_k: Number of results to return
             score_threshold: Score threshold
             mode: Retrieval mode (must be compatible with index_type)
+            filters: Optional metadata filter conditions forwarded to chunk retrieval
             **kwargs: Additional parameters (may include graph_hops, etc.)
 
         Returns:
@@ -417,6 +419,7 @@ class GraphRetriever(Retriever):
             top_k=top_k,
             score_threshold=effective_threshold,
             mode=mode,
+            filters=filters,
         )
 
         logger.info(
@@ -428,6 +431,7 @@ class GraphRetriever(Retriever):
             chunks=chunk_results,
             topk=top_k,
             mode=mode,
+            filters=filters,
             max_length=graph_hops,
         )
         return expanded_results
@@ -439,6 +443,7 @@ class GraphRetriever(Retriever):
         triples: Optional[List[RetrievalResult]] = None,
         topk: Optional[int] = None,
         mode: Literal["vector", "sparse", "hybrid"] = "hybrid",
+        filters: Optional[Any] = None,
         **kwargs,
     ) -> List[RetrievalResult]:
         """
@@ -450,6 +455,7 @@ class GraphRetriever(Retriever):
             triples: Optional pre-fetched triples (if None, will fetch from chunks)
             topk: Final return count
             mode: Retrieval mode
+            filters: Optional metadata filter conditions forwarded to fallback sparse retrieval
 
         Returns:
             List of expanded retrieval results
@@ -463,6 +469,7 @@ class GraphRetriever(Retriever):
                     query=query,
                     top_k=topk or 5,
                     mode="sparse",
+                    filters=filters,
                 )
                 return fallback[:topk] if topk else fallback
             return []
