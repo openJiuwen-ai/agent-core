@@ -66,6 +66,7 @@ from openjiuwen.core.events.builtins.event_types.turn import (
     TurnStartInput,
     TurnStartOutput,
 )
+from openjiuwen.core.events.builtins.handler_ops.tool_ops import bind_turn_start_context
 from openjiuwen.core.events.types import Event, SessionContext
 from openjiuwen.core.foundation.llm import BaseMessage, SystemMessage
 from openjiuwen.core.foundation.tool import Tool, ToolCard
@@ -277,6 +278,7 @@ _DEFAULT_DIRECT_TOOL_NAMES = frozenset(
 
 
 _ROUND_BOUNDARY = object()
+_TURN_START_FAILED = "turn_start_failed"
 
 FreshInputContextFactory = Callable[[], AbstractAsyncContextManager[None]]
 
@@ -3292,19 +3294,20 @@ class DeepAgent(BaseAgent):
         bus = Runner.get_extension_bus()
         if bus is None:
             return
-        output = cast(
-            TurnStartOutput,
-            await bus.trigger(
-                Event(
-                    TURN_START,
-                    TurnStartInput(
-                        turn_id=turn_state.turn_id,
-                        text=str(ctx.inputs.query),
+        with bind_turn_start_context(ctx):
+            output = cast(
+                TurnStartOutput,
+                await bus.trigger(
+                    Event(
+                        TURN_START,
+                        TurnStartInput(
+                            turn_id=turn_state.turn_id,
+                            text=str(ctx.inputs.query),
+                        ),
                     ),
+                    session,
                 ),
-                session,
-            ),
-        )
+            )
         if output.turn_id != turn_state.turn_id:
             raise_error(
                 StatusCode.EVENTS_PAYLOAD_INVALID,
@@ -4471,6 +4474,7 @@ class DeepAgent(BaseAgent):
         proposal_succeeded = False
         proposal_result = None
         next_work = None
+        binding_new_turn = False
         self._invoke_active = True
         try:
             coordinator, controller = await self.prepare_interaction_task_loop(session)
@@ -4495,11 +4499,11 @@ class DeepAgent(BaseAgent):
                 AgentCallbackEvent.BEFORE_INVOKE,
                 AgentCallbackEvent.AFTER_INVOKE,
             ):
-                await self._bind_turn_state(
-                    ctx,
-                    session,
-                    is_resume_input,
+                binding_new_turn = (
+                    work.kind == "user" and work.reset_loop and not work.is_follow_up and not is_resume_input
                 )
+                await self._bind_turn_state(ctx, session, is_resume_input)
+                binding_new_turn = False
                 await self._sync_expert_role_attachment(invoke_inputs, session)
                 if is_resume_input:
                     result = await self._run_single_round_invoke(
@@ -4546,7 +4550,7 @@ class DeepAgent(BaseAgent):
         except Exception as exc:
             logger.exception("[DeepAgent] interaction round execution failed")
             return RoundOutcome(
-                error_code="round_execution_error",
+                error_code=_TURN_START_FAILED if binding_new_turn else "round_execution_error",
                 error_message=str(exc) or "interaction round execution failed",
             )
         finally:
@@ -5326,6 +5330,26 @@ class DeepAgent(BaseAgent):
             logger.debug("[DeepAgent] unable to emit ordered round boundary", exc_info=True)
             return False
 
+    async def _emit_turn_start_failure(self, message: str, session: Session) -> None:
+        """Only an independent user turn can end the stream with an error answer."""
+        async with self._interaction_control_lock:
+            # The normal idle check also counts this round and may enqueue Goal work.
+            record = self._load_goal_record_locked()
+            shared = (
+                self._event_manager.has_pending_work()
+                or (record is not None and record.status is GoalStatus.ACTIVE)
+                or (self.loop_controller is not None and self.loop_controller.has_follow_up())
+            )
+        if not shared and self._react_agent is not None:
+            try:
+                await self._write_round_result_to_stream({"result_type": "error", "output": message}, session)
+                return
+            except Exception:
+                logger.exception("[DeepAgent] failed to write turn start error")
+        self._emit_interaction_event(
+            InteractionEvent.execution_error(code="round_execution_error", message=message)
+        )
+
     async def _execute_round(self, work: RoundWorkItem) -> None:
         if not self._is_interaction_running():
             return
@@ -5362,7 +5386,9 @@ class DeepAgent(BaseAgent):
                 continuation_enqueued = True
                 self._notify_work()
             round_succeeded = outcome.error_code is None
-            if outcome.error_code is not None:
+            if outcome.error_code == _TURN_START_FAILED:
+                await self._emit_turn_start_failure(outcome.error_message or "", session)
+            elif outcome.error_code is not None:
                 self._emit_interaction_event(
                     InteractionEvent.execution_error(
                         code=outcome.error_code,
