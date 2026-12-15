@@ -839,23 +839,36 @@ class ContextEngine:
     def _load_state_from_session(context: ModelContext, session: Session, history_messages: List[BaseMessage] = None):
         if not session:
             return
+
+        if not hasattr(context, "load_state"):
+            return
+
         states = None
         if hasattr(session, "get_state"):
             states = session.get_state("context")
         elif hasattr(session, "_inner"):
             states = getattr(session, "_inner").get_state("context") if session else None
 
+        seeding = history_messages is not None
         if states is None:
-            return
-
-        if not hasattr(context, "load_state"):
-            return
-
-        if history_messages is not None:
+            if not seeding:
+                return
+            # A session without any persisted context state: persist the seed
+            # itself so a later create_context for the same id (without
+            # history) finds it instead of rebuilding an empty buffer.
+            states = {context.context_id(): {"messages": history_messages}}
+        elif seeding:
             context_id = context.context_id()
-            states[context_id]["messages"] = history_messages
+            # Seed a fresh state entry when this context was not persisted yet;
+            # other contexts' saved states must not block seeding.
+            states.setdefault(context_id, {})["messages"] = history_messages
 
+        # Validate through the context BEFORE persisting: a load_state failure
+        # (e.g. a non-BaseMessage entry) must not leave a poisoned seeded
+        # entry behind in the session state.
         context.load_state(states)
+        if seeding:
+            ContextEngine._save_state_to_session(session, states)
 
     @staticmethod
     def _save_state_to_session(session, states: dict):
