@@ -1,7 +1,7 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 
-from typing import Any
+from typing import Any, List, Optional
 
 from pydantic import ConfigDict
 
@@ -172,32 +172,48 @@ class AssistantMessageChunk(AssistantMessage, BaseMessageChunk):
                     arguments=tc.arguments,
                     index=tc.index,
                     response_item_id=tc.response_item_id,
+                    provider_index=tc.provider_index,
                 ))
 
         if other.tool_calls:
             for incoming in other.tool_calls:
-                if merged_tool_calls:
-                    last = merged_tool_calls[-1]
-                    same_id = (last.id and incoming.id and last.id == incoming.id) or (not last.id or not incoming.id)
-                    if (same_id and hasattr(last, 'type') and last.type == 'function'
-                            and hasattr(incoming, 'type') and incoming.type == 'function'):
-                        merged_tool_calls[-1] = ToolCall(
-                            id=last.id or incoming.id,
-                            type=last.type or incoming.type,
-                            name=(last.name if last.name else incoming.name) or "",
-                            arguments=(last.arguments or "") + (incoming.arguments or ""),
-                            index=last.index,
-                            response_item_id=last.response_item_id or incoming.response_item_id,
-                        )
-                        continue
-                # otherwise, push as a new tool_call
+                target = self._find_tool_call_position(merged_tool_calls, incoming)
+                if target is not None:
+                    existing = merged_tool_calls[target]
+                    merged_tool_calls[target] = ToolCall(
+                        id=existing.id or incoming.id,
+                        type=existing.type or incoming.type,
+                        name=(existing.name if existing.name else incoming.name) or "",
+                        arguments=(existing.arguments or "") + (incoming.arguments or ""),
+                        index=existing.index if existing.index is not None else incoming.index,
+                        response_item_id=existing.response_item_id or incoming.response_item_id,
+                        # A fragment may be the first frame that carries an
+                        # index; keep it so later fragments can match.
+                        provider_index=(
+                            existing.provider_index
+                            if existing.provider_index is not None
+                            else incoming.provider_index
+                        ),
+                    )
+                    continue
+                # otherwise, push as a new tool_call. Unique provider indexes
+                # are preserved so later fragments can find the call even when
+                # calls are established out of order. A missing or colliding
+                # index is normalized to the list position; the provider's
+                # original value stays in provider_index.
+                new_index = incoming.provider_index
+                if new_index is None or any(
+                        existing.provider_index == new_index or existing.index == new_index
+                        for existing in merged_tool_calls):
+                    new_index = len(merged_tool_calls)
                 merged_tool_calls.append(ToolCall(
                     id=incoming.id,
                     type=incoming.type,
                     name=incoming.name,
                     arguments=incoming.arguments,
-                    index=len(merged_tool_calls),
+                    index=new_index,
                     response_item_id=incoming.response_item_id,
+                    provider_index=incoming.provider_index,
                 ))
 
         merged_finish_reason = other.finish_reason if other.finish_reason != "null" else self.finish_reason
@@ -238,6 +254,68 @@ class AssistantMessageChunk(AssistantMessage, BaseMessageChunk):
                 else self.provider_content
             ),
         )
+
+    @staticmethod
+    def _find_tool_call_position(
+            calls: List[ToolCall],
+            incoming: ToolCall,
+    ) -> Optional[int]:
+        """Return the position of the tool call that ``incoming`` continues.
+
+        Streaming providers identify a call by ``id`` or ``index``. Parallel
+        calls can interleave, so the matching entry is not necessarily the last
+        one. Only ``provider_index`` identifies a call: a renumbered ``index``
+        is local bookkeeping and must not be matched. When several calls share
+        one provider index, the provider is reusing the value and it no longer
+        identifies a call.
+        """
+        if not calls or incoming.type != "function":
+            return None
+
+        if incoming.provider_index is not None:
+            candidates = []
+            for position, existing in enumerate(calls):
+                if existing.type != "function":
+                    continue
+                if existing.provider_index != incoming.provider_index:
+                    continue
+                if existing.id and incoming.id and existing.id != incoming.id:
+                    continue
+                candidates.append(position)
+            if len(candidates) == 1:
+                return candidates[0]
+            if not candidates:
+                # The call was established without an index and only later
+                # frames carry one. Match the local position, but only when
+                # the value is unambiguous; a reused provider index that was
+                # renumbered must not be matched this way.
+                by_local_index = []
+                for position, existing in enumerate(calls):
+                    if existing.type != "function":
+                        continue
+                    if existing.provider_index is not None:
+                        continue
+                    local_index = existing.index if existing.index is not None else position
+                    if local_index != incoming.provider_index:
+                        continue
+                    if existing.id and incoming.id and existing.id != incoming.id:
+                        continue
+                    by_local_index.append(position)
+                if len(by_local_index) == 1:
+                    return by_local_index[0]
+
+        if incoming.id:
+            for position, existing in enumerate(calls):
+                if existing.type == "function" and existing.id == incoming.id:
+                    return position
+
+        # No index or id match: an id-less fragment continues the last call,
+        # which is the pre-index behavior. A fragment that carries a new id
+        # starts a new call.
+        last = calls[-1]
+        if last.type == "function" and (not incoming.id or not last.id):
+            return len(calls) - 1
+        return None
 
     def carries_output_token(self) -> bool:
         """Return whether this chunk carries model output rather than stream framing.

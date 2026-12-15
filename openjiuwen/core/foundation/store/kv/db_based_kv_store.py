@@ -40,6 +40,9 @@ from openjiuwen.core.foundation.store.base_kv_store import (
 
 EXCLUSIVE_EXPIRY_KEY = "exclusive_expiry"
 EXCLUSIVE_VALUE_KEY = "exclusive_value"
+EXCLUSIVE_VALUE_TYPE_KEY = "exclusive_value_type"
+_EXCLUSIVE_TYPE_BYTES = "bytes"
+_EXCLUSIVE_TYPE_STR = "str"
 
 
 def _blocks_exclusive_takeover(stored_expiry: object, now: float) -> bool:
@@ -172,10 +175,26 @@ class DbBasedKVStore(BaseKVStore):
                         return False
                 expire_at = now + expiry if expiry else None
                 encoded_value = self._encode_value(value)
-                val = json.dumps({EXCLUSIVE_VALUE_KEY: encoded_value, EXCLUSIVE_EXPIRY_KEY: expire_at})
+                value_type = _EXCLUSIVE_TYPE_BYTES if isinstance(value, bytes) else _EXCLUSIVE_TYPE_STR
+                val = json.dumps(
+                    {
+                        EXCLUSIVE_VALUE_KEY: encoded_value,
+                        EXCLUSIVE_EXPIRY_KEY: expire_at,
+                        EXCLUSIVE_VALUE_TYPE_KEY: value_type,
+                    }
+                )
                 stmt = self._get_upsert_stmt(key, val)
                 await session.execute(stmt)
                 return True
+
+    def _decode_exclusive_value(self, result_dict: dict) -> str | bytes:
+        raw_value = result_dict.get(EXCLUSIVE_VALUE_KEY, "")
+        if not isinstance(raw_value, str):
+            return raw_value
+        if result_dict.get(EXCLUSIVE_VALUE_TYPE_KEY) == _EXCLUSIVE_TYPE_BYTES:
+            return self._decode_value(raw_value)
+        # Preserve literal strings for explicit str entries and legacy untagged envelopes.
+        return raw_value
 
     async def get(self, key: str) -> str | bytes | None:
         await self._create_table_if_not_exist()
@@ -189,7 +208,7 @@ class DbBasedKVStore(BaseKVStore):
                 if not isinstance(result_dict, dict):
                     return rec.value
                 if EXCLUSIVE_EXPIRY_KEY in result_dict:
-                    return result_dict.get(EXCLUSIVE_VALUE_KEY, "")
+                    return self._decode_exclusive_value(result_dict)
             except json.JSONDecodeError:
                 pass
             return self._decode_value(rec.value)

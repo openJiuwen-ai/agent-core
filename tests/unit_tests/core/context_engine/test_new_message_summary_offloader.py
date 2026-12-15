@@ -4,6 +4,7 @@
 # pylint: disable=protected-access
 
 import asyncio
+import importlib.util
 import json
 import sys
 import types
@@ -17,35 +18,62 @@ def _mock_urlencode(value, **kwargs):
     return value
 
 
-oauthlib_module = types.ModuleType("oauthlib")
-oauthlib_common_module = types.ModuleType("oauthlib.common")
-oauthlib_common_module.urlencode = _mock_urlencode
-oauthlib_module.common = oauthlib_common_module
-sys.modules.setdefault("oauthlib", oauthlib_module)
-sys.modules.setdefault("oauthlib.common", oauthlib_common_module)
+def _install_stub_if_missing(module_name: str, installer) -> None:
+    """Install fallback sys.modules stubs only when the real package is absent.
 
-openai_module = types.ModuleType("openai")
-openai_module.BaseModel = BaseModel
-sys.modules.setdefault("openai", openai_module)
+    Unconditional sys.modules.setdefault() at collection time hijacks real
+    installed optional packages before they are imported, breaking other tests
+    on the same pytest-xdist worker (e.g. patching dashscope.MultiModalConversation.call).
+    """
+    if module_name in sys.modules:
+        return
+    try:
+        if importlib.util.find_spec(module_name) is not None:
+            return
+    except (ImportError, ValueError):
+        pass
+    installer()
 
-dashscope_module = types.ModuleType("dashscope")
-dashscope_module.MultiModalConversation = type("MultiModalConversation", (), {})
-dashscope_module.VideoSynthesis = type("VideoSynthesis", (), {})
-dashscope_api_entities_module = types.ModuleType("dashscope.api_entities")
-dashscope_response_module = types.ModuleType("dashscope.api_entities.dashscope_response")
-dashscope_response_module.DashScopeAPIResponse = type("DashScopeAPIResponse", (), {})
-dashscope_api_entities_module.dashscope_response = dashscope_response_module
-dashscope_module.api_entities = dashscope_api_entities_module
-dashscope_common_module = types.ModuleType("dashscope.common")
-dashscope_constants_module = types.ModuleType("dashscope.common.constants")
-dashscope_constants_module.REQUEST_TIMEOUT_KEYWORD = "timeout"
-dashscope_common_module.constants = dashscope_constants_module
-dashscope_module.common = dashscope_common_module
-sys.modules.setdefault("dashscope", dashscope_module)
-sys.modules.setdefault("dashscope.api_entities", dashscope_api_entities_module)
-sys.modules.setdefault("dashscope.api_entities.dashscope_response", dashscope_response_module)
-sys.modules.setdefault("dashscope.common", dashscope_common_module)
-sys.modules.setdefault("dashscope.common.constants", dashscope_constants_module)
+
+def _install_oauthlib_stub() -> None:
+    oauthlib_module = types.ModuleType("oauthlib")
+    oauthlib_common_module = types.ModuleType("oauthlib.common")
+    oauthlib_common_module.urlencode = _mock_urlencode
+    oauthlib_module.common = oauthlib_common_module
+    sys.modules.setdefault("oauthlib", oauthlib_module)
+    sys.modules.setdefault("oauthlib.common", oauthlib_common_module)
+
+
+def _install_openai_stub() -> None:
+    openai_module = types.ModuleType("openai")
+    openai_module.BaseModel = BaseModel
+    sys.modules.setdefault("openai", openai_module)
+
+
+def _install_dashscope_stub() -> None:
+    dashscope_module = types.ModuleType("dashscope")
+    dashscope_module.MultiModalConversation = type("MultiModalConversation", (), {})
+    dashscope_module.VideoSynthesis = type("VideoSynthesis", (), {})
+    dashscope_api_entities_module = types.ModuleType("dashscope.api_entities")
+    dashscope_response_module = types.ModuleType("dashscope.api_entities.dashscope_response")
+    dashscope_response_module.DashScopeAPIResponse = type("DashScopeAPIResponse", (), {})
+    dashscope_api_entities_module.dashscope_response = dashscope_response_module
+    dashscope_module.api_entities = dashscope_api_entities_module
+    dashscope_common_module = types.ModuleType("dashscope.common")
+    dashscope_constants_module = types.ModuleType("dashscope.common.constants")
+    dashscope_constants_module.REQUEST_TIMEOUT_KEYWORD = "timeout"
+    dashscope_common_module.constants = dashscope_constants_module
+    dashscope_module.common = dashscope_common_module
+    sys.modules.setdefault("dashscope", dashscope_module)
+    sys.modules.setdefault("dashscope.api_entities", dashscope_api_entities_module)
+    sys.modules.setdefault("dashscope.api_entities.dashscope_response", dashscope_response_module)
+    sys.modules.setdefault("dashscope.common", dashscope_common_module)
+    sys.modules.setdefault("dashscope.common.constants", dashscope_constants_module)
+
+
+_install_stub_if_missing("oauthlib", _install_oauthlib_stub)
+_install_stub_if_missing("openai", _install_openai_stub)
+_install_stub_if_missing("dashscope", _install_dashscope_stub)
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.context_engine import ContextEngineConfig
@@ -626,4 +654,17 @@ class TestMessageSummaryOffloader:
             offloader = MessageSummaryOffloader(adaptive_config)
 
         offloader._validate_config()
+
+    @staticmethod
+    def test_install_stub_if_missing_skips_installed_packages():
+        """Fallback stubbing must not hijack real installed packages in sys.modules."""
+        called = []
+        with patch("importlib.util.find_spec", return_value=object()):
+            _install_stub_if_missing("_fake_installed_optional_pkg", lambda: called.append(True))
+        assert called == []
+
+        with patch("importlib.util.find_spec", return_value=None):
+            _install_stub_if_missing("_fake_missing_optional_pkg", lambda: called.append(True))
+        assert called == [True]
+
 

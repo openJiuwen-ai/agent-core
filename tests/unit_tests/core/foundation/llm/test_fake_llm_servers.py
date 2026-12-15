@@ -2,9 +2,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Self-test of the shared fake model server, through the real model clients.
 
-The fault tests also record what agent-core does today when a stream breaks.
-Some of that is a known gap that a later change fixes on purpose: a Responses
-stream that ends without ``response.completed`` counts as a finished answer.
+The fault tests also record what agent-core does when a stream breaks. A
+Responses stream that ends without ``response.completed`` is an error; a Chat
+stream that misses only ``data: [DONE]`` still counts as a finished answer.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.foundation.llm import Model, ModelClientConfig, ModelRequestConfig
 from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
+from openjiuwen.core.foundation.llm.utils.responses_utils import ResponsesStreamInterruptedError
 from tests.unit_tests.fixtures.fake_llm_servers import (  # noqa: F401  (fake_model_server is a fixture)
     REDACTED,
     FakeModelServer,
@@ -187,19 +188,28 @@ async def test_cut_stream_keeps_the_text_already_sent_and_then_fails(fake_model_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("api_mode", _PROTOCOLS)
-async def test_stream_without_closing_event_counts_as_finished_today(fake_model_server, api_mode):
-    # Chat still got its finish and usage chunks; only ``data: [DONE]`` is
-    # missing. Known gap for Responses: no finish reason and no usage, yet no
-    # error. A later change makes this an error that is retried.
+async def test_chat_stream_without_done_marker_still_finishes(fake_model_server):
+    # Chat still got its finish and usage chunks; only ``data: [DONE]`` is missing.
     fake_model_server.add_reply(text="Hello", fault=StreamFault.no_closing_event())
 
-    message = await _call(_model(api_mode), stream=True)
+    message = await _call(_model(), stream=True)
 
-    total_tokens = message.usage_metadata.total_tokens if message.usage_metadata else None
-    assert (message.content, message.finish_reason, total_tokens) == (
-        ("Hello", "null", None) if api_mode else ("Hello", "stop", 15)
-    )
+    assert (message.content, message.finish_reason, message.usage_metadata.total_tokens) == ("Hello", "stop", 15)
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_without_closing_event_fails(fake_model_server):
+    # Without response.completed the reply may be cut short, so it is an error, not a finished answer.
+    fake_model_server.add_reply(text="Hello", fault=StreamFault.no_closing_event())
+    received: list[str] = []
+
+    with pytest.raises(BaseError) as caught:
+        await _stream_text(_model("responses"), received)
+
+    assert "".join(received) == "Hello"
+    assert caught.value.status == StatusCode.MODEL_CALL_FAILED
+    assert isinstance(caught.value.__cause__, ResponsesStreamInterruptedError)
+    assert caught.value.__cause__.reason == ResponsesStreamInterruptedError.MISSING_CLOSING_EVENT
 
 
 @pytest.mark.asyncio

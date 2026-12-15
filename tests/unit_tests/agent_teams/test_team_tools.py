@@ -3,6 +3,7 @@
 
 """Unit tests for team_tools module"""
 
+import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -2316,6 +2317,8 @@ class TestSendMessageTool:
         assert result.success is True
         assert result.data["type"] == "message"
         assert result.data["to"] == "member2"
+        message = await agent_team.db.message.get_message(result.data["message_id"])
+        assert json.loads(message.meta) == {"delivery_source": "default"}
 
     @pytest.mark.asyncio
     @pytest.mark.level1

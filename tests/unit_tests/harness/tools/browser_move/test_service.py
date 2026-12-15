@@ -8,13 +8,17 @@ from __future__ import annotations
 import asyncio
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from mcp.types import CallToolResult, ImageContent
 
+from openjiuwen.harness.tools.browser_move.clients.stdio_client import BrowserMoveStdioClient
 from openjiuwen.harness.tools.browser_move.playwright_runtime.config import (
     BrowserInstanceConfig,
     BrowserRunGuardrails,
+    build_playwright_mcp_config,
 )
 from openjiuwen.harness.tools.browser_move.playwright_runtime.profiles import BrowserProfile
 from openjiuwen.harness.tools.browser_move.playwright_runtime.service import BrowserService
@@ -501,6 +505,43 @@ def test_run_task_once_uses_fresh_worker_conversation_ids() -> None:
     assert seen_conversation_ids[0] != seen_conversation_ids[1]
     assert all(isinstance(value, str) and value for value in seen_conversation_ids)
     assert seen_request_ids == ["req-1", "req-1"]
+
+
+@pytest.mark.parametrize("image_input_supported", [False, True])
+def test_worker_gets_screenshot_images_only_when_the_browser_model_accepts_images(
+    image_input_supported: bool,
+) -> None:
+    # The worker that browser_task starts is a plain ReActAgent with no
+    # BrowserRuntimeRail; the rail hands the service its image-support answer.
+    service = _make_service()
+    service.browser_agent = object()
+    service.image_input_supported = image_input_supported
+    client = BrowserMoveStdioClient(build_playwright_mcp_config())
+    screenshot = CallToolResult(content=[ImageContent(type="image", data="iVBORw0KGgo=", mimeType="image/png")])
+    client._session = SimpleNamespace(call_tool=AsyncMock(return_value=screenshot))
+    worker_results = []
+
+    async def worker_takes_screenshot(agent, inputs):
+        del agent, inputs
+        worker_results.append(await client.call_tool("browser_take_screenshot", {}))
+        return {"output": '{"ok": true, "final": "done", "page": {"url": "", "title": ""}, "error": null}'}
+
+    async def run_worker_then_call_outside_it():
+        await service.run_task_once(task="Read the code on the page", session_id="session-1", request_id="req-1")
+        return await client.call_tool("browser_take_screenshot", {})
+
+    with patch(
+        "openjiuwen.harness.tools.browser_move.playwright_runtime.service.Runner.run_agent",
+        worker_takes_screenshot,
+    ):
+        outside_result = _run(run_worker_then_call_outside_it())
+
+    if image_input_supported:
+        assert worker_results[0].data["multimodal"][0]["data_url"] == "data:image/png;base64,iVBORw0KGgo="
+    else:
+        assert worker_results[0] == "[image content: image/png, 12 base64 chars]"
+    # Outside the worker run, the server config decides again.
+    assert outside_result.data["multimodal"][0]["data_url"] == "data:image/png;base64,iVBORw0KGgo="
 
 
 def test_ensure_managed_driver_started_reuses_healthy_existing_driver() -> None:

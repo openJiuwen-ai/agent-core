@@ -82,9 +82,9 @@ class JsonResponseParser(BaseResponseParser):
                     return True
             return False
         
-        # Normalize content type for case-insensitive comparison
-        content_type_lower = content_type.lower()
-        
+        # Extract media type (strip parameters such as "; charset=utf-8") and normalize case
+        media_type = content_type.split(';', 1)[0].strip().lower()
+
         # Standard JSON content types (exact match)
         json_content_types = [
             'application/json',
@@ -92,17 +92,17 @@ class JsonResponseParser(BaseResponseParser):
             'text/x-json',
             'application/javascript',
         ]
-        if content_type_lower in json_content_types:
+        if media_type in json_content_types:
             return True
-        
+
         # RFC 6839 structured syntax suffix: +json (e.g., application/video+json)
-        if content_type_lower.endswith('+json'):
+        if media_type.endswith('+json'):
             return True
-        
+
         # Legacy check for 'application/json' or 'text/json' as substring
-        if 'application/json' in content_type_lower or 'text/json' in content_type_lower:
+        if 'application/json' in media_type or 'text/json' in media_type:
             return True
-        
+
         return False
 
     def parse(self, response_data: bytes, encoding: Optional[str] = None, **kwargs) -> Dict[str, Any]:
@@ -139,6 +139,17 @@ class TextResponseParser(BaseResponseParser):
 
     def can_parse(self, content_type: str, status_code: int, **kwargs) -> bool:
         """Check if this is a text response"""
+        # If no Content-Type but status is OK, check Accept header
+        if not content_type:
+            if status_code == 200:
+                accept = kwargs.get('Accept', '').lower()
+                if 'text/' in accept or 'html' in accept or 'xml' in accept:
+                    return True
+            return False
+
+        # Extract media type (strip parameters such as "; charset=utf-8") and normalize case
+        media_type = content_type.split(';', 1)[0].strip().lower()
+
         # Common text content types
         text_content_types = [
             'text/plain',
@@ -154,22 +165,16 @@ class TextResponseParser(BaseResponseParser):
         ]
 
         # Exact match
-        if content_type in text_content_types:
+        if media_type in text_content_types:
             return True
 
         # Generic text/* types
-        if content_type.startswith('text/'):
+        if media_type.startswith('text/'):
             return True
 
         # XML types
-        if 'xml' in content_type and 'json' not in content_type:
+        if 'xml' in media_type and 'json' not in media_type:
             return True
-
-        # If no Content-Type but status is OK, check Accept header
-        if not content_type and status_code == 200:
-            accept = kwargs.get('Accept', '').lower()
-            if 'text/' in accept or 'html' in accept or 'xml' in accept:
-                return True
 
         return False
 

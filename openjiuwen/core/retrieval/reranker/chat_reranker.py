@@ -26,8 +26,10 @@ class ChatReranker(StandardReranker):
 
     end_point = "/chat/completions"
     doc_template = "<Document>: {doc}"
-    system_instruct = "Judge whether the Document meets the requirements based on the Query and the Instruct provided. "
-    'Note that the answer can only be "yes" or "no".'
+    system_instruct = (
+        "Judge whether the Document meets the requirements based on the Query and the Instruct provided. "
+        'Note that the answer can only be "yes" or "no".'
+    )
 
     def __init__(
         self,

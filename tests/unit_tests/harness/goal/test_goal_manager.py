@@ -510,6 +510,25 @@ async def test_active_usage_accounting_flushes_elapsed_time(
 
 
 @pytest.mark.asyncio
+async def test_accumulate_usage_is_committed_immediately() -> None:
+    harness = ManagerHarness(output_attached=False)
+
+    goal = await harness.manager.set("write a report")
+    assert harness.session.commit_count == 1
+
+    await harness.manager.begin_attempt(goal_id=goal.goal_id, revision=goal.revision)
+    assert harness.session.commit_count == 2
+
+    await harness.manager.accumulate_usage(
+        goal_id=goal.goal_id,
+        revision=goal.revision,
+        input_tokens=5,
+        output_tokens=7,
+    )
+    assert harness.session.commit_count == 3
+
+
+@pytest.mark.asyncio
 async def test_clear_removes_goal_work_cancels_active_round_and_emits_snapshot() -> None:
     harness = ManagerHarness()
     goal = await harness.manager.set("write a report")

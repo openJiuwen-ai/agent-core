@@ -236,7 +236,10 @@ async def test_write_file_tool_updates_existing_file_after_read(sys_op, temp_dir
     assert res.data["type"] == "update"
     assert res.data["created"] is False
     assert res.data["original_file"] == "old content"
-    assert _FILE_READ_REGISTRY[file_path].content == "new content\n"
+    recorded = _FILE_READ_REGISTRY[file_path]
+    assert recorded.content is None
+    assert recorded.mtime_ns > 0
+    assert recorded.size_bytes > 0
 
 
 @pytest.mark.asyncio
@@ -600,6 +603,66 @@ async def test_grep_tool(sys_op, temp_dir):
     assert grep_res.success is True
     assert grep_res.data["count"] == 2
     assert "Other Line" not in grep_res.data["stdout"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("options", "expected"), [
+    ({}, "single file.txt:1:hello:7:world"),
+    ({"-n": False}, "single file.txt:hello:7:world"),
+    ({"-A": 1}, "single file.txt:1:hello:7:world\nsingle file.txt-2-context"),
+    ({"output_mode": "count"}, "single file.txt:1"),
+    ({"output_mode": "files_with_matches"}, "single file.txt"),
+])
+async def test_grep_tool_labels_single_file_results(sys_op, temp_dir, options, expected):
+    if not shutil.which("rg"):
+        pytest.skip("ripgrep not found in PATH")
+
+    write_tool = WriteFileTool(sys_op)
+    grep_tool = GrepTool(sys_op)
+    file_path = os.path.join(temp_dir, "single file.txt")
+    written = await write_tool.invoke({"file_path": file_path, "content": "hello:7:world\ncontext\n"})
+    assert written.success
+
+    result = await grep_tool.invoke({"pattern": "hello", "path": file_path, **options})
+
+    assert result.success, result.error
+    assert grep_tool.render_for_llm(result) == expected
+    if options.get("output_mode") == "count":
+        assert result.data["numMatches"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("show_line_numbers", [True, False])
+async def test_grep_directory_context_uses_relative_paths(sys_op, temp_dir, show_line_numbers):
+    if not shutil.which("rg"):
+        pytest.skip("ripgrep not found in PATH")
+
+    subdir = os.path.join(temp_dir, "logs")
+    os.mkdir(subdir)
+    filename = "report-2026-final.txt"
+    written = await WriteFileTool(sys_op).invoke({
+        "file_path": os.path.join(subdir, filename),
+        "content": "before:8:detail\nneedle\nafter-9-detail\n",
+    })
+    assert written.success
+
+    tool = GrepTool(sys_op)
+    result = await tool.invoke({"pattern": "needle", "path": temp_dir, "-C": 1, "-n": show_line_numbers})
+
+    assert result.success, result.error
+    path = os.path.join("logs", filename)
+    if show_line_numbers:
+        assert tool.render_for_llm(result).splitlines() == [
+            f"{path}-1-before:8:detail",
+            f"{path}:2:needle",
+            f"{path}-3-after-9-detail",
+        ]
+    else:
+        assert tool.render_for_llm(result).splitlines() == [
+            f"{path}-before:8:detail",
+            f"{path}:needle",
+            f"{path}-after-9-detail",
+        ]
 
 
 @pytest.mark.asyncio

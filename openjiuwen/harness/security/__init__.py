@@ -1,26 +1,19 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""工具权限引擎与宿主注入（供 openjiuwen 与上层产品集成）。
+"""工具权限宿主注入与配置持久化（供 openjiuwen 与上层产品集成）。
 
-可运行示例见仓库 ``examples/permissions/permission_demo.py``::
+权限判定由 agent-security 的 ``agent_shield`` 负责；core 仅保留宿主回调契约与
+权限配置的持久化落盘。可运行示例见仓库 ``examples/permissions/permission_demo.py``::
 
     uv run python examples/permissions/permission_demo.py
+
+过渡期说明（P4 已收尾）：``permission_engine/`` 判定面已由 agent_shield manager 承接；
+ASK 展示编排宿主化为本目录 ``ask_presentation.py``（数据源 agent_shield +
+``shell_path_context``），引擎目录与 5 个 shim 随本批删除。
 """
 
-from openjiuwen.harness.security.permission_engine.toolguard.builtin_rules import (
-    get_package_builtin_rules_path,
-    inline_package_command_rules,
-    load_package_command_rules,
-)
-from openjiuwen.harness.security.permission_engine.fileguard.sensitive_paths import (
-    load_package_sensitive_paths,
-    merge_package_sensitive_paths,
-)
-from openjiuwen.harness.security.permission_engine.core import (
-    PermissionEngine,
-    build_permission_interrupt_rail,
-)
-from openjiuwen.harness.security.permission_engine.host import (
+from openjiuwen.harness.security.factory import build_permission_interrupt_rail
+from openjiuwen.harness.security.host import (
     PermissionConfirmationRequest,
     PermissionConfirmationResult,
     PermissionSceneHook,
@@ -28,15 +21,15 @@ from openjiuwen.harness.security.permission_engine.host import (
     RequestPermissionConfirmationHook,
     ToolPermissionHost,
 )
-from openjiuwen.harness.security.permission_engine.models import (
+from openjiuwen.harness.security.models import (
     ApprovalOverrideEntry,
     PermissionConfirmResponse,
     PermissionLevel,
     PermissionResult,
     PermissionsSection,
 )
-
-from openjiuwen.harness.security.permission_engine.approve.persist_rule_merge import (
+from openjiuwen.harness.security.patterns import (
+    build_command_allow_pattern,
     merge_external_directory_allow_into_permissions,
     merge_file_guard_access_allows,
     merge_file_guard_path_rule,
@@ -44,23 +37,14 @@ from openjiuwen.harness.security.permission_engine.approve.persist_rule_merge im
     persist_cli_trusted_directory,
     write_permissions_section_to_agent_config_yaml,
 )
-from openjiuwen.harness.security.permission_engine.toolguard.pattern_matchers import (
-    build_command_allow_pattern,
-)
 
 __all__ = [
-    "get_package_builtin_rules_path",
-    "inline_package_command_rules",
-    "load_package_command_rules",
-    "load_package_sensitive_paths",
-    "merge_package_sensitive_paths",
     "PermissionConfirmationRequest",
     "PermissionConfirmationResult",
     "PermissionConfirmResponse",
     "PermissionSceneHook",
     "PermissionSceneHookInput",
     "RequestPermissionConfirmationHook",
-    "PermissionEngine",
     "ApprovalOverrideEntry",
     "PermissionLevel",
     "PermissionResult",

@@ -1552,6 +1552,7 @@ class TeamBackend:
             content=approval_payload,
             to_member_name=member_name,
             protocol="json",
+            meta={"delivery_source": "system"},
         )
         if not message_id:
             team_logger.error("Failed to persist tool approval for {} / {}", member_name, tool_call_id)
@@ -1769,6 +1770,7 @@ class TeamBackend:
             msg_id = await self.message_manager.send_message(
                 content=t("team.shutdown_request_content"),
                 to_member_name=member_name,
+                meta={"delivery_source": "system"},
             )
             if not msg_id:
                 team_logger.warning(f"Failed to send shutdown request message to member {member_name}")
@@ -1860,7 +1862,8 @@ class TeamBackend:
             team_logger.info(f"Reset {reset_count} tasks from member {member_name}")
 
         success = await self.message_manager.send_message(
-            content=t("team.cancel_request_content"), to_member_name=member_name
+            content=t("team.cancel_request_content"), to_member_name=member_name,
+            meta={"delivery_source": "system"},
         )
         if not success:
             team_logger.error(f"Failed to send cancel request message to member {member_name}")
@@ -2412,6 +2415,7 @@ class TeamBackend:
             success = await self.message_manager.send_message(
                 content=content,
                 to_member_name=task.assignee,
+                meta={"delivery_source": "system"},
             )
             if not success:
                 team_logger.warning(f"Failed to send cancellation notification to assignee {task.assignee}")

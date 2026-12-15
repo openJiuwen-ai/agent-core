@@ -40,7 +40,7 @@ class BlackboxLLM(Module):
             params.append(self.system_prompt)
         return params
 
-    def forward(self, x: Variable, tools=None, temperature=0.75, file_path="", memory=[]) -> Variable:
+    def forward(self, x: Variable, tools=None, temperature=0.75, file_path="", memory=None) -> Variable:
         """
         Perform an LLM call.
 
@@ -49,10 +49,12 @@ class BlackboxLLM(Module):
         :return: The output variable.
         :rtype: Variable
         """
+        if memory is None:
+            memory = []
         return self.llm_call(x, tools, temperature, file_path, memory)
 
     @retry(stop=stop_after_attempt(5), wait=wait_fixed(1), retry=retry_if_exception_type(Exception), reraise=True)
-    async def async_forward(self, x: Variable, tools=None, temperature=0.75, file_path="", memory=[]) -> Variable:
+    async def async_forward(self, x: Variable, tools=None, temperature=0.75, file_path="", memory=None) -> Variable:
         """
         Perform an LLM call.
 
@@ -61,4 +63,6 @@ class BlackboxLLM(Module):
         :return: The output variable.
         :rtype: Variable
         """
+        if memory is None:
+            memory = []
         return await self.llm_call.async_forward(x, tools, temperature, file_path, memory)

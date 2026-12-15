@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.extension.errors import OperationError, operation_error
 from openjiuwen.core.extension.install_report import PackageInstallState
-from openjiuwen.core.extension.ordering import topological_order
+from openjiuwen.core.extension.ordering import order_key, topological_order
 from openjiuwen.core.extension.schema.manifest import Manifest, PackageDependency
 from openjiuwen.core.extension.schema.records import ActivePackageRecord
 from openjiuwen.core.extension.versions import parse_version, specifier_matches
@@ -43,11 +43,13 @@ def resolve_install_set(
     host_version: str | None,
     *,
     external_packages: Sequence[PackageInstallState] = (),
+    conflict_detection: bool = False,
 ) -> ResolveInstallResult:
     """Decide install order from manifests and the packages already active.
 
     An id that is already active is rejected. Two candidates with the same id
-    reject the whole batch.
+    reject the whole batch. With conflict detection enabled, disabled
+    packages are stored separately and cannot satisfy active dependencies.
     """
     duplicates = _duplicate_ids(candidates)
     if duplicates:
@@ -61,15 +63,22 @@ def resolve_install_set(
     active_by_id = {record.package_id: record for record in active}
     rejected: dict[str, OperationError] = {}
     pool: dict[str, Manifest] = {}
+    disabled: list[Manifest] = []
     for manifest in candidates:
-        error = _direct_rejection(manifest, active_by_id, host_version)
+        deferred = conflict_detection and not manifest.enable
+        error = _direct_rejection(manifest, active_by_id, host_version, defer_activation=deferred)
         if error is None:
-            pool[manifest.package_id] = manifest
+            if deferred:
+                disabled.append(manifest)
+            else:
+                pool[manifest.package_id] = manifest
         else:
             rejected[manifest.package_id] = error
 
     dependency_facts = dict(active_by_id)
     for item in external_packages:
+        if conflict_detection and item.pending and item.pending.get("enable") is False:
+            continue
         version = item.dependency_version
         if version is not None and item.package_id not in dependency_facts:
             dependency_facts[item.package_id] = _DependencyVersion(version)
@@ -97,7 +106,8 @@ def resolve_install_set(
         RejectedPackage(package_id, error)
         for package_id, error in sorted(rejected.items(), key=lambda item: item[0])
     )
-    return ResolveInstallResult(fatal=None, ordered=tuple(ordered), rejected=rejected_rows)
+    disabled.sort(key=lambda manifest: order_key(manifest.package_id))
+    return ResolveInstallResult(fatal=None, ordered=(*disabled, *ordered), rejected=rejected_rows)
 
 
 def evaluate_reload(
@@ -203,6 +213,8 @@ def _direct_rejection(
     manifest: Manifest,
     active_by_id: Mapping[str, ActivePackageRecord],
     host_version: str | None,
+    *,
+    defer_activation: bool,
 ) -> OperationError | None:
     existing = active_by_id.get(manifest.package_id)
     if existing is not None:
@@ -212,6 +224,11 @@ def _direct_rejection(
             package_id=manifest.package_id,
             display_name=display,
         )
+    return None if defer_activation else check_host_compatibility(manifest, host_version)
+
+
+def check_host_compatibility(manifest: Manifest, host_version: str | None) -> OperationError | None:
+    """Check an enabled package against the version of its owning host."""
     if manifest.requires_host is not None:
         if host_version is None:
             return operation_error(
@@ -364,6 +381,7 @@ def _manifest_from_report(
 
 def build_startup_plan(
     manifests: Sequence[Manifest], active_packages: Sequence[PackageInstallState],
+    *, conflict_detection: bool = False,
 ) -> StartupInstallPlan:
     """Choose one version per global id and detect cycles across all domains."""
     selected: dict[str, Manifest] = {}
@@ -382,6 +400,8 @@ def build_startup_plan(
     for state in active_packages:
         if state.package_id in rejected:
             continue
+        if conflict_detection and state.pending and state.pending.get("enable") is False:
+            continue
         manifest, error = _manifest_from_report(state, exact)
         if error is not None:
             rejected[state.package_id] = error
@@ -390,7 +410,11 @@ def build_startup_plan(
             selected[state.package_id] = manifest
     # Host version is checked by the actual owning process, not by the process scanning first.
     structural = tuple(replace(item, requires_host=None) for item in selected.values())
-    result = resolve_install_set(structural, (), None)
+    result = resolve_install_set(structural, (), None, conflict_detection=conflict_detection)
     rejected.update((item.package_id, item.error) for item in result.rejected)
-    return StartupInstallPlan(tuple(selected[item.package_id] for item in result.ordered),
-                              tuple(RejectedPackage(key, value) for key, value in sorted(rejected.items())))
+    # In conflict-aware startup the newest disabled version wins selection,
+    # but it needs neither an activation nor a pending report operation.
+    ordered = tuple(selected[item.package_id] for item in result.ordered if item.enable or not conflict_detection)
+    return StartupInstallPlan(ordered, tuple(
+        RejectedPackage(key, value) for key, value in sorted(rejected.items())
+    ))

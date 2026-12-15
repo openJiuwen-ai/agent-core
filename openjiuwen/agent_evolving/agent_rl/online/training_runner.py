@@ -430,6 +430,7 @@ class TrainingRunner:
         active_policy: Callable[[], PolicySnapshot | Awaitable[PolicySnapshot]] | None = None,
         pending_min_score: float | None = None,
         auto_activate_lora: bool = True,
+        tmp_root: str = "",
     ) -> None:
         if not model_id.strip():
             raise build_error(StatusCode.AGENT_RL_SERVICE_PARAM_ERROR, error_msg="model_id is required")
@@ -466,6 +467,9 @@ class TrainingRunner:
         )
         self._active_policy = active_policy or PolicySnapshot
         self._auto_activate_lora = auto_activate_lora
+        # Empty keeps the executor's own default; the caller can point run
+        # directories at a larger volume without changing any default.
+        self._tmp_root = str(tmp_root or "").strip()
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._stop_requests: set[str] = set()
         self._lock = asyncio.Lock()
@@ -606,6 +610,7 @@ class TrainingRunner:
                 samples=samples,
                 init_lora_name=running.parent_lora_name,
                 init_lora_path=running.parent_lora_path,
+                tmp_root=self._tmp_root,
             )
             if re.fullmatch(rf"{re.escape(self._model_id)}:v[1-9][0-9]*", artifact.lora_name) is None:
                 raise build_error(

@@ -8,12 +8,15 @@ from concurrent.futures import ThreadPoolExecutor
 import httpx
 import pytest
 
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.foundation.llm.model_clients import create_model_client
 from openjiuwen.core.foundation.llm.model_clients.openai_account_model_client import (
     DEFAULT_OPENAI_ACCOUNT_BASE_URL,
     OpenAIAccountModelClient,
 )
 from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
+from openjiuwen.core.foundation.llm.utils.responses_utils import ResponsesStreamInterruptedError
 from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ModelRequestConfig, ProviderType
 
 
@@ -385,3 +388,50 @@ async def test_openai_account_invoke_wraps_429_as_model_call_failed():
         await client.invoke("hello")
 
     assert "rate limited" in str(error.value)
+
+
+_TEXT_THEN_NO_CLOSING_EVENT = 'event: response.output_text.delta\ndata: {"delta":"Hi"}\n\n'
+_TEXT_THEN_CANCELLED = (
+    'event: response.output_text.delta\ndata: {"delta":"Hi"}\n\n'
+    'event: response.cancelled\ndata: {"response":{"status":"cancelled"}}\n\n'
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["invoke", "stream"])
+@pytest.mark.parametrize(
+    ("body", "reason", "details"),
+    [
+        (_TEXT_THEN_NO_CLOSING_EVENT, ResponsesStreamInterruptedError.MISSING_CLOSING_EVENT, None),
+        (_TEXT_THEN_CANCELLED, None, {"should_retry": False}),
+    ],
+    ids=["no_closing_event", "cancelled"],
+)
+async def test_openai_account_broken_stream_fails_without_token_refresh(call, body, reason, details):
+    requests = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+    auth = _FakeOpenAIAccountAuthManager()
+    client = OpenAIAccountModelClient(
+        _request_config(),
+        _client_config(
+            openai_account_auth_manager=auth,
+            openai_account_transport=OpenAIAccountResponsesTransport(transport=httpx.MockTransport(handler)),
+        ),
+    )
+
+    with pytest.raises(BaseError) as error:
+        if call == "invoke":
+            await client.invoke("hello")
+        else:
+            async for _ in client.stream("hello"):
+                pass
+
+    assert error.value.status == StatusCode.MODEL_CALL_FAILED
+    assert getattr(error.value.__cause__, "reason", None) == reason
+    assert error.value.__cause__.details == details
+    assert len(requests) == 1
+    assert auth.calls == [False]
