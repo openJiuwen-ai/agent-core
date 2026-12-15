@@ -86,6 +86,7 @@ async def test_group_mention_selects_delivery_without_discarding(group, monkeypa
         expected = choice if choice in ("steer", "follow_up") else "legacy"
         assert feedback["mode"] == (expected if busy else "direct")
         assert feedback["handled"] is True
+        assert feedback["state"] == "submitted"
         assert await group.db.message.get_broadcast_read_at("group", "alice") == 10
     else:
         group.host.deliver_input.assert_not_awaited()
