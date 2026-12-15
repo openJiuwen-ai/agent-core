@@ -83,11 +83,7 @@ class StandardReranker(Reranker):
         result_dict = dict.fromkeys(doc_ids, 0.0)
         output = response_data.get("output", response_data) or {}
         results = output.get("results")
-<<<<<<< Updated upstream
-        if not results:
-=======
         if results is None:
->>>>>>> Stashed changes
             raise build_error(
                 StatusCode.RETRIEVAL_RERANKER_REQUEST_CALL_FAILED,
                 error_msg="rerank response does not contain 'results' field",
