@@ -252,7 +252,10 @@ def root_to_path(nested_path: str, source: dict, create_if_absent: bool = False)
 
         elif isinstance(path, int):
             if isinstance(current, list):
-                if path >= len(current):
+                if path < 0:
+                    if abs(path) > len(current):
+                        return (None, None)
+                elif path >= len(current):
                     if not create_if_absent:
                         return (None, None)
                     while len(current) <= path:
@@ -260,8 +263,10 @@ def root_to_path(nested_path: str, source: dict, create_if_absent: bool = False)
 
                 if is_last:
                     return (path, current)
-                if not create_if_absent and current[path] is None:
-                    return (None, None)
+                if current[path] is None:
+                    if not create_if_absent:
+                        return (None, None)
+                    current[path] = [] if isinstance(paths[i + 1], int) else {}
                 current = current[path]
             else:
                 return (None, None)
