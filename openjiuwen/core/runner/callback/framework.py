@@ -904,7 +904,8 @@ class AsyncCallbackFramework:
         through the original value unchanged.  Registered filters are applied to
         each callback (``SKIP`` skips it, ``STOP`` ends processing, ``MODIFY``
         replaces its arguments), and callbacks registered with ``once=True`` are
-        disabled after they run.  If every callback is skipped or stopped before
+        claimed before invocation, including failed or cancelled invocations.
+        If every callback is skipped or stopped before
         any runs, :data:`_TRANSFORM_NOOP` is returned.
 
         Args:
@@ -947,11 +948,13 @@ class AsyncCallbackFramework:
             )
             narrowed_args, narrowed_kwargs = _narrow_call(callback, final_args, final_kwargs)
             _inject_session_if_needed(callback, narrowed_args, narrowed_kwargs)
-            result = await callback(*narrowed_args, **narrowed_kwargs)
-
-            # Handle once-only callbacks
+            # Claim without yielding after filters: another trigger may hold the
+            # same snapshot while this invocation is suspended in the callback.
+            if not info.enabled:
+                continue
             if info.once:
                 info.enabled = False
+            result = await callback(*narrowed_args, **narrowed_kwargs)
         return result
 
     async def register(
