@@ -17,6 +17,10 @@ The tools of the [browser sub-agent](../subagents/browser_agent.md) (Playwright 
 | `ListDirTool` | List directory contents. |
 | `GrepTool` | Search file contents using regular expressions (ripgrep). |
 
+In POSIX sandboxes, `GrepTool` looks for `rg` on the sandbox's PATH. If `rg`
+is missing, basic searches use the sandbox's `grep`. File-type filters and
+multiline searches require `rg`.
+
 ### Code Execution
 
 | Tool | Description |

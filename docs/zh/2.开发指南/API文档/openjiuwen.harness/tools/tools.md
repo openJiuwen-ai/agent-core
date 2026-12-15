@@ -19,6 +19,9 @@ DeepAgent 内置工具实现。所有工具通过 Rails 或 `create_deep_agent()
 | `GrepTool` | 基于正则表达式的文件内容搜索 |
 | `ListDirTool` | 列出目录内容 |
 
+在 POSIX 沙箱中，`GrepTool` 从沙箱的 PATH 查找 `rg`。缺少 `rg` 时，
+普通搜索使用沙箱里的 `grep`。文件类型过滤和多行搜索需要 `rg`。
+
 ### Shell 工具
 
 | 工具 | 说明 |
