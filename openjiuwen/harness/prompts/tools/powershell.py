@@ -70,8 +70,10 @@ DESCRIPTION: Dict[str, str] = {
         " - `timeout` 单位为秒，默认 300，默认上限 3600\n"
         " - 尽量提供简洁清晰的 `description`\n"
         " - `max_output_chars` 控制前台输出；受管后台任务只返回有界摘录，不附文件路径\n"
-        " - 用 `run_in_background=true` 请求立即后台，不要追加 `&`。已启用的自动阈值同样适用于 false 或不传。"
-        "只有带待完成任务 ID 的回执才对应完成通知，兼容路径只返回 PID\n"
+        " - 用 `run_in_background=true` 立即转后台，不要追加 `&`。"
+        "收到带任务 ID 的后台启动回执后，系统会自动通知结果。"
+        "继续处理不依赖该结果的工作，否则结束本轮。不要轮询、休眠等待或重复执行。"
+        "仅返回 PID 时不会自动通知。\n"
         " - 不要用 PowerShell 去替代专用工具，除非用户明确要求："
         "文件搜索用 glob，不要用 `Get-ChildItem -Recurse`；内容搜索用 grep，"
         "不要用 `Select-String`；读文件用 read_file，不要用 `Get-Content`；"
@@ -172,9 +174,10 @@ DESCRIPTION: Dict[str, str] = {
         "be provided\n"
         " - `max_output_chars` controls foreground output. Managed background results "
         "include only a bounded excerpt without an output file path\n"
-        " - Request immediate background execution with `run_in_background=true`; do not append `&`. "
-        "False or omission still follows any configured threshold. A pending task ID indicates "
-        "a future notification; a legacy PID alone does not\n"
+        " - Set `run_in_background=true` to start in the background. Do not append `&`. "
+        "A background task ID means you will be notified on completion. "
+        "Continue independent work or end the turn. Do not poll, sleep, or rerun the command. "
+        "A PID alone means no notification.\n"
         " - Avoid using PowerShell for tasks that have dedicated tools unless "
         "explicitly instructed: use glob instead of "
         "`Get-ChildItem -Recurse`; use grep instead of `Select-String`; use "
@@ -224,9 +227,15 @@ POWERSHELL_PARAMS: Dict[str, Dict[str, str]] = {
         ),
     },
     "run_in_background": {
-        "cn": "true 请求立即后台。false（默认）或不传仍服从已配置的自动转后台阈值；只有待完成的任务 ID 才对应完成通知。",
-        "en": "True requests immediate background execution. False (default) or omission still follows "
-              "any configured threshold. A pending task ID is required for completion notification.",
+        "cn": (
+            "无需立即获取结果时设为 true。设为 false 或省略时先在前台运行。"
+            "启用自动转后台时，前台等待达到阈值（默认 120 秒）后，未结束的命令可转入后台。原超时仍然有效。"
+        ),
+        "en": (
+            "Set true if you do not need the result immediately. Set false or omit to start in the foreground. "
+            "If enabled, automatic handoff can move a running command to the background after "
+            "the foreground wait (default 120 seconds). The original timeout still applies."
+        ),
     },
     "max_output_chars": {
         "cn": "前台输出字符上限，默认 20000。超限时可通过返回的文件路径读取，0 表示不限。受管后台结果只含有界摘录。",
