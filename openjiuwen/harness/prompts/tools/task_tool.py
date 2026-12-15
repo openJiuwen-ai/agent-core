@@ -66,9 +66,6 @@ Available subagent types and the tools they have access to:
 
 For each new task, specify a subagent_type parameter to select which subagent type to use. The value must
 exactly match one of the names listed above under "Available subagent types".
-When subagent_type is "browser_agent", you must also provide browser_capabilities as a list of additional
-capability categories selected from the browser capability catalog above. Use an empty list for a core-only
-browser task. Do not provide browser_capabilities for other subagent types.
 
 When NOT to use the task_tool:
 
@@ -135,7 +132,6 @@ task_tool 启动专门的子代理来自主处理复杂任务。每种子代理�
 {available_agents}
 
 每个新任务必须通过 subagent_type 参数选择子代理类型，且其值必须与上方「可用代理类型」列表中的名称完全一致。
-当 subagent_type 为 "browser_agent" 时，还必须指定 browser_capabilities，并从上方浏览器能力目录中选择额外能力类别。仅使用核心浏览器能力时传入空列表；其他子代理类型不要提供 browser_capabilities。
 
 何时不使用 task_tool：
 
@@ -187,10 +183,6 @@ TASK_TOOL_PARAMS: Dict[str, Dict[str, str]] = {
         "cn": "任务描述（必填，含目标、必要上下文、范围与读写权限、完成标准和输出要求）",
         "en": "Required task goal, relevant context, scope and read/write permissions, completion criteria, and output",
     },
-    "browser_capabilities": {
-        "cn": "浏览器子代理所需的额外能力类别列表；仅使用核心能力时传入空列表",
-        "en": "Additional capability categories required by browser_agent; use an empty list for core-only tasks",
-    },
 }
 
 
@@ -201,10 +193,6 @@ def get_task_tool_input_params(language: str = "cn") -> Dict[str, Any]:
         "subagent_type": {"type": "string", "description": TASK_TOOL_PARAMS["subagent_type"]["cn" if cn else "en"]},
         "task_description": {
             "type": "string", "description": TASK_TOOL_PARAMS["task_description"]["cn" if cn else "en"],
-        },
-        "browser_capabilities": {
-            "type": "array", "items": {"type": "string"},
-            "description": TASK_TOOL_PARAMS["browser_capabilities"]["cn" if cn else "en"],
         },
     }
     return {

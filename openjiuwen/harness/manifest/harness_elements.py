@@ -9,12 +9,11 @@ resolves them via ``ensure_builtin_elements_registered``.
 
 Import graph: ``harness.*`` + ``core.*`` only — never ``agent_teams``.
 Subagent names use the ``core.subagent.*`` prefix so they do not collide with
-Team's ``core.explore_agent`` / ``core.plan_agent`` / ``core.browser_agent``.
+Team's ``core.explore_agent`` / ``core.plan_agent`` providers.
 """
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 from openjiuwen.core.common.logging import logger
@@ -36,10 +35,6 @@ from openjiuwen.harness.rails.subagent.verification_rail import VerificationRail
 from openjiuwen.harness.rails.sys_operation_rail import SysOperationRail
 from openjiuwen.harness.rails.task_completion_rail import TaskCompletionRail
 from openjiuwen.harness.schema.config import DeepAgentConfig, SubAgentConfig
-from openjiuwen.harness.subagents.browser_agent import (
-    DEFAULT_BROWSER_AGENT_MAX_ITERATIONS,
-    build_browser_agent_config,
-)
 from openjiuwen.harness.subagents.code_agent import build_code_agent_config
 from openjiuwen.harness.subagents.explore_agent import build_explore_agent_config
 from openjiuwen.harness.subagents.plan_agent import build_plan_agent_config
@@ -61,7 +56,6 @@ SKILL_CREATE = "core.skill_create"
 
 SUBAGENT_EXPLORE = "core.subagent.explore_agent"
 SUBAGENT_PLAN = "core.subagent.plan_agent"
-SUBAGENT_BROWSER = "core.subagent.browser_agent"
 SUBAGENT_CODE = "core.subagent.code_agent"
 SUBAGENT_RESEARCH = "core.subagent.research_agent"
 SUBAGENT_VERIFICATION = "core.subagent.verification_agent"
@@ -305,37 +299,6 @@ def _common_kwargs(inp: SubAgentInput) -> dict[str, Any]:
     }
 
 
-class BrowserSubAgentInput(SubAgentInput):
-    """Browser sub-agent inputs: per-instance browser identity."""
-
-    max_iterations: int = param_field(
-        default=DEFAULT_BROWSER_AGENT_MAX_ITERATIONS,
-        description="Maximum task-loop iterations for the browser sub-agent.",
-    )
-    browser_key: str = param_field(default="", description="Browser identity key.")
-    browser_port: int = param_field(default=0, description="Managed Chrome debug port; 0 auto-allocates.")
-    browser_profile: str = param_field(default="", description="Managed browser profile name.")
-    browser_driver: str = param_field(default="", description="Driver mode: managed / remote / extension.")
-    browser_cdp_url: str = param_field(default="", description="Remote-mode CDP endpoint URL.")
-
-
-def _browser_instance_dict(inp: BrowserSubAgentInput) -> dict[str, Any] | None:
-    """Build a serializable browser-instance dict, or None for legacy behavior."""
-    if not any((inp.browser_key, inp.browser_port, inp.browser_profile, inp.browser_driver, inp.browser_cdp_url)):
-        return None
-    data: dict[str, Any] = {}
-    if inp.browser_key:
-        data["key"] = inp.browser_key
-    if inp.browser_port:
-        data["managed_port"] = inp.browser_port
-    if inp.browser_profile:
-        data["profile_name"] = inp.browser_profile
-    if inp.browser_cdp_url:
-        data["cdp_url"] = inp.browser_cdp_url
-    data["driver_mode"] = inp.browser_driver or ("remote" if inp.browser_cdp_url else "managed")
-    return data
-
-
 def build_explore_subagent(factory_kwargs: dict[str, Any], context: Any) -> Any:
     """Build explore sub-agent config; parent model from extras when present."""
     inp = SubAgentInput.resolve(factory_kwargs, context)
@@ -349,27 +312,6 @@ def build_plan_subagent(factory_kwargs: dict[str, Any], context: Any) -> Any:
     inp = SubAgentInput.resolve(factory_kwargs, context)
     spec = build_plan_agent_config(model=_parent_model(context), **_common_kwargs(inp))
     spec.factory_kwargs = {"auto_create_workspace": False}
-    return spec
-
-
-def build_browser_subagent(factory_kwargs: dict[str, Any], context: Any) -> Any:
-    """Build browser sub-agent config; skipped when parent model is absent."""
-    inp = BrowserSubAgentInput.resolve(factory_kwargs, context)
-    model = _parent_model(context)
-    if model is None:
-        logger.warning(
-            "[%s] skipped: no parent model on build context",
-            SUBAGENT_BROWSER,
-        )
-        return None
-    spec = build_browser_agent_config(model, **_common_kwargs(inp))
-    instance_dict = _browser_instance_dict(inp)
-    if instance_dict is None:
-        if not str(os.getenv("BROWSER_DRIVER") or "").strip():
-            os.environ["BROWSER_DRIVER"] = "managed"
-        spec.factory_kwargs = {"auto_create_workspace": False}
-    else:
-        spec.factory_kwargs = {"auto_create_workspace": False, "browser_instance": instance_dict}
     return spec
 
 
@@ -449,13 +391,6 @@ harness_element(
 )
 harness_element(
     kind=ElementKind.SUBAGENT,
-    name=SUBAGENT_BROWSER,
-    description="Browser automation sub-agent (core.subagent.*; no ObservabilityRail).",
-    input_model=BrowserSubAgentInput,
-    builder=build_browser_subagent,
-)
-harness_element(
-    kind=ElementKind.SUBAGENT,
     name=SUBAGENT_CODE,
     description="Code sub-agent (core.subagent.*; sys_operation=None by default).",
     input_model=SubAgentInput,
@@ -495,7 +430,6 @@ __all__ = [
     "SKILL_CREATE",
     "SUBAGENT_EXPLORE",
     "SUBAGENT_PLAN",
-    "SUBAGENT_BROWSER",
     "SUBAGENT_CODE",
     "SUBAGENT_RESEARCH",
     "SUBAGENT_VERIFICATION",

@@ -174,7 +174,6 @@ def _build_subagents(
 
     - **code_agent** — software engineering / coding tasks
     - **research_agent** — research / investigation tasks
-    - **browser_agent** — browser automation via Playwright
 
     Each is registered as a :class:`SubAgentConfig` so the
     ``SessionRail`` can materialise them on demand.
@@ -241,22 +240,6 @@ def _build_subagents(
         language="en",
     )
     subagents.append(research_spec)
-
-    # --- browser_agent ---
-    try:
-        from openjiuwen.harness.subagents.browser_agent import (
-            build_browser_agent_config,
-        )
-
-        browser_spec = build_browser_agent_config(
-            model, language="en"
-        )
-        subagents.append(browser_spec)
-    except Exception:  # noqa: BLE001
-        logger.debug(
-            "Browser subagent not available",
-            exc_info=True,
-        )
 
     return subagents
 
@@ -451,8 +434,7 @@ def create_agent(
       config is available)
     - ``SessionRail`` — async subagent spawning (auto-injected
       when subagents are present)
-    - Subagents — ``code_agent``, ``research_agent``,
-      ``browser_agent``
+    - Subagents — ``code_agent`` and ``research_agent``
     - MCP servers — from ``~/.openjiuwen/mcp.json``
     - Vision/Audio — conditional on environment variables
 
@@ -528,9 +510,8 @@ def create_agent(
         rails.append(_memory_rail)
 
     # --- SessionRail ---
-    # Enables spawning async subagent tasks (browser,
-    # code, research) in the background.  Automatically
-    # mounted by ``create_deep_agent`` when subagents are
+    # Enables spawning async subagent tasks (code and research) in the background.
+    # Automatically mounted by ``create_deep_agent`` when subagents are
     # present and ``enable_async_subagent=True``.
     # We do NOT add SessionRail manually here — it is
     # auto-injected by the factory.

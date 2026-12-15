@@ -22,13 +22,6 @@ from pydantic import Field, BaseModel
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.common.logging import logger
-
-try:
-    from openjiuwen.harness.tools.browser_move.playwright_runtime.browser_logging import (
-        browser_agent_log_info,
-    )
-except Exception:  # pragma: no cover - browser runtime is optional here
-    browser_agent_log_info = None
 from openjiuwen.core.common.security.user_config import UserConfig
 from openjiuwen.core.common.security.pii_mask import pii_preview
 from openjiuwen.core.foundation.prompt import PromptTemplate
@@ -1587,22 +1580,10 @@ class ReActAgent(BaseAgent):
                 logger.warning("Failed to render system message placeholder: %s", e)
 
     @staticmethod
-    def _is_browser_tool_name(tool_name: str) -> bool:
-        lowered_name = str(tool_name or "").lower()
-        return (
-                lowered_name.startswith("browser_")
-                or "browser_" in lowered_name
-                or lowered_name.startswith("mcp_playwright")
-        )
-
-    @staticmethod
     def _summarize_tool_args_for_log(tool_name: str, tool_args: Any) -> Any:
         """Redact high-risk tool arguments while keeping generic logs useful.
 
-        日志治理：原实现只对浏览器工具摘要，其余工具原样返回原始
-        args（"Executing tool ... with args" INFO 日志明文落盘，实测
-        celia_memory_store 的 content 携用户手机号/地址）。现在所有工具统一
-        走摘要：敏感键只留形态，其余自由文本只记录长度和类型。
+        日志治理：所有工具统一走摘要：敏感键只留形态，其余自由文本只记录长度和类型。
         """
         name = str(tool_name or "")
         lowered_name = name.lower()
@@ -1649,46 +1630,6 @@ class ReActAgent(BaseAgent):
         if not isinstance(parsed, dict):
             # 非 dict 参数（原始字符串等）：不打印内容，只留形态。
             return {"kind": type(parsed).__name__, "repr_length": len(str(parsed)), "redacted": True}
-
-        if lowered_name == "browser_batch_interact":
-            steps = parsed.get("steps") if isinstance(parsed.get("steps"), list) else []
-            op_counts: Dict[str, int] = {}
-            preview = []
-            value_keys = {
-                "value", "text", "choose_text", "option_text", "option_label",
-                "option_value", "label_value", "option_name", "values",
-            }
-            target_keys = {
-                "selector", "label", "placeholder", "role", "name", "testid",
-                "option_selector", "option_role", "year_selector", "month_selector", "day_selector",
-            }
-            for index, step in enumerate(steps[:10]):
-                if not isinstance(step, dict):
-                    preview.append({"index": index, "kind": type(step).__name__})
-                    continue
-                op = str(step.get("op") or "<missing>")
-                op_counts[op] = op_counts.get(op, 0) + 1
-                keys = {str(key) for key in step.keys()}
-                preview.append({
-                    "index": index,
-                    "op": op[:80],
-                    "target_keys": sorted(keys & target_keys),
-                    "value_keys_redacted": sorted(keys & value_keys),
-                })
-            for step in steps[10:]:
-                if isinstance(step, dict):
-                    op = str(step.get("op") or "<missing>")
-                    op_counts[op] = op_counts.get(op, 0) + 1
-            return {
-                "kind": "browser_batch_interact",
-                "step_count": len(steps),
-                "op_counts": dict(sorted(op_counts.items())),
-                "steps_preview": preview,
-                "truncated": len(steps) > len(preview),
-                "continue_on_error": bool(parsed.get("continue_on_error", False)),
-                "timeout_ms": parsed.get("timeout_ms"),
-                "global_timeout_ms": parsed.get("global_timeout_ms"),
-            }
 
         if "run_code" in lowered_name or "evaluate" in lowered_name:
             code = parsed.get("code") or parsed.get("script") or parsed.get("expression") or parsed.get("function")
@@ -1749,11 +1690,7 @@ class ReActAgent(BaseAgent):
         for tool_call in tool_calls:
             log_args = self._summarize_tool_args_for_log(tool_call.name, tool_call.arguments)
             tool_name = str(tool_call.name or "")
-            is_browser_tool = self._is_browser_tool_name(tool_name)
-            if is_browser_tool and browser_agent_log_info is not None:
-                browser_agent_log_info("Executing tool: %s with args: %s", tool_name, log_args)
-            else:
-                logger.info("Executing tool: %s with args: %s", tool_name, log_args)
+            logger.info("Executing tool: %s with args: %s", tool_name, log_args)
 
         results = await self.ability_manager.execute(
             ctx=ctx,

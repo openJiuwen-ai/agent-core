@@ -24,7 +24,6 @@
 | **McpClient** | MCP客户端基类。 |
 | **StdioClient** | 标准输入输出MCP客户端。 |
 | **SseClient** | SSE MCP客户端。 |
-| **PlaywrightClient** | Playwright MCP客户端。 |
 | **ToolAuthConfig** | 工具认证配置数据类。 |
 | **ToolAuthResult** | 工具认证结果数据类。 |
 | **AuthType** | 认证类型枚举。 |

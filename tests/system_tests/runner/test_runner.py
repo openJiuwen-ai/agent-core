@@ -20,7 +20,7 @@ from openjiuwen.core.workflow import Session
 from openjiuwen.core.single_agent import create_agent_session
 from openjiuwen.core.session.stream import OutputSchema
 from openjiuwen.core.foundation.tool import McpToolCard
-from openjiuwen.core.foundation.tool import SseClient, StdioClient, PlaywrightClient
+from openjiuwen.core.foundation.tool import SseClient, StdioClient
 from openjiuwen.core.foundation.tool import McpServerConfig
 from openjiuwen.core.workflow import Workflow
 from openjiuwen.core.workflow import WorkflowCard
@@ -522,90 +522,6 @@ class TestRunner(unittest.IsolatedAsyncioTestCase):
 
             return True
 
-    @unittest.skip("skip system test")
-    async def test_mcp_tools_playwright(self):
-        """
-        端到端测试 MCP-Playwright 工具生命周期：
-        连接 → 拉取工具 → 调用工具 → 移除服务器
-        全程仅 mock PlaywrightClient 四个公共方法，断言调用参数。
-        """
-        # -------------------- 预置数据 --------------------
-        mock_tools = [
-            McpToolCard(
-                name="browser_navigate",
-                server_name="my_server",
-                description="Navigate to a URL via Playwright",
-                input_params={
-                    "type": "object",
-                    "properties": {"url": {"type": "string", "description": "The URL to navigate to"}},
-                    "required": ["url"],
-                },
-            ),
-            McpToolCard(
-                name="browser_click",
-                server_name="my_server",
-                description="Click an element via Playwright",
-                input_params={
-                    "type": "object",
-                    "properties": {"selector": {"type": "string", "description": "CSS selector"}},
-                    "required": ["selector"],
-                },
-            ),
-        ]
-        mock_tool_result = "Navigated to https://example.com and clicked button"
-        test_inputs = {"url": "https://example.com"}
-
-        # -------------------- mock 配置 --------------------
-        with patch("openjiuwen.core.protocols.mcp.PlaywrightClient.connect", AsyncMock(return_value=True)), \
-                patch("openjiuwen.core.protocols.mcp.PlaywrightClient.disconnect", AsyncMock(return_value=True)), \
-                patch("openjiuwen.core.protocols.mcp.PlaywrightClient.list_tools",
-                      AsyncMock(return_value=mock_tools)), \
-                patch.object(PlaywrightClient, "call_tool", AsyncMock(return_value=mock_tool_result)) as mock_call_tool:
-            # -------------------- 服务器配置 --------------------
-            # 可以是 URL 或 StdioServerParameters，PlaywrightClient 内部自动识别
-            mcp_server_config = McpServerConfig(
-                server_name="playwright-mcp-server",
-                server_path="http://127.0.0.1:8931/sse",  # 实际不会发起网络，仅占位
-                client_type="playwright",
-            )
-
-            # -------------------- 添加到管理器 --------------------
-            ok_list = await Runner.resource_mgr.add_tool_servers([mcp_server_config])
-            assert ok_list[0].is_ok() == True
-
-            # -------------------- 工具列表校验 --------------------
-            server_tools = await Runner.resource_mgr.get_mcp_tool_infos(tool_server_name="playwright-mcp-server")
-            assert len(server_tools) == 2
-            assert server_tools[0].name == "playwright-mcp-server.browser_navigate"
-
-            # -------------------- Runner 拉取工具 --------------------
-            tools = await Runner.resource_mgr.get_mcp_tool_infos("playwright-mcp-server")
-            assert len(tools) == 2
-            first_tool = tools[0]
-            tool_id = first_tool.name
-
-            # -------------------- 调用工具 --------------------
-            tool = Runner.resource_mgr.get_tool(tool_id)
-            result = await tool.invoke(test_inputs)
-
-            # -------------------- 实例级调用断言 --------------------
-            mock_call_tool.assert_awaited_once_with(
-                tool_name="browser_navigate",
-                arguments=test_inputs,
-            )
-
-            # -------------------- 结果校验 --------------------
-            assert result and "error" not in str(result).lower()
-            if isinstance(result, dict) and "result" in result:
-                assert result["result"] == mock_tool_result
-
-            # -------------------- 移除服务器 --------------------
-            await Runner.resource_mgr.remove_mcp_server("playwright-mcp-server")
-            empty_tools = Runner.resource_mgr.get_mcp_tool_infos(tool_server_name="playwright-mcp-server")
-            assert empty_tools == None
-
-            return True
-        
     @unittest.skip("skip system test - requires network")
     async def test_connect_and_list_tools_with_query_ak(self):
         """End-to-end test: SSE client connection and tool listing with ak query parameter (set via env vars)."""

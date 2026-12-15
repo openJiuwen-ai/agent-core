@@ -14,5 +14,5 @@
 | [`workspace`](./openjiuwen.harness/workspace/workspace.md) | Workspace directory management (`Workspace`, `WorkspaceNode`). |
 | [`rails`](./openjiuwen.harness/rails/rails.md) | Built-in guardrails overview (16 rails). |
 | [`tools`](./openjiuwen.harness/tools/tools.md) | Built-in tools overview (27 tools). |
-| [`subagents`](./openjiuwen.harness/subagents/subagents.md) | Sub-agent factory functions (`create_browser_agent`, `create_code_agent`, `create_research_agent`). |
+| [`subagents`](./openjiuwen.harness/subagents/subagents.md) | Sub-agent factory functions (`create_code_agent`, `create_research_agent`). |
 | [`prompts`](./openjiuwen.harness/prompts/prompts.md) | Prompt assembly (`PromptMode`, `SystemPromptBuilder`, `PromptReport`, sanitizers). |

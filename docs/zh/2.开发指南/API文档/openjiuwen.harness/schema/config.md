@@ -197,5 +197,5 @@ DeepAgent 子智能体配置。
 | `prompt_mode` | `Optional[str]` | `None` | 提示词模式。为 None 时继承父智能体的模式 |
 | `enable_task_loop` | `bool` | `False` | 是否启用任务循环 |
 | `max_iterations` | `Optional[int]` | `None` | 最大迭代次数。为 None 时继承父智能体的值 |
-| `factory_name` | `Optional[str]` | `None` | 工厂函数名称（如 `"browser_agent"`） |
+| `factory_name` | `Optional[str]` | `None` | 工厂函数名称（如 `"code_agent"`） |
 | `factory_kwargs` | `dict[str, Any]` | `{}` | 传递给工厂函数的额外关键字参数 |

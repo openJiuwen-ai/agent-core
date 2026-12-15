@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Run a coordinator DeepAgent with browser, code, and mobile GUI subagents.
+"""Run a coordinator DeepAgent with code and mobile GUI subagents.
 
 The parent delegates via ``task_tool`` when a specialized subagent fits; otherwise it
 answers or plans directly. Routing hints come from subagent card descriptions and, by
@@ -11,8 +11,7 @@ Coordinator prompt controls (``examples/mobile_gui/.env``):
 - ``MOBILE_COORDINATOR_SYSTEM_PROMPT`` — full override; empty value disables extra text
 - ``MOBILE_COORDINATOR_DEFAULT_HINT=0`` — disable the built-in default hint
 
-Prerequisites match ``run_mobile_gui_agent.py``. ``browser_agent`` also needs Playwright
-/MCP configured like other browser examples.
+Prerequisites match ``run_mobile_gui_agent.py``.
 
 Run from repository root::
 
@@ -42,7 +41,6 @@ configure_import_paths()
 
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard  # noqa: E402
 from openjiuwen.harness.factory import create_deep_agent  # noqa: E402
-from openjiuwen.harness.subagents.browser_agent import build_browser_agent_config  # noqa: E402
 from openjiuwen.harness.subagents.code_agent import build_code_agent_config  # noqa: E402
 from openjiuwen.harness.subagents.mobile_gui_agent import build_mobile_gui_agent_config  # noqa: E402
 
@@ -79,12 +77,6 @@ async def main() -> None:
 
     sub_max_iter = env_int("OTHER_SUBAGENT_MAX_ITERATIONS", 25)
     subagents = [
-        build_browser_agent_config(
-            model=model,
-            workspace=None,
-            max_iterations=sub_max_iter,
-            language="en",
-        ),
         build_code_agent_config(
             model=model,
             workspace=None,
@@ -105,7 +97,7 @@ async def main() -> None:
             model=model,
             card=AgentCard(
                 name="coordinator_with_mobile",
-                description="DeepAgent with browser, code, and mobile GUI subagents.",
+                description="DeepAgent with code and mobile GUI subagents.",
             ),
             workspace=workspace_root,
             system_prompt=coordinator_system_prompt(),

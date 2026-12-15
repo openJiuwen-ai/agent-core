@@ -13,14 +13,14 @@ from openjiuwen.harness.tools.subagent.task_tool import TaskTool, create_task_to
 @pytest.mark.parametrize("language", ["cn", "en"])
 def test_default_tool_exposes_only_group_arguments(language):
     specs = [SimpleNamespace(agent_card=SimpleNamespace(name=name))
-             for name in ("general-purpose", "browser_agent", "verification_agent")]
+             for name in ("general-purpose", "research_agent", "verification_agent")]
     parent = SimpleNamespace(card=SimpleNamespace(id="parent"), deep_config=SimpleNamespace(subagents=specs))
     schema = create_task_tool(parent, "available", language)[0].card.input_params
     assert set(schema["properties"]) == {"action", "tasks", "task_ids", "timeout_s"}
     assert schema["required"] == ["action"]
     assert schema["additionalProperties"] is False
     assert schema["properties"]["tasks"]["items"]["properties"]["subagent_type"]["enum"] == [
-        "general-purpose", "browser_agent", "verification_agent",
+        "general-purpose", "research_agent", "verification_agent",
     ]
 
 
@@ -35,7 +35,35 @@ async def test_old_single_task_arguments_are_rejected():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["general-purpose", "browser_agent", "verification_agent"])
+async def test_browser_dispatch_is_permanently_rejected_without_creation():
+    from unittest.mock import MagicMock
+
+    parent = SimpleNamespace(
+        card=SimpleNamespace(id="parent"),
+        create_subagent=MagicMock(),
+    )
+    tool = TaskTool(ToolCard(id="tool", name="task_tool", description="test"), parent)
+
+    result = await tool.invoke(
+        {
+            "action": "dispatch",
+            "tasks": [{
+                "subagent_type": "browser_agent",
+                "task_description": "automate a page",
+                "browser_capabilities": ["unsafe_dev"],
+            }],
+        },
+        session=Session(session_id="parent"),
+        tool_call_id="browser",
+    )
+
+    assert not result.success
+    assert "permanently disabled" in result.error
+    parent.create_subagent.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["general-purpose", "research_agent", "verification_agent"])
 async def test_two_new_tasks_of_same_type_are_independent_and_parallel(kind):
     started = asyncio.Queue()
     gate = asyncio.Event()
@@ -44,7 +72,7 @@ async def test_two_new_tasks_of_same_type_are_independent_and_parallel(kind):
     def create(subagent_type, session_id, **kwargs):
         assert subagent_type == kind
         assert kwargs.pop("isolated") is True
-        assert kwargs == ({"browser_capabilities": []} if kind == "browser_agent" else {})
+        assert kwargs == {}
         child = SimpleNamespace(card=SimpleNamespace(id=session_id), cleaned=False)
 
         async def invoke(inputs):
@@ -62,9 +90,6 @@ async def test_two_new_tasks_of_same_type_are_independent_and_parallel(kind):
     tool = TaskTool(ToolCard(id="tool", name="task_tool", description="test"),
                     SimpleNamespace(card=SimpleNamespace(id="parent"), create_subagent=create))
     tasks = [{"subagent_type": kind, "task_description": name} for name in ("A", "B")]
-    if kind == "browser_agent":
-        for task in tasks:
-            task["browser_capabilities"] = []
     session = Session(session_id="parent")
     request = asyncio.create_task(tool.invoke(
         {"action": "dispatch", "tasks": tasks}, session=session, tool_call_id="batch",
