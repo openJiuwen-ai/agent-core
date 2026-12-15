@@ -321,6 +321,7 @@ def _evaluate_unary_op(node: ast.UnaryOp, runtime: dict) -> Any:
 
 
 _SEQ_MULT_TYPES = (list, tuple, str, bytes, bytearray)
+_MAX_POWER_EXPONENT = 100
 _MAX_LEFT_SHIFT_COUNT = 1000
 _SIMPLE_BIN_OPS = {
     ast.Add: operator.add,
@@ -335,11 +336,16 @@ _SIMPLE_BIN_OPS = {
 }
 
 
+def _is_non_bool_int(value: Any) -> bool:
+    """Return True when value is an integer and not a bool."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _check_sequence_mult_limit(left: Any, right: Any) -> None:
     """Reject sequence repetition that exceeds MAX_COLLECTION_SIZE."""
-    if isinstance(left, _SEQ_MULT_TYPES) and isinstance(right, int) and not isinstance(right, bool):
+    if isinstance(left, _SEQ_MULT_TYPES) and _is_non_bool_int(right):
         seq, count = left, right
-    elif isinstance(right, _SEQ_MULT_TYPES) and isinstance(left, int) and not isinstance(left, bool):
+    elif isinstance(right, _SEQ_MULT_TYPES) and _is_non_bool_int(left):
         seq, count = right, left
     else:
         return
@@ -350,44 +356,48 @@ def _check_sequence_mult_limit(left: Any, right: Any) -> None:
         )
 
 
+def _check_power_limit(left: Any, right: Any) -> None:
+    """Reject excessively large exponentiation counts."""
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)) and right > _MAX_POWER_EXPONENT:
+        raise build_error(
+            StatusCode.EXPRESSION_EVAL_ERROR,
+            error_msg="exponent too large in power operation",
+        )
+
+
 def _check_left_shift_limit(left: Any, right: Any) -> None:
     """Reject excessively large left-shift counts."""
-    if (
-        isinstance(left, int)
-        and isinstance(right, int)
-        and not isinstance(right, bool)
-        and right > _MAX_LEFT_SHIFT_COUNT
-    ):
+    if isinstance(left, int) and _is_non_bool_int(right) and right > _MAX_LEFT_SHIFT_COUNT:
         raise build_error(
             StatusCode.EXPRESSION_EVAL_ERROR,
             error_msg="shift count too large in left-shift operation",
         )
 
 
-# Handle binary operators
+_GUARDED_BIN_OPS = {
+    ast.Mult: (_check_sequence_mult_limit, operator.mul),
+    ast.Pow: (_check_power_limit, operator.pow),
+    ast.LShift: (_check_left_shift_limit, operator.lshift),
+}
+
+
 def _evaluate_bin_op(node: ast.BinOp, runtime: dict) -> Any:
+    """Evaluate a binary AST operation with resource-limit guards."""
     left = _evaluate_ast(node.left, runtime)
     right = _evaluate_ast(node.right, runtime)
 
-    simple_op = _SIMPLE_BIN_OPS.get(type(node.op))
+    op_type = type(node.op)
+    simple_op = _SIMPLE_BIN_OPS.get(op_type)
     if simple_op is not None:
         return simple_op(left, right)
-    if isinstance(node.op, ast.Mult):
-        _check_sequence_mult_limit(left, right)
-        return left * right
-    if isinstance(node.op, ast.Pow):
-        if isinstance(left, (int, float)) and isinstance(right, (int, float)) and right > 100:
-            raise build_error(
-                StatusCode.EXPRESSION_EVAL_ERROR,
-                error_msg="exponent too large in power operation",
-            )
-        return left ** right
-    if isinstance(node.op, ast.LShift):
-        _check_left_shift_limit(left, right)
-        return left << right
+    guarded = _GUARDED_BIN_OPS.get(op_type)
+    if guarded is not None:
+        guard_fn, op_fn = guarded
+        guard_fn(left, right)
+        return op_fn(left, right)
     raise build_error(
         StatusCode.EXPRESSION_EVAL_ERROR,
-        error_msg=f"unsupported binary operator: {type(node.op).__name__}",
+        error_msg=f"unsupported binary operator: {op_type.__name__}",
     )
 
 
