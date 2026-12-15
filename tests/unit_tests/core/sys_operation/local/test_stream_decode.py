@@ -15,6 +15,7 @@ import pytest
 
 from openjiuwen.core.sys_operation.local.utils import AsyncProcessHandler
 from openjiuwen.core.sys_operation.local.utils import StreamEventType
+from openjiuwen.core.sys_operation.local.utils import _SniffingIncrementalDecoder
 
 
 class _FakeStream:
@@ -40,7 +41,8 @@ async def _collect_stdout(chunks, chunk_size=8):
     handler = AsyncProcessHandler(process=_FakeProcess(), chunk_size=chunk_size,
                                   encoding="utf-8", timeout=5)
     stream = _FakeStream(chunks)
-    task = asyncio.create_task(handler._reader(stream, StreamEventType.STDOUT))
+    decoder = _SniffingIncrementalDecoder("utf-8")
+    task = asyncio.create_task(handler._reader(stream, StreamEventType.STDOUT, decoder))
     await task
     out = []
     while not handler._queue.empty():
