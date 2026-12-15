@@ -819,11 +819,29 @@ class TestWaitMethods:
             await asyncio.sleep(10)
 
         async with manager.task_group() as tg:
-            await manager.create_task(hang(), group="slow")
+            task = await manager.create_task(hang(), group="slow")
 
             with pytest.raises(TimeoutError):
                 await manager.wait_group("slow", timeout=0.05)
 
+            # The timeout cancels the wait only; the task itself keeps running.
+            assert task.status == TaskStatus.RUNNING
+            tg.cancel_scope.cancel()
+
+    @pytest.mark.asyncio
+    async def test_wait_group_timeout_with_return_exceptions(self, manager):
+        """return_exceptions=True returns the timeout as a result instead of raising"""
+
+        async def hang():
+            await asyncio.sleep(10)
+
+        async with manager.task_group() as tg:
+            await manager.create_task(hang(), group="slow")
+
+            results = await manager.wait_group("slow", timeout=0.05, return_exceptions=True)
+
+            assert len(results) == 1
+            assert isinstance(results[0], TimeoutError)
             tg.cancel_scope.cancel()
 
     @pytest.mark.asyncio

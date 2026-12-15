@@ -368,14 +368,21 @@ class TaskManager:
 
         Args:
             group: The group name to wait for
-            timeout: Optional timeout in seconds
+            timeout: Optional timeout in seconds. When it elapses the wait is
+                cancelled and TimeoutError is raised (with return_exceptions=True
+                it is returned as a result instead). The tasks themselves are
+                not cancelled.
             return_exceptions: If False (default), raise first exception and cancel
                               other tasks. If True, return exception objects instead
                               of raising them.
 
         Returns:
             List of results from all tasks in the group. If return_exceptions=True,
-            failed tasks will contain Exception objects.
+            failed tasks will contain Exception objects; a timeout is appended as
+            a TimeoutError object together with the results collected so far.
+
+        Raises:
+            TimeoutError: If timeout elapses and return_exceptions is False.
         """
         async with self._lock:
             task_ids = self.registry.get_group_task_ids(group)
@@ -386,26 +393,34 @@ class TaskManager:
         first_exception = None
 
         timeout_scope = anyio.fail_after(timeout) if timeout is not None else contextlib.nullcontext()
-        with timeout_scope:
-            async with anyio.create_task_group() as tg:
-                async def wait_one(task: Task) -> None:
-                    nonlocal first_exception
-                    if return_exceptions:
-                        try:
-                            result = await task.wait()
-                            results.append(result)
-                        except Exception as e:
-                            results.append(e)
-                    else:
-                        try:
-                            result = await task.wait()
-                            results.append(result)
-                        except Exception as e:
-                            first_exception = e
-                            raise
+        try:
+            with timeout_scope:
+                async with anyio.create_task_group() as tg:
+                    async def wait_one(task: Task) -> None:
+                        nonlocal first_exception
+                        if return_exceptions:
+                            try:
+                                result = await task.wait()
+                                results.append(result)
+                            except Exception as e:
+                                results.append(e)
+                        else:
+                            try:
+                                result = await task.wait()
+                                results.append(result)
+                            except Exception as e:
+                                first_exception = e
+                                raise
 
-                for task in tasks:
-                    tg.start_soon(wait_one, task)
+                    for task in tasks:
+                        tg.start_soon(wait_one, task)
+        except TimeoutError as exc:
+            # With return_exceptions=True the timeout must be a result, not a
+            # raised exception, matching wait_all. Exiting the scope above only
+            # cancels the waiters; the awaited tasks keep running.
+            if not return_exceptions:
+                raise
+            results.append(exc)
 
         # If we have an exception and return_exceptions=False, raise it
         if first_exception and not return_exceptions:
