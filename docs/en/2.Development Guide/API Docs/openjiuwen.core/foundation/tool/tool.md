@@ -169,7 +169,7 @@ Build a tool result that carries attachments for the model.
 **Parameters**:
 
 * **content** (str): The text the model reads as the tool's result.
-* **attachments** (Iterable[dict]): Items from `make_tool_image`.
+* **attachments** (Iterable[dict]): Items from `make_tool_image` or `make_tool_attachment`.
 * **success** (bool): Whether the call succeeded. Default value: `True`.
 * **error** (str, optional): The error text of a failed call. Default value: `None`.
 * **\*\*data**: More fields for `data`, for rails and hosts; the model doesn't read them.
@@ -180,7 +180,7 @@ Build a tool result that carries attachments for the model.
 
 **Exceptions**:
 
-* **BaseError**: `TOOL_ATTACHMENT_INVALID` when an attachment isn't an image item, or when `data` has a `multimodal` field.
+* **BaseError**: `TOOL_ATTACHMENT_INVALID` when an attachment isn't an item from `make_tool_image` or `make_tool_attachment`, or when `data` has a `multimodal` field.
 
 **Example**:
 
@@ -191,6 +191,46 @@ async def invoke(self, inputs, **kwargs):
     png = render_chart(inputs)  # bytes
     image = make_tool_image(png, source="chart", source_path="sales.png")
     return tool_output_with_attachments("Chart drawn.", [image])
+```
+
+## Files, audio and video in tool results
+
+A tool hands PDFs and other files, audio and video to the model the same way, with items from `make_tool_attachment`. A file or video goes in the tool result where the provider takes it there; audio, and video elsewhere, goes in a user message right after the tool results, and the tool result says so (see `ResponsesModelClient` in the LLM API docs). Otherwise, and in Chat mode, the model reads the file's text (a PDF, a text or code file, or a Word or Excel file) or a short note. Files that can't be read, and files, audio or video with no bytes, always go as a note. `ReActAgent` keeps an attachment's data only where its provider sends it, so after a switch to a model that takes it, earlier ones go as their text or a note.
+
+### make_tool_attachment
+
+```python
+def make_tool_attachment(data: bytes | str, *, mime_type: str | None = None, filename: str | None = None, source: str = "tool", source_path: str = "", text: str | None = None) -> dict
+```
+
+Build one attachment item for a tool result: an image, a file (such as a PDF), audio or video.
+
+**Parameters**:
+
+* **data** (bytes | str): The content as raw bytes, base64 text, or a `data:...;base64,` URL. Whitespace in text is removed. An http(s) URL is refused: the tool downloads the content itself.
+* **mime_type** (str, optional): The content's type, such as `"application/pdf"`. Without it, a data URL keeps its own type, and bytes and base64 text are recognised by their first bytes (images, PDF, WAV, MP3 with an ID3 tag, OGG, FLAC, MP4, 3GP, WebM); pass it for anything else, such as Word or text files, and for MKV, MOV or AVI video. Raw PCM audio goes as a note: send WAV.
+* **filename** (str, optional): The file name the provider is given. Default value: the last part of `source_path`, given the type's extension if it has none.
+* **source** (str): Who made the attachment. Default value: `"tool"`.
+* **source_path** (str): What the attachment is, such as a file path. Default value: `""`.
+* **text** (str, optional): What the model reads where the file can't go natively. By default, the text of a PDF, a text or code file, or a Word or Excel file; other files get a note. Ignored when there are no bytes. Default value: `None`.
+
+**Returns**:
+
+**dict**, the item, with `type` (`"file"`, `"audio"` or `"video"`), `source`, `source_path`, `mime_type`, `filename`, `data_url` and, when it has any, `text`; a file that can't be read has `unreadable` set to `True` instead. An image gives `make_tool_image`'s item.
+
+**Exceptions**:
+
+* **BaseError**: `TOOL_ATTACHMENT_INVALID` when the content or its type can't be used.
+
+**Example**:
+
+```python
+from openjiuwen.core.foundation.tool import make_tool_attachment, tool_output_with_attachments
+
+async def invoke(self, inputs, **kwargs):
+    pdf = export_report(inputs)  # bytes
+    report = make_tool_attachment(pdf, source="reports", source_path="q3.pdf")
+    return tool_output_with_attachments("Report exported.", [report])
 ```
 
 ## Auth
