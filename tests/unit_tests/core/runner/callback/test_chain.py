@@ -441,6 +441,80 @@ async def test_retry_on_exception():
 
 
 @pytest.mark.asyncio
+async def test_once_claimed_before_await_across_executions():
+    """A once callback claimed by a suspended chain execution must not be
+    re-run by a concurrent execution (claim happens before the await)."""
+    chain = CallbackChain()
+    calls = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def once_callback(**kwargs):
+        calls.append(1)
+        started.set()
+        await release.wait()
+        return "done"
+
+    chain.add(CallbackInfo(callback=once_callback, priority=0, once=True))
+
+    context = ChainContext(event="test", initial_args=(), initial_kwargs={})
+    t1 = asyncio.create_task(chain.execute(ChainContext(
+        event="test", initial_args=(), initial_kwargs={})))
+    await started.wait()
+    # Deterministic handshake: the claim flips `enabled` before the await, so
+    # polling it avoids any sleep-based race on slow event loop ticks. Bounded
+    # so an unfixed build fails the assertions instead of hanging forever.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5
+    while chain.callbacks[0].enabled and loop.time() < deadline:
+        await asyncio.sleep(0.01)
+    # A second execution must skip the claimed callback and finish at once;
+    # bounded so an unfixed build fails instead of hanging on the release.
+    r2 = await asyncio.wait_for(chain.execute(ChainContext(
+        event="test", initial_args=(), initial_kwargs={})), timeout=10)
+    release.set()
+    r1 = await t1
+
+    assert calls == [1]
+    assert r1.result == "done"
+    assert r2.result is None
+
+
+@pytest.mark.asyncio
+async def test_once_claim_survives_failure_and_retries():
+    """A claimed once callback stays disabled even when the invocation
+    raises (running once includes running unsuccessfully), while retry
+    attempts within the same execution still re-run it."""
+    chain = CallbackChain()
+    attempts = 0
+
+    async def flaky_once(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 2:
+            raise RuntimeError("first attempt fails")
+        return "ok"
+
+    chain.add(CallbackInfo(
+        callback=flaky_once, priority=0, once=True,
+        max_retries=2, retry_delay=0.01,
+    ))
+
+    context = ChainContext(event="test", initial_args=(), initial_kwargs={})
+    result = await chain.execute(context)
+    assert result.action == ChainAction.CONTINUE
+    assert result.result == "ok"
+    assert attempts == 2
+    assert not chain.callbacks[0].enabled
+
+    # A later execution must not re-run the claimed callback.
+    context2 = ChainContext(event="test", initial_args=(), initial_kwargs={})
+    result2 = await chain.execute(context2)
+    assert result2.result is None
+    assert attempts == 2
+
+
+@pytest.mark.asyncio
 async def test_timeout_triggers_rollback():
     """Test timeout triggers rollback after retries exhausted."""
     chain = CallbackChain()
