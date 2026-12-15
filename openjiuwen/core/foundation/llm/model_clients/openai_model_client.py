@@ -37,7 +37,10 @@ from openjiuwen.core.foundation.llm.model_clients.dashscope_media import (  # no
     DASHSCOPE_VOICE,
     DashScopeMediaMixin,
 )
-from openjiuwen.core.foundation.llm.model_clients.responses_model_client import ResponsesModelClient
+from openjiuwen.core.foundation.llm.model_clients.responses_model_client import (
+    RESPONSES_CLIENT_CACHE,
+    ResponsesModelClient,
+)
 from openjiuwen.core.foundation.llm.output_parsers.output_parser import BaseOutputParser
 from openjiuwen.core.foundation.llm.reasoning import (
     UNSET_REASONING,
@@ -424,10 +427,10 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
     # build/close). Shared across subclasses (OpenRouter/DashScope/DeepSeek) on
     # purpose: one cache per process.
     _client_cache: Dict[Tuple, "openai.AsyncOpenAI"] = {}
-    # The Responses-mode cache, owned by ResponsesModelClient. Both classes key
+    # The Responses-mode cache, the one ResponsesModelClient holds. Both classes key
     # it by the same ``connection_key``, so ``aclose``/``aclose_connections``
     # here keep closing the Responses clients for a config as well.
-    _responses_client_cache: SharedResponsesClients = ResponsesModelClient._responses_client_cache
+    _responses_client_cache: SharedResponsesClients = RESPONSES_CLIENT_CACHE
     # Set once the deprecation warning for the Responses hand-off has been logged.
     _responses_hand_off_warned: bool = False
 

@@ -39,6 +39,12 @@ from openjiuwen.core.runner.callback import trigger
 from openjiuwen.core.runner.callback.events import LLMCallEvents
 
 
+# Process-wide cache of long-lived httpx clients for API-key Responses calls, borrowed by each per-call
+# transport and keyed by ``connection_key``, with one client per event loop. ResponsesModelClient and
+# OpenAIModelClient both hold this one object, so either class's aclose/aclose_connections closes it.
+RESPONSES_CLIENT_CACHE = SharedResponsesClients()
+
+
 @dataclass(frozen=True)
 class ResponsesRequestDefaults:
     """What a Responses client sends for the request-body settings a call leaves out.
@@ -80,9 +86,8 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
     # Chosen by create_model_client from api_mode, never registered by provider name.
     __client_name__ = None
 
-    # Process-wide cache of long-lived httpx clients, borrowed by each per-call
-    # transport and keyed by ``connection_key``, with one client per event loop.
-    _responses_client_cache: SharedResponsesClients = SharedResponsesClients()
+    # The shared Responses client cache (see RESPONSES_CLIENT_CACHE).
+    _responses_client_cache: SharedResponsesClients = RESPONSES_CLIENT_CACHE
 
     # Log messages; a subclass for another backend names that backend.
     _response_received_log = "Responses API response received."
@@ -228,12 +233,8 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
         )
         # For api.openai.com keep only one of temperature/top_p, and temperature wins.
         api_base = (self.model_client_config.api_base or "").lower()
-        if (
-            defaults.drop_top_p_for_openai_com
-            and "openai.com" in api_base
-            and final_temperature is not None
-            and final_top_p is not None
-        ):
+        sends_temperature_and_top_p = final_temperature is not None and final_top_p is not None
+        if defaults.drop_top_p_for_openai_com and "openai.com" in api_base and sends_temperature_and_top_p:
             final_top_p = None
         configured_max_tokens = max_tokens if max_tokens is not None else self.model_config.max_tokens
         final_stop = stop if stop is not None else self.model_config.stop
@@ -274,13 +275,11 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             ),
         )
         reasoning = reasoning_params.get("reasoning")
-        if (
-            "reasoning" not in reasoning_params
-            and defaults.reasoning is not None
-            and explicit_reasoning is UNSET_REASONING
-            and getattr(self.model_config, "reasoning", None) is None
-        ):
-            # Neither the call nor the model config sets reasoning: send this backend's default.
+        # Neither the call nor the model config sets reasoning: send this backend's default.
+        reasoning_left_unset = (
+            explicit_reasoning is UNSET_REASONING and getattr(self.model_config, "reasoning", None) is None
+        )
+        if "reasoning" not in reasoning_params and defaults.reasoning is not None and reasoning_left_unset:
             reasoning = dict(defaults.reasoning)
         # Body fields from the reasoning plan first; the model config and then the call override them.
         resolved_extra_body = dict(reasoning_params.get("extra_body") or {})
