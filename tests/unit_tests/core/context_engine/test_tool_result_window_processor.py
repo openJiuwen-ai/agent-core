@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import List
 from unittest.mock import AsyncMock, MagicMock
 
@@ -36,7 +37,7 @@ from tests.unit_tests.core.context_engine._stream_state_helpers import (
 def create_mock_sys_operation():
     mock_sys_op = MagicMock()
     mock_fs = MagicMock()
-    mock_fs.write_file = AsyncMock()
+    mock_fs.write_file = AsyncMock(return_value=SimpleNamespace(code=0))
     mock_sys_op.fs.return_value = mock_fs
     return mock_sys_op, mock_fs
 

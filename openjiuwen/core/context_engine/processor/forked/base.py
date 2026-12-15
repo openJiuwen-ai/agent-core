@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
+from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.context_engine import ContextWindow, ModelContext
 from openjiuwen.core.context_engine.context.session_memory_manager import group_completed_api_rounds
 from openjiuwen.core.context_engine.schema.messages import create_offload_message
@@ -436,8 +437,13 @@ class ContextProcessor(metaclass=MetaContextProcessor):
                 with open(file_path, "w", encoding="utf-8") as file:
                     file.write(content_json)
                 return True
-            await sys_operation.fs().write_file(file_path, content_json)
-            return True
+            result = await sys_operation.fs().write_file(file_path, content_json)
+            # The fs API reports failures through the result code instead of
+            # raising. Returning True unconditionally would skip the caller's
+            # in-memory fallback and drop the messages that were replaced by
+            # the offload handle.
+            result_code = result.get("code") if isinstance(result, dict) else getattr(result, "code", None)
+            return result_code == StatusCode.SUCCESS.code
         except Exception:
             return False
 

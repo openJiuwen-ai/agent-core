@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+from types import SimpleNamespace
 from typing import List
 from unittest.mock import AsyncMock, MagicMock
 
@@ -36,7 +37,7 @@ def create_mock_sys_operation():
     """Create a mock SysOperation for testing."""
     mock_sys_op = MagicMock()
     mock_fs = MagicMock()
-    mock_fs.write_file = AsyncMock()
+    mock_fs.write_file = AsyncMock(return_value=SimpleNamespace(code=0))
     mock_sys_op.fs.return_value = mock_fs
     return mock_sys_op, mock_fs  # 返回两个对象，方便单独验证 mock_fs
 
@@ -152,6 +153,51 @@ class TestToolResultBudgetProcessorFilesystemOffload:
         assert getattr(tool_msg, "offload_type", None) == "filesystem"
         # Verify write_file was called with correct path (mock test)
         assert_mock_write_file_called(mock_fs, workspace_root, offload_handle)
+
+    @pytest.mark.asyncio
+    async def test_file_write_error_falls_back_to_memory_instead_of_dropping_content(self, tmp_path):
+        """A failed fs write must not leave a handle pointing at a missing file."""
+        workspace_root = create_sandbox_workspace_root(tmp_path.name)
+        workspace = MockWorkspace(root_path=workspace_root)
+        mock_sys_op, mock_fs = create_mock_sys_operation()
+        # The fs API reports failures through the result code, not exceptions.
+        mock_fs.write_file = AsyncMock(return_value=SimpleNamespace(code=1, message="permission denied"))
+
+        engine = ContextEngine(
+            ContextEngineConfig(default_window_message_num=100),
+            workspace=workspace,
+            sys_operation=mock_sys_op,
+        )
+        context = await engine.create_context(
+            context_id="test_ctx",
+            session=None,
+            history_messages=[],
+            processors=[
+                (
+                    "ToolResultBudgetProcessor",
+                    ToolResultBudgetProcessorConfig(
+                        tokens_threshold=50,
+                        large_message_threshold=50,
+                        trim_size=20,
+                    ),
+                )
+            ],
+        )
+
+        large_content = "IMPORTANT-RESULT-" + ("x" * 500)
+        await context.add_messages([
+            UserMessage(content="Run grep on large file"),
+            AssistantMessage(content="", tool_calls=create_tool_call_list(["tc-1"])),
+            ToolMessage(content=large_content, tool_call_id="tc-1", name="grep"),
+            AssistantMessage(content="Found results in the file."),
+        ])
+
+        tool_msg = context.get_messages()[2]
+        assert getattr(tool_msg, "offload_type", None) == "in_memory"
+        saved = context.save_state()["offload_messages"][tool_msg.offload_handle]
+        assert large_content in "\n".join(str(getattr(message, "content", "")) for message in saved)
+        # No handle may claim the data lives in a file that was never written.
+        assert "type=filesystem" not in tool_msg.content
 
     @pytest.mark.asyncio
     async def test_streams_state_when_tool_result_budget_processor_triggers(self):
@@ -753,7 +799,7 @@ class TestToolResultBudgetProcessorReload:
         # 创建带有 read_file mock 的 SysOperation
         mock_sys_op = MagicMock()
         mock_fs = MagicMock()
-        mock_fs.write_file = AsyncMock()
+        mock_fs.write_file = AsyncMock(return_value=SimpleNamespace(code=0))
         mock_sys_op.fs.return_value = mock_fs
 
         # 设置 mock read_file 返回预设的内容
