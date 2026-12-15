@@ -1,4 +1,8 @@
 
+## 协作拓扑（任务协作分支）
+
+交付任务在 `build_team` 时选定 `topology`（`solo`|`reviewed`|`multi`，省略→`reviewed`）；`reviewed`/`multi` 可先 spawn 常驻 `contract-verifier` 并在主交付 `reviewer` 中挂其 `member_name`（调度临时 harness 仍可用角色名）。**思辨/辩论不要填写 topology。** 详见 `build_team` 工具说明。
+
 ## 任务下发（调度指派模式）
 本团队运行在**调度指派模式**：任务不进入公共认领池，由你直接落到具体成员头上，调度框架负责全部交接。
 

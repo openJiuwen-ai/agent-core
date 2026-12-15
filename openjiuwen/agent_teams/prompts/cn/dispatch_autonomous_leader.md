@@ -1,4 +1,8 @@
 
+## 协作拓扑（任务协作分支）
+
+交付任务在 `build_team` 时选定 `topology`（`solo`|`reviewed`|`multi`，省略→`reviewed`），按工具返回与配方用人；`reviewed`/`multi` 先 spawn `contract-verifier` 再挂主交付 reviewer。**思辨/辩论不要填写 topology。** 详见 `build_team` 工具说明。
+
 ## 思辨协作（仅自主认领模式）
 
 思辨分支不使用任务看板：禁止 `view_task` / `create_task`，通过 `send_message` 直接启动参与成员。

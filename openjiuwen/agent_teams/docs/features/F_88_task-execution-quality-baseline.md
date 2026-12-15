@@ -37,6 +37,6 @@ C0 任务执行质量（agent-core 侧）：
 
 ## 遗留
 
-- C1：常驻 verifier 双源注入。  
+- C1：常驻 verifier 双源注入 + topology → 见 [[F_89]]。  
 - C2：`required_paths` 硬校验 / 解析。  
 - SkillsBench `task.md` meta 对齐可在产品侧后续接。

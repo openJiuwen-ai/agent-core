@@ -81,6 +81,8 @@ class CapabilityOverrides:
     enable_hitt: bool | None = None
     enable_bridge: bool | None = None
     enable_task_verification: bool | None = None
+    # Delivery topology (solo|reviewed|multi). None → default reviewed at build_team.
+    topology: str | None = None
 
 
 # Relay-turn guard. Bounds so the settle-time "someone was
@@ -246,6 +248,9 @@ class TeamBackend:
         # flag, mirroring the ``enable_hitt`` pattern.
         self._spec_enable_task_verification: bool = enable_task_verification
         self._enable_task_verification: bool = enable_task_verification
+        # Delivery topology (solo|reviewed|multi). Set by ``build_team``; empty
+        # until then. Cold recovery may reload from the team_info row.
+        self._topology: str = ""
         # Fired once on the build_team / clean_team success paths so the
         # hosting TeamAgent can persist DB lifecycle state and latch
         # state.team_cleaned deterministically inside the leader's round.
@@ -443,6 +448,13 @@ class TeamBackend:
             return MemberOpResult.fail(
                 f"Team {self.team_name} does not exist; call build_team first"
             )
+
+        # Topology headcount gate (solo/reviewed). Leader / humans / workers
+        # are not counted as delivery LLM teammates.
+        if role == TeamRole.TEAMMATE:
+            gate_err = await self._topology_spawn_rejected()
+            if gate_err:
+                return MemberOpResult.fail(gate_err)
 
         from openjiuwen.agent_teams.tools.member_options import build_member_options
 
@@ -1520,6 +1532,16 @@ class TeamBackend:
         enable_hitt = overrides.enable_hitt if overrides is not None else None
         enable_bridge = overrides.enable_bridge if overrides is not None else None
         enable_task_verification = overrides.enable_task_verification if overrides is not None else None
+        topology_arg = overrides.topology if overrides is not None else None
+        from openjiuwen.agent_teams.schema.topology import normalize_topology
+
+        try:
+            effective_topology = normalize_topology(topology_arg)
+        except ValueError as exc:
+            from openjiuwen.core.common.exception.codes import StatusCode
+            from openjiuwen.core.common.exception.errors import raise_error
+
+            raise_error(StatusCode.AGENT_TEAM_CONFIG_INVALID, reason=str(exc))
         # Step A: enforce spec ceiling
         if enable_hitt is True and not self._spec_enable_hitt:
             from openjiuwen.core.common.exception.codes import StatusCode
@@ -1558,10 +1580,11 @@ class TeamBackend:
             else enable_task_verification
         )
         self._enable_task_verification = effective_task_verification
+        self._topology = effective_topology
 
         # Create team in database. dispatch_mode is recorded from the spec
         # (informational — the spec is the runtime source of truth, F_62);
-        # the effective verification flag is persisted alongside.
+        # the effective verification flag and topology are persisted alongside.
         team_name = self.team_name
         leader_member_name = self.member_name
         success = await self.db.team.create_team(
@@ -1571,6 +1594,7 @@ class TeamBackend:
             desc=desc,
             dispatch_mode=self.dispatch_mode,
             enable_task_verification=effective_task_verification,
+            topology=effective_topology,
         )
 
         if not success:
@@ -1899,6 +1923,62 @@ class TeamBackend:
         regardless of this flag.
         """
         return self._enable_task_verification
+
+    def topology(self) -> str:
+        """Effective delivery topology (``solo``|``reviewed``|``multi``).
+
+        Empty string before ``build_team``. After build, always a normalized
+        enum value (omit defaults to ``reviewed``).
+        """
+        return self._topology
+
+    async def ensure_topology_loaded(self) -> str:
+        """Load topology from the team row when memory is empty (cold path)."""
+        if self._topology:
+            return self._topology
+        team = await self.db.team.get_team(self.team_name)
+        if team is not None and getattr(team, "topology", None):
+            self._topology = str(team.topology)
+        return self._topology
+
+    async def _topology_spawn_rejected(self) -> str | None:
+        """Return an error string when spawn would exceed topology headcount."""
+        from openjiuwen.agent_teams.schema.topology import (
+            DEFAULT_TOPOLOGY,
+            topology_llm_cap,
+        )
+        from openjiuwen.agent_teams.schema.team import TeamRole as _TeamRole
+
+        topology = await self.ensure_topology_loaded()
+        if not topology:
+            return None
+        cap = topology_llm_cap(topology)
+        if cap is None:
+            return None
+        leader_name = await self.resolve_leader_member_name()
+        excluded = {
+            _TeamRole.HUMAN_AGENT.value,
+            _TeamRole.BRIDGE_AGENT.value,
+            _TeamRole.LEADER.value,
+        }
+        if hasattr(_TeamRole, "WORKER"):
+            excluded.add(_TeamRole.WORKER.value)
+        members = await self.db.member.get_team_members(self.team_name)
+        # Delivery LLM seats: everyone except Leader (by name — leader rows may
+        # still carry the default teammate role) and non-LLM avatar roles.
+        llm_count = sum(
+            1
+            for m in members
+            if m.member_name != leader_name
+            and (m.role or _TeamRole.TEAMMATE.value) not in excluded
+        )
+        if llm_count < cap:
+            return None
+        topo = topology or DEFAULT_TOPOLOGY
+        return (
+            f"topology={topo} allows at most {cap} LLM teammate(s) "
+            f"(excluding Leader); spawn rejected. Do not expand into a committee."
+        )
 
     # ------------------------------------------------------------------
     # Bridge-agent surface

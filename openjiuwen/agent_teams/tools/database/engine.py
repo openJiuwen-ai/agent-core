@@ -315,6 +315,11 @@ def _ensure_team_info_capability_columns(sync_conn) -> None:
             "ALTER TABLE team_info ADD COLUMN enable_task_verification BOOLEAN NOT NULL DEFAULT 0"
         )
         team_logger.info("Migrated legacy team_info table: added enable_task_verification column")
+    if "topology" not in columns:
+        sync_conn.exec_driver_sql(
+            "ALTER TABLE team_info ADD COLUMN topology TEXT NOT NULL DEFAULT ''"
+        )
+        team_logger.info("Migrated legacy team_info table: added topology column")
 
 
 def _ensure_dynamic_table_columns(sync_conn, table_names: list[str] | None = None) -> None:

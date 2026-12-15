@@ -54,6 +54,14 @@ _LABELS: dict[str, dict[str, str]] = {
             "读写共享文件及交接时，请使用以此目录为根的绝对文件路径"
         ),
         "user_request": "用户原话（原始请求）真源（验收/契约基准，不是执行工单）",
+        "user_request_baseline_heading": "用户原话（原始请求）验收基准",
+        "user_request_baseline_intro": (
+            "用户原话（原始请求）是验收与口径基准，不是你的实现工单。"
+            "与任务契约冲突时：以用户原话为准，并 fail 偏离的契约项或要求 Leader 修订。"
+        ),
+        "user_request_baseline_truncated": (
+            "正文过长，以下为节选；裁决前请用 read_file 读取完整真源文件。"
+        ),
         "members_heading": "# 成员关系",
         "roster_change_heading": "# 成员变更",
         "roster_joined": "加入",
@@ -81,6 +89,15 @@ _LABELS: dict[str, dict[str, str]] = {
         ),
         "user_request": (
             "User original request baseline (acceptance/contract reference, not a work order)"
+        ),
+        "user_request_baseline_heading": "User original request (acceptance baseline)",
+        "user_request_baseline_intro": (
+            "The user's original request is the acceptance / definition baseline, "
+            "not your implementation work order. On conflict with the task contract: "
+            "prefer the original request, fail drifted contract items, or ask Leader to revise."
+        ),
+        "user_request_baseline_truncated": (
+            "Body truncated; read_file the full baseline file before voting."
         ),
         "members_heading": "# Relationships",
         "roster_change_heading": "# Roster Change",
@@ -292,6 +309,52 @@ def build_team_info_text(
     return "\n".join(lines) + "\n"
 
 
+# Soft cap for acceptance-baseline injection into history (S_09: history, not KV).
+_USER_REQUEST_INLINE_CHARS = 8000
+
+
+def build_user_request_baseline_text(
+    *,
+    workspace_path: str | None,
+    language: str = "cn",
+) -> str | None:
+    """Render the standing-verifier USER_REQUEST acceptance block.
+
+    Returns ``None`` when the baseline file is missing or unreadable so the
+    caller can retry on a later round without marking delivery complete.
+    """
+    if not workspace_path:
+        return None
+    path = user_request_path(workspace_path)
+    if not path.is_file():
+        return None
+    try:
+        body = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not body:
+        return None
+
+    labels = labels_for(language)
+    truncated = False
+    inline = body
+    if len(body) > _USER_REQUEST_INLINE_CHARS:
+        inline = body[:_USER_REQUEST_INLINE_CHARS].rstrip() + "\n…"
+        truncated = True
+
+    lines = [
+        f"# {labels['user_request_baseline_heading']}",
+        "",
+        labels["user_request_baseline_intro"],
+        f"- {labels['user_request']}: `{path}`",
+        f"  - `{USER_REQUEST_FILENAME}`",
+    ]
+    if truncated:
+        lines.append(f"- {labels['user_request_baseline_truncated']}")
+    lines.extend(["", "---", "", inline, ""])
+    return "\n".join(lines)
+
+
 def build_roster_snapshot_text(
     *,
     members: list[dict[str, str]] | None,
@@ -357,6 +420,7 @@ __all__ = [
     "build_roster_delta_text",
     "build_roster_snapshot_text",
     "build_team_info_text",
+    "build_user_request_baseline_text",
     "diff_roster",
     "format_member_line",
     "labels_for",

@@ -57,8 +57,10 @@ from openjiuwen.agent_teams.prompts.messages import (
     build_roster_delta_text,
     build_roster_snapshot_text,
     build_team_info_text,
+    build_user_request_baseline_text,
     diff_roster,
 )
+from openjiuwen.agent_teams.prompts.verifier_recipe import is_contract_verifier
 from openjiuwen.agent_teams.schema.team import TeamRole
 from openjiuwen.core.common.logging import team_logger
 
@@ -74,6 +76,7 @@ _TEAM_INFO_MTIME = "team_info_mtime"
 _TEAM_WORKSPACE_REFERENCE = "team_workspace_reference"
 _ROSTER_MTIME = "roster_mtime"
 _ROSTER = "roster"
+_USER_REQUEST_EMITTED = "user_request_emitted"
 
 # Stable contract tokens for the <team-event> ``kind`` attribute.
 ROSTER_EVENT_KIND = "roster"
@@ -126,6 +129,9 @@ class TeamContextTracker:
         self._team_workspace_path = team_workspace_path
         self._mark_humans = role in (TeamRole.LEADER, TeamRole.HUMAN_AGENT) or expose_human_agents_to_teammates
         self._language = language
+        # Standing contract-verifier only: inject USER_REQUEST into history once
+        # (S_09 — never as a cross-member static KV section).
+        self._inject_user_request = is_contract_verifier(member_name)
         # Baseline computed by the last pending_text call, held until the caller
         # confirms delivery. None means there is nothing awaiting a commit.
         self._uncommitted: dict[str, Any] | None = None
@@ -165,6 +171,10 @@ class TeamContextTracker:
             standing.append(info_body)
         if standing:
             blocks.append(render_team_context(body="\n".join(standing)))
+
+        user_request_body = self._user_request_body(baseline, updated)
+        if user_request_body:
+            blocks.append(render_team_context(body=user_request_body))
 
         roster_block = await self._roster_block(baseline, updated)
         if roster_block:
@@ -325,6 +335,25 @@ class TeamContextTracker:
             # this member's rendering.
             note_text=t("team_context.roster_announcement_note", lang=self._language),
         )
+
+    def _user_request_body(self, baseline: dict[str, Any], updated: dict[str, Any]) -> str | None:
+        """One-shot USER_REQUEST baseline for the standing contract verifier.
+
+        Does not mark emitted until the file is readable, so early rounds
+        before Leader persist can retry.
+        """
+        if not self._inject_user_request:
+            return None
+        if baseline.get(_USER_REQUEST_EMITTED):
+            return None
+        text = build_user_request_baseline_text(
+            workspace_path=self._team_workspace_path,
+            language=self._language,
+        )
+        if not text:
+            return None
+        updated[_USER_REQUEST_EMITTED] = True
+        return text
 
     # ------------------------------------------------------------------
     # Baseline persistence

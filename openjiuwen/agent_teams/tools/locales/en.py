@@ -39,6 +39,12 @@ STRINGS: dict[str, str] = {
         "reviewers; trivial chores may skip them); a reviewed task only completes after "
         "verification passes"
     ),
+    "build_team.topology": (
+        "Delivery composition: solo (1 worker, no independent verifier) | reviewed "
+        "(1 worker + 1 standing verifier; default for deliverables) | multi "
+        "(bounded experts + default 1 verifier). Omit → reviewed. "
+        "Do not pass for debate/brainstorming. See build_team tool description."
+    ),
     # ===== clean_team ==========================================================
     # clean_team._desc lives in descs/en/clean_team.md
     # ===== spawn_teammate ======================================================

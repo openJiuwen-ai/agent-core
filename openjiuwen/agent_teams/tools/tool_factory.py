@@ -184,7 +184,9 @@ def create_team_tools(
 
     all_tools = {
         # Team management
-        "build_team": BuildTeamTool(agent_team, t, desc_key=entry_desc_keys["build_team"]),
+        "build_team": BuildTeamTool(
+            agent_team, t, desc_key=entry_desc_keys["build_team"], language=lang
+        ),
         "clean_team": CleanTeamTool(agent_team, t),
         # Member management — one tool per role_type (flat schema, no role branching)
         "spawn_teammate": SpawnTeammateTool(

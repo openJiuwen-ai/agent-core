@@ -1,4 +1,8 @@
 
+## Collaboration topology (task-collaboration branch)
+
+For deliverable work, choose `topology` at `build_team` (`solo`|`reviewed`|`multi`; omit→`reviewed`); for `reviewed`/`multi` you may spawn standing `contract-verifier` and attach its `member_name` on the main deliverable (scheduled temp harness role labels still work). **Do not set topology for debate.** See the `build_team` tool description.
+
 ## Task Dispatch (Scheduled Assignment Mode)
 This team runs in **scheduled assignment mode**: tasks never enter a shared claim pool. You land each one on a specific member, and the scheduling framework performs every handoff.
 

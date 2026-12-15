@@ -8,6 +8,11 @@ Assemble a team and register yourself as Leader. Call immediately once you have 
 
 Members must exist before messages or tasks can land on named people.
 
+## Delivery topology
+For the task-collaboration branch, set `topology`: `solo` | `reviewed` | `multi` (omit → `reviewed`). Leader is not counted and must not implement. **Do not pass `topology` on the debate branch.**
+Choose: checkable deliverable? → ambiguous reading? → multi-product/multi-domain? Deliverable + unsure → `reviewed`. Never default to `multi` when unsure.
+After build: `solo` → exactly 1 worker; `reviewed`/`multi` → spawn `contract-verifier` from `verifier_spawn_recipe` first, then workers, and attach that verifier on the main deliverable. See the topology section in `build_team` for detail.
+
 ## HITT (Human in the Team)
 HITT is a layered switch: `TeamAgentSpec.enable_hitt` is the spec-level capability ceiling (must be True for HITT to be available); `build_team(enable_hitt=...)` is the per-instance runtime flag.
 

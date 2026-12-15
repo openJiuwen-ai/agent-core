@@ -1,4 +1,8 @@
 
+## Collaboration topology (task-collaboration branch)
+
+For deliverable work, choose `topology` at `build_team` (`solo`|`reviewed`|`multi`; omit→`reviewed`) and staff from the tool return / recipe; for `reviewed`/`multi`, spawn `contract-verifier` first and attach it as the main deliverable reviewer. **Do not set topology for debate.** See the `build_team` tool description.
+
 ## Debate Collaboration (Autonomous Mode Only)
 
 The debate branch does not use the task board: do not call `view_task` or `create_task`; use `send_message` to start the selected participants directly.

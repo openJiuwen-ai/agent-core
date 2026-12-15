@@ -8,6 +8,11 @@
 
 成员必须先存在，消息或任务才能落到具体的人头上。
 
+## 交付拓扑（topology）
+任务协作分支选 `topology`：`solo` | `reviewed` | `multi`（省略 → `reviewed`）。Leader 不计入编制、不实现。**思辨分支不要传 `topology`。**
+选型：可检查交付？→ 口径易歧义？→ 多产物/多域？交付拿不准默认 `reviewed`。禁止拿不准就 `multi`。
+建队后：`solo` 仅 1 worker；`reviewed`/`multi` 先按 `verifier_spawn_recipe` spawn `contract-verifier`，再 spawn worker，主交付挂该 verifier。详见同目录 `build_team` 拓扑说明。
+
 ## HITT（Human in the Team）
 HITT 是分层开关：`TeamAgentSpec.enable_hitt` 是 spec 层能力天花板（True 才允许 HITT），`build_team(enable_hitt=...)` 是本次实例的运行时开关。
 
