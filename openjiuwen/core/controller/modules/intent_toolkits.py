@@ -384,3 +384,15 @@ class IntentToolkits:
         if not choices:
             return list(self._tool_schema_choices.values())
         return [self._tool_schema_choices[k] for k in dict.fromkeys(choices) if k in self._tool_schema_choices]
+
+    def get_tool_handler(self, name: str):
+        """Return the handler of a declared tool, or None for undeclared names.
+
+        Dispatch must match tool names against the declared schema keys, not
+        against instance attributes: a hallucinated name that happens to hit
+        a callable attribute (e.g. get_openai_tool_schemas) would otherwise
+        be invoked with model-controlled arguments.
+        """
+        if name not in self._tool_schema_choices:
+            return None
+        return getattr(self, name, None)
