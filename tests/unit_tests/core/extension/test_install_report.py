@@ -504,6 +504,31 @@ async def test_report_lock_timeout_and_mismatched_root_are_explicit(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_open_replaces_orphan_report_from_another_directory(tmp_path):
+    report_path = tmp_path / "report.yaml"
+    old_dir = (tmp_path / "old").resolve()
+    new_dir = (tmp_path / "new").resolve()
+    new_dir.mkdir()
+    report_path.write_text(yaml.safe_dump({
+        "schema_version": 1,
+        "run_id": "old-run",
+        "install_dir": str(old_dir),
+        "startup_order": None,
+        "processes": {},
+        "packages": {},
+    }), encoding="utf-8")
+    service = PackageInstallReport(report_path)
+    try:
+        await service.open(new_dir, domain="a")
+        data = yaml.safe_load(report_path.read_text(encoding="utf-8"))
+        assert data["install_dir"] == str(new_dir)
+        assert data["run_id"] != "old-run"
+        assert len(list(tmp_path.glob("report.yaml.bak-*"))) == 1
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
 async def test_highest_version_and_domain_projection_are_stable(tmp_path):
     from openjiuwen.core.extension.ordering import order_key
     root = tmp_path / "installed"
