@@ -6,7 +6,11 @@ from typing import Any, List, Optional, Dict
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.tool import McpServerConfig, McpToolCard
-from openjiuwen.core.foundation.tool.mcp.base import NO_TIMEOUT, extract_mcp_tool_result_content
+from openjiuwen.core.foundation.tool.mcp.base import (
+    NO_TIMEOUT,
+    extract_mcp_tool_result_content,
+    summarize_arguments_for_log,
+)
 from openjiuwen.core.foundation.tool.mcp.client.mcp_client import McpClient
 
 
@@ -109,7 +113,10 @@ class StdioClient(McpClient):
             raise RuntimeError("Not connected to Stdio server")
 
         try:
-            logger.info(f"Calling tool '{tool_name}' via Stdio with arguments: {arguments}")
+            logger.info(
+                f"Calling tool '{tool_name}' via Stdio with arguments: "
+                f"{summarize_arguments_for_log(arguments)}"
+            )
             tool_result = await self._session.call_tool(tool_name, arguments=arguments)
             result_content = extract_mcp_tool_result_content(tool_result)
             logger.info(f"Tool '{tool_name}' call completed via Stdio")

@@ -15,6 +15,34 @@ from openjiuwen.core.runner.callback.events import ToolCallEvents
 
 NO_TIMEOUT = -1
 
+# 工具入参里的凭据/载荷类键名（登录场景的 text/value 即密码明文，
+# url 的查询串也可能携带令牌）——日志只出键名，不出值。
+_SENSITIVE_ARGUMENT_KEYS = frozenset({
+    "text", "value", "password", "passwd", "pwd", "token", "secret",
+    "cookie", "api_key", "authorization", "url",
+})
+
+
+def summarize_arguments_for_log(arguments: Any) -> dict[str, Any]:
+    """工具入参的日志安全摘要：键名全量保留，值一律不落盘。
+
+    敏感键固定 ******；非敏感键也只出类型与长度（自由文本同样可能是
+    用户隐私，模式脱敏拦不住自由文本）。各 transport 客户端的入参日志
+    统一走这里，避免"个别 transport 脱敏、其余明文"的不一致。
+    """
+    if not isinstance(arguments, dict):
+        return {"<non-dict>": type(arguments).__name__}
+    summary: dict[str, Any] = {}
+    for key, value in arguments.items():
+        key_text = str(key)
+        if key_text.lower() in _SENSITIVE_ARGUMENT_KEYS:
+            summary[key_text] = "******"
+        elif isinstance(value, str):
+            summary[key_text] = f"<str len={len(value)}>"
+        else:
+            summary[key_text] = f"<{type(value).__name__}>"
+    return summary
+
 
 def extract_mcp_tool_result_content(tool_result: Any) -> Any:
     """Return a compact value from an MCP CallToolResult."""
