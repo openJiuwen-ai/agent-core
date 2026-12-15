@@ -51,6 +51,12 @@ def _operation() -> ShellOperation:
         ("pip show $(npx playwright test)", ShellType.POWERSHELL),
         ("pip show `npx playwright test`", ShellType.POWERSHELL),
         ("pip show requests && npx playwright test", ShellType.POWERSHELL),
+        ("pip show requests& npx playwright test", ShellType.BASH),
+        ("pip show requests &npx playwright test", ShellType.BASH),
+        ("pip show requests&npx playwright test", ShellType.BASH),
+        ("pip show requests& npx playwright test", ShellType.POWERSHELL),
+        ("pip show requests &npx playwright test", ShellType.POWERSHELL),
+        ("pip show requests&npx playwright test", ShellType.POWERSHELL),
     ],
 )
 async def test_shell_rejects_browser_automation_before_resolving_or_launching(
@@ -94,6 +100,9 @@ async def test_shell_rejects_browser_automation_before_resolving_or_launching(
         "curl https://playwright.dev",
         "curl \"https://npmjs.com/@playwright/test?a=1&b=2\"",
         "Start-Process chrome playwright.dev",
+        "curl https://example.com/search?a=1&b=2",
+        "curl \"https://example.com/search?a=1&b=2\"",
+        "Start-Process chrome \"https://example.com/search?a=1&b=2\"",
         "npm test",
     ],
 )

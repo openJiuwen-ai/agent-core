@@ -236,7 +236,8 @@ _SHELL_QUERY_OR_HTTP_PREFIX_RE = re.compile(
 )
 
 _SHELL_HELP_OR_VERSION_RE = re.compile(r"(?:^|\s)(?:--help|-h|--version)(?:\s|$)", re.IGNORECASE)
-_SHELL_NESTED_EXECUTION_RE = re.compile(r"\$\(|`|(?:^|\s)&&?(?=\s|$)")
+_SHELL_COMMAND_SUBSTITUTION_RE = re.compile(r"\$\(|`")
+_URL_QUERY_BEFORE_AMPERSAND_RE = re.compile(r"(?:https?|wss?)://[^\s\"']*\?[^\s\"']*$", re.IGNORECASE)
 _SHELL_PLAYWRIGHT_PACKAGE_RE = re.compile(
     r"(?:@playwright/(?:test|mcp|runner)|playwright(?:-mcp)?(?:@[\w.-]+)?(?:\.cmd|\.exe|\.js)?(?:\s|$)|"
     r"@puppeteer/browsers|puppeteer(?:\.cmd|\.exe|\.js)?(?:\s|$)|selenium-(?:webdriver|standalone)|"
@@ -256,12 +257,42 @@ _SHELL_BROWSER_AUTOMATION_FLAG_RE = re.compile(
 )
 
 
+def _has_unquoted_shell_ampersand(text: str) -> bool:
+    """Return whether an unquoted ampersand is a shell operator, not a URL parameter."""
+    quote: str | None = None
+    escaped = False
+    for index, char in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+            continue
+        if char in {'"', "'"}:
+            if quote is None:
+                quote = char
+            elif quote == char:
+                quote = None
+            continue
+        if char != "&" or quote is not None:
+            continue
+        prefix = text[:index]
+        if _URL_QUERY_BEFORE_AMPERSAND_RE.search(prefix):
+            continue
+        return True
+    return False
+
+
+def _has_nested_shell_execution(text: str) -> bool:
+    return bool(_SHELL_COMMAND_SUBSTITUTION_RE.search(text)) or _has_unquoted_shell_ampersand(text)
+
+
 def is_browser_automation_shell_command(command: Any) -> bool:
     """Identify executable Playwright/CDP commands, not read-only queries or HTTP."""
     text = str(command or "").strip()
     if not text:
         return False
-    has_nested_execution = bool(_SHELL_NESTED_EXECUTION_RE.search(text))
+    has_nested_execution = _has_nested_shell_execution(text)
     if not has_nested_execution and (
         _SHELL_QUERY_OR_HTTP_PREFIX_RE.match(text) or _SHELL_HELP_OR_VERSION_RE.search(text)
     ):
