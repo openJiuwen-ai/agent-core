@@ -3,14 +3,20 @@ title: SDD 编号台账 (REGISTRY)
 author: null
 author_note: 历史作者待确认；缺少原 owner 和可靠创建署名
 id: REGISTRY
-type: D
+type: reference
 modules: []
 files: []
+source_commit: c901180d2cccfd3d5509e11a3ada723d413fd84a
+source_path: .agents/agent-docs/designs/REGISTRY.md
+source_blob: 9e3ab3b0623d5614d817b2bdc522f028026fc453
+source_sha256: 35475956de9ffdab582ed678c3afdfc0f8626fedd0064ab5fc25c2ef691687da
 ---
 
 # SDD 编号台账 (REGISTRY)
 
-> 迁往 JiuwenSwarm 的设计位置见 [迁移说明](migration-20261026.md)，原编号记录保留。
+> 后续整理说明：本页承接原编号台账，仅作为历史 reference 保存；原编号、作者、日期和表格不变，不分配新编号。原路径及完整原文见 [固定 Git 版本](https://gitcode.com/openJiuwen/agent-core/blob/c901180d2cccfd3d5509e11a3ada723d413fd84a/.agents/agent-docs/designs/REGISTRY.md)；[本仓文档历史导航](../../DOCUMENT_HISTORY_INDEX.md)。
+
+> 迁往 JiuwenSwarm 的设计位置见 [文档迁移导航](../../DOCUMENT_HISTORY_INDEX.md)，原编号记录保留。
 
 > 历史 SDD 编号台账，保留原有记录。新设计使用 `D-YYYYMMDD-HHMM-<slug>`，不再取号或追加登记。
 

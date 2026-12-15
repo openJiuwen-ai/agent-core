@@ -198,14 +198,6 @@ documents:
     source_sha256: 92bba270ef50728a1384623262e68be9e2dc886f5eefe4e15b14babd6cdae96a
     references:
       openjiuwen/symphony: {disposition: mapped, targets: *id001, reason: 新增 symphony，作为 Core 顶层逻辑模块，负责能力检索、能力编排与经验沉淀；两篇文档的 Symphony 及 shared/fingerprint 声明关联到该模块。}
-  designs/README.md:
-    source_sha256: 806a15a48d7a29740597914bfb8831f97a2f760f5e36af9ad654f2b8aa1da4a3
-    references:
-      <未声明>: {disposition: not-applicable, targets: [], reason: '目录说明、历史台账、迁移说明或脚手架样例，不是业务模块方案；应显示不适用/治理资料，保留原文，不因 modules: [] 补造业务归属。'}
-  designs/REGISTRY.md:
-    source_sha256: 35475956de9ffdab582ed678c3afdfc0f8626fedd0064ab5fc25c2ef691687da
-    references:
-      <未声明>: {disposition: not-applicable, targets: [], reason: '目录说明、历史台账、迁移说明或脚手架样例，不是业务模块方案；应显示不适用/治理资料，保留原文，不因 modules: [] 补造业务归属。'}
   designs/active/D-20261110-1839-leader-external-harness/design.md:
     source_sha256: be4ed153e6580459230ef72fd50f615027ed90690432b4589d2724f11ded8959
     references:
@@ -219,14 +211,6 @@ documents:
     source_sha256: 5a05c86bbadc2a3f783a110fa80f1cb969311f39e46333fd302fc6a30df8d4f0
     references:
       <未声明>: {disposition: mapped, targets: [agent-teams], reason: 正文明确 core 群聊消息协议、Team 消息与 mentions，可关联已有 agent-teams；只补文档级关系，不改历史实现状态。}
-  designs/legacy-documents.md:
-    source_sha256: 3fecf756a14590de3d0f2bf607932a1defa13d6ae724ed138dc876bc198cd92e
-    references:
-      <未声明>: {disposition: not-applicable, targets: [], reason: '目录说明、历史台账、迁移说明或脚手架样例，不是业务模块方案；应显示不适用/治理资料，保留原文，不因 modules: [] 补造业务归属。'}
-  designs/migration-20261026.md:
-    source_sha256: 5edc1a41159224cf42393419ff900cb2a4ae6bfaf8aa034a33be1f3051db6e22
-    references:
-      <未声明>: {disposition: not-applicable, targets: [], reason: '目录说明、历史台账、迁移说明或脚手架样例，不是业务模块方案；应显示不适用/治理资料，保留原文，不因 modules: [] 补造业务归属。'}
   designs/proposals/SDD-0001-sample-design/design.md:
     source_sha256: dd3d9bbacbf2dcb0c7160e7550d714d670ea10ceaabdb700afdf841aed71e1e6
     references:
