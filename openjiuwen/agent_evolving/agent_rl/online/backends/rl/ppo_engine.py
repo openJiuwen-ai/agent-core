@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Any, Optional
 
@@ -40,6 +41,21 @@ class PPOBatchEngine:
         self._ppo_initialized = False
         self._ppo_config = None
         self._ppo_init_lora_adapter_path = ""
+        self._publication_lock = threading.Lock()
+        self._publish_started = False
+        self._cancel_requested = False
+
+    def _request_cancel(self) -> bool:
+        """Record cancellation atomically with admission to irreversible publication."""
+        with self._publication_lock:
+            self._cancel_requested = True
+            return self._publish_started
+
+    def _begin_publication(self) -> None:
+        """Admit publication only if cancellation has not already won the gate."""
+        with self._publication_lock:
+            self._raise_if_cancelled("LoRA publication")
+            self._publish_started = True
 
     def close(self) -> None:
         """Stop the current Ray actor when one exists."""
@@ -227,6 +243,7 @@ class PPOBatchEngine:
             return None
         scores = [sample.get("judge", {}).get("score", 0.0) for sample in samples]
         avg_score = sum(scores) / len(scores) if scores else 0.0
+        self._begin_publication()
         version = self.lora_repo.publish(
             LoRAPublishRequest(
                 user_id=user_id,

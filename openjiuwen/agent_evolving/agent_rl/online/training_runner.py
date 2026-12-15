@@ -629,6 +629,8 @@ class TrainingRunner:
                 await self._finish(running, RunStatus.FAILED, failure_reason=str(exc))
             return
 
+        if asyncio.current_task().cancelling():
+            self._stop_requests.add(running.training_run_id)
         activating = replace(
             running,
             stage=RunStage.ACTIVATING,

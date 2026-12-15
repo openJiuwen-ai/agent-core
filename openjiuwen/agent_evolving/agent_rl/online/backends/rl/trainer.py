@@ -81,7 +81,8 @@ class PPOTrainingExecutor(PPOBatchEngine):
         """Request stop for the current PPO actor and release accelerator memory."""
 
         had_runner = self._ppo_runner is not None
-        self.close()
+        if not self._request_cancel():
+            self.close()
         return {"active": had_runner, "action": "ray.kill" if had_runner else "none", "name": "ppo"}
 
     async def cancel(self, training_run_id: str) -> bool:
@@ -97,11 +98,12 @@ class PPOTrainingExecutor(PPOBatchEngine):
 
         if training_run_id != self._active_training_run_id:
             return False
-        self._cancel_requested = True
+        publication_started = self._request_cancel()
         training_task = self._active_training_task
         if training_task is None or training_task.done():
             return True
-        await asyncio.to_thread(self.close)
+        if not publication_started:
+            await asyncio.to_thread(self.close)
         # The task is being torn down on purpose, so its failure is expected;
         # log it rather than letting it vanish, because a cancellation that also
         # broke the actor is worth seeing.
@@ -199,25 +201,23 @@ class PPOTrainingExecutor(PPOBatchEngine):
                     logger.warning("Failed to notify vLLM for LoRA hot-load (non-fatal)")
             return published_path
         except asyncio.CancelledError:
-            # The caller was cancelled while the worker thread keeps running.
-            # Stop the Ray actor and wait for the thread so it no longer writes
-            # run_dir or holds GPU memory, then clear the reference before
-            # propagating: training_runner restores the samples on cancellation
-            # and the next Run must not share state with this one.
-            await asyncio.to_thread(self.close)
+            # All cancellation entrances must close the same publication gate.
+            publication_started = self._request_cancel()
+            if not publication_started:
+                await asyncio.to_thread(self.close)
             task = self._active_training_task
-            self._active_training_task = None
             if task is not None:
                 try:
-                    await task
+                    version = await asyncio.shield(task)
                 except asyncio.CancelledError:
                     logger.info("PPO batch %s cancelled during training", run_dir.name)
                 except Exception:
-                    logger.warning(
-                        "PPO batch %s failed while being cancelled",
-                        run_dir.name,
-                        exc_info=True,
-                    )
+                    logger.warning("PPO batch %s failed during cancellation", run_dir.name, exc_info=True)
+                else:
+                    # Publication has crossed its commit point. Return its actual
+                    # artifact so the runner consumes the sample snapshot once.
+                    if publication_started and version is not None:
+                        return version.path
             raise
         except Exception as exc:
             if not self._cancel_requested and self._is_scheduler_failure(exc):
@@ -247,6 +247,8 @@ class PPOTrainingExecutor(PPOBatchEngine):
         model_id = str(kwargs["model_id"])
         training_run_id = str(kwargs["training_run_id"])
         self._active_training_run_id = training_run_id
+        self._publish_started = False
+        self._cancel_requested = False
         try:
             versions_before = len(self.lora_repo.list_versions(model_id))
             path = await self.train_batch(
