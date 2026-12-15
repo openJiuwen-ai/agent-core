@@ -17,6 +17,7 @@ from openjiuwen.core.memory.manage.mem_model.db_model import create_tables
 from openjiuwen.core.memory.manage.mem_model.sql_message_store import SqlMessageStore
 from openjiuwen.core.memory.manage.mem_model.message_manager import MessageManager, MessageAddRequest
 from openjiuwen.core.foundation.llm.schema.message import UserMessage, AssistantMessage, SystemMessage
+from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import ExecutionError
 from openjiuwen.core.memory.long_term_memory import LongTermMemory
 from openjiuwen.core.memory.config.config import MemoryEngineConfig, AgentMemoryConfig
@@ -79,6 +80,64 @@ class TestSqlMessageStore:
         message_id = await sql_message_store.add_message(message_add)
         assert message_id is not None
         assert message_id.startswith("msg_")
+
+    @ pytest.mark.asyncio
+    async def test_add_message_raises_when_write_fails(self, sql_message_store):
+        message_add = {
+            'message': UserMessage(content="failed write"),
+            'user_id': "user1",
+            'scope_id': "scope1",
+            'session_id': "session1"
+        }
+        with patch.object(sql_message_store.sql_db_store, "write", new_callable=AsyncMock, return_value=False):
+            with pytest.raises(ExecutionError) as exc_info:
+                await sql_message_store.add_message(message_add)
+
+        assert exc_info.value.code == StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR.code
+        error_msg = str(exc_info.value)
+        assert "failed to add message memory" in error_msg
+        assert "failed to persist message msg_" in error_msg
+
+    @ pytest.mark.asyncio
+    async def test_add_message_duplicate_raises(self, sql_message_store):
+        fixed_timestamp = datetime(2026, 12, 15, 5, 0, 0, tzinfo=timezone.utc)
+        message_add = {
+            'message': UserMessage(content="same-content"),
+            'user_id': "user1",
+            'scope_id': "scope1",
+            'session_id': "session1",
+            'timestamp': fixed_timestamp
+        }
+        first_id = await sql_message_store.add_message(message_add)
+        with pytest.raises(ExecutionError) as exc_info:
+            await sql_message_store.add_message(message_add)
+
+        assert exc_info.value.code == StatusCode.MEMORY_ADD_MEMORY_EXECUTION_ERROR.code
+        assert first_id in str(exc_info.value)
+        assert "failed to add message memory" in str(exc_info.value)
+        messages = await sql_message_store.get_messages(
+            {'user_id': "user1", 'scope_id': "scope1", 'session_id': "session1"}
+        )
+        assert len(messages) == 1
+
+    @ pytest.mark.asyncio
+    async def test_delete_messages_raises_when_delete_fails(self, sql_message_store):
+        message_add = {
+            'message': UserMessage(content="Message to delete"),
+            'user_id': "user1",
+            'scope_id': "scope1",
+            'session_id': "session1"
+        }
+        await sql_message_store.add_message(message_add)
+        message_filter = {'user_id': "user1", 'scope_id': "scope1", 'session_id': "session1"}
+        with patch.object(sql_message_store.sql_db_store, "delete", new_callable=AsyncMock, return_value=False):
+            with pytest.raises(ExecutionError) as exc_info:
+                await sql_message_store.delete_messages(message_filter)
+
+        assert exc_info.value.code == StatusCode.MEMORY_DELETE_MEMORY_EXECUTION_ERROR.code
+        error_msg = str(exc_info.value)
+        assert "failed to delete message memory" in error_msg
+        assert "user1" in error_msg
 
     @ pytest.mark.asyncio
     async def test_add_messages(self, sql_message_store):
