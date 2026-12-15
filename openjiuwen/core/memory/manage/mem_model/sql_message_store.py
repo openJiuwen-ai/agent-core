@@ -72,6 +72,10 @@ class SqlMessageStore(BaseMessageStore):
 
         Returns:
             str: The generated message ID
+
+        Raises:
+            BaseError: ``MEMORY_ADD_MEMORY_EXECUTION_ERROR`` when the underlying
+                store reports that the message was not persisted.
         """
         message: BaseMessage = message_add['message']
         user_id: str = message_add.get('user_id', '')
@@ -111,6 +115,13 @@ class SqlMessageStore(BaseMessageStore):
 
         Returns:
             List[str]: List of generated message IDs
+
+        Raises:
+            BaseError: ``MEMORY_ADD_MEMORY_EXECUTION_ERROR`` when any message
+                fails to persist. ``details`` carries ``failed_index`` and
+                ``written_message_ids`` (the IDs already stored) so callers can
+                compensate or retry only the remaining messages, and ``cause``
+                keeps the original error.
         """
         message_ids = []
         for index, message_add in enumerate(message_adds):
@@ -267,6 +278,11 @@ class SqlMessageStore(BaseMessageStore):
 
         Returns:
             int: Number of messages deleted
+
+        Raises:
+            BaseError: ``MEMORY_DELETE_MEMORY_EXECUTION_ERROR`` when the
+                underlying store reports that the deletion did not run; the
+                returned count is only meaningful when no error is raised.
         """
         conditions = {}
         if message_filter.get('user_id'):
