@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+import asyncio
+import base64
 import sys
 import types
 import unittest
@@ -19,6 +21,8 @@ from openjiuwen.core.foundation.tool.mcp.client.streamable_http_client import (
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.runner.resources_manager.resource_manager import ResourceMgr
 from openjiuwen.core.runner.resources_manager.tool_manager import ToolMgr
+from tests.unit_tests.fixtures.slow_pdf_text import SlowPdfText
+from tests.unit_tests.fixtures.tiny_pdf import damaged_pdf, tiny_pdf
 
 
 class TestStreamableHttpClient(unittest.IsolatedAsyncioTestCase):
@@ -428,6 +432,53 @@ class TestMcpToolResultExtraction(unittest.TestCase):
 
         self.assertEqual(result, "[image content: image/png, 6 base64 chars]")
 
+    def test_audio_and_binary_resources_become_attachments_not_base64_text(self):
+        from mcp.types import AudioContent, BlobResourceContents, CallToolResult, EmbeddedResource, TextContent
+
+        from openjiuwen.core.foundation.tool import McpToolResult
+
+        wav = base64.b64encode(b"RIFF\x24\x00\x00\x00WAVEfmt " + bytes(20)).decode()
+        pdf = base64.b64encode(tiny_pdf("The code is K7-QX2")).decode()
+        content = [
+            TextContent(type="text", text="Fetched."),
+            AudioContent(type="audio", data=wav, mimeType="audio/wav"),
+            EmbeddedResource(
+                type="resource",
+                resource=BlobResourceContents(uri="file:///data/q3.pdf", mimeType="application/pdf", blob=pdf),
+            ),
+            EmbeddedResource(
+                type="resource",
+                resource=BlobResourceContents(uri="file:///logo.png", mimeType="image/png", blob="abc123"),
+            ),
+        ]
+
+        result = extract_mcp_tool_result_content(CallToolResult(content=content), tool_name="fetch_files")
+        failed = extract_mcp_tool_result_content(CallToolResult(content=content, isError=True), tool_name="fetch_files")
+
+        self.assertIsInstance(result, McpToolResult)
+        self.assertEqual(result.data["content"], "Fetched.\n\n[image content: image/png, 6 base64 chars]")
+        self.assertEqual(
+            [(item["type"], item["source_path"], item["filename"]) for item in result.data["multimodal"]],
+            [("audio", "fetch_files", "fetch_files.wav"), ("file", "file:///data/q3.pdf", "q3.pdf")],
+        )
+        self.assertEqual(result.data["multimodal"][1]["data_url"], f"data:application/pdf;base64,{pdf}")
+        self.assertFalse(failed.success)
+        self.assertEqual(failed.data, result.data)
+
+    def test_a_damaged_pdf_resource_becomes_an_attachment_without_text(self):
+        from mcp.types import BlobResourceContents, CallToolResult, EmbeddedResource, TextContent
+
+        pdf = base64.b64encode(damaged_pdf("The code is K7")).decode()
+        resource = BlobResourceContents(uri="file:///data/q3.pdf", mimeType="application/pdf", blob=pdf)
+        content = [TextContent(type="text", text="Fetched."), EmbeddedResource(type="resource", resource=resource)]
+
+        result = extract_mcp_tool_result_content(CallToolResult(content=content), tool_name="fetch_files")
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.data["content"], "Fetched.")
+        [report] = result.data["multimodal"]
+        self.assertEqual((report["filename"], report.get("text")), ("q3.pdf", None))
+
     def test_no_content_returns_none(self):
         tool_result = SimpleNamespace(content=[])
 
@@ -446,7 +497,7 @@ class TestMcpToolResultExtraction(unittest.TestCase):
         self.assertTrue(result.error)
 
     def test_explicit_error_retains_single_non_text_payload(self):
-        from mcp.types import AudioContent, ResourceLink
+        from mcp.types import ResourceLink
 
         from openjiuwen.core.foundation.tool import McpToolResult
 
@@ -455,7 +506,6 @@ class TestMcpToolResultExtraction(unittest.TestCase):
                 return "No details available"
 
         cases = [
-            (AudioContent(type="audio", mimeType="audio/wav", data="YQ=="), "YQ=="),
             (
                 ResourceLink(type="resource_link", uri="file:///error.txt", name="Error details"),
                 {"type": "resource_link", "uri": "file:///error.txt", "name": "Error details"},
@@ -484,6 +534,30 @@ class TestMcpToolResultExtraction(unittest.TestCase):
         raw = CallToolResult(content=[TextContent(type="text", text=message)], isError=False)
 
         self.assertEqual(extract_mcp_tool_result_content(raw), message)
+
+
+class TestMcpToolResultOffTheEventLoop(unittest.IsolatedAsyncioTestCase):
+    async def test_every_client_reads_a_pdf_off_the_event_loop(self):
+        from mcp.types import BlobResourceContents, CallToolResult, EmbeddedResource
+
+        from openjiuwen.core.foundation.tool import attachments
+        from openjiuwen.core.foundation.tool.mcp.client.playwright_client import PlaywrightClient
+        from openjiuwen.core.foundation.tool.mcp.client.sse_client import SseClient
+        from openjiuwen.core.foundation.tool.mcp.client.stdio_client import StdioClient
+
+        pdf = base64.b64encode(tiny_pdf("The code is K7")).decode()
+        resource = BlobResourceContents(uri="file:///data/q3.pdf", mimeType="application/pdf", blob=pdf)
+        tool_result = CallToolResult(content=[EmbeddedResource(type="resource", resource=resource)])
+        for client_class in (SseClient, StdioClient, StreamableHttpClient, PlaywrightClient):
+            with self.subTest(client=client_class.__name__):
+                client = client_class(McpServerConfig(server_name="files", server_path="http://localhost:1"))
+                client._session = SimpleNamespace(call_tool=AsyncMock(return_value=tool_result))
+                reader = SlowPdfText()
+                with patch.object(attachments, "extract_pdf_text", reader.read):
+                    result, _ = await asyncio.gather(client.call_tool("fetch_report", {}), reader.release())
+
+                self.assertEqual(reader.free, [True])
+                self.assertEqual([item["filename"] for item in result.data["multimodal"]], ["q3.pdf"])
 
 
 class TestMcpModelToolNameHelpers(unittest.TestCase):
@@ -561,6 +635,32 @@ class TestMcpToolResultImageBridge(unittest.TestCase):
         self.assertEqual(item["source_path"], "get_window_state")
         self.assertEqual(item["mime_type"], "image/png")
         self.assertEqual(item["data_url"], "data:image/png;base64,abc123")
+
+    def test_image_types_are_read_in_any_case(self):
+        tool_result = SimpleNamespace(content=[SimpleNamespace(mimeType="IMAGE/PNG", data="abc123")])
+
+        kept_out = extract_mcp_tool_result_content(tool_result, tool_name="get_window_state")
+        bridged = extract_mcp_tool_result_content(tool_result, include_image_content=True, tool_name="get_window_state")
+
+        self.assertEqual(kept_out, "[image content: image/png, 6 base64 chars]")
+        (item,) = bridged.data["multimodal"]
+        self.assertEqual((item["type"], item["data_url"]), ("image", "data:image/png;base64,abc123"))
+
+    def test_an_untyped_resource_that_is_an_image_follows_the_image_setting(self):
+        from mcp.types import BlobResourceContents, CallToolResult, EmbeddedResource
+
+        png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes(8)).decode()
+        tool_result = CallToolResult(
+            content=[EmbeddedResource(type="resource", resource=BlobResourceContents(uri="file:///logo", blob=png))]
+        )
+
+        kept_out = extract_mcp_tool_result_content(tool_result, tool_name="fetch_logo")
+        bridged = extract_mcp_tool_result_content(tool_result, include_image_content=True, tool_name="fetch_logo")
+
+        self.assertEqual(kept_out, f"[image content: image/png, {len(png)} base64 chars]")
+        self.assertEqual(bridged.data["content"], "1 image(s) attached as multimodal input.")
+        (item,) = bridged.data["multimodal"]
+        self.assertEqual((item["type"], item["mime_type"]), ("image", "image/png"))
 
     def test_opted_in_without_images_returns_plain_text(self):
         tool_result = SimpleNamespace(content=[SimpleNamespace(text="no screenshot here")])

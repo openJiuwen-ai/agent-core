@@ -2193,12 +2193,17 @@ class AbilityManager:
         client_tool = self._client_tool(self._tools[tool_call.name], tag)
         if client_tool is not None:
             context = ClientToolContext(tool_call=tool_call, session=session, agent=ctx.agent, callback_context=ctx)
-            # Complete with the arguments the client was asked to run.
-            raw_output = await _maybe_await(client_tool.complete(answer.request.arguments, result, context))
-            output = as_client_tool_output(raw_output, result, tool_name=tool_call.name)
+            # Complete with the arguments the client was asked to run. The default output reads a PDF's
+            # text, which takes time, so it's made off the event loop: the default complete runs in a
+            # thread, while one set on a subclass or an instance may be async, so it runs on the loop.
+            if getattr(client_tool.complete, "__func__", None) is ClientTool.complete:
+                raw_output = await asyncio.to_thread(client_tool.complete, answer.request.arguments, result, context)
+            else:
+                raw_output = await _maybe_await(client_tool.complete(answer.request.arguments, result, context))
+            output = await asyncio.to_thread(as_client_tool_output, raw_output, result, tool_name=tool_call.name)
             content = self._render_tool_result(client_tool, tool_call, output)
         else:
-            output = default_client_output(result, tool_name=tool_call.name)
+            output = await asyncio.to_thread(default_client_output, result, tool_name=tool_call.name)
             content = render_tool_output(output)
         logger.info("Client tool '%s' (%s) finished: status=%s", tool_call.name, tool_call.id, result.status.value)
         tool_msg = ToolMessage(content=content, tool_call_id=tool_call.id)

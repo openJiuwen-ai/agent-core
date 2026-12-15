@@ -8,6 +8,8 @@ handler and resume path) with a scripted model.
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
 from typing import Any, List
 from unittest.mock import patch
@@ -49,6 +51,8 @@ from tests.unit_tests.fixtures.deep_agent_interrupts import (
     tool_results_seen,
 )
 from tests.unit_tests.fixtures.mock_llm import MockLLMModel, create_text_response, create_tool_call_response
+from tests.unit_tests.fixtures.slow_pdf_text import SlowPdfText
+from tests.unit_tests.fixtures.tiny_pdf import damaged_pdf, tiny_pdf
 
 PNG_DATA_URL = (
     "data:image/png;base64,"
@@ -187,6 +191,70 @@ def test_client_result_coercion_and_default_output():
 
     gone = default_client_output(ClientToolResult(status="client_gone"), tool_name="render")
     assert not gone.success and gone.data["retryable"] is True and "disconnected" in gone.error
+
+
+def test_client_files_and_audio_become_attachments_not_base64_text():
+    pdf_url = "data:application/pdf;base64," + base64.b64encode(tiny_pdf("The code is K7-QX2")).decode()
+    wav = base64.b64encode(b"RIFF\x24\x00\x00\x00WAVEfmt " + bytes(20)).decode()
+
+    output = default_client_output(ClientToolResult(content=[
+        {"type": "text", "text": "Exported."},
+        {"type": "file", "file": {"filename": "q3.pdf", "file_data": pdf_url}},
+        {"type": "input_audio", "input_audio": {"data": wav, "format": "wav"}},
+        {"type": "video", "data_url": "https://example.com/demo.mp4"},
+    ]), tool_name="export")
+
+    assert output.success
+    assert output.data["content"].startswith("Exported.\n[video omitted: ")
+    assert wav not in output.data["content"] and "base64," not in output.data["content"]
+    assert [(item["type"], item["filename"], item["source_path"]) for item in output.data["multimodal"]] == [
+        ("file", "q3.pdf", "export result"),
+        ("audio", "export result.wav", "export result"),
+    ]
+    assert output.data["multimodal"][0]["data_url"] == pdf_url
+    assert output.data["multimodal"][0]["text"] == "## Page 1\nThe code is K7-QX2"
+
+
+def test_blocks_without_data_reach_the_model_as_json():
+    listing = [{"type": "file", "name": "a.txt", "size": 10}, {"type": "file", "name": "b.txt", "size": 3}]
+
+    output = default_client_output(ClientToolResult.coerce(listing), tool_name="list_files")
+
+    assert output.data["content"] == "\n".join(json.dumps(item) for item in listing)
+    assert "multimodal" not in output.data
+
+
+_WAV = base64.b64encode(b"RIFF\x24\x00\x00\x00WAVEfmt " + bytes(20)).decode()
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        pytest.param({"type": "file", "file": {"filename": "q3.pdf", "file_data": "data:application/pdf;base64,"
+                                                + base64.b64encode(tiny_pdf("K7")).decode()}}, id="file"),
+        pytest.param({"type": "audio", "data_url": f"data:audio/wav;base64,{_WAV}"}, id="audio"),
+        pytest.param({"type": "video", "data_url": "data:video/mp4;base64,"
+                      + base64.b64encode(b"\x00\x00\x00\x18ftypmp42" + bytes(20)).decode()}, id="video"),
+        pytest.param({"type": "input_audio", "input_audio": {"data": _WAV, "format": "wav"}}, id="input_audio"),
+    ],
+)
+def test_a_single_attachment_block_as_the_content_is_an_attachment(block):
+    output = default_client_output(ClientToolResult.coerce({"content": block}), tool_name="export")
+
+    assert output.data["content"] == ""
+    assert [item["type"] for item in output.data["multimodal"]] == [block["type"].removeprefix("input_")]
+
+
+def test_a_damaged_client_pdf_becomes_an_attachment_without_text():
+    pdf_url = "data:application/pdf;base64," + base64.b64encode(damaged_pdf("The code is K7")).decode()
+
+    output = default_client_output(ClientToolResult(content=[
+        {"type": "text", "text": "Exported."},
+        {"type": "file", "file": {"filename": "q3.pdf", "file_data": pdf_url}},
+    ]), tool_name="export")
+
+    assert output.success and output.data["content"] == "Exported."
+    assert [(item["filename"], item.get("text")) for item in output.data["multimodal"]] == [("q3.pdf", None)]
 
 
 @pytest.mark.asyncio
@@ -741,6 +809,55 @@ async def test_complete_returning_text_keeps_the_images(tmp_path, runner):
 
     assert tool_results_seen(llm) == [("call_1", "done: section")]
     assert _image_urls(llm) == [PNG_DATA_URL]
+
+
+class TextCompleteTool(SectionTool):
+    def complete(self, arguments, result, context):
+        return "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "text"),
+    [
+        pytest.param(SectionTool(), "Exported.", id="default_complete"),
+        pytest.param(TextCompleteTool(), "done", id="complete_returns_text"),
+        pytest.param(ServerToolMarkedClient(), "Exported.", id="card_only"),
+    ],
+)
+async def test_a_client_pdf_is_read_off_the_event_loop(tmp_path, runner, tool, text):
+    from openjiuwen.core.foundation.tool import attachments
+
+    agent = make_deep_agent(tmp_path, tools=[tool])
+    llm = _script(create_tool_call_response(tool.card.name, "{}", tool_call_id="call_1"))
+    pdf_url = "data:application/pdf;base64," + base64.b64encode(tiny_pdf("The code is K7")).decode()
+    pdf = {"type": "file", "file": {"filename": "q3.pdf", "file_data": pdf_url}}
+    answer = {"content": [{"type": "text", "text": "Exported."}, pdf]}
+    reader = SlowPdfText()
+    with scripted(llm), patch.object(attachments, "extract_pdf_text", reader.read):
+        [(_, request)] = pending(await run(agent, "export", "pdf-off-loop"))
+        await asyncio.gather(run(agent, by_interrupt_id(request, answer), "pdf-off-loop"), reader.release())
+
+    assert reader.free == [True]
+    [(_, content)] = tool_results_seen(llm)
+    assert content.startswith(f"{text}\n\n[File ")
+
+
+@pytest.mark.asyncio
+async def test_an_async_complete_set_on_an_instance_is_awaited(tmp_path, runner):
+    tool = SectionTool()
+
+    async def complete(arguments, result, context):
+        return f"done: {result.content}"
+
+    tool.complete = complete
+    agent = make_deep_agent(tmp_path, tools=[tool])
+    llm = _script(create_tool_call_response("edit_section", '{"section": 1}', tool_call_id="call_1"))
+    with scripted(llm):
+        [(_, request)] = pending(await run(agent, "edit", "instance-complete"))
+        await run(agent, by_interrupt_id(request, "edited"), "instance-complete")
+
+    assert tool_results_seen(llm) == [("call_1", "done: edited")]
 
 
 @pytest.mark.asyncio
