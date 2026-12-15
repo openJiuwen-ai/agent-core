@@ -157,10 +157,10 @@ def test_the_cache_is_bounded_by_the_size_of_what_it_keeps(monkeypatch):
         urls.append(_data_url(buffer.getvalue()))
 
     size = len(fit_image(urls[0], limits).data_url)
-    monkeypatch.setattr(image_fit, "_MAX_CACHE_CHARS", 2 * size + size // 2)
+    monkeypatch.setattr(image_fit._cache, "max_size", 2 * size + size // 2)
     for url in urls[1:]:
         fit_image(url, limits)
 
     assert len(image_fit._cache) == 2, "the oldest result makes room"
-    assert image_fit._cache_chars == sum(len(fit.data_url) for fit in image_fit._cache.values())
-    assert image_fit._cache_chars <= 2 * size + size // 2
+    assert image_fit._cache.total_size == sum(len(fit.data_url) for fit in image_fit._cache.values())
+    assert image_fit._cache.total_size <= 2 * size + size // 2

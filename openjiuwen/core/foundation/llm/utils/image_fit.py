@@ -14,12 +14,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
-import threading
-from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Optional
 
 from openjiuwen.core.common.logging import llm_logger as logger
+from openjiuwen.core.foundation.llm.utils.bounded_cache import BoundedCache
 from openjiuwen.core.foundation.llm.utils.endpoint_profiles import ImageLimits
 
 # An image this many times over a byte limit is not decoded at all.
@@ -47,9 +46,13 @@ class ImageFit:
 
 # Kept in the cache for an image sent as it is, so the cache holds no copy of it.
 _UNCHANGED = ImageFit()
-_cache: OrderedDict[tuple[bytes, ImageLimits], ImageFit] = OrderedDict()
-_cache_chars = 0
-_cache_lock = threading.Lock()
+
+
+def _size(fit: ImageFit) -> int:
+    return len(fit.data_url or "") + len(fit.note or "")
+
+
+_cache: BoundedCache[ImageFit] = BoundedCache(max_entries=_MAX_CACHE_ENTRIES, max_size=_MAX_CACHE_CHARS, size=_size)
 
 
 def fit_image(data_url: str, limits: ImageLimits) -> ImageFit:
@@ -60,39 +63,15 @@ def fit_image(data_url: str, limits: ImageLimits) -> ImageFit:
         or a note saying why it can't be sent.
     """
     key = (hashlib.sha256(data_url.encode("utf-8", "surrogatepass")).digest(), limits)
-    with _cache_lock:
-        fit = _cache.get(key)
-        if fit is not None:
-            _cache.move_to_end(key)
+    fit = _cache.get(key)
     if fit is None:
         fit = _fit(data_url, limits)
-        _keep(key, fit)
+        _cache.put(key, fit)
     return ImageFit(data_url=data_url) if fit is _UNCHANGED else fit
 
 
-def _keep(key: tuple[bytes, ImageLimits], fit: ImageFit) -> None:
-    global _cache_chars
-    size = _size(fit)
-    if size > _MAX_CACHE_CHARS:
-        return
-    with _cache_lock:
-        if key in _cache:
-            return
-        _cache[key] = fit
-        _cache_chars += size
-        while len(_cache) > _MAX_CACHE_ENTRIES or _cache_chars > _MAX_CACHE_CHARS:
-            _cache_chars -= _size(_cache.popitem(last=False)[1])
-
-
-def _size(fit: ImageFit) -> int:
-    return len(fit.data_url or "") + len(fit.note or "")
-
-
 def _clear_cache() -> None:
-    global _cache_chars
-    with _cache_lock:
-        _cache.clear()
-        _cache_chars = 0
+    _cache.clear()
 
 
 def _fit(data_url: str, limits: ImageLimits) -> ImageFit:
