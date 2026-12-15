@@ -409,7 +409,9 @@ class _SSEBlockReader:
         if len(self.body_start) < _BODY_SAMPLE_CHARS:
             self.body_start += text[:_BODY_SAMPLE_CHARS - len(self.body_start)]
         if self._after_cr and text.startswith("\n"):
+            # That "\r\n" is complete now, even if nothing else is left of this piece.
             text = text[1:]
+            self._after_cr = False
         if not text:
             return []
         self._after_cr = text.endswith("\r")

@@ -15,7 +15,7 @@ import pytest
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.foundation.llm import AssistantMessageChunk, ModelClientConfig, ModelRequestConfig
 from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
-from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport
+from openjiuwen.core.foundation.llm.utils.responses_transport import OpenAIAccountResponsesTransport, _SSEBlockReader
 from openjiuwen.core.foundation.llm.utils.responses_utils import (
     OpenAIAccountResponsesError,
     ResponsesStreamInterruptedError,
@@ -582,6 +582,49 @@ async def test_cr_and_crlf_line_endings_are_read_across_pieces():
     merged = await _merged(_raw_transport(pieces).stream_response(body=_body(), access_token="token"))
 
     assert (merged.content, merged.finish_reason) == ("Hello", "stop")
+
+
+@pytest.mark.asyncio
+async def test_blank_line_after_a_crlf_split_across_pieces_ends_the_block():
+    pieces = [
+        'event: response.output_text.delta\r\ndata: {"delta": "Hel"}\r',
+        "\n",  # only the "\n" of that "\r\n"
+        '\nevent: response.output_text.delta\ndata: {"delta": "lo"}\n\n'  # starts with the blank line
+        'event: response.completed\ndata: {"response": {"status": "completed"}}\n\n',
+    ]
+
+    merged = await _merged(_raw_transport(pieces).stream_response(body=_body(), access_token="token"))
+
+    assert (merged.content, merged.finish_reason) == ("Hello", "stop")
+
+
+# Each kind of line ending, and blank lines of another kind than the lines before them.
+_MIXED_LINE_ENDINGS = (
+    "event: a\r\ndata: 1\r\n\r\n"
+    "event: b\rdata: 2\r\r"
+    "event: c\ndata: 3\n\n"
+    "event: d\r\ndata: 4\r\n\n"
+    "event: e\ndata: 5\n\r"
+    "event: f\rdata: 6\r\r\n"
+)
+
+
+def _blocks(pieces: list[str]) -> list[list[str]]:
+    reader = _SSEBlockReader()
+    blocks = [block for piece in pieces for block in reader.feed(piece)]
+    last = reader.flush()
+    return blocks + [last] if last else blocks
+
+
+def test_blocks_do_not_depend_on_where_the_body_is_split():
+    body = _MIXED_LINE_ENDINGS
+    expected = [[f"event: {name}", f"data: {number}"] for number, name in enumerate("abcdef", start=1)]
+
+    assert _blocks([body]) == expected
+    for i in range(1, len(body)):
+        assert _blocks([body[:i], body[i:]]) == expected, i
+        for j in range(i + 1, len(body)):
+            assert _blocks([body[:i], body[i:j], body[j:]]) == expected, (i, j)
 
 
 @pytest.mark.asyncio
