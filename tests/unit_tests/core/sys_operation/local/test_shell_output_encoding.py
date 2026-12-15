@@ -57,11 +57,23 @@ def test_stream_sniffer_locks_fallback_on_gbk():
     assert out == "输出测试"
 
 
-def test_stream_sniffer_locks_utf8_after_limit():
-    data = b"a" * 5000
+def test_stream_sniffer_emits_ascii_prefix_before_lock():
+    # ASCII runs are emitted immediately (same bytes in UTF-8 and ANSI pages);
+    # only the non-ASCII tail stays withheld until the encoding is locked.
     decoder = _SniffingIncrementalDecoder("cp936")
-    out = decoder.decode(data[:4000]) + decoder.decode(data[4000:])
-    assert out == "a" * 5000
+    head = decoder.decode(b"step 1\n" + "中".encode("utf-8"))
+    assert head == "step 1\n"
+    tail = decoder.decode("文".encode("utf-8"), final=True)
+    assert head + tail == "step 1\n中文"
+
+
+def test_stream_sniffer_locks_utf8_after_limit():
+    # Non-ASCII UTF-8 bytes are withheld until the sniff limit locks UTF-8.
+    data = "中" * 2048  # 4096 bytes of non-ASCII UTF-8
+    payload = data.encode("utf-8")
+    decoder = _SniffingIncrementalDecoder("cp936")
+    out = decoder.decode(payload[:4000]) + decoder.decode(payload[4000:])
+    assert out == data
 
 
 def test_stream_sniffer_multibyte_truncation_across_chunks():
@@ -103,7 +115,8 @@ class _FakeProcess:
 async def _collect_stdout(chunks, encoding="cp936", chunk_size=8):
     handler = AsyncProcessHandler(process=_FakeProcess(), chunk_size=chunk_size,
                                   encoding=encoding, timeout=5)
-    task = asyncio.create_task(handler._reader(_FakeStream(chunks), StreamEventType.STDOUT))
+    decoder = _SniffingIncrementalDecoder(encoding)
+    task = asyncio.create_task(handler._reader(_FakeStream(chunks), StreamEventType.STDOUT, decoder))
     await task
     out = []
     while not handler._queue.empty():
@@ -123,6 +136,34 @@ async def test_stream_reader_decodes_gbk_chunks():
 async def test_stream_reader_decodes_utf8_chunks():
     payload = "中文输出".encode("utf-8")
     assert await _collect_stdout([payload[i:i + 8] for i in range(0, len(payload), 8)]) == "中文输出"
+
+
+@pytest.mark.asyncio
+async def test_stream_cancel_flushes_withheld_text():
+    # Non-ASCII UTF-8 output is withheld during sniffing; cancellation must
+    # flush it instead of silently dropping it (bot-review P1, failure mode 2).
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-u",
+        "-c",
+        "import sys, time; sys.stdout.buffer.write('中文输出'.encode('utf-8')); time.sleep(30)",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    handler = AsyncProcessHandler(process, encoding="cp936", timeout=30)
+    received = []
+
+    async def consume():
+        async for ev in handler.stream():
+            received.append(ev)
+
+    task = asyncio.create_task(consume())
+    await asyncio.sleep(1.5)  # child has written; reader holds it in the sniff buffer
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    texts = [ev.data for ev in received if ev.type == StreamEventType.STDOUT]
+    assert "中文输出" in "".join(texts)
+    assert any(ev.type == StreamEventType.ERROR for ev in received)
 
 
 # ── real subprocess end-to-end (invoke / background) ─────────

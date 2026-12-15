@@ -106,7 +106,7 @@ class _SniffingIncrementalDecoder:
     decoder so multi-byte sequences split across chunks still reassemble.
     """
 
-    _SNIFF_LIMIT = 4096
+    _SNIFF_LIMIT = 1024
 
     def __init__(self, fallback_encoding: str) -> None:
         self._fallback_encoding = fallback_encoding
@@ -117,6 +117,14 @@ class _SniffingIncrementalDecoder:
         if self._locked is not None:
             return self._locked.decode(data, final=final)
         self._buffer.extend(data)
+        # ASCII bytes mean the same in UTF-8 and in ANSI code pages, so the
+        # leading ASCII run can be emitted before the encoding is known instead
+        # of withholding the whole stream until sniffing finishes.
+        ascii_len = 0
+        while ascii_len < len(self._buffer) and self._buffer[ascii_len] < 0x80:
+            ascii_len += 1
+        head = self._buffer[:ascii_len].decode("ascii")
+        del self._buffer[:ascii_len]
         try:
             self._buffer.decode("utf-8")
             valid_prefix = True
@@ -125,10 +133,10 @@ class _SniffingIncrementalDecoder:
         if not valid_prefix or len(self._buffer) >= self._SNIFF_LIMIT or final:
             chosen = "utf-8" if valid_prefix else self._fallback_encoding
             self._locked = codecs.getincrementaldecoder(chosen)(errors="replace")
-            text = self._locked.decode(bytes(self._buffer), final=final)
+            text = head + self._locked.decode(bytes(self._buffer), final=final)
             self._buffer.clear()
             return text
-        return ""
+        return head
 
 
 class AsyncProcessHandler:
@@ -150,6 +158,13 @@ class AsyncProcessHandler:
     def _kill_process_tree(self) -> None:
         """Stop the owned execution, even if its original command already exited."""
         terminate_shell_process(self._process)
+
+    @staticmethod
+    def _flush_withheld(stdout_decoder: "_SniffingIncrementalDecoder",
+                        stderr_decoder: "_SniffingIncrementalDecoder") -> tuple[str, str]:
+        """Decode text withheld during sniffing at end-of-stream (final=True)."""
+        return (stdout_decoder.decode(b"", final=True),
+                stderr_decoder.decode(b"", final=True))
 
     async def invoke(self) -> InvokeData:
         """One-time execution to get structured subprocess result by wrapping stream().
@@ -260,9 +275,13 @@ class AsyncProcessHandler:
                 "AsyncProcessHandler: invoke() and stream() are mutually exclusive, only one can be executed once")
 
         self._is_executed = True
+        # Decoders live in this scope (not inside _reader) so the cancel/timeout
+        # paths can flush text withheld during sniffing instead of dropping it.
+        stdout_decoder = _SniffingIncrementalDecoder(self._encoding)
+        stderr_decoder = _SniffingIncrementalDecoder(self._encoding)
         tasks = [
-            asyncio.create_task(self._reader(self._process.stdout, StreamEventType.STDOUT)),
-            asyncio.create_task(self._reader(self._process.stderr, StreamEventType.STDERR))
+            asyncio.create_task(self._reader(self._process.stdout, StreamEventType.STDOUT, stdout_decoder)),
+            asyncio.create_task(self._reader(self._process.stderr, StreamEventType.STDERR, stderr_decoder))
         ]
 
         try:
@@ -310,6 +329,11 @@ class AsyncProcessHandler:
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             await asyncio.wait_for(self._process.wait(), timeout=5)
+            tail_out, tail_err = self._flush_withheld(stdout_decoder, stderr_decoder)
+            if tail_out:
+                yield StreamEvent(type=StreamEventType.STDOUT, data=tail_out)
+            if tail_err:
+                yield StreamEvent(type=StreamEventType.STDERR, data=tail_err)
             yield StreamEvent(
                 type=StreamEventType.ERROR,
                 data="Execution cancelled by user"
@@ -321,6 +345,11 @@ class AsyncProcessHandler:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             await asyncio.wait_for(self._process.wait(), timeout=5)
+            tail_out, tail_err = self._flush_withheld(stdout_decoder, stderr_decoder)
+            if tail_out:
+                yield StreamEvent(type=StreamEventType.STDOUT, data=tail_out)
+            if tail_err:
+                yield StreamEvent(type=StreamEventType.STDERR, data=tail_err)
             yield StreamEvent(
                 type=StreamEventType.ERROR,
                 data=f"execution timeout after {self._overall_timeout} seconds"
@@ -334,6 +363,11 @@ class AsyncProcessHandler:
             sys_operation_logger.error("Stream execution error",
                                        event_type=LogEventType.SYS_OP_ERROR,
                                        exception=e)
+            tail_out, tail_err = self._flush_withheld(stdout_decoder, stderr_decoder)
+            if tail_out:
+                yield StreamEvent(type=StreamEventType.STDOUT, data=tail_out)
+            if tail_err:
+                yield StreamEvent(type=StreamEventType.STDERR, data=tail_err)
             yield StreamEvent(
                 type=StreamEventType.ERROR,
                 data=f"stream loop error: {str(e)}"
@@ -463,7 +497,8 @@ class AsyncProcessHandler:
             return pid, error
         return pid, None
 
-    async def _reader(self, stream: asyncio.StreamReader, stream_type: StreamEventType):
+    async def _reader(self, stream: asyncio.StreamReader, stream_type: StreamEventType,
+                      decoder: "_SniffingIncrementalDecoder"):
         """Background stream reader coroutine for stdout/stderr.
 
         Args:
@@ -472,7 +507,6 @@ class AsyncProcessHandler:
         """
         try:
             total_num = 0
-            decoder = _SniffingIncrementalDecoder(self._encoding)
             while True:
                 chunk = await stream.read(self._chunk_size)
                 # Terminate loop when stream has no more data
