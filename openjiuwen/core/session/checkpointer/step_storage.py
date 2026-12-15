@@ -20,9 +20,10 @@ are never evicted by the LRU path.
 """
 from __future__ import annotations
 
+import asyncio
 import os
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from openjiuwen.core.common.logging import LogEventType, session_logger
@@ -113,6 +114,7 @@ class StepResume:
 class _StepTrack:
     """In-process bookkeeping for one ``(session_id, agent_id)`` pair."""
 
+    write_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
     baseline: dict | None = None
     next_seq: int = 0
     last_iteration: int = -1
@@ -146,6 +148,33 @@ class AgentStepStorage:
         iteration: int | None = None,
         query: str | None = None,
     ) -> None:
+        """Serialize writes so concurrent commits cannot reuse a sequence number."""
+        ids = self._ids(session)
+        if ids is None:
+            return
+        track = self._ensure_track(ids)
+        async with track.write_lock:
+            await self._append_locked(session, kind=kind, iteration=iteration, query=query)
+
+    async def flush_state(self, session: BaseSession) -> None:
+        """Persist state changes without advancing the completed iteration or context."""
+        ids = self._ids(session)
+        track = self._tracks.get(ids) if ids is not None else None
+        if track is None:
+            return
+        async with track.write_lock:
+            if track.last_kind is not None:
+                await self._append_locked(session, kind=track.last_kind, state_only=True)
+
+    async def _append_locked(
+        self,
+        session: BaseSession,
+        *,
+        kind: StepKind,
+        iteration: int | None = None,
+        query: str | None = None,
+        state_only: bool = False,
+    ) -> None:
         """Append one record for the session's current state.
 
         The baseline only advances after the KV write returns, so a failed
@@ -168,9 +197,13 @@ class AgentStepStorage:
         )
         base = track.baseline if track.baseline is not None else {"context": {}, "state": {}}
         snapshot = encode_step_snapshot(contexts, state)
+        if state_only:
+            snapshot["context"] = base.get("context") or {}
 
         context_delta = diff_step_context(base.get("context") or {}, snapshot["context"])
         state_delta, state_full = diff_step_state(base.get("state") or {}, state)
+        if state_only and state_full is None and not state_delta.set and not state_delta.removed:
+            return
         if state_full is not None and not track.full_state_logged:
             # Dotted / non-str state keys cannot be expressed as vcs paths, so
             # every record from here on carries the whole state. Surface it

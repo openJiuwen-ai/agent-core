@@ -538,3 +538,58 @@ async def test_card_less_session_lifecycle_is_a_noop():
     await cp.post_agent_execute(session)
 
     assert kv._store == {}
+
+
+@pytest.mark.asyncio
+async def test_active_commit_keeps_unfinished_context_out_of_replay() -> None:
+    """Persist usage while replay still starts from the last completed context."""
+    kv = MockKVStore()
+    cp = PersistenceCheckpointer(kv)
+    writer = make_session()
+    cp.begin_agent_steps(writer)
+    set_msgs(writer, ["q", "completed"])
+    await cp.save_agent_step(writer, 2, query="q")
+    set_msgs(writer, ["q", "completed", "unfinished tool call"])
+    writer.state().update_global({"usage": 24})
+    await cp.post_agent_execute(writer)
+    reader = make_session()
+    restarted = PersistenceCheckpointer(kv)
+    await restarted.pre_agent_execute(reader, None)
+    assert reader.state().get_global("usage") == 24
+    assert contents(reader) == ["q", "completed"]
+    assert restarted.peek_agent_step_resume(reader) == StepResume(iteration=2, query="q")
+
+
+@pytest.mark.asyncio
+async def test_overlapping_state_commit_and_step_append_use_distinct_records() -> None:
+    """An in-flight KV write must not let the next writer reuse its sequence."""
+    import asyncio
+
+    kv = MockKVStore()
+    cp = PersistenceCheckpointer(kv)
+    writer = make_session()
+    cp.begin_agent_steps(writer)
+    await cp.save_agent_step(writer, 0, query="q")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original_set = kv.set
+
+    async def gated_set(key: str, value: str | bytes) -> None:
+        if key.endswith("00000000000000000001"):
+            entered.set()
+            await release.wait()
+        await original_set(key, value)
+
+    kv.set = gated_set
+    writer.state().update_global({"usage": 24})
+    committing = asyncio.create_task(cp.post_agent_execute(writer))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    appending = asyncio.create_task(cp.save_agent_step(writer, 1, query="q"))
+    release.set()
+    await asyncio.gather(committing, appending)
+    assert len(keys(kv)) == 3
+    reader = make_session()
+    restarted = PersistenceCheckpointer(kv)
+    await restarted.pre_agent_execute(reader, None)
+    assert reader.state().get_global("usage") == 24
+    assert restarted.peek_agent_step_resume(reader).iteration == 1
