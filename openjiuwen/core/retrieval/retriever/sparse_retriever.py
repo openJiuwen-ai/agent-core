@@ -62,7 +62,7 @@ class SparseRetriever(Retriever):
         search_results = await self.vector_store.sparse_search(
             query_text=query,
             top_k=top_k,
-            filters=None,
+            filters=kwargs.get("filters"),
         )
 
         # Convert to RetrievalResult
@@ -122,7 +122,7 @@ class SparseRetriever(Retriever):
         search_results = await self.vector_store.sparse_search(
             query_text=query,
             top_k=top_k,
-            filters=None,
+            filters=kwargs.get("filters"),
         )
         return search_results
 

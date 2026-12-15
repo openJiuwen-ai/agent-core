@@ -111,3 +111,25 @@ class TestVectorRetriever:
         assert len(results_list) == 2
         assert len(results_list[0]) == 2
         assert len(results_list[1]) == 2
+
+    @pytest.mark.asyncio
+    async def test_retrieve_forwards_filters_to_store(self, mock_vector_store, mock_embed_model):
+        """RetrievalConfig.filters must reach the store, not be dropped
+        (regression: retriever ignored the filters kwarg and the store
+        always received filters=None)."""
+        retriever = VectorRetriever(
+            vector_store=mock_vector_store,
+            embed_model=mock_embed_model,
+        )
+        await retriever.retrieve("test query", top_k=5, filters={"doc_id": "mine"})
+        assert mock_vector_store.search.call_args.kwargs["filters"] == {"doc_id": "mine"}
+
+    @pytest.mark.asyncio
+    async def test_retrieve_search_results_forwards_filters_to_store(self, mock_vector_store, mock_embed_model):
+        """retrieve_search_results must forward filters as well."""
+        retriever = VectorRetriever(
+            vector_store=mock_vector_store,
+            embed_model=mock_embed_model,
+        )
+        await retriever.retrieve_search_results("test query", top_k=5, filters={"doc_id": "mine"})
+        assert mock_vector_store.search.call_args.kwargs["filters"] == {"doc_id": "mine"}
