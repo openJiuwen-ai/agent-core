@@ -320,8 +320,8 @@ class DeepAgentConfig:
             raise ValueError("Unsupported iteration-limit policy")
         ceiling = self.max_iterations_hard_limit
         if ceiling is not None:
-            if self.enable_task_loop or type(ceiling) is not int or ceiling < 1:
-                raise ValueError("Iteration ceiling requires bounded single-round execution")
+            if type(ceiling) is not int or ceiling < 1:
+                raise ValueError("Iteration ceiling must be a positive integer")
             if type(self.max_iterations) is not int or not 1 <= self.max_iterations <= ceiling:
                 raise ValueError("max_iterations exceeds the host ceiling")
 

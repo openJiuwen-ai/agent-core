@@ -3391,7 +3391,7 @@ class ReActAgent(BaseAgent):
                         self._config.max_iterations_hard_limit or self._config.max_iterations,
                     )
                     for iteration in range(start_iteration, iteration_limit):
-                        logger.info(f"ReAct iteration {iteration + 1}/{self._config.max_iterations}")
+                        logger.info(f"ReAct iteration {iteration + 1}/{iteration_limit}")
                         ctx.extra["_react_iteration"] = iteration + 1
 
                         # Honor force_finish requests set at iteration boundary
