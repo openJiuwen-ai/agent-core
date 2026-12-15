@@ -1,5 +1,5 @@
 # coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 from __future__ import annotations
 
 """Task Scheduler Module
@@ -281,6 +281,7 @@ class TaskScheduler:
         # ``all_tasks_processed`` with ``last_chunk=True`` ahead of the
         # resubmitted task and truncate the turn for last_chunk-aware clients.
         self._completion_signal_suppressed: Set[str] = set()
+        self._delivered_task_events: Set[str] = set()
 
     @property
     def config(self) -> ControllerConfig:
@@ -330,20 +331,13 @@ class TaskScheduler:
             session: Session object
             error_message: Error message to publish
         """
-        # The error may originate from a step *after* a terminal transition
-        # (e.g. the completion-event publish), in which case the task already
-        # reached its real outcome — rewriting it as FAILED would turn a
-        # completed task into a failure and drop the interaction event.
         tasks = await self._task_manager.get_task(TaskFilter(task_id=task_id))
-        if tasks and tasks[0].status in (TaskStatus.COMPLETED, TaskStatus.INPUT_REQUIRED, TaskStatus.CANCELED):
-            logger.info(
-                f"Task {task_id} already reached terminal status {tasks[0].status}; "
-                "not overwriting it with FAILED"
-            )
+        terminal_status = tasks[0].status if tasks else None
+        if task_id in self._delivered_task_events or terminal_status is TaskStatus.CANCELED:
             return
-
-        # Update task status to FAILED
-        await self._task_manager.update_task_status(task_id, TaskStatus.FAILED, error_message=error_message)
+        preserve_status = terminal_status in (TaskStatus.COMPLETED, TaskStatus.INPUT_REQUIRED)
+        if not preserve_status:
+            await self._task_manager.update_task_status(task_id, TaskStatus.FAILED, error_message=error_message)
 
         # Publish failure event
         failed_chunk = ControllerOutputChunk(
@@ -354,7 +348,12 @@ class TaskScheduler:
                 data=[TextDataFrame(type="text", text=error_message)]
             )
         )
-        await self._publish_task_event(task_id, session, failed_chunk)
+        try:
+            await self._publish_task_event(task_id, session, failed_chunk)
+        except Exception:
+            if not preserve_status:
+                raise
+            logger.exception("Failed to deliver fallback event for terminal task %s", task_id)
         await self._prune_session_finished(session)
 
     async def _execute_task_wrapper(self, task_id: str, session: Session):
@@ -390,6 +389,7 @@ class TaskScheduler:
             await self._handle_task_execution_failure(task_id, session, str(e))
 
         finally:
+            self._delivered_task_events.discard(task_id)
             # Cleanup: remove from running tasks (if not already removed by pause/cancel)
             async with self._lock:
                 if task_id in self._running_tasks:
@@ -664,7 +664,9 @@ class TaskScheduler:
                 task.error_message = error_msg
             event = TaskFailedEvent(
                 error_message=error_msg,
-                task=task,
+                # A failed terminal event may originate in Task validation.
+                # Correlate the error without revalidating that same snapshot.
+                task=None if task.status in (TaskStatus.COMPLETED, TaskStatus.INPUT_REQUIRED) else task,
                 metadata=payload_metadata,
             )
         else:
@@ -678,9 +680,12 @@ class TaskScheduler:
                 event.metadata = {}
             event.metadata.update(task.metadata)
 
+        event.metadata.setdefault("task_id", task_id)
+        event.metadata.setdefault("task_type", task.task_type)
         await self._event_queue.publish_event(
             self._card.id, session, event
         )
+        self._delivered_task_events.add(task_id)
         logger.info(f"Published {payload_type} for task {task_id}")
 
     async def pause_task(self, task_id: str) -> bool:
