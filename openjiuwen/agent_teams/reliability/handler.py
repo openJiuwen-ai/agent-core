@@ -170,7 +170,7 @@ class ReliabilityHandler(BaseCoordinationHandler):
         input instead of being delivered as its own round: that call already
         answered on the model the router switched to, and a notice round would
         replace that answer. Recording it still drops the same failure when a
-        member reports it later. An unavailable verdict is only logged:
+        member reports it later. The leader's own model failure is only logged:
         delivering it would start a leader round on the same failing model,
         which fails and reports again. The failed round already shows the user
         a readable error.
@@ -185,7 +185,7 @@ class ReliabilityHandler(BaseCoordinationHandler):
                 self._noticed.add(key)
             self._pending_route_notices.append(self._route_notice_text(anomaly.summary, anomaly.evidence))
             return
-        if anomaly.kind == AnomalyKind.MODEL_UNAVAILABLE:
+        if anomaly.kind in (AnomalyKind.MODEL_ERROR, AnomalyKind.MODEL_UNAVAILABLE):
             team_logger.warning("leader model anomaly (not delivered to leader): %s", anomaly.summary)
             return
         await self._route(anomaly.severity, self._format_anomaly(anomaly))
