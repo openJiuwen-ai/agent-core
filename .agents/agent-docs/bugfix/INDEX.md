@@ -49,6 +49,7 @@ generated: true
 | [harness/security](#module-harness-security) |
 | [harness/subagents](#module-harness-subagents) |
 | [harness/task_loop](#module-harness-task_loop) |
+| [harness/tools](#module-harness-tools) |
 | [harness/tools/browser_move](#module-harness-tools-browser_move) |
 | [harness/tools/browser_move/decision](#module-harness-tools-browser_move-decision) |
 | [harness/tools/browser_move/playwright_runtime](#module-harness-tools-browser_move-playwright_runtime) |
@@ -288,6 +289,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261104_2054_recovered-context-seed-and-execution-environment](agent_teams/B_20261104_2054_recovered-context-seed-and-execution-environment.md) | B | 冷恢复后成员策略 seed 与执行环境传递修复 | alan_cheng | 无独立 D：无独立 D；修复 F_20261104_1720_tool-execution-environment / F_20261104_1721_session-execution-settings 在冷恢复与远程调用路径上的遗漏。 |
+| [B_20261215_1450_shell-output-encoding-sniff](core_runtime/B_20261215_1450_shell-output-encoding-sniff.md) | B | shell 子进程输出按字节嗅探解码，替换固定编码 | gunner_beat | 无独立 D：日常明确修复，未命中 jw-design 触发条件（无契约变化、单模块、无备选取舍），直接进入 jw-dev。 |
 
 <a id="module-core-workflow"></a>
 
@@ -404,6 +406,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261201_1222_steer-settle-race](agent_teams/B_20261201_1222_steer-settle-race.md) | B | steer 晚到撞上回合收尾被滞留共享队列，报数团队永久静止（#7296） | zhanglongmin | 无独立 D：方案在缺陷分析对话中与用户逐点确认（交接复用 follow-up 准入、pause 不动、PAUSING 一律排队、abort 对称丢弃），无独立 D。队列语义依据见 openjiuwen/agent_teams/harness/AGENTS.md「输入队列」段与 S_18。关联 issue：jiuwenswarm#7296（<https://gitcode.com/openJiuwen/jiuwenswarm/issues/7296>），分析归档于 D:\issues\jiiuwenswarm\7296\analysis.md。 |
+
+<a id="module-harness-tools"></a>
+
+## harness/tools
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261207_1419_windows-rg-invocation](harness/B_20261207_1419_windows-rg-invocation.md) | B | Windows 本地 grep 的 PowerShell 调用和错误识别 | NickFuryXXX | 无独立 D：修复现有 GrepTool 本地 Windows 路径和错误呈现。 |
 
 <a id="module-harness-tools-browser_move"></a>
 
