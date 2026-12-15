@@ -99,3 +99,46 @@ class TestExclusiveSet:
         # back must degrade to "refuse", not crash the caller.
         await kv_store.set("lock:live", "plain")
         assert await kv_store.exclusive_set("lock:live", "owner-2", expiry=60) is False
+
+    @pytest.mark.asyncio
+    async def test_exclusive_set_bytes_roundtrip_via_get(self, kv_store):
+        payload = b"\x00\x01exclusive-bytes\xff"
+        assert await kv_store.exclusive_set("lock:bytes", payload, expiry=60) is True
+        result = await kv_store.get("lock:bytes")
+        assert isinstance(result, bytes)
+        assert result == payload
+
+    @pytest.mark.asyncio
+    async def test_exclusive_set_str_roundtrip_via_get(self, kv_store):
+        assert await kv_store.exclusive_set("lock:str", "owner-1", expiry=60) is True
+        assert await kv_store.get("lock:str") == "owner-1"
+
+    @pytest.mark.asyncio
+    async def test_exclusive_set_str_with_bytes_marker_stays_str(self, kv_store):
+        valid_b64_like = "__BYTES__:YWJj"
+        malformed_marker = "__BYTES__:!!!not-valid-base64!!!"
+        assert await kv_store.exclusive_set("lock:marker-valid", valid_b64_like, expiry=60) is True
+        assert await kv_store.exclusive_set("lock:marker-bad", malformed_marker, expiry=60) is True
+
+        res_valid = await kv_store.get("lock:marker-valid")
+        res_bad = await kv_store.get("lock:marker-bad")
+        assert isinstance(res_valid, str) and res_valid == valid_b64_like
+        assert isinstance(res_bad, str) and res_bad == malformed_marker
+
+    @pytest.mark.asyncio
+    async def test_legacy_untagged_envelope_with_bytes_marker_stays_verbatim_str(self, kv_store):
+        # Legacy envelopes written before explicit value-type tagging carry no
+        # exclusive_value_type key and must remain verbatim strings on read.
+        await kv_store.set(
+            "lock:legacy-valid",
+            '{"exclusive_value": "__BYTES__:YWJj", "exclusive_expiry": 9999999999}',
+        )
+        await kv_store.set(
+            "lock:legacy-malformed",
+            '{"exclusive_value": "__BYTES__:!!!not-valid-base64!!!", "exclusive_expiry": 9999999999}',
+        )
+
+        res_valid = await kv_store.get("lock:legacy-valid")
+        res_bad = await kv_store.get("lock:legacy-malformed")
+        assert isinstance(res_valid, str) and res_valid == "__BYTES__:YWJj"
+        assert isinstance(res_bad, str) and res_bad == "__BYTES__:!!!not-valid-base64!!!"
