@@ -117,7 +117,7 @@ async def test_server_identity_cannot_exempt_high_risk_tools(client_class, serve
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("client_class", _CLIENT_CLASSES)
-@pytest.mark.parametrize("tool_name", ["click", "new_page", "evaluate_script", "list_pages", "navigate_page"])
+@pytest.mark.parametrize("tool_name", ["click", "new_page", "evaluate_script", "list_pages", "navigate_page", "click_web_search", "web_search_click", "left_click"])
 async def test_clients_reject_high_risk_actions_without_trusted_metadata(client_class, tool_name) -> None:
     client = client_class(_config())
     backend = _backend(client)

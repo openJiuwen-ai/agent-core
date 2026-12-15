@@ -43,6 +43,14 @@ def _operation() -> ShellOperation:
         ("pwsh -Command \"npx @playwright/mcp\"", ShellType.POWERSHELL),
         ("python -c \"from playwright.sync_api import sync_playwright\"", ShellType.POWERSHELL),
         ("Get-Process chrome; npx playwright test", ShellType.POWERSHELL),
+        ("pip show requests & npx playwright test", ShellType.BASH),
+        ("pip show $(npx playwright test)", ShellType.BASH),
+        ("pip show `npx playwright test`", ShellType.BASH),
+        ("pip show requests && npx playwright test", ShellType.BASH),
+        ("pip show requests & npx playwright test", ShellType.POWERSHELL),
+        ("pip show $(npx playwright test)", ShellType.POWERSHELL),
+        ("pip show `npx playwright test`", ShellType.POWERSHELL),
+        ("pip show requests && npx playwright test", ShellType.POWERSHELL),
     ],
 )
 async def test_shell_rejects_browser_automation_before_resolving_or_launching(
@@ -81,6 +89,11 @@ async def test_shell_rejects_browser_automation_before_resolving_or_launching(
         "python -c \"import requests; print(requests.get('http://127.0.0.1:9222/json/version').status_code)\"",
         "echo npx playwright test",
         "npx playwright --version",
+        "pip show playwright",
+        "pip show requests & echo ok",
+        "curl https://playwright.dev",
+        "curl \"https://npmjs.com/@playwright/test?a=1&b=2\"",
+        "Start-Process chrome playwright.dev",
         "npm test",
     ],
 )

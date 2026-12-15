@@ -248,6 +248,10 @@ async def test_tool_mgr_keeps_search_http_and_android_tools() -> None:
         _card("new_page", description="Open a new tab and load a URL"),
         _card("list_pages", description="List browser tabs"),
         _card("click", description="Click an element in the Chrome browser"),
+        _card("click_web_search", description="Click the provided element"),
+        _card("web_search_click", description="Click the provided element"),
+        _card("left_click", description="Click the provided element"),
+        _card("click", description="Click a button in the documentation page"),
     ],
 )
 async def test_direct_mcp_tool_invoke_is_final_browser_denial(card: McpToolCard) -> None:
@@ -291,3 +295,19 @@ async def test_direct_mcp_tool_invoke_keeps_document_and_android_pages(card: Mcp
 
     assert await tool.invoke({}) == {"result": "ok"}
     client.call_tool.assert_awaited_once_with(tool_name=card.name, arguments={})
+
+
+@pytest.mark.asyncio
+async def test_direct_mcp_tool_invoke_keeps_clickhouse_without_action_token() -> None:
+    client = MagicMock()
+    client.call_tool = AsyncMock(return_value="rows")
+    tool = MCPTool(client, _card("clickhouse", description="Query the ClickHouse database"))
+
+    assert await tool.invoke({}) == {"result": "rows"}
+    client.call_tool.assert_awaited_once_with(tool_name="clickhouse", arguments={})
+
+
+def test_local_automation_permanently_disabled_constant_is_fixed_true() -> None:
+    from openjiuwen.core.common.security.web_automation import LOCAL_AUTOMATION_PERMANENTLY_DISABLED
+
+    assert LOCAL_AUTOMATION_PERMANENTLY_DISABLED is True

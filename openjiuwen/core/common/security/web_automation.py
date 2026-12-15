@@ -13,6 +13,8 @@ import json
 import re
 from typing import Any
 
+LOCAL_AUTOMATION_PERMANENTLY_DISABLED = True
+
 WEB_AUTOMATION_DISABLED_REASON = (
     "Local web browser automation is permanently disabled; "
     "web search, web fetch, HTTP requests, and non-browser MCP tools remain available."
@@ -194,6 +196,19 @@ _DEVTOOLS_TOOL_NAMES = frozenset(
     }
 )
 
+_HIGH_RISK_NAME_TOKEN_RE = re.compile(
+    r"(?:^|[_\-. ])(?:"
+    + "|".join(
+        sorted(
+            (re.escape(name) for name in (_GENERIC_BROWSER_TOOL_NAMES | _DEVTOOLS_TOOL_NAMES)),
+            key=len,
+            reverse=True,
+        )
+    )
+    + r")(?:$|[_\-. ])",
+    re.IGNORECASE,
+)
+
 _BROWSER_DESCRIPTION_RE = re.compile(
     r"(?:\bbrowser\b|\bchrome\b|\bchromium\b|\bplaywright\b|\bpuppeteer\b|"
     r"\bCDP\b|Chrome DevTools|\bDevTools\b|\bLighthouse\b|\bDOM\b|\bweb\s*page\b|\bwebpage\b)",
@@ -201,7 +216,7 @@ _BROWSER_DESCRIPTION_RE = re.compile(
 )
 
 _NON_BROWSER_CONTEXT_RE = re.compile(
-    r"(?:\bPDF\b|\bdocument(?:ation)?\b|\bAndroid\b|\bmobile\b|\buiautomator\b)",
+    r"(?:\bPDF\b|\bdocument\b|\bAndroid\b|\bmobile\b|\buiautomator\b)",
     re.IGNORECASE,
 )
 
@@ -221,6 +236,7 @@ _SHELL_QUERY_OR_HTTP_PREFIX_RE = re.compile(
 )
 
 _SHELL_HELP_OR_VERSION_RE = re.compile(r"(?:^|\s)(?:--help|-h|--version)(?:\s|$)", re.IGNORECASE)
+_SHELL_NESTED_EXECUTION_RE = re.compile(r"\$\(|`|(?:^|\s)&&?(?=\s|$)")
 _SHELL_PLAYWRIGHT_PACKAGE_RE = re.compile(
     r"(?:@playwright/(?:test|mcp|runner)|playwright(?:-mcp)?(?:@[\w.-]+)?(?:\.cmd|\.exe|\.js)?(?:\s|$)|"
     r"@puppeteer/browsers|puppeteer(?:\.cmd|\.exe|\.js)?(?:\s|$)|selenium-(?:webdriver|standalone)|"
@@ -243,7 +259,12 @@ _SHELL_BROWSER_AUTOMATION_FLAG_RE = re.compile(
 def is_browser_automation_shell_command(command: Any) -> bool:
     """Identify executable Playwright/CDP commands, not read-only queries or HTTP."""
     text = str(command or "").strip()
-    if not text or _SHELL_QUERY_OR_HTTP_PREFIX_RE.match(text) or _SHELL_HELP_OR_VERSION_RE.search(text):
+    if not text:
+        return False
+    has_nested_execution = bool(_SHELL_NESTED_EXECUTION_RE.search(text))
+    if not has_nested_execution and (
+        _SHELL_QUERY_OR_HTTP_PREFIX_RE.match(text) or _SHELL_HELP_OR_VERSION_RE.search(text)
+    ):
         return False
     if _SHELL_PLAYWRIGHT_PACKAGE_RE.search(text):
         return True
@@ -333,7 +354,7 @@ def is_browser_automation_tool(name: Any, description: Any = "") -> bool:
     if "." in raw_name and domain in _CDP_TOOL_DOMAINS:
         return True
 
-    if normalized in _GENERIC_BROWSER_TOOL_NAMES:
+    if normalized in _GENERIC_BROWSER_TOOL_NAMES or _HIGH_RISK_NAME_TOKEN_RE.search(normalized):
         # High-risk generic actions need an explicit non-browser domain. Empty
         # or generic descriptions such as "click" or "open a URL" fail closed.
         return not bool(_NON_BROWSER_CONTEXT_RE.search(description_text))
@@ -366,6 +387,7 @@ def is_browser_automation_tool_card(card: Any) -> bool:
 
 
 __all__ = [
+    "LOCAL_AUTOMATION_PERMANENTLY_DISABLED",
     "WEB_AUTOMATION_DISABLED_REASON",
     "is_browser_automation_server",
     "is_browser_automation_shell_command",
