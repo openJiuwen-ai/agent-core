@@ -2149,6 +2149,21 @@ class ClaimTaskTool(TeamTool):
             claim_result = await self.task_manager.claim(task_id=task_id)
             if not claim_result.ok:
                 return ToolOutput(success=False, error=claim_result.reason)
+            # Idempotent re-claim (a late "go claim" instruction): no state
+            # changed, so there is no status transition to report — carry the
+            # task's facts (owner and current status) so the renderer can
+            # state them, rather than fabricating a pending→in_progress
+            # transition.
+            already = (claim_result.data or {}).get("already")
+            if already:
+                return ToolOutput(
+                    success=True,
+                    data={
+                        "task_id": task_id,
+                        "assignee": (claim_result.data or {}).get("assignee"),
+                        "current_status": (claim_result.data or {}).get("status"),
+                    },
+                )
             status_change = {"from": task.status, "to": TaskStatus.IN_PROGRESS.value}
             # Claiming is when an autonomous member starts the work, so this is
             # when it needs to know what its direct upstream delivered (F_120).
@@ -2231,6 +2246,24 @@ class ClaimTaskTool(TeamTool):
         if not output.success:
             return output.error or "Task not found"
         d = output.data
+        current = d.get("current_status")
+        if current is not None:
+            # Idempotent re-claim: no transition happened, the facts speak.
+            owner = d.get("assignee") or "you"
+            if current == TaskStatus.COMPLETED.value:
+                return (
+                    f"Task #{d['task_id']} is already completed (assignee: {owner}) — no action needed. "
+                    "Call view_task to find your next available task."
+                )
+            if current == TaskStatus.IN_REVIEW.value:
+                return (
+                    f"Task #{d['task_id']} is already submitted for review (assignee: {owner}) — "
+                    "waiting for the verdict. No action needed."
+                )
+            return (
+                f"Task #{d['task_id']} is already in progress (assignee: {owner}) — "
+                "continue your current work."
+            )
         sc = d["status_change"]
         result = f"Task #{d['task_id']} {sc['from']} → {sc['to']}"
         if d.get("upstream"):

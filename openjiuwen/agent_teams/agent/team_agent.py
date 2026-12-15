@@ -943,6 +943,46 @@ class TeamAgent(BaseAgent):
         self._coordination.setup(role=ctx.role)
         self._register_team_completion_callbacks()
         self._register_reliability_local_sink()
+        self._setup_self_unblocked_notice(ctx)
+
+    def _setup_self_unblocked_notice(self, ctx: TeamRuntimeContext) -> None:
+        """Wire the direct notice for self-assigned tasks this member unblocks.
+
+        The completer's own ``TASK_UNBLOCKED`` events are dropped by the
+        kernel self-filter, so when a completion flips a dependent task to
+        PENDING with this same member as assignee, nothing event-driven
+        ever reaches it (B_20261215). The notice rides ``deliver_input`` —
+        mailbox-free, queued as a follow-up while the closing round is
+        still running and read right after it, so it never interrupts the
+        member's work.
+
+        Coordinated members (``TEAMMATE`` and ``EXTERNAL_CLI`` — the latter
+        runs its TeamAgent in-process with an external CLI runtime whose
+        ``send`` carries the same follow-up semantics) plus bridge avatars
+        get the listener. The rest never need it: the leader cannot be an
+        assignee, a live human's ready tasks are auto-started by the task
+        manager (their notice rides the HITT channel), passive humans have
+        no avatar, host-managed members cannot be assigned tasks, and
+        swarmflow workers never claim. Scheduled dispatch hands unblocked
+        work over through the scheduler's start+handoff channel — a second
+        direct notice there would double-deliver.
+        """
+        task_manager = self.task_manager
+        if task_manager is None:
+            return
+        if not (ctx.role.is_coordinated_member or ctx.role == TeamRole.BRIDGE_AGENT):
+            return
+        if task_manager.dispatch_mode != "autonomous":
+            return
+
+        from openjiuwen.agent_teams.inbound_render import render_event
+
+        async def on_self_unblocked(tasks: list) -> None:
+            lines = "\n".join(f"- {task.task_id} · {task.title or ''}" for task in tasks)
+            body = t("dispatcher.task_unblocked_to_self", tasks=lines)
+            await self.deliver_input(render_event(kind="task-unblocked", body=body), use_steer=False)
+
+        task_manager.set_self_unblocked_listener(on_self_unblocked)
 
     def _register_team_completion_callbacks(self) -> None:
         """Wire optional team-completion callbacks into the coordination layer.
