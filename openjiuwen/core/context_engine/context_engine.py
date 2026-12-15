@@ -549,22 +549,9 @@ class ContextEngine:
         # A context whose recovery keeps returning "noop" cannot be shrunk;
         # repeated retries only burn model calls. Give up after consecutive
         # noops instead of looping forever.
-        # Key by the same session+id pool key the rest of this class uses;
-        # keying by context_id alone mixes contexts from different sessions.
-        pool_key = self._recovery_pool_key(context_id, session)
-        message_count = self._recovery_message_count(context_id, session)
-        noop_count = self._recovery_noop_counts.get(pool_key, 0)
-        if (
-            noop_count
-            and message_count is not None
-            and message_count != self._recovery_noop_message_counts.get(pool_key)
-        ):
-            # The context changed since the last noop, so it may be compressible
-            # again. Without this reset a tripped breaker would disable recovery
-            # for this context for the rest of the process lifetime.
-            self._recovery_noop_counts.pop(pool_key, None)
-            self._recovery_noop_message_counts.pop(pool_key, None)
-            noop_count = 0
+        pool_key, noop_count, message_count = self._recovery_breaker_state(
+            context_id, session
+        )
         if noop_count >= 2:
             context_engine_logger.warning(
                 "model context recovery gave up on context_id=%s after %s consecutive noop results",
@@ -599,6 +586,30 @@ class ContextEngine:
         self._recovery_noop_message_counts.pop(pool_key, None)
         context_engine_logger.info("model context recovery compressed context")
         return True
+
+    def _recovery_breaker_state(
+        self, context_id: str, session: Session = None
+    ) -> tuple[str, int, int | None]:
+        """Return the breaker key, the consecutive-noop count and the message count.
+
+        Keyed by the same session+id pool key the rest of this class uses: a bare
+        context_id would mix contexts from different sessions. A context that
+        changed since the last noop may be compressible again, so its breaker is
+        re-armed; otherwise a tripped breaker would disable recovery for that
+        context for the rest of the process lifetime.
+        """
+        pool_key = self._recovery_pool_key(context_id, session)
+        message_count = self._recovery_message_count(context_id, session)
+        noop_count = self._recovery_noop_counts.get(pool_key, 0)
+        if (
+            noop_count
+            and message_count is not None
+            and message_count != self._recovery_noop_message_counts.get(pool_key)
+        ):
+            self._recovery_noop_counts.pop(pool_key, None)
+            self._recovery_noop_message_counts.pop(pool_key, None)
+            noop_count = 0
+        return pool_key, noop_count, message_count
 
     def _recovery_pool_key(self, context_id: str, session: Session = None) -> str:
         """Pool key shared with ``get_context``: every context is session-scoped."""
