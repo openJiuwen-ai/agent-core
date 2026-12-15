@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from openjiuwen.harness.tools import GrepTool
+from openjiuwen.harness.tools import filesystem as filesystem_mod
 from openjiuwen.harness.tools import rg_binary as rg_mod
 
 
@@ -75,7 +77,65 @@ def test_build_rg_command_quotes_custom_binary_path(tmp_path: Path) -> None:
         rg_path=str(rg),
     )
     assert str(rg) in cmd or "my rg" in cmd
-    assert cmd.startswith("'") or cmd.startswith('"') or cmd.startswith(str(tmp_path))
+    command = cmd.removeprefix("& ")
+    assert command.startswith("'") or command.startswith('"') or command.startswith(str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("platform_name", "prefix"),
+    [("nt", "& "), ("posix", "")],
+)
+def test_build_rg_command_uses_platform_command_invocation(
+    monkeypatch: pytest.MonkeyPatch, platform_name: str, prefix: str,
+) -> None:
+    tool = GrepTool(MagicMock())
+    monkeypatch.setattr(filesystem_mod.os, "name", platform_name)
+
+    cmd = tool._build_rg_command(
+        pattern="foo",
+        path="/tmp",
+        glob=None,
+        output_mode="content",
+        context_before=None,
+        context_after=None,
+        context_c=None,
+        context=None,
+        show_line_numbers=True,
+        case_insensitive=False,
+        file_type=None,
+        multiline=False,
+        rg_path=r"C:\\Tools\\rg.exe",
+    )
+
+    assert cmd.startswith(prefix)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "expected_success"),
+    [("", "", True), ("", "rg: regex parse error", False)],
+)
+async def test_invoke_distinguishes_no_match_from_exit_code_one_error(
+    tmp_path: Path,
+    stdout: str,
+    stderr: str,
+    expected_success: bool,
+) -> None:
+    shell = MagicMock()
+    shell.execute_cmd = AsyncMock(return_value=SimpleNamespace(
+        code=filesystem_mod.StatusCode.SUCCESS.code,
+        message="",
+        data=SimpleNamespace(stdout=stdout, stderr=stderr, exit_code=1),
+    ))
+    operation = MagicMock()
+    operation.shell.return_value = shell
+    tool = GrepTool(operation)
+
+    with patch.object(filesystem_mod, "resolve_rg_binary", return_value="rg"):
+        result = await tool.invoke({"pattern": "foo", "path": str(tmp_path)})
+
+    assert result.success is expected_success
+    assert result.error == (stderr if not expected_success else None)
 
 
 @pytest.mark.parametrize(

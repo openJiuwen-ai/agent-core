@@ -2663,6 +2663,7 @@ class GrepTool(Tool):
             rg_path: str = "rg",
     ) -> str:
         parts: List[str] = [
+            *(["&"] if os.name == "nt" else []),
             self._shell_quote(rg_path),
             "--hidden",
             "--color=never",
@@ -3040,7 +3041,12 @@ class GrepTool(Tool):
         stdout = res.data.stdout if res.data else ""
         stderr = res.data.stderr if res.data else ""
         exit_code = res.data.exit_code if res.data else -1
-        success = (exit_code in [0, 1])
+        if exit_code == 0:
+            success = True
+        elif exit_code == 1:
+            success = bool(stdout.strip()) or not stderr.strip()
+        else:
+            success = False
 
         return ToolOutput(
             success=success,
