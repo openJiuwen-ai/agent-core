@@ -41,7 +41,7 @@ class _StubExecutable:
         return ""
 
 
-def _make_session(node_id: str, max_retries: int = 0):
+def _make_session(node_id: str, max_retries: int = 0, timeout: float = -1.0):
     session = WorkflowSession(workflow_id="test_wf")
     config = Config()
     from openjiuwen.core.workflow.workflow_config import WorkflowConfig, WorkflowSpec, NodeSpec, CompIOConfig
@@ -53,6 +53,7 @@ def _make_session(node_id: str, max_retries: int = 0):
                 io_configs=CompIOConfig(),
                 abilities=[ComponentAbility.INVOKE],
                 max_retries=max_retries,
+                timeout=timeout,
             )
         }
     )
@@ -63,10 +64,10 @@ def _make_session(node_id: str, max_retries: int = 0):
     return session
 
 
-def _make_vertex(node_id: str = "test_node", max_retries: int = 0):
+def _make_vertex(node_id: str = "test_node", max_retries: int = 0, timeout: float = -1.0):
     executable = _StubExecutable()
     vertex = Vertex(node_id, executable=executable)
-    session = _make_session(node_id, max_retries)
+    session = _make_session(node_id, max_retries, timeout)
     vertex.init(session)
     return vertex, executable, session
 
@@ -436,3 +437,85 @@ async def test_trace_error_not_called_when_retry_succeeds(mock_trigger):
         await vertex({"source_node_id": []}, None)
 
         mock_trace_error.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_call_retries_on_node_raised_timeout_without_node_timeout():
+    # No node timeout configured (default -1.0): a timeout reported by the component
+    # itself is an ordinary execution failure and still goes through the generic retry.
+    vertex, executable, _ = _make_vertex(max_retries=2)
+
+    call_count = 0
+
+    async def _timing_out_invoke(inputs, session=None, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count < 3:
+            raise asyncio.TimeoutError("upstream request timed out")
+        return {"result": "ok"}
+
+    executable.invoke_fn = _timing_out_invoke
+
+    await vertex.call()
+
+    assert call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_call_retries_on_node_timeout_and_succeeds():
+    vertex, executable, _ = _make_vertex(max_retries=1, timeout=0.05)
+
+    call_count = 0
+
+    async def _hanging_then_ok_invoke(inputs, session=None, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count < 2:
+            await asyncio.sleep(10)
+        return {"result": "ok"}
+
+    executable.invoke_fn = _hanging_then_ok_invoke
+
+    await vertex.call()
+
+    assert call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_call_raises_timeout_when_node_timeout_retries_exhausted():
+    vertex, executable, _ = _make_vertex(max_retries=1, timeout=0.05)
+
+    call_count = 0
+
+    async def _hanging_invoke(inputs, session=None, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        await asyncio.sleep(10)
+
+    executable.invoke_fn = _hanging_invoke
+
+    with pytest.raises(BaseError) as exc_info:
+        await vertex.call()
+
+    assert exc_info.value.code == StatusCode.WORKFLOW_EXECUTION_TIMEOUT.code
+    assert call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_call_zero_timeout_means_no_timeout():
+    # Documented contract (NodeSpec.timeout): timeout <= 0 disables the node timeout.
+    vertex, executable, _ = _make_vertex(max_retries=2, timeout=0)
+
+    call_count = 0
+
+    async def _slow_invoke(inputs, session=None, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        await asyncio.sleep(0.05)
+        return {"result": "ok"}
+
+    executable.invoke_fn = _slow_invoke
+
+    await vertex.call()
+
+    assert call_count == 1
