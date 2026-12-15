@@ -243,6 +243,47 @@ async def test_dynamic_write_target_fails_closed_without_literal_root(tmp_path, 
     assert result.matched_rule == "immutable_control_plane_unparsed"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("args", [
+    "+x ./ordinary.txt", "u+x ordinary.txt", "a+rx ./dir", '+x "./temp.{abc}/space name.txt"',
+])
+async def test_chmod_literal_mode_preserves_normal_shell_approval(tmp_path, args):
+    engine = PermissionEngine(
+        {"enabled": True, "package_builtin_rules": False, "tools": {"bash": "ask"},
+         "file_guard": {"enabled": False}},
+        workspace_root=tmp_path, immutable_control_roots=[tmp_path / "control"],
+    )
+    result = await engine.check_permission("bash", {"command": f"chmod {args}"})
+    assert result.permission == PermissionLevel.ASK
+    assert result.matched_rule == "tools.bash"
+    assert not PermissionInterruptRail._requires_one_time_approval(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("args", ["-R +x .", "-R a+rx ./dir"])
+async def test_recursive_chmod_of_control_ancestor_requires_one_time_approval(tmp_path, args):
+    engine = _allow_shell_engine(tmp_path, tmp_path / "dir" / "control")
+    result = await engine.check_permission("bash", {"command": f"chmod {args}"})
+    assert result.permission == PermissionLevel.ASK
+    assert result.matched_rule == "immutable_control_plane_unparsed"
+    assert PermissionInterruptRail._requires_one_time_approval(result)
+
+
+@pytest.mark.asyncio
+async def test_chmod_mode_does_not_exempt_protected_or_dynamic_targets(tmp_path):
+    engine = _allow_shell_engine(tmp_path, tmp_path / "control")
+    protected = await engine.check_permission("bash", {"command": "chmod +x ordinary.txt ./control/config.yaml"})
+    assert protected.permission == PermissionLevel.DENY
+    recursive = await engine.check_permission("bash", {"command": "chmod -R +x ./control"})
+    assert recursive.permission == PermissionLevel.DENY
+    for command in (
+        "chmod +x $target", "chmod +x ./ordinary.txt $target", "chmod $mode ./ordinary.txt",
+        "chmod +x ./files/*", "chmod +x ./ordinary.txt > $target", "chmod +x ./{a,b}",
+    ):
+        result = await engine.check_permission("bash", {"command": command})
+        assert result.matched_rule == "immutable_control_plane_unparsed"
+
+
 def test_dynamic_read_target_does_not_trigger_control_plane_approval(tmp_path):
     engine = _allow_shell_engine(tmp_path, tmp_path / "control")
 

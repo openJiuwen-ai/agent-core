@@ -436,6 +436,22 @@ def _path_aware_one_segment(
     if cmd0 not in _PATH_AWARE_COMMANDS:
         return [], None, False, False
     base = _resolve_extract_path(cwd)
+    # Only handle a leading literal mode. Recursive chmod can also affect
+    # protected descendants and must keep the normal uncertainty checks.
+    if cmd0 == "chmod" and shell_type in {"bash", "sh", "auto"}:
+        targets = tokens[2:]
+        if targets and re.fullmatch(r"[ugoa]*\+[rwxXst]+", tokens[1]):
+            writes = []
+            for target in targets:
+                if _dynamic_operand(target) or re.search(r"^-|[$`*?\[\]]|\{[^}]*?(?:,|\.\.)", target):
+                    break
+                path = _resolve_shell_operand(target, base, shell_type, bare=True)
+                if path is None:
+                    break
+                writes.append((path, "write"))
+            else:
+                return writes, None, True, False
+
     path_tokens: list[tuple[Path, int]] = []
     dynamic_tokens: list[tuple[int, str]] = []
 
