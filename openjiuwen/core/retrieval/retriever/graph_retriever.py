@@ -566,8 +566,16 @@ class GraphRetriever(Retriever):
         if isinstance(filters, QueryExpr):
             expr = filters.to_expr("chroma")
             return expr.get("where", {}) if isinstance(expr, dict) else {}
-        # dict: Chroma allows one top-level operator; AND the equalities.
-        clauses = [{str(key): value} for key, value in filters.items()]
+        # dict: same normalization as ChromaVectorStore's where builder — operator keys
+        # ($and/$or/...) pass through as-is; plain keys are AND-merged as equalities, with
+        # sequence values wrapped in {"$in": [...]} (Chroma's where has no bare-list
+        # equality form; a raw list value raises inside collection.get).
+        if any(str(key).startswith("$") for key in filters):
+            return dict(filters)
+        clauses = [
+            {str(key): {"$in": list(value)} if isinstance(value, (list, tuple, set)) else value}
+            for key, value in filters.items()
+        ]
         if not clauses:
             return {}
         if len(clauses) == 1:
@@ -588,8 +596,9 @@ class GraphRetriever(Retriever):
         """Normalize caller filters into a Milvus boolean filter expression.
 
         Mirrors ``MilvusVectorStore``: a QueryExpr is translated via ``to_expr("milvus")``;
-        a dict of plain equalities is AND-joined as ``key == value``. Used to push the
-        caller's scope into the chunk_id lookup so backfill cannot widen it.
+        a dict of plain clauses is AND-joined (``key == value`` for scalars, ``key is null``
+        for None, ``key in [...]`` for sequences). Used to push the caller's scope into the
+        chunk_id lookup so backfill cannot widen it.
         """
         if not filters:
             return ""
@@ -598,11 +607,17 @@ class GraphRetriever(Retriever):
         parts = []
         for key, value in filters.items():
             if str(key).startswith("$") or isinstance(value, dict):
-                # Operator-style filter: not expressible as a plain equality here.
+                # Operator-style filter: not expressible as a plain clause here.
                 # Leave it un-pushed; the local flat-dict check will not run for it either.
                 continue
-            if isinstance(value, str):
+            if isinstance(value, (list, tuple, set)):
+                # Sequence values are membership filters, not equality.
+                items = ", ".join(QueryExpr.sanitize_str(v) if isinstance(v, str) else str(v) for v in value)
+                parts.append(f"{key} in [{items}]")
+            elif isinstance(value, str):
                 parts.append(f"{key} == {QueryExpr.sanitize_str(value)}")
+            elif value is None:
+                parts.append(f"{key} is null")
             else:
                 parts.append(f"{key} == {value}")
         return " && ".join(parts)
@@ -840,11 +855,12 @@ class GraphRetriever(Retriever):
         # anything not expressible is left to the flat-dict local check below.
         from pymilvus import MilvusClient
 
-        if isinstance(client, MilvusClient):
+        milvus_filter = ""
+        chroma_where = {}
+        if self._is_chroma_client(client):
+            chroma_where = self._chroma_where_for_filters(filters)
+        elif isinstance(client, MilvusClient):
             milvus_filter = self._milvus_filter_for_filters(filters)
-        else:
-            milvus_filter = ""
-        chroma_where = self._chroma_where_for_filters(filters) if self._is_chroma_client(client) else {}
 
         async def fetch_chunk(chunk_id: str) -> Optional[RetrievalResult]:
             """Fetch a single chunk by chunk_id."""
@@ -876,7 +892,24 @@ class GraphRetriever(Retriever):
                     metadata = json.loads(metadata)
                 except Exception:
                     metadata = {}
+            if not isinstance(metadata, dict):
+                metadata = {}
             doc_id = item.get("document_id") or metadata.get("doc_id")
+
+            # Milvus query() with output_fields=["*"] returns scalar schema columns at the
+            # item top level (e.g. a "tenant" column next to the nested "metadata" JSON),
+            # unlike search() which only projects the metadata field. When a flat-dict
+            # filter is re-checked locally below, merge those scalars into metadata
+            # (without overwriting keys already present) so the re-check can see the same
+            # fields the pushed store filter matched on; otherwise a chunk that legitimately
+            # passed the store filter gets dropped here. Only merge for Milvus items —
+            # Chroma backfills skip the local re-check entirely (store-scoped where clause).
+            if isinstance(filters, dict) and filters and not self._is_chroma_client(client):
+                for key, value in item.items():
+                    if key in ("id", "content", "score", "metadata") or key in metadata:
+                        continue
+                    if value is None or isinstance(value, (str, int, float, bool)):
+                        metadata[key] = value
 
             # Create RetrievalResult
             result = RetrievalResult(
@@ -909,9 +942,16 @@ class GraphRetriever(Retriever):
         if isinstance(filters, dict) and filters and not self._is_chroma_client(client):
             in_scope = [chunk for chunk in chunks if self._chunk_in_filter_scope(chunk, filters)]
             if len(in_scope) != len(chunks):
-                logger.info(
-                    "[graph] Dropped %d backfilled chunk(s) outside filter scope",
+                # Warn, not info: this drop means the local re-check disagreed with the
+                # pushed store filter (e.g. the filtered field is a top-level Milvus column
+                # rather than a metadata key, so the fetched item carries no metadata for
+                # it). Silently emptying the backfill here would look like "graph expansion
+                # found nothing new" instead of a filter-schema mismatch worth seeing.
+                logger.warning(
+                    "[graph] Dropped %d backfilled chunk(s) outside filter scope (filters=%s; pushed store filter=%r)",
                     len(chunks) - len(in_scope),
+                    sorted(filters),
+                    milvus_filter,
                 )
             chunks = in_scope
 

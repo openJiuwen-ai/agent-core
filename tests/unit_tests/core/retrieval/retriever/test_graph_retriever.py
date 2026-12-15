@@ -35,13 +35,17 @@ def _chroma_where_matches(metadata: dict, where: dict) -> bool:
         actual = metadata.get(key)
         if isinstance(expected, dict):
             for op, val in expected.items():
-                if op == "$in" and actual not in val:
-                    return False
-                if op == "$eq" and actual != val:
-                    return False
-                if op == "$gt" and not (actual is not None and actual > val):
-                    return False
-                return False  # unsupported op -> conservative no-match
+                if op == "$in":
+                    if actual not in val:
+                        return False
+                elif op == "$eq":
+                    if actual != val:
+                        return False
+                elif op == "$gt":
+                    if not (actual is not None and actual > val):
+                        return False
+                else:
+                    return False  # unsupported op -> conservative no-match
         elif actual != expected:
             return False
     return True
@@ -739,6 +743,98 @@ class TestGraphRetrieverFilters:
         from openjiuwen.core.retrieval.retriever.graph_retriever import GraphRetriever
 
         assert GraphRetriever._milvus_filter_for_filters({"$and": [{"tenant": "a"}]}) == ""
+
+    def test_milvus_filter_for_filters_renders_sequence_as_in(self):
+        """序列值是成员过滤，不是等值：拼成 `key in [...]`，不能拼出非法的 `key == ['a','b']`"""
+        from openjiuwen.core.retrieval.retriever.graph_retriever import GraphRetriever
+
+        expr = GraphRetriever._milvus_filter_for_filters({"tenant": ["a", "b"]})
+        assert expr == 'tenant in ["a", "b"]'
+
+    def test_milvus_filter_for_filters_renders_none_as_is_null(self):
+        """`key == None` 不是合法的 Milvus 表达式；None 必须走 `is null`"""
+        from openjiuwen.core.retrieval.retriever.graph_retriever import GraphRetriever
+
+        assert GraphRetriever._milvus_filter_for_filters({"tenant": None}) == "tenant is null"
+
+    def test_milvus_filter_for_filters_mixed_values(self):
+        """混合形态：序列走 in、字符串走等号、数值原样；用 && 连接"""
+        from openjiuwen.core.retrieval.retriever.graph_retriever import GraphRetriever
+
+        expr = GraphRetriever._milvus_filter_for_filters({"tenant": ["a", "b"], "lang": "en", "n": 3})
+        assert expr == 'tenant in ["a", "b"] && lang == "en" && n == 3'
+
+    def test_chroma_where_for_filters_renders_sequence_as_in(self):
+        """Chroma 的 where 没有裸列表等值形式：序列值归一成 {"$in": [...]}"""
+        from openjiuwen.core.retrieval.retriever.graph_retriever import GraphRetriever
+
+        where = GraphRetriever._chroma_where_for_filters({"tenant": ["a", "b"], "lang": "en"})
+        assert where == {"$and": [{"tenant": {"$in": ["a", "b"]}}, {"lang": "en"}]}
+
+    @pytest.mark.asyncio
+    async def test_fetch_chunks_milvus_merges_top_level_scalars_into_metadata(self):
+        """Milvus query(output_fields=["*"]) 把 schema 标量列放在 item 顶层；本地复检必须能看到它们，
+        否则已通过 store 过滤的在范围内 chunk 会被兜底复检全部误杀（bot 检视指出的静默回填为空）"""
+        from pymilvus import MilvusClient
+
+        class _FakeMilvusClient(MilvusClient):
+            def __init__(self):
+                self.last_filter = None
+
+            def query(self, collection_name, filter=None, output_fields=None, limit=None):
+                self.last_filter = filter
+                # Top-level scalar column "tenant" (not inside nested metadata), like a real
+                # Milvus schema column.
+                return [{"id": 1, "content": "in scope", "score": 0.9, "tenant": "a", "metadata": {"chunk_id": "c1"}}]
+
+        client = _FakeMilvusClient()
+        chunk_retriever = MagicMock()
+        chunk_retriever.SUPPORTED_MODES = {"vector", "sparse", "hybrid"}
+        chunk_retriever.vector_store = MagicMock()
+        chunk_retriever.vector_store.client = client
+        chunk_retriever.vector_store.collection_name = "chunks"
+
+        retriever = GraphRetriever(chunk_retriever=chunk_retriever)
+        triples = [RetrievalResult(text="t", score=0.9, chunk_id="c1", metadata={"chunk_id": "c1"})]
+
+        chunks = await retriever._fetch_chunks(triples, mode="hybrid", filters={"tenant": "a"})
+
+        # Chunk survived the local re-check because tenant was merged from the top level.
+        assert [c.chunk_id for c in chunks] == ["c1"]
+        assert chunks[0].metadata["tenant"] == "a"
+        # The pushed store filter carried the tenant condition too.
+        assert 'tenant == "a"' in client.last_filter
+
+    @pytest.mark.asyncio
+    async def test_fetch_chunks_chroma_sequence_filter_pushed_as_in(self):
+        """序列 filter 下推到 Chroma 时归一成 {"$in": [...]}，而不是裸列表（裸列表是非法 where）"""
+        collection = _FakeChromaCollection(
+            [
+                {"id": "c1", "content": "in", "metadata": {"chunk_id": "c1", "tenant": "a"}},
+                {"id": "c2", "content": "out", "metadata": {"chunk_id": "c2", "tenant": "b"}},
+            ]
+        )
+        client = _FakeChromaClient(collection)
+        chunk_retriever = MagicMock()
+        chunk_retriever.SUPPORTED_MODES = {"vector", "sparse", "hybrid"}
+        chunk_retriever.vector_store = MagicMock()
+        chunk_retriever.vector_store.client = client
+        chunk_retriever.vector_store.collection_name = "chunks"
+
+        retriever = GraphRetriever(chunk_retriever=chunk_retriever)
+        triples = [
+            RetrievalResult(text="t", score=0.9, chunk_id="c1", metadata={"chunk_id": "c1"}),
+            RetrievalResult(text="t", score=0.8, chunk_id="c2", metadata={"chunk_id": "c2"}),
+        ]
+
+        chunks = await retriever._fetch_chunks(triples, mode="hybrid", filters={"tenant": ["a", "c"]})
+
+        # The $in clause made it into the pushed where; c2 (tenant "b") is filtered out by
+        # the fake collection, c1 survives.
+        last_where = collection.last_where
+        assert last_where is not None
+        assert last_where == {"$and": [{"chunk_id": "c1"}, {"tenant": {"$in": ["a", "c"]}}]}
+        assert [c.chunk_id for c in chunks] == ["c1"]
 
     @pytest.mark.asyncio
     async def test_graph_expansion_passes_filters_to_chunk_backfill(self):
