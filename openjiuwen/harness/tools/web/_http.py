@@ -16,12 +16,19 @@ import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.request import getproxies, proxy_bypass, proxy_bypass_environment
 
 import aiohttp
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.harness.tools.web._common import _free_search_ssl_verify, _resolve_proxy
+from openjiuwen.harness.tools.web._reachability import (
+    host_from,
+    is_tracked_host,
+    mark_alive,
+    mark_dead,
+)
 
 # Chunk size for the streaming reader.
 _READ_CHUNK_SIZE = 64 * 1024
@@ -123,6 +130,92 @@ async def _do_request(
         return resp.status, dict(resp.headers), body, str(resp.url), truncated
 
 
+def _has_env_proxy(url: str) -> bool:
+    """Whether environment or OS proxy settings apply to ``url`` (matching trust_env=True)."""
+    try:
+        parts = urlsplit(url)
+        scheme = (parts.scheme or "").lower()
+        hostname = parts.hostname or ""
+        port = parts.port
+    except ValueError:
+        return False
+    if scheme not in {"http", "https"} or not hostname:
+        return False
+    proxies = getproxies()
+    if not proxies.get(scheme):
+        return False
+    hostport = f"{hostname}:{port}" if port is not None else hostname
+    if proxy_bypass_environment(hostport, proxies) or proxy_bypass(hostname):
+        return False
+    return True
+
+
+def uses_proxy(
+    url: str,
+    proxy_url: str | None = None,
+    *,
+    session: aiohttp.ClientSession | None = None,
+) -> bool:
+    """Whether requesting ``url`` will go through an explicit or environment proxy."""
+    if _resolve_proxy(url, proxy_url) is not None:
+        return True
+    trust_env = getattr(session, "trust_env", True) if session is not None else True
+    return bool(trust_env) and _has_env_proxy(url)
+
+
+def _record_dead(url: str) -> None:
+    """Mark a tracked endpoint dead after a direct connect-phase timeout."""
+    host = host_from(url)
+    if is_tracked_host(host):
+        mark_dead(host)
+
+
+def _record_alive(url: str) -> None:
+    """Clear dead state for a tracked endpoint after a direct response."""
+    host = host_from(url)
+    if is_tracked_host(host):
+        mark_alive(host)
+
+
+async def _retry_direct(
+    method_up: str,
+    url: str,
+    *,
+    headers: dict[str, str] | None,
+    json_body: dict[str, Any] | None,
+    max_bytes: int | None,
+    timeout_seconds: float,
+    started_at: float,
+) -> tuple[int, dict[str, str], bytes, str, bool]:
+    """Retry a failed env-proxied request directly without env proxies."""
+    remaining = timeout_seconds - (time.monotonic() - started_at)
+    if remaining <= 0:
+        raise TimeoutError("HTTP request budget exhausted before proxy fallback") from None
+    timeout = aiohttp.ClientTimeout(
+        total=remaining,
+        sock_connect=min(remaining, _CONNECT_TIMEOUT_CAP),
+        sock_read=remaining,
+    )
+    async with aiohttp.ClientSession(trust_env=False, connector=_make_connector()) as fallback:
+        try:
+            resp = await _do_request(
+                fallback,
+                method_up,
+                url,
+                headers=headers,
+                json_body=json_body,
+                proxy=None,
+                proxy_auth=None,
+                timeout=timeout,
+                max_bytes=max_bytes,
+            )
+        except aiohttp.ConnectionTimeoutError:
+            _record_dead(url)
+            raise
+    _record_alive(url)
+    return resp
+
+
 async def request(
     session: aiohttp.ClientSession,
     method: str,
@@ -154,7 +247,11 @@ async def request(
     method_up = method.upper()
     started_at = time.monotonic()
     proxy = _resolve_proxy(url, proxy_url)
-    explicit_proxy = proxy is not None
+    env_proxy = (
+        proxy is None
+        and bool(getattr(session, "trust_env", False))
+        and _has_env_proxy(url)
+    )
     proxy_auth: aiohttp.BasicAuth | None = None
     if proxy is not None:
         # aiohttp ignores inline credentials in the proxy URL; carry them in an
@@ -166,7 +263,7 @@ async def request(
         sock_read=timeout_seconds,
     )
     try:
-        return await _do_request(
+        resp = await _do_request(
             session,
             method_up,
             url,
@@ -178,28 +275,42 @@ async def request(
             max_bytes=max_bytes,
         )
     except (aiohttp.ClientProxyConnectionError, aiohttp.ClientHttpProxyError):
-        if explicit_proxy:
+        # The *proxy* is unreachable, not the target host, so the target is not
+        # marked dead. When no explicit proxy was requested, retry directly.
+        if proxy is not None:
             raise
-        remaining = timeout_seconds - (time.monotonic() - started_at)
-        if remaining <= 0:
-            raise TimeoutError("HTTP request budget exhausted before proxy fallback") from None
-        timeout = aiohttp.ClientTimeout(
-            total=remaining,
-            sock_connect=min(remaining, _CONNECT_TIMEOUT_CAP),
-            sock_read=remaining,
+        return await _retry_direct(
+            method_up,
+            url,
+            headers=headers,
+            json_body=json_body,
+            max_bytes=max_bytes,
+            timeout_seconds=timeout_seconds,
+            started_at=started_at,
         )
-        async with aiohttp.ClientSession(trust_env=False, connector=_make_connector()) as fallback:
-            return await _do_request(
-                fallback,
+    except aiohttp.ConnectionTimeoutError:
+        if proxy is not None:
+            # Connect timeout may belong to the explicit proxy or its egress
+            # route: neither fall back to direct nor poison the direct cache.
+            raise
+        if env_proxy:
+            # aiohttp raises ConnectionTimeoutError when connecting to an env
+            # proxy times out; retry directly before blaming the target host.
+            return await _retry_direct(
                 method_up,
                 url,
                 headers=headers,
                 json_body=json_body,
-                proxy=None,
-                proxy_auth=None,
-                timeout=timeout,
                 max_bytes=max_bytes,
+                timeout_seconds=timeout_seconds,
+                started_at=started_at,
             )
+        # Direct connect phase timed out: remember the tracked host as dead.
+        _record_dead(url)
+        raise
+    if proxy is None and not env_proxy:
+        _record_alive(url)
+    return resp
 
 
 def format_http_error_reason(status: int, body: bytes) -> str:
