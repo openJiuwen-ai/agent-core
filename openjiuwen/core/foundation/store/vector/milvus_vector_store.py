@@ -524,26 +524,13 @@ class MilvusVectorStore(BaseVectorStore):
         if batch_size <= 0:
             batch_size = 128
 
-        # Get collection metadata to know vector field name
+        # Get collection metadata to know the vector field and distance metric.
+        # get_collection_metadata caches the result and compares field types
+        # against the MilvusDataType enum: describe_collection returns enum
+        # members (not strings), and the metric comes from describe_index.
         if collection_name not in self._collection_metadata:
-            # Try to get from existing collection
             try:
-                client = await self.client()
-                async with self._task_manager.task_group():
-                    task = await self._task_manager.create_task(
-                        client.describe_collection(collection_name=collection_name)
-                    )
-                collection_info = task.result
-                # Extract vector field from schema
-                vector_field = None
-                for field in collection_info.get("fields", []):
-                    if field.get("type") == "FLOAT_VECTOR":
-                        vector_field = field.get("name")
-                        break
-                if vector_field:
-                    self._collection_metadata[collection_name] = {
-                        "vector_field": vector_field,
-                    }
+                await self.get_collection_metadata(collection_name)
             except Exception as e:
                 store_logger.warning(
                     "Could not get collection metadata",
@@ -615,8 +602,22 @@ class MilvusVectorStore(BaseVectorStore):
         Returns:
             List of VectorSearchResult objects
         """
-        # Get collection metadata
+        # Get collection metadata to know the distance metric. Mirrors add_docs:
+        # get_collection_metadata caches the result and reads the metric from
+        # describe_index; without this backfill a cold process (search before
+        # any add_docs) would search with the COSINE default even when the
+        # collection uses another metric.
         await self._ensure_loaded(collection_name)
+        if collection_name not in self._collection_metadata:
+            try:
+                await self.get_collection_metadata(collection_name)
+            except Exception as e:
+                store_logger.warning(
+                    "Could not get collection metadata",
+                    event_type=LogEventType.STORE_RETRIEVE,
+                    table_name=collection_name,
+                    exception=str(e)
+                )
         collection_meta = self._collection_metadata.get(collection_name, {})
         distance_metric = kwargs.get("metric_type") or collection_meta.get("distance_metric", "COSINE")
         output_fields = kwargs.get("output_fields")
@@ -932,7 +933,9 @@ class MilvusVectorStore(BaseVectorStore):
                 collection_info = task.result
                 vector_field_name = None
                 for f in collection_info.get("fields", []):
-                    if f.get("type") == MilvusDataType.FLOAT_VECTOR:
+                    # pymilvus >= 2.6 returns DataType enum members for "type";
+                    # older versions return plain strings. Accept both.
+                    if f.get("type") in (MilvusDataType.FLOAT_VECTOR, "FLOAT_VECTOR"):
                         vector_field_name = f.get("name")
                         break
 
