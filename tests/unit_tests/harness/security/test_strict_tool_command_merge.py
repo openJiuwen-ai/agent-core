@@ -279,7 +279,7 @@ async def test_unmatched_rail_approval_lifetime_and_deny_priority(tmp_path, choi
             ],
         }
 
-    def persist(target, delta):
+    def persist(target, delta, *, approval_grants=None, session_id=None):
         target.update(deepcopy(delta))
         return True
 
@@ -290,14 +290,15 @@ async def test_unmatched_rail_approval_lifetime_and_deny_priority(tmp_path, choi
     host = ToolPermissionHost(
         get_permissions_snapshot=snapshot,
         resolve_workspace_dir=lambda: tmp_path,
-        persist_allow_rule=lambda delta: persist(disk, delta),
-        persist_session_allow_rule=lambda delta: persist(session_cfg, delta),
+        persist_allow_rule=lambda delta, **kwargs: persist(disk, delta, **kwargs),
+        persist_session_allow_rule=lambda delta, **kwargs: persist(session_cfg, delta, **kwargs),
         on_permission_evaluated=cloud_unavailable,
+        resolve_shell_type=lambda *_: "bash",
     )
     rail = PermissionInterruptRail(config=disk, host=host)
     session = SimpleNamespace(get_state=state.get, update_state=state.update, session_id="strict-one")
     ctx = AgentCallbackContext(agent=object(), session=session)
-    args = {"command": "demo x", "workdir": str(tmp_path)}
+    args = {"command": "demo x", "workdir": str(tmp_path), "shell_type": "bash"}
     call = ToolCall(id="one", type="function", name="bash", arguments=json.dumps(args))
     assert isinstance(await rail.resolve_interrupt(ctx, call, None), InterruptResult)
     assert observed[-1] == PermissionLevel.UNDETERMINED

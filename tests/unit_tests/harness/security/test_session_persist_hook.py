@@ -74,6 +74,36 @@ def test_permanent_remember_calls_user_persist_hook() -> None:
     assert session_calls == []
 
 
+def test_file_persist_hook_receives_tool_and_resource_grant_batch(tmp_path) -> None:
+    received = []
+
+    def persist(cfg, *, approval_grants):
+        received.append((cfg, approval_grants))
+        return True
+
+    config = {
+        "enabled": True,
+        "package_builtin_rules": False,
+        "tools": {"read_file": "ask"},
+        "file_guard": {"enabled": True, "defaults": {"read": "ask"}},
+        "approval_overrides": [],
+    }
+    rail = PermissionInterruptRail(
+        config=config,
+        host=ToolPermissionHost(
+            get_permissions_snapshot=lambda: config,
+            persist_session_allow_rule=persist,
+            resolve_workspace_dir=lambda: tmp_path,
+        ),
+    )
+
+    assert rail._persist_session_allow("read_file", {"file_path": str(tmp_path / "a.txt")}) is True
+    assert len(received) == 1
+    merged, batch = received[0]
+    assert [grant["tools"] for grant in batch] == [["read_file"], ["file_resource"]]
+    assert [grant["id"] for grant in merged["approval_overrides"]] == [grant["id"] for grant in batch]
+
+
 def test_omitted_persist_allow_with_auto_confirm_is_permanent() -> None:
     from openjiuwen.harness.security.models import PermissionConfirmResponse
 
@@ -162,6 +192,7 @@ def _ask_bash_rail(*, persist_session=None, persist_permanent=None):
         persist_allow_rule=persist_permanent,
         persist_session_allow_rule=persist_session,
         get_permissions_snapshot=lambda: dict(disk_snapshot),
+        resolve_shell_type=lambda *_: "bash",
     )
     rail = PermissionInterruptRail(config=dict(disk_snapshot), host=host)
     return rail, disk_snapshot
@@ -185,7 +216,7 @@ async def test_session_remember_stores_auto_confirm_when_session_persist_succeed
         id="c1",
         type="function",
         name="bash",
-        arguments='{"command": "python test.py"}',
+        arguments='{"command": "python test.py", "shell_type": "bash"}',
     )
     auto_confirm_key = rail._get_auto_confirm_key(tool_call)
 
@@ -224,7 +255,7 @@ async def test_session_remember_without_hook_still_stores_auto_confirm() -> None
         id="c1",
         type="function",
         name="bash",
-        arguments='{"command": "python test.py"}',
+        arguments='{"command": "python test.py", "shell_type": "bash"}',
     )
     auto_confirm_key = rail._get_auto_confirm_key(tool_call)
 
@@ -255,7 +286,7 @@ async def test_permanent_remember_does_not_store_auto_confirm_when_persist_succe
         id="c1",
         type="function",
         name="bash",
-        arguments='{"command": "python test.py"}',
+        arguments='{"command": "python test.py", "shell_type": "bash"}',
     )
 
     decision = await rail.resolve_interrupt(
@@ -371,7 +402,7 @@ async def test_session_remember_forwards_ctx_session_id_to_persist_hook() -> Non
         id="c1",
         type="function",
         name="bash",
-        arguments='{"command": "python test.py"}',
+        arguments='{"command": "python test.py", "shell_type": "bash"}',
     )
     decision = await rail.resolve_interrupt(
         ctx=ctx,
@@ -408,14 +439,14 @@ async def test_first_check_snapshot_forwards_ctx_session_id() -> None:
         seen.append(session_id)
         return dict(overlay)
 
-    host = ToolPermissionHost(get_permissions_snapshot=snapshot)
+    host = ToolPermissionHost(get_permissions_snapshot=snapshot, resolve_shell_type=lambda *_: "bash")
     rail = PermissionInterruptRail(config={"enabled": True, "tools": {"bash": "ask"}}, host=host)
     ctx = AgentCallbackContext(agent=object(), session=_SessionWithId("chat-sess-42"))
     tool_call = ToolCall(
         id="c1",
         type="function",
         name="bash",
-        arguments='{"command": "python test.py"}',
+        arguments='{"command": "python test.py", "shell_type": "bash"}',
     )
     await rail.resolve_interrupt(ctx=ctx, tool_call=tool_call, user_input=None)
     assert seen == ["chat-sess-42"]

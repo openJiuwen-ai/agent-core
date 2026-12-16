@@ -12,6 +12,7 @@ from openjiuwen.harness.rails.interrupt.interrupt_base import (
 from openjiuwen.harness.rails.security.tool_security_rail import (
     PermissionInterruptRail,
 )
+from openjiuwen.harness.security.host import ToolPermissionHost
 
 
 def _rail() -> PermissionInterruptRail:
@@ -20,7 +21,8 @@ def _rail() -> PermissionInterruptRail:
             "enabled": True,
             "defaults": {"*": "allow"},
             "tools": {"bash": "ask"},
-        }
+        },
+        host=ToolPermissionHost(resolve_shell_type=lambda *_: "bash"),
     )
 
 

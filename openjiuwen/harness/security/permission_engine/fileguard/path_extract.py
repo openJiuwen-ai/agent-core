@@ -16,34 +16,43 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.exception.errors import raise_error
 from openjiuwen.core.sys_operation.cwd import get_cwd
-from openjiuwen.harness.security.permission_engine.fileguard.outbound_paths import (
-    is_public_file_url,
-    normalize_file_path_list,
-    resolve_outbound_path,
+from openjiuwen.harness.security.permission_engine.delguard.del_count import (
+    split_shell_operands,
 )
 from openjiuwen.harness.security.permission_engine.fileguard.file_tool_specs import (
     FileToolSpec,
     lookup_file_tool_specs,
 )
+from openjiuwen.harness.security.permission_engine.fileguard.outbound_paths import (
+    is_public_file_url,
+    normalize_file_path_list,
+    resolve_outbound_path,
+)
 from openjiuwen.harness.security.permission_engine.toolguard.command_canonicalize import (
     canonicalize_shell_command_for_permission,
 )
-from openjiuwen.harness.security.permission_engine.toolguard.shell_ast import parse_shell_for_permission
 from openjiuwen.harness.security.permission_engine.toolguard.tool_policy import _PATH_TOOLS, _iter_path_strings
 
 logger = logging.getLogger(__name__)
 
-FileAction = Literal["read", "write", "exec"]
+FileAction = Literal["read", "write", "exec", "delete"]
 
-_CHAIN_SPLIT_RE = re.compile(r"\s+(?:&&|\|\|)\s+")
+_MSYS_DRIVE_RE = re.compile(r"^/([A-Za-z])(?:/|$)")
+_SHELL_WORD_RE = re.compile(r'''(?:"[^"]*"|'[^']*'|[^\s<>"']+)+|>>?|<''')
+_POSIX_WORD_RE = re.compile(r'''(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^\s<>"'\\])+|>>?|<''')
+_MAX_CWD_CANDIDATES = 128
+_MAX_EXTRACTION_STEPS = 1024
+_MAX_INLINE_DEPTH = 4
 
 _PATH_AWARE_COMMANDS = frozenset({
     "cd", "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "cat",
     "ls", "dir", "type", "del", "erase", "rd", "rmdir", "copy", "move", "md",
     "head", "tail", "more", "less", "vim", "nano", "gedit", "notepad",
     "get-content", "gc",
-    "set-content", "add-content", "out-file", "tee-object", "sc",
+    "set-content", "add-content", "out-file", "tee", "tee-object", "sc",
     "remove-item", "ri", "new-item", "ni",
 })
 
@@ -68,9 +77,13 @@ _READ_CMDS = frozenset({
     "get-content", "gc",
 })
 _WRITE_CMDS = frozenset({
-    "rm", "mkdir", "touch", "chmod", "chown", "del", "erase", "rd", "rmdir", "md",
-    "set-content", "add-content", "out-file", "tee-object", "sc",
-    "remove-item", "ri", "new-item", "ni",
+    "mkdir", "touch", "chmod", "chown", "md",
+    "set-content", "add-content", "out-file", "tee", "tee-object", "sc",
+    "new-item", "ni",
+})
+# 删除不是写：不触发写前备份，审批卡标 delete。file_guard 仍按 write 轴判定。
+_DELETE_CMDS = frozenset({
+    "rm", "del", "erase", "rd", "rmdir", "remove-item", "ri",
 })
 _PS_PATH_FLAGS = frozenset({"-path", "-literalpath", "-filepath"})
 _FD_ALIAS_RE = re.compile(r"^&\d+$")
@@ -122,6 +135,35 @@ def _looks_like_path(token: str) -> bool:
     return "\\" in t or "/" in t
 
 
+def _resolve_shell_operand(tok: str, cwd: Path, shell_type: str, *, bare: bool = False) -> Path | None:
+    quoted = tok.startswith(('"', "'"))
+    if shell_type in {"bash", "sh"} and not _is_windows_abs_text(tok):
+        try:
+            tok = shlex.split(tok, posix=True)[0]
+        except (ValueError, IndexError):
+            return None
+    tok = tok.strip().strip('"').strip("'")
+    if not tok or _UNEXPANDED_VAR_RE.search(tok):
+        return None
+    if shell_type == "cmd" and re.search(r"%[^%\r\n]+%", tok):
+        return None
+    if not quoted and shell_type in {"bash", "sh"}:
+        if tok == "~" or tok.startswith("~/"):
+            tok = str(Path(os.environ.get("HOME") or Path.home()) / tok[2:])
+    msys = _MSYS_DRIVE_RE.match(tok) if os.name == "nt" and shell_type in {"bash", "sh"} else None
+    if not bare and not msys and not _looks_like_path(tok):
+        return None
+    if msys:
+        tok = f"{msys.group(1).upper()}:/{tok[msys.end():]}"
+    path = Path(tok)
+    if not path.is_absolute() and not (os.name != "nt" and _is_windows_abs_text(tok)):
+        path = cwd / path
+    try:
+        return _resolve_extract_path(path)
+    except (OSError, RuntimeError):
+        return None
+
+
 def _looks_like_redirect_target(token: str) -> bool:
     t = token.strip().strip('"').strip("'")
     if not t or _FD_ALIAS_RE.match(t):
@@ -132,18 +174,20 @@ def _looks_like_redirect_target(token: str) -> bool:
 
 
 def _collect_ps_path_tokens(tokens: list[str]) -> list[str]:
+    """返回仍带引号的原始词，方便后续按引号外逗号拆 PowerShell 列表。"""
     out: list[str] = []
     first_positional = True
     idx = 1
     while idx < len(tokens):
-        raw = tokens[idx].strip().strip('"').strip("'")
-        flag = raw.lower().split(":")[0]
+        raw = tokens[idx].strip()
+        bare = raw.strip('"').strip("'")
+        flag = bare.lower().split(":")[0]
         if flag in _PS_PATH_FLAGS:
             if idx + 1 < len(tokens):
-                out.append(tokens[idx + 1].strip().strip('"').strip("'"))
+                out.append(tokens[idx + 1].strip())
                 idx += 2
                 continue
-        if raw.startswith("-"):
+        if bare.startswith("-"):
             idx += 1
             continue
         if first_positional and raw:
@@ -153,12 +197,14 @@ def _collect_ps_path_tokens(tokens: list[str]) -> list[str]:
     return out
 
 
-def _is_shell_flag_token(tok: str, *, cmd0: str = "") -> bool:
+def _is_shell_flag_token(tok: str, *, cmd0: str = "", shell_type: str = "auto") -> bool:
     s = tok.strip().strip('"').strip("'")
     if not s:
         return True
     if s.startswith("-"):
         return True
+    if os.name == "nt" and shell_type in {"bash", "sh"} and _MSYS_DRIVE_RE.match(s):
+        return False
     return _nt_cmd_exe_switch_token(s, cmd0=cmd0)
 
 
@@ -169,29 +215,203 @@ def _basename_lower(cmd: str) -> str:
     return base
 
 
-def _segments_for_extract(command: str) -> list[str]:
+_READ_OPTIONS_WITH_VALUE = {
+    "head": frozenset({"-n", "--lines", "-c", "--bytes"}),
+    "tail": frozenset({"-n", "--lines", "-c", "--bytes"}),
+}
+
+
+def _bare_read_operands(tokens: list[str], cmd0: str):
+    """Yield positional read operands after consuming known option values."""
+    value_options = _READ_OPTIONS_WITH_VALUE.get(cmd0, frozenset())
+    ended = False
+    index = 1
+    while index < len(tokens):
+        tok = tokens[index].strip().strip('"').strip("'")
+        if not ended and tok == "--":
+            ended = True
+            index += 1
+            continue
+        if not ended and tok in value_options:
+            # A required option argument is data, never a positional file. If it
+            # is missing, no later token can be mistaken for its value either.
+            index += 2
+            continue
+        if not ended and _is_shell_flag_token(tok, cmd0=cmd0):
+            index += 1
+            continue
+        # Unknown options remain conservative: their following token is still a
+        # candidate file, since we cannot prove that it is an option argument.
+        yield index, tok
+        index += 1
+
+
+def _shell_segments(text: str, shell_type: str) -> list[tuple[str, str]]:
+    """Keep literal redirects and the connector after each quoted shell segment."""
+    parts: list[tuple[str, str]] = []
+    buf: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        escape = "\\" if shell_type in {"bash", "sh"} else "`" if shell_type == "powershell" else "^"
+        if ch == escape and quote != "'" and i + 1 < len(text):
+            buf.extend(text[i:i + 2])
+            i += 2
+            continue
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ";\r\n|&" and not (
+            ch == "&" and (text.startswith("&>", i) or (i > 0 and text[i - 1] in "><"))
+        ):
+            connector = next((op for op in ("&&", "||", "|&") if text.startswith(op, i)), ch)
+            i += len(connector)
+            part = "".join(buf).strip()
+            if part:
+                parts.append((part, connector))
+            buf = []
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append((tail, ""))
+    return parts
+
+
+def _segment_tokens(segment: str, shell_type: str = "auto") -> tuple[list[str], list[tuple[str, FileAction]]]:
+    """Separate redirects without mistaking quoted text or fd aliases for files."""
+    pattern = _POSIX_WORD_RE if shell_type in {"bash", "sh"} else _SHELL_WORD_RE
+    words = list(pattern.finditer(segment))
+    tokens: list[str] = []
+    redirects: list[tuple[str, FileAction]] = []
+    idx = 0
+    while idx < len(words):
+        word = words[idx].group()
+        if word in {">", ">>", "<"}:
+            if idx and tokens and words[idx - 1].end() == words[idx].start():
+                if tokens[-1].isdigit() or tokens[-1] == "&":
+                    tokens.pop()
+            if idx + 1 < len(words):
+                target = words[idx + 1].group()
+                if _looks_like_redirect_target(target):
+                    redirects.append((target, "read" if word == "<" else "write"))
+                idx += 1
+        else:
+            tokens.append(word)
+        idx += 1
+    return tokens, redirects
+
+
+def _segments_for_extract(command: str, shell_type: str = "auto") -> list[tuple[str | None, str]]:
+    """Return literal command text and the operator before it."""
     text = (command or "").strip()
     if not text:
         return []
-    pr = parse_shell_for_permission(text)
-    inv = [sc.text.strip() for sc in (pr.subcommands or ()) if sc.text and sc.text.strip()]
-    heuristic = [p.strip() for p in _CHAIN_SPLIT_RE.split(text) if p.strip()]
-    if len(inv) >= 2:
-        return inv
-    if len(heuristic) >= 2:
-        return heuristic
-    if len(inv) == 1:
-        return inv
-    return [text]
+    # The AST can omit redirects from a node's display text. The lexical pass
+    # retains the complete segment while honoring quotes and shell escapes.
+    lexical = _shell_segments(text, shell_type)
+    if not lexical:
+        return []
+    segments: list[tuple[str | None, str]] = [(None, lexical[0][0])]
+    for index in range(1, len(lexical)):
+        segments.append((lexical[index - 1][1] or ";", lexical[index][0]))
+    return segments
+
+
+def _interpreter_options(cmd: str) -> tuple[set[str], set[str], set[str], set[str], str] | None:
+    """Return value, preload, inline and flag options for literal script calls."""
+    if re.fullmatch(r"python(?:w|\d+(?:\.\d+)*)?", cmd) or cmd == "py":
+        return (
+            {"-W", "-X", "--check-hash-based-pycs"}, set(), {"-c", "-m"}, {"--version", "--help"},
+            r"-[bBdEhiIOPqRsSuvVx?]+|-\d+(?:\.\d+)*|-V:.+",
+        )
+    if cmd in {"node", "nodejs"}:
+        return (
+            {"--title", "--stack-trace-limit", "--max-old-space-size", "--conditions", "-C"},
+            {"-r", "--require", "--loader", "--experimental-loader", "--import"},
+            {"-e", "--eval", "-p", "--print"},
+            {"--trace-warnings", "--no-warnings", "--enable-source-maps", "--inspect", "--inspect-brk"}, r"-[iv]+",
+        )
+    if cmd in {"pwsh", "powershell"}:
+        return (
+            {"-executionpolicy", "-inputformat", "-outputformat", "-windowstyle"}, set(),
+            {"-command", "-c", "-encodedcommand", "-enc"},
+            {"-noprofile", "-noninteractive", "-nologo", "-noexit", "-file", "-f"}, r"(?!)",
+        )
+    if cmd in _INTERPRETER_BASENAMES:
+        return (
+            {"-o", "-O", "+o", "+O"}, set(), {"-c"}, {"--noprofile", "--norc", "--posix", "--login"},
+            r"[-+][abefhkmnptuvxBCEHPT]+",
+        )
+    return None
+
+
+def _interpreter_operands(tokens: list[str]) -> list[str]:
+    """Find main/preload files; unknown option arity keeps all possible operands."""
+    if not tokens:
+        return []
+    cmd = _basename_lower(tokens[0].strip('"').strip("'"))
+    options = _interpreter_options(cmd)
+    if options is None:
+        return []
+    values, loads, inline, flags, short = options
+    out: list[str] = []
+    uncertain = False
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in "\"'":
+            tok = tok[1:-1]
+        if tok in {"--", "-"}:
+            if tok == "--" and idx + 1 < len(tokens):
+                out.append(tokens[idx + 1])
+            break
+        option, equals, value = tok.partition("=")
+        if cmd in {"powershell", "pwsh"}:
+            option = option.lower()
+        inline_shell = (
+            cmd in {"bash", "sh", "dash", "zsh", "fish"}
+            and re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", tok)
+        )
+        inline_python = cmd.startswith("py") and re.fullmatch(r"-[bBdEhiIOPqRsSuvVx]*[cm].*", tok)
+        if option in inline or inline_shell or inline_python:
+            break  # Code strings / modules are not literal script paths.
+        if option in values | loads:
+            if not equals:
+                idx += 1
+                value = tokens[idx] if idx < len(tokens) else ""
+            if option in loads and value:
+                out.append(value)
+        elif cmd in {"python", "python3", "pythonw", "py"} and tok[:2] in {"-W", "-X"}:
+            pass  # Attached option value, e.g. -Wignore or -Xutf8.
+        elif cmd in {"node", "nodejs"} and tok.startswith("-r") and len(tok) > 2:
+            out.append(tok[2:])
+        elif option in flags or re.fullmatch(short, tok):
+            pass
+        elif tok.startswith("-") or ("-o" in values and tok.startswith("+")):
+            uncertain = True
+        else:
+            out.append(tokens[idx])
+            if not uncertain:
+                break
+        idx += 1
+    return out
 
 
 def _path_aware_one_segment(
     segment: str, cwd: Path, *, include_cd_reads: bool = True, shell_type: str = "auto",
 ) -> tuple[list[tuple[Path, FileAction]], Path | None]:
-    try:
-        tokens = shlex.split(segment.strip(), posix=False)
-    except ValueError:
-        tokens = segment.strip().split()
+    tokens, _ = _segment_tokens(segment, shell_type)
     if not tokens:
         return [], None
     cmd0 = _basename_lower(tokens[0].strip('"').strip("'"))
@@ -201,45 +421,61 @@ def _path_aware_one_segment(
     path_tokens: list[tuple[Path, int]] = []
 
     def _append_path_token(tok: str, idx: int, *, require_path_shape: bool) -> None:
-        tok = tok.strip().strip('"').strip("'")
-        if not tok or _UNEXPANDED_VAR_RE.search(tok):
-            return
-        if require_path_shape and not _looks_like_path(tok):
-            return
-        p = Path(tok)
-        win_abs = _is_windows_abs_text(tok)
-        if not p.is_absolute() and not (win_abs and os.name != "nt"):
-            p = base / tok
-        try:
-            if win_abs and os.name != "nt":
-                path_tokens.append((p, idx))
-            else:
-                path_tokens.append((_resolve_extract_path(p), idx))
-        except (OSError, RuntimeError):
-            return
+        path = _resolve_shell_operand(tok, base, shell_type, bare=not require_path_shape)
+        if path is not None:
+            path_tokens.append((path, idx))
 
-    for idx, tok in enumerate(tokens[1:]):
-        tok = tok.strip().strip('"').strip("'")
-        if not tok or _is_shell_flag_token(tok, cmd0=cmd0):
-            continue
-        # Only widen read-command operands; write command values are not paths.
-        bare_read_operand = shell_type in {"cmd", "powershell"} and cmd0 in _READ_CMDS
-        _append_path_token(tok, idx, require_path_shape=not bare_read_operand)
+    bare_read_operand = cmd0 in _READ_CMDS and (
+        shell_type in {"cmd", "powershell"}
+        or shell_type in {"auto", "bash", "sh"} and cmd0 in {"cat", "head", "tail", "more", "less"}
+    )
+    if bare_read_operand:
+        operands = _bare_read_operands(tokens, cmd0)
+    else:
+        operands = []
+        for idx, tok in enumerate(tokens[1:]):
+            if not tok.strip().strip('"').strip("'"):
+                continue
+            if _is_shell_flag_token(tok, cmd0=cmd0, shell_type=shell_type):
+                continue
+            operands.append((idx, tok))
+    loose_operand = bare_read_operand or cmd0 in {"cd", "tee", "tee-object"}
+    for idx, tok in operands:
+        if cmd0 in {"dir", "ls"} and any(ch in tok for ch in "*?") and not any(ch in tok for ch in "/\\"):
+            continue  # A bare listing glob reads cwd, not a fictitious literal file.
+        pieces = [tok] if bare_read_operand or (
+            shell_type == "cmd" and cmd0 not in _NT_CMD_SWITCH_COMMANDS
+        ) else split_shell_operands(
+            tok, shell_type=shell_type, cmd0=cmd0,
+        )
+        for piece in pieces:
+            if not bare_read_operand and _is_shell_flag_token(piece, cmd0=cmd0, shell_type=shell_type):
+                continue
+            _append_path_token(piece, idx, require_path_shape=not loose_operand)
 
     if cmd0 in (
         "get-content", "gc", "set-content", "add-content", "out-file",
         "tee-object", "sc", "remove-item", "ri", "new-item", "ni",
     ):
         for extra in _collect_ps_path_tokens(tokens):
-            _append_path_token(extra, len(path_tokens), require_path_shape=False)
+            for piece in split_shell_operands(extra, shell_type=shell_type, cmd0=cmd0):
+                if _is_shell_flag_token(piece, cmd0=cmd0, shell_type=shell_type):
+                    continue
+                _append_path_token(piece, len(path_tokens), require_path_shape=False)
 
     results: list[tuple[Path, FileAction]] = []
     new_cwd: Path | None = None
 
     if cmd0 in _TRANSFER_CMDS and len(path_tokens) >= 2:
-        results.append((path_tokens[0][0], "read"))
-        for p, _ in path_tokens[1:]:
-            results.append((p, "write"))
+        for p, _ in path_tokens[:-1]:
+            results.append((p, "read"))
+            if cmd0 in {"mv", "move"}:
+                # Moving removes each source; policy checks delete on the write axis.
+                results.append((p, "delete"))
+        results.append((path_tokens[-1][0], "write"))
+    elif cmd0 in _DELETE_CMDS:
+        for p, _ in path_tokens:
+            results.append((p, "delete"))
     elif cmd0 in _WRITE_CMDS:
         for p, _ in path_tokens:
             results.append((p, "write"))
@@ -257,18 +493,236 @@ def _path_aware_one_segment(
             if include_cd_reads:
                 for p, _ in path_tokens:
                     results.append((p, "read"))
-            new_cwd = path_tokens[-1][0]
+            operands = [
+                tok for tok in tokens[1:]
+                if not _is_shell_flag_token(tok, cmd0="cd", shell_type=shell_type)
+            ]
+            if len(operands) == len(path_tokens) == 1:
+                new_cwd = path_tokens[0][0]
         else:
             try:
                 home = Path.home().resolve()
-                results.append((home, "read"))
-                new_cwd = home
+                # No operand means home; an unresolved operand is not home.
+                if len(tokens) == 1:
+                    if include_cd_reads:
+                        results.append((home, "read"))
+                    new_cwd = home
             except (OSError, RuntimeError):
                 pass
     else:
         for p, _ in path_tokens:
             results.append((p, "write"))
     return results, new_cwd
+
+
+def _unique_paths(paths: list[Path]) -> list[Path]:
+    return list(dict.fromkeys(paths))
+
+
+def _terms_for_extract(
+    segments: list[tuple[str | None, str]], shell_type: str,
+) -> list[tuple[str | None, list[str]]]:
+    """Group POSIX pipelines; keep uncertain dialects on conservative branches."""
+    if not segments:
+        return []
+    terms: list[tuple[str | None, list[str]]] = []
+    operator, current = segments[0][0], [segments[0][1]]
+    for next_operator, text in segments[1:]:
+        if next_operator in {"|", "|&"} and shell_type not in {"auto", "powershell"}:
+            current.append(text)
+            continue
+        terms.append((operator, current))
+        # PowerShell and an unresolved auto selector do not prove POSIX
+        # subshell semantics. Treat their pipeline like an uncertain sequence.
+        operator = ";" if next_operator in {"|", "|&"} else next_operator
+        current = [text]
+    terms.append((operator, current))
+    return terms
+
+
+def _shell_segment_accesses(
+    segment: str, cwd: Path, *, include_cd_reads: bool, shell_type: str, shell_extras: bool,
+    depth: int, budget: list[int],
+) -> tuple[list[tuple[Path, FileAction]], Path | None]:
+    """Use one entry cwd for file operands, interpreter scripts and redirects."""
+    part, new_cwd = _path_aware_one_segment(
+        segment, cwd, include_cd_reads=include_cd_reads, shell_type=shell_type,
+    )
+    tokens, redirects = _segment_tokens(segment, shell_type)
+    if shell_extras:
+        extras: list[tuple[str, FileAction]] = [(tok, "exec") for tok in _interpreter_operands(tokens)]
+        extras.extend(redirects)
+        for tok, action in extras:
+            path = _resolve_shell_operand(tok, cwd, shell_type, bare=True)
+            if path is not None:
+                part.append((path, action))
+    inline, child_shell = _literal_shell_inline(tokens), "sh"
+    if inline is None and tokens:
+        launcher = _basename_lower(tokens[0].strip('"').strip("'"))
+        if launcher in {"cmd", "powershell", "pwsh"}:
+            peeled = canonicalize_shell_command_for_permission(segment)
+            if peeled != segment:
+                inline = peeled
+                child_shell = "cmd" if launcher == "cmd" else "powershell"
+    if inline is not None:
+        if depth >= _MAX_INLINE_DEPTH:
+            _raise_analysis_limit("inline shell depth limit")
+        part.extend(_extract_literal_command_accesses(
+            inline, cwd, include_cd_reads=include_cd_reads,
+            shell_type=child_shell, shell_extras=shell_extras,
+            depth=depth + 1, budget=budget,
+        ))
+        # Each interpreter owns its cwd; only its resource effects reach the parent.
+        new_cwd = None
+    return part, new_cwd
+
+
+def _literal_shell_inline(tokens: list[str]) -> str | None:
+    """Read only literal Bash/Sh -c bodies; the child cwd never escapes."""
+    if not tokens or _basename_lower(tokens[0].strip('"').strip("'")) not in {"bash", "sh", "dash", "zsh"}:
+        return None
+    for index, token in enumerate(tokens[1:], 1):
+        if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", token) and index + 1 < len(tokens):
+            raw = tokens[index + 1]
+            # A single-quoted body is literal in the parent shell; variables
+            # inside it are handled per operand by the recursive extractor.
+            single_quoted = raw.startswith("'") and raw.endswith("'")
+            if not single_quoted and (_UNEXPANDED_VAR_RE.search(raw) or "`" in raw):
+                return None
+            try:
+                return shlex.split(raw, posix=True)[0]
+            except (ValueError, IndexError):
+                return None
+        if not token.startswith("-"):
+            break
+    return None
+
+
+def _raise_analysis_limit(reason: str) -> None:
+    raise_error(
+        StatusCode.TOOL_EXECUTION_ERROR, card=None, reason=reason,
+        details={"rule_id": "file_guard:analysis_limit"},
+    )
+
+
+def _shell_profiles(command: str, shell_type: str) -> tuple[str, ...]:
+    """Use the executor's Windows auto predicates, without launching a shell."""
+    if shell_type == "auto":
+        # An unbound pipeline has no proven POSIX subshell semantics. Keep the
+        # conservative branch profile; the rail binds native calls before here.
+        if any(op in {"|", "|&"} for _, op in _shell_segments(command, "auto")):
+            return ("auto",)
+        if os.name != "nt":
+            return ("sh",)
+        from openjiuwen.core.sys_operation.local.shell_operation import (
+            _available_bash, _looks_like_posix, _looks_like_powershell, _unwrap_powershell_command,
+        )
+        if _unwrap_powershell_command(command) is not None or _looks_like_powershell(command):
+            return ("powershell",)
+        if _looks_like_posix(command) and _available_bash(allow_wsl=False):
+            return ("bash",)
+        return ("cmd",)
+    return (shell_type,)
+
+
+def _run_extract_term(
+    segments: list[str],
+    cwds: list[Path],
+    *,
+    include_cd_reads: bool,
+    shell_extras: bool,
+    shell_type: str,
+    depth: int,
+    budget: list[int],
+):
+    """Extract one command or pipeline and return possible success/failure CWDs."""
+    operands: list[tuple[Path, FileAction]] = []
+    success: list[Path] = []
+    failure: list[Path] = []
+    pipeline = len(segments) > 1
+    for cwd in cwds:
+        changed_cwd = None
+        for segment in segments:
+            budget[0] -= 1
+            if budget[0] < 0:
+                _raise_analysis_limit("shell path analysis work limit")
+            part, new_cwd = _shell_segment_accesses(
+                segment, cwd, include_cd_reads=include_cd_reads, shell_type=shell_type,
+                shell_extras=shell_extras, depth=depth, budget=budget,
+            )
+            operands.extend(part)
+            if not pipeline and new_cwd is not None:
+                changed_cwd = new_cwd
+        if changed_cwd is None:
+            success.append(cwd)
+            failure.append(cwd)
+        else:
+            # A following && branch sees only successful cd changes; a following
+            # || branch sees the original directory left by a failed cd.
+            success.append(changed_cwd)
+            failure.append(cwd)
+    return operands, _unique_paths(success), _unique_paths(failure)
+
+
+def _extract_literal_command_accesses(
+    command: str,
+    workdir: str | Path,
+    *,
+    include_cd_reads: bool,
+    shell_extras: bool,
+    shell_type: str,
+    depth: int = 0,
+    budget: list[int] | None = None,
+) -> list[tuple[Path, FileAction]]:
+    """Evaluate shell list branches with an over-approximate set of CWDs."""
+    if budget is None:
+        budget = [_MAX_EXTRACTION_STEPS]
+    base = _resolve_extract_path(Path(workdir))
+    operands: list[tuple[Path, FileAction]] = []
+    success: list[Path] = []
+    failure: list[Path] = []
+    previous_inputs: list[Path] = []
+    terms = _terms_for_extract(_segments_for_extract(command, shell_type), shell_type)
+    for index, (operator, segments) in enumerate(terms):
+        if index == 0:
+            inputs = [base]
+        elif operator == "&&":
+            inputs = success
+        elif operator == "||":
+            inputs = failure
+        elif operator == "&":
+            # A background term cannot change its parent's CWD. Retain the new
+            # states as well to stay conservative for unusual shell dialects.
+            inputs = _unique_paths([*previous_inputs, *success, *failure])
+        else:
+            # Semicolons, newlines and unknown separators run after either status.
+            inputs = _unique_paths([*success, *failure])
+        if len(inputs) > _MAX_CWD_CANDIDATES:
+            _raise_analysis_limit("shell path extraction exceeded the cwd candidate limit")
+        if not inputs:
+            continue
+        part, next_success, next_failure = _run_extract_term(
+            segments,
+            inputs,
+            include_cd_reads=include_cd_reads,
+            shell_extras=shell_extras,
+            shell_type=shell_type,
+            depth=depth,
+            budget=budget,
+        )
+        if len(_unique_paths([*next_success, *next_failure])) > _MAX_CWD_CANDIDATES:
+            _raise_analysis_limit("shell path extraction exceeded the cwd candidate limit")
+        if operator == "&&":
+            success = next_success
+            failure = _unique_paths([*next_failure, *failure])
+        elif operator == "||":
+            success = _unique_paths([*success, *next_success])
+            failure = next_failure
+        else:
+            success, failure = next_success, next_failure
+        operands.extend(part)
+        previous_inputs = inputs
+    return list(dict.fromkeys(operands))
 
 
 def extract_path_aware_command_accesses(
@@ -280,17 +734,14 @@ def extract_path_aware_command_accesses(
 ) -> list[tuple[Path, FileAction]]:
     if not command or not isinstance(command, str):
         return []
-    command = canonicalize_shell_command_for_permission(command)
-    cwd = Path(workdir).resolve()
-    combined: list[tuple[Path, FileAction]] = []
-    for seg in _segments_for_extract(command):
-        part, new_cwd = _path_aware_one_segment(
-            seg, cwd, include_cd_reads=include_cd_reads, shell_type=shell_type,
-        )
-        combined.extend(part)
-        if new_cwd is not None:
-            cwd = new_cwd
-    return combined
+    shell_type = _shell_profiles(command, shell_type)[0]
+    return _extract_literal_command_accesses(
+        command,
+        workdir,
+        include_cd_reads=include_cd_reads,
+        shell_extras=False,
+        shell_type=shell_type,
+    )
 
 
 def extract_shell_path_accesses(
@@ -302,6 +753,7 @@ def extract_shell_path_accesses(
 ) -> list[tuple[Path, FileAction]]:
     if not command or not isinstance(command, str):
         return []
+    shell_type = _shell_profiles(command, shell_type)[0]
     if shell_type == "cmd":
         # Match cmd /s /c: remove the first and last double quotes when the
         # command starts with a quote. This is a permission-view copy only.
@@ -309,54 +761,13 @@ def extract_shell_path_accesses(
         last_quote = command.rfind('"')
         if command.startswith('"') and last_quote > 0:
             command = command[1:last_quote] + command[last_quote + 1:]
-    command = canonicalize_shell_command_for_permission(command)
-    base = Path(workdir).resolve()
-    results: list[tuple[Path, FileAction]] = []
-
-    def _resolve(tok: str, *, redirect: bool = False) -> Path | None:
-        tok = tok.strip().strip('"').strip("'")
-        if redirect:
-            if not _looks_like_redirect_target(tok):
-                return None
-        elif not tok or not _looks_like_path(tok):
-            return None
-        p = Path(tok)
-        if not p.is_absolute():
-            p = base / tok
-        try:
-            return p.resolve()
-        except (OSError, RuntimeError):
-            return None
-
-    for p, act in extract_path_aware_command_accesses(
-        command, workdir, include_cd_reads=include_cd_reads, shell_type=shell_type,
-    ):
-        results.append((p, act))
-
-    for m in re.finditer(r"(?:^|[\s;|&])(\d*>>?|\d*<|&>)\s*([^\s;|&<>]+)", command):
-        op, target = m.group(1), m.group(2)
-        rp = _resolve(target, redirect=True)
-        if rp is None:
-            continue
-        if "<" in op and ">" not in op:
-            results.append((rp, "read"))
-        else:
-            results.append((rp, "write"))
-
-    try:
-        tokens = shlex.split(command.strip(), posix=False)
-    except ValueError:
-        tokens = command.strip().split()
-    if len(tokens) >= 2:
-        cmd0 = _basename_lower(tokens[0])
-        if cmd0 in _INTERPRETER_BASENAMES:
-            script_tok = tokens[1].strip('"').strip("'")
-            if script_tok and not script_tok.startswith("-"):
-                rp = _resolve(script_tok)
-                if rp is not None:
-                    results.append((rp, "exec"))
-
-    return results
+    return _extract_literal_command_accesses(
+        command,
+        workdir,
+        include_cd_reads=include_cd_reads,
+        shell_extras=True,
+        shell_type=shell_type,
+    )
 
 
 def _resolve_path_str(raw: str, workspace: Path) -> Path | None:
@@ -391,6 +802,10 @@ def extract_accesses_native(
     permission_config: Mapping[str, Any] | None = None,
 ) -> list[tuple[Path, FileAction, str]]:
     """Native 抽取：``(path, action, source)``；source 为 ``tool_arg`` / ``shlex``。"""
+    if ((permission_config or {}).get("composition") or {}).get("schema_version") == 2:
+        # Authorization root and execution CWD are separate in v2. Changing
+        # CWD must not make a relative operand appear inside the locked root.
+        workspace = Path(get_cwd()).expanduser().resolve()
     out: list[tuple[Path, FileAction, str]] = []
 
     if tool_name == "send_file_to_user":

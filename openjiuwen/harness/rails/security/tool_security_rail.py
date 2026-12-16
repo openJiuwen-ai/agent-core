@@ -8,9 +8,11 @@ for ASK decisions using the built-in interrupt rail flow.
 from __future__ import annotations
 
 import inspect
+import hashlib
 import json
 from copy import copy, deepcopy
 from dataclasses import replace
+from pathlib import Path
 
 from typing import Any, Iterable, Optional, cast
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
@@ -23,6 +25,7 @@ from openjiuwen.harness.rails.interrupt.confirm_rail import (
 )
 
 from openjiuwen.core.common.logging import logger
+from openjiuwen.core.common.security.pii_mask import pii_preview
 from openjiuwen.harness.security.core import PermissionEngine
 from openjiuwen.harness.security.permission_engine.host import (
     PermissionConfirmationRequest,
@@ -40,7 +43,22 @@ from openjiuwen.harness.security.patterns import (
     write_permissions_section_to_agent_config_yaml,
 )
 from openjiuwen.harness.security.permission_engine.approve.operation_grants import (
-    build_operation_grant, operation_subject, scope_options,
+    build_operation_grant,
+    build_operation_grants,
+    merge_operation_grants,
+    operation_subject,
+    scope_options,
+)
+from openjiuwen.harness.security.permission_engine.fileguard.git_control_plane import (
+    is_git_control_plane_result,
+)
+from openjiuwen.harness.security.permission_engine.toolguard.tool_categories import (
+    is_shell_tool,
+    shell_tools_from_config,
+)
+from openjiuwen.harness.security.permission_engine.toolguard.workspace_delete import (
+    LocalDeleteExecution,
+    local_delete_execution,
 )
 from openjiuwen.harness.security.shell_ast import parse_shell_for_permission
 
@@ -64,6 +82,16 @@ _COMMAND_REQUIRED_TOOLS = frozenset({
     "core.powershell",
     "mcp_exec_command",
 })
+
+
+def _summarize_tool_args_for_log(tool_args: Any) -> Any:
+    """工具入参日志摘要：dict 逐键只留长度和类型。
+
+    permission.rail.resolve 等 INFO 日志不得落明文 args。
+    """
+    if isinstance(tool_args, dict):
+        return {str(k): pii_preview(v) for k, v in tool_args.items()}
+    return pii_preview(tool_args)
 
 
 class PermissionInterruptRail(ConfirmInterruptRail):
@@ -91,10 +119,16 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         llm: Any = None,
         model_name: str | None = None,
         host: ToolPermissionHost | None = None,
+        soft_delete_enabled: Any = None,
     ) -> None:
         super().__init__(tool_names=tool_names)
-        self._static_config = cast(dict[str, Any], config or {})
+        self._static_config = cast(
+            dict[str, Any], config if config is not None else (engine.config if engine is not None else {}),
+        )
         self._host = host or ToolPermissionHost()
+        self._runtime_approvals: dict[tuple[str, str], dict] = {}
+        self._session_memory_grants: dict[str, list[dict]] = {}
+        self._session_memory_view: tuple[str | None, list[dict]] | None = None
         if engine is not None:
             self._engine = engine
         else:
@@ -124,6 +158,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                 workspace_root=workspace_root,
                 trusted_dirs=trusted_dirs,
                 immutable_control_roots=immutable_control_roots,
+                soft_delete_enabled=soft_delete_enabled,
             )
         if self._host.tool_permission_checks_active is not None:
             self._engine.set_permission_checks_active(self._host.tool_permission_checks_active)
@@ -160,7 +195,14 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         return grant["id"]
 
     def _approval_workspace(self):
-        return self._host.resolve_workspace_dir() if self._host.resolve_workspace_dir else None
+        workspace = self._host.resolve_workspace_dir() if self._host.resolve_workspace_dir else None
+        return Path(workspace).resolve() if workspace is not None else None
+
+    @staticmethod
+    def _arguments_fingerprint(args: dict) -> str:
+        """Bind every JSON argument value and type without retaining or logging its content."""
+        canonical = json.dumps(args, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     @staticmethod
     def _build_shell_auto_confirm_key(tool_name: str, command: str) -> str:
@@ -281,11 +323,26 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         self,
         config: PermissionsSection | dict[str, Any],
         tool_names: Optional[Iterable[str]] = None,
+        soft_delete_enabled: Any = None,
     ) -> None:
         """Hot-update static permission config；可选 ``tool_names`` 仅更新基类标签集合。"""
         cfg_dict = cast(dict[str, Any], config)
+        previous = self._engine.config
+        try:
+            self._engine.update_config(cfg_dict, soft_delete_enabled=soft_delete_enabled)
+        except Exception:
+            self._engine.update_config(previous)
+            raise
+        self._runtime_snapshot = None
+        self._session_memory_view = None
         self._static_config = cfg_dict
-        self._engine.update_config(cfg_dict)
+        if (cfg_dict.get("composition") or {}).get("schema_version") == 2 and self._host.resolve_workspace_dir:
+            try:
+                workspace = self._host.resolve_workspace_dir()
+            except Exception:
+                logger.warning("[PermissionEngine] permission.rail.workspace_resolve_failed", exc_info=True)
+                workspace = None
+            self._engine.update_workspace_root(workspace)
         if self._host.tool_permission_checks_active is not None:
             self._engine.set_permission_checks_active(self._host.tool_permission_checks_active)
         if tool_names is not None:
@@ -294,6 +351,145 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             "[PermissionEngine] permission.rail.config_updated intercept=all_tools optional_tool_tags=%s",
             sorted(self._tool_names),
         )
+
+    def _apply_session_memory_view(self, session_id: str | None) -> None:
+        """Apply only this session's in-memory grants over the clean static snapshot."""
+        if not self._session_memory_grants:
+            return
+        grants = self._session_memory_grants.get(session_id or "", [])
+        view = (session_id, grants)
+        if self._session_memory_view == view:
+            return
+        cfg = deepcopy(self._static_config)
+        if grants:
+            cfg["approval_overrides"] = merge_operation_grants(
+                cfg.get("approval_overrides"), grants,
+            )
+        static_config = self._static_config
+        self._session_memory_view = None
+        try:
+            self.update_config(cfg)
+        finally:
+            # Effective session overlays must never become the fallback for another session.
+            self._static_config = static_config
+        self._session_memory_view = deepcopy(view)
+
+    def runtime_engine(self, session_id: str):
+        """Return the same live engine used by this rail for a host runtime guard.
+
+        Refresh through the existing session-aware snapshot hook; callers must
+        not substitute model-supplied configuration or infer ALLOW from ASK.
+        """
+        if self._host.get_permissions_snapshot is not None:
+            snapshot = self._invoke_permissions_hook(
+                self._host.get_permissions_snapshot, session_id=session_id,
+            )
+            # Poll the live source for revocation, but only recompile/log when
+            # the snapshot changes. File hooks call this for every access.
+            if snapshot != getattr(self, "_runtime_snapshot", None):
+                self.update_config(snapshot)
+            self._apply_session_memory_view(session_id)
+            self._runtime_snapshot = deepcopy(snapshot)
+        else:
+            self._apply_session_memory_view(session_id)
+        return self._engine
+
+    async def evaluate_runtime_permission(
+        self, ctx: AgentCallbackContext, tool_call: Optional[ToolCall], result: PermissionResult,
+    ) -> PermissionResult:
+        """Resolve a host runtime decision against this session's isolated policy view.
+
+        ``result`` remains the runtime's explicit local decision. The fresh snapshot
+        is used only by the host while resolving that decision; it is never the
+        shared live engine that another session can replace during an await.
+        """
+        session_id = self._resolve_session_id(ctx)
+        if self._refresh_effective_permissions(session_id) is None:
+            return PermissionResult(
+                PermissionLevel.DENY,
+                matched_rule="permission_snapshot",
+                reason="Required permission snapshot is unavailable",
+            )
+        evaluation_engine = self._engine.evaluation_snapshot()
+        return await self._apply_host_evaluation(ctx, tool_call, result, evaluation_engine)
+
+    async def _record_runtime_approval(self, session_id, tool_call, result=None, *, confirmation=None):
+        """Freeze the confirmed operation and the file operations shown on its card."""
+        if not session_id or tool_call is None or not tool_call.id:
+            return
+        normalized_name = self._normalize_tool_name(tool_call.name)
+        tool_args = deepcopy(self.parse_tool_args(tool_call))
+        if result is None:
+            result = await self._engine.check_permission(normalized_name, tool_args)
+        workspace = self._approval_workspace()
+        operations = self._build_interrupt_metadata(tool_call, result)["file_operations"]
+        grants = build_operation_grants(
+            normalized_name, tool_args, self._engine.config, workspace,
+            mode=confirmation.authorization_mode if confirmation else "allow",
+            scope=confirmation.authorization_scope if confirmation else "exact",
+        )
+        # Bounded transient state; an interrupted/cancelled call may never execute.
+        if len(self._runtime_approvals) >= 128:
+            self._runtime_approvals.pop(next(iter(self._runtime_approvals)))
+        self._runtime_approvals[(session_id, tool_call.id)] = {
+            "tool": normalized_name,
+            "arguments_fingerprint": self._arguments_fingerprint(tool_args),
+            "config": deepcopy(self._engine.config),
+            "trusted": list(self._engine.trusted_dirs),
+            "workspace": workspace,
+            "accesses": [(item["path"], item["action"]) for item in operations],
+            "operation": operation_subject(normalized_name, tool_args, self._engine.config, workspace),
+            "grants": grants,
+        }
+
+    @staticmethod
+    def _runtime_resources_denied(engine: PermissionEngine, operation: dict, accesses: list) -> bool:
+        """Recheck concrete resources so a transfer can lift ASK but never a current DENY."""
+        file_accesses = {
+            (path, action) for path, action in accesses if action in {"read", "write", "exec", "delete"}
+        }
+        if operation.get("kind") == "file":
+            file_accesses.update(operation.get("accesses") or [])
+        if file_accesses and engine.check_file_accesses(
+            [(Path(path), action) for path, action in sorted(file_accesses)]
+        ).is_denied:
+            return True
+        return bool(
+            operation.get("kind") == "url"
+            and engine.check_network_access(operation["url"]).is_denied
+        )
+
+    def take_runtime_approval(self, session_id, tool_call_id, tool_name, inputs, *, include_operation=False):
+        """Consume once at the actual invocation boundary; stale policy grants expire."""
+        record = self._runtime_approvals.pop((session_id, tool_call_id), None)
+        engine = self.runtime_engine(session_id)
+        empty = {} if include_operation else []
+        if record is None:
+            return empty
+        try:
+            arguments_fingerprint = self._arguments_fingerprint(inputs)
+            workspace = self._approval_workspace()
+            if (
+                record["tool"] != self._normalize_tool_name(tool_name)
+                or record["arguments_fingerprint"] != arguments_fingerprint
+            ):
+                return empty
+            if record["config"] != engine.config or record["trusted"] != list(engine.trusted_dirs):
+                return empty
+            if record["workspace"] != workspace:
+                return empty
+            current_operation = operation_subject(
+                self._normalize_tool_name(tool_name), inputs, engine.config, workspace,
+            )
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return empty
+        if record["operation"] != current_operation:
+            return empty
+        if self._runtime_resources_denied(engine, current_operation, record["accesses"]):
+            return empty
+        if include_operation:
+            return deepcopy({key: record[key] for key in ("accesses", "operation", "grants")})
+        return record["accesses"]
 
     def _collect_file_guard_persist_accesses(
         self,
@@ -362,7 +558,15 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         authorization_mode: str = "allow",
         authorization_scope: str = "exact",
     ) -> bool:
-        """会话内记住：merge 后走 ``persist_session_allow_rule``（无钩子则只更新内存）。"""
+        """会话内记住：有钩子则持久化，否则仅更新该会话的内存覆盖层。"""
+        if self._host.persist_session_allow_rule is None:
+            return self._persist_memory_session_allow(
+                normalized_name,
+                tool_args,
+                session_id=session_id,
+                authorization_mode=authorization_mode,
+                authorization_scope=authorization_scope,
+            )
         return self._persist_merged_allow(
             normalized_name,
             tool_args,
@@ -372,6 +576,42 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             authorization_mode=authorization_mode,
             authorization_scope=authorization_scope,
         )
+
+    def _persist_memory_session_allow(
+        self,
+        normalized_name: str,
+        tool_args: dict,
+        *,
+        session_id: str | None,
+        authorization_mode: str,
+        authorization_scope: str,
+    ) -> bool:
+        """Keep fallback session grants out of every other session's effective policy."""
+        if not session_id or self._refresh_effective_permissions(session_id) is None:
+            return False
+        base_cfg = deepcopy(self._engine.config)
+        check = PermissionEngine(
+            config=base_cfg,
+            workspace_root=self._approval_workspace(),
+            trusted_dirs=list(self._engine.trusted_dirs),
+        )
+        if check.evaluate_global_policy_directly(normalized_name, tool_args)[0] == PermissionLevel.DENY:
+            return False
+        grants = build_operation_grants(
+            normalized_name,
+            tool_args,
+            base_cfg,
+            self._approval_workspace(),
+            mode=authorization_mode,
+            scope=authorization_scope,
+        )
+        if session_id not in self._session_memory_grants and len(self._session_memory_grants) >= 128:
+            self._session_memory_grants.pop(next(iter(self._session_memory_grants)))
+        self._session_memory_grants[session_id] = merge_operation_grants(
+            self._session_memory_grants.get(session_id), grants,
+        )
+        self._apply_session_memory_view(session_id)
+        return True
 
     def _persist_merged_allow(
         self,
@@ -384,7 +624,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         authorization_mode: str = "allow",
         authorization_scope: str = "exact",
     ) -> bool:
-        """Merge one object-scoped grant; hosts may persist just this delta."""
+        """Merge one approval batch; hosts may persist just this delta."""
         base_cfg: PermissionsSection | None = None
         if self._host.get_permissions_snapshot is not None:
             try:
@@ -400,34 +640,47 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                     exc_info=True,
                 )
         if base_cfg is None:
-            base_cfg = cast(PermissionsSection, deepcopy(self._engine.config))
+            # A permanent approval must not promote this session's transient overlays.
+            base_cfg = cast(PermissionsSection, deepcopy(
+                self._static_config if self._session_memory_grants and write_yaml_fallback else self._engine.config
+            ))
 
         check = PermissionEngine(config=base_cfg, workspace_root=self._approval_workspace(),
                                  trusted_dirs=list(self._engine.trusted_dirs))
         if check.evaluate_global_policy_directly(normalized_name, tool_args)[0] == PermissionLevel.DENY:
             return False
-        grant = build_operation_grant(normalized_name, tool_args, base_cfg,
-                                      self._approval_workspace(), mode=authorization_mode,
-                                      scope=authorization_scope)
+        grants = build_operation_grants(normalized_name, tool_args, base_cfg,
+                                        self._approval_workspace(), mode=authorization_mode,
+                                        scope=authorization_scope)
+        if (
+            authorization_scope == "subcommands"
+            and sum(grant.get("match_type") == "shell_subcommand" for grant in grants) == 1
+            and len(parse_shell_for_permission(tool_args.get("command") or "").subcommands) == 1
+        ):
+            # Keep combination reuse, while remembering the single complete
+            # operation that the user approved across all ASK guards.
+            grants.append(build_operation_grant(
+                normalized_name, tool_args, base_cfg, self._approval_workspace(),
+            ))
         cfg = deepcopy(base_cfg)
-        overrides = list(cfg.get("approval_overrides") or [])
-        cfg["approval_overrides"] = [
-            g for g in overrides if isinstance(g, dict) and g.get("id") != grant["id"]
-        ] + [grant]
+        cfg["approval_overrides"] = merge_operation_grants(cfg.get("approval_overrides"), grants)
 
         prev_cfg = deepcopy(self._engine.config)
+        prev_static = deepcopy(self._static_config)
+        prev_view = deepcopy(self._session_memory_view)
         self.update_config(cfg)
+
+        def rollback():
+            self.update_config(prev_cfg)
+            self._static_config = prev_static
+            self._session_memory_view = prev_view
 
         if persist_hook is not None:
             try:
-                persisted = bool(
-                    self._invoke_permissions_hook(
-                        persist_hook,
-                        cast(dict[str, Any], cfg),
-                        session_id=session_id,
-                        approval_grant=grant,
-                    )
-                )
+                persisted = bool(self._invoke_permissions_hook(
+                    persist_hook, cast(dict[str, Any], cfg),
+                    session_id=session_id, approval_grants=grants,
+                ))
             except Exception:
                 logger.warning(
                     "[PermissionEngine] permission.persist.host_failed",
@@ -435,7 +688,14 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                 )
                 persisted = False
             if not persisted:
-                self.update_config(prev_cfg)
+                rollback()
+            elif self._host.get_permissions_snapshot is not None:
+                # The host may upsert grants in a different order or publish a
+                # new composition revision. Freeze the committed snapshot before
+                # recording the approval that the runtime will consume.
+                self.runtime_engine(session_id)
+            else:
+                self._apply_session_memory_view(session_id)
             return persisted
 
         if not write_yaml_fallback:
@@ -445,8 +705,9 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             self._host.permission_yaml_path,
             cfg,
         ):
-            self.update_config(prev_cfg)
+            rollback()
             return False
+        self._apply_session_memory_view(session_id)
         return True
 
     def _persist_confirmation(self, payload, tool_name, tool_args, session_id):
@@ -457,37 +718,115 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                           authorization_scope=payload.authorization_scope)
         return hook(tool_name, tool_args, **kwargs)
 
-    async def _validate_confirmation(self, payload, tool_name, tool_args, session_id):
-        if not payload.approved:
-            return payload, None
+    def _permissions_snapshot_required(self) -> bool:
+        required = self._host.permissions_snapshot_required
         try:
-            if self._host.get_permissions_snapshot:
-                self.update_config(self._invoke_permissions_hook(
-                    self._host.get_permissions_snapshot, session_id=session_id))
-            build_operation_grant(tool_name, tool_args, self._engine.config,
-                                  self._approval_workspace(), mode=payload.authorization_mode,
-                                  scope=payload.authorization_scope)
-            result = await self._engine.check_permission(tool_name, tool_args)
+            return bool(required() if callable(required) else required)
+        except Exception:
+            return True
+
+    def _refresh_effective_permissions(self, session_id: str | None) -> dict[str, Any] | None:
+        """Refresh one call's policy without replacing the last valid fallback on failure."""
+        if self._host.get_permissions_snapshot is None:
+            self._apply_session_memory_view(session_id)
+            return self._engine.config
+        refreshed = False
+        try:
+            snapshot = self._invoke_permissions_hook(
+                self._host.get_permissions_snapshot,
+                session_id=session_id,
+            )
+            if isinstance(snapshot, dict):
+                self.update_config(snapshot)
+                self._apply_session_memory_view(session_id)
+                refreshed = True
+        except Exception:
+            logger.debug("[PermissionEngine] permission.rail.snapshot_failed", exc_info=True)
+        if refreshed:
+            return self._engine.config
+        if self._permissions_snapshot_required():
+            return None
+        try:
+            self.update_config(self._static_config)
+            self._apply_session_memory_view(session_id)
+        except Exception:
+            logger.warning("[PermissionEngine] permission.rail.fallback_invalid", exc_info=True)
+            return None
+        return self._engine.config
+
+    @staticmethod
+    def normalize_confirmation_scope(payload, subject):
+        """Keep one-time approvals exact across tool and runtime resources."""
+        scope = payload.authorization_scope
+        if (not payload.auto_confirm and payload.authorization_mode in (None, "allow", "allow_with_scope")
+                and scope in (None, "exact", "parent", "domain", "subcommands")):
+            return replace(payload, authorization_mode="allow", authorization_scope="exact")
+        if scope is None:
+            scope = "exact" if payload.authorization_mode == "allow" else next(
+                (option["value"] for option in scope_options(subject) if option["value"] != "exact"), "exact",
+            )
+        mode = payload.authorization_mode
+        if mode is None:
+            mode = "allow" if scope == "exact" else "allow_with_scope"
+        return replace(payload, authorization_mode=mode, authorization_scope=scope)
+
+    async def _validate_confirmation(
+        self,
+        payload,
+        tool_name,
+        tool_args,
+        session_id,
+        file_accesses=None,
+    ):
+        if not payload.approved:
+            return payload, None, None
+        try:
+            if self._refresh_effective_permissions(session_id) is None:
+                return payload, "[PERMISSION_DENIED] Required permission snapshot is unavailable", None
+            subject = operation_subject(tool_name, tool_args, self._engine.config, self._approval_workspace())
+            legacy_command_without_workdir = subject.get("kind") == "command" and not tool_args.get("workdir")
+            uses_default_authorization = payload.authorization_mode is None and payload.authorization_scope is None
+            if legacy_command_without_workdir and uses_default_authorization:
+                # Preserve exact session approvals for legacy calls without an
+                # explicit execution directory; broader reuse remains opt-in.
+                payload = replace(payload, authorization_mode="allow", authorization_scope="exact")
+            else:
+                payload = self.normalize_confirmation_scope(payload, subject)
+            build_operation_grants(tool_name, tool_args, self._engine.config,
+                                   self._approval_workspace(), mode=payload.authorization_mode,
+                                   scope=payload.authorization_scope)
+            result = await self._engine.check_permission(
+                tool_name,
+                tool_args,
+                file_accesses=file_accesses,
+            )
             if result.is_denied:
                 return payload, "[PERMISSION_DENIED] " + (
                     result.reason or "Policy changed while awaiting approval"
+                ), result
+            if self._requires_one_time_approval(result):
+                # Server-side invariant, independent of frontend auto_confirm:
+                # no parent/session/permanent grant is built or persisted.
+                payload = replace(
+                    payload, auto_confirm=False, persist_allow=None,
+                    authorization_mode="allow", authorization_scope="exact",
                 )
-            if self._requires_one_time_approval(result) and payload.auto_confirm:
-                payload = replace(payload, auto_confirm=False, persist_allow=None)
         except (TypeError, ValueError) as exc:
-            return payload, "[PERMISSION_DENIED] " + str(exc)
-        return payload, None
+            return payload, "[PERMISSION_DENIED] " + str(exc), None
+        return payload, None, result
 
     async def _apply_host_evaluation(
         self, ctx: AgentCallbackContext, tool_call: Optional[ToolCall], result: PermissionResult,
+        engine: PermissionEngine | None = None,
     ) -> PermissionResult:
         """Keep explicit local decisions authoritative; unresolved host decisions require approval."""
         hook = self._host.on_permission_evaluated
         external = None
         if hook is not None:
+            evaluation_engine = engine or self._engine.evaluation_snapshot()
             try:
-                # The observer cannot mutate the effective local result in place.
-                external = await hook(PermissionEvaluationRequest(ctx, tool_call, deepcopy(result)))
+                # The observer receives this call's isolated policy view, not the shared mutable engine.
+                external = await hook(PermissionEvaluationRequest(ctx, tool_call, deepcopy(result), evaluation_engine))
             except Exception:
                 logger.warning("[PermissionEngine] permission.evaluation_hook.failed", exc_info=True)
         if result.permission != PermissionLevel.UNDETERMINED:
@@ -498,12 +837,155 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             return external
         return replace(result, permission=PermissionLevel.ASK, reason="No effective external policy decision")
 
+    async def _verified_shell_execution(
+        self, ctx: AgentCallbackContext, tool_call: Optional[ToolCall], tool_args: dict[str, Any],
+    ) -> LocalDeleteExecution | None:
+        """Verify the registered executor using the already bound arguments."""
+        hook = self._host.resolve_shell_execution
+        if hook is not None:
+            try:
+                proof = hook(ctx, tool_call, tool_args)
+                proof = await proof if inspect.isawaitable(proof) else proof
+                return proof if isinstance(proof, LocalDeleteExecution) else None
+            except Exception:
+                logger.warning("[PermissionEngine] permission.shell_execution.unavailable", exc_info=True)
+                return None
+        manager = getattr(getattr(ctx, "agent", None), "ability_manager", None)
+        instances = getattr(manager, "_tool_instances", None)
+        name = getattr(tool_call, "name", "")
+        if isinstance(instances, dict) and name in instances:
+            return local_delete_execution(instances[name], tool_args)
+        return None
+
+    @staticmethod
+    def _absolute_shell_count_cwd(value: Any) -> str | None:
+        """Resolve a count directory exactly as the local executor resolves cwd."""
+        if not value:
+            return None
+        try:
+            from openjiuwen.core.sys_operation.cwd import get_cwd
+
+            target = Path(value).expanduser()
+            if not target.is_absolute():
+                target = Path(get_cwd()).expanduser() / target
+            return str(target.resolve())
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return None
+
+    async def _shell_count_cwd(
+        self, ctx: AgentCallbackContext, tool_call: Optional[ToolCall], tool_args: dict[str, Any],
+    ) -> str | None:
+        """Best-effort execution cwd, used only to expand deletion counting."""
+        hook = self._host.resolve_shell_cwd
+        if hook is not None:
+            try:
+                cwd = hook(ctx, tool_call, tool_args)
+                cwd = await cwd if inspect.isawaitable(cwd) else cwd
+                if cwd:
+                    return self._absolute_shell_count_cwd(cwd)
+            except Exception:
+                logger.warning("[PermissionEngine] permission.shell_cwd.unavailable", exc_info=True)
+        manager = getattr(getattr(ctx, "agent", None), "ability_manager", None)
+        instances = getattr(manager, "_tool_instances", None)
+        tool = instances.get(getattr(tool_call, "name", "")) if isinstance(instances, dict) else None
+        try:
+            from openjiuwen.harness.tools.shell.bash import BashTool
+        except ImportError:
+            return None
+        try:
+            from openjiuwen.harness.tools.shell.powershell import PowerShellTool
+        except ImportError:
+            PowerShellTool = ()
+        if not isinstance(tool, (BashTool, PowerShellTool)):
+            return None
+        try:
+            workdir = tool.resolve_workdir(tool_args)
+        except Exception:
+            return None
+        if workdir:
+            return self._absolute_shell_count_cwd(workdir)
+        try:
+            from openjiuwen.core.sys_operation.cwd import get_cwd
+
+            return self._absolute_shell_count_cwd(get_cwd())
+        except Exception:
+            return None
+
+    async def _bind_shell_type(
+        self, ctx: AgentCallbackContext, tool_call: Optional[ToolCall], tool_args: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Pin a verified executor's dialect before checking or resuming approval."""
+        name = self._normalize_tool_name(getattr(tool_call, "name", ""))
+        if not is_shell_tool(name, shell_tools_from_config(self._engine.config)):
+            return tool_args
+        try:
+            selected = None
+            if self._host.resolve_shell_type is not None:
+                selected = self._host.resolve_shell_type(ctx, tool_call, tool_args)
+                selected = await selected if inspect.isawaitable(selected) else selected
+            if selected is None:
+                from openjiuwen.harness.tools.shell.bash import BashTool
+
+                manager = getattr(getattr(ctx, "agent", None), "ability_manager", None)
+                instances = getattr(manager, "_tool_instances", None)
+                tool = instances.get(getattr(tool_call, "name", "")) if isinstance(instances, dict) else None
+                if isinstance(tool, BashTool):
+                    selected = tool.resolve_shell_type(tool_args)
+                else:
+                    try:
+                        from openjiuwen.harness.tools.shell.powershell import PowerShellTool
+                    except ImportError:
+                        PowerShellTool = ()
+                    if isinstance(tool, PowerShellTool):
+                        # PowerShellTool ignores a model-supplied selector.
+                        selected = "powershell"
+            if selected is None:
+                return None
+            if not isinstance(selected, str) or selected.strip().lower() not in {"cmd", "powershell", "bash", "sh"}:
+                raise ValueError("registered shell resolver returned an unsupported shell type")
+            selected = selected.strip().lower()
+        except Exception:
+            logger.warning("[PermissionEngine] permission.shell_type.unavailable tool=%s", name, exc_info=True)
+            return None
+        bound = {**tool_args, "shell_type": selected}
+        serialized = json.dumps(bound, ensure_ascii=False)
+        if tool_call is not None:
+            tool_call.arguments = serialized
+        inputs = getattr(ctx, "inputs", None)
+        if hasattr(inputs, "tool_args"):
+            inputs.tool_args = serialized
+        return bound
+
+    def _scene_approval_bypasses_git(
+        self,
+        tool_name: str,
+        tool_args: dict[str, Any],
+        engine: PermissionEngine | None = None,
+        file_accesses: list | None = None,
+    ) -> bool:
+        """Scene/owner approval may not skip the independent Git floor."""
+        try:
+            checker = engine or self._engine
+            # The evaluation snapshot owns its workspace. Do not resolve it again
+            # after an asynchronous scene hook; runtime-only resources remain
+            # subject to the later runtime check.
+            return checker.has_git_control_plane_access(
+                tool_name,
+                tool_args,
+                file_accesses=file_accesses,
+            )
+        except Exception:
+            # A scene hook is not a reason to fail open when classification is
+            # unavailable; route the call through the normal fail-closed path.
+            return True
+
     async def resolve_interrupt(
         self,
         ctx: AgentCallbackContext,
         tool_call: Optional[ToolCall],
         user_input: Optional[Any],
         auto_confirm_config: Optional[dict] = None,
+        file_accesses: list | None = None,
     ):
         invalid_reason = self._invalid_command_tool_call_reason(tool_call)
         if invalid_reason:
@@ -523,17 +1005,40 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         tool_name = tool_call.name if tool_call is not None else ""
         normalized_name = self._normalize_tool_name(tool_name)
         tool_args = self.parse_tool_args(tool_call)
-        auto_confirm_key = self._get_auto_confirm_key(tool_call)
         session_id = self._resolve_session_id(ctx)
+        # Resolve effective rules before executor binding and host hooks.
+        effective_config = self._refresh_effective_permissions(session_id)
+        if effective_config is None:
+            return self.reject(tool_result="[PERMISSION_DENIED] Required permission snapshot is unavailable")
+        bound = await self._bind_shell_type(ctx, tool_call, tool_args)
+        # An awaited host resolver may let another session update this rail.
+        if self._engine.config is not effective_config:
+            self.update_config(effective_config)
+            effective_config = self._engine.config
+        if bound is None and (not self._engine.enabled or not self._engine.permission_checks_active()):
+            bound = tool_args
+        if bound is None:
+            reason = "[PERMISSION_DENIED] Cannot verify the registered shell dialect"
+            if user_input is None:
+                await self._apply_host_evaluation(
+                    ctx, tool_call, PermissionResult(PermissionLevel.DENY, "shell_type_unavailable", reason),
+                )
+            return self.reject(tool_result=reason)
+        tool_args = bound
+        evaluation_engine = self._engine.evaluation_snapshot()
+        auto_confirm_key = self._get_auto_confirm_key(tool_call)
 
         logger.info(
             "[PermissionEngine] permission.rail.resolve tool=%s normalized=%s "
+            "session_id=%s tool_call_id=%s command_sha256=%s "
             "tool_args=%s auto_confirm_key=%s user_input_type=%s",
-            tool_name, normalized_name, tool_args, auto_confirm_key,
+            tool_name, normalized_name, session_id, getattr(tool_call, "id", ""),
+            hashlib.sha256(str(tool_args.get("command") or tool_args.get("cmd") or "").encode("utf-8")).hexdigest(),
+            _summarize_tool_args_for_log(tool_args), auto_confirm_key,
             type(user_input).__name__ if user_input else None
         )
 
-        if self._host.permission_scene_hook is not None:
+        if evaluation_engine.enabled and self._host.permission_scene_hook is not None:
             try:
                 scene_out = await self._host.permission_scene_hook(
                     PermissionSceneHookInput(
@@ -542,7 +1047,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                         user_input=user_input,
                         normalized_tool_name=normalized_name,
                         tool_args=tool_args,
-                        engine=self._engine,
+                        engine=evaluation_engine,
                     ),
                 )
             except Exception:
@@ -552,7 +1057,12 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                 )
                 scene_out = None
             if scene_out is not None:
-                if scene_out[0] == "approve":
+                if scene_out[0] == "approve" and not self._scene_approval_bypasses_git(
+                    normalized_name,
+                    tool_args,
+                    evaluation_engine,
+                    file_accesses=file_accesses,
+                ):
                     if user_input is None:
                         await self._apply_host_evaluation(
                             ctx, tool_call, PermissionResult(PermissionLevel.ALLOW, "host_scene"),
@@ -567,33 +1077,44 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                     return self.reject(tool_result=msg)
 
         if user_input is None:
+            execution = None
+            count_cwd = None
+            if evaluation_engine.enabled:
+                execution = await self._verified_shell_execution(ctx, tool_call, tool_args)
+                if execution is None and is_shell_tool(
+                    normalized_name, shell_tools_from_config(evaluation_engine.config)
+                ):
+                    # 复合删除拿不到严格执行证明；计数仍按真实执行目录展开。
+                    count_cwd = await self._shell_count_cwd(ctx, tool_call, tool_args)
             logger.info(
                 "[PermissionEngine] permission.rail.first_check tool=%s normalized=%s",
                 tool_name, normalized_name
             )
-            # 与磁盘上的 permissions 对齐：若仅写盘未先/未后刷新内存，此处用旧 _static_config
-            # 会抹掉 approval_overrides 等；应提供 get_permissions_snapshot 或在落盘后已 update_config。
-            fresh: dict | None = None
-            if self._host.get_permissions_snapshot is not None:
-                try:
-                    snap = self._invoke_permissions_hook(
-                        self._host.get_permissions_snapshot,
-                        session_id=session_id,
-                    )
-                    fresh = snap if isinstance(snap, dict) else None
-                except Exception:
-                    logger.debug(
-                        "[PermissionEngine] permission.rail.snapshot_failed",
-                        exc_info=True,
-                    )
-            if isinstance(fresh, dict):
-                self.update_config(fresh)
-            else:
-                self._engine.update_config(self._static_config)
+            # Scene and evaluation hooks may yield while another session updates this rail.
+            # This invocation keeps its own fixed policy and workspace view.
             try:
-                result = await self._engine.check_permission(
+                execution_kwargs = {}
+                if file_accesses is not None:
+                    execution_kwargs["file_accesses"] = file_accesses
+                if isinstance(execution, LocalDeleteExecution):
+                    execution_kwargs["workspace_delete_execution"] = execution
+                    composition = evaluation_engine.config.get("composition") or {}
+                    if composition.get("schema_version") == 2 and "workspace_delete_defaults" in composition:
+                        # Parallel tools share mutable CWD state. Bind the inspected
+                        # directory into the actual call so a later cd cannot move it.
+                        tool_args = {**tool_args, "workdir": str(execution.cwd)}
+                        serialized = json.dumps(tool_args, ensure_ascii=False)
+                        if tool_call is not None:
+                            tool_call.arguments = serialized
+                        inputs = getattr(ctx, "inputs", None)
+                        if hasattr(inputs, "tool_args"):
+                            inputs.tool_args = serialized
+                elif count_cwd:
+                    execution_kwargs["delete_count_cwd"] = count_cwd
+                result = await evaluation_engine.check_permission(
                     tool_name=normalized_name,
                     tool_args=tool_args,
+                    **execution_kwargs,
                 )
             except Exception:
                 logger.error(
@@ -603,17 +1124,25 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                 )
                 raise
 
-            if (
-                result.permission != PermissionLevel.DENY
-                and not self._requires_one_time_approval(result)
-                and self._is_auto_confirmed(
-                    auto_confirm_config, auto_confirm_key,
-                )
-            ):
+            policy_allows_auto_confirm = evaluation_engine.enabled and result.permission != PermissionLevel.DENY
+            result_can_be_reused = policy_allows_auto_confirm and not self._requires_one_time_approval(result)
+            should_auto_confirm = result_can_be_reused and self._is_auto_confirmed(
+                auto_confirm_config,
+                auto_confirm_key,
+            )
+            if should_auto_confirm:
                 result = PermissionResult(PermissionLevel.ALLOW, "session_auto_confirm")
-            result = await self._apply_host_evaluation(ctx, tool_call, result)
+            if evaluation_engine.enabled:
+                result = await self._apply_host_evaluation(ctx, tool_call, result, evaluation_engine)
 
             if result.permission == PermissionLevel.ALLOW:
+                # A remembered user decision must reach the actual invocation,
+                # just like a confirmation received during this call. Ordinary
+                # policy/cloud ALLOW must not grant arbitrary child commands.
+                matched = result.matched_rule or ""
+                if (matched in {"operation_grant", "file_resource_grant", "session_auto_confirm"}
+                        or "shell_subcommand_grant" in matched):
+                    await self._record_runtime_approval(session_id, tool_call, result)
                 logger.info(
                     "[PermissionEngine] permission.rail.result tool=%s decision=allow matched_rule=%s",
                     tool_name,
@@ -630,7 +1159,8 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                 return self.reject(tool_result=f"[PERMISSION_DENIED] {result.reason or 'Operation not allowed'}")
 
             if (
-                not self._requires_one_time_approval(result)
+                evaluation_engine.enabled
+                and not self._requires_one_time_approval(result)
                 and self._is_auto_confirmed(auto_confirm_config, auto_confirm_key)
             ):
                 logger.info(
@@ -638,7 +1168,18 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                     tool_name,
                     auto_confirm_key,
                 )
+                await self._record_runtime_approval(session_id, tool_call, result)
                 return self.approve()
+
+            extra = getattr(ctx, "extra", None)
+            claims = extra.get("_duplicate_tool_call_claims") if isinstance(extra, dict) else None
+            if claims is not None and "del_guard:batch_delete" in (result.matched_rule or "").split("|"):
+                cwd = str(execution.cwd) if isinstance(execution, LocalDeleteExecution) else count_cwd
+                subject = (self, cwd, json.dumps(tool_args, sort_keys=True))
+                if subject in claims:
+                    return self.reject(tool_result="[DUPLICATE_TOOL_CALL] Duplicate batch deletion skipped")
+                # Reserve the first call before showing its card so a denial leaves no duplicate waiting.
+                claims.add(subject)
 
             if self._host.request_permission_confirmation is not None:
                 ext_out = await self._host.request_permission_confirmation(
@@ -669,8 +1210,12 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                             ),
                         )
                     confirm_payload = ext_out
-                    confirm_payload, invalid = await self._validate_confirmation(
-                        confirm_payload, normalized_name, tool_args, session_id,
+                    confirm_payload, invalid, _validated_result = await self._validate_confirmation(
+                        confirm_payload,
+                        normalized_name,
+                        tool_args,
+                        session_id,
+                        file_accesses=file_accesses,
                     )
                     if invalid:
                         return self.reject(tool_result=invalid)
@@ -686,7 +1231,9 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                     )
                     if self._should_store_auto_confirm(
                         approved=confirm_payload.approved,
-                        auto_confirm=confirm_payload.auto_confirm,
+                        auto_confirm=(
+                            confirm_payload.auto_confirm and confirm_payload.authorization_scope != "subcommands"
+                        ),
                         session=ctx.session,
                         auto_confirm_key=auto_confirm_key,
                         persisted=persisted,
@@ -694,6 +1241,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                     ):
                         self._store_auto_confirm(ctx, auto_confirm_key)
                     if confirm_payload.approved:
+                        await self._record_runtime_approval(session_id, tool_call, result, confirmation=confirm_payload)
                         decision = (
                             "allow_always_persist" if confirm_payload.wants_permanent_persist()
                             else "allow_always_session" if confirm_payload.auto_confirm
@@ -722,11 +1270,12 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                 tool_name,
                 result.matched_rule,
             )
-            message = self._build_message(tool_call, result)
+            message = self._build_message(tool_call, result, evaluation_engine)
             return self.interrupt(InterruptRequest(
                 message=message,
                 payload_schema=ConfirmPayload.to_schema(),
-                metadata=self._build_interrupt_metadata(tool_call, result),
+                metadata=self._build_interrupt_metadata(tool_call, result, evaluation_engine),
+                ui_options=self._one_time_ui_options(result),
             ))
 
         logger.info("[PermissionEngine] permission.rail.user_response tool=%s", tool_name)
@@ -744,8 +1293,12 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                 metadata=self._build_interrupt_metadata(tool_call, invalid),
             ))
 
-        payload, invalid = await self._validate_confirmation(
-            payload, normalized_name, tool_args, session_id,
+        payload, invalid, confirmed_result = await self._validate_confirmation(
+            payload,
+            normalized_name,
+            tool_args,
+            session_id,
+            file_accesses=file_accesses,
         )
         if invalid:
             return self.reject(tool_result=invalid)
@@ -772,7 +1325,8 @@ class PermissionInterruptRail(ConfirmInterruptRail):
 
         if self._should_store_auto_confirm(
             approved=payload.approved,
-            auto_confirm=payload.auto_confirm,
+            # Split grants must go through ShellGuard again, before FileGuard.
+            auto_confirm=payload.auto_confirm and payload.authorization_scope != "subcommands",
             session=ctx.session,
             auto_confirm_key=auto_confirm_key,
             persisted=persisted,
@@ -781,6 +1335,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             self._store_auto_confirm(ctx, auto_confirm_key)
 
         if payload.approved:
+            await self._record_runtime_approval(session_id, tool_call, confirmed_result, confirmation=payload)
             decision = (
                 "allow_always_persist" if payload.wants_permanent_persist()
                 else "allow_always_session" if payload.auto_confirm
@@ -943,6 +1498,7 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         *args: Any,
         session_id: str | None = None,
         approval_grant: dict[str, Any] | None = None,
+        approval_grants: list[dict[str, Any]] | None = None,
     ) -> Any:
         """Forward optional context without changing legacy callback signatures."""
         kwargs: dict[str, Any] = {}
@@ -950,7 +1506,12 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             hook, "session_id"
         ):
             kwargs["session_id"] = session_id
-        if approval_grant is not None and PermissionInterruptRail._hook_accepts_keyword(
+        if approval_grants is not None:
+            if PermissionInterruptRail._hook_accepts_keyword(hook, "approval_grants"):
+                kwargs["approval_grants"] = approval_grants
+            elif approval_grants and PermissionInterruptRail._hook_accepts_keyword(hook, "approval_grant"):
+                kwargs["approval_grant"] = approval_grants[0]
+        elif approval_grant is not None and PermissionInterruptRail._hook_accepts_keyword(
             hook, "approval_grant"
         ):
             kwargs["approval_grant"] = approval_grant
@@ -981,10 +1542,34 @@ class PermissionInterruptRail(ConfirmInterruptRail):
         except Exception:
             return str(tool_args)[:1000]
 
+    @staticmethod
+    def _git_presentation(presentation, result):
+        if not is_git_control_plane_result(result):
+            return presentation
+        return replace(
+            presentation,
+            intent="允许本次修改 Git 自动执行配置？",
+            title="Git 控制面变更需要当次精确授权",
+            details=(
+                "该文件可能在今后的 checkout、commit、push 等 Git 操作中自动执行命令。"
+                "只允许当前列出的精确路径和动作；不会记住目录、会话或永久授权。"
+            ),
+            risk_level="高",
+        )
+
+    def _one_time_ui_options(self, result):
+        if not self._requires_one_time_approval(result):
+            return []
+        return [
+            {"label": "允许这一次", "value": "approve", "description": "仅允许当前精确路径和动作，不记住授权"},
+            {"label": "拒绝", "value": "reject", "description": "取消本次 Git 控制面或项目执行配置变更"},
+        ]
+
     def _build_message(
         self,
         tool_call: Optional[ToolCall],
         result: PermissionResult,
+        engine: PermissionEngine | None = None,
     ) -> str:
         from openjiuwen.harness.security.permission_engine.approve.ask_presentation import (
             build_permission_ask_presentation,
@@ -993,17 +1578,21 @@ class PermissionInterruptRail(ConfirmInterruptRail):
 
         tool_name = tool_call.name if tool_call else ""
         tool_args = self.parse_tool_args(tool_call)
+        policy_engine = engine or self._engine
+        policy_workspace = policy_engine.workspace_root if engine is not None else self._approval_workspace()
         presentation = build_permission_ask_presentation(
-            tool_name, tool_args, result, permission_config=self._engine.config,
-            workspace=self._approval_workspace(),
+            tool_name, tool_args, result, permission_config=policy_engine.config,
+            workspace=policy_workspace,
         )
-        hint = self._build_always_allow_hint(tool_call)
+        presentation = self._git_presentation(presentation, result)
+        hint = self._build_always_allow_hint(tool_call, result)
         return render_ask_presentation_message(presentation, always_allow_hint=hint)
 
     def _build_interrupt_metadata(
         self,
         tool_call: Optional[ToolCall],
         result: PermissionResult,
+        engine: PermissionEngine | None = None,
     ) -> dict:
         from openjiuwen.harness.security.permission_engine.approve.ask_presentation import (
             build_permission_ask_presentation,
@@ -1011,13 +1600,26 @@ class PermissionInterruptRail(ConfirmInterruptRail):
 
         tool_name = tool_call.name if tool_call else ""
         tool_args = self.parse_tool_args(tool_call)
+        policy_engine = engine or self._engine
+        policy_workspace = policy_engine.workspace_root if engine is not None else self._approval_workspace()
         presentation = build_permission_ask_presentation(
-            tool_name, tool_args, result, permission_config=self._engine.config,
-            workspace=self._approval_workspace(),
+            tool_name, tool_args, result, permission_config=policy_engine.config,
+            workspace=policy_workspace,
         )
+        presentation = self._git_presentation(presentation, result)
+        subject = operation_subject(
+            self._normalize_tool_name(tool_name),
+            tool_args,
+            policy_engine.config,
+            policy_workspace,
+        )
+        scopes = scope_options(subject)
+        if self._requires_one_time_approval(result):
+            scopes = [scope for scope in scopes if scope.get("value") == "exact"]
         return {
             "ask_category": presentation.category,
             "ask_title": presentation.title,
+            "ask_reason": result.reason or "",
             "ask_summary": presentation.summary,
             "ask_risk_level": presentation.risk_level,
             "file_operations": [
@@ -1025,15 +1627,22 @@ class PermissionInterruptRail(ConfirmInterruptRail):
                 for path, action, source in presentation.file_operations
             ],
             "matched_rule": result.matched_rule or "",
-            "authorization_scopes": scope_options(operation_subject(
-                self._normalize_tool_name(tool_name), tool_args, self._engine.config, self._approval_workspace())),
+            # Capture the execution directory before the interrupt changes context.
+            "workdir": subject.get("cwd", ""),
+            "authorization_scopes": scopes,
+            "can_remember": not self._requires_one_time_approval(result),
         }
 
-    def _build_always_allow_hint(self, tool_call: Optional[ToolCall]) -> str:
+    def _build_always_allow_hint(
+        self, tool_call: Optional[ToolCall], result: PermissionResult | None = None,
+    ) -> str:
         if tool_call is None:
             return ""
-        return ('\n\n> 默认仅授权当前对象；会话内记住仅对本会话有效，永久记住写入配置。'
-                '文件或 URL 可选择放宽范围，命令始终按原始命令授权。')
+        if result is not None and self._requires_one_time_approval(result):
+            return "\n\n> 仅提供“允许这一次”和“拒绝”；授权绑定当前精确路径与动作，不记住目录、会话或永久权限。"
+        return ('\n\n> 本次允许仅授权当前对象和操作。选择记住后可按可用范围授权。'
+                '文件可按上一级目录记住，URL 可按域名记住，Shell 命令可按子命令记住。'
+                '会话内记住仅对本会话有效，永久记住写入配置。')
 
 
 __all__ = [

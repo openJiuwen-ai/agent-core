@@ -22,7 +22,9 @@ from openjiuwen.core.session.stream import OutputSchema
 if TYPE_CHECKING:
     from openjiuwen.harness.deep_agent import DeepAgent
 
-_OUTPUT_END = object()
+
+class _OutputEnd:
+    """A close marker belonging to one idle transition."""
 
 
 class InteractionPhase(str, Enum):
@@ -197,7 +199,7 @@ class OutputLease:
 
     token: str
     closed: asyncio.Event
-    finishing: bool = False
+    end: Optional[_OutputEnd] = None
 
 
 class InteractionOutputStream:
@@ -279,10 +281,19 @@ class OutputLeaseManager:
         """End the current stream after already-forwarded chunks drain."""
         async with self._lock:
             lease = self._lease
-            if lease is None or lease.closed.is_set() or lease.finishing:
+            if lease is None or lease.closed.is_set() or lease.end is not None:
                 return
-            lease.finishing = True
-            self._queue.put_nowait(_OUTPUT_END)
+            lease.end = _OutputEnd()
+            self._queue.put_nowait(lease.end)
+
+    async def keep_current_for_resume(self) -> bool:
+        """Keep the current reader if it has yet to consume its end marker."""
+        async with self._lock:
+            lease = self.current_lease()
+            if lease is None:
+                return False
+            lease.end = None
+            return True
 
     async def emit(self, item: Any, *, expected_token: Optional[str] = None) -> None:
         async with self._lock:
@@ -290,11 +301,24 @@ class OutputLeaseManager:
                 return
             if expected_token is not None and self.current_token() != expected_token:
                 return
-            if self._lease is not None and self._lease.finishing:
+            if self._lease is not None and self._lease.end is not None:
                 return
             self._queue.put_nowait(item)
 
     async def next_item(self, lease: OutputLease) -> Optional[Any]:
+        while True:
+            item = await self._wait_for_item(lease)
+            if not isinstance(item, _OutputEnd):
+                return item
+            async with self._lock:
+                if self._lease is not lease:
+                    return None
+                if item is lease.end:
+                    self._lease = None
+                    lease.closed.set()
+                    return None
+
+    async def _wait_for_item(self, lease: OutputLease) -> Optional[Any]:
         async with self._lock:
             if self._lease is not lease or lease.closed.is_set():
                 return None
@@ -328,14 +352,7 @@ class OutputLeaseManager:
                 with suppress(Exception):
                     queue_task.result()
             return None
-        item = queue_task.result()
-        if item is _OUTPUT_END:
-            async with self._lock:
-                if self._lease is lease:
-                    self._lease = None
-                    lease.closed.set()
-            return None
-        return item
+        return queue_task.result()
 
     async def shutdown(self) -> None:
         async with self._lock:

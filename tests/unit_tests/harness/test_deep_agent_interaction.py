@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -43,6 +44,74 @@ async def test_send_input_queues_interactive_input_as_interrupt_resume(
         "call_123": {"action": "allow_once"},
     }
     assert work.reset_loop is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("original_drained", [False, True])
+async def test_interrupt_resume_preserves_tool_result_and_answer_across_stream_close(monkeypatch, original_drained):
+    agent = DeepAgent(AgentCard(name="deep", description="test"))
+    agent._interaction_started = True
+    monkeypatch.setattr(agent, "_notify_work", MagicMock())
+    original = await agent.attach_output()
+    await agent._interaction_output.emit("approval card")
+    await agent._interaction_output.finish_current()
+    assert await anext(original) == "approval card"
+    if original_drained:
+        assert await anext(original, None) is None
+
+    reply = InteractiveInput()
+    reply.update("call", {"approved": True})
+    resumed = await agent.send_interrupt_input(SendInputRequest(request_id="reply", inputs={"query": reply}))
+    assert (resumed is not None) == original_drained
+    assert agent._event_manager.next_work().request_id == "reply"
+
+    await agent._interaction_output.emit("tool result")
+    await agent._interaction_output.emit("answer")
+    await agent._interaction_output.finish_current()
+    reader = resumed if resumed is not None else original
+    assert await asyncio.wait_for(anext(reader), 1) == "tool result"
+    assert await asyncio.wait_for(anext(reader), 1) == "answer"
+    assert await asyncio.wait_for(anext(reader, None), 1) is None
+
+
+@pytest.mark.asyncio
+async def test_resume_keeps_reader_that_already_dequeued_old_end_marker(monkeypatch):
+    agent = DeepAgent(AgentCard(name="deep", description="test"))
+    agent._interaction_started = True
+    monkeypatch.setattr(agent, "_notify_work", MagicMock())
+    reader = await agent.attach_output()
+    output = agent._interaction_output
+    await output.finish_current()
+    dequeued, proceed = asyncio.Event(), asyncio.Event()
+    wait_for_item = output._wait_for_item
+
+    async def pause_after_dequeue(lease):
+        item = await wait_for_item(lease)
+        if not dequeued.is_set():
+            dequeued.set()
+            await proceed.wait()
+        return item
+
+    monkeypatch.setattr(output, "_wait_for_item", pause_after_dequeue)
+    reading = asyncio.create_task(anext(reader))
+    try:
+        await asyncio.wait_for(dequeued.wait(), 1)
+        reply = InteractiveInput()
+        reply.update("call", {"approved": True})
+        assert await agent.send_interrupt_input(SendInputRequest(request_id="reply", inputs={"query": reply})) is None
+        await output.emit("tool result")
+        await output.emit("answer")
+        await output.finish_current()
+        proceed.set()
+
+        assert await asyncio.wait_for(reading, 1) == "tool result"
+        assert await asyncio.wait_for(anext(reader), 1) == "answer"
+        assert await asyncio.wait_for(anext(reader, None), 1) is None
+    finally:
+        if not reading.done():
+            reading.cancel()
+        await asyncio.gather(reading, return_exceptions=True)
+        await output.shutdown()
 
 
 @pytest.mark.asyncio
@@ -186,8 +255,6 @@ async def test_run_one_round_saves_context_for_non_assistant_result(
 @pytest.mark.asyncio
 async def test_cancel_active_round_does_not_block_on_slow_cancel_task() -> None:
     """abort first; cancel_task wait is bounded so overwrite is not stuck."""
-    import asyncio
-
     agent = DeepAgent(AgentCard(name="deep", description="test"))
     agent._interaction_started = True
     agent._interaction_session = MagicMock()

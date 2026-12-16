@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from openjiuwen.harness.security.permission_engine.core import (
     PermissionEngine,
     prepare_permissions_for_engine,
@@ -20,6 +22,31 @@ def test_package_net_urls_are_deny_hostnames() -> None:
     assert urls
     for host in ("169.254.169.254", "metadata.google.internal", "localhost", "127.0.0.1"):
         assert urls[host] == "deny"
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1"])
+@pytest.mark.parametrize("explicit", ["allow", "ask", "deny"])
+def test_loopback_builtin_deny_cannot_be_widened(host, explicit) -> None:
+    engine = PermissionEngine({"enabled": True, "net_guard": {
+        "enabled": True, "defaults": "allow", "urls": {host: explicit},
+    }})
+    assert engine.check_network_access(host).is_denied
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1"])
+@pytest.mark.parametrize("explicit", ["allow", "ask"])
+def test_loopback_url_rules_cannot_widen_builtin_deny(host, explicit) -> None:
+    engine = PermissionEngine({"enabled": True, "net_guard": {"enabled": True, "defaults": "allow",
+        "urls": {f"http://{host}:7897/private": explicit}}})
+    assert engine.check_network_access(f"http://{host}:7897/private").is_denied
+    assert engine.check_network_access(f"http://{host}:7897/public").is_denied
+
+
+@pytest.mark.parametrize("host", ["169.254.169.254", "metadata.google.internal"])
+def test_metadata_deny_survives_a_specific_url_allow(host) -> None:
+    engine = PermissionEngine({"enabled": True, "net_guard": {"enabled": True, "defaults": "allow",
+        "urls": {f"http://{host}/latest/*": "allow"}}})
+    assert engine.check_network_access(f"http://{host}/latest/meta-data").is_denied
 
 
 def test_overlay_cannot_widen_package_net_url() -> None:
@@ -63,7 +90,7 @@ def test_engine_injects_package_urls_when_enabled_without_them() -> None:
         }
     )
     urls = (engine.config.get("net_guard") or {}).get("urls") or {}
-    assert urls.get("localhost") == "deny"
+    assert urls["localhost"] == "deny"
     assert urls.get("169.254.169.254") == "deny"
 
 

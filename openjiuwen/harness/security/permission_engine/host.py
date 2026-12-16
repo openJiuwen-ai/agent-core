@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
 
 from openjiuwen.harness.security.permission_engine.models import PermissionConfirmResponse, PermissionResult
+from openjiuwen.harness.security.permission_engine.toolguard.workspace_delete import LocalDeleteExecution
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,8 @@ class PermissionEvaluationRequest:
     ctx: Any
     tool_call: Any
     result: PermissionResult
+    # Isolated policy view fixed for this evaluation, never the rail's shared live engine.
+    engine: Any = None
 
 
 PermissionEvaluatedHook = Callable[
@@ -89,15 +92,16 @@ class ToolPermissionHost:
     会传入 ``ctx.session`` 解析出的 id，便于叠会话 overlay；不接受则保持无参调用。
     """
 
-    persist_allow_rule: Callable[[dict[str, Any]], bool] | None = None
+    persist_allow_rule: Callable[..., bool] | None = None
     """自定义「永久允许」写盘；入参为护栏已合并好的整份 ``permissions`` dict。
 
     调用顺序：护栏先 merge，再 ``update_config(merged)``，最后调用本回调；
     返回 ``False`` 时护栏会回滚内存配置。未设置本回调时则使用
     ``persist_rule_merge.write_permissions_section_to_agent_config_yaml``
     写入 ``permission_yaml_path``。产品层应写入 User 文件，不要整段覆盖 Global ``tools``。
-    若回调接受 ``approval_grant`` 关键字，另传本次对象授权记录，便于仅持久化
-    此记录，避免把快照中已有的会话授权一并提升为永久授权。
+    若回调接受 ``approval_grants`` 关键字，另传本次授权记录批次，便于仅持久化
+    增量，避免把快照中已有的会话授权提升为永久授权。旧的单参数回调保持兼容；
+    仅接受旧 ``approval_grant`` 关键字的回调会收到批次中的工具授权记录。
     """
 
     persist_session_allow_rule: Callable[..., bool] | None = None
@@ -105,18 +109,21 @@ class ToolPermissionHost:
 
     产品层应写入该 ``session_id`` 的 Session 文件。护栏会在回调接受
     ``session_id`` 关键字时传入 ``ctx.session`` 解析出的 id——中断恢复
-    时 ContextVar 可能为空，不能只靠请求上下文。未设置时护栏只更新内存配置，
-    不写 YAML（无 Host demo 可依赖进程内 ``update_config``）。
+    时 ContextVar 可能为空，不能只靠请求上下文。未设置时护栏按会话更新内存
+    覆盖层，不写 YAML（无 Host demo 可依赖进程内的会话级授权）。
     """
 
-    resolve_workspace_dir: Callable[[], Path] | None = None
+    resolve_workspace_dir: Callable[[], Path | None] | None = None
     """外部路径校验用的 workspace 根目录。"""
 
     resolve_immutable_control_roots: Callable[[], list[Path]] | None = None
     """宿主控制面只读根目录。
 
-    该列表不属于用户 ``permissions`` 配置，普通权限开关、full access 和
-    会话授权均不得覆盖其写入拒绝。
+    该列表不属于用户 ``permissions`` 规则，会话授权不得覆盖其写入拒绝。
+    持久化的 ``permissions.enabled`` 为 false 时这项写保护不生效。宿主若必须
+    把引擎 ``enabled`` 保持为 true，应在运行时副本上带同样取值的
+    ``immutable_control_enabled``。这不是另一个用户开关。
+    ``file_guard.enabled`` 不控制它。
     """
 
     permission_yaml_path: Path | None = None
@@ -139,6 +146,42 @@ class ToolPermissionHost:
 
     on_permission_evaluated: PermissionEvaluatedHook | None = None
     """Optional policy resolution/observation hook; cloud protocols belong to the host."""
+
+    permissions_snapshot_required: bool | Callable[[], bool] = False
+    """Reject a tool check if its required live snapshot is unavailable.
+
+    Default False preserves legacy static fallback. Managed hosts may opt in
+    to prevent a failed refresh from silently retaining an older policy view.
+    """
+
+    resolve_shell_execution: Callable[
+        [Any, Any, dict[str, Any]], LocalDeleteExecution | None | Awaitable[LocalDeleteExecution | None]
+    ] | None = None
+    """Optional host verification of the actual registered executor and cwd.
+
+    Receives callback context, raw ToolCall and decoded args. A configured hook
+    replaces native inference: None/failure keeps ordinary policy, without
+    falling back to a less-specific executor. Model fields are not proof.
+    """
+
+    resolve_shell_type: Callable[[Any, Any, dict[str, Any]], str | None | Awaitable[str | None]] | None = None
+    """Resolve a host wrapper's fixed shell from the registered tool instance.
+
+    The rail binds the returned dialect into both permission and execution args.
+    Called only for shell tools; synchronous and asynchronous callbacks are
+    supported. None falls through to the registered native executor. If neither
+    can verify a dialect, active checks reject the call; disabled checks retain
+    the original arguments. Errors or invalid dialects reject without fallback.
+    """
+    resolve_shell_cwd: Callable[[Any, Any, dict[str, Any]], str | None | Awaitable[str | None]] | None = None
+    """Best-effort execution cwd for deletion counting, never a permission proof.
+
+    Receives callback context, raw ToolCall and decoded args. The rail uses the
+    returned directory only to expand relative delete targets when counting;
+    it grants no path access. Relative values are resolved against the current
+    session cwd, matching the local executor. Returning None for an unknown
+    executor keeps the registered native shell tool's own cwd inference.
+    """
 
 
 __all__ = [

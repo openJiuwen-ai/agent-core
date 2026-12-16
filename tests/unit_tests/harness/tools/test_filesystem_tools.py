@@ -1385,3 +1385,33 @@ async def test_read_file_blank_line_page_does_not_claim_eof(sys_op, temp_dir):
 
     after = await read_tool.invoke({"file_path": file_path, "offset": 3, "limit": 1})
     assert "line3" in after.data["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", ["", "new content"])
+async def test_write_file_allows_overwrite_after_reading_empty_file(sys_op, tmp_path, content):
+    path = tmp_path / "empty.txt"
+    path.touch()
+    inputs = {"file_path": str(path)}
+
+    read = await ReadFileTool(sys_op).invoke(inputs)
+    assert read.success and read.data["line_count"] == 0
+
+    result = await WriteFileTool(sys_op).invoke({**inputs, "content": content})
+    assert result.success, result.error
+    assert path.read_text(encoding="utf-8") == content
+
+
+@pytest.mark.asyncio
+async def test_write_file_preserves_content_added_after_reading_empty_file(sys_op, tmp_path):
+    path = tmp_path / "empty.txt"
+    path.touch()
+    inputs = {"file_path": str(path)}
+    read = await ReadFileTool(sys_op).invoke(inputs)
+    assert read.success
+    path.write_text("externally added content", encoding="utf-8")
+
+    result = await WriteFileTool(sys_op).invoke({**inputs, "content": ""})
+    assert not result.success
+    assert "modified since read" in result.error
+    assert path.read_text(encoding="utf-8") == "externally added content"

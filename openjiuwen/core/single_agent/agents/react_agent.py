@@ -30,6 +30,7 @@ try:
 except Exception:  # pragma: no cover - browser runtime is optional here
     browser_agent_log_info = None
 from openjiuwen.core.common.security.user_config import UserConfig
+from openjiuwen.core.common.security.pii_mask import pii_preview
 from openjiuwen.core.foundation.prompt import PromptTemplate
 from openjiuwen.core.foundation.llm.schema.config import (
     ModelClientConfig,
@@ -228,6 +229,22 @@ def _is_dead_model_response(ai_message: Any) -> bool:
     return not (getattr(usage, "input_tokens", 0) or 0) and not (
             getattr(usage, "output_tokens", 0) or 0
     )
+
+
+def _has_answer_content(content: str | list[str | dict]) -> bool:
+    if isinstance(content, str):
+        return bool(content.strip())
+    for part in content:
+        if isinstance(part, str):
+            if part.strip():
+                return True
+        elif part.get("type") in ("text", "output_text") or (not part.get("type") and "text" in part):
+            text = part.get("text", part.get("content"))
+            if isinstance(text, str) and text.strip():
+                return True
+        elif part:
+            return True
+    return False
 
 
 def _is_truncated_model_response(ai_message: Any) -> bool:
@@ -939,7 +956,11 @@ class ReActAgent(BaseAgent):
             model_context=context,
         )
 
-        ai_message = await self._railed_model_call(ctx)
+        try:
+            ai_message = await self._railed_model_call(ctx)
+        finally:
+            # Keep the check active for all provider attempts in this logical call.
+            ctx.extra.pop("_resumed_tool_interrupt", None)
 
         if not isinstance(ai_message, AssistantMessage):
             return ai_message
@@ -1275,6 +1296,14 @@ class ReActAgent(BaseAgent):
                 completion_token_ids=accumulated_chunk.completion_token_ids,
                 logprobs=accumulated_chunk.logprobs,
             )
+        if (ctx.extra.get("_resumed_tool_interrupt") and not ai_message.tool_calls
+                and not _has_answer_content(ai_message.content)):
+            reason = "tool resume produced no answer or follow-up tool call"
+            # A retry would replay reasoning or content already written to the session.
+            if chunk_index > 0:
+                _raise_truncated_model_response(reason)
+            _raise_dead_model_response("stream", reason)
+
         if _is_dead_model_response(ai_message):
             _raise_dead_model_response(
                 "stream", "no content/tool_calls/reasoning, zero token usage"
@@ -1568,7 +1597,13 @@ class ReActAgent(BaseAgent):
 
     @staticmethod
     def _summarize_tool_args_for_log(tool_name: str, tool_args: Any) -> Any:
-        """Redact high-risk tool arguments while keeping generic logs useful."""
+        """Redact high-risk tool arguments while keeping generic logs useful.
+
+        日志治理：原实现只对浏览器工具摘要，其余工具原样返回原始
+        args（"Executing tool ... with args" INFO 日志明文落盘，实测
+        celia_memory_store 的 content 携用户手机号/地址）。现在所有工具统一
+        走摘要：敏感键只留形态，其余自由文本只记录长度和类型。
+        """
         name = str(tool_name or "")
         lowered_name = name.lower()
 
@@ -1611,11 +1646,8 @@ class ReActAgent(BaseAgent):
                 }
             return task_summary
 
-        is_browser_tool = ReActAgent._is_browser_tool_name(lowered_name)
-        if not is_browser_tool:
-            return tool_args
-
         if not isinstance(parsed, dict):
+            # 非 dict 参数（原始字符串等）：不打印内容，只留形态。
             return {"kind": type(parsed).__name__, "repr_length": len(str(parsed)), "redacted": True}
 
         if lowered_name == "browser_batch_interact":
@@ -1670,9 +1702,11 @@ class ReActAgent(BaseAgent):
         summary: Dict[str, Any] = {"kind": "dict", "keys": sorted(str(key) for key in parsed.keys())}
         safe_values: Dict[str, Any] = {}
         redacted_values: Dict[str, Any] = {}
+        masked_values: Dict[str, Any] = {}
         text_keys = {
             "value", "text", "query", "name", "email", "phone",
             "mobile", "password", "address", "code", "script", "js",
+            "content",
         }
         for key, value in parsed.items():
             key_str = str(key)
@@ -1682,11 +1716,19 @@ class ReActAgent(BaseAgent):
             elif key_lower in {
                 "selector", "role", "label", "placeholder", "checked", "timeout", "timeout_ms", "max_items"
             }:
-                safe_values[key_str] = value if isinstance(value, (bool, int, float)) else str(value)[:120]
+                # 数值/布尔原样；字符串只记录长度。
+                safe_values[key_str] = (
+                    value if isinstance(value, (bool, int, float)) else pii_preview(value)
+                )
+            else:
+                # 其余键（command/path/content 等自由文本）只记录长度和类型。
+                masked_values[key_str] = pii_preview(value)
         if safe_values:
             summary["safe_values"] = safe_values
         if redacted_values:
             summary["redacted_values"] = redacted_values
+        if masked_values:
+            summary["masked_values"] = masked_values
         return summary
 
     async def _execute_tool_call(
@@ -2221,6 +2263,8 @@ class ReActAgent(BaseAgent):
                     # 避免下一轮模型调用落到非流式 invoke（stream=false）整批返回，
                     # 导致用户回答后长时间看不到任何增量（只剩 keepalive）。
                     ctx.extra["_resumed_from_hitl"] = True
+                    if isinstance(interruption_state, ToolInterruptionState):
+                        ctx.extra["_resumed_tool_interrupt"] = True
 
                 state_loaded_at = time.monotonic()
 
