@@ -102,7 +102,8 @@ def _normalize_tab_entry(entry: Any) -> Optional[Dict[str, Any]]:
         title = str(entry.get("title") or "").strip()
         index = entry.get("index")
         tab_id = str(entry.get("id") or "").strip()
-        if not url and not title and index is None and not tab_id:
+        has_identity = any((url, title, tab_id)) or index is not None
+        if not has_identity:
             return None
         return {
             "index": index,
@@ -115,15 +116,25 @@ def _normalize_tab_entry(entry: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _normalize_tab_entries(items: list[Any]) -> list[Dict[str, Any]]:
+    tabs: list[Dict[str, Any]] = []
+    for item in items:
+        tab = _normalize_tab_entry(item)
+        if tab is not None:
+            tabs.append(tab)
+    return tabs
+
+
 def _parse_browser_tabs_list(raw: Any) -> list[Dict[str, Any]]:
     """Parse ``browser_tabs(action='list')`` output into live tab records."""
     if raw is None:
         return []
     if isinstance(raw, list):
-        return [tab for item in raw if (tab := _normalize_tab_entry(item)) is not None]
+        return _normalize_tab_entries(raw)
     if isinstance(raw, dict):
-        if isinstance(raw.get("tabs"), list):
-            return [tab for item in raw["tabs"] if (tab := _normalize_tab_entry(item)) is not None]
+        raw_tabs = raw.get("tabs")
+        if isinstance(raw_tabs, list):
+            return _normalize_tab_entries(raw_tabs)
         return []
     if not isinstance(raw, str):
         return []

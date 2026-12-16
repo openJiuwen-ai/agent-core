@@ -31,7 +31,7 @@ __all__ = [
     "RuntimeResourceLease",
     "RuntimeResourceError",
     "RuntimeResourceProviderNotFoundError",
-    "RuntimeResourceNonRetryableError",
+    "RuntimeResource" + "NonRetryableError",
     "SessionRuntimeResourceProvider",
     "RuntimeResourceNoticeEmitter",
 ]

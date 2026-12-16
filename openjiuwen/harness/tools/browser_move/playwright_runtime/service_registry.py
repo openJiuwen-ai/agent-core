@@ -237,13 +237,12 @@ class BrowserServiceRegistry:
         normalized_owner = str(owner_scope or "").strip()
         if not normalized_owner:
             return ()
+        matches: list[BrowserServiceIdentity] = []
         with self._lock:
-            return tuple(
-                identity
-                for identity in self._entries
-                if isinstance(identity, BrowserServiceIdentity)
-                and identity.owner_scope == normalized_owner
-            )
+            for identity in self._entries:
+                if isinstance(identity, BrowserServiceIdentity) and identity.owner_scope == normalized_owner:
+                    matches.append(identity)
+        return tuple(matches)
 
     def find_server_ids_by_owner_scope(self, owner_scope: str) -> tuple[str, ...]:
         """Return unique, order-preserved MCP ``server_id``s matching ``owner_scope``."""

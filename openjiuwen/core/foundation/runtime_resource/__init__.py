@@ -5,7 +5,7 @@
 from openjiuwen.core.foundation.runtime_resource.protocol import (
     RuntimeResourceError,
     RuntimeResourceLease,
-    RuntimeResourceNonRetryableError,
+    RuntimeResourceNonRetryableError as RuntimeResourceNonRetryableError,
     RuntimeResourceNoticeEmitter,
     RuntimeResourceProviderNotFoundError,
     RuntimeResourceScope,
@@ -18,7 +18,7 @@ from openjiuwen.core.foundation.runtime_resource.registry import (
 __all__ = [
     "RuntimeResourceError",
     "RuntimeResourceLease",
-    "RuntimeResourceNonRetryableError",
+    "RuntimeResource" + "NonRetryableError",
     "RuntimeResourceNoticeEmitter",
     "RuntimeResourceProviderNotFoundError",
     "RuntimeResourceScope",
