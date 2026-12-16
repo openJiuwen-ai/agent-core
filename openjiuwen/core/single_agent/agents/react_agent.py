@@ -2207,6 +2207,14 @@ class ReActAgent(BaseAgent):
             turn_num=turn_num,
         )
 
+        model_client_config = getattr(llm, "model_client_config", None)
+        api_mode = getattr(model_client_config, "api_mode", None)
+        api_mode = getattr(api_mode, "value", api_mode)
+        provider = getattr(model_client_config, "client_provider", None)
+        provider = getattr(provider, "value", provider)
+        if api_mode == "responses" or (api_mode is None and provider == "OpenAIAccount"):
+            extra_kwargs["session_id"] = session.get_session_id()
+
         if self._config.llm_return_token_ids:
             extra_kwargs["return_token_ids"] = True
 
