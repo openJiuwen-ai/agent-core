@@ -18,7 +18,8 @@ from openjiuwen.symphony.config import RetrievalConfig
 from openjiuwen.symphony.discovery import CapabilityCandidate, SkillDCICommandResult, SkillFS, read_fingerprints
 from openjiuwen.symphony.discovery.directory_toolkit import CapabilitySearchOptions, _CapabilityDirectory
 from openjiuwen.symphony.discovery.skillfs import (
-    _UNSET_SNAPSHOT, SkillIndexSnapshot, VisibleSkillNames, capture_index_snapshot, project_index_snapshot,
+    _UNSET_SNAPSHOT, SkillIndexSnapshot, VisibleSkillNames, capture_index_snapshot,
+    estimate_candidate_tokens, project_index_snapshot,
 )
 from openjiuwen.symphony.inventory import DirectoryInventory, RuntimeStorage, expert_manifest_path
 from openjiuwen.symphony.shared.fingerprint import FingerprintService
@@ -222,12 +223,17 @@ class TreeEngine:
     def status(self, *, build_id=None, capability_directories=None, disabled_capability_ids=None, source_by_id=None):
         if not self.config.enabled:
             return {"enabled": False, "status": "disabled", "build_id": "", "version": "",
-                    "index_exists": False, "counts": {}, "diagnostics": []}
+                    "index_exists": False, "counts": {}, "diagnostics": [], "build_supported": False}
         self._check()
         records, errors = self._build_records(
             capability_directories, disabled_capability_ids, source_by_id, allow_partial=True,
         )
         status = self._status(self._toolkit(records=records), build_id=build_id)
+        estimated = estimate_candidate_tokens(
+            (item.worker_id.partition(":")[2] if self._storage.scoped else item.worker_id, item.description)
+            for item in records
+        )
+        status["build_supported"] = estimated >= self.config.prompt.candidate_budget_tokens
         if errors:
             status["fresh"] = False
             status["diagnostics"].extend(error.to_dict() for error in errors)

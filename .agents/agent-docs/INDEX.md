@@ -434,5 +434,6 @@ legacy_module_anchors:
 | `harness`（历史登记映射） | `openjiuwen/harness`（历史模块声明） | [S_17_personal-context](specs/harness/S_17_personal-context.md) | S | S_17 Personal Context | yangzequ | — |
 | `harness`（历史登记映射） | `openjiuwen/harness`（历史模块声明） | [S_18_subagents-and-lifecycle](specs/harness/S_18_subagents-and-lifecycle.md) | S | S_18 SubAgent 预设与生命周期 | yangzequ | — |
 | `harness`（历史登记映射） | `openjiuwen/harness`（历史模块声明） | [S_19_harness-providers](specs/harness/S_19_harness-providers.md) | S | S_19 Harness Providers（协议实现、IO Adapter 与 Manifest 工厂） | alan_cheng | — |
+| `symphony` | `openjiuwen/symphony/tree_engine.py`（files）<br>`openjiuwen/symphony/discovery/skillfs.py`（files） | [S_01_taxonomy-build-budget](specs/symphony/S_01_taxonomy-build-budget.md) | S | 分类索引构建预算 | lin-xiaoyu | — |
 
 [模块概览与架构](architecture/INDEX.md)
