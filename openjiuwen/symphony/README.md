@@ -50,6 +50,8 @@ asyncio.run(main())
 
 宿主可先调用 `runtime.retrieval.bind_search(session_scope=..., visible_capability_ids=..., disabled_capability_ids=..., pin_index_revision=True)` 绑定当前 Agent 的实时可见范围和索引版本。返回的 `SkillFS` 供提示词和状态面板读取。并发会话或团队成员各用自己的 Runtime。重新绑定后，旧工具和游标失效，宿主应重新注册工具。
 
+同一次初始化需要先核算平铺预算再绑定索引时，在工作线程的 `with runtime.retrieval.search_initialization():` 内连续调用 `bind_search`。该同步作用域只复用相同目录集合和扫描策略的原始清单，每次绑定分别应用禁用、来源及可见性。作用域内不跨越 `await`，退出后检索继续读取实时目录。
+
 | 操作 | 接口与返回值 |
 |---|---|
 | 构建分类树 | `await runtime.retrieval.build()` 返回包含 `success`、`version` 和 `diagnostics` 的字典。设置 `retrieval.use_existing_index=True` 后，会话可使用已发布的树。 |
