@@ -770,3 +770,24 @@ async def test_stop_before_executor_starts_preserves_pending_batch() -> None:
     assert result.status == RunStatus.CANCELED
     assert ppo.calls == 0
     assert (await store.stats())["pending_samples"] == 2
+
+
+@pytest.mark.asyncio
+async def test_missing_run_after_stop_lock_timeout_preserves_cause(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A not-found error retains the original wait timeout for diagnosis."""
+    from openjiuwen.agent_evolving.agent_rl.online import training_runner as runner_module
+
+    monkeypatch.setattr(runner_module, "STOP_WAIT_SECONDS", 0.01)
+    runner = TrainingRunner(
+        redis=InMemoryRedis(), trajectory_store=InMemoryTrajectoryStore(), ppo=_FailingPPO(),
+        activator=_FakeActivator(), model_id="model-1", base_model_path="/models/base",
+        min_samples_for_training=1, max_samples_per_run=1,
+    )
+    await runner._lock.acquire()
+    try:
+        with pytest.raises(BaseError) as error:
+            await runner.stop("missing-run")
+        assert error.value.status is StatusCode.AGENT_RL_TRAINING_RUN_NOT_FOUND
+        assert isinstance(error.value.__cause__, asyncio.TimeoutError)
+    finally:
+        runner._lock.release()
