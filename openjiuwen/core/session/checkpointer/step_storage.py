@@ -202,7 +202,8 @@ class AgentStepStorage:
 
         context_delta = diff_step_context(base.get("context") or {}, snapshot["context"])
         state_delta, state_full = diff_step_state(base.get("state") or {}, state)
-        if state_only and state_full is None and not state_delta.set and not state_delta.removed:
+        has_state_changes = bool(state_delta.set or state_delta.removed)
+        if state_only and state_full is None and not has_state_changes:
             return
         if state_full is not None and not track.full_state_logged:
             # Dotted / non-str state keys cannot be expressed as vcs paths, so
