@@ -116,6 +116,31 @@ async def test_resume_with_different_query_admits_new_message(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_resume_prefers_raw_query_over_volatile_wrapped_prompt(monkeypatch):
+    """Retry with a re-wrapped prompt (new timestamp) must not re-admit the user turn."""
+    from openjiuwen.core.single_agent.rail.base import RunContext
+
+    llm = MockLLMModel()
+    llm.set_responses([create_text_response("ok")])
+    wrapped = '你收到一条消息：\n{"timestamp": "2026-12-16 12:00:00", "content": "原问题"}'
+    agent, session, recorder = await _run(
+        monkeypatch, card_id="step-rawq", llm=llm, query=wrapped,
+        begin=lambda: StepResume(iteration=0, query="原问题"),
+    )
+
+    await agent.invoke(
+        {
+            "query": wrapped,
+            "run_context": RunContext(extra={"raw_query": "原问题"}),
+        },
+        session=session,
+    )
+
+    assert not any(_role(m) == "user" for m in llm.call_history[0])
+    assert recorder.step_events() == [("save", 1, "原问题", True), ("end", False)]
+
+
+@pytest.mark.asyncio
 async def test_resume_keeps_max_iterations_budget(monkeypatch):
     llm = MockLLMModel()
     llm.set_responses([])

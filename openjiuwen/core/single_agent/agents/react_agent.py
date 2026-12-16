@@ -4226,12 +4226,38 @@ class ReActAgent(BaseAgent):
         """Query the step records against.
 
         A HITL resume keeps the original question so the resumed rounds belong
-        to the same run; otherwise the current input is the run's query.
+        to the same run. Otherwise prefer the host-provided raw user query
+        (``RunContext.extra["raw_query"]``): hosts may wrap the prompt with
+        volatile per-request metadata (timestamps, dynamic supplementary
+        text), and comparing on the wrapped prompt would make an identical
+        retry look like a new question and re-admit the user turn.
         """
         original = ctx.extra.get("_original_query")
         if original:
             return original
+        raw_query = ReActAgent._raw_step_query(ctx)
+        if raw_query:
+            return raw_query
         return user_input if isinstance(user_input, str) else repr(user_input)
+
+    @staticmethod
+    def _raw_step_query(ctx) -> str:
+        run_context = ctx.extra.get("run_context")
+        if not run_context:
+            return ""
+        candidates = []
+        extra = getattr(run_context, "extra", None)
+        if isinstance(extra, dict):
+            candidates.append(extra.get("raw_query"))
+        if isinstance(run_context, dict):
+            candidates.append(run_context.get("raw_query"))
+            nested = run_context.get("extra")
+            if isinstance(nested, dict):
+                candidates.append(nested.get("raw_query"))
+        for raw in candidates:
+            if isinstance(raw, str) and raw:
+                return raw
+        return ""
 
     async def _save_contexts_on_cancel(self, session: Session) -> None:
         """Legacy compatibility helper; production aborts use _persist_context_after_abort."""
