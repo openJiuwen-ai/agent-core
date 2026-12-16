@@ -25,9 +25,9 @@ def _knowledge_text(markdown: str, *, existing_blocks: frozenset[str] | None = N
     """Ignore generated navigation and link destinations, but retain knowledge."""
     from openjiuwen.harness.personal_context.context_pipeline import (
         CONTEXT_MERGE_BLOCKS,
-        _MANAGED_SOURCE_MARKER,
         _MARKDOWN_INLINE_LINK,
         _managed_block_bounds,
+        _without_managed_source_markers,
     )
 
     for start, end in CONTEXT_MERGE_BLOCKS:
@@ -48,7 +48,7 @@ def _knowledge_text(markdown: str, *, existing_blocks: frozenset[str] | None = N
                 elif after.startswith("\n"):
                     after = after[1:]
             markdown = before + after
-    markdown = _MANAGED_SOURCE_MARKER.sub("", markdown)
+    markdown = _without_managed_source_markers(markdown)
     markdown = rewrite_markdown_prose(markdown, lambda text: _MARKDOWN_INLINE_LINK.sub(r"\1", text))
     return markdown
 
@@ -88,7 +88,7 @@ def _match_pages(
     baseline: Mapping[str, Path], pages: Mapping[str, Path], relocations: Mapping[str, str],
     *, removed_live_paths: set[str] | None = None, ambiguous_sandbox_origins: set[str] | None = None,
 ) -> dict[str, str]:
-    from openjiuwen.harness.personal_context.context_pipeline import _MANAGED_SOURCE_MARKER
+    from openjiuwen.harness.personal_context.context_pipeline import _managed_source_ids
 
     matches: dict[str, str] = {}
     available = set(pages)
@@ -118,7 +118,7 @@ def _match_pages(
         if old in matches:
             continue
         markdown = _read_page(path)
-        marker = tuple(_MANAGED_SOURCE_MARKER.findall(markdown))
+        marker = tuple(_managed_source_ids(markdown))
         if marker:
             old_markers.setdefault(marker, set()).add(old)
         else:
@@ -129,7 +129,7 @@ def _match_pages(
         old_texts.setdefault(content_identity(path, old, markdown), set()).add(old)
     for relative in available:
         markdown = _read_page(pages[relative])
-        marker = tuple(_MANAGED_SOURCE_MARKER.findall(markdown))
+        marker = tuple(_managed_source_ids(markdown))
         if marker:
             new_markers.setdefault(marker, set()).add(relative)
         new_texts.setdefault(content_identity(pages[relative], relative, markdown), set()).add(relative)

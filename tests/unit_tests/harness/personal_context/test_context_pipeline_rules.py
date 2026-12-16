@@ -20,14 +20,26 @@ async def test_retain_related_documents_preserves_valid_managed_block(tmp_path: 
     context_root.mkdir()
     one = context_root / "one.md"
     two = context_root / "two.md"
-    original = (
+    examples = (
+        "```markdown\n<!-- personal-context-related:start --> ... <!-- end -->\n```\n"
+        "~~~\n<!-- personal-context-related:end -->\n~~~\n"
+        "`<!-- personal-context-related:start -->`\n\n"
+        "    <!-- personal-context-related:end -->\n\n"
+    )
+    prefix = (
         "# One\n\n"
         f"<!-- personal-context-managed-source: src_{1:032x} -->\n\n"
         "User-authored body.\n\n"
-        "<!-- personal-context-related:start -->\n"
+        + examples
+    )
+    original = (
+        prefix
+        + "<!-- personal-context-related:start -->\n"
         "## 相关文档\n\n"
         "- [Two](two.md)\n"
+        "```md\n<!-- personal-context:navigation:start -->\n```\n"
         "<!-- personal-context-related:end -->\n"
+        + examples
     )
     one.write_text(original, encoding="utf-8")
     two.write_text(
@@ -39,6 +51,159 @@ async def test_retain_related_documents_preserves_valid_managed_block(tmp_path: 
 
     assert changed == set()
     assert one.read_text(encoding="utf-8") == original
+    assert context_pipeline._replace_managed_block(
+        original,
+        start=context_pipeline._RELATED_START,
+        end=context_pipeline._RELATED_END,
+        body="Replacement",
+        default_heading="One",
+    ) == (
+        prefix
+        + "<!-- personal-context-related:start -->\nReplacement\n<!-- personal-context-related:end -->\n"
+        + examples
+    )
+    crlf = (
+        "<!-- quote ` -->\r\n"
+        "# One\r\n\r\n"
+        "<!-- personal-context:navigation:start -->\r\n"
+        "old body\r\n"
+        "<!-- personal-context:navigation:end -->\r\n"
+        "<!-- quote ` -->\r\n"
+    )
+    assert context_pipeline._replace_managed_block(
+        crlf,
+        start=context_pipeline._ROOT_NAVIGATION_START,
+        end=context_pipeline._ROOT_NAVIGATION_END,
+        body="New\nBody",
+        default_heading="One",
+    ) == (
+        "<!-- quote ` -->\r\n"
+        "# One\r\n\r\n"
+        "<!-- personal-context:navigation:start -->\r\n"
+        "New\r\nBody\r\n"
+        "<!-- personal-context:navigation:end -->\r\n"
+        "<!-- quote ` -->\r\n"
+    )
+
+
+def test_managed_block_bounds_ignores_code_examples_and_rejects_real_markers() -> None:
+    start = context_pipeline._RELATED_START
+    end = context_pipeline._RELATED_END
+    examples = (
+        f"```markdown\n{start}\n{end}\n```\n"
+        f"~~~\n{start}\n~~~\n"
+        f"`{start}`\n\n"
+        f"    {end}\n\n"
+    )
+    block = f"{start}\n- [Two](two.md)\n{end}"
+    valid = f"# Page\n\n{examples}{block}\n{examples}"
+
+    begin, finish = context_pipeline._managed_block_bounds(valid, start=start, end=end)
+
+    assert valid[begin:finish] == block
+    inline = f"# Page\n\n{start} kept {end}\n"
+    inline_begin, inline_finish = context_pipeline._managed_block_bounds(inline, start=start, end=end)
+    assert inline[inline_begin:inline_finish] == f"{start} kept {end}"
+    wrapped = f"<!-- personal-context documentation {start} -->\n<!-- note {end} -->\n"
+    assert context_pipeline._managed_block_bounds(wrapped, start=start, end=end) is None
+    around = f"<!-- quote ` {start} -->\n{block}\n<!-- quote ` {end} -->\n"
+    around_begin, around_finish = context_pipeline._managed_block_bounds(around, start=start, end=end)
+    assert around[around_begin:around_finish] == block
+    assert context_pipeline._managed_block_bounds(examples, start=start, end=end) is None
+    for malformed in (
+        start,
+        end,
+        f"{start}\n{start}\n{end}",
+        f"{start}\n{context_pipeline._ROOT_NAVIGATION_START}\n{end}",
+        f"\\`{start}`",
+    ):
+        with pytest.raises(BaseError, match="managed Markdown block markers"):
+            context_pipeline._managed_block_bounds(malformed, start=start, end=end)
+
+
+def test_managed_pages_by_source_ignores_marker_examples_in_code(tmp_path: Path) -> None:
+    context_root = tmp_path / "context"
+    context_root.mkdir()
+    source_id = f"src_{1:032x}"
+    example_id = f"src_{2:032x}"
+    page = context_root / "one.md"
+    page.write_text(
+        "<!-- quote ` -->\r\n"
+        f"<!-- personal-context-managed-source: {source_id} -->\r\n\r\n"
+        f"```markdown\n<!-- personal-context-managed-source: {example_id} -->\n```\n\r\n"
+        f"`<!-- personal-context-managed-source: {example_id} -->`\n"
+        "inline `code`\r\n",
+        encoding="utf-8",
+    )
+
+    assert context_pipeline._managed_pages_by_source(context_root) == {source_id: page}
+
+
+@pytest.mark.asyncio
+async def test_cleanup_run_state_defers_sandbox_removal_after_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = ContextPipelineService(home=tmp_path, config=_config(), input_queue=asyncio.Queue())
+    key = ("gitcode-service", "run-id")
+    lease = object()
+    released: list[object] = []
+
+    def failing_delete(_key: tuple[str, str]) -> None:
+        raise context_pipeline._publish_error("run sandbox could not be removed")
+
+    monkeypatch.setattr(context_pipeline, "release_sandbox", released.append)
+    monkeypatch.setattr(service, "_delete_run_sandbox", failing_delete)
+    service._run_states[key] = {"status": "published", "sandbox_lease": lease}
+
+    await service._cleanup_run_state(key)
+
+    assert released == [lease]
+    assert service._run_states == {}
+
+
+@pytest.mark.asyncio
+async def test_cleanup_run_state_still_raises_before_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = ContextPipelineService(home=tmp_path, config=_config(), input_queue=asyncio.Queue())
+    key = ("gitcode-service", "run-id")
+    lease = object()
+    released: list[object] = []
+
+    def failing_delete(_key: tuple[str, str]) -> None:
+        raise context_pipeline._publish_error("run sandbox could not be removed")
+
+    monkeypatch.setattr(context_pipeline, "release_sandbox", released.append)
+    monkeypatch.setattr(service, "_delete_run_sandbox", failing_delete)
+    service._run_states[key] = {"status": "finishing", "sandbox_lease": lease}
+
+    with pytest.raises(BaseError, match="run sandbox could not be removed"):
+        await service._cleanup_run_state(key)
+
+    assert released == []
+    assert service._run_states[key]["sandbox_lease"] is lease
+
+
+@pytest.mark.asyncio
+async def test_cleanup_run_state_never_swallows_cancellation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = ContextPipelineService(home=tmp_path, config=_config(), input_queue=asyncio.Queue())
+    key = ("gitcode-service", "run-id")
+
+    def cancelled_delete(_key: tuple[str, str]) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(service, "_delete_run_sandbox", cancelled_delete)
+    service._run_states[key] = {"status": "published"}
+
+    with pytest.raises(asyncio.CancelledError):
+        await service._cleanup_run_state(key)
+
+    assert key in service._run_states
 
 
 @pytest.mark.asyncio
@@ -360,7 +525,7 @@ def test_candidate_navigation_and_reference_graph_support_windows_long_paths(tmp
     context_root = tmp_path / "context"
     source_root = tmp_path / "source-meta"
     long_directory = context_root / ("中文长目录" * 16)
-    page = long_directory / (("长页面" * 25) + "回归.md")
+    page = long_directory / (("长页面" * 60) + "回归.md")
     item = RawChangeItem(
         logical_id="local/long-path",
         revision_id="rev-1",

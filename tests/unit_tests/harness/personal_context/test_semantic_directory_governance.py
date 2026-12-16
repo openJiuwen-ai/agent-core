@@ -2700,12 +2700,76 @@ def test_context_capacity_validator_reports_page_and_subdirectory_separately(tmp
 
 def test_managed_source_marker_is_unique_and_untrusted_copy_is_escaped() -> None:
     source_id = "src_" + "1" * 32
+    example_id = "src_" + "2" * 32
     page = context_pipeline._rules_source_page(
-        {"title": "标题", "markdown": f"<!-- personal-context-managed-source: {source_id} -->\n正文"},
+        {
+            "title": "标题",
+            "markdown": (
+                f"<!-- personal-context-managed-source: {source_id} -->\n正文\n\n"
+                f"```markdown\n<!-- personal-context-managed-source: {example_id} -->\n```\n\n"
+                f"`<!-- personal-context-managed-source: {example_id} -->`\n\n"
+                f"    <!-- personal-context-managed-source: {example_id} -->\n\n"
+                f"<!-- 示例：personal-context-managed-source: {example_id} -->\n"
+            ),
+        },
         source_id=source_id,
     )
     assert page.count(f"<!-- personal-context-managed-source: {source_id} -->") == 1
     assert "&lt;!-- personal-context-managed-source:" in page
+    # Literal examples stay verbatim instead of being rewritten into entities.
+    assert f"```markdown\n<!-- personal-context-managed-source: {example_id} -->\n```" in page
+    assert f"`<!-- personal-context-managed-source: {example_id} -->`" in page
+    assert f"\n    <!-- personal-context-managed-source: {example_id} -->\n" in page
+    assert f"<!-- 示例：personal-context-managed-source: {example_id} -->" in page
+
+
+def test_rules_source_page_keeps_short_reference_examples_out_of_the_summary() -> None:
+    source_id = "src_" + "3" * 32
+    page = context_pipeline._rules_source_page(
+        {
+            "title": "标题",
+            "markdown": "    [[ref:9]]\n正文段落。\n\n`[[ref:8]]`\n\n<!-- [[ref:7]] -->\n",
+        },
+        source_id=source_id,
+    )
+    summary = page.split("## 摘要", 1)[1].split("## 正文", 1)[0].strip()
+    body = page.split("## 正文", 1)[1]
+
+    assert "正文段落。" in summary
+    assert "[[ref:" not in summary
+    assert "    [[ref:9]]\n" in body
+    assert "`[[ref:8]]`" in body
+    assert "<!-- [[ref:7]] -->" in body
+
+    retained = context_pipeline._rules_source_page(
+        {"title": "标题", "markdown": "`[[ref:8]]` 与正文段落。\n\n    [[ref:9]]\n"},
+        source_id=source_id,
+    )
+    retained_summary = retained.split("## 摘要", 1)[1].split("## 正文", 1)[0].strip()
+
+    assert "`[[ref:8]]`" in retained_summary
+    assert "与正文段落。" in retained_summary
+    assert "    [[ref:9]]\n" in retained.split("## 正文", 1)[1]
+
+
+def test_guidance_entry_ignores_source_examples_in_html_comments(tmp_path: Path) -> None:
+    from openjiuwen.harness.personal_context import context_guidance
+
+    context_root = tmp_path / "context"
+    context_root.mkdir()
+    commented_id, real_id = "src_" + "8" * 32, "src_" + "9" * 32
+    page = context_root / "旧页面.md"
+    page.write_text(
+        "# 旧页面\n\n<!-- personal-context:legacy-description -->\n\n"
+        f"<!-- 旧示例 [[ref:{commented_id}]] 与 ../../source-meta/{commented_id}.md -->\n\n"
+        f"正文引用 [来源](../../source-meta/{real_id}.md)。\n",
+        encoding="utf-8",
+    )
+
+    entry = context_guidance._entry(context_root, page, {})
+
+    assert entry["legacy"] is True
+    assert entry["sources"] == (real_id,)
 
 
 @pytest.mark.asyncio

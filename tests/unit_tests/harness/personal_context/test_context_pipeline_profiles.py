@@ -2499,6 +2499,32 @@ def test_agent_managed_source_marker_rejects_identity_changes(tmp_path: Path, mo
     assert "managed source" in str(raised.value).casefold()
 
 
+def test_agent_managed_source_marker_keeps_code_examples(tmp_path: Path) -> None:
+    (
+        candidate,
+        _final_context_root,
+        source_root,
+        _baseline,
+        baseline_managed_pages,
+        source_id,
+        second_source_id,
+    ) = _managed_agent_candidate_fixture(tmp_path)
+    managed_page = candidate / "旧主题" / "来源页.md"
+    managed_page.write_text(
+        managed_page.read_text(encoding="utf-8")
+        + "\n```markdown\n<!-- personal-context-managed-source: src_PLACEHOLDER -->\n```\n\n"
+        + f"`<!-- personal-context-managed-source: {second_source_id} -->`\n",
+        encoding="utf-8",
+    )
+
+    assert context_pipeline._validate_agent_managed_source_identity(
+        candidate,
+        baseline_managed_pages_by_source=baseline_managed_pages,
+        deleted_source_ids=set(),
+        source_root=source_root,
+    ) == {source_id: "旧主题/来源页.md"}
+
+
 def _write_partition_page(
     context_root: Path,
     source_root: Path,
@@ -6439,6 +6465,33 @@ def test_short_reference_numbers_restart_for_each_page(tmp_path: Path) -> None:
     assert "[来源2]" not in second_text
 
 
+def test_short_reference_resolution_keeps_code_and_comment_examples(tmp_path: Path) -> None:
+    final_context_root = tmp_path / "workspace" / "context"
+    source_root = tmp_path / "workspace" / "source-meta"
+    candidate = tmp_path / "sandbox" / "context"
+    source_id = _write_atomic_source(source_root)
+    page = candidate / "page.md"
+    page.parent.mkdir(parents=True)
+    page.write_text(
+        "# Page\n\n[[ref:0]]\n\n`[[ref:9]]` and `[[ref:01]]`\n\n"
+        "<!-- [[ref:9]] -->\n\n```text\n[[ref:9]]\n```\n",
+        encoding="utf-8",
+    )
+
+    context_pipeline._resolve_short_references(
+        candidate,
+        final_context_root=final_context_root,
+        source_root=source_root,
+        alias_targets={"[[ref:0]]": source_id},
+    )
+
+    text = page.read_text(encoding="utf-8")
+    assert f"[来源1](../source-meta/{source_id}.md)" in text
+    assert "`[[ref:9]]` and `[[ref:01]]`" in text
+    assert "<!-- [[ref:9]] -->" in text
+    assert "```text\n[[ref:9]]\n```" in text
+
+
 @pytest.mark.parametrize(
     ("markdown", "mapping_kind"),
     [
@@ -6661,8 +6714,18 @@ def test_reference_graph_rejects_invalid_or_unrooted_context(
     assert raised.value.status == StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR
 
 
-@pytest.mark.parametrize("literal", ["`[[ref:01]]`", "```text\n[[ref:01]]\n```"])
-def test_reference_graph_rejects_malformed_short_reference_inside_code(
+@pytest.mark.parametrize(
+    "literal",
+    [
+        "`[[ref:01]]`",
+        "```text\n[[ref:01]]\n```",
+        "    [[ref:01]]",
+        "<!-- [[ref:01]] -->",
+        "<!-- [[ref:7]] -->",
+        "<!-- draft [notes](missing.md) -->",
+    ],
+)
+def test_reference_graph_keeps_code_and_comment_examples(
     tmp_path: Path,
     literal: str,
 ) -> None:
@@ -6678,6 +6741,30 @@ def test_reference_graph_rejects_malformed_short_reference_inside_code(
         {
             "description.md": "# Context\n\n- [Page](page.md)\n",
             "page.md": f"# Page\n\n{direct_source}\n\n{literal}\n",
+        },
+    )
+
+    context_pipeline._validate_reference_graph(
+        candidate,
+        final_context_root=final_context_root,
+        source_root=source_root,
+        repairable=True,
+    )
+
+
+def test_reference_graph_rejects_malformed_short_reference_in_prose(tmp_path: Path) -> None:
+    candidate, final_context_root, source_root, source_id = _reference_graph_roots(tmp_path)
+    direct_source = _source_link(
+        page_relative="page.md",
+        final_context_root=final_context_root,
+        source_root=source_root,
+        source_id=source_id,
+    )
+    _write_context_pages(
+        candidate,
+        {
+            "description.md": "# Context\n\n- [Page](page.md)\n",
+            "page.md": f"# Page\n\n{direct_source}\n\n[[ref:01]]\n",
         },
     )
 

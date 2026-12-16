@@ -13,10 +13,58 @@ _DEFINITION = re.compile(
     re.MULTILINE,
 )
 _HTML_TAG = re.compile(r'<!--.*?-->|</?[A-Za-z](?:[^<>"\']|"[^"]*"|\'[^\']*\')*>', re.DOTALL)
-_HTML_TARGET = re.compile(
-    r'\b(?:href|src|poster|action|data|xlink:href|srcset)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))',
-    re.IGNORECASE,
-)
+_HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+_TARGET_ATTRIBUTES = frozenset({"href", "src", "poster", "action", "data", "xlink:href", "srcset"})
+_TAG_NAME = re.compile(r"[A-Za-z][A-Za-z0-9:-]*")
+_ATTRIBUTE_NAME = re.compile(r"[^\s=/>]+")
+
+
+def _html_targets(raw: str) -> list[str]:
+    if raw.startswith(("<!--", "</")):
+        return []
+    name = _TAG_NAME.match(raw, 1)
+    if name is None:
+        return []
+    targets: list[str] = []
+    index = name.end()
+    length = len(raw)
+    while index < length:
+        if raw[index].isspace():
+            index += 1
+            continue
+        if raw[index] in "/>":
+            break
+        attribute = _ATTRIBUTE_NAME.match(raw, index)
+        if attribute is None:
+            index += 1
+            continue
+        attribute_name = attribute.group().lower()
+        index = attribute.end()
+        while index < length and raw[index].isspace():
+            index += 1
+        if index >= length or raw[index] != "=":
+            continue
+        index += 1
+        while index < length and raw[index].isspace():
+            index += 1
+        if index < length and raw[index] in "\"'":
+            quote = raw[index]
+            end = raw.find(quote, index + 1)
+            if end == -1:
+                value = raw[index + 1 :]
+                index = length
+            else:
+                value = raw[index + 1 : end]
+                index = end + 1
+        else:
+            end = index
+            while end < length and not raw[end].isspace() and raw[end] != ">":
+                end += 1
+            value = raw[index:end]
+            index = end
+        if attribute_name in _TARGET_ATTRIBUTES:
+            targets.append(value)
+    return targets
 
 
 def _web_target(target: str) -> bool:
@@ -86,12 +134,77 @@ def _balanced_end(text: str, start: int, opening: str, closing: str) -> int:
     return start
 
 
+def _title_end(text: str, start: int) -> int:
+    character = text[start]
+    if character in "\"'":
+        index = start + 1
+        while index < len(text):
+            if text[index] == "\\":
+                index += 2
+                continue
+            if text[index] == character:
+                return index + 1
+            index += 1
+        return 0
+    if character == "(":
+        depth = 1
+        index = start + 1
+        while index < len(text):
+            if text[index] == "\\":
+                index += 2
+                continue
+            if text[index] == "(":
+                depth += 1
+            elif text[index] == ")":
+                depth -= 1
+                if depth == 0:
+                    return index + 1
+            index += 1
+    return 0
+
+
+def _title_suffix_end(text: str) -> int:
+    if not text[:1].isspace():
+        return 0
+    stripped = text.lstrip()
+    if not stripped or stripped[0] not in "\"'(":
+        return 0
+    end = _title_end(stripped, 0)
+    if end == 0 or stripped[end:].strip():
+        return 0
+    return end
+
+
 def _destination(raw: str) -> str:
     value = raw.strip()
-    if value.startswith("<") and ">" in value:
-        return _substring(value, 1, value.index(">"))
-    # An optional title is separated from the destination by whitespace.
-    return re.split(r'\s+(?=["\'])', value, maxsplit=1)[0].strip()
+    if not value:
+        return ""
+    if value.startswith("<"):
+        end = value.find(">")
+        if end != -1:
+            after = value[end + 1 :]
+            if not after.strip() or _title_suffix_end(after):
+                return _substring(value, 1, end)
+            return value
+    index = 0
+    depth = 0
+    while index < len(value):
+        character = value[index]
+        if character == "\\":
+            index += 2
+            continue
+        if character == "(":
+            depth += 1
+        elif character == ")" and depth > 0:
+            depth -= 1
+        elif character.isspace() and depth == 0:
+            break
+        index += 1
+    destination = value[:index]
+    remainder = value[index:]
+    if not remainder.strip() or _title_suffix_end(remainder):
+        return destination
+    return value
 
 
 def _rewrite_link(
@@ -163,9 +276,7 @@ def _rewrite_inline(
             tag = _HTML_TAG.match(text, index)
             if tag is not None:
                 raw = tag.group()
-                targets = [
-                    next(value for value in match.groups() if value is not None) for match in _HTML_TARGET.finditer(raw)
-                ]
+                targets = _html_targets(raw)
                 result.append(
                     " ".join(render_link(raw, target) for target in targets)
                     if render_link and targets
@@ -223,23 +334,180 @@ def _source_segments(markdown: str) -> list[tuple[bool, str]]:
     return segments
 
 
-def markdown_reference_text(markdown: str) -> str:
-    """Return prose for reference validation, excluding literal code examples."""
+def _blank(text: str) -> str:
+    """Hide every character except line breaks, keeping the original offsets."""
+    return re.sub(r"[^\r\n]", " ", text)
+
+
+def code_masked_markdown(markdown: str) -> str:
+    """Return an offset-preserving view without any literal code example.
+
+    Program structure is read from this view so that fenced, indented and
+    inline examples stay visible in the document without being recognized.
+    """
     result: list[str] = []
     for protected, text in _source_segments(markdown):
         if protected:
-            result.append("\n")
+            result.append(_blank(text))
             continue
         index = 0
         while index < len(text):
+            if text[index] == "\\":
+                result.append(_substring(text, index, index + 2))
+                index += 2
+                continue
             if text[index] == "`":
                 end = _code_end(text, index)
                 if end != index:
-                    result.append(" ")
+                    result.append(_blank(_substring(text, index, end)))
                     index = end
                     continue
             result.append(text[index])
             index += 1
+    return "".join(result)
+
+
+
+
+def _inline_code_end(markdown: str, start: int) -> int:
+    fence_line = re.search(r"\n {0,3}(?:`{3,}|~{3,})", markdown[start:])
+    limit = len(markdown) if fence_line is None else start + fence_line.start() + 1
+    return _code_end(markdown[:limit], start)
+
+
+def managed_markdown_view(markdown: str, is_managed: Callable[[str], bool]) -> str:
+    """Return an offset-preserving view for program-managed structure.
+
+    Code examples and ordinary HTML comments are hidden, while complete
+    personal-context comment tokens stay visible in place.
+    """
+    result: list[str] = []
+    index = 0
+    length = len(markdown)
+    fence: str | None = None
+    previous_blank = True
+    indented_code = False
+    in_list = False
+    line_start = True
+    line_blank = True
+    while index < length:
+        if line_start:
+            line_end = markdown.find("\n", index)
+            line_end = length if line_end < 0 else line_end + 1
+            line = markdown[index:line_end]
+            if fence is not None:
+                result.append(_blank(line))
+                if re.fullmatch(rf" {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t\r\n]*", line):
+                    fence = None
+                previous_blank = not line.strip()
+                index = line_end
+                line_blank = True
+                continue
+            marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+            if re.match(r"^ {0,3}(?:[-+*]|\d+[.)])\s", line):
+                in_list = True
+            elif line.strip() and not line[0].isspace():
+                in_list = False
+            indented_code = (
+                not in_list
+                and (previous_blank or indented_code)
+                and (line.startswith(("    ", "\t")) or not line.strip())
+            )
+            if marker is not None or indented_code:
+                result.append(_blank(line))
+                if marker is not None:
+                    fence = marker.group(1)
+                previous_blank = not line.strip()
+                index = line_end
+                line_blank = True
+                continue
+            line_start = False
+            line_blank = True
+        character = markdown[index]
+        if character == "\n":
+            result.append("\n")
+            previous_blank = line_blank
+            index += 1
+            line_start = True
+            continue
+        if character == "\r":
+            result.append("\r")
+            index += 1
+            continue
+        if character == "\\":
+            escaped = _substring(markdown, index, index + 2)
+            result.append(escaped)
+            if escaped.endswith("\n"):
+                previous_blank = False
+                index += len(escaped)
+                line_start = True
+                continue
+            if not escaped[1:].isspace():
+                line_blank = False
+            index += len(escaped)
+            continue
+        if markdown.startswith("<!--", index):
+            comment = _HTML_COMMENT.match(markdown, index)
+            if comment is not None:
+                token = comment.group()
+                result.append(token if is_managed(token) else _blank(token))
+                if not token[-1].isspace():
+                    line_blank = False
+                index = comment.end()
+                continue
+        if character == "`":
+            end = _inline_code_end(markdown, index)
+            if end != index:
+                span = _substring(markdown, index, end)
+                result.append(_blank(span))
+                if span.strip():
+                    line_blank = False
+                index = end
+                continue
+        result.append(character)
+        if not character.isspace():
+            line_blank = False
+        index += 1
+    return "".join(result)
+
+
+def markdown_reference_text(markdown: str) -> str:
+    """Return prose for reference validation, excluding code and HTML comments.
+
+    The view keeps the original offsets, so callers may map every match back
+    to the source document.
+    """
+    return _HTML_COMMENT.sub(lambda match: _blank(match.group()), code_masked_markdown(markdown))
+
+
+def rewrite_reference_prose(markdown: str, transform: Callable[[str], str]) -> str:
+    """Rewrite active prose while retaining code and HTML comments byte-for-byte."""
+    result: list[str] = []
+    for protected, text in _source_segments(markdown):
+        if protected:
+            result.append(text)
+            continue
+        start = index = 0
+        while index < len(text):
+            if text[index] == "\\":
+                index += 2
+                continue
+            if text[index] == "`":
+                end = _code_end(text, index)
+                if end != index:
+                    result.extend((transform(_substring(text, start, index)), _substring(text, index, end)))
+                    start = index = end
+                    continue
+                index += 1
+                continue
+            if text.startswith("<!--", index):
+                comment = _HTML_COMMENT.match(text, index)
+                if comment is not None:
+                    result.extend((transform(_substring(text, start, index)), comment.group()))
+                    start = index = comment.end()
+                    continue
+            index += 1
+        result.append(transform(text[start:]))
     return "".join(result)
 
 

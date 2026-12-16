@@ -88,7 +88,13 @@ from openjiuwen.harness.personal_context.source_link_book import (
     resolve_source_links,
     source_link_preview,
 )
-from openjiuwen.harness.personal_context.source_markdown import markdown_reference_text, rewrite_markdown_prose
+from openjiuwen.harness.personal_context.source_markdown import (
+    code_masked_markdown,
+    managed_markdown_view,
+    markdown_reference_text,
+    rewrite_markdown_prose,
+    rewrite_reference_prose,
+)
 from openjiuwen.harness.personal_context.source_metadata import (
     read_source_metadata,
     source_id_for_locator,
@@ -1494,6 +1500,55 @@ def _managed_source_comment(source_id: str) -> str:
     return f"<!-- personal-context-managed-source: {source_id} -->"
 
 
+def _managed_structure_view(markdown: str) -> str:
+    def is_managed(comment: str) -> bool:
+        return (
+            comment == _MANAGED_TOPIC_MARKER
+            or _MANAGED_SOURCE_MARKER_LIKE.fullmatch(comment) is not None
+            or _PERSONAL_CONTEXT_MANAGED_MARKER.fullmatch(comment) is not None
+        )
+
+    return managed_markdown_view(markdown, is_managed)
+
+
+def _managed_source_ids(markdown: str) -> list[str]:
+    """Read program source identities, ignoring literal code examples."""
+
+    return _MANAGED_SOURCE_MARKER.findall(_managed_structure_view(markdown))
+
+
+def _without_managed_source_markers(markdown: str) -> str:
+    """Remove program source identities, retaining literal code examples."""
+
+    masked = _managed_structure_view(markdown)
+    result: list[str] = []
+    position = 0
+    for match in _MANAGED_SOURCE_MARKER.finditer(masked):
+        result.append(markdown[position:match.start()])
+        position = match.end()
+    result.append(markdown[position:])
+    return "".join(result)
+
+
+def _managed_topic_marker_count(markdown: str) -> int:
+    """Count program topic markers, ignoring literal code examples."""
+
+    return _managed_structure_view(markdown).count(_MANAGED_TOPIC_MARKER)
+
+
+def _without_managed_topic_markers(markdown: str) -> str:
+    """Remove program topic markers, retaining literal code examples."""
+
+    masked = _managed_structure_view(markdown)
+    result: list[str] = []
+    position = 0
+    for match in re.finditer(re.escape(_MANAGED_TOPIC_MARKER), masked):
+        result.append(markdown[position:match.start()])
+        position = match.end()
+    result.append(markdown[position:])
+    return "".join(result)
+
+
 def _managed_pages_by_source(context_root: Path) -> dict[str, Path]:
     result: dict[str, Path] = {}
     try:
@@ -1502,7 +1557,7 @@ def _managed_pages_by_source(context_root: Path) -> dict[str, Path]:
             if page.name.casefold() == "description.md" or _path_is_link_or_reparse(page) or not target.is_file():
                 continue
             text = target.read_text(encoding="utf-8")
-            markers = _MANAGED_SOURCE_MARKER.findall(text)
+            markers = _managed_source_ids(text)
             if len(markers) > 1 or (markers and markers[0] in result):
                 raise _pipeline_error("managed source identity is duplicated")
             if markers:
@@ -1639,15 +1694,18 @@ def _validate_context_capacities(
 
 
 def _managed_block_bounds(markdown: str, *, start: str, end: str) -> tuple[int, int] | None:
-    starts = [match.start() for match in re.finditer(re.escape(start), markdown)]
-    ends = [match.start() for match in re.finditer(re.escape(end), markdown)]
+    # Literal code examples keep their offsets in this view, so every index
+    # still addresses the original document while examples stay unrecognized.
+    masked = _managed_structure_view(markdown)
+    starts = [match.start() for match in re.finditer(re.escape(start), masked)]
+    ends = [match.start() for match in re.finditer(re.escape(end), masked)]
     if not starts and not ends:
         return None
     if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
         raise _pipeline_error("managed Markdown block markers are malformed")
     block_end = ends[0] + len(end)
     block_start = starts[0]
-    nested = _PERSONAL_CONTEXT_MANAGED_MARKER.findall(markdown[block_start:block_end])
+    nested = _PERSONAL_CONTEXT_MANAGED_MARKER.findall(masked[block_start:block_end])
     if nested != [start, end]:
         raise _pipeline_error("managed Markdown block markers are nested")
     return starts[0], block_end
@@ -2447,12 +2505,12 @@ def _unique_semantic_page_path(directory: Path, *, title: str, source_id: str) -
 def _program_only_navigation_description(markdown: str) -> bool:
     remaining = markdown
     managed_evidence = False
-    topic_marker_count = remaining.count(_MANAGED_TOPIC_MARKER)
+    topic_marker_count = _managed_topic_marker_count(remaining)
     if topic_marker_count > 1:
         return False
     if topic_marker_count == 1:
         managed_evidence = True
-        remaining = remaining.replace(_MANAGED_TOPIC_MARKER, "", 1)
+        remaining = _without_managed_topic_markers(remaining)
     for start, end in (
         ("<!-- personal-context:guidance:start -->", "<!-- personal-context:guidance:end -->"),
         (_DIRECTORY_DESCRIPTION_START, _DIRECTORY_DESCRIPTION_END),
@@ -3329,7 +3387,7 @@ def _legacy_managed_source_pages(context_root: Path, *, source_root: Path) -> di
             previous = identities.get(source_id)
             if previous is not None and previous != relative:
                 raise _pipeline_error("legacy managed source identity is duplicated")
-            markers = _MANAGED_SOURCE_MARKER.findall(markdown)
+            markers = _managed_source_ids(markdown)
             if len(markers) > 1 or (markers and markers[0] != source_id):
                 raise _pipeline_error("legacy managed source marker is ambiguous")
             identities[source_id] = relative
@@ -3353,7 +3411,7 @@ def _strict_managed_topic_hints(
         if not description.is_file() or description.is_symlink():
             continue
         markdown = description.read_text(encoding="utf-8")
-        marker_count = markdown.count(_MANAGED_TOPIC_MARKER)
+        marker_count = _managed_topic_marker_count(markdown)
         if marker_count == 0:
             continue
         if marker_count != 1 or {path.name for path in topic_directory.iterdir()} != {"description.md"}:
@@ -3362,7 +3420,7 @@ def _strict_managed_topic_hints(
         if bounds is None:
             raise _pipeline_error("legacy managed topic wrapper is incomplete")
         begin, finish = bounds
-        remaining = (markdown[:begin] + markdown[finish:]).replace(_MANAGED_TOPIC_MARKER, "").strip()
+        remaining = _without_managed_topic_markers(markdown[:begin] + markdown[finish:]).strip()
         if re.fullmatch(r"# [^\r\n]+", remaining) is None:
             raise _pipeline_error("legacy managed topic wrapper contains unmanaged content")
         links = _managed_local_links(
@@ -3763,16 +3821,19 @@ def _rewrite_context_markdown_links(
 
 
 def _insert_managed_source_marker(markdown: str, *, source_id: str) -> str:
-    markers = _MANAGED_SOURCE_MARKER.findall(markdown)
+    markers = _managed_source_ids(markdown)
     if len(markers) > 1 or (markers and markers[0] != source_id):
         raise _pipeline_error("legacy managed source marker is ambiguous")
-    escaped = re.sub(
-        r"<!--\s*personal-context-managed-source\b",
-        "&lt;!-- personal-context-managed-source",
+    escaped = rewrite_markdown_prose(
         markdown,
-        flags=re.IGNORECASE,
+        lambda prose: re.sub(
+            r"<!--\s*personal-context-managed-source\b",
+            "&lt;!-- personal-context-managed-source",
+            prose,
+            flags=re.IGNORECASE,
+        ),
     )
-    heading = re.search(r"(?m)^# [^\r\n]+(?:\r?\n|$)", escaped)
+    heading = re.search(r"(?m)^# [^\r\n]+(?:\r?\n|$)", code_masked_markdown(escaped))
     if heading is None:
         raise _pipeline_error("legacy managed source page has no top-level heading")
     return (
@@ -3948,7 +4009,7 @@ def _context_page_identity(page: Path, *, context_root: Path) -> str:
         markdown = _extended_path(page).read_bytes().decode("utf-8")
     except (OSError, UnicodeError) as exc:
         raise _pipeline_error("Context page identity could not be read") from exc
-    markers = _MANAGED_SOURCE_MARKER.findall(markdown)
+    markers = _managed_source_ids(markdown)
     if len(markers) > 1:
         raise _pipeline_error("managed source identity is duplicated in one Context page")
     if markers:
@@ -4726,7 +4787,7 @@ def _context_page_semantic_record(
         "title": _markdown_heading(markdown, fallback=page.stem),
         "markdown": markdown,
     }
-    markers = _MANAGED_SOURCE_MARKER.findall(markdown)
+    markers = _managed_source_ids(markdown)
     if semantics_by_source and len(markers) == 1 and markers[0] in semantics_by_source:
         document["_balanced_semantics"] = semantics_by_source[markers[0]]
     title, headings, preview = _document_semantic_parts(document)
@@ -6404,15 +6465,25 @@ def _rules_source_page(
 ) -> str:
     title = _markdown_label(title_override or str(document.get("title") or document.get("logical_id") or "来源"))
     markdown = str(document.get("markdown", "")).rstrip()
-    markdown = re.sub(
-        r"<!--\s*personal-context-managed-source\b",
-        "&lt;!-- personal-context-managed-source",
+    # Untrusted source text may quote the program marker. Only real prose is
+    # neutralized, so fenced, indented and inline examples stay byte-for-byte.
+    markdown = rewrite_markdown_prose(
         markdown,
-        flags=re.IGNORECASE,
+        lambda prose: re.sub(
+            r"<!--\s*personal-context-managed-source\b",
+            "&lt;!-- personal-context-managed-source",
+            prose,
+            flags=re.IGNORECASE,
+        ),
     )
-    summary_input = _SHORT_REFERENCE.sub("", markdown).strip()
+    summary_input = rewrite_reference_prose(markdown, lambda prose: _SHORT_REFERENCE.sub("", prose)).strip()
     preview = _deterministic_briefing_preview(summary_input)
-    summary = summary_override or str(preview["summary"]).strip() or _EMPTY_DETERMINISTIC_PREVIEW
+    # The preview flattens indented examples into prose, so a token that would
+    # become a live reference there is dropped instead of failing the run.
+    derived = rewrite_reference_prose(
+        str(preview["summary"]).strip(), lambda prose: _SHORT_REFERENCE.sub("", prose)
+    ).strip()
+    summary = summary_override or derived or _EMPTY_DETERMINISTIC_PREVIEW
     from .context_guidance import source_page
 
     return source_page(title, _managed_source_comment(source_id), summary, markdown,
@@ -7378,19 +7449,22 @@ def _resolve_short_references(
         except (OSError, UnicodeError) as exc:
             raise _pipeline_error("candidate Markdown could not be read for source reference resolution") from exc
         display_numbers: dict[str, int] = {}
-        resolved = _SHORT_REFERENCE.sub(
-            _short_reference_replacer(
-                context_root=context_root,
-                current_page=page,
-                final_context_root=final_context_root,
-                source_root=source_root,
-                alias_targets=alias_targets,
-                validated_sources=validated_sources,
-                display_numbers=display_numbers,
-            ),
+        resolved = rewrite_reference_prose(
             text,
+            lambda prose: _SHORT_REFERENCE.sub(
+                _short_reference_replacer(
+                    context_root=context_root,
+                    current_page=page,
+                    final_context_root=final_context_root,
+                    source_root=source_root,
+                    alias_targets=alias_targets,
+                    validated_sources=validated_sources,
+                    display_numbers=display_numbers,
+                ),
+                prose,
+            ),
         )
-        if "[[ref:" in resolved:
+        if "[[ref:" in _SHORT_REFERENCE.sub("", _markdown_reference_text(resolved)):
             raise _pipeline_error("candidate contains a malformed or unresolved short source reference")
         if resolved != text:
             replacements[page] = resolved.encode("utf-8")
@@ -7534,9 +7608,9 @@ def _validate_reference_graph(
         except (OSError, UnicodeError) as exc:
             raise error("candidate Markdown reference graph could not be read") from exc
         page_texts[relative] = text
-        if "[[ref:" in _SHORT_REFERENCE.sub("", text):
-            reference_errors[relative] = error("candidate contains a malformed or unresolved short source reference")
         reference_text = _markdown_reference_text(text)
+        if "[[ref:" in _SHORT_REFERENCE.sub("", reference_text):
+            reference_errors[relative] = error("candidate contains a malformed or unresolved short source reference")
         for token_match in _SHORT_REFERENCE.finditer(reference_text):
             token = token_match.group(0)
             source_id = alias_targets.get(token) if alias_targets is not None else None
@@ -7735,7 +7809,7 @@ def _source_ids_reachable_from_page(
             if missing_descendant and isinstance(exc, FileNotFoundError) and _missing_context_body(page):
                 continue
             raise _pipeline_error("existing Context reference graph could not be read") from exc
-        markers = _MANAGED_SOURCE_MARKER.findall(markdown)
+        markers = _managed_source_ids(markdown)
         if len(markers) > 1:
             raise _pipeline_error("managed source identity is duplicated in one Context page")
         related_bounds = _managed_block_bounds(markdown, start=_RELATED_START, end=_RELATED_END)
@@ -7848,7 +7922,7 @@ def _managed_source_ids_for_processed(
         if source_id is None and alias_targets is not None:
             resolved = {
                 alias_targets[token.group(0)]
-                for token in _SHORT_REFERENCE.finditer(str(document.get("markdown", "")))
+                for token in _SHORT_REFERENCE.finditer(_markdown_reference_text(str(document.get("markdown", ""))))
                 if token.group(0) in alias_targets
             }
             if len(resolved) == 1:
@@ -8984,7 +9058,16 @@ class ContextPipelineService:
                 dict(state),
                 discard_new_source_metadata=discard_new_source_metadata,
             )
-        await _cancel_safe_to_thread(self._delete_run_sandbox, key)
+        try:
+            await _cancel_safe_to_thread(self._delete_run_sandbox, key)
+        except Exception as error:
+            # Body and cursor are already committed once a run is published, so
+            # a leftover sandbox is maintenance work, not a failed publication.
+            if state is None or state.get("status") != "published":
+                raise
+            logger.warning(
+                "PersonalContext run sandbox cleanup deferred after publication (%s)", type(error).__name__
+            )
         if state is not None:
             lease = state.pop("sandbox_lease", None)
             if lease is not None:
@@ -11203,7 +11286,8 @@ def _validate_agent_managed_source_identity(
             raise _publish_error("agent managed source identity could not be inspected") from exc
         except UnicodeError as exc:
             raise _pipeline_error("agent managed source marker is not valid UTF-8") from exc
-        if len(_MANAGED_SOURCE_MARKER_LIKE.findall(markdown)) != len(_MANAGED_SOURCE_MARKER.findall(markdown)):
+        masked = _managed_structure_view(markdown)
+        if len(_MANAGED_SOURCE_MARKER_LIKE.findall(masked)) != len(_MANAGED_SOURCE_MARKER.findall(masked)):
             raise _pipeline_error("agent managed source marker is malformed")
 
     expected_ids = set(baseline_managed_pages_by_source) - deleted_source_ids
@@ -11845,7 +11929,7 @@ def _validate_description_navigation(
             raise error("candidate description navigation could not be read") from exc
         except UnicodeError as exc:
             raise error("candidate description navigation is not valid UTF-8") from exc
-        for raw_target in _MARKDOWN_LINK.findall(text):
+        for raw_target in _MARKDOWN_LINK.findall(_markdown_reference_text(text)):
             target = raw_target.strip()
             if not target or target.startswith("#") or target.startswith(("http://", "https://", "mailto:")):
                 continue
