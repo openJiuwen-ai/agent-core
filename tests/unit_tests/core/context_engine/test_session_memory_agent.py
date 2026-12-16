@@ -336,3 +336,79 @@ async def test_session_memory_agent_uses_react_agent_and_preserves_request_tools
     assert result.response["output"] == "done"
     assert [tool.name for tool in model.calls[0]["tools"]] == ["read_file", "edit_file"]
     assert model.calls[0]["messages"][-1].content == "update the notes"
+
+
+def _model_pair(model_name: str):
+    return (
+        ModelRequestConfig(model_name=model_name),
+        ModelClientConfig(
+            model_name=model_name,
+            client_provider="openai",
+            api_key="k",
+            api_base="http://localhost:1",
+        ),
+    )
+
+
+def test_session_memory_update_agent_rebinds_to_switched_model():
+    from openjiuwen.core.context_engine.context.session_memory_manager import SessionMemoryUpdateAgent
+
+    update_agent = SessionMemoryUpdateAgent(SessionMemoryConfig())
+    update_agent.bind_model_defaults(*_model_pair("glm-52"))
+    update_agent._agent = object()
+    update_agent._direct_model = object()
+
+    update_agent.rebind_model(*_model_pair("dsv41"))
+
+    assert update_agent._config.model.model_name == "dsv41"
+    assert update_agent._config.model_client.model_name == "dsv41"
+    # Cached agent and direct model were built from the old binding.
+    assert update_agent._agent is None
+    assert update_agent._direct_model is None
+    # bind_model_defaults still keeps an explicit binding and never overwrites.
+    update_agent.bind_model_defaults(*_model_pair("glm5.3"))
+    assert update_agent._config.model.model_name == "dsv41"
+
+
+def test_session_memory_update_agent_keeps_caches_when_model_unchanged():
+    from openjiuwen.core.context_engine.context.session_memory_manager import SessionMemoryUpdateAgent
+
+    update_agent = SessionMemoryUpdateAgent(SessionMemoryConfig())
+    update_agent.bind_model_defaults(*_model_pair("dsv41"))
+    cached_agent = object()
+    update_agent._agent = cached_agent
+
+    update_agent.rebind_model(*_model_pair("dsv41"))
+
+    assert update_agent._agent is cached_agent
+
+
+def test_session_memory_manager_rebinds_shared_config_and_update_agent():
+    manager = SessionMemoryManager(SessionMemoryConfig())
+    manager.bind_model_defaults(*_model_pair("glm-52"))
+
+    manager.rebind_model(*_model_pair("dsv41"))
+
+    assert manager.config.model.model_name == "dsv41"
+    assert manager._update_agent._config is manager.config
+    assert manager._update_agent._config.model.model_name == "dsv41"
+
+
+def test_context_processor_rail_syncs_session_memory_model_from_live_agent():
+    from openjiuwen.harness.rails.context_engineer.context_processor_rail import ContextProcessorRail
+
+    rail = ContextProcessorRail(preset=False)
+    rail._session_memory_mgr = SessionMemoryManager(SessionMemoryConfig())
+    rail._session_memory_mgr.bind_model_defaults(*_model_pair("glm-52"))
+    rail._agent = SimpleNamespace(
+        react_agent=SimpleNamespace(_config=SimpleNamespace(model_config_obj=_model_pair("dsv41")[0],
+                                                            model_client_config=_model_pair("dsv41")[1]))
+    )
+
+    rail._sync_session_memory_model()
+
+    assert rail._session_memory_mgr.config.model.model_name == "dsv41"
+    # A repeat call with the same live model must not rebind again.
+    rail._memory_model_binding = None
+    rail._sync_session_memory_model()
+    assert rail._session_memory_mgr.config.model.model_name == "dsv41"

@@ -108,6 +108,8 @@ class ContextProcessorRail(DeepAgentRail):
 
         self._system_prompt_builder = None
         self._all_processors: List[Tuple[str, BaseModel]] = []
+        self._agent = None
+        self._memory_model_binding: Tuple[Any, Any] | None = None
         self._reload_enabled = False
         self._recall_enabled = False
         self._initialized = False
@@ -278,6 +280,7 @@ class ContextProcessorRail(DeepAgentRail):
     def init(self, agent) -> None:
         """Inject / merge processors into agent.react_agent._config.context_processors."""
         self._initialized = True
+        self._agent = agent
         config = getattr(getattr(agent, "react_agent", None), "_config", None)
         if config is None:
             return
@@ -462,6 +465,8 @@ class ContextProcessorRail(DeepAgentRail):
         if self._session_memory_mgr is not None:
             self._session_memory_mgr.shutdown()
             self._session_memory_mgr = None
+        self._agent = None
+        self._memory_model_binding = None
 
         config = getattr(getattr(agent, "react_agent", None), "_config", None)
         if config is not None:
@@ -510,9 +515,27 @@ class ContextProcessorRail(DeepAgentRail):
         self._refresh_task_state_runtime(ctx)
         await self.fix_incomplete_tool_context(ctx)
 
+    def _sync_session_memory_model(self) -> None:
+        """Follow the agent's live model so memory updates never call a stale one."""
+        if self._session_memory_mgr is None:
+            return
+        config = getattr(getattr(self._agent, "react_agent", None), "_config", None)
+        if config is None:
+            return
+        model_config = getattr(config, "model_config_obj", None)
+        model_client_config = getattr(config, "model_client_config", None)
+        if model_config is None or model_client_config is None:
+            return
+        binding = (model_config, model_client_config)
+        if self._memory_model_binding == binding:
+            return
+        self._memory_model_binding = binding
+        self._session_memory_mgr.rebind_model(model_config, model_client_config)
+
     async def _maybe_schedule_session_memory_update(self, ctx: AgentCallbackContext) -> None:
         if self._session_memory_mgr is None:
             return
+        self._sync_session_memory_model()
         await self._session_memory_mgr.maybe_schedule_update(
             ctx,
             workspace=self.workspace,
