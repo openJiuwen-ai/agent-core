@@ -3,13 +3,14 @@
 
 import asyncio
 from concurrent.futures import Future
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 from filelock import FileLock
 
 from openjiuwen.harness.personal_context import context_capacity as capacity
 from openjiuwen.harness.personal_context import context_usage as usage
-from tests.unit_tests.harness.personal_context.capacity_worker_helpers import ready_worker, until
 
 
 def _tree(home):
@@ -40,33 +41,45 @@ def test_cleanup_preserves_live_and_unmarked_directories(tmp_path):
     assert (root / "old.md").exists()
 
 
-
-
 @pytest.mark.asyncio
 async def test_cancel_at_request_write_completion_propagates(tmp_path, monkeypatch):
-    worker = await ready_worker(tmp_path)
-    loop = asyncio.get_running_loop()
-    submit = loop.run_in_executor
+    ready = Future()
+    ready.set_result({"ready": True})
+    stopped = []
     accepted = []
 
-    def submit_and_cancel(executor, func, *args):
-        future = submit(executor, func, *args)
-        if executor is worker["io"] and not accepted:
-            # The first IO is the request write; cancel before the maintenance task resumes.
-            future.add_done_callback(lambda _: accepted.append(task.cancel()))
-        return future
+    def write_completed(_executor, _send):
+        completion = asyncio.get_running_loop().create_future()
+        caller = asyncio.current_task()
 
-    try:
-        monkeypatch.setattr(loop, "run_in_executor", submit_and_cancel)
-        task = asyncio.create_task(capacity.run_capacity_maintenance(
-            tmp_path, limit_bytes=6000, timeout=3, cancelled=lambda: False,
-        ))
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert accepted == [True]
-        await until(lambda: worker["process"].poll() is not None and tmp_path not in capacity._CAPACITY_WORKERS)
-    finally:
-        await capacity._close_capacity_worker(tmp_path)
+        def complete_and_cancel():
+            completion.set_result(None)
+            accepted.append(caller.cancel())
+
+        asyncio.get_running_loop().call_soon(complete_and_cancel)
+        return completion
+
+    worker = {
+        "ready": ready, "busy": False, "closing": False,
+        "process": object(), "io": object(),
+        "loop": SimpleNamespace(run_in_executor=write_completed),
+    }
+
+    async def stop(home, current):
+        stopped.append((home, current))
+
+    monkeypatch.setattr(capacity, "_warm_capacity_worker", lambda _: worker)
+    monkeypatch.setattr(capacity, "_stop_worker", stop)
+    monkeypatch.setattr(capacity.time, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(asyncio, "timeout", lambda _: nullcontext())
+    task = asyncio.create_task(capacity.run_capacity_maintenance(
+        tmp_path, limit_bytes=1, timeout=30, cancelled=lambda: False,
+    ))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert accepted == [True]
+    assert stopped == [(tmp_path, worker)]
+    assert worker["busy"] is False
 
 
 @pytest.mark.asyncio

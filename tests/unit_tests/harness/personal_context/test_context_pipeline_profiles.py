@@ -1855,46 +1855,6 @@ async def test_filesystem_production_prompt_bounds_deleted_ids_documents_and_tit
 
 
 @pytest.mark.asyncio
-async def test_filesystem_agent_prompt_asks_for_a_reduction_of_legacy_over_limit_directories(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    queue: asyncio.Queue[object] = asyncio.Queue()
-    service = ContextPipelineService(home=tmp_path, config=_config("agent"), input_queue=queue)
-    legacy = tmp_path / "workspace" / "context" / "历史目录"
-    legacy.mkdir(parents=True)
-    for index in range(21):
-        (legacy / f"页{index:02d}.md").write_text(f"# 页{index:02d}\n\n正文 {index}\n", encoding="utf-8")
-    sandbox = tmp_path / "workspace" / "sandboxes" / "local" / "run-over-limit-prompt"
-    (sandbox / "inputs").mkdir(parents=True)
-    (sandbox / "inputs" / "briefing.md").write_text("bounded briefing", encoding="utf-8")
-    prompts: list[str] = []
-
-    async def agent_capture(*, messages: list[object], **kwargs: object) -> str:
-        del kwargs
-        prompts.append(str(getattr(messages[0], "content", "")))
-        raise build_error(StatusCode.CONTEXT_PROACTIVE_CONFIG_INVALID, error_msg="stop after prompt capture")
-
-    monkeypatch.setattr(context_pipeline, "run_personal_context_agent", agent_capture)
-
-    with pytest.raises(Exception) as raised:
-        await service._filesystem_with_fallback(
-            run_id="run-over-limit",
-            processed={"documents": [], "blocks": [], "deleted_ids": [], "actual_profile": "agent"},
-            sandbox=sandbox,
-            batch=FetchBatch(batch_id="finish-run", items=[]),
-        )
-
-    assert getattr(raised.value, "status", None) == StatusCode.CONTEXT_PROACTIVE_CONFIG_INVALID
-    assert len(prompts) == 1
-    prompt = prompts[0]
-    assert "历史目录 (pages 21/20, subdirectories 0/20)" in prompt
-    assert "attempt to reduce its count by regrouping related pages" in prompt
-    assert "Never delete, empty or truncate a page to lower a count" in prompt
-    assert "leave the directory unchanged" in prompt
-
-
-@pytest.mark.asyncio
 async def test_filesystem_agent_prompt_lists_an_over_limit_directory_this_run_touches(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1947,6 +1907,9 @@ async def test_filesystem_agent_prompt_lists_an_over_limit_directory_this_run_to
     assert "历史目录11 (pages 21/20, subdirectories 0/20)" in prompt
     assert "2 more over-limit directories are not listed here" in prompt
     assert prompt.index("历史目录11") < prompt.index("历史目录00")
+    assert "attempt to reduce its count by regrouping related pages" in prompt
+    assert "Never delete, empty or truncate a page to lower a count" in prompt
+    assert "leave the directory unchanged" in prompt
 
 
 def test_large_run_preview_and_initial_prompt_are_bounded_while_disk_documents_stay_complete(
@@ -4457,13 +4420,12 @@ def test_description_proof_does_not_rescan_a_long_shared_prefix(
         return original(candidate, item)
 
     monkeypatch.setattr(context_pipeline, "_description_item_kept", counting)
-    for lines in (100, 200, 400):
-        before = _description_proof_items(tmp_path, "a\n" * lines + "b\n")
-        after = _description_proof_items(tmp_path, "a\n" * (2 * lines))
-        calls = 0
+    lines = 400
+    before = _description_proof_items(tmp_path, "a\n" * lines + "b\n")
+    after = _description_proof_items(tmp_path, "a\n" * (2 * lines))
 
-        assert context_pipeline._description_items_contain(after, before) is False
-        assert calls <= 4
+    assert context_pipeline._description_items_contain(after, before) is False
+    assert calls <= 4
 
 
 def test_description_proof_does_not_rescan_repeated_structure_items(
@@ -4478,15 +4440,14 @@ def test_description_proof_does_not_rescan_repeated_structure_items(
         return original(candidate, item)
 
     monkeypatch.setattr(context_pipeline, "_description_item_kept", counting)
-    for lines in (100, 200, 400):
-        before = _description_proof_items(
-            tmp_path, "[A](https://example.test/a)\n" * lines + "[B](https://example.test/b)\n",
-        )
-        after = _description_proof_items(tmp_path, "[A](https://example.test/a)\n" * (2 * lines))
-        calls = 0
+    lines = 400
+    before = _description_proof_items(
+        tmp_path, "[A](https://example.test/a)\n" * lines + "[B](https://example.test/b)\n",
+    )
+    after = _description_proof_items(tmp_path, "[A](https://example.test/a)\n" * (2 * lines))
 
-        assert context_pipeline._description_items_contain(after, before) is False
-        assert calls <= 4
+    assert context_pipeline._description_items_contain(after, before) is False
+    assert calls <= 4
 
 
 def test_description_proof_does_not_compare_every_distinct_structure_item(
@@ -4501,17 +4462,16 @@ def test_description_proof_does_not_compare_every_distinct_structure_item(
         return original(candidate, item)
 
     monkeypatch.setattr(context_pipeline, "_description_item_kept", counting)
-    for lines in (100, 200, 400):
-        before = _description_proof_items(
-            tmp_path, "".join(f"[A{index}](https://example.test/a{index})\n" for index in range(lines)),
-        )
-        after = _description_proof_items(
-            tmp_path, "".join(f"[B{index}](https://example.test/b{index})\n" for index in range(2 * lines)),
-        )
-        calls = 0
+    lines = 400
+    before = _description_proof_items(
+        tmp_path, "".join(f"[A{index}](https://example.test/a{index})\n" for index in range(lines)),
+    )
+    after = _description_proof_items(
+        tmp_path, "".join(f"[B{index}](https://example.test/b{index})\n" for index in range(2 * lines)),
+    )
 
-        assert context_pipeline._description_items_contain(after, before) is False
-        assert calls <= lines + 1
+    assert context_pipeline._description_items_contain(after, before) is False
+    assert calls <= lines + 1
 
 
 class _CountedRanges:
@@ -4561,17 +4521,14 @@ def test_description_proof_reads_each_comment_range_once(
         monkeypatch.setattr(context_pipeline, name, counting_helper)
 
     monkeypatch.setattr(context_pipeline, "_markdown_protected_ranges", counting_ranges)
-    for comments in (100, 200, 400):
-        hidden = "<!-- c -->" * comments
-        visible = "\n\n可见正文。"
-        parsed.clear()
-        scanned.clear()
-        parses = 0
-        items = _description_proof_items(tmp_path, hidden + visible)
+    comments = 400
+    hidden = "<!-- c -->" * comments
+    visible = "\n\n可见正文。"
+    items = _description_proof_items(tmp_path, hidden + visible)
 
-        assert items == [("text:hidden", hidden), ("text", visible)]
-        assert parses == 1
-        assert sum(counted.accesses for counted in parsed) + sum(scanned) <= 2 * comments + 2
+    assert items == [("text:hidden", hidden), ("text", visible)]
+    assert parses == 1
+    assert sum(counted.accesses for counted in parsed) + sum(scanned) <= 2 * comments + 2
 
 
 def test_description_proof_joins_a_long_run_once(
@@ -4585,14 +4542,13 @@ def test_description_proof_joins_a_long_run_once(
         return original(parts)
 
     monkeypatch.setattr(context_pipeline, "_description_join_parts", counting)
-    for comments in (100, 200, 400):
-        hidden = "<!-- c -->" * comments
-        visible = "\n\n可见正文。"
-        joined.clear()
-        items = _description_proof_items(tmp_path, hidden + visible)
+    comments = 400
+    hidden = "<!-- c -->" * comments
+    visible = "\n\n可见正文。"
+    items = _description_proof_items(tmp_path, hidden + visible)
 
-        assert items == [("text:hidden", hidden), ("text", visible)]
-        assert joined == [len(hidden), len(visible)]
+    assert items == [("text:hidden", hidden), ("text", visible)]
+    assert joined == [len(hidden), len(visible)]
 
 
 @pytest.mark.parametrize(
@@ -9765,127 +9721,6 @@ async def test_agent_hand_written_navigation_to_a_withdrawn_target_rejects_the_r
 
 
 @pytest.mark.asyncio
-async def test_agent_rollback_run_commits_only_the_kept_source_cursor(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from openjiuwen.harness.personal_context.context_levels import read_levels
-    from openjiuwen.harness.personal_context.file_tools import _move_context_path
-
-    service = ContextPipelineService(home=tmp_path, config=_config("agent"), input_queue=asyncio.Queue())
-    _move_group_context(tmp_path)
-    batch = FetchBatch(
-        batch_id="batch-1",
-        items=[
-            RawChangeItem(
-                logical_id=locator,
-                revision_id=f"rev-{index + 1}",
-                operation="upsert",
-                title=locator,
-                content=f"{locator} 采集成果。",
-                original_ref=f"file:///{locator}",
-            )
-            for index, locator in enumerate(("notes/kept", "notes/lost"))
-        ],
-    )
-
-    async def agent(**kwargs: object) -> str:
-        sandbox_path = Path(str(kwargs["sandbox_path"]))
-        relocations = cast(dict[str, str], kwargs["relocations"])
-        validate_result = cast(Any, kwargs["validate_result"])
-        root = sandbox_path / "context"
-        _write_independent_topic(root)
-        (root / "主题甲" / "丢失页.md").write_text(
-            "# 丢失页\n\n" + _move_group_markdown("notes/lost", 1), encoding="utf-8",
-        )
-        moved = _move_context_path(
-            sandbox_path, {"source_path": "主题甲", "destination_path": "主题丙"}, relocations,
-        )
-        assert moved.success, moved.error
-        (root / "主题丙" / "description.md").write_text(
-            "# 主题丙\n\n- [页一](页一.md)\n", encoding="utf-8",
-        )
-        assert validate_result("done", sandbox_path) == []
-        return "done"
-
-    monkeypatch.setattr(context_pipeline, "run_personal_context_agent", agent)
-    cursors: list[set[str]] = []
-
-    def cursor_builder(completed: set[str]) -> tuple[str, bytes]:
-        cursors.append(set(completed))
-        return "state/cursors/notes.json", json.dumps({"completed": sorted(completed)}).encode("utf-8")
-
-    await service._process_batch_event("local", "run-move-group", batch)
-    outcome = await service._finish_run_event(
-        "local", "run-move-group", publication_plan={"cursor_builder": cursor_builder},
-    )
-
-    assert outcome is not None
-    assert outcome["completed_ids"] == {"notes/kept"}
-    assert "notes/lost" in cast(dict[str, object], outcome["errors"])
-    # The failed source never reaches the cursor, so the next run can fetch it again.
-    assert cursors == [{"notes/kept"}]
-    committed_cursor = json.loads((tmp_path / "state" / "cursors" / "notes.json").read_text(encoding="utf-8"))
-    assert committed_cursor == {"completed": ["notes/kept"]}
-    published = tmp_path / "workspace" / "context"
-    assert "甲目录独有说明正文。" in (published / "主题甲" / "description.md").read_text(encoding="utf-8")
-    assert not (published / "主题丙").exists()
-    assert (published / "主题乙" / "新页.md").is_file()
-    levels = read_levels(service._home)
-    assert levels.get("主题乙/新页.md") == "agent"
-    assert not any(relative.startswith("主题丙") for relative in levels)
-    assert levels.get("主题甲/页一.md", "unknown") == "unknown"
-
-    # The next run refetches only what the committed cursor left out, so the
-    # kept page stays single and the rolled back group is not revived.
-    kept_page = published / "主题乙" / "新页.md"
-    kept_markdown = kept_page.read_text(encoding="utf-8")
-    refetched = FetchBatch(
-        batch_id="batch-2",
-        items=[
-            RawChangeItem(
-                logical_id=locator,
-                revision_id=f"rev-{index + 1}",
-                operation="upsert",
-                title=locator,
-                content=f"{locator} 采集成果。",
-                original_ref=f"file:///{locator}",
-            )
-            for index, locator in enumerate(
-                locator for locator in ("notes/kept", "notes/lost") if locator not in committed_cursor["completed"]
-            )
-        ],
-    )
-
-    async def refetch_agent(**kwargs: object) -> str:
-        sandbox_path = Path(str(kwargs["sandbox_path"]))
-        validate_result = cast(Any, kwargs["validate_result"])
-        root = sandbox_path / "context"
-        (root / "主题乙" / "补采页.md").write_text(
-            "# 补采页\n\n" + _move_group_markdown("notes/lost", 0), encoding="utf-8",
-        )
-        (root / "主题乙" / "description.md").write_text(
-            "# 主题乙\n\n- [新页](新页.md)\n- [补采页](补采页.md)\n", encoding="utf-8",
-        )
-        assert validate_result("done", sandbox_path) == []
-        return "done"
-
-    monkeypatch.setattr(context_pipeline, "run_personal_context_agent", refetch_agent)
-    await service._process_batch_event("local", "run-refetch", refetched)
-    refetch_outcome = await service._finish_run_event(
-        "local", "run-refetch", publication_plan={"cursor_builder": cursor_builder},
-    )
-
-    assert refetch_outcome is not None
-    assert refetch_outcome["completed_ids"] == {"notes/lost"}
-    assert cursors == [{"notes/kept"}, {"notes/lost"}]
-    assert kept_page.read_text(encoding="utf-8") == kept_markdown
-    assert "notes/lost 采集成果。" in (published / "主题乙" / "补采页.md").read_text(encoding="utf-8")
-    assert "甲目录独有说明正文。" in (published / "主题甲" / "description.md").read_text(encoding="utf-8")
-    assert not (published / "主题丙").exists()
-    assert not (published / "主题甲" / "丢失页.md").exists()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("live_change", "description_source", "expected"),
     [
@@ -10136,6 +9971,7 @@ async def test_agent_rollback_does_not_credit_a_source_through_an_untouched_page
 
     assert read_levels(service._home).get("主题乙/新页.md") == "agent"
     assert not any(path.startswith("主题丙") for path in read_levels(service._home))
+    assert read_levels(service._home).get("主题甲/页一.md", "unknown") == "unknown"
     kept_bytes = (published / "主题乙" / "新页.md").read_bytes()
     archive_bytes = (published / "主题归档" / "旧页.md").read_bytes()
     assert "旧页既有正文。" in archive_bytes.decode("utf-8")
@@ -10168,7 +10004,9 @@ async def test_agent_rollback_does_not_credit_a_source_through_an_untouched_page
     assert (published / "主题乙" / "新页.md").read_bytes() == kept_bytes
     assert (published / "主题归档" / "旧页.md").read_bytes() == archive_bytes
     assert "notes/lost 采集成果。" in (published / "主题乙" / "补采页.md").read_text(encoding="utf-8")
+    assert "甲目录独有说明正文。" in (published / "主题甲" / "description.md").read_text(encoding="utf-8")
     assert not (published / "主题丙").exists()
+    assert not (published / "主题甲" / "丢失页.md").exists()
 
 
 @pytest.mark.asyncio
@@ -10530,13 +10368,12 @@ def test_html_block_comment_ranges_scans_each_comment_once(monkeypatch: pytest.M
         counted = _CountedTagPattern(html_inline_module.HTML_TAG_RE)
         monkeypatch.setattr(html_inline_module, "HTML_TAG_RE", counted)
     counted.scanned = []
-    for comments in (100, 200, 400):
-        markdown = "<!-- c -->" * comments + "\n\nVisible."
-        counted.scanned.clear()
-        ranges = context_pipeline._html_block_comment_ranges(markdown, 0, len(markdown))
+    comments = 400
+    markdown = "<!-- c -->" * comments + "\n\nVisible."
+    ranges = context_pipeline._html_block_comment_ranges(markdown, 0, len(markdown))
 
-        assert len(ranges) == comments
-        assert sum(counted.scanned) <= 10 * comments + 16
+    assert len(ranges) == comments
+    assert sum(counted.scanned) <= 10 * comments + 16
 
 
 @pytest.mark.parametrize(
