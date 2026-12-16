@@ -301,8 +301,12 @@ def _remove_body(path: Path, kind: str) -> None:
 
 
 def _publication_waiting(state: Path) -> bool:
+    priority = _safe_path(state, "context_priority.lock")
+    # Creating the lock just to probe it can make the watchdog kill its own worker.
+    if not priority.exists():
+        return False
     try:
-        with FileLock(_safe_path(state, "context_priority.lock"), timeout=0, thread_local=False):
+        with FileLock(priority, timeout=0, thread_local=False):
             return False
     except Timeout:
         return True

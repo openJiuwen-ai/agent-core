@@ -106,9 +106,12 @@ class RequestParameterFallback:
         params: dict[str, Any],
         *,
         is_stream: bool,
+        before_attempt: Optional[Callable[[dict[str, Any]], Awaitable[None]]] = None,
     ) -> Any:
         scoped = is_disabled_thinking_fallback_allowed()
         if not scoped and not self._retry_without_stop:
+            if before_attempt is not None:
+                await before_attempt(params)
             return await create(**params)
 
         request_params = self.apply_cached(params)
@@ -118,6 +121,8 @@ class RequestParameterFallback:
         # Each recovery removes the fields it matches, so it can run only once.
         while True:
             try:
+                if before_attempt is not None:
+                    await before_attempt(request_params)
                 result = await create(**request_params)
             except Exception as exc:
                 if self._retry_without_stop and "stop" in request_params and self._rejects_stop(exc):
