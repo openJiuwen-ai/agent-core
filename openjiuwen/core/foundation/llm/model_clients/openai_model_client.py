@@ -942,8 +942,11 @@ class OpenAIModelClient(BaseModelClient):
             async_client = None
             try:
                 async_client = self._create_async_openai_client(timeout=timeout)
-                if timeout is not None:
-                    params["timeout"] = timeout
+                effective_timeout = (
+                    timeout if timeout is not None else self.model_client_config.timeout
+                )
+                if effective_timeout is not None:
+                    params["timeout"] = effective_timeout
                 await async_client.chat.completions.create(**params)
                 return True
             except Exception as exc:
@@ -1747,8 +1750,9 @@ class OpenAIModelClient(BaseModelClient):
 
             # Per-request timeout override; cached shared client is never rebuilt
             # just to change the timeout.
-            if timeout is not None:
-                params["timeout"] = timeout
+            effective_timeout = timeout if timeout is not None else self.model_client_config.timeout
+            if effective_timeout is not None:
+                params["timeout"] = effective_timeout
 
             # Call API
             response = await self._chat_request_fallback.call(
@@ -1944,8 +1948,9 @@ class OpenAIModelClient(BaseModelClient):
 
             # Per-request timeout override; cached shared client is never rebuilt
             # just to change the timeout.
-            if timeout is not None:
-                params["timeout"] = timeout
+            effective_timeout = timeout if timeout is not None else self.model_client_config.timeout
+            if effective_timeout is not None:
+                params["timeout"] = effective_timeout
 
             final_message = None
             if self._uses_affinity_gateway() and not output_parser:
