@@ -120,8 +120,8 @@ def bound_generated_pages(root: Path, changed_paths: set[str], documents: dict[s
                           *, source_root: Path) -> set[str]:
     """Include resolved source/related links in the budget of newly generated pages."""
     from .context_pipeline import (
-        _MANAGED_SOURCE_MARKER, _SOURCE_LINKS_START, _SOURCE_LINKS_END, _RELATED_START, _RELATED_END,
-        _TOPIC_LINKS_START, _TOPIC_LINKS_END, _managed_block_bounds, _atomic_write,
+        _SOURCE_LINKS_START, _SOURCE_LINKS_END, _RELATED_START, _RELATED_END,
+        _TOPIC_LINKS_START, _TOPIC_LINKS_END, _managed_block_bounds, _managed_source_ids, _atomic_write,
     )
 
     changed = set()
@@ -132,7 +132,7 @@ def bound_generated_pages(root: Path, changed_paths: set[str], documents: dict[s
         if page.stat().st_size <= PAGE_CHARS:
             continue
         text = page.read_text(encoding="utf-8")
-        sources = _MANAGED_SOURCE_MARKER.findall(text)
+        sources = _managed_source_ids(text)
         if len(text) <= PAGE_CHARS or len(sources) != 1 or sources[0] not in documents:
             continue
         body_heading = re.search(r"(?m)^## 正文\s*\n", text)
@@ -206,9 +206,10 @@ def _visit_count(record: dict, today: date | None = None) -> int:
 
 
 def _entry(root: Path, page: Path, records: dict) -> dict:
-    from .context_pipeline import _MANAGED_SOURCE_MARKER, _markdown_heading
+    from .context_pipeline import _managed_source_ids, _markdown_heading
     from .context_usage import _fingerprint
     from .path_safety import assert_existing_chain_is_plain
+    from .source_markdown import markdown_reference_text
 
     if not Path(os.path.abspath(page)).is_relative_to(root):
         raise ValueError("guidance evidence escaped Context")
@@ -218,9 +219,9 @@ def _entry(root: Path, page: Path, records: dict) -> dict:
     record = records.get(relative, {})
     fingerprint = _fingerprint(root, relative, {}, markdown=text)
     valid = record.get("fingerprint") == fingerprint
-    markers = _MANAGED_SOURCE_MARKER.findall(text)
+    markers = _managed_source_ids(text)
     if not markers:
-        markers = re.findall(r"(?:source-meta/|\[\[ref:)(src_[0-9a-f]{32})", text)
+        markers = re.findall(r"(?:source-meta/|\[\[ref:)(src_[0-9a-f]{32})", markdown_reference_text(text))
     return {
         "path": page, "relative": relative, "title": _markdown_heading(text, fallback=page.stem),
         "brief": _brief(text, page.stem), "sources": tuple(dict.fromkeys(markers)) or (relative,),

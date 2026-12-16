@@ -6417,11 +6417,12 @@ def test_short_reference_numbers_restart_for_each_page(tmp_path: Path) -> None:
     candidate = tmp_path / "sandbox" / "context"
     first_id = _write_atomic_source(source_root)
     second_id = _write_atomic_source(source_root, locator="https://example.test/pr/2", title="Source Two")
+    literals = "`[[ref:01]]`\n\n<!-- [[ref:9]] -->\n\n```text\n[[ref:9]]\n```\n"
     _write_context_pages(
         candidate,
         {
             "first.md": "# First\n\n[[ref:0]] then [[ref:1]].\n",
-            "second.md": "# Second\n\n[[ref:1]].\n",
+            "second.md": "# Second\n\n[[ref:1]].\n\n" + literals,
         },
     )
 
@@ -6435,7 +6436,8 @@ def test_short_reference_numbers_restart_for_each_page(tmp_path: Path) -> None:
     assert "[来源1]" in (candidate / "first.md").read_text(encoding="utf-8")
     assert "[来源2]" in (candidate / "first.md").read_text(encoding="utf-8")
     second_text = (candidate / "second.md").read_text(encoding="utf-8")
-    assert "[来源1]" in second_text
+    assert f"[来源1](../source-meta/{second_id}.md)" in second_text
+    assert second_text.endswith(literals)
     assert "[来源2]" not in second_text
 
 
@@ -6444,7 +6446,7 @@ def test_short_reference_numbers_restart_for_each_page(tmp_path: Path) -> None:
     [
         ("# Page\n\n[[ref:9]]\n", "known"),
         ("# Page\n\n[[ref:01]]\n", "known"),
-        ("# Page\n\n[[ref:x]]\n", "known"),
+        ("# Page\n\n<!-- open ` -->\n\n[[ref:x]]\n\n<!-- ` close -->\n", "known"),
         ("# Page\n\n[[ref:0]]\n", "missing"),
     ],
 )
@@ -6661,11 +6663,7 @@ def test_reference_graph_rejects_invalid_or_unrooted_context(
     assert raised.value.status == StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR
 
 
-@pytest.mark.parametrize("literal", ["`[[ref:01]]`", "```text\n[[ref:01]]\n```"])
-def test_reference_graph_rejects_malformed_short_reference_inside_code(
-    tmp_path: Path,
-    literal: str,
-) -> None:
+def test_reference_graph_distinguishes_examples_from_real_references(tmp_path: Path) -> None:
     candidate, final_context_root, source_root, source_id = _reference_graph_roots(tmp_path)
     direct_source = _source_link(
         page_relative="page.md",
@@ -6673,14 +6671,26 @@ def test_reference_graph_rejects_malformed_short_reference_inside_code(
         source_root=source_root,
         source_id=source_id,
     )
+    page = (
+        f"# Page\n\n{direct_source}\n\n"
+        "`[[ref:01]]`\n\n```text\n[[ref:01]]\n```\n\n    [[ref:01]]\n\n"
+        "<!-- [[ref:01]]; [[ref:7]]; [notes](missing.md) -->\n"
+    )
     _write_context_pages(
         candidate,
         {
             "description.md": "# Context\n\n- [Page](page.md)\n",
-            "page.md": f"# Page\n\n{direct_source}\n\n{literal}\n",
+            "page.md": page,
         },
     )
 
+    context_pipeline._validate_reference_graph(
+        candidate,
+        final_context_root=final_context_root,
+        source_root=source_root,
+        repairable=True,
+    )
+    (candidate / "page.md").write_text(page + "\n<!-- ` -->\n\n[[ref:01]]\n\n<!-- ` -->\n", encoding="utf-8")
     with pytest.raises(BaseError) as raised:
         context_pipeline._validate_reference_graph(
             candidate,

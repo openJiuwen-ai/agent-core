@@ -175,6 +175,10 @@ def test_unreported_move_matches_identity_before_reused_old_path(tmp_path: Path,
     original = f"# Old\n\nOriginal [source](../../source-meta/{source_id}.md).\n"
     if managed:
         original += f"\n<!-- personal-context-managed-source: {source_id} -->\n"
+        example = f"```markdown\n<!-- personal-context-managed-source: src_{2:032x} -->\n```\n"
+        original += "\n" + example
+        assert pipeline._managed_source_ids(original) == [source_id]
+        assert example in merge._knowledge_text(original)
     for root in (baseline, candidate, live):
         _write(root, "notes/old.md", original)
         pipeline._render_context_navigation(root)
