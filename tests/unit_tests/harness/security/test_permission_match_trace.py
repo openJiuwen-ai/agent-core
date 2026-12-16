@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from openjiuwen.harness.security.permission_engine import PermissionEngine, PermissionLevel
+from openjiuwen.harness.security.permission_engine import PermissionEngine, PermissionLevel, PermissionMatch
 
 
 def config():
@@ -23,6 +23,10 @@ def config():
         "net_guard": {"enabled": True, "defaults": "allow", "urls": {"example.com": "allow"}},
         "file_guard": {"enabled": True, "defaults": {"read": "allow", "write": "ask", "exec": "allow"}},
     }
+
+
+def test_permission_match_is_exported_from_the_public_package():
+    assert PermissionMatch.__module__ == "openjiuwen.harness.security.permission_engine.models"
 
 
 def test_explicit_and_default_network_allow_have_distinct_provenance():
