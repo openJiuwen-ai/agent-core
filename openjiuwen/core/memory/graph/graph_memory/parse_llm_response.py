@@ -18,6 +18,7 @@ from openjiuwen.core.memory.graph.extraction.extraction_models import EntityDecl
 
 MATCH_ISO_DATETIME = re.compile(
     r"([0-9]{1,4})-([0-9]{1,2})-([0-9]{1,2})T([0-9]{1,2}):([0-9]{1,2}):([0-9]{1,2})"
+    r"(?:[.,][0-9]+)?"
     r"(?:(Z|z)|([-+])([0-9]{1,2}):([0-9]{1,2}))?"
 )
 
