@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from openjiuwen.agent_teams.team_workspace.workspace_cache import WorkspaceCache
     from openjiuwen.agent_teams.tools.member_options import MemberAgentTemplate, MemberBuiltinModel
 
+from openjiuwen.agent_teams._member_io import MemberPreparationCancelled, finish_member_io
 from openjiuwen.agent_teams.context import get_session_id
 from openjiuwen.agent_teams.i18n import t
 from openjiuwen.agent_teams.interaction.bridge_protocol import BridgeProtocolAdapter
@@ -1286,13 +1287,8 @@ class TeamBackend:
 
         try:
             await self._spawn_and_publish(member_name, on_created)
-        except Exception:
-            await self.db.member.try_transition_member_status(
-                member_name,
-                self.team_name,
-                MemberStatus.STARTING,
-                MemberStatus.UNSTARTED,
-            )
+        except (Exception, MemberPreparationCancelled):
+            await self._rollback_member_claim(member_name, MemberStatus.STARTING, MemberStatus.UNSTARTED)
             raise
 
         return True
@@ -1321,6 +1317,13 @@ class TeamBackend:
         current = await self.db.member.get_member_status(self.team_name, member_name)
         return await self._recover_from(member_name, current)
 
+    async def _rollback_member_claim(
+        self, member_name: str, claimed: MemberStatus, source: MemberStatus,
+    ) -> None:
+        await finish_member_io(
+            self.db.member.try_transition_member_status(member_name, self.team_name, claimed, source)
+        )
+
     async def _recover_from(self, member_name: str, current: str | None) -> bool:
         """Claim ``member_name`` out of its already-read status ``current`` and restart it.
 
@@ -1348,6 +1351,9 @@ class TeamBackend:
 
         try:
             restarted = await self._on_member_restarted(member_name)
+        except MemberPreparationCancelled:
+            await self._rollback_member_claim(member_name, MemberStatus.RESTARTING, source)
+            raise
         except Exception as exc:
             team_logger.error("Failed to recover member {}: {}", member_name, exc)
             restarted = False
