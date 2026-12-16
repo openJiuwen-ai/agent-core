@@ -327,6 +327,7 @@ class SkillAuthorizationRail(BaseInterruptRail):
         session_config_merger: SessionConfigMerger | None = None,
         scene_bypass: SceneBypass | None = None,
         agent_scope_id: str = MAIN_AGENT_SCOPE_ID,
+        deny_config_provider: Callable[[], Mapping[str, Any] | None] | None = None,
     ) -> None:
         super().__init__(tool_names=[SKILL_TOOL_NAME, SKILL_COMPLETE_TOOL_NAME])
         self._engine = engine
@@ -348,6 +349,7 @@ class SkillAuthorizationRail(BaseInterruptRail):
         )
         self._scene_bypass = scene_bypass
         self._agent_scope_id = agent_scope_id
+        self._deny_config_provider = deny_config_provider
         # Skill 目录 -> ((permission 指纹, SKILL.md 指纹, trust), Manifest|None)；任一变化重校验。
         self._manifest_cache: dict[
             str,
@@ -830,7 +832,44 @@ class SkillAuthorizationRail(BaseInterruptRail):
         兼容同步与 async 两种契约（dev-stable 注入的旧引擎为同步实现），
         同步返回值直接解包、可 await 结果再 await。
         两侧都不传 ``include_external_directory``（d3 裁决）。
+
+        ``deny_config_provider`` 注入时优先以其返回值作为 one-off config 裁决，
+        使子 Agent 门禁可见成员级权限 overlay（issue #8372）。非 DENY 时继续
+        fall-through 到 ``permission_key`` / engine 路径，避免全局 deny 被绕过。
         """
+        if self._deny_config_provider is not None:
+            try:
+                deny_cfg = self._deny_config_provider()
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "[skill_authorization] deny_config_provider read failed",
+                    exc_info=True,
+                )
+                return _POLICY_EVALUATION_FAILED
+            if deny_cfg:
+                try:
+                    from agent_shield.tool_permission import (
+                        PermissionLevel as _ShieldPermissionLevel,
+                        get_permission_manager,
+                    )
+
+                    level, matched_rule = (
+                        await get_permission_manager().evaluate_global_policy_directly(
+                            SKILL_TOOL_NAME,
+                            tool_args,
+                            config=deny_cfg,
+                        )
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "[skill_authorization] gate deny_config evaluation failed",
+                        exc_info=True,
+                    )
+                    return _POLICY_EVALUATION_FAILED
+                if level == _ShieldPermissionLevel.DENY:
+                    return str(matched_rule or "tiered_policy")
+                # Non-DENY: fall through to permission_key / engine path
+                # so global deny rules are not bypassed.
         if self._permission_key:
             try:
                 from agent_shield.tool_permission import (
