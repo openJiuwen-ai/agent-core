@@ -7,7 +7,7 @@ from typing import AsyncIterator, ClassVar, Dict, Any, Literal, Set
 
 import aiohttp
 from oauthlib.common import urlencode
-from pydantic import Field, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError, build_error
@@ -23,6 +23,11 @@ from openjiuwen.core.foundation.tool.service_api.api_param_mapper import APIPara
 from openjiuwen.core.foundation.tool.service_api.response_parser import ParserRegistry
 from openjiuwen.core.runner.callback import trigger
 from openjiuwen.core.runner.callback.events import ToolCallEvents
+
+
+def _input_schema(params: Dict[str, Any] | type[BaseModel]) -> Dict[str, Any]:
+    """Read parameter metadata without replacing the model used to validate requests."""
+    return params if isinstance(params, dict) else params.model_json_schema()
 
 
 class RestfulApiCard(ToolCard):
@@ -80,8 +85,7 @@ class RestfulApiCard(ToolCard):
             )
 
         # Get schema properties
-        schema = self.input_params if isinstance(self.input_params, dict) else {}
-        properties = schema.get("properties", {})
+        properties = _input_schema(self.input_params).get("properties", {})
 
         # Find which parameters are marked as path parameters
         schema_path_params = set()
@@ -169,7 +173,7 @@ class RestfulApi(Tool):
         if not card.input_params:
             return result
 
-        schema = card.input_params if isinstance(card.input_params, dict) else {}
+        schema = _input_schema(card.input_params)
         properties = schema.get("properties", {})
         required_fields = schema.get("required", [])
 
