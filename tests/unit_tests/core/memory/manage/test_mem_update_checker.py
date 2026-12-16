@@ -233,6 +233,115 @@ class TestMemUpdateChecker:
             assert results[0].id == "1"
             assert results[0].status == MemoryStatus.ADD
 
+    @pytest.mark.asyncio
+    async def test_check_falls_back_to_add_when_parser_returns_none(
+        self, checker, mock_model_client, mock_prompt_applier
+    ):
+        """Real JsonOutputParser returns None on invalid JSON; check must not drop new memories."""
+        new_memories = {"1": "I like reading"}
+        old_memories = {"2": "I enjoy books"}
+
+        mock_response = Mock()
+        mock_response.content = "not valid json"
+        mock_model_client.invoke.return_value = mock_response
+
+        results = await checker.check(new_memories, old_memories, mock_model_client, retries=2)
+
+        assert len(results) == 1
+        assert results[0].id == "1"
+        assert results[0].content == "I like reading"
+        assert results[0].status == MemoryStatus.ADD
+
+    @pytest.mark.asyncio
+    async def test_check_does_not_duplicate_items_after_partial_validation_failure(
+        self, checker, mock_model_client, mock_prompt_applier
+    ):
+        """A partial validation failure on attempt 1 must not leak stale items into attempt 2."""
+        new_memories = {"1": "New fact A", "2": "New fact B"}
+        old_memories = {"old1": "Old fact"}
+
+        mock_response = Mock()
+        mock_response.content = "[]"
+        mock_model_client.invoke.return_value = mock_response
+
+        valid_first = {
+            "info_id": "1",
+            "info_text": "New fact A",
+            "result": "conflicting",
+            "related_infos": {"old1": "Old fact"},
+        }
+        invalid_second = {"info_id": "2", "result": "invalid_enum_value"}
+        valid_second = {
+            "info_id": "2",
+            "info_text": "New fact B",
+            "result": "none",
+            "related_infos": {},
+        }
+
+        with patch("openjiuwen.core.memory.manage.update.mem_update_checker.JsonOutputParser") as mock_parser_class:
+            mock_parser = Mock()
+            mock_parser.parse = AsyncMock(side_effect=[[valid_first, invalid_second], [valid_first, valid_second]])
+            mock_parser_class.return_value = mock_parser
+
+            results = await checker.check(new_memories, old_memories, mock_model_client, retries=2)
+
+        add_ids = [r.id for r in results if r.status == MemoryStatus.ADD]
+        del_ids = [r.id for r in results if r.status == MemoryStatus.DELETE]
+        assert add_ids == ["1", "2"]
+        assert del_ids == ["old1"]
+
+    @pytest.mark.asyncio
+    async def test_check_falls_back_to_add_when_parser_returns_empty_list(
+        self, checker, mock_model_client, mock_prompt_applier
+    ):
+        """An empty list response from the LLM must retry and fall back to ADD instead of dropping memories."""
+        new_memories = {"1": "I like reading"}
+        old_memories = {"2": "I enjoy books"}
+
+        mock_response = Mock()
+        mock_response.content = "[]"
+        mock_model_client.invoke.return_value = mock_response
+
+        with patch("openjiuwen.core.memory.manage.update.mem_update_checker.JsonOutputParser") as mock_parser_class:
+            mock_parser = Mock()
+            mock_parser.parse = AsyncMock(return_value=[])
+            mock_parser_class.return_value = mock_parser
+
+            results = await checker.check(new_memories, old_memories, mock_model_client, retries=2)
+
+        assert mock_model_client.invoke.call_count == 2
+        assert len(results) == 1
+        assert results[0].id == "1"
+        assert results[0].content == "I like reading"
+        assert results[0].status == MemoryStatus.ADD
+
+    @pytest.mark.asyncio
+    async def test_check_falls_back_to_add_when_parser_returns_partial_results(
+        self, checker, mock_model_client, mock_prompt_applier
+    ):
+        """Partial results missing some new_memories IDs must retry and fall back to ADD."""
+        new_memories = {"1": "I like reading", "2": "I live in Shanghai"}
+        old_memories = {"old1": "I enjoy books"}
+
+        mock_response = Mock()
+        mock_response.content = '[{"info_id": "1", "info_text": "I like reading", "result": "none", "related_infos": {}}]'
+        mock_model_client.invoke.return_value = mock_response
+
+        with patch("openjiuwen.core.memory.manage.update.mem_update_checker.JsonOutputParser") as mock_parser_class:
+            mock_parser = Mock()
+            mock_parser.parse = AsyncMock(
+                return_value=[{"info_id": "1", "info_text": "I like reading", "result": "none", "related_infos": {}}]
+            )
+            mock_parser_class.return_value = mock_parser
+
+            results = await checker.check(new_memories, old_memories, mock_model_client, retries=2)
+
+        assert mock_model_client.invoke.call_count == 2
+        assert [(r.id, r.status) for r in results] == [
+            ("1", MemoryStatus.ADD),
+            ("2", MemoryStatus.ADD),
+        ]
+
     @staticmethod
     def test_format_input_function():
         """Test the _format_input helper function."""
