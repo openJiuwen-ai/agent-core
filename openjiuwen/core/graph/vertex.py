@@ -243,13 +243,15 @@ class Vertex(AsyncAtomicNode, StreamConsumer):
         if max_retries < 0:
             return await self._run_executable(ability, is_subgraph, config, event)
 
+        # timeout <= 0 disables the node timeout (NodeSpec.timeout): wait_for(None) awaits the
+        # executable inline and never raises TimeoutError, so retries then only cover failures
+        # raised by the executable itself.
+        wait_timeout = timeout if (timeout and timeout > 0) else None
         for attempt in range(max_retries + 1):
             try:
-                if timeout < 0:
-                    return await self._run_executable(ability, is_subgraph, config, event)
                 return await asyncio.wait_for(
                     self._run_executable(ability, is_subgraph, config, event),
-                    timeout=timeout,
+                    timeout=wait_timeout,
                 )
             except GraphInterrupt:
                 raise

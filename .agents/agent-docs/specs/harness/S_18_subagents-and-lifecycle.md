@@ -18,7 +18,7 @@ author_email: yangzequ1@huawei.com
 |---|---|
 | 类型 | spec |
 | 关联模块 | `openjiuwen/harness/subagents/`（9 文件）、`openjiuwen/harness/tools/cua/`、`openjiuwen/harness/subagent_lifecycle.py`、`openjiuwen/harness/manifest/harness_elements.py`（subagent 构建器） |
-| 最近一次修订日期 | 2026-12-10 |
+| 最近一次修订日期 | 2026-12-15 |
 | 关联 feature | F_05_browser-task-integrity、F_07_browser-jev-policy、F_08_browser-jev-handover、F_09_browser-runtime-phase-contract、F_10_browser-runtime-simplification、F_11_browser-p0-closure、F_12_browser-jev-shared-observation、F_13_browser-local-decision-loop、F_14_browser-model-usage-summary、F_20_react-iteration-limit、F_21_cua-desktop-subagent |
 
 ## 范围 / 边界
@@ -51,6 +51,30 @@ Browser 的完整工具、Rails、运行时与宿主接入统一见
 - 异步运行时（spawn/wait/status/snapshot）—— `S_10`。
 - 子代理工具面（`SubagentSpawnTool` 等）—— `S_05`。
 - manifest catalog 注册（`S_12`）与 rail 挂载（`S_04`）。
+
+## 构建前的扩展事件
+
+宿主在创建或重载时调用 `openjiuwen.harness.subagent_compose.compose_subagent_specs`，按下表顺序触发两个独立事件。每次均从当前预制声明重新计算名单。两个事件仅匹配空模式，CORE 默认返回空变更。
+
+| 事件 | 输入 | 输出与约束 |
+|---|---|---|
+| `subagent.dispose` | `SubagentDisposeInput(language, names)`，仅列出可移除的预制名 | `SubagentDisposeOutput.names` 为各处理器请求移除的名称并集（`frozenset[str]`）。宿主只移除原名单中的预制项。 |
+| `subagent.register` | `SubagentRegisterInput(language, names)`，列出删除后保留的名称与宿主预留的名称 | `SubagentRegisterOutput.specs` 只包含新增声明（`tuple[SubAgentSpec, ...]`）。 |
+
+1. 扩展通过 `subagent_dispose_handler(["plan_agent"])` 和 `subagent_register_handler(["override_plan_agent/agent"])` 分别注册。两者也支持原有的关键字参数 `remove=` 和 `add=`。两个处理器先调用 `next_handler`，再追加各自的请求。注册顺序不改变事件先后，同名替换须先移除可删除的预置项。宿主通过 `reserved_names` 预留稍后注入的名称，只在注册阶段校验占用。Swarm 只在当前模式允许且配置启用时预留 `general-purpose`，该名称不进入可删除名单。
+2. `add` 接受 `SubAgentSpec` 或包内声明目录，路径加载见 [S_13](S_13_resources-packages.md)。标准处理器按包标记新增项来源。加载或名称校验失败时，仅丢弃当前处理器的这一批新增声明。已完成的删除和其他处理器的注册结果继续生效，包括同一包中的其他处理器。
+3. 总线跳过异常或输出非法的单个处理器。若整个事件触发失败或返回错误类型，宿主只跳过该事件。删除失败时，注册事件收到原名单的占用名。注册失败时，宿主沿用删除后的名单，同名替换失败会使该名称空缺。异步取消继续向上传播。无总线时直接沿用输入。
+4. 仅最终名单进入构建。预制构建错误继续抛出，扩展项构建失败时丢弃该项。
+5. 热重载以最新声明为准。声明保持一致时保留已绑定的实例，移除或替换时同时清理对应能力、加载记录和待登记项。比较时忽略自动生成的卡片 ID，保留显式 ID、工具和 Rail 声明参数，以及 Provider 从上下文解析的实际配置。对声明直接引用的工具和 Rail 的 Python 文件，使用实际编译的源码摘要判断内容变化。路径与类名相同但内容发生变化时，后续派发使用新实现。补充来源时保留 Provider 原对象。新增和替换项在初始化时通过 `agent.register` 登记。已派发的任务继续运行。回归依据见[子智能体热重载修复记录](../../bugfix/harness/B_20261214_1722_subagent-hot-reload.md)。
+6. 常驻模式的 `subagent_list` 在实例与容量信息之外返回 `available_types`。其中 `subagent_spawn` 和 `task_tool` 分别列出当前可派发的类型名，空分组保留为空数组。模型可见文本使用同次查询的结果。停用类型后，仍存活或已关闭的实例继续按原规则展示。
+7. 扩展注册的子智能体优先使用显式配置的 `sys_operation`。未指定操作环境和工作区时，沿用父级当前的操作环境，各次派发的技能和产物仍存放在独立的 `sub_agents/<subsession_id>` 目录。单独指定工作区时，使用受宿主权限约束的独立操作环境。预置和专家子代理沿用各自原有的派发规则。
+
+### 已加载专家与同名扩展
+
+1. 专家模板的子代理随模板加载和卸载。`subagent.dispose` 只接收宿主可移除的预置名，不能删除专家配置。
+2. 专家生效后，扩展在热重载时可以提供同名实现。每个名称只派发到一份配置。撤销覆盖后，仍在使用的专家恢复原配置。若先卸载专家，保留有效的扩展实现，后续撤销扩展时不再恢复该专家。
+3. 加载专家时仍按 [S_13](S_13_resources-packages.md) 执行重名检查与整批失败回滚。只有成功加载的模板可以参与后续恢复。
+4. 同名扩展的 `agent.register` 被拒绝或抛出异常时，仍在使用的专家子代理继续可派发。此规则只保护已绑定的专家，不恢复已被 `subagent.dispose` 移除的预置项。
 
 ## 不变量
 
@@ -428,7 +452,7 @@ are unchanged. Swarm explicitly configures action=0.50 and target=0.60.
 LLM recovery can prepare a short local objective and observed bindings through the existing
 optional phase mechanism; no runtime-generated business plan or compulsory phase step.
 Observation handoff and local candidate continuity follow S_05 and
-[F_21](../features/F_21_browser-decision-observation-handoff.md).
+[F_21](../../features/harness/F_21_browser-decision-observation-handoff.md).
 
 
 ### Normal local intent handoff (2026-10-09)

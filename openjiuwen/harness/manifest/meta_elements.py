@@ -9,7 +9,9 @@ paths against ``context.extras["source_root"]`` (default ``"."``).
 
 from __future__ import annotations
 
+import hashlib
 import importlib
+import importlib.machinery
 import importlib.util
 import inspect
 import sys
@@ -17,7 +19,7 @@ import threading
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from types import ModuleType
+from types import CodeType, ModuleType
 from typing import Any
 
 from openjiuwen.core.single_agent.rail.base import AgentRail
@@ -34,6 +36,7 @@ RAIL_ENTRY_POINT = "harness.rail.entry_point"
 TOOL_FILE = "harness.tool.file"
 TOOL_IMPORT = "harness.tool.import"
 TOOL_ENTRY_POINT = "harness.tool.entry_point"
+SUBAGENT_SOURCE_HASHES_KEY = "_subagent_source_hashes"
 
 # Serializes file-provider loads that mutate process-global import state
 # (sys.path / sys.modules / parent-module attrs). Without it, two concurrent
@@ -98,11 +101,27 @@ def _canonical_extension_module_name(path: Path, package_root: Path | None) -> s
     return f"{base}." + ".".join(parts)
 
 
+class _SubagentSourceLoader(importlib.machinery.SourceFileLoader):
+    """Compile the exact source used for the sub-agent registration fingerprint."""
+
+    def __init__(self, name: str, path: str, hashes: list[bytes]) -> None:
+        super().__init__(name, path)
+        self._hashes = hashes
+
+    def get_code(self, fullname: str) -> CodeType:
+        # A package reload can preserve both file size and the pyc timestamp.
+        path = self.get_filename(fullname)
+        source = self.get_data(path)
+        self._hashes.append(hashlib.sha256(source).digest())
+        return self.source_to_code(source, path)
+
+
 def _load_class_from_file(
     file_path: str | Path,
     class_name: str | None,
     *,
     package_root: Path | None = None,
+    source_hashes: list[bytes] | None = None,
 ) -> type[Any]:
     path = Path(file_path).expanduser().resolve()
     if not path.is_file():
@@ -112,7 +131,10 @@ def _load_class_from_file(
 
     canonical_name = _canonical_extension_module_name(path, package_root)
     module_name = canonical_name or f"_openjiuwen_resource_{path.stem}_{uuid.uuid4().hex}"
-    spec = importlib.util.spec_from_file_location(module_name, path)
+    loader = None
+    if source_hashes is not None and path.suffix == ".py":
+        loader = _SubagentSourceLoader(module_name, str(path), source_hashes)
+    spec = importlib.util.spec_from_file_location(module_name, path, loader=loader)
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load Plugin Python file: {path}")
     module = importlib.util.module_from_spec(spec)
@@ -487,15 +509,25 @@ def _build_rail_from_file(params: dict[str, Any], context: Any) -> Any:
         resolved,
         class_name,
         package_root=_source_root(context),
+        source_hashes=(getattr(context, "extras", None) or {}).get(SUBAGENT_SOURCE_HASHES_KEY),
     )
-    factory = getattr(rail_cls, "from_plugin_context", None)
-    rail = factory(params=p, context=context) if callable(factory) else rail_cls(**p)
-    if inspect.isawaitable(rail):
-        if inspect.iscoroutine(rail):
-            rail.close()
-        raise TypeError("File rail from_plugin_context must be synchronous")
-    if not isinstance(rail, AgentRail):
-        raise TypeError(f"Resolved rail is not an AgentRail: {resolved} (got {type(rail).__name__})")
+
+    def construct() -> AgentRail:
+        factory = getattr(rail_cls, "from_plugin_context", None)
+        rail = factory(params=dict(p), context=context) if callable(factory) else rail_cls(**p)
+        if inspect.isawaitable(rail):
+            if inspect.iscoroutine(rail):
+                rail.close()
+            raise TypeError("File rail from_plugin_context must be synchronous")
+        if not isinstance(rail, AgentRail):
+            raise TypeError(f"Resolved rail is not an AgentRail: {resolved} (got {type(rail).__name__})")
+        return rail
+
+    rail = construct()
+    if not callable(getattr(rail, "fork_for_agent", None)):
+        # A sub-agent declaration is built once and reused for every run. Give
+        # each run its own instance so a package rail's state is not shared.
+        rail.fork_for_agent = construct
     return rail
 
 
@@ -533,6 +565,7 @@ def _build_tool_from_file(params: dict[str, Any], context: Any) -> Any:
         resolved,
         class_name,
         package_root=_source_root(context),
+        source_hashes=(getattr(context, "extras", None) or {}).get(SUBAGENT_SOURCE_HASHES_KEY),
     )
     return tool_cls(**p)
 
