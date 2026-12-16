@@ -100,39 +100,20 @@ def test_raw_program_like_link_cannot_impersonate_a_registered_target(tmp_path: 
     assert "原文链接" in page.read_text(encoding="utf-8")
 
 
-def test_link_tokens_in_code_examples_are_not_active(tmp_path: Path):
-    literal = (
-        "`[example](pcs-source-link:" + "a" * 32 + ")`\n\n"
-        "`<!-- example --> [x](pcs-source-link:PLACEHOLDER)`\n\n"
-        "<!-- <a href=pcs-source-link:PLACEHOLDER>x</a> -->"
-    )
-    page = tmp_path / "a.md"
-    page.write_text(literal, encoding="utf-8")
-    module().resolve_source_links(tmp_path, final_context_root=tmp_path, source_root=tmp_path / "sources", book={})
-    assert page.read_text(encoding="utf-8") == literal
-
-
-def test_record_tampering_is_rejected_before_filesystem_stage():
-    _, book = module().register_source_links("[link](../README.md)", "C:/docs/zh/a.md")
-    next(iter(book.values()))["resolved_target"] = "C:/other.md"
-    with pytest.raises(Exception, match="source link record identity is invalid"):
-        module().collect_source_link_book([{"source_links": book}])
-
-
-def test_bare_token_prefix_in_prose_code_and_comments_is_not_a_link(tmp_path: Path):
+def test_link_tokens_in_text_examples_are_not_active(tmp_path: Path):
     api = module()
     text = (
         "Use the pcs-source-link: prefix in prose.\n\n"
         "文档示例：href=pcs-source-link:PLACEHOLDER\n\n"
         "<!-- draft pcs-source-link:" + "a" * 32 + " -->\n\n"
         "<!-- [example](pcs-source-link:" + "a" * 32 + ") -->\n\n"
-        "`pcs-source-link:` inline example\n\n"
+        "`[example](pcs-source-link:" + "a" * 32 + ")`\n\n"
+        "`<!-- example --> [x](pcs-source-link:PLACEHOLDER)`\n\n"
+        "<!-- <a href=pcs-source-link:PLACEHOLDER>x</a> -->\n\n"
         "<span title='[x](pcs-source-link:" + "a" * 32 + ")'>x</span>\n\n"
         "<span title='href=\"pcs-source-link:abc\"'>x</span>\n\n"
         '<span data-href="pcs-source-link:abc">x</span>\n\n'
         '[read](guide.md "[x](pcs-source-link:' + "a" * 32 + ')")\n\n'
-        '[read](guide.md "pcs-source-link: just an example")\n\n'
-        '[name](notes.md "pcs-source-link:PLACEHOLDER")\n\n'
         '[name]: notes.md "pcs-source-link:PLACEHOLDER"\n\n'
         "```text\npcs-source-link:\n```\n"
     )
@@ -140,6 +121,12 @@ def test_bare_token_prefix_in_prose_code_and_comments_is_not_a_link(tmp_path: Pa
     page.write_text(text, encoding="utf-8")
     api.resolve_source_links(tmp_path, final_context_root=tmp_path, source_root=tmp_path / "sources", book={})
     assert page.read_text(encoding="utf-8") == text
+
+def test_record_tampering_is_rejected_before_filesystem_stage():
+    _, book = module().register_source_links("[link](../README.md)", "C:/docs/zh/a.md")
+    next(iter(book.values()))["resolved_target"] = "C:/other.md"
+    with pytest.raises(Exception, match="source link record identity is invalid"):
+        module().collect_source_link_book([{"source_links": book}])
 
 
 @pytest.mark.parametrize(

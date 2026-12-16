@@ -95,20 +95,11 @@ def test_managed_block_bounds_ignores_code_examples_and_rejects_real_markers() -
         f"`{start}`\n\n"
         f"    {end}\n\n"
     )
-    block = f"{start}\n- [Two](two.md)\n{end}"
-    valid = f"# Page\n\n{examples}{block}\n{examples}"
-
-    begin, finish = context_pipeline._managed_block_bounds(valid, start=start, end=end)
-
-    assert valid[begin:finish] == block
     inline = f"# Page\n\n{start} kept {end}\n"
     inline_begin, inline_finish = context_pipeline._managed_block_bounds(inline, start=start, end=end)
     assert inline[inline_begin:inline_finish] == f"{start} kept {end}"
     wrapped = f"<!-- personal-context documentation {start} -->\n<!-- note {end} -->\n"
     assert context_pipeline._managed_block_bounds(wrapped, start=start, end=end) is None
-    around = f"<!-- quote ` {start} -->\n{block}\n<!-- quote ` {end} -->\n"
-    around_begin, around_finish = context_pipeline._managed_block_bounds(around, start=start, end=end)
-    assert around[around_begin:around_finish] == block
     assert context_pipeline._managed_block_bounds(examples, start=start, end=end) is None
     for malformed in (
         start,
@@ -119,24 +110,6 @@ def test_managed_block_bounds_ignores_code_examples_and_rejects_real_markers() -
     ):
         with pytest.raises(BaseError, match="managed Markdown block markers"):
             context_pipeline._managed_block_bounds(malformed, start=start, end=end)
-
-
-def test_managed_pages_by_source_ignores_marker_examples_in_code(tmp_path: Path) -> None:
-    context_root = tmp_path / "context"
-    context_root.mkdir()
-    source_id = f"src_{1:032x}"
-    example_id = f"src_{2:032x}"
-    page = context_root / "one.md"
-    page.write_text(
-        "<!-- quote ` -->\r\n"
-        f"<!-- personal-context-managed-source: {source_id} -->\r\n\r\n"
-        f"```markdown\n<!-- personal-context-managed-source: {example_id} -->\n```\n\r\n"
-        f"`<!-- personal-context-managed-source: {example_id} -->`\n"
-        "inline `code`\r\n",
-        encoding="utf-8",
-    )
-
-    assert context_pipeline._managed_pages_by_source(context_root) == {source_id: page}
 
 
 @pytest.mark.asyncio

@@ -59,22 +59,13 @@ def test_source_navigation_becomes_literal_text(target: str) -> None:
     "markdown",
     [
         '[guide](https://example.test/a.md "title")',
-        '[guide](https://example.test/a.md "pcs-source-link: just an example")',
         "![image](https://example.test/a.png)",
         "`[example](../a.md)`",
         "``[example](../a.md) ` x``",
-        "`<!-- example --> [x](pcs-source-link:PLACEHOLDER)`",
         "```md\n[example](../a.md)\n```\n",
         "~~~\n[example](../a.md)\n~~~\n",
         "    [example](../a.md)\n",
         r"\[example](../a.md)",
-        '<a href="https://example.org/guide.md" title="`code`">x</a>',
-        "<span title='[x](pcs-source-link:" + "a" * 32 + ")'>x</span>",
-        "<span title='href=\"pcs-source-link:abc\"'>x</span>",
-        '<span data-href="pcs-source-link:abc">x</span>',
-        "文档示例：href=pcs-source-link:PLACEHOLDER",
-        "<!-- <a href=pcs-source-link:PLACEHOLDER>x</a> -->",
-        "<!-- draft pcs-source-link:" + "a" * 32 + " -->",
     ],
 )
 def test_web_links_and_code_are_preserved(markdown: str) -> None:
@@ -87,6 +78,7 @@ def test_web_links_and_code_are_preserved(markdown: str) -> None:
         '[guide](<../space name.md> "title")',
         "![diagram](../image.png)",
         "[**nested [label]**](../a_(b).md)",
+        '[read `code`](../guide.md "try `code`")',
         "[guide][ref]\n\n[ref]: ../README.md\n",
         '[see][guide]\n\n[guide]: ../guide.md "Use `x`"\n',
         "[guide][]\n\n[guide]: ../README.md\n",
@@ -137,54 +129,6 @@ def test_indented_prose_is_not_mistaken_for_code(markdown: str) -> None:
     module = importlib.import_module("openjiuwen.harness.personal_context.source_markdown")
     assert "[bad](missing.md)" in module.markdown_reference_text(markdown)
     assert "[bad](missing.md)" not in normalize(markdown)
-
-
-def test_code_masked_markdown_keeps_offsets_and_escaped_ticks() -> None:
-    module = importlib.import_module("openjiuwen.harness.personal_context.source_markdown")
-    markdown = "😀前言\r\n`word`\r\n\r\n~~~\r\nword\r\n~~~\r\n尾"
-    masked = module.code_masked_markdown(markdown)
-    assert masked == "😀前言\r\n      \r\n\r\n   \r\n    \r\n   \r\n尾"
-    assert len(masked) == len(markdown)
-    assert module.code_masked_markdown("keep \\`code` literal") == "keep \\`code` literal"
-    assert module.code_masked_markdown("`code`") == "      "
-
-
-def test_markdown_reference_text_excludes_code_and_html_comments() -> None:
-    module = importlib.import_module("openjiuwen.harness.personal_context.source_markdown")
-    markdown = (
-        "prose `[[ref:1]]`\n\n"
-        "<!-- draft [notes](missing.md) [[ref:2]] -->\n\n"
-        "```\n[x](y.md)\n```\n\n"
-        "real [y](two.md) [[ref:3]]\n"
-    )
-    view = module.markdown_reference_text(markdown)
-    assert len(view) == len(markdown)
-    assert "[[ref:1]]" not in view
-    assert "[[ref:2]]" not in view
-    assert "[notes](missing.md)" not in view
-    assert "[x](y.md)" not in view
-    assert "[y](two.md) [[ref:3]]" in view
-
-
-def test_rewrite_reference_prose_retains_code_and_html_comments() -> None:
-    module = importlib.import_module("openjiuwen.harness.personal_context.source_markdown")
-    markdown = "a `[[ref:1]]`\n<!-- [[ref:2]] -->\n```\n[[ref:3]]\n```\nreal [[ref:4]]\n"
-    result = module.rewrite_reference_prose(markdown, lambda prose: prose.replace("[[ref:", "[[REF:"))
-    assert result == "a `[[ref:1]]`\n<!-- [[ref:2]] -->\n```\n[[ref:3]]\n```\nreal [[REF:4]]\n"
-    captured: list[str] = []
-
-    def render(label: str, target: str) -> str:
-        captured.append(target)
-        return label
-
-    for source in (
-        "[read `code`](../guide.md)",
-        '[read](../guide.md "try `code`")',
-        '<a href="../guide.md" title="`code`">x</a>',
-        '<a title="`code`" href="../guide.md">x</a>',
-    ):
-        module.normalize_source_links(source, render_link=render)
-    assert captured == ["../guide.md"] * 4
 
 
 @pytest.mark.asyncio

@@ -2512,8 +2512,8 @@ def test_agent_managed_source_marker_keeps_code_examples(tmp_path: Path) -> None
     managed_page = candidate / "旧主题" / "来源页.md"
     managed_page.write_text(
         managed_page.read_text(encoding="utf-8")
-        + "\n```markdown\n<!-- personal-context-managed-source: src_PLACEHOLDER -->\n```\n\n"
-        + f"`<!-- personal-context-managed-source: {second_source_id} -->`\n",
+        + "\n<!-- note ` -->\n\n```markdown\n<!-- personal-context-managed-source: src_PLACEHOLDER -->\n```\n\n"
+        + f"`<!-- personal-context-managed-source: {second_source_id} -->`\n\n<!-- note ` -->\n",
         encoding="utf-8",
     )
 
@@ -6443,11 +6443,12 @@ def test_short_reference_numbers_restart_for_each_page(tmp_path: Path) -> None:
     candidate = tmp_path / "sandbox" / "context"
     first_id = _write_atomic_source(source_root)
     second_id = _write_atomic_source(source_root, locator="https://example.test/pr/2", title="Source Two")
+    literals = "`[[ref:01]]`\n\n<!-- [[ref:9]] -->\n\n```text\n[[ref:9]]\n```\n"
     _write_context_pages(
         candidate,
         {
             "first.md": "# First\n\n[[ref:0]] then [[ref:1]].\n",
-            "second.md": "# Second\n\n[[ref:1]].\n",
+            "second.md": "# Second\n\n[[ref:1]].\n\n" + literals,
         },
     )
 
@@ -6461,35 +6462,9 @@ def test_short_reference_numbers_restart_for_each_page(tmp_path: Path) -> None:
     assert "[来源1]" in (candidate / "first.md").read_text(encoding="utf-8")
     assert "[来源2]" in (candidate / "first.md").read_text(encoding="utf-8")
     second_text = (candidate / "second.md").read_text(encoding="utf-8")
-    assert "[来源1]" in second_text
+    assert f"[来源1](../source-meta/{second_id}.md)" in second_text
+    assert second_text.endswith(literals)
     assert "[来源2]" not in second_text
-
-
-def test_short_reference_resolution_keeps_code_and_comment_examples(tmp_path: Path) -> None:
-    final_context_root = tmp_path / "workspace" / "context"
-    source_root = tmp_path / "workspace" / "source-meta"
-    candidate = tmp_path / "sandbox" / "context"
-    source_id = _write_atomic_source(source_root)
-    page = candidate / "page.md"
-    page.parent.mkdir(parents=True)
-    page.write_text(
-        "# Page\n\n[[ref:0]]\n\n`[[ref:9]]` and `[[ref:01]]`\n\n"
-        "<!-- [[ref:9]] -->\n\n```text\n[[ref:9]]\n```\n",
-        encoding="utf-8",
-    )
-
-    context_pipeline._resolve_short_references(
-        candidate,
-        final_context_root=final_context_root,
-        source_root=source_root,
-        alias_targets={"[[ref:0]]": source_id},
-    )
-
-    text = page.read_text(encoding="utf-8")
-    assert f"[来源1](../source-meta/{source_id}.md)" in text
-    assert "`[[ref:9]]` and `[[ref:01]]`" in text
-    assert "<!-- [[ref:9]] -->" in text
-    assert "```text\n[[ref:9]]\n```" in text
 
 
 @pytest.mark.parametrize(
@@ -6714,21 +6689,7 @@ def test_reference_graph_rejects_invalid_or_unrooted_context(
     assert raised.value.status == StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR
 
 
-@pytest.mark.parametrize(
-    "literal",
-    [
-        "`[[ref:01]]`",
-        "```text\n[[ref:01]]\n```",
-        "    [[ref:01]]",
-        "<!-- [[ref:01]] -->",
-        "<!-- [[ref:7]] -->",
-        "<!-- draft [notes](missing.md) -->",
-    ],
-)
-def test_reference_graph_keeps_code_and_comment_examples(
-    tmp_path: Path,
-    literal: str,
-) -> None:
+def test_reference_graph_distinguishes_examples_from_real_references(tmp_path: Path) -> None:
     candidate, final_context_root, source_root, source_id = _reference_graph_roots(tmp_path)
     direct_source = _source_link(
         page_relative="page.md",
@@ -6736,11 +6697,16 @@ def test_reference_graph_keeps_code_and_comment_examples(
         source_root=source_root,
         source_id=source_id,
     )
+    page = (
+        f"# Page\n\n{direct_source}\n\n"
+        "`[[ref:01]]`\n\n```text\n[[ref:01]]\n```\n\n    [[ref:01]]\n\n"
+        "<!-- [[ref:01]]; [[ref:7]]; [notes](missing.md) -->\n"
+    )
     _write_context_pages(
         candidate,
         {
             "description.md": "# Context\n\n- [Page](page.md)\n",
-            "page.md": f"# Page\n\n{direct_source}\n\n{literal}\n",
+            "page.md": page,
         },
     )
 
@@ -6750,24 +6716,7 @@ def test_reference_graph_keeps_code_and_comment_examples(
         source_root=source_root,
         repairable=True,
     )
-
-
-def test_reference_graph_rejects_malformed_short_reference_in_prose(tmp_path: Path) -> None:
-    candidate, final_context_root, source_root, source_id = _reference_graph_roots(tmp_path)
-    direct_source = _source_link(
-        page_relative="page.md",
-        final_context_root=final_context_root,
-        source_root=source_root,
-        source_id=source_id,
-    )
-    _write_context_pages(
-        candidate,
-        {
-            "description.md": "# Context\n\n- [Page](page.md)\n",
-            "page.md": f"# Page\n\n{direct_source}\n\n[[ref:01]]\n",
-        },
-    )
-
+    (candidate / "page.md").write_text(page + "\n[[ref:01]]\n", encoding="utf-8")
     with pytest.raises(BaseError) as raised:
         context_pipeline._validate_reference_graph(
             candidate,
