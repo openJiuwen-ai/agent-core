@@ -14,6 +14,7 @@ from typing import Optional, Dict, Any, AsyncIterator, Callable, List, Literal, 
 import pathlib
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.logging import LogEventType, sys_operation_logger
+from openjiuwen.core.sys_operation.local import _path_safety
 from openjiuwen.core.sys_operation.local.process_launcher import create_process
 from openjiuwen.core.sys_operation.local.utils import OperationUtils, StreamEvent, StreamEventType
 from openjiuwen.core.common.exception.errors import build_error
@@ -1313,7 +1314,12 @@ class ShellOperation(BaseShellOperation):
         target = pathlib.Path(cwd).expanduser()
         if not target.is_absolute():
             target = pathlib.Path(get_cwd()) / target
-        return target.resolve()
+        # Process cwd needs only lexical normalization: the canonical view for
+        # containment is derived by _check_shell_sandbox (is_within_resolved)
+        # from the candidate itself.  Keeping native resolution out of this
+        # per-command path removes one more place a filter-driver filesystem
+        # can block or raise WinError 998.
+        return _path_safety.lexical_path(target)
 
     def _detect_and_mitigate_tui(self, command: str, exec_env: Dict[str, str]) -> Tuple[bool, Optional[str]]:
         """检测 TUI/PTY 依赖命令并注入缓解环境变量。
@@ -1337,11 +1343,7 @@ class ShellOperation(BaseShellOperation):
     @staticmethod
     def _is_within(path: pathlib.Path, root: pathlib.Path) -> bool:
         """Return True when path is equal to or nested under root."""
-        try:
-            path.relative_to(root)
-            return True
-        except ValueError:
-            return False
+        return _path_safety.is_within(path, root)
 
     def _get_sandbox_roots(self) -> list[pathlib.Path] | None:
         """Return resolved sandbox roots when restrict_to_sandbox is active, else None."""
@@ -1357,8 +1359,26 @@ class ShellOperation(BaseShellOperation):
             # member running in the project dir (or a worktree) with a private
             # workspace elsewhere would otherwise be locked out of its own cwd.
             raw_roots = [p for p in (get_workspace(), get_project_root(), get_cwd()) if p]
-        resolved = [pathlib.Path(r).expanduser().resolve() for r in raw_roots]
+        resolved = [_path_safety.safe_resolve(r) for r in raw_roots]
         return resolved or None
+
+    def _get_lexical_sandbox_roots(self) -> list[pathlib.Path]:
+        """Return the configured sandbox roots as configured (unresolved).
+
+        Used only by the degraded containment branch: when the candidate could
+        not be resolved, a symlinked root (macOS ``/var``, a workspace
+        junction) must still accept its own lexical children.
+        """
+        if not getattr(self._run_config, "restrict_to_sandbox", False):
+            return []
+        from openjiuwen.core.sys_operation.cwd import get_cwd, get_project_root, get_workspace
+
+        configured = getattr(self._run_config, "sandbox_root", None)
+        if configured:
+            raw_roots = list(configured)
+        else:
+            raw_roots = [p for p in (get_workspace(), get_project_root(), get_cwd()) if p]
+        return [_path_safety.lexical_path(r) for r in raw_roots]
 
     def _extract_abs_paths(self, command: str) -> list[pathlib.PurePath]:
         """Extract absolute filesystem paths explicitly referenced in a shell command string.
@@ -1393,17 +1413,26 @@ class ShellOperation(BaseShellOperation):
         roots = self._get_sandbox_roots()
         if not roots:
             return None
+        lexical_roots = self._get_lexical_sandbox_roots()
 
-        cwd_resolved = pathlib.Path(os.path.normpath(actual_cwd)).resolve(strict=False)
-        if not any(self._is_within(cwd_resolved, root) for root in roots):
+        # Containment decides from the resolved view when available, and
+        # falls back to the lexical view only when resolution failed.  The
+        # two candidate views are never OR-ed: accepting either would let a
+        # symlink inside the sandbox reach a target outside it.  In the
+        # fallback the configured (lexical) roots are consulted too, so a
+        # symlinked root does not reject its own children.
+        if not _path_safety.is_within_resolved(
+            pathlib.Path(actual_cwd), roots, lexical_roots=lexical_roots
+        ):
             return (
                 f"shell workdir {actual_cwd} is outside sandbox "
                 f"{[str(r) for r in roots]}"
             )
 
         for abs_path in self._extract_abs_paths(command):
-            resolved = pathlib.Path(os.path.normpath(abs_path)).resolve(strict=False)
-            if not any(self._is_within(resolved, root) for root in roots):
+            if not _path_safety.is_within_resolved(
+                pathlib.Path(abs_path), roots, lexical_roots=lexical_roots
+            ):
                 return (
                     f"command references path {abs_path} outside sandbox "
                     f"{[str(r) for r in roots]}"

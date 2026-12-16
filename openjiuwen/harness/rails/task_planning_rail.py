@@ -37,6 +37,25 @@ from openjiuwen.harness.workspace.workspace import WorkspaceNode
 _TODO_PROGRESS_REMINDER_KEY = "todo_progress_reminder"  # also tags advance injects (ent name)
 _TODO_SESSION_ID_KEY = "todo_session_id"
 
+#: Fully-qualified name of the local filesystem backend.  The sandbox and
+#: local backends share the class name ``FsOperation``; only the module path
+#: tells them apart, and only the local one can be probed with ``os.path``.
+_LOCAL_FS_QUALNAME = 'openjiuwen.core.sys_operation.local.fs_operation.FsOperation'
+
+
+def _is_local_fs(tool: Any) -> bool:
+    """Whether ``tool.fs`` is the local filesystem backend.
+
+    Sandbox and remote backends expose virtual / forwarded filesystems, so a
+    host-side ``os.path`` probe would answer a different question than the
+    one the caller is asking.
+    """
+    fs = getattr(tool, 'fs', None)
+    if fs is None:
+        return False
+    cls = type(fs)
+    return f'{cls.__module__}.{cls.__qualname__}' == _LOCAL_FS_QUALNAME
+
 # Snapshot of the authoritative todo.json taken at each completed ReAct
 # iteration. It rides in the step increment; a resumed run uses it to pull the
 # file back to the last persisted step.
@@ -527,7 +546,25 @@ class TaskPlanningRail(DeepAgentRail):
 
     @staticmethod
     async def _todo_file_exists(tool, path: str) -> bool | None:
-        """Return whether ``path`` exists via a directory listing, or None."""
+        """Return whether ``path`` exists, or None when it cannot be told.
+
+        This runs after every ReAct iteration.  The original implementation
+        always delegated to ``fs.list_files``, which resolves the directory
+        natively (``ntpath.realpath`` on Windows) and can raise
+        ``WinError 998`` or block on filter-driver filesystems; one stuck
+        probe stalls the whole agent round.
+
+        The cheap local probe is therefore used **only when the backend
+        really is the local filesystem**.  For a sandbox or remote backend
+        the answer must come from that backend alone: mixing sources would
+        let a host-side file masquerade as an existing remote one, and the
+        caller would then skip writing the ``{"exists": False}`` snapshot.
+        """
+        if _is_local_fs(tool):
+            # os.path.exists swallows OSError/ValueError internally and
+            # returns False, so there is nothing to catch here.
+            if os.path.exists(path):
+                return True
         try:
             listing = await tool.fs.list_files(os.path.dirname(path))
         except Exception:
