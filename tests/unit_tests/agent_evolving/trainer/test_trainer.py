@@ -121,6 +121,26 @@ class TestTrainerApplyUpdates:
     """Test apply_updates static method (public API)."""
 
     @staticmethod
+    def test_train_with_corrupt_checkpoint_starts_fresh(tmp_path):
+        """An unreadable resume checkpoint logs and trains from scratch, not crash."""
+        updater = create_mock_updater()
+        evaluator = create_mock_evaluator()
+        checkpoint_dir = tmp_path / "ckpt"
+        checkpoint_dir.mkdir()
+        (checkpoint_dir / "latest.json").write_text('{"version": "v1", "run_i', encoding="utf-8")
+        trainer = Trainer(
+            updater=updater,
+            evaluator=evaluator,
+            checkpoint_dir=str(checkpoint_dir),
+            resume_from=str(checkpoint_dir / "latest.json"),
+        )
+        agent = create_mock_agent()
+        case_loader = create_case_loader()
+        result = trainer.train(agent=agent, train_cases=case_loader, num_iterations=1)
+        assert result is agent
+        updater.bind.assert_called()
+
+    @staticmethod
     def test_empty_updates():
         """Empty updates does nothing."""
         op = MagicMock()
