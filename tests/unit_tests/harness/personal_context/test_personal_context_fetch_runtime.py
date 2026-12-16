@@ -12,6 +12,7 @@ import pytest
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.harness.personal_context import context_pipeline
 from openjiuwen.harness.personal_context import personal_context as personal_context_module
+from openjiuwen.harness.personal_context._organization import organization_diagnostic
 from openjiuwen.harness.personal_context.config import PersonalContextConfig, PersonalContextFetchServiceConfig
 from openjiuwen.harness.personal_context.fetch import local_files
 from openjiuwen.harness.personal_context.fetch import retry as retry_module
@@ -24,7 +25,7 @@ from openjiuwen.harness.personal_context.fetch.cursor_selection import (
 )
 from openjiuwen.harness.personal_context.fetch.gitcode import GitCodeFetchService
 from openjiuwen.harness.personal_context.fetch.local_files import LocalFilesFetchService
-from openjiuwen.harness.personal_context.models import FetchBatch, RawChangeItem
+from openjiuwen.harness.personal_context.models import FetchBatch, PersonalContextStatus, RawChangeItem
 from openjiuwen.harness.personal_context.personal_context import PersonalContext
 from openjiuwen.harness.personal_context.source_metadata import upsert_source_metadata
 
@@ -1687,6 +1688,107 @@ async def test_retained_run_history_round_trips_optional_actual_profile(tmp_path
     )
     with pytest.raises(Exception, match="history is invalid"):
         core._read_run_history("notes")
+
+
+@pytest.mark.asyncio
+async def test_organization_diagnostic_detail_survives_the_status_chain(tmp_path):
+    core = PersonalContext(home=tmp_path)
+    await core.set_configuration(_config(tmp_path))
+    failure = context_pipeline._integrity_error(
+        "agent move lost the sources of its original page",
+        reason="move_sources_lost", path="主题甲/移动页.md",
+    )
+    projected = organization_diagnostic(
+        failure, item_ref="notes/one", failed_at="2026-09-21T08:00:00+00:00",
+    )
+    # The message stays one exact token: hosts localize by full match.
+    assert projected["message"] == "PCS_ORGANIZATION_FAILED"
+    assert projected["detail"] == {
+        "stage": "candidate_validation",
+        "reason": "move_sources_lost",
+        "path": "主题甲/移动页.md",
+        "impact": "run_failed",
+    }
+
+    core._fetch_run_progress["notes"] = personal_context_module._fetch_run_status(
+        "notes",
+        run_state="failed",
+        total_items=1,
+        failed_items=1,
+        quarantined_items=1,
+        item_errors=[projected],
+    )
+    core._fetch_run_identity["notes"] = {
+        "run_id": "a" * 32,
+        "started_at": personal_context_module._utc_now(),
+        "finished_at": None,
+    }
+
+    status = (await core.snapshot()).fetch_run_progress["notes"]
+    assert status["item_errors"] == [projected]
+
+    await core._retain_fetch_run("notes")
+    retained = core._read_run_history("notes")[0]
+    assert retained["item_errors"] == [projected]
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        {"stage": "candidate_validation", "reason": "page_missing", "path": "/etc/passwd", "impact": "run_failed"},
+        {"stage": "candidate_validation", "reason": "page_missing", "path": "../越界.md", "impact": "run_failed"},
+        {"stage": "candidate_validation", "reason": "page_missing", "impact": "run_failed", "body": "正文"},
+        {"stage": "candidate_validation", "reason": "page_missing", "impact": "run_failed", "limit": 20},
+        {"stage": "candidate_validation", "reason": "page_missing", "impact": "run_failed 机密"},
+        "candidate_validation",
+    ],
+)
+def test_status_rejects_item_error_details_outside_the_bounded_contract(detail):
+    item_error = {
+        "item_ref": "notes/one",
+        "code": 154002,
+        "message": "PCS_ORGANIZATION_FAILED",
+        "failed_at": "2026-09-21T08:00:00+00:00",
+        "detail": detail,
+    }
+    with pytest.raises(ValueError, match="detail"):
+        PersonalContextStatus.validate_fetch_run_progress(
+            {
+                "notes": {
+                    **personal_context_module._fetch_run_status(
+                        "notes",
+                        run_state="failed",
+                        total_items=1,
+                        failed_items=1,
+                        quarantined_items=1,
+                        item_errors=[item_error],
+                    ),
+                },
+            }
+        )
+
+
+def test_status_still_accepts_legacy_four_field_item_errors():
+    legacy = {
+        "item_ref": "notes/one",
+        "code": 154002,
+        "message": "文件读取或解析失败",
+        "failed_at": "2026-09-21T08:00:00Z",
+    }
+    PersonalContextStatus.validate_fetch_run_progress(
+        {
+            "notes": {
+                **personal_context_module._fetch_run_status(
+                    "notes",
+                    run_state="failed",
+                    total_items=1,
+                    failed_items=1,
+                    quarantined_items=1,
+                    item_errors=[legacy],
+                ),
+            },
+        }
+    )
 
 
 @pytest.mark.asyncio

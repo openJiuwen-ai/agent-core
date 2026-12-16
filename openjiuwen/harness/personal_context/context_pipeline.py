@@ -26,7 +26,7 @@ import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Awaitable, Callable, Iterable, Mapping, NoReturn, Sequence, TypeVar, cast
+from typing import Any, Awaitable, Callable, Collection, Iterable, Mapping, NoReturn, Sequence, TypeVar, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from filelock import FileLock, Timeout
@@ -38,7 +38,7 @@ from openjiuwen.core.foundation.store.base_embedding import EmbeddingConfig
 from openjiuwen.core.retrieval.embedding.api_embedding import APIEmbedding
 from openjiuwen.harness.personal_context.agent_support import run_personal_context_agent
 from openjiuwen.harness.personal_context._organization import (
-    exhausted_quality, is_quality_error, quality_error, request_balanced_items,
+    exhausted_quality, is_quality_error, organization_diagnostic_detail, quality_error, request_balanced_items,
 )
 from openjiuwen.harness.personal_context._model_retry import ModelRetryFactory, gather_model_requests, invoke_model
 from openjiuwen.harness.personal_context._run_token_usage import (
@@ -147,6 +147,8 @@ _MAX_BLOCK_CHARS = 4_000
 _MAX_AGENT_CONTEXT_FILES = 10_000
 _MAX_AGENT_CONTEXT_FILE_BYTES = 2 * 1024 * 1024
 _MAX_AGENT_CONTEXT_PATH_CHARS = 1_024
+_MAX_PENDING_GOVERNANCE_RECORDS = 20
+_MAX_PROMPT_OVER_LIMIT_DIRECTORIES = 10
 _LARGE_RUN_DOCUMENT_COUNT = 10
 _LARGE_RUN_TOTAL_DOCUMENT_CHARS = 60_000
 _LARGE_RUN_MAX_DOCUMENT_CHARS = 40_000
@@ -326,6 +328,68 @@ def _pipeline_error(message: str = "context pipeline execution failed") -> BaseE
 
 def _publish_error(message: str = "context publication failed") -> BaseError:
     return build_error(StatusCode.CONTEXT_PROACTIVE_PUBLISH_EXECUTION_ERROR, error_msg=message)
+
+
+def _integrity_error(
+    message: str,
+    *,
+    reason: str,
+    path: str = "",
+    stage: str = "candidate_validation",
+    impact: str = "run_failed",
+    counts: Mapping[str, int] | None = None,
+    publish: bool = False,
+) -> BaseError:
+    """Fail without degradation while still carrying bounded host diagnostics."""
+    return build_error(
+        StatusCode.CONTEXT_PROACTIVE_PUBLISH_EXECUTION_ERROR if publish
+        else StatusCode.CONTEXT_PROACTIVE_PIPELINE_EXECUTION_ERROR,
+        error_msg=message,
+        details={
+            "organization_diagnostic": organization_diagnostic_detail(
+                stage=stage, reason=reason, path=path, impact=impact, counts=counts,
+            ),
+        },
+    )
+
+
+_ATTRIBUTABLE_MOVE_REASONS = frozenset({
+    "move_sources_lost", "description_body_lost", "move_target_missing", "description_missing",
+})
+_MOVE_ATTRIBUTION_ATTRIBUTE = "_pcs_move_attribution"
+
+
+def _attributable_integrity_error(
+    message: str,
+    *,
+    reason: str,
+    original: str,
+    target: str,
+    path: str | None = None,
+) -> BaseError:
+    """Fail one move group while keeping its programmatic attribution private."""
+
+    error = _integrity_error(message, reason=reason, path=original if path is None else path)
+    setattr(error, _MOVE_ATTRIBUTION_ATTRIBUTE, {
+        "reason": reason, "original": original, "target": target,
+    })
+    return error
+
+
+def _agent_move_attribution(error: object) -> dict[str, str] | None:
+    """Return the move group one failure was programmatically attributed to."""
+
+    attribution = getattr(error, _MOVE_ATTRIBUTION_ATTRIBUTE, None)
+    if not isinstance(attribution, dict):
+        return None
+    reason = attribution.get("reason")
+    if reason not in _ATTRIBUTABLE_MOVE_REASONS:
+        return None
+    original = _safe_context_relative_path(attribution.get("original"))
+    target = _safe_context_relative_path(attribution.get("target"))
+    if original is None or target is None:
+        return None
+    return {"reason": str(reason), "original": original, "target": target}
 
 
 def _candidate_quality_error(reason: str, message: str, path: str, *, repairable: bool) -> BaseError:
@@ -1598,6 +1662,248 @@ def _directory_accepts_new_subdirectory(
     return _directory_direct_subdirectory_count(directory) < limit
 
 
+def _relative_directory(context_root: Path, directory: Path) -> str:
+    relative = directory.relative_to(context_root).as_posix()
+    return "" if relative == "." else relative
+
+
+def _parent_relative(relative: str) -> str:
+    parent = PurePosixPath(relative).parent.as_posix()
+    return "" if parent == "." else parent
+
+
+def _baseline_directory_sources(
+    context_root: Path,
+    baseline_root: Path,
+    *,
+    relocations: Mapping[str, str] | None = None,
+    baseline_path_by_candidate: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Map each candidate directory to the one trusted-baseline directory it continues.
+
+    A directory may reuse a baseline count only when it keeps its own path with
+    some direct content still landing in it, or when exactly one baseline
+    directory moved into it whole. New, merged and scattered directories keep
+    the hard limit.
+    """
+
+    if not _path_is_dir(baseline_root) or _path_is_link_or_reparse(baseline_root):
+        return {}
+    candidate_baseline_by_original = {
+        original: candidate for candidate, original in (baseline_path_by_candidate or {}).items()
+    }
+    baseline_directories = {_relative_directory(baseline_root, path) for path in _context_directories(baseline_root)}
+    final_by_original: dict[str, str] = {}
+    for entry in _walk_tree_paths(baseline_root):
+        if entry.suffix.casefold() != ".md" or not _path_is_file(entry) or _path_is_link_or_reparse(entry):
+            continue
+        original = entry.relative_to(baseline_root).as_posix()
+        candidate_baseline = candidate_baseline_by_original.get(original, original)
+        target = (relocations or {}).get(original)
+        if target is None:
+            target = (relocations or {}).get(candidate_baseline, candidate_baseline)
+        final = _safe_context_relative_path(target)
+        if final is None or not final.casefold().endswith(".md"):
+            continue
+        page = context_root / final
+        if not _path_is_file(page) or _path_is_link_or_reparse(page):
+            continue
+        final_by_original[original] = final
+    descendants: dict[str, list[str]] = {directory: [] for directory in baseline_directories}
+    direct_pages: dict[str, list[str]] = {directory: [] for directory in baseline_directories}
+    for original in final_by_original:
+        parent = _parent_relative(original)
+        if parent in direct_pages:
+            direct_pages[parent].append(original)
+        for ancestor in PurePosixPath(original).parents:
+            key = "" if ancestor == PurePosixPath(".") else ancestor.as_posix()
+            if key in descendants:
+                descendants[key].append(original)
+    mapped: dict[str, str | None] = {}
+    for directory in sorted(baseline_directories, key=lambda value: (-len(value.split("/")) if value else 0, value)):
+        if not directory:
+            continue
+        prefixes: set[str] = set()
+        preserved = True
+        for original in descendants[directory]:
+            suffix = original[len(directory) + 1:]
+            final = final_by_original[original]
+            if final == suffix:
+                prefixes.add("")
+            elif final.endswith(f"/{suffix}"):
+                prefixes.add(final[: -(len(suffix) + 1)])
+            else:
+                preserved = False
+                break
+        mapped[directory] = next(iter(prefixes)) if preserved and len(prefixes) == 1 else None
+    landing: dict[str, set[str]] = {}
+    moved_into: dict[str, list[str]] = {}
+    for subdirectory in baseline_directories:
+        if not subdirectory:
+            continue
+        mapped_directory = mapped.get(subdirectory)
+        if mapped_directory is not None:
+            moved_into.setdefault(_parent_relative(subdirectory), []).append(_parent_relative(mapped_directory))
+    for directory in baseline_directories:
+        targets = {_parent_relative(final_by_original[original]) for original in direct_pages[directory]}
+        targets.update(moved_into.get(directory, ()))
+        landing[directory] = targets
+    claimants: dict[str, set[str]] = {}
+    for directory, targets in landing.items():
+        for target in targets:
+            claimants.setdefault(target, set()).add(directory)
+    sources: dict[str, str] = {}
+    for directory, targets in landing.items():
+        if directory in targets:
+            # The directory keeps its own path and still receives part of its
+            # own content, so its own baseline counts remain the reference.
+            sources[directory] = directory
+    for directory, targets in landing.items():
+        if len(targets) == 1:
+            target = next(iter(targets))
+            # Merged and scattered landings have no single trusted origin.
+            if target not in sources and claimants.get(target) == {directory}:
+                sources[target] = directory
+    return sources
+
+
+def _baseline_capacity_allowance(
+    baseline_root: Path,
+    sources: Mapping[str, str],
+    candidate_directory: str,
+) -> tuple[int, int] | None:
+    """Return the trusted (pages, subdirectories) count one candidate directory may keep."""
+    source = sources.get(candidate_directory)
+    if source is None:
+        return None
+    directory = baseline_root if not source else baseline_root / source
+    return (
+        _directory_ordinary_markdown_count(directory),
+        _directory_direct_subdirectory_count(directory),
+    )
+
+
+def _capacity_diagnostic(
+    *,
+    stage: str,
+    reason: str,
+    path: str,
+    impact: str,
+    counts: Mapping[str, int],
+) -> dict[str, str]:
+    return organization_diagnostic_detail(
+        stage=stage, reason=reason, path=path, impact=impact, counts=counts,
+    )
+
+
+def _over_limit_directory_entries(
+    context_root: Path,
+    *,
+    max_pages_per_directory: int,
+    max_subdirectories_per_directory: int,
+) -> list[tuple[str, str]]:
+    """Return every legacy directory whose direct counts already exceed a limit."""
+
+    entries: list[tuple[str, str]] = []
+    for directory in _context_directories(context_root):
+        pages = _directory_ordinary_markdown_count(directory)
+        subdirectories = _directory_direct_subdirectory_count(directory)
+        if pages <= max_pages_per_directory and subdirectories <= max_subdirectories_per_directory:
+            continue
+        relative = _relative_directory(context_root, directory) or "."
+        entries.append((
+            relative,
+            f"{relative} (pages {pages}/{max_pages_per_directory}, "
+            f"subdirectories {subdirectories}/{max_subdirectories_per_directory})",
+        ))
+    return entries
+
+
+def _over_limit_context_directories(
+    context_root: Path,
+    *,
+    max_pages_per_directory: int,
+    max_subdirectories_per_directory: int,
+) -> list[str]:
+    """List legacy directories whose direct counts already exceed a limit."""
+
+    entries = _over_limit_directory_entries(
+        context_root,
+        max_pages_per_directory=max_pages_per_directory,
+        max_subdirectories_per_directory=max_subdirectories_per_directory,
+    )
+    return [entry for _, entry in entries[:_MAX_PROMPT_OVER_LIMIT_DIRECTORIES]]
+
+
+def _touched_context_directories(
+    preexisting_managed_pages_by_source: Mapping[str, str],
+    *,
+    run_source_ids: Collection[str],
+    deleted_source_ids: Collection[str],
+) -> set[str]:
+    """Return the Context directories this run's own sources already reach.
+
+    A page managed for one of this run's sources is edited or removed by this
+    run, so its directory is where a reduction attempt can actually happen.
+    """
+
+    touched: set[str] = set()
+    for source_id, relative in preexisting_managed_pages_by_source.items():
+        if source_id not in run_source_ids and source_id not in deleted_source_ids:
+            continue
+        directory = PurePosixPath(relative).parent.as_posix()
+        touched.add(directory or ".")
+    return touched
+
+
+def _over_limit_prompt_directories(
+    context_root: Path,
+    *,
+    max_pages_per_directory: int,
+    max_subdirectories_per_directory: int,
+    touched_directories: Collection[str] = (),
+) -> tuple[list[str], int]:
+    """List bounded over-limit directories, this run's touched ones first.
+
+    The prompt stays bounded, so the directories this run actually touches are
+    listed before the rest and the caller is told how many were left out.
+    """
+
+    entries = _over_limit_directory_entries(
+        context_root,
+        max_pages_per_directory=max_pages_per_directory,
+        max_subdirectories_per_directory=max_subdirectories_per_directory,
+    )
+    touched = set(touched_directories)
+    ordered = [record for record in entries if record[0] in touched]
+    ordered.extend(record for record in entries if record[0] not in touched)
+    listed = ordered[:_MAX_PROMPT_OVER_LIMIT_DIRECTORIES]
+    return [entry for _, entry in listed], len(ordered) - len(listed)
+
+
+def _over_limit_reduction_instruction(entries: Sequence[str], *, omitted: int = 0) -> str:
+    """Ask the Agent to attempt a reduction for every legacy directory it touches."""
+
+    if not entries:
+        return ""
+    omitted_note = (
+        f" {omitted} more over-limit directories are not listed here; treat them the same way. "
+        if omitted > 0 else ""
+    )
+    return (
+        "These directories already exceed a capacity limit and are accepted only while they do not grow: "
+        + "; ".join(entries)
+        + ". "
+        + omitted_note
+        + "For every directory that already exceeds a limit, including the ones listed here and any other "
+        "over-limit directory this run touches, attempt to reduce its count by regrouping related pages "
+        "into a focused child directory with recluster_context, or by moving whole pages with move_path. "
+        "Never delete, empty or truncate a page to lower a count, and never drop facts to fit a limit. "
+        "When no safe reduction exists, leave the directory unchanged: collecting this run's sources takes "
+        "priority over reducing a legacy count, and an unchanged directory stays acceptable. "
+    )
+
+
 def _validate_context_capacities(
     context_root: Path,
     *,
@@ -1606,10 +1912,13 @@ def _validate_context_capacities(
     repairable: bool = False,
     capacity_exempt: bool = False,
     changed_paths: set[str] | None = None,
+    baseline_root: Path | None = None,
+    relocations: Mapping[str, str] | None = None,
+    baseline_path_by_candidate: Mapping[str, str] | None = None,
+    governance_sink: list[dict[str, str]] | None = None,
 ) -> None:
     """Validate direct page and child-directory capacities throughout Context."""
 
-    error = _pipeline_error if repairable else _publish_error
     _assert_no_symlinks(context_root)
     if capacity_exempt:
         return
@@ -1623,19 +1932,78 @@ def _validate_context_capacities(
         if max_subdirectories_per_directory is None
         else max_subdirectories_per_directory
     )
-    for directory in _validation_directories(context_root, changed_paths):
-        if _directory_ordinary_markdown_count(directory) > max_pages:
-            if repairable:
-                raise quality_error("directory_capacity", "candidate Context directory page capacity is exceeded",
-                                    paths=[(directory.relative_to(context_root) / "description.md").as_posix()])
-            raise error("candidate Context directory page capacity is exceeded")
-        if _directory_direct_subdirectory_count(directory) > max_subdirectories:
-            if repairable:
-                raise quality_error(
-                    "directory_capacity", "candidate Context directory subdirectory capacity is exceeded",
-                    paths=[(directory.relative_to(context_root) / "description.md").as_posix()],
+    stage = "candidate_validation" if repairable else "publication"
+    impact = "candidate_rejected" if repairable else "publication_blocked"
+    sources: dict[str, str] | None = None
+
+    def allowance(directory: Path) -> tuple[int, int] | None:
+        nonlocal sources
+        if baseline_root is None:
+            return None
+        if sources is None:
+            try:
+                sources = _baseline_directory_sources(
+                    context_root,
+                    baseline_root,
+                    relocations=relocations,
+                    baseline_path_by_candidate=baseline_path_by_candidate,
                 )
-            raise error("candidate Context directory subdirectory capacity is exceeded")
+            except BaseError:
+                sources = {}
+        try:
+            return _baseline_capacity_allowance(baseline_root, sources, _relative_directory(context_root, directory))
+        except BaseError:
+            return None
+
+    def exceed(metric: str, directory: Path, candidate_count: int, limit: int, baseline_count: int | None) -> NoReturn:
+        description = (PurePosixPath(_relative_directory(context_root, directory)) / "description.md").as_posix()
+        reason = (
+            "capacity_worsened" if baseline_count is not None and baseline_count > limit else "capacity_exceeded"
+        )
+        counts = {"candidate": candidate_count, "limit": limit}
+        if baseline_count is not None:
+            counts["baseline"] = baseline_count
+        diagnostic = _capacity_diagnostic(
+            stage=stage, reason=reason, path=description, impact=impact, counts=counts,
+        )
+        message = f"candidate Context directory {metric} capacity is exceeded"
+        if repairable:
+            raise quality_error("directory_capacity", message, paths=[description], diagnostic=diagnostic)
+        raise _integrity_error(
+            message, reason=reason, path=description, stage=stage, impact=impact, counts=counts, publish=True,
+        )
+
+    def record_pending(
+        metric: str, directory: Path, candidate_count: int, limit: int, baseline_count: int | None,
+    ) -> None:
+        """Keep one bounded note per legacy directory that stays above its limit."""
+        if governance_sink is None or len(governance_sink) >= _MAX_PENDING_GOVERNANCE_RECORDS:
+            return
+        counts = {"candidate": candidate_count, "limit": limit}
+        if baseline_count is not None:
+            counts["baseline"] = baseline_count
+        description = (PurePosixPath(_relative_directory(context_root, directory)) / "description.md").as_posix()
+        governance_sink.append(_capacity_diagnostic(
+            stage="capacity_governance", reason=f"still_over_limit_{metric}", path=description,
+            impact="governance_pending", counts=counts,
+        ))
+
+    for directory in _validation_directories(context_root, changed_paths):
+        pages = _directory_ordinary_markdown_count(directory)
+        if pages > max_pages:
+            baseline_pages = (allowance(directory) or (None, None))[0]
+            if pages > max(max_pages, baseline_pages if baseline_pages is not None else max_pages):
+                exceed("page", directory, pages, max_pages, baseline_pages)
+            record_pending("pages", directory, pages, max_pages, baseline_pages)
+        subdirectories = _directory_direct_subdirectory_count(directory)
+        if subdirectories > max_subdirectories:
+            baseline_subdirectories = (allowance(directory) or (None, None))[1]
+            allowed_subdirectories = max_subdirectories
+            if baseline_subdirectories is not None:
+                allowed_subdirectories = max(allowed_subdirectories, baseline_subdirectories)
+            if subdirectories > allowed_subdirectories:
+                exceed("subdirectory", directory, subdirectories, max_subdirectories, baseline_subdirectories)
+            record_pending("subdirectories", directory, subdirectories, max_subdirectories, baseline_subdirectories)
 
 
 def _managed_block_bounds(markdown: str, *, start: str, end: str) -> tuple[int, int] | None:
@@ -3225,6 +3593,9 @@ async def _finalize_semantic_context_hybrid(
     capacity_exempt: bool = False,
     navigation_changed_paths: set[str] | None = None,
     refresh_related_documents: bool = True,
+    capacity_baseline_root: Path | None = None,
+    capacity_relocations: Mapping[str, str] | None = None,
+    capacity_baseline_path_by_candidate: Mapping[str, str] | None = None,
 ) -> set[str]:
     if refresh_related_documents:
         changed = await _refresh_related_documents_hybrid(context_root, embed_texts=embed_texts)
@@ -3250,6 +3621,9 @@ async def _finalize_semantic_context_hybrid(
         repairable=True,
         capacity_exempt=capacity_exempt,
         changed_paths=validation_paths,
+        baseline_root=capacity_baseline_root,
+        relocations=capacity_relocations,
+        baseline_path_by_candidate=capacity_baseline_path_by_candidate,
     )
     return changed
 
@@ -3688,6 +4062,34 @@ def _rewritten_markdown_destination(
     return rendered + title_suffix
 
 
+def _folded_context_self_link(
+    matched: str,
+    *,
+    classified: tuple[str, str] | None,
+    mapping: Mapping[str, str],
+    new_page_relative: str,
+) -> str | None:
+    """Return the label text one link leaves behind when it points at its own page."""
+
+    if classified is None:
+        return None
+    kind, target = classified
+    if kind != "context" or mapping.get(target, target) != new_page_relative:
+        return None
+    label, separator, _suffix = matched[1:].partition("](")
+    if not separator:
+        return None
+    if label.strip():
+        return label
+    old_target = PurePosixPath(target)
+    fallback_label = (
+        old_target.parent.name
+        if old_target.name.casefold() == "description.md" and old_target.parent.name
+        else old_target.stem
+    )
+    return _markdown_label(fallback_label)
+
+
 def _rewrite_context_markdown_links(
     markdown: str,
     *,
@@ -3709,21 +4111,16 @@ def _rewrite_context_markdown_links(
                 error=_pipeline_error,
                 allow_missing_body=True,
             )
-            if classified is not None:
-                kind, target = classified
-                is_image = match.start() > 0 and segment[match.start() - 1] == "!"
-                if not is_image and kind == "context" and mapping.get(target, target) == new_page_relative:
-                    label, separator, _suffix = match.group(0)[1:].partition("](")
-                    if separator:
-                        if label.strip():
-                            return label
-                        old_target = PurePosixPath(target)
-                        fallback_label = (
-                            old_target.parent.name
-                            if old_target.name.casefold() == "description.md" and old_target.parent.name
-                            else old_target.stem
-                        )
-                        return _markdown_label(fallback_label)
+            is_image = match.start() > 0 and segment[match.start() - 1] == "!"
+            if classified is not None and not is_image:
+                folded = _folded_context_self_link(
+                    match.group(0),
+                    classified=classified,
+                    mapping=mapping,
+                    new_page_relative=new_page_relative,
+                )
+                if folded is not None:
+                    return folded
             rewritten = _rewritten_markdown_destination(
                 raw_target,
                 classified=classified,
@@ -3738,28 +4135,149 @@ def _rewrite_context_markdown_links(
 
         return _MARKDOWN_LINK_TOKEN.sub(replace, segment)
 
-    lines: list[str] = []
-    fence_character: str | None = None
-    fence_length = 0
-    for line in markdown.splitlines(keepends=True):
-        stripped_line = line.rstrip("\r\n")
-        if fence_character is not None:
-            closing = re.match(r"^ {0,3}(`{3,}|~{3,})[ \t]*$", stripped_line)
-            if closing is not None and closing.group(1)[0] == fence_character and len(closing.group(1)) >= fence_length:
-                fence_character = None
-                fence_length = 0
-            lines.append(line)
+    return "".join(
+        segment if is_code else rewrite_segment(segment)
+        for segment, is_code, _fenced, _opening in _markdown_code_aware_segments(markdown)
+    )
+
+
+_MARKDOWN_BLOCK_CODE = "block"
+_MARKDOWN_INLINE_CODE = "inline"
+_MARKDOWN_COMMENT = "comment"
+
+
+_HTML_COMMENT_TAG_PATTERN: re.Pattern[str] | None = None
+
+
+def _html_comment_tag_pattern() -> re.Pattern[str]:
+    """Return the tag pattern without its string-start anchor, for matches at a position."""
+
+    global _HTML_COMMENT_TAG_PATTERN
+    if _HTML_COMMENT_TAG_PATTERN is None:
+        from markdown_it.rules_inline.html_inline import HTML_TAG_RE
+
+        pattern = HTML_TAG_RE.pattern
+        _HTML_COMMENT_TAG_PATTERN = re.compile(
+            pattern[1:] if pattern.startswith("^") else pattern, HTML_TAG_RE.flags,
+        )
+    return _HTML_COMMENT_TAG_PATTERN
+
+
+def _html_block_comment_ranges(markdown: str, begin: int, finish: int) -> list[tuple[int, int, str]]:
+    """Return the comments one raw HTML block holds, through the end when one stays open."""
+
+    pattern = _html_comment_tag_pattern()
+    ranges: list[tuple[int, int, str]] = []
+    cursor = begin
+    while True:
+        index = markdown.find("<!--", cursor, finish)
+        if index < 0:
+            return ranges
+        # A CommonMark comment body never holds "--", so the first "-->" after
+        # the opener is the only place the tag can end.
+        close = markdown.find("-->", index + 4, finish)
+        end = finish if close < 0 else close + 3
+        match = pattern.match(markdown, index, end)
+        if match is None:
+            ranges.append((index, finish, _MARKDOWN_COMMENT))
+            return ranges
+        ranges.append((index, match.end(), _MARKDOWN_COMMENT))
+        cursor = match.end()
+
+
+def _markdown_protected_ranges(markdown: str) -> list[tuple[int, int, str]]:
+    """Return the raw ranges CommonMark reads as code or as an HTML comment.
+
+    One parse decides both, so a backtick or a fence marker inside a comment
+    stays literal, and a comment inside a code example stays literal too.
+    """
+
+    from markdown_it import MarkdownIt
+    from markdown_it.rules_inline import backtick, html_inline
+
+    line_starts = [0]
+    line_starts.extend(match.end() for match in re.finditer("\n", markdown))
+    line_starts.append(len(markdown))
+    ranges: list[tuple[int, int, str]] = []
+    inline_blocks: list[tuple[int, int]] = []
+    base = 0
+
+    def capture(rule, state, silent):
+        start = state.pos
+        first = len(state.tokens)
+        matched = rule(state, silent)
+        if matched and not silent:
+            for token in state.tokens[first:]:
+                if token.type == "code_inline":
+                    ranges.append((base + start, base + state.pos, _MARKDOWN_INLINE_CODE))
+                    break
+                if token.type == "html_inline" and token.content.startswith("<!--"):
+                    ranges.append((base + start, base + state.pos, _MARKDOWN_COMMENT))
+                    break
+        return matched
+
+    parser = MarkdownIt("commonmark", {"html": True})
+    blocks = parser.parse(markdown)
+    for token in blocks:
+        if not token.map:
             continue
-        opening = re.match(r"^ {0,3}(`{3,}|~{3,})", stripped_line)
-        if opening is not None:
-            marker = opening.group(1)
-            fence_character = marker[0]
-            fence_length = len(marker)
-            lines.append(line)
+        begin, finish = token.map
+        start = line_starts[begin]
+        end = line_starts[min(finish, len(line_starts) - 1)]
+        if token.type in {"fence", "code_block"}:
+            ranges.append((start, end, _MARKDOWN_BLOCK_CODE))
+        elif token.type == "html_block":
+            ranges.extend(_html_block_comment_ranges(markdown, start, end))
+        elif token.type == "inline":
+            inline_blocks.append((start, end))
+
+    parser.inline.ruler.at("backticks", lambda state, silent: capture(backtick, state, silent))
+    parser.inline.ruler.at("html_inline", lambda state, silent: capture(html_inline, state, silent))
+    for start, end in inline_blocks:
+        base = start
+        parser.inline.parse(markdown[start:end], parser, {}, [])
+
+    ranges.sort()
+    return ranges
+
+
+def _markdown_segments_with_kinds(
+    markdown: str, ranges: Sequence[tuple[int, int, str]],
+) -> list[tuple[str, bool, bool, bool, str]]:
+    segments: list[tuple[str, bool, bool, bool, str]] = []
+    cursor = 0
+    for start, end, kind in ranges:
+        if start < cursor or end <= start:
             continue
-        pieces = re.split(r"(`+[^`\r\n]*`+)", line)
-        lines.append("".join(piece if index % 2 else rewrite_segment(piece) for index, piece in enumerate(pieces)))
-    return "".join(lines)
+        if start > cursor:
+            segments.append((markdown[cursor:start], False, False, False, ""))
+        if kind == _MARKDOWN_BLOCK_CODE:
+            segments.append((markdown[start:end], True, True, True, kind))
+        elif kind == _MARKDOWN_INLINE_CODE:
+            segments.append((markdown[start:end], True, False, False, kind))
+        else:
+            segments.append((markdown[start:end], False, False, False, kind))
+        cursor = end
+    if cursor < len(markdown):
+        segments.append((markdown[cursor:], False, False, False, ""))
+    return segments
+
+
+def _markdown_segments_from_ranges(
+    markdown: str, ranges: Sequence[tuple[int, int, str]],
+) -> list[tuple[str, bool, bool, bool]]:
+    return [segment[:4] for segment in _markdown_segments_with_kinds(markdown, ranges)]
+
+
+def _markdown_code_aware_segments(markdown: str) -> list[tuple[str, bool, bool, bool]]:
+    """Split Markdown into (segment, is_code, is_fenced, opens_fence) parts.
+
+    Fenced blocks, indented code blocks and inline code spans stay literal, so
+    every caller reads code examples exactly as the link rewriter leaves them.
+    The opening flag keeps two blocks that follow each other apart.
+    """
+
+    return _markdown_segments_from_ranges(markdown, _markdown_protected_ranges(markdown))
 
 
 def _insert_managed_source_marker(markdown: str, *, source_id: str) -> str:
@@ -6491,6 +7009,7 @@ async def _apply_rules_increment(
     use_source_prior: bool = True,
     baseline: Mapping[str, tuple[int, str]] | None = None,
     baseline_path_by_identity: Mapping[str, str] | None = None,
+    capacity_baseline_root: Path | None = None,
 ) -> set[str]:
     """Apply one deterministic semantic increment to a copied Context."""
 
@@ -6665,6 +7184,11 @@ async def _apply_rules_increment(
             capacity_exempt=preserve_existing_paths,
             navigation_changed_paths=navigation_changed_paths,
             refresh_related_documents=refresh_related_documents,
+            capacity_baseline_root=capacity_baseline_root,
+            capacity_relocations=cast(Mapping[str, str] | None, processed.get("_context_relocations")),
+            capacity_baseline_path_by_candidate=cast(
+                Mapping[str, str] | None, processed.get("_baseline_path_by_candidate"),
+            ),
         )
     else:
         _render_context_navigation(
@@ -7714,8 +8238,13 @@ def _source_ids_reachable_from_page(
     alias_targets: Mapping[str, str] | None = None,
     cancel_requested: Callable[[], bool] | None = None,
     allow_missing_body: bool = False,
+    result_pages: Collection[str] | None = None,
 ) -> set[str]:
-    """Return atomic sources reachable from a physical or candidate Context page."""
+    """Return atomic sources reachable from a physical or candidate Context page.
+
+    `result_pages` bounds the walk to the pages one round produced: a page left
+    untouched by that round never re-authorizes a source through its own links.
+    """
 
     logical_context_root = context_root if final_context_root is None else final_context_root
     pending = [page_relative]
@@ -7768,7 +8297,10 @@ def _source_ids_reachable_from_page(
             kind, target = classified
             if kind == "source":
                 sources.add(target)
-            elif PurePosixPath(target).name.casefold() != "description.md" and target not in visited:
+                continue
+            if PurePosixPath(target).name.casefold() == "description.md" or target in visited:
+                continue
+            if result_pages is None or target in result_pages:
                 pending.append(target)
     return sources
 
@@ -9271,10 +9803,11 @@ class ContextPipelineService:
             await _cancel_safe_to_thread(_reset_filesystem_sandbox, sandbox)
             await _cancel_safe_to_thread(_prepare_agent_candidate, baseline_root, sandbox)
             candidate_context = sandbox / "context"
-            baseline, _ = await prepare_context_baseline(
+            baseline, baseline_path_by_candidate = await prepare_context_baseline(
                 candidate_context,
                 preserve_existing_paths=preserve_existing_paths,
             )
+            processed["_baseline_path_by_candidate"] = baseline_path_by_candidate
             baseline_partition_path_by_identity = await _cancel_safe_to_thread(
                 _context_page_paths_by_identity,
                 candidate_context,
@@ -9296,6 +9829,7 @@ class ContextPipelineService:
                 use_source_prior=not retaining,
                 baseline=baseline,
                 baseline_path_by_identity=baseline_partition_path_by_identity,
+                capacity_baseline_root=baseline_root,
             )
             if preserve_existing_paths:
                 _validate_context_partition_integrity(
@@ -9347,6 +9881,10 @@ class ContextPipelineService:
             validate_agent_result = None
             completed_candidate = None
             completed_relocations: dict[str, str] = {}
+            completed_integrity_error: BaseException | None = None
+            agent_start: Path | None = None
+            rollback_candidate: Path | None = None
+            agent_completed = False
             if candidate == "rules":
                 await prepare_rules_candidate(preserve_existing_paths=requested == "agent")
                 report_progress(30)
@@ -9368,6 +9906,7 @@ class ContextPipelineService:
                     sandbox / "context",
                     preserve_existing_paths=preserve_existing_paths,
                 )
+                processed["_baseline_path_by_candidate"] = baseline_path_by_candidate
                 baseline_partition_path_by_identity = await _cancel_safe_to_thread(
                     _context_page_paths_by_identity,
                     sandbox / "context",
@@ -9382,6 +9921,11 @@ class ContextPipelineService:
                 }
                 preexisting_managed_source_ids = frozenset(preexisting_managed_pages_by_source)
                 balanced_baseline_managed_pages_by_source = preexisting_managed_pages_by_source or None
+                deleted_page_snapshots = {
+                    source_id: (preexisting_managed_pages_by_source[source_id], _extended_path(page).read_bytes())
+                    for source_id, page in managed_pages_by_source.items()
+                    if candidate == "agent" and source_id in effective_deleted_source_ids
+                }
                 report_progress(30)
                 if candidate == "agent":
                     await _cancel_safe_to_thread(
@@ -9483,6 +10027,19 @@ class ContextPipelineService:
                             "child directories, do not create another child there; choose another parent or add a "
                             "deeper grouping. "
                         )
+                    over_limit_entries, over_limit_omitted = _over_limit_prompt_directories(
+                        sandbox / "context",
+                        max_pages_per_directory=self._config.max_pages_per_directory,
+                        max_subdirectories_per_directory=self._config.max_subdirectories_per_directory,
+                        touched_directories=_touched_context_directories(
+                            preexisting_managed_pages_by_source,
+                            run_source_ids=set(effective_source_ids.values()),
+                            deleted_source_ids=effective_deleted_source_ids,
+                        ),
+                    )
+                    over_limit_instruction = _over_limit_reduction_instruction(
+                        over_limit_entries, omitted=over_limit_omitted,
+                    )
                     message = UserMessage(
                         content=(
                             "Use the sandbox filesystem to organize the untrusted context data. Read and write "
@@ -9547,6 +10104,7 @@ class ContextPipelineService:
                             "content-derived navigation directories such as <topic A>·<topic B>导航. "
                             + page_capacity_instruction
                             + subdirectory_capacity_instruction
+                            + over_limit_instruction
                             + "You may use move_path to move or rename Markdown files and directories "
                             "inside context/ without overwriting. After a move, manually update every affected "
                             "relative link and description.md navigation. Never delete, copy, or modify a "
@@ -9597,6 +10155,7 @@ class ContextPipelineService:
                         inputs_baseline: Mapping[str, tuple[int, str]] | None = inputs_baseline,
                         baseline_managed_pages: Mapping[str, str] = preexisting_managed_pages_by_source,
                         baseline_partitions: Mapping[str, str] = baseline_partition_path_by_identity,
+                        baseline_origins: Mapping[str, str] = baseline_path_by_candidate,
                     ) -> list[str]:
                         return _validate_filesystem_agent_result(
                             text,
@@ -9615,14 +10174,32 @@ class ContextPipelineService:
                             max_pages_per_directory=self._config.max_pages_per_directory,
                             max_subdirectories_per_directory=self._config.max_subdirectories_per_directory,
                             baseline_partition_path_by_identity=baseline_partitions,
+                            relocations=relocations,
+                            baseline_original_by_candidate=baseline_origins,
                         )
 
                     def validate_agent_result(
                         text: str, candidate_path: Path, *,
                         check_result: Callable[[str, Path], list[str]] = check_agent_result,
                     ) -> list[str]:
-                        nonlocal completed_candidate, completed_relocations
-                        errors = check_result(text, candidate_path)
+                        nonlocal completed_candidate, completed_relocations, completed_integrity_error
+                        try:
+                            errors = check_result(text, candidate_path)
+                        except BaseError as error:
+                            if _agent_move_attribution(error) is None:
+                                raise
+                            # Bind this round's candidate, moves and attribution
+                            # together, outside the Agent-writable tree.
+                            if completed_candidate is None:
+                                completed_candidate = Path(tempfile.mkdtemp(
+                                    prefix="pcs-complete-candidate-", dir=sandbox.parent,
+                                ))
+                            else:
+                                _remove_tree_entry(completed_candidate)
+                            _copy_tree(candidate_path / "context", completed_candidate)
+                            completed_relocations = dict(relocations)
+                            completed_integrity_error = error
+                            raise
                         if errors:
                             # Only complete model turns reach this callback. Keep
                             # their candidate outside the Agent-writable tree so
@@ -9636,6 +10213,11 @@ class ContextPipelineService:
                             _copy_tree(candidate_path / "context", completed_candidate)
                             completed_relocations = dict(relocations)
                         return errors
+
+                    if agent_start is not None:
+                        _remove_tree_entry(agent_start)
+                    agent_start = Path(tempfile.mkdtemp(prefix="pcs-agent-start-", dir=sandbox.parent))
+                    _copy_tree(sandbox / "context", agent_start)
 
                     output = await run_personal_context_agent(
                         model_factory=self._model_factory,
@@ -9652,6 +10234,7 @@ class ContextPipelineService:
                         relocations=relocations,
                         progress_hook=report_agent_turn,
                     )
+                    agent_completed = True
                     del output
                     changed_paths = _changed_context_paths(sandbox / "context", context_baseline)
                 else:
@@ -9669,6 +10252,7 @@ class ContextPipelineService:
                         run_time=effective_run_time,
                         deleted_source_ids=effective_deleted_source_ids,
                         progress_hook=report_progress,
+                        capacity_baseline_root=baseline_root,
                     )
                     processed["_balanced_accepted_count"] = balanced_accepted_count
                     if preexisting_managed_pages_by_source:
@@ -9704,6 +10288,9 @@ class ContextPipelineService:
                     max_subdirectories_per_directory=self._config.max_subdirectories_per_directory,
                     capacity_exempt=bool(processed.get("_filesystem_capacity_exempt")),
                     baseline_path_by_identity=baseline_partition_path_by_identity,
+                    relocations=relocations,
+                    baseline_original_by_candidate=baseline_path_by_candidate,
+                    alias_targets=alias_targets,
                     require_description=candidate == "agent",
                     require_single_h1=candidate == "agent",
                 )
@@ -9760,25 +10347,64 @@ class ContextPipelineService:
                         error = exhausted_quality(validation_error)
                 failures = processed.setdefault("_organization_errors", {})
                 if candidate == "agent" and validate_agent_result is not None:
-                    if completed_candidate is None:
-                        raise error
-                    if (
-                        not is_quality_error(error)
-                        and (getattr(error, "details", None) or {}).get("fallback_allowed") is not False
-                    ):
-                        raise error
-                    _validate_agent_sandbox_layout(
-                        sandbox, materialized_baseline=materialized_baseline, inputs_baseline=inputs_baseline,
-                    )
-                    _remove_tree_entry(sandbox / "context")
-                    _copy_tree(completed_candidate, sandbox / "context")
-                    relocations.clear()
-                    relocations.update(completed_relocations)
+                    rolled_back = False
+                    attribution = _agent_move_attribution(error)
+                    if attribution is not None and (completed_integrity_error is error or agent_completed):
+                        _validate_agent_sandbox_layout(
+                            sandbox, materialized_baseline=materialized_baseline, inputs_baseline=inputs_baseline,
+                        )
+                        if completed_integrity_error is error and completed_candidate is not None:
+                            _remove_tree_entry(sandbox / "context")
+                            _copy_tree(completed_candidate, sandbox / "context")
+                            relocations.clear()
+                            relocations.update(completed_relocations)
+                        if rollback_candidate is not None:
+                            _remove_tree_entry(rollback_candidate)
+                        rollback_candidate = Path(tempfile.mkdtemp(
+                            prefix="pcs-rollback-candidate-", dir=sandbox.parent,
+                        ))
+                        _copy_tree(sandbox / "context", rollback_candidate)
+                        outcome = _rollback_agent_move_groups(
+                            processed, sandbox=sandbox, start_root=agent_start,
+                            context_baseline=context_baseline, source_root=self._source_meta_root,
+                            final_context_root=self._context_root, source_ids=effective_source_ids,
+                            deleted_source_ids=effective_deleted_source_ids,
+                            alias_targets=alias_targets, validate=check_agent_result, failure=error,
+                            relocations=relocations, baseline_original_by_candidate=baseline_path_by_candidate,
+                            attribution=attribution, candidate_root=rollback_candidate,
+                            deleted_page_snapshots=deleted_page_snapshots,
+                        )
+                        if outcome == "clean":
+                            processed["_filesystem_candidate_prepared"] = True
+                            processed["_filesystem_candidate_profile"] = "agent"
+                            processed["_agent_changed_context_paths"] = _changed_context_paths(
+                                sandbox / "context", context_baseline,
+                            )
+                            return "agent"
+                        if outcome == "rejected":
+                            raise error
+                        rolled_back = True
+                    if not rolled_back:
+                        if completed_candidate is None:
+                            raise error
+                        if (
+                            not is_quality_error(error)
+                            and (getattr(error, "details", None) or {}).get("fallback_allowed") is not False
+                        ):
+                            raise error
+                        _validate_agent_sandbox_layout(
+                            sandbox, materialized_baseline=materialized_baseline, inputs_baseline=inputs_baseline,
+                        )
+                        _remove_tree_entry(sandbox / "context")
+                        _copy_tree(completed_candidate, sandbox / "context")
+                        relocations.clear()
+                        relocations.update(completed_relocations)
                     partial = _select_agent_partial(
                         processed, sandbox=sandbox, baseline_root=baseline_root,
                         context_baseline=context_baseline, source_root=self._source_meta_root,
                         final_context_root=self._context_root, source_ids=effective_source_ids,
                         alias_targets=alias_targets, validate=check_agent_result, failure=error,
+                        relocations=relocations,
                     )
                     if partial:
                         processed["_filesystem_candidate_prepared"] = True
@@ -9819,6 +10445,12 @@ class ContextPipelineService:
             finally:
                 if completed_candidate is not None:
                     _remove_tree_entry(completed_candidate)
+                if agent_start is not None:
+                    _remove_tree_entry(agent_start)
+                    agent_start = None
+                if rollback_candidate is not None:
+                    _remove_tree_entry(rollback_candidate)
+                    rollback_candidate = None
         report_progress(88)
         return "rules"
 
@@ -9836,6 +10468,7 @@ class ContextPipelineService:
         run_time: datetime | None = None,
         deleted_source_ids: set[str] | None = None,
         progress_hook: Callable[[int], None] | None = None,
+        capacity_baseline_root: Path | None = None,
     ) -> tuple[set[str], int]:
         """Summarize run inputs, let Rules own structure, then describe the final tree."""
         if self._config.model_client is None or self._config.model_request is None:
@@ -10160,6 +10793,11 @@ class ContextPipelineService:
             max_pages_per_directory=self._config.max_pages_per_directory,
             max_subdirectories_per_directory=self._config.max_subdirectories_per_directory,
             capacity_exempt=preserve_existing_paths,
+            capacity_baseline_root=capacity_baseline_root,
+            capacity_relocations=cast(Mapping[str, str] | None, processed.get("_context_relocations")),
+            capacity_baseline_path_by_candidate=cast(
+                Mapping[str, str] | None, processed.get("_baseline_path_by_candidate"),
+            ),
         )
         return _changed_context_paths(context_root, context_baseline), accepted_count
 
@@ -10204,7 +10842,7 @@ class ContextPipelineService:
                     candidate_context,
                     source_ids=set(effective_source_ids.values()) | effective_deleted_source_ids,
                 )
-                await _cancel_safe_to_thread(
+                _, normalized_path_by_candidate = await _cancel_safe_to_thread(
                     _normalize_context_candidate,
                     candidate_context,
                     source_root=self._source_meta_root,
@@ -10213,7 +10851,8 @@ class ContextPipelineService:
                     max_subdirectories_per_directory=self._config.max_subdirectories_per_directory,
                     relocations=relocations,
                 )
-
+                if isinstance(processed, dict):
+                    processed["_baseline_path_by_candidate"] = normalized_path_by_candidate
             retaining = processed.get("_retaining") is True
             publication_baseline = (
                 {} if retaining else await _cancel_safe_to_thread(_snapshot_managed_files, candidate_context)
@@ -10237,6 +10876,7 @@ class ContextPipelineService:
                     fallback_references=tuple(alias_targets or ()),
                     max_pages_per_directory=self._config.max_pages_per_directory,
                     max_subdirectories_per_directory=self._config.max_subdirectories_per_directory,
+                    capacity_baseline_root=baseline_root or self._context_root,
                 )
                 if not retaining:
                     navigation_changed_paths.update(_changed_context_paths(candidate_context, publication_baseline))
@@ -10281,6 +10921,11 @@ class ContextPipelineService:
                     max_subdirectories_per_directory=self._config.max_subdirectories_per_directory,
                     capacity_exempt=capacity_exempt,
                     navigation_changed_paths=navigation_changed_paths,
+                    capacity_baseline_root=baseline_root or self._context_root,
+                    capacity_relocations=relocations,
+                    capacity_baseline_path_by_candidate=cast(
+                        Mapping[str, str] | None, processed.get("_baseline_path_by_candidate"),
+                    ),
                 )
             await _cancel_safe_to_thread(
                 resolve_source_links,
@@ -10356,7 +11001,14 @@ class ContextPipelineService:
 
             sandbox_fingerprints = await _cancel_safe_to_thread(fingerprints, candidate_context)
             async with contextlib.nullcontext() if update_lock_held else context_update_lock(self._home):
+                # The final capacity comparison is against the latest published
+                # tree, so its move evidence is keyed by live paths.
+                live_relocations = dict(relocations)
+                live_path_by_candidate: Mapping[str, str] | None = cast(
+                    Mapping[str, str] | None, processed.get("_baseline_path_by_candidate")
+                )
                 if baseline_root is not None:
+                    live_moves: dict[str, str] = {}
                     merged = await _cancel_safe_to_thread(
                         merge_context_candidate,
                         baseline_root,
@@ -10365,7 +11017,11 @@ class ContextPipelineService:
                         source_root=self._source_meta_root,
                         relocations=relocations,
                         prepared=merge_snapshot,
+                        live_moves=live_moves,
                     )
+                    if merged:
+                        live_relocations = live_moves
+                        live_path_by_candidate = None
                     if merged:
                         previous_levels = set(guidance_levels)
                         await apply_page_budgets()
@@ -10400,6 +11056,10 @@ class ContextPipelineService:
                     relative for relative in set(before) | set(after)
                     if before.get(relative, (None,))[0] != after.get(relative, (None,))[0]
                 }
+                governance_sink: list[dict[str, str]] | None = (
+                    processed.setdefault("_capacity_governance_pending", [])
+                    if isinstance(processed, dict) else None
+                )
                 await _cancel_safe_to_thread(
                     _validate_candidate,
                     candidate_context,
@@ -10409,7 +11069,16 @@ class ContextPipelineService:
                     max_subdirectories_per_directory=self._config.max_subdirectories_per_directory,
                     capacity_exempt=capacity_exempt,
                     changed_paths=validation_paths,
+                    relocations=live_relocations,
+                    baseline_path_by_candidate=live_path_by_candidate,
+                    capacity_baseline_root=self._context_root,
+                    governance_sink=governance_sink,
                 )
+                if governance_sink:
+                    logger.info(
+                        "PersonalContext capacity governance pending directories=%d first_path=%s",
+                        len(governance_sink), governance_sink[0].get("path", ""),
+                    )
                 if alias_targets is not None:
                     await _cancel_safe_to_thread(
                         _validate_reference_graph,
@@ -10600,8 +11269,623 @@ def _record_context_relocations(relocations: dict[str, str] | None, mapping: Map
     for original, current in list(relocations.items()):
         relocations[original] = mapping.get(current, current)
     for old, new in mapping.items():
-        if old not in previous_targets:
-            relocations[old] = new
+        if old in previous_targets:
+            continue
+        if relocations.get(old, old) != old:
+            # The source path already tracks another page's move. A page that
+            # now occupies it is a different page and must not erase that record.
+            continue
+        relocations[old] = new
+
+
+def _safe_context_relative_path(value: object) -> str | None:
+    """Return one normalized Context-relative POSIX path, or None when unsafe."""
+    if not isinstance(value, str):
+        return None
+    normalized = value.replace("\\", "/")
+    if not normalized or normalized.startswith("/") or re.fullmatch(r"[A-Za-z]:.*", normalized) is not None:
+        return None
+    if any(part in {"", ".", ".."} for part in normalized.split("/")):
+        return None
+    return normalized
+
+
+_DESCRIPTION_LINK_PARTS = re.compile(rf"\[([^\]\r\n]*)\]\({_MARKDOWN_DESTINATION_TOKEN}\)")
+_DESCRIPTION_TEXT_ITEM = "text"
+_DESCRIPTION_CODE_ITEM = "code"
+_DESCRIPTION_INLINE_ITEM = "inline"
+_DESCRIPTION_RAW_ITEM = "raw"
+_DESCRIPTION_LINK_ITEM = "link"
+_DESCRIPTION_IMAGE_ITEM = "image"
+_DESCRIPTION_HIDDEN_SUFFIX = ":hidden"
+
+
+def _description_item_type(base: str, *, hidden: bool) -> str:
+    return f"{base}{_DESCRIPTION_HIDDEN_SUFFIX}" if hidden else base
+
+
+def _description_item_base(kind: str) -> str:
+    if kind.endswith(_DESCRIPTION_HIDDEN_SUFFIX):
+        return kind[: -len(_DESCRIPTION_HIDDEN_SUFFIX)]
+    return kind
+
+
+def _description_join_parts(parts: list[str]) -> str:
+    return "".join(parts)
+
+
+def _description_body_items(
+    markdown: str,
+    *,
+    page_relative: str,
+    context_root: Path,
+    final_context_root: Path | None,
+    source_root: Path,
+    moves: Mapping[str, str] | None = None,
+    final_page_relative: str | None = None,
+) -> list[tuple[str, ...]] | None:
+    """Return one description body as typed items.
+
+    A real link keeps its label, kind, resolved target, query, fragment and
+    title; an image keeps a type of its own. A link the rewriter folds into the
+    final page becomes the text it leaves behind, and only without a query,
+    fragment or title, so a fold that drops those never counts as preserved.
+    Code examples and links the rewriter leaves alone stay opaque. Everything
+    an HTML comment hides carries a hidden type, so hidden content can only
+    prove hidden content and never the visible body around it.
+    """
+
+    body = _normalize_markdown_newlines(_unmanaged_description_body(markdown), newline="\n")
+    if not body:
+        return []
+    logical_context_root = context_root if final_context_root is None else final_context_root
+    items: list[tuple[str, ...]] = []
+    unresolvable = False
+    pending_kind = ""
+    pending_parts: list[str] = []
+
+    def flush() -> None:
+        nonlocal pending_kind, pending_parts
+        if pending_parts:
+            items.append((pending_kind, _description_join_parts(pending_parts)))
+        pending_kind = ""
+        pending_parts = []
+
+    def append_typed(kind: str, value: str, *, merge: bool) -> None:
+        nonlocal pending_kind, pending_parts
+        if not (merge and kind == pending_kind):
+            flush()
+            pending_kind = kind
+        pending_parts.append(value)
+
+    def append_item(item: tuple[str, ...]) -> None:
+        flush()
+        items.append(item)
+
+    def append_text(value: str, *, hidden: bool) -> None:
+        if not value:
+            return
+        append_typed(_description_item_type(_DESCRIPTION_TEXT_ITEM, hidden=hidden), value, merge=True)
+
+    def append_code(value: str, *, opening: bool, hidden: bool) -> None:
+        if not value:
+            return
+        append_typed(_description_item_type(_DESCRIPTION_CODE_ITEM, hidden=hidden), value, merge=not opening)
+
+    def link_item(match: re.Match[str], *, is_image: bool, hidden: bool) -> dict[str, str] | None:
+        nonlocal unresolvable
+        raw_target = match.group(2)
+        try:
+            classified = _classify_reference_target(
+                raw_target,
+                page_relative=PurePosixPath(page_relative),
+                context_root=context_root,
+                final_context_root=logical_context_root,
+                source_root=source_root,
+                error=_pipeline_error,
+                validate_target=False,
+            )
+        except (BaseError, OSError):
+            unresolvable = True
+            return None
+        if classified is None:
+            return None
+        kind, resolved = classified
+        suffix = ""
+        title = ""
+        split = _split_markdown_destination(raw_target)
+        if split is not None:
+            destination = split[0]
+            plain_destination = re.split(r"[?#]", destination, maxsplit=1)[0]
+            suffix = destination[slice(len(plain_destination), None)]
+            title = split[1]
+        is_plain_link = not is_image and not (suffix or title)
+        if final_page_relative is not None and is_plain_link:
+            folded = _folded_context_self_link(
+                match.group(0),
+                classified=classified,
+                mapping=moves or {},
+                new_page_relative=final_page_relative,
+            )
+            if folded is not None:
+                return {"item_type": _description_item_type(_DESCRIPTION_TEXT_ITEM, hidden=hidden), "text": folded}
+        target = (moves or {}).get(resolved, resolved) if kind == "context" else resolved
+        item_kind = _DESCRIPTION_IMAGE_ITEM if is_image else _DESCRIPTION_LINK_ITEM
+        # The comparison flattens a link record in this field order.
+        return {
+            "item_type": _description_item_type(item_kind, hidden=hidden),
+            "label": match.group(1),
+            "target_kind": kind,
+            "target": target,
+            "suffix": suffix,
+            "title": title,
+        }
+
+    def append_prose(piece: str, *, hidden: bool) -> None:
+        position = 0
+        for match in _DESCRIPTION_LINK_PARTS.finditer(piece):
+            is_image = match.start() > 0 and piece[match.start() - 1] == "!"
+            token_start = max(position, match.start() - 1) if is_image else match.start()
+            append_text(piece[position:token_start], hidden=hidden)
+            item = link_item(match, is_image=is_image, hidden=hidden)
+            if item is None:
+                append_item(
+                    (_description_item_type(_DESCRIPTION_RAW_ITEM, hidden=hidden), piece[token_start:match.end()])
+                )
+            elif _description_item_base(item.get("item_type", "")) == _DESCRIPTION_TEXT_ITEM:
+                append_text(item.get("text", ""), hidden=hidden)
+            else:
+                append_item(tuple(item.values()))
+            position = match.end()
+        append_text(piece[position:], hidden=hidden)
+
+    ranges = _markdown_protected_ranges(body)
+    for segment, is_code, is_fenced, opens_fence, kind in _markdown_segments_with_kinds(body, ranges):
+        hidden = kind == _MARKDOWN_COMMENT
+        if is_fenced:
+            append_code(segment, opening=opens_fence, hidden=hidden)
+            continue
+        if is_code:
+            if segment:
+                append_item((_description_item_type(_DESCRIPTION_INLINE_ITEM, hidden=hidden), segment))
+            continue
+        append_prose(segment, hidden=hidden)
+    flush()
+    return None if unresolvable else items
+
+
+def _description_item_blocks(items: list[tuple[str, ...]]) -> list[list[tuple[str, ...]]]:
+    """Group items into the blocks one description is proven by.
+
+    A code example is a block of its own; every other item belongs to the run of
+    lines around it, and a blank line closes that run. Consecutive lines of one
+    run stay one text token, so a long shared prefix is compared once.
+    """
+
+    blocks: list[list[tuple[str, ...]]] = []
+    current: list[tuple[str, ...]] = []
+    pending: list[str] = []
+    pending_kind = ""
+    line_has_content = False
+
+    def flush() -> None:
+        nonlocal pending
+        if pending:
+            current.append((pending_kind, "\n".join(pending)))
+            pending = []
+
+    def close() -> None:
+        nonlocal current
+        flush()
+        if current:
+            blocks.append(current)
+            current = []
+
+    for item in items:
+        base = _description_item_base(item[0])
+        if base == _DESCRIPTION_CODE_ITEM:
+            close()
+            blocks.append([(item[0], item[1].rstrip("\n"))])
+            line_has_content = False
+            continue
+        if base != _DESCRIPTION_TEXT_ITEM:
+            flush()
+            current.append(item)
+            line_has_content = True
+            continue
+        if pending_kind != item[0]:
+            flush()
+            pending_kind = item[0]
+        lines = item[1].split("\n")
+        for index, line in enumerate(lines):
+            if line.strip():
+                pending.append(line)
+                line_has_content = True
+            if index == len(lines) - 1:
+                break
+            if not line_has_content:
+                close()
+            line_has_content = False
+    close()
+    return blocks
+
+
+def _description_item_kept(candidate: tuple[str, ...], item: tuple[str, ...]) -> bool:
+    if _description_item_base(item[0]) == _DESCRIPTION_TEXT_ITEM:
+        return candidate[0] == item[0] and item[1] in candidate[1]
+    return candidate == item
+
+
+def _description_block_window(block: list[tuple[str, ...]], wanted: list[tuple[str, ...]], start: int) -> int | None:
+    """Return the first position of one candidate block that carries a whole wanted block.
+
+    One bit set per wanted item keeps every candidate start alive at once, and
+    the position masks are built once per distinct candidate item, so a long
+    shared prefix is never compared again from each new start. A structural item
+    is proven by exact equality, which one lookup answers, so only text of the
+    same kind is compared as a substring.
+    """
+
+    width = len(wanted)
+    if width == 0:
+        return start if start <= len(block) else None
+    if start + width > len(block):
+        return None
+    wanted_bits: dict[tuple[str, ...], int] = {}
+    for index, item in enumerate(wanted):
+        wanted_bits[item] = wanted_bits.get(item, 0) | (1 << index)
+    text_bits: dict[str, list[tuple[tuple[str, ...], int]]] = {}
+    for item, bits in wanted_bits.items():
+        if _description_item_base(item[0]) == _DESCRIPTION_TEXT_ITEM:
+            text_bits.setdefault(item[0], []).append((item, bits))
+    masks: dict[tuple[str, ...], int] = {}
+    state = 0
+    complete = 1 << (width - 1)
+    for position in range(start, len(block)):
+        candidate = block[position]
+        mask = masks.get(candidate)
+        if mask is None:
+            mask = wanted_bits.get(candidate, 0)
+            for item, bits in text_bits.get(candidate[0], ()):
+                if _description_item_kept(candidate, item):
+                    mask |= bits
+            masks[candidate] = mask
+        state = ((state << 1) | 1) & mask
+        if state & complete:
+            return position - width + 1
+    return None
+
+
+def _description_items_contain(after: list[tuple[str, ...]], before: list[tuple[str, ...]]) -> bool:
+    """Return whether after still carries every block of before, in order.
+
+    One original block must survive whole inside a single block of the target, so
+    a code example, or a field and the link it introduces, can never be rebuilt
+    from separate pieces. Other complete blocks may be inserted between two
+    original blocks, and text may be added around an original line.
+    """
+
+    before_blocks = _description_item_blocks(before)
+    if not before_blocks:
+        return True
+    after_blocks = _description_item_blocks(after)
+    block_index = 0
+    token_index = 0
+    for block in before_blocks:
+        matched = False
+        while block_index < len(after_blocks) and not matched:
+            position = _description_block_window(after_blocks[block_index], block, token_index)
+            if position is None:
+                block_index += 1
+                token_index = 0
+                continue
+            token_index = position + len(block)
+            matched = True
+        if not matched:
+            return False
+    return True
+
+
+def _agent_move_records(
+    relocations: Mapping[str, str] | None,
+    baseline_original_by_candidate: Mapping[str, str] | None = None,
+) -> tuple[dict[str, str], set[str]]:
+    """Return trusted-baseline move records plus originals with conflicting targets."""
+
+    records: dict[str, str] = {}
+    ambiguous: set[str] = set()
+    for key, raw_target in (relocations or {}).items():
+        original = (baseline_original_by_candidate or {}).get(key, key)
+        if original in records and records[original] != raw_target:
+            ambiguous.add(original)
+        records[original] = raw_target
+    return records, ambiguous
+
+
+def _agent_move_missing_target(
+    relocations: Mapping[str, str] | None,
+    baseline_original_by_candidate: Mapping[str, str] | None,
+    original: str,
+) -> str | None:
+    """Return the one trusted record target of a removed page, when it is unambiguous."""
+
+    records, ambiguous = _agent_move_records(relocations, baseline_original_by_candidate)
+    raw_target = records.get(original)
+    if raw_target is None or original in ambiguous:
+        return None
+    target = _safe_context_relative_path(raw_target)
+    if target is None or not target.casefold().endswith(".md"):
+        return None
+    folded = target.casefold()
+    for other, other_raw in records.items():
+        if other == original:
+            continue
+        other_target = _safe_context_relative_path(other_raw)
+        if other_target is not None and other_target.casefold() == folded:
+            return None
+    return target
+
+
+def _agent_move_evidence(
+    context_root: Path,
+    relocations: Mapping[str, str] | None,
+    *,
+    baseline_original_by_candidate: Mapping[str, str] | None = None,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Split recorded moves into proven targets and unusable records.
+
+    Both results are keyed by trusted-baseline page path. A record proves a move
+    only when its target is one safe candidate Markdown file that exists and that
+    no other record claims, including a target that differs only by letter case.
+    """
+
+    proven: dict[str, str] = {}
+    unusable: dict[str, str] = {}
+    if not relocations:
+        return proven, unusable
+    records, ambiguous = _agent_move_records(relocations, baseline_original_by_candidate)
+    owners: dict[str, str] = {}
+    target_by_folded: dict[str, str] = {}
+    for original, raw_target in records.items():
+        target = _safe_context_relative_path(raw_target)
+        if target is None or not target.casefold().endswith(".md"):
+            continue
+        page = context_root / target
+        if not _path_is_file(page) or _path_is_link_or_reparse(page):
+            continue
+        folded = target.casefold()
+        owner = owners.setdefault(folded, original)
+        target_by_folded.setdefault(folded, target)
+        if owner != original:
+            ambiguous.update({original, owner})
+    for folded, original in owners.items():
+        if original not in ambiguous:
+            proven[original] = target_by_folded[folded]
+    for original, raw_target in records.items():
+        if original not in proven:
+            unusable[original] = raw_target
+    return proven, unusable
+
+
+def _agent_move_keeps_sources(
+    *,
+    baseline_root: Path,
+    context_root: Path,
+    final_context_root: Path | None,
+    source_root: Path,
+    original_relative: str,
+    target: str,
+    alias_targets: Mapping[str, str] | None = None,
+    deleted_source_ids: set[str] | None = None,
+) -> bool:
+    """Return whether one recorded move kept every source its baseline page owed.
+
+    A moved page may be rewritten and may gain sources; it may not lose the
+    atomic sources the trusted baseline still attributes to it. A page that
+    never referenced a source carries no such obligation. Evidence that cannot
+    be read is never treated as preserved.
+    """
+
+    try:
+        before = _source_ids_reachable_from_page(
+            baseline_root, final_context_root=final_context_root, source_root=source_root,
+            page_relative=original_relative, alias_targets=alias_targets,
+        )
+        after = _source_ids_reachable_from_page(
+            context_root, final_context_root=final_context_root, source_root=source_root,
+            page_relative=target, alias_targets=alias_targets, allow_missing_body=True,
+        )
+    except (BaseError, OSError, UnicodeError):
+        return False
+    return (before - (deleted_source_ids or set())).issubset(after)
+
+
+def _baseline_page_exists(baseline_root: Path, original_relative: str) -> bool:
+    """Return whether one recorded original is a page of the trusted baseline."""
+
+    try:
+        relative = _validated_relative_path(original_relative, name="existing Context page path")
+    except (BaseError, OSError):
+        return False
+    page = baseline_root / relative
+    return _path_is_file(page) and not _path_is_link_or_reparse(page)
+
+
+def _agent_description_body_kept(
+    *,
+    baseline_root: Path,
+    context_root: Path,
+    final_context_root: Path | None,
+    source_root: Path,
+    original: str,
+    target: str,
+    moves: Mapping[str, str] | None = None,
+) -> bool:
+    """Return whether one target description still carries an original body."""
+
+    try:
+        before = _description_body_items(
+            _extended_path(baseline_root / original).read_text(encoding="utf-8"),
+            page_relative=original, context_root=baseline_root,
+            final_context_root=final_context_root, source_root=source_root, moves=moves,
+            final_page_relative=target,
+        )
+        after = _description_body_items(
+            _extended_path(context_root / target).read_text(encoding="utf-8"),
+            page_relative=target, context_root=context_root,
+            final_context_root=final_context_root, source_root=source_root,
+            final_page_relative=target,
+        )
+    except (BaseError, OSError, UnicodeError):
+        return False
+    if before is None or after is None:
+        return False
+    return _description_items_contain(after, before)
+
+
+def _agent_description_move_keeps_original(
+    *,
+    baseline_root: Path,
+    context_root: Path,
+    final_context_root: Path | None,
+    source_root: Path,
+    original: str,
+    target: str,
+    moves: Mapping[str, str] | None = None,
+    alias_targets: Mapping[str, str] | None = None,
+    deleted_source_ids: set[str] | None = None,
+) -> bool:
+    """Return whether one target description still carries one original description.
+
+    The same proof covers a one-to-one description move and every original of
+    a many-to-one merge: the target keeps the original's own sources and its
+    unmanaged body, compared after link destinations are resolved to the pages
+    and sources they actually point at.
+    """
+
+    return _agent_move_keeps_sources(
+        baseline_root=baseline_root, context_root=context_root, final_context_root=final_context_root,
+        source_root=source_root, original_relative=original, target=target,
+        alias_targets=alias_targets, deleted_source_ids=deleted_source_ids,
+    ) and _agent_description_body_kept(
+        baseline_root=baseline_root, context_root=context_root, final_context_root=final_context_root,
+        source_root=source_root, original=original, target=target, moves=moves,
+    )
+
+
+def _agent_merged_description_moves(
+    context_root: Path,
+    relocations: Mapping[str, str] | None,
+    *,
+    baseline_original_by_candidate: Mapping[str, str] | None = None,
+    baseline_root: Path | None,
+    final_context_root: Path | None,
+    source_root: Path | None,
+    reliable_moves: Mapping[str, str] | None = None,
+    alias_targets: Mapping[str, str] | None = None,
+    deleted_source_ids: set[str] | None = None,
+    failed_members: dict[str, tuple[str, str]] | None = None,
+) -> dict[str, str]:
+    """Authorize many-to-one description merges that preserve every original.
+
+    Several original descriptions may share one target description only when
+    that target keeps each original's own sources and unmanaged body. The
+    description the target path already continued is part of the same atomic
+    group and must survive the merge as well. Ordinary pages never share a
+    target. A group that fails its own proof is still one attributable group:
+    its members are reported through ``failed_members``.
+    """
+
+    if not relocations or baseline_root is None or source_root is None:
+        return {}
+    records, ambiguous = _agent_move_records(relocations, baseline_original_by_candidate)
+    claimants: dict[str, set[str]] = {}
+    claims: dict[str, dict[str, str]] = {}
+    for original, raw_target in records.items():
+        target = _safe_context_relative_path(raw_target)
+        if target is None:
+            continue
+        claimants.setdefault(target.casefold(), set()).add(original)
+        if not _is_program_description(original) or not _is_program_description(target):
+            continue
+        page = context_root / target
+        if not _path_is_file(page) or _path_is_link_or_reparse(page):
+            continue
+        claims.setdefault(target.casefold(), {})[original] = target
+    merged: dict[str, str] = {}
+    for folded_target, group in sorted(claims.items()):
+        if any(original in ambiguous for original in group):
+            continue
+        claiming_originals = claimants.get(folded_target)
+        if claiming_originals is None or len(set(group.values())) != 1 or claiming_originals - set(group):
+            continue
+        target = next(iter(group.values()))
+        members = dict(group)
+        # The target may already have continued a baseline description that is
+        # still where it was; a target whose own baseline page moved on is
+        # proven at that final identity instead, never chained through here.
+        origin = (baseline_original_by_candidate or {}).get(target, target)
+        existing_origin = (
+            origin
+            if origin not in members
+            and origin not in records
+            and origin not in ambiguous
+            and _is_program_description(origin)
+            and _baseline_page_exists(baseline_root, origin)
+            else None
+        )
+        if existing_origin is not None:
+            members[existing_origin] = target
+        if len(members) < 2:
+            continue
+        # Every member's own sources and body must be proven together; the group
+        # only resolves the identities their links point at, it authorizes nothing.
+        group_moves = {**(reliable_moves or {}), **group}
+        if existing_origin is not None:
+            group_moves[existing_origin] = target
+        # A description created and then moved within this round has no
+        # older body to preserve. Keep its relocation for resolving links.
+        trusted = {
+            original: member_target
+            for original, member_target in group.items()
+            if _baseline_page_exists(baseline_root, original)
+        }
+        if not all(
+            _agent_description_move_keeps_original(
+                baseline_root=baseline_root, context_root=context_root,
+                final_context_root=final_context_root, source_root=source_root,
+                original=original, target=member_target, moves=group_moves,
+                alias_targets=alias_targets, deleted_source_ids=deleted_source_ids,
+            )
+            for original, member_target in sorted(trusted.items())
+        ):
+            if failed_members is not None:
+                # The group failed as a unit. Report a trusted member for rollback.
+                for original, member_target in trusted.items():
+                    failed_members[original] = (original, member_target)
+            continue
+        if existing_origin is not None:
+            if not _agent_move_keeps_sources(
+                baseline_root=baseline_root, context_root=context_root,
+                final_context_root=final_context_root, source_root=source_root,
+                original_relative=existing_origin, target=target,
+                alias_targets=alias_targets, deleted_source_ids=deleted_source_ids,
+            ):
+                raise _attributable_integrity_error(
+                    "agent move lost the sources of its original page",
+                    reason="move_sources_lost", original=existing_origin, target=target,
+                )
+            if not _agent_description_body_kept(
+                baseline_root=baseline_root, context_root=context_root,
+                final_context_root=final_context_root, source_root=source_root,
+                original=existing_origin, target=target, moves=group_moves,
+            ):
+                raise _attributable_integrity_error(
+                    "agent move lost the body of its original description",
+                    reason="description_body_lost", original=existing_origin, target=target,
+                )
+        merged.update(group)
+    return merged
 
 
 def _snapshot_context_nodes(
@@ -10975,11 +12259,800 @@ def _validate_agent_pages(context_root: Path, relative_paths: Sequence[str]) -> 
             raise _publish_error("agent page must not contain frontmatter")
 
 
+def _prune_agent_relocations(
+    relocations: dict[str, str] | None, *, root: Path,
+    context_baseline: Mapping[str, tuple[int, str]],
+) -> None:
+    """Drop move records the rolled-back candidate no longer supports.
+
+    A record is revoked when its target page is gone, or when the original page
+    is back at its attempt-start content: the candidate no longer shows a move.
+    A different page occupying the original path keeps the record, because the
+    moved page's destination is still evidenced and the new page is validated
+    on its own. A record that cannot be inspected is revoked.
+    """
+
+    if relocations is None:
+        return
+    for original, target in list(relocations.items()):
+        recorded = context_baseline.get(original)
+        try:
+            old_page = root / original
+            restored = (
+                recorded is not None
+                and _path_is_file(old_page)
+                and (_extended_path(old_page).stat().st_size, _hash_file(old_page)) == recorded
+            )
+            target_exists = _path_is_file(root / target)
+        except OSError:
+            restored, target_exists = True, False
+        if restored or not target_exists:
+            relocations.pop(original, None)
+
+
+def _agent_move_paths_related(left: str, right: str) -> bool:
+    folded_left = left.casefold()
+    folded_right = right.casefold()
+    return (
+        folded_left == folded_right
+        or folded_left.startswith(folded_right + "/")
+        or folded_right.startswith(folded_left + "/")
+    )
+
+
+def _agent_move_prefix_pair(start: str, target: str) -> tuple[str, str]:
+    """Return the directory pair one move replaced, ignoring the shared tail."""
+
+    start_parts = start.split("/")
+    target_parts = target.split("/")
+    index = 0
+    while (
+        index < len(start_parts)
+        and index < len(target_parts)
+        and start_parts[-1 - index].casefold() == target_parts[-1 - index].casefold()
+    ):
+        index += 1
+    return (
+        "/".join(start_parts[: len(start_parts) - index]).casefold(),
+        "/".join(target_parts[: len(target_parts) - index]).casefold(),
+    )
+
+
+def _agent_move_group_entries(
+    relocations: Mapping[str, str] | None,
+    baseline_original_by_candidate: Mapping[str, str] | None,
+) -> tuple[list[tuple[str, str, str, str]], dict[str, str]] | None:
+    """Return (record key, original, attempt-start, target) plus start identities.
+
+    The attempt-start path is the trusted normalized candidate identity of the
+    original page, never the baseline path a record happens to be keyed by.
+    """
+
+    start_by_original: dict[str, str] = {}
+    for candidate, original in (baseline_original_by_candidate or {}).items():
+        safe_candidate = _safe_context_relative_path(candidate)
+        safe_original = _safe_context_relative_path(original)
+        if safe_candidate is None or safe_original is None:
+            return None
+        if start_by_original.setdefault(safe_original, safe_candidate) != safe_candidate:
+            return None
+    entries: list[tuple[str, str, str, str]] = []
+    claimed: set[str] = set()
+    for key, raw_target in (relocations or {}).items():
+        safe_key = _safe_context_relative_path(key)
+        safe_target = _safe_context_relative_path(raw_target)
+        if safe_key is None or safe_target is None:
+            return None
+        original = _safe_context_relative_path((baseline_original_by_candidate or {}).get(safe_key, safe_key))
+        if original is None or original in claimed:
+            return None
+        claimed.add(original)
+        entries.append((safe_key, original, start_by_original.get(original, safe_key), safe_target))
+    return entries, start_by_original
+
+
+def _agent_directory_child_names(directory: Path) -> set[str]:
+    try:
+        entries = list(_extended_path(directory).iterdir())
+    except OSError:
+        return set()
+    names: set[str] = set()
+    for entry in entries:
+        names.add(entry.name + "/" if _path_is_dir(entry) else entry.name)
+    return names
+
+
+def _apply_agent_move_rollback(
+    root: Path,
+    start_root: Path,
+    *,
+    restore: set[str],
+    delete: set[str],
+    start_directories: set[str],
+) -> None:
+    """Put one group's paths back to their trusted attempt-start bytes."""
+
+    _assert_no_symlinks(root)
+    for relative in sorted(delete):
+        _remove_tree_entry(root / _validated_relative_path(relative, name="rolled-back Context path"))
+    for relative in sorted(restore):
+        data = _extended_path(start_root / relative).read_bytes()
+        _atomic_write(root / _validated_relative_path(relative, name="rolled-back Context path"), data)
+    for relative in sorted(restore | delete):
+        parent = PurePosixPath(relative).parent
+        while parent.parts:
+            if parent.as_posix() in start_directories:
+                break
+            directory = root.joinpath(*parent.parts)
+            if not _path_is_dir(directory):
+                break
+            try:
+                os.rmdir(_extended_path(directory))
+            except OSError:
+                break
+            parent = parent.parent
+
+
+def _agent_page_source_ids(
+    root: Path, relative: str, *, final_context_root: Path, source_root: Path,
+    alias_targets: Mapping[str, str] | None, cache: dict[str, set[str]],
+    candidate_root: Path | None = None,
+    result_pages: Collection[str] | None = None,
+) -> set[str] | None:
+    """Return one candidate page's atomic sources, or None when they cannot be read."""
+
+    if relative not in cache:
+        try:
+            cache[relative] = _source_ids_reachable_from_page(
+                root, final_context_root=final_context_root, source_root=source_root,
+                page_relative=relative, alias_targets=alias_targets, allow_missing_body=True,
+                result_pages=result_pages,
+            )
+        except BaseError:
+            if candidate_root is None or not _path_is_dir(candidate_root):
+                return None
+            # A group withdrawn earlier in this rollback leaves its references
+            # dangling; the untouched candidate of this round still proves them.
+            try:
+                cache[relative] = _source_ids_reachable_from_page(
+                    candidate_root, final_context_root=final_context_root, source_root=source_root,
+                    page_relative=relative, alias_targets=alias_targets, allow_missing_body=True,
+                    result_pages=result_pages,
+                )
+            except BaseError:
+                return None
+    return cache[relative]
+
+
+def _agent_page_managed_sources(root: Path, relative: str) -> set[str] | None:
+    try:
+        markdown = _extended_path(root / relative).read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    return set(_MANAGED_SOURCE_MARKER.findall(markdown))
+
+
+def _unmanaged_description_targets(page: Path, *, context_root: Path) -> set[str]:
+    """Return Context targets linked from the hand-written part of one description."""
+
+    try:
+        markdown = _extended_path(page).read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise _pipeline_error("Context page could not be read for link validation") from exc
+    root = context_root.resolve()
+    logical_page = root / page.relative_to(context_root)
+    targets: set[str] = set()
+    for raw_target in _MARKDOWN_LINK.findall(_markdown_reference_text(_unmanaged_description_body(markdown))):
+        destination = _markdown_destination(raw_target)
+        if destination is None or _URI_SCHEME.match(destination) is not None:
+            continue
+        if destination.startswith(("/", "\\")) or "\\" in destination or re.fullmatch(r"[A-Za-z]:.*", destination):
+            continue
+        target = (logical_page.parent / destination).resolve()
+        if target.is_relative_to(root):
+            targets.add(target.relative_to(root).as_posix())
+    return targets
+
+
+def _agent_directory_navigation_paths(root: Path, directory: Path) -> set[str]:
+    """Return the direct pages and child descriptions one description must link."""
+
+    paths: set[str] = set()
+    try:
+        entries = list(_extended_path(directory).iterdir())
+    except OSError:
+        return paths
+    prefix = PurePosixPath(directory.relative_to(root).as_posix())
+    for entry in entries:
+        if _path_is_link_or_reparse(entry):
+            continue
+        name = entry.name
+        if _path_is_dir(entry):
+            child_description = directory / name / "description.md"
+            if _path_is_file(child_description) and not _path_is_link_or_reparse(child_description):
+                paths.add((prefix / name / "description.md").as_posix())
+        elif _path_is_file(entry) and name.casefold().endswith(".md") and name.casefold() != "description.md":
+            paths.add((prefix / name).as_posix())
+    return paths
+
+
+def _attribute_rolled_back_sources(
+    processed: dict[str, object],
+    *,
+    root: Path,
+    context_baseline: Mapping[str, tuple[int, str]],
+    source_root: Path,
+    final_context_root: Path,
+    source_ids: Mapping[str, str],
+    alias_targets: Mapping[str, str] | None,
+    failure: BaseException,
+) -> str:
+    """Keep only the sources the rolled-back candidate still proves."""
+
+    documents = _processed_documents(processed)
+    failures = cast(dict[str, BaseException], processed.setdefault("_organization_errors", {}))
+    changed = _changed_context_paths(root, context_baseline)
+    result_pages = {
+        relative for relative in changed
+        if not _is_program_description(relative) and _path_is_file(root / relative)
+    }
+    known: set[str] = set()
+    for relative in sorted(changed):
+        if _is_program_description(relative) or not _path_is_file(root / relative):
+            continue
+        try:
+            known |= _source_ids_reachable_from_page(
+                root, final_context_root=final_context_root, source_root=source_root,
+                page_relative=relative, alias_targets=alias_targets, allow_missing_body=True,
+                result_pages=result_pages,
+            )
+        except BaseError:
+            return "rejected"
+    requested = {source_ids[str(document["logical_id"])] for document in documents}
+    remaining = known & requested
+    if not remaining:
+        return "rejected"
+    for document in documents:
+        logical_id = str(document["logical_id"])
+        if source_ids[logical_id] not in remaining:
+            failures[logical_id] = failure
+    processed["documents"] = [
+        document for document in documents if source_ids[str(document["logical_id"])] in remaining
+    ]
+    return "clean"
+
+
+def _withdraw_restored_deletions(
+    processed: dict[str, object],
+    *,
+    root: Path,
+    final_context_root: Path,
+    source_root: Path,
+    source_ids: Mapping[str, str],
+    deleted_source_ids: set[str] | None,
+    alias_targets: Mapping[str, str] | None,
+    failure: BaseException,
+) -> bool:
+    """Return whether the candidate still honours every deletion of this round.
+
+    A page the rollback put back still publishes a source this round was told to
+    delete, so that deletion did not happen: it leaves the deleted set and fails
+    its own item, which keeps it eligible for the next run.
+    """
+
+    if not deleted_source_ids:
+        return True
+    logical_by_source = {source_id: logical_id for logical_id, source_id in source_ids.items()}
+    deleted_ids = _processed_deleted_ids(processed)
+    restored: set[str] = set()
+    for path in _walk_tree_paths(root):
+        if not _path_is_file(path) or path.suffix.casefold() != ".md":
+            continue
+        try:
+            sources = _source_ids_reachable_from_page(
+                root, final_context_root=final_context_root, source_root=source_root,
+                page_relative=path.relative_to(root).as_posix(), alias_targets=alias_targets,
+                allow_missing_body=True,
+            )
+        except BaseError:
+            return False
+        restored |= sources & deleted_source_ids
+    if not restored:
+        return True
+    restored_by_source: dict[str, str] = {}
+    for source_id in restored:
+        logical_id = logical_by_source.get(source_id)
+        if logical_id is None or logical_id not in deleted_ids:
+            return False
+        restored_by_source[source_id] = logical_id
+    failures = cast(dict[str, BaseException], processed.setdefault("_organization_errors", {}))
+    restored_ids = set(restored_by_source.values())
+    pending_ids = cast(list[str], processed.get("deleted_ids", []))
+    kept_ids = [item for item in pending_ids if item not in restored_ids]
+    for source_id, logical_id in restored_by_source.items():
+        deleted_source_ids.discard(source_id)
+        failures[logical_id] = failure
+    processed["deleted_ids"] = kept_ids
+    return True
+
+
+def _restore_deleted_move_dependencies(
+    root: Path,
+    *,
+    restored_paths: set[str],
+    snapshots: Mapping[str, tuple[str, bytes]],
+    final_context_root: Path,
+    source_root: Path,
+    alias_targets: Mapping[str, str] | None,
+) -> set[str]:
+    pending = set(restored_paths)
+    visited: set[str] = set()
+    recovered: set[str] = set()
+    by_path = {relative: source_id for source_id, (relative, _) in snapshots.items()}
+    while pending:
+        relative = pending.pop()
+        if relative in visited:
+            continue
+        visited.add(relative)
+        page = root / _validated_relative_path(relative, name="restored Context path")
+        markdown = _extended_path(page).read_text(encoding="utf-8")
+        if _is_program_description(relative):
+            markdown = _unmanaged_description_body(markdown)
+        related_bounds = _managed_block_bounds(markdown, start=_RELATED_START, end=_RELATED_END)
+        if related_bounds is not None:
+            begin, finish = related_bounds
+            markdown = markdown[:begin] + markdown[finish:]
+        reference_text = _markdown_reference_text(markdown)
+        needed = set(_MANAGED_SOURCE_MARKER.findall(markdown)) & snapshots.keys()
+        for token, source_id in (alias_targets or {}).items():
+            if token in reference_text and source_id in snapshots:
+                needed.add(source_id)
+        for raw_target in _MARKDOWN_LINK.findall(reference_text):
+            classified = _classify_reference_target(
+                raw_target, page_relative=PurePosixPath(relative), context_root=root,
+                final_context_root=final_context_root, source_root=source_root,
+                error=_pipeline_error, validate_target=False,
+            )
+            if classified is None:
+                continue
+            kind, target_path = classified
+            if kind == "source" and target_path in snapshots:
+                needed.add(target_path)
+            elif kind == "context":
+                if target_path in by_path:
+                    needed.add(by_path[target_path])
+                elif not _is_program_description(target_path) and _path_is_file(root / target_path):
+                    pending.add(target_path)
+        for source_id in sorted(needed):
+            target_relative, data = snapshots[source_id]
+            target = root / _validated_relative_path(target_relative, name="deleted Context path")
+            _assert_path_chain_no_symlinks(target)
+            ancestor = root
+            for part in PurePosixPath(target_relative).parts:
+                if _path_is_dir(ancestor):
+                    for child in _extended_path(ancestor).iterdir():
+                        if child.name.casefold() == part.casefold() and child.name != part:
+                            raise _publish_error("restored deletion has a conflicting Context path")
+                ancestor = ancestor / part
+            if _path_exists(target):
+                if not _path_is_file(target) or _extended_path(target).read_bytes() != data:
+                    raise _publish_error("restored deletion would overwrite an independent result")
+            else:
+                _atomic_write(target, data)
+                recovered.add(target_relative)
+            if target_relative not in visited:
+                pending.add(target_relative)
+    return recovered
+
+
+def _rollback_agent_move_groups(
+    processed: dict[str, object],
+    *,
+    sandbox: Path,
+    start_root: Path | None,
+    context_baseline: Mapping[str, tuple[int, str]],
+    source_root: Path,
+    final_context_root: Path,
+    source_ids: Mapping[str, str],
+    deleted_source_ids: set[str] | None,
+    alias_targets: Mapping[str, str] | None,
+    validate: Callable[[str, Path], list[str]],
+    failure: BaseException,
+    relocations: dict[str, str] | None,
+    baseline_original_by_candidate: Mapping[str, str] | None,
+    attribution: Mapping[str, str],
+    candidate_root: Path | None = None,
+    deleted_page_snapshots: Mapping[str, tuple[str, bytes]] | None = None,
+) -> str:
+    """Withdraw attributable move groups and revalidate what remains.
+
+    Returns "clean" when the independent results validate on their own,
+    "quality" when only repairable messages remain, and "rejected" when the
+    group or its reference closure cannot be bounded safely.
+    """
+
+    root = sandbox / "context"
+    if relocations is None or start_root is None or not _path_is_dir(start_root):
+        return "rejected"
+    prepared = _agent_move_group_entries(relocations, baseline_original_by_candidate)
+    if prepared is None:
+        return "rejected"
+    entries, start_by_original = prepared
+    start_files = {
+        path.relative_to(start_root).as_posix()
+        for path in _walk_tree_paths(start_root) if _path_is_file(path)
+    }
+    start_directories = {
+        path.relative_to(start_root).as_posix()
+        for path in _walk_tree_paths(start_root) if _path_is_dir(path)
+    }
+    requested = {source_ids[str(document["logical_id"])] for document in _processed_documents(processed)}
+
+    parent = {index: index for index in range(len(entries))}
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(left: int, right: int) -> None:
+        left_root, right_root = find(left), find(right)
+        if left_root != right_root:
+            parent[max(left_root, right_root)] = min(left_root, right_root)
+
+    by_target: dict[str, list[int]] = {}
+    by_start: dict[str, list[int]] = {}
+    by_pair: dict[tuple[str, str], list[int]] = {}
+    for index, (_, _, start, target) in enumerate(entries):
+        by_target.setdefault(target.casefold(), []).append(index)
+        by_start.setdefault(start.casefold(), []).append(index)
+        by_pair.setdefault(_agent_move_prefix_pair(start, target), []).append(index)
+    for bucket in (*by_target.values(), *by_start.values(), *by_pair.values()):
+        for other in bucket[1:]:
+            union(bucket[0], other)
+    for index, (_, _, start, target) in enumerate(entries):
+        for other in by_target.get(start.casefold(), ()):
+            union(index, other)
+        for other in by_start.get(target.casefold(), ()):
+            union(index, other)
+
+    group: set[int] = set()
+    seed_paths: set[str] = set()
+    extra_paths: set[str] = set()
+    withdrawn_sources: set[str] = set()
+
+    def add_component(index: int) -> bool:
+        added = False
+        for other in range(len(entries)):
+            if find(other) == find(index) and other not in group:
+                group.add(other)
+                added = True
+        return added
+
+    def group_paths() -> set[str]:
+        paths = set(seed_paths) | set(extra_paths)
+        for index in group:
+            _, _, start, target = entries[index]
+            paths.add(start)
+            paths.add(target)
+        return paths
+
+    current = dict(attribution)
+    while True:
+        before = len(group)
+        seed_original = current["original"]
+        seed_target = current["target"]
+        seed_start = start_by_original.get(seed_original, seed_original)
+        seed_paths.add(seed_start)
+        seed_paths.add(seed_target)
+        matching = [
+            index for index, (_, original, _, target) in enumerate(entries)
+            if original.casefold() == seed_original.casefold() or target.casefold() == seed_target.casefold()
+        ]
+        for index in matching[1:]:
+            union(matching[0], index)
+        for index in matching:
+            add_component(index)
+        if len(group) <= before:
+            # Every attributable failure names a recorded move, so an iteration
+            # that joins no new trusted record repeats itself: the closure of
+            # this failure cannot be bounded and the round stays rejected.
+            return "rejected"
+
+        forced_navigation: set[Path] = set()
+        for _ in range(len(entries) + len(start_files) + 8):
+            expanded = True
+            while expanded:
+                expanded = False
+                known_paths = group_paths()
+                for index, (_, _, start, target) in enumerate(entries):
+                    if index in group:
+                        continue
+                    if any(
+                        _agent_move_paths_related(moved, known)
+                        for moved in (start, target) for known in known_paths
+                    ) and add_component(index):
+                        expanded = True
+            paths = group_paths()
+            source_cache: dict[str, set[str]] = {}
+            result_cache: dict[str, set[str]] = {}
+            touched: set[str] = set()
+            for relative in sorted(paths):
+                if not _path_is_file(root / relative):
+                    continue
+                if _agent_page_managed_sources(root, relative) is None:
+                    return "rejected"
+                found = _agent_page_source_ids(
+                    root, relative, final_context_root=final_context_root, source_root=source_root,
+                    alias_targets=alias_targets, cache=source_cache, candidate_root=candidate_root,
+                )
+                if found is None:
+                    return "rejected"
+                touched |= found & requested
+            # Only this round's own pages can couple a result to the withdrawn
+            # group; an untouched page never re-authorizes a source for it.
+            result_pages = {
+                relative for relative in _changed_context_paths(root, context_baseline)
+                if _path_is_file(root / relative)
+            }
+            grown = True
+            while grown:
+                grown = False
+                for relative in sorted(result_pages):
+                    if relative in paths or _is_program_description(relative) or not _path_is_file(root / relative):
+                        continue
+                    found = _agent_page_source_ids(
+                        root, relative, final_context_root=final_context_root, source_root=source_root,
+                        alias_targets=alias_targets, cache=result_cache, candidate_root=candidate_root,
+                        result_pages={relative},
+                    )
+                    if found is None:
+                        return "rejected"
+                    if not found & touched:
+                        continue
+                    # One source is published completely or not at all.
+                    extra_paths.add(relative)
+                    paths.add(relative)
+                    touched |= found & requested
+                    grown = True
+            old_addresses = {entries[index][2] for index in group} | {seed_start}
+            for relative in sorted(old_addresses & start_files):
+                candidate_page = root / relative
+                if not _path_is_file(candidate_page):
+                    continue
+                try:
+                    candidate_bytes = _extended_path(candidate_page).read_bytes()
+                    original_bytes = _extended_path(start_root / relative).read_bytes()
+                    if candidate_bytes == original_bytes:
+                        continue
+                except OSError:
+                    return "rejected"
+                # A page written over an old address may only be withdrawn with its own group.
+                found = _agent_page_source_ids(
+                    root, relative, final_context_root=final_context_root, source_root=source_root,
+                    alias_targets=alias_targets, cache=source_cache, candidate_root=candidate_root,
+                )
+                if found is None:
+                    return "rejected"
+                new_sources = found & requested
+                if new_sources and not new_sources <= touched:
+                    return "rejected"
+            restore = {relative for relative in paths if relative in start_files}
+            delete = {relative for relative in paths if relative not in start_files}
+            candidate_directories: set[Path] = set()
+            for relative in sorted(restore | delete):
+                ancestor = PurePosixPath(relative).parent
+                while True:
+                    candidate_directories.add(root.joinpath(*ancestor.parts))
+                    if not ancestor.parts:
+                        break
+                    ancestor = ancestor.parent
+            before_children = {
+                directory: _agent_directory_child_names(directory) for directory in candidate_directories
+            }
+            withdrawn_paths: set[str] = set()
+            for relative in sorted(restore | delete):
+                if _is_program_description(relative):
+                    continue
+                current_page = root / relative
+                original_page = start_root / relative
+                current_bytes = _extended_path(current_page).read_bytes() if _path_is_file(current_page) else None
+                original_bytes = _extended_path(original_page).read_bytes() if relative in restore else None
+                if current_bytes != original_bytes:
+                    withdrawn_paths.add(relative)
+            for snapshot in (start_root, candidate_root or root):
+                for relative in sorted(withdrawn_paths):
+                    if not _path_is_file(snapshot / relative):
+                        continue
+                    try:
+                        withdrawn_sources |= requested & _source_ids_reachable_from_page(
+                            snapshot, final_context_root=final_context_root, source_root=source_root,
+                            page_relative=relative, alias_targets=alias_targets, allow_missing_body=True,
+                            result_pages=withdrawn_paths,
+                        )
+                    except BaseError:
+                        return "rejected"
+            _apply_agent_move_rollback(
+                root, start_root, restore=restore, delete=delete, start_directories=start_directories,
+            )
+            try:
+                recovered = _restore_deleted_move_dependencies(
+                    root, restored_paths=restore, snapshots=deleted_page_snapshots or {},
+                    final_context_root=final_context_root, source_root=source_root, alias_targets=alias_targets,
+                )
+            except (BaseError, OSError):
+                return "rejected"
+            deleted_paths = {relative for relative, _ in (deleted_page_snapshots or {}).values()}
+            for relative in recovered | deleted_paths:
+                directory = (root / relative).parent
+                while directory != root:
+                    forced_navigation.add(directory)
+                    directory = directory.parent
+                forced_navigation.add(root)
+            navigation_directories = {directory for directory in forced_navigation if _path_is_dir(directory)}
+            forced_navigation.clear()
+            for directory in sorted(candidate_directories):
+                if not _path_is_dir(directory):
+                    continue
+                after_children = _agent_directory_child_names(directory)
+                if after_children == before_children[directory]:
+                    continue
+                start_directory = start_root.joinpath(*directory.relative_to(root).parts)
+                if after_children == _agent_directory_child_names(start_directory):
+                    continue
+                navigation_directories.add(directory)
+            if navigation_directories:
+                rewritten = _render_context_navigation(
+                    root, affected_directories=navigation_directories, prune_empty=False,
+                )
+                for relative in sorted(rewritten & restore):
+                    directory = (root / relative).parent
+                    start_directory = start_root.joinpath(*directory.relative_to(root).parts)
+                    if _agent_directory_child_names(directory) != _agent_directory_child_names(start_directory):
+                        continue
+                    # A restored description keeps its trusted bytes when its navigation is still valid.
+                    try:
+                        original_targets = _context_markdown_targets(start_root / relative, context_root=start_root)
+                        if any(not _path_is_file(root / target) for target in original_targets):
+                            continue
+                        data = _extended_path(start_root / relative).read_bytes()
+                    except OSError:
+                        return "rejected"
+                    _atomic_write(
+                        root / _validated_relative_path(relative, name="rolled-back Context path"), data,
+                    )
+            final_paths = {
+                path.relative_to(root).as_posix()
+                for path in _walk_tree_paths(root)
+                if _path_is_file(path) and path.suffix.casefold() == ".md"
+            }
+            additions = False
+            for relative in sorted(final_paths):
+                page = root / relative
+                try:
+                    targets = _context_markdown_targets(page, context_root=root)
+                except BaseError:
+                    return "rejected"
+                for missing in sorted(targets - final_paths):
+                    if relative in restore:
+                        missing_parent = PurePosixPath(missing).parent.as_posix()
+                        directory_gone = missing_parent not in {"", "."} and not _path_is_dir(root / missing_parent)
+                        for index, (_, _, start, target) in enumerate(entries):
+                            if index in group:
+                                continue
+                            related = (
+                                _agent_move_paths_related(start, missing)
+                                or _agent_move_paths_related(target, missing)
+                            )
+                            if not related and directory_gone:
+                                related = (
+                                    _agent_move_paths_related(start, missing_parent)
+                                    or _agent_move_paths_related(target, missing_parent)
+                                )
+                            if related and add_component(index):
+                                additions = True
+                        continue
+                    if missing not in delete:
+                        continue
+                    if _is_program_description(relative):
+                        try:
+                            unmanaged = _unmanaged_description_targets(page, context_root=root)
+                        except BaseError:
+                            return "rejected"
+                        if missing not in unmanaged:
+                            # Managed navigation is rebuilt; hand-written links are not.
+                            if page.parent not in forced_navigation:
+                                forced_navigation.add(page.parent)
+                                additions = True
+                            continue
+                        if relative in start_files:
+                            return "rejected"
+                        if relative not in extra_paths:
+                            extra_paths.add(relative)
+                            additions = True
+                        continue
+                    if relative not in extra_paths:
+                        extra_paths.add(relative)
+                        additions = True
+            for directory in sorted({(root / relative).parent for relative in final_paths}):
+                description = directory / "description.md"
+                if not _path_is_file(description):
+                    continue
+                description_relative = description.relative_to(root).as_posix()
+                try:
+                    linked = _context_markdown_targets(description, context_root=root)
+                except BaseError:
+                    return "rejected"
+                stale = False
+                for child in sorted(_agent_directory_navigation_paths(root, directory)):
+                    if child in linked:
+                        continue
+                    if child not in start_files or (child in restore and description_relative not in restore):
+                        stale = True
+                        break
+                if stale and directory not in forced_navigation:
+                    forced_navigation.add(directory)
+                    additions = True
+            if not additions:
+                break
+        else:
+            return "rejected"
+
+        for index in group:
+            relocations.pop(entries[index][0], None)
+        _prune_agent_relocations(relocations, root=root, context_baseline=context_baseline)
+        for relative, data in (deleted_page_snapshots or {}).values():
+            page = root / relative
+            if not _path_is_file(page) or _extended_path(page).read_bytes() != data:
+                continue
+            markdown = data.decode("utf-8")
+            bounds = _managed_block_bounds(markdown, start=_RELATED_START, end=_RELATED_END)
+            if bounds is not None and not _related_block_targets_are_valid(
+                root, page=page, markdown=markdown, bounds=bounds,
+            ):
+                updated = _replace_managed_block(
+                    markdown, start=_RELATED_START, end=_RELATED_END, body=None, default_heading=page.stem,
+                )
+                _atomic_write(page, updated.encode("utf-8"))
+        if not _withdraw_restored_deletions(
+            processed, root=root, final_context_root=final_context_root, source_root=source_root,
+            source_ids=source_ids, deleted_source_ids=deleted_source_ids, alias_targets=alias_targets,
+            failure=failure,
+        ):
+            return "rejected"
+        documents = _processed_documents(processed)
+        failures = cast(dict[str, BaseException], processed.setdefault("_organization_errors", {}))
+        for document in documents:
+            logical_id = str(document["logical_id"])
+            if source_ids[logical_id] in withdrawn_sources:
+                failures[logical_id] = failure
+        processed["documents"] = [
+            document for document in documents if source_ids[str(document["logical_id"])] not in withdrawn_sources
+        ]
+        try:
+            messages = validate("", sandbox)
+        except BaseError as error:
+            following = _agent_move_attribution(error)
+            if following is None:
+                raise
+            current = following
+            continue
+        if messages:
+            return "quality"
+        return _attribute_rolled_back_sources(
+            processed, root=root, context_baseline=context_baseline, source_root=source_root,
+            final_context_root=final_context_root, source_ids=source_ids, alias_targets=alias_targets,
+            failure=failure,
+        )
+
+
 def _select_agent_partial(
     processed: dict[str, object], *, sandbox: Path, baseline_root: Path,
     context_baseline: Mapping[str, tuple[int, str]], source_root: Path,
     final_context_root: Path, source_ids: Mapping[str, str],
     alias_targets: Mapping[str, str] | None, validate: Callable, failure: BaseException,
+    relocations: dict[str, str] | None = None,
 ) -> bool:
     """Select only source-attributable, independently valid Agent output.
 
@@ -10992,6 +13065,12 @@ def _select_agent_partial(
     documents = _processed_documents(processed)
     failures = cast(dict[str, BaseException], processed.setdefault("_organization_errors", {}))
     exhausted = is_quality_error(failure, exhausted=True)
+
+    def revoke_relocations() -> None:
+        # Without a partial result no recorded move may keep authorizing anything.
+        if relocations is not None:
+            relocations.clear()
+
     messages = validate("", sandbox)  # Includes readonly-input and path protection.
     current_error = processed.get("_agent_validation_error") if messages else None
     if (
@@ -10999,6 +13078,7 @@ def _select_agent_partial(
         and (getattr(failure, "details", None) or {}).get("quality_reason") == "no_body_change"
     ):
         failures.update({str(document["logical_id"]): failure for document in documents})
+        revoke_relocations()
         return False
 
     changed = _changed_context_paths(root, context_baseline)
@@ -11041,6 +13121,7 @@ def _select_agent_partial(
                     str(document["logical_id"]): failure if not exhausted else unassigned
                     for document in documents if source_ids[str(document["logical_id"])] in remaining
                 })
+                revoke_relocations()
                 return False
             reason = exhausted_quality(current_error) if exhausted else failure
             # A combined page must not complete only some of its input sources.
@@ -11058,24 +13139,31 @@ def _select_agent_partial(
         if not remaining:
             break
         keep_pages = {page for page, values in sources_by_page.items() if values & remaining and not values & rejected}
-        for relative in changed:
-            if _is_program_description(relative) or relative in keep_pages:
-                continue
-            original = baseline_root / relative
-            target = root / relative
-            if original.is_file():
-                _atomic_write(target, original.read_bytes())
-            else:
-                target.unlink(missing_ok=True)
-        _remove_empty_directories(root)
-        _render_context_navigation(root)
-        messages = validate("", sandbox)
+        try:
+            for relative in changed:
+                if _is_program_description(relative) or relative in keep_pages:
+                    continue
+                original = baseline_root / relative
+                target = root / relative
+                if original.is_file():
+                    _atomic_write(target, original.read_bytes())
+                else:
+                    target.unlink(missing_ok=True)
+            _remove_empty_directories(root)
+            _render_context_navigation(root)
+            # Records must describe the candidate that is validated next.
+            _prune_agent_relocations(relocations, root=root, context_baseline=context_baseline)
+            messages = validate("", sandbox)
+        except BaseException:
+            revoke_relocations()
+            raise
         if not messages:
             processed["documents"] = [
                 document for document in documents if source_ids[str(document["logical_id"])] in remaining
             ]
             return True
         current_error = processed.get("_agent_validation_error")
+    revoke_relocations()
     return False
 
 
@@ -11098,6 +13186,8 @@ def _validate_filesystem_agent_result(
     max_subdirectories_per_directory: int | None = None,
     capacity_exempt: bool = False,
     baseline_partition_path_by_identity: Mapping[str, str] | None = None,
+    relocations: Mapping[str, str] | None = None,
+    baseline_original_by_candidate: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Validate one real Filesystem DeepAgent turn.
 
@@ -11139,6 +13229,9 @@ def _validate_filesystem_agent_result(
             max_subdirectories_per_directory=max_subdirectories_per_directory,
             capacity_exempt=capacity_exempt,
             baseline_path_by_identity=baseline_partition_path_by_identity,
+            relocations=relocations,
+            baseline_original_by_candidate=baseline_original_by_candidate,
+            alias_targets=alias_targets,
             require_single_h1=True,
         )
         if (
@@ -11276,6 +13369,9 @@ def _validate_agent_candidate(
     capacity_exempt: bool = False,
     require_description: bool = True,
     require_single_h1: bool = False,
+    relocations: Mapping[str, str] | None = None,
+    baseline_original_by_candidate: Mapping[str, str] | None = None,
+    alias_targets: Mapping[str, str] | None = None,
 ) -> None:
     """Bound Agent-created Context files and reject unsafe files or deletions."""
 
@@ -11381,8 +13477,110 @@ def _validate_agent_candidate(
         _context_page_paths_by_identity(context_root) if baseline_path_by_identity is not None else {}
     )
     baseline_identity_by_path = {relative: identity for identity, relative in (baseline_path_by_identity or {}).items()}
+    proven_moves, unusable_moves = _agent_move_evidence(
+        context_root,
+        relocations,
+        baseline_original_by_candidate=baseline_original_by_candidate,
+    )
+    candidate_baseline_by_original = {
+        original: candidate for candidate, original in (baseline_original_by_candidate or {}).items()
+    }
+    failed_merge_members: dict[str, tuple[str, str]] = {}
+    merged_description_moves = _agent_merged_description_moves(
+        context_root,
+        relocations,
+        baseline_original_by_candidate=baseline_original_by_candidate,
+        baseline_root=baseline_root,
+        final_context_root=final_context_root,
+        source_root=source_root,
+        reliable_moves=proven_moves,
+        alias_targets=alias_targets,
+        deleted_source_ids=deleted_source_ids,
+        failed_members=failed_merge_members,
+    )
+    reliable_moves = {**proven_moves, **merged_description_moves}
+
+    def verified_move(original: str, target: str, *, description: bool = False) -> None:
+        """Authorize one recorded move only while its content attribution survives."""
+        if baseline_root is None or source_root is None:
+            raise _integrity_error(
+                "agent move evidence could not be verified", reason="move_sources_unverified", path=original,
+            )
+        if not _agent_move_keeps_sources(
+            baseline_root=baseline_root, context_root=context_root, final_context_root=final_context_root,
+            source_root=source_root, original_relative=original, target=target,
+            alias_targets=alias_targets, deleted_source_ids=deleted_source_ids,
+        ):
+            raise _attributable_integrity_error(
+                "agent move lost the sources of its original page",
+                reason="move_sources_lost", original=original, target=target,
+            )
+        if description and not _agent_description_body_kept(
+            baseline_root=baseline_root, context_root=context_root, final_context_root=final_context_root,
+            source_root=source_root, original=original, target=target, moves=reliable_moves,
+        ):
+            raise _attributable_integrity_error(
+                "agent move lost the body of its original description",
+                reason="description_body_lost", original=original, target=target,
+            )
+
+    # Every reliable move of a trusted-baseline page is verified on its own,
+    # including a move whose original path was reused by a new page: that new
+    # page never enters the missing-path loop below, and its own sources are
+    # checked as a candidate. A record whose original is not a baseline page
+    # describes a page this run created, so it carries no baseline content to
+    # attribute and authorizes nothing below.
+    verified_originals: set[str] = set()
+    if baseline_root is not None and source_root is not None:
+        for original, target in proven_moves.items():
+            if not _baseline_page_exists(baseline_root, original):
+                continue
+            verified_move(original, target, description=_is_program_description(original))
+            verified_originals.add(original)
+
+    if require_description and failed_merge_members:
+        # An identity match for ordinary pages, or a new page reusing an old
+        # address, cannot authorize the loss of a merged description.
+        original = min(failed_merge_members)
+        _, target = failed_merge_members[original]
+        raise _attributable_integrity_error(
+            "agent removed a description.md", reason="description_missing",
+            original=original, target=target, path=candidate_baseline_by_original.get(original, original),
+        )
+
+    for original in unusable_moves:
+        if original in merged_description_moves:
+            # The shared target already proved to hold this original's own
+            # sources and body; a page reusing the old path is checked on its own.
+            continue
+        candidate_baseline = candidate_baseline_by_original.get(original, original)
+        if candidate_baseline not in baseline_paths or candidate_baseline not in candidate_paths:
+            continue
+        replaced_page = context_root / candidate_baseline
+        if not _path_is_file(replaced_page) or _path_is_link_or_reparse(replaced_page):
+            continue
+        if (_extended_path(replaced_page).stat().st_size, _hash_file(replaced_page)) == baseline[candidate_baseline]:
+            continue
+        safe_target = _safe_context_relative_path(unusable_moves[original])
+        if safe_target is None:
+            raise _integrity_error(
+                "agent move evidence is missing for a replaced page",
+                reason="move_target_missing",
+                path=candidate_baseline,
+            )
+        raise _attributable_integrity_error(
+            "agent move evidence is missing for a replaced page",
+            reason="move_target_missing",
+            original=original,
+            target=safe_target,
+            path=candidate_baseline,
+        )
     allowed_missing_pages: set[str] = set()
     for relative in baseline_paths - candidate_paths:
+        original_relative = (
+            baseline_original_by_candidate.get(relative, relative)
+            if baseline_original_by_candidate is not None else relative
+        )
         if _is_program_description(relative):
             if require_description:
                 moved_target = _agent_moved_description_target(
@@ -11392,7 +13590,27 @@ def _validate_agent_candidate(
                     candidate_path_by_identity=candidate_path_by_identity,
                 )
                 if moved_target is None:
-                    raise _pipeline_error("agent removed a description.md")
+                    if original_relative in merged_description_moves:
+                        # The shared target already proved to hold this original's
+                        # own sources and body.
+                        pass
+                    elif original_relative in proven_moves:
+                        if original_relative not in verified_originals:
+                            verified_move(original_relative, proven_moves[original_relative], description=True)
+                    else:
+                        missing_target = _agent_move_missing_target(
+                            relocations, baseline_original_by_candidate, original_relative,
+                        )
+                        if missing_target is not None:
+                            # The recorded target is gone too, so this round's own
+                            # move group owns the removal and can be withdrawn.
+                            raise _attributable_integrity_error(
+                                "agent removed a description.md", reason="description_missing",
+                                original=original_relative, target=missing_target, path=relative,
+                            )
+                        raise _integrity_error(
+                            "agent removed a description.md", reason="description_missing", path=relative,
+                        )
             continue
         managed_source_id = baseline_managed_source_by_page.get(relative)
         if managed_source_id is not None:
@@ -11405,18 +13623,43 @@ def _validate_agent_candidate(
         if baseline_identity is not None and candidate_path_by_identity.get(baseline_identity) != relative:
             if baseline_identity in candidate_path_by_identity:
                 continue
+        if original_relative in proven_moves:
+            # Verified against its final target above, or verified here when the
+            # record's original is not a trusted-baseline page; the original path
+            # is gone, so nothing else can authorize this removal.
+            if original_relative not in verified_originals:
+                verified_move(original_relative, proven_moves[original_relative])
+            continue
+        missing_target = _agent_move_missing_target(
+            relocations, baseline_original_by_candidate, original_relative,
+        )
+        if missing_target is not None:
+            # The recorded target is gone too, so this round's own move group
+            # owns the removal and can be withdrawn as a whole.
+            raise _attributable_integrity_error(
+                "agent removed a page not exclusively linked to deleted sources",
+                reason="move_target_missing",
+                original=original_relative,
+                target=missing_target,
+                path=relative,
+            )
         if baseline_root is None or source_root is None:
-            raise _pipeline_error("agent removed an undeclared context file")
+            raise _integrity_error("agent removed an undeclared context file", reason="page_missing", path=relative)
         baseline_relative = (
             baseline_path_by_candidate.get(relative, relative) if baseline_path_by_candidate is not None else relative
         )
         source_ids = _source_ids_reachable_from_page(
             baseline_root,
+            final_context_root=final_context_root,
             source_root=source_root,
             page_relative=baseline_relative,
         )
         if not source_ids or not source_ids.issubset(deleted_source_ids):
-            raise _pipeline_error("agent removed a page not exclusively linked to deleted sources")
+            raise _integrity_error(
+                "agent removed a page not exclusively linked to deleted sources",
+                reason="page_missing",
+                path=relative,
+            )
         allowed_missing_pages.add(relative)
 
     for relative in changed_paths:
@@ -11460,6 +13703,9 @@ def _validate_agent_candidate(
         repairable=True,
         capacity_exempt=capacity_exempt,
         changed_paths=changed_paths,
+        baseline_root=baseline_root,
+        relocations=relocations,
+        baseline_path_by_candidate=baseline_original_by_candidate,
     )
     _validate_description_navigation(
         context_root,
@@ -11776,6 +14022,10 @@ def _validate_candidate(
     max_subdirectories_per_directory: int | None = None,
     capacity_exempt: bool = False,
     changed_paths: set[str] | None = None,
+    relocations: Mapping[str, str] | None = None,
+    baseline_path_by_candidate: Mapping[str, str] | None = None,
+    capacity_baseline_root: Path | None = None,
+    governance_sink: list[dict[str, str]] | None = None,
 ) -> None:
     _assert_no_symlinks(context_root)
     if changed_paths is not None:
@@ -11801,6 +14051,10 @@ def _validate_candidate(
         max_subdirectories_per_directory=max_subdirectories_per_directory,
         capacity_exempt=capacity_exempt,
         changed_paths=changed_paths,
+        baseline_root=capacity_baseline_root or final_context_root or context_root,
+        relocations=relocations,
+        baseline_path_by_candidate=baseline_path_by_candidate,
+        governance_sink=governance_sink,
     )
     _validate_description_navigation(
         context_root,
