@@ -224,6 +224,27 @@ def test_messages_round_trip_exactly():
     assert [type(message) for message in restored] == [type(message) for message in messages]
 
 
+def test_a_reply_with_saved_responses_items_round_trips_exactly():
+    reply = AssistantMessage(
+        content="checking",
+        tool_calls=[ToolCall(id="call-1", type="function", name="remember", arguments="{}", response_item_id="fc-1")],
+        metadata={"responses_items": {
+            "version": 1,
+            "origin": {"provider": "openai", "host": "api.openai.com", "model": "gpt-5.4"},
+            "reasoning_tokens": 12,
+            "items": [
+                {"type": "reasoning", "id": "rs-1", "summary": [], "encrypted_content": "gAAAA-sealed"},
+                {"type": "function_call", "call_id": "call-1", "name": "remember", "status": "completed"},
+            ],
+        }},
+        response_id="resp-1",
+        response_model="gpt-5.4",
+        provider_metadata={"status": "completed"},
+    )
+
+    assert RECORD.decode_messages(json.loads(json.dumps(RECORD.encode_messages([reply])))) == [reply]
+
+
 def test_a_tool_call_round_trip_keeps_what_runs_but_not_the_stream_index():
     """PA-10-V-11: the message format keeps id, type, name, arguments and response_item_id, not index."""
     sent = ToolCall(id="call-1", type="function", name="remember", arguments="{}", index=0, response_item_id="item-1")

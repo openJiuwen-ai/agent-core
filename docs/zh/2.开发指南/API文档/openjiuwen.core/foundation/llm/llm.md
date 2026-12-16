@@ -280,6 +280,8 @@ class openjiuwen.core.foundation.llm.model_clients.responses_model_client.Respon
 
 流在结束事件之前中断（被截断、连接断开或事件损坏）时，调用以 `MODEL_CALL_FAILED` 错误失败，其原因为 `ResponsesStreamInterruptedError`。
 
+每次回复都会在 `metadata["responses_items"]` 中保存模型返回的输出项（`invoke` 返回的消息上，以及 `stream` 的结束块上）。Chat Completions 请求与模型日志不包含该值。
+
 **参数**：
 
 * **model_config**(ModelRequestConfig)：模型请求参数。

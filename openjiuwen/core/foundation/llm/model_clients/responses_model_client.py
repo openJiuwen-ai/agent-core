@@ -16,10 +16,16 @@ from openjiuwen.core.foundation.llm.headers_helper import build_base_headers
 from openjiuwen.core.foundation.llm.model_clients.base_model_client import BaseModelClient
 from openjiuwen.core.foundation.llm.model_clients.dashscope_media import DashScopeMediaMixin
 from openjiuwen.core.foundation.llm.output_parsers.output_parser import BaseOutputParser
-from openjiuwen.core.foundation.llm.reasoning import UNSET_REASONING, apply_reasoning_plan, resolve_reasoning_plan
-from openjiuwen.core.foundation.llm.schema.config import LLMApiMode, ModelClientConfig, ModelRequestConfig
+from openjiuwen.core.foundation.llm.reasoning import (
+    UNSET_REASONING,
+    apply_reasoning_plan,
+    provider_key,
+    resolve_reasoning_plan,
+)
+from openjiuwen.core.foundation.llm.schema.config import LLMApiMode, ModelClientConfig, ModelRequestConfig, ProviderType
 from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, BaseMessage
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
+from openjiuwen.core.foundation.llm.utils.endpoint_profiles import CHATGPT_RESPONSES_RULES, resolve_responses_rules
 from openjiuwen.core.foundation.llm.utils.openai_urls import is_openai_api_host
 from openjiuwen.core.foundation.llm.utils.provider_error import format_provider_exception
 from openjiuwen.core.foundation.llm.utils.provider_utils import (
@@ -28,6 +34,8 @@ from openjiuwen.core.foundation.llm.utils.provider_utils import (
     should_omit_authorization,
 )
 from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
+from openjiuwen.core.foundation.llm.utils.responses_items import reply_origin, without_reply_items
+from openjiuwen.core.foundation.llm.utils.responses_plan import resolve_request_plan
 from openjiuwen.core.foundation.llm.utils.responses_transport import (
     OpenAIAccountResponsesTransport,
     SharedResponsesClients,
@@ -57,8 +65,8 @@ class ResponsesRequestDefaults:
         include_reasoning_encrypted_content: Ask for encrypted reasoning, which later turns can send back.
         reasoning: Reasoning to send when neither the call nor the model config sets it. Held as a
             read-only copy, since one defaults object serves every client of its class.
-        drop_top_p_for_openai_com: When ``api_base`` contains ``openai.com`` and both temperature
-            and top_p are set, send only temperature.
+        drop_top_p_for_openai_com: When ``api_base`` is one of OpenAI's own API hosts (see
+            ``is_openai_api_host``) and both temperature and top_p are set, send only temperature.
     """
 
     send_sampling_params: bool = True
@@ -231,10 +239,13 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             if send_sampling_params
             else None
         )
-        # For api.openai.com keep only one of temperature/top_p, and temperature wins.
-        api_base = (self.model_client_config.api_base or "").lower()
+        # For OpenAI's own API hosts keep only one of temperature/top_p, and temperature wins.
         sends_temperature_and_top_p = final_temperature is not None and final_top_p is not None
-        if defaults.drop_top_p_for_openai_com and "openai.com" in api_base and sends_temperature_and_top_p:
+        if (
+            defaults.drop_top_p_for_openai_com
+            and is_openai_api_host(self.model_client_config.api_base)
+            and sends_temperature_and_top_p
+        ):
             final_top_p = None
         configured_max_tokens = max_tokens if max_tokens is not None else self.model_config.max_tokens
         final_stop = stop if stop is not None else self.model_config.stop
@@ -299,6 +310,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             tool_choice=tool_choice,
             parallel_tool_calls=parallel_tool_calls,
             extra_body=resolved_extra_body or None,
+            plan=resolve_request_plan(self.model_client_config, model=final_model),
         )
 
     def _make_responses_transport(self, *, timeout: Optional[float]) -> OpenAIAccountResponsesTransport:
@@ -344,6 +356,20 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
         """Whether ``session_id`` / ``x-client-request-id`` headers go out: only to OpenAI's own API hosts."""
         return is_openai_api_host(self.model_client_config.api_base)
 
+    def _reply_origin(self, body: Mapping[str, Any]) -> dict[str, str]:
+        """Where the reply to ``body`` comes from, saved with its items (see ``responses_items``).
+
+        The provider is named as the rules row is picked, so the ChatGPT login is
+        ``openaiaccount`` whether it is set by provider or by auth mode.
+        """
+        config = self.model_client_config
+        chatgpt_login = resolve_responses_rules(config) is CHATGPT_RESPONSES_RULES
+        return reply_origin(
+            provider=ProviderType.OpenAIAccount.value.lower() if chatgpt_login else provider_key(config),
+            api_base=config.api_base,
+            model=str(body.get("model") or ""),
+        )
+
     @staticmethod
     def _logger():
         """The logger for this client's call logs: ``llm_logger``, looked up in the client's own module."""
@@ -374,6 +400,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
                 model_name=str(body.get("model") or ""),
                 session_id=session_id,
                 extra_headers=extra_headers,
+                reply_origin=self._reply_origin(body),
             )
         finally:
             # Closes only a client the transport owns (fallback path); a
@@ -397,6 +424,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
                 model_name=str(body.get("model") or ""),
                 session_id=session_id,
                 extra_headers=extra_headers,
+                reply_origin=self._reply_origin(body),
             )) as chunks:
                 async for chunk in chunks:
                     yield chunk
@@ -489,13 +517,13 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             event_type=LogEventType.LLM_CALL_END,
             model_name=body.get("model"),
             model_provider=self.model_client_config.client_provider,
-            messages=messages,
+            messages=without_reply_items(messages),
             tools=tools,
             temperature=body.get("temperature"),
             top_p=body.get("top_p"),
             max_tokens=body.get("max_output_tokens"),
             is_stream=False,
-            metadata={"response": str(response)},
+            metadata={"response": str(without_reply_items(response))},
         )
 
         if output_parser and response.content:
@@ -633,7 +661,7 @@ class ResponsesModelClient(DashScopeMediaMixin, BaseModelClient):
             event_type=LogEventType.LLM_CALL_ERROR,
             model_name=body.get("model"),
             model_provider=self.model_client_config.client_provider,
-            messages=messages,
+            messages=without_reply_items(messages),
             tools=tools,
             is_stream=is_stream,
             exception=format_provider_exception(error),

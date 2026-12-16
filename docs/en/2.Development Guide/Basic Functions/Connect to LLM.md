@@ -266,6 +266,7 @@ Asynchronously calls the large model, obtaining complete response result at once
 - `tool_calls`: Tool call list (if any).
 - `usage_metadata`: Usage statistics.
 - `finish_reason`: Completion reason, `stop` indicates normal end, `tool_calls` indicates tool call needed.
+- `metadata`: Extra data about the reply. In Responses mode (`api_mode="responses"`), `metadata["responses_items"]` holds the model's output items (see `ResponsesModelClient` in the LLM API docs).
 
 **Example**:
 
@@ -359,6 +360,7 @@ Parameters are the same as the `invoke` method, including the optional `custom_h
 - `tool_calls`: Tool call increment (if any).
 - `usage_metadata`: Usage statistics (usually only included in the last chunk).
 - `finish_reason`: Completion reason.
+- `metadata`: In Responses mode, the closing event's chunk carries `metadata["responses_items"]`.
 
 **Example**:
 

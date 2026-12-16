@@ -15,7 +15,7 @@ import http.cookiejar
 import re
 import threading
 from contextlib import AsyncExitStack
-from typing import Any, AsyncIterator, Callable, Hashable, Iterable, Optional, Union
+from typing import Any, AsyncIterator, Callable, Hashable, Iterable, Mapping, Optional, Union
 
 import httpx
 
@@ -204,10 +204,12 @@ class OpenAIAccountResponsesTransport:
         model_name: Optional[str] = None,
         session_id: Optional[str] = None,
         extra_headers: Optional[dict[str, str]] = None,
+        reply_origin: Optional[Mapping[str, str]] = None,
     ) -> AssistantMessage:
         """Send a request and accumulate the streamed chunks into a single message.
 
         ``access_token=None`` sends no ``Authorization`` header (see :func:`build_headers`).
+        ``reply_origin`` is saved with the reply's items (see :class:`ResponsesStreamParser`).
         """
         final_chunk: Optional[AssistantMessageChunk] = None
         async for chunk in self.stream_response(
@@ -216,6 +218,7 @@ class OpenAIAccountResponsesTransport:
             model_name=model_name,
             session_id=session_id,
             extra_headers=extra_headers,
+            reply_origin=reply_origin,
         ):
             final_chunk = final_chunk + chunk if final_chunk else chunk
         return message_from_stream_chunk(final_chunk)
@@ -228,10 +231,12 @@ class OpenAIAccountResponsesTransport:
         model_name: Optional[str] = None,
         session_id: Optional[str] = None,
         extra_headers: Optional[dict[str, str]] = None,
+        reply_origin: Optional[Mapping[str, str]] = None,
     ) -> AsyncIterator[AssistantMessageChunk]:
         """Stream response chunks from the Responses API.
 
         ``access_token=None`` sends no ``Authorization`` header (see :func:`build_headers`).
+        ``reply_origin`` is saved with the reply's items (see :class:`ResponsesStreamParser`).
 
         Raises:
             ResponsesStreamInterruptedError: When the stream breaks before its closing
@@ -273,7 +278,7 @@ class OpenAIAccountResponsesTransport:
                 model_name=effective_model,
                 retry_count=None,
             )
-            parser = ResponsesStreamParser(model_name=effective_model)
+            parser = ResponsesStreamParser(model_name=effective_model, origin=reply_origin)
             reader = _SSEBlockReader()
             read_error: Optional[httpx.HTTPError] = None
             try:

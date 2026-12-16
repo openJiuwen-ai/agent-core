@@ -2344,6 +2344,10 @@ class ReActAgent(BaseAgent):
                 prompt_token_ids=accumulated_chunk.prompt_token_ids,
                 completion_token_ids=accumulated_chunk.completion_token_ids,
                 logprobs=accumulated_chunk.logprobs,
+                response_id=accumulated_chunk.response_id,
+                response_model=accumulated_chunk.response_model,
+                provider_metadata=accumulated_chunk.provider_metadata,
+                provider_content=accumulated_chunk.provider_content,
             )
         ctx.inputs.response = ai_message
         await self._report_model_response(ctx, context_window, ai_message)
@@ -3603,6 +3607,10 @@ class ReActAgent(BaseAgent):
                                 reasoning_content=ai_message.reasoning_content,
                                 usage_metadata=ai_message.usage_metadata,
                                 finish_reason=ai_message.finish_reason,
+                                response_id=ai_message.response_id,
+                                response_model=ai_message.response_model,
+                                provider_metadata=ai_message.provider_metadata,
+                                provider_content=ai_message.provider_content,
                             )
                         )
 

@@ -264,6 +264,7 @@ class OpenAIAccountModelClient(ResponsesModelClient):
                 model_name=str(body.get("model") or ""),
                 session_id=session_id,
                 extra_headers=extra_headers,
+                reply_origin=self._reply_origin(body),
             )
         except OpenAIAccountResponsesError as exc:
             if exc.status_code not in _AUTH_RETRY_STATUS_CODES:
@@ -276,6 +277,7 @@ class OpenAIAccountModelClient(ResponsesModelClient):
                     model_name=str(body.get("model") or ""),
                     session_id=session_id,
                     extra_headers=extra_headers,
+                    reply_origin=self._reply_origin(body),
                 )
             except OpenAIAccountResponsesError as retry_exc:
                 if retry_exc.status_code in _AUTH_RETRY_STATUS_CODES:
@@ -304,6 +306,7 @@ class OpenAIAccountModelClient(ResponsesModelClient):
                 model_name=str(body.get("model") or ""),
                 session_id=session_id,
                 extra_headers=extra_headers,
+                reply_origin=self._reply_origin(body),
             )) as chunks:
                 async for chunk in chunks:
                     yield chunk
@@ -318,6 +321,7 @@ class OpenAIAccountModelClient(ResponsesModelClient):
                     model_name=str(body.get("model") or ""),
                     session_id=session_id,
                     extra_headers=extra_headers,
+                    reply_origin=self._reply_origin(body),
                 )) as chunks:
                     async for chunk in chunks:
                         yield chunk
