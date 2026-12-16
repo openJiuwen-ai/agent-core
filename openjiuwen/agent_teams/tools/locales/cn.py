@@ -481,7 +481,8 @@ STRINGS: dict[str, str] = {
     "send_message.content": "消息内容，应包含明确的行动指引或信息",
     "send_message.summary": "5-10 词摘要，用于消息预览和日志",
     "send_message.broadcast_receipt_pending": (
-        "广播已登记，由各成员决定何时接收或丢弃。此结果不确认任何成员已收到。"
+        "广播已登记。无法据此确认 Jev 是否执行或各成员如何处理，Jev 不可用时按原机制投递。"
+        "不要仅为确认收到而重复私信。此结果不确认任何成员已收到。"
         "没有明确回执时，只能说“尚未确认收到”；任务完成也不代表已收到。"
     ),
     "send_message.error_group_to_user": (

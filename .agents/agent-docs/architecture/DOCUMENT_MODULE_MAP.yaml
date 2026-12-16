@@ -198,12 +198,12 @@ documents:
     source_sha256: 92bba270ef50728a1384623262e68be9e2dc886f5eefe4e15b14babd6cdae96a
     references:
       openjiuwen/symphony: {disposition: mapped, targets: *id001, reason: 新增 symphony，作为 Core 顶层逻辑模块，负责能力检索、能力编排与经验沉淀；两篇文档的 Symphony 及 shared/fingerprint 声明关联到该模块。}
-  designs/active/D-20261110-1839-leader-external-harness/design.md:
-    source_sha256: be4ed153e6580459230ef72fd50f615027ed90690432b4589d2724f11ded8959
+  designs/active/D_20261110_1839_leader-external-harness/design.md:
+    source_sha256: 4965199947548bce69570bee757ef927a5017c78212cbb369d09e18a0b38e0a7
     references:
       harness_providers: {disposition: mapped, targets: [harness, external-harness], reason: 原登记已把共享 factory/io_adapter/telemetry 等文件归 harness，具体 Claude/Codex/DSH 归 external-harness。可按本文正文与 files 做文档级拆分，不能把整个根目录做成单一全局别名。}
-  designs/active/D-20261125-1725-team-prompt-event-identity/design.md:
-    source_sha256: b91cf8871f361b247675309836a7e09903172dc39eee579d0101f6934c3c1b46
+  designs/active/D_20261125_1725_team-prompt-event-identity/design.md:
+    source_sha256: 1a5a16307cd8ca1039c3a9e4d458b6eea9790b34ac8d467988c3911fc5939353
     references:
       core/events: {disposition: mapped, targets: [events], reason: 新增 events，父级 agent-foundation，负责公共事件定义、发布与分发；ControllerAgent 专属事件处理仍归 controller。}
       core/single_agent: {disposition: mapped, targets: [single-agent], reason: single-agent 作为 agent-core 仓的顶层逻辑模块，与 agent-foundation 平级；不新增包装用 core 模块。}
@@ -211,8 +211,8 @@ documents:
     source_sha256: 5a05c86bbadc2a3f783a110fa80f1cb969311f39e46333fd302fc6a30df8d4f0
     references:
       <未声明>: {disposition: mapped, targets: [agent-teams], reason: 正文明确 core 群聊消息协议、Team 消息与 mentions，可关联已有 agent-teams；只补文档级关系，不改历史实现状态。}
-  designs/proposals/SDD-0001-sample-design/design.md:
-    source_sha256: dd3d9bbacbf2dcb0c7160e7550d714d670ea10ceaabdb700afdf841aed71e1e6
+  designs/proposals/D_20260615_sample-design/design.md:
+    source_sha256: e04ad6942ee7b8584818ec163cbab81d4c038edb408683eb335bce7f05f293bc
     references:
       <未声明>: {disposition: not-applicable, targets: [], reason: '目录说明、历史台账、迁移说明或脚手架样例，不是业务模块方案；应显示不适用/治理资料，保留原文，不因 modules: [] 补造业务归属。'}
   features/F_20261104_1638_drop-llm-span-cost-attrs.md:
@@ -239,7 +239,7 @@ documents:
     references:
       openjiuwen/core/single_agent/agents: {disposition: mapped, targets: [single-agent], reason: single-agent 作为 agent-core 仓的顶层逻辑模块，与 agent-foundation 平级；不新增包装用 core 模块。}
   features/F_20261125_1828_team-prompt-event-identity.md:
-    source_sha256: d4cab27eb10d537bdd29388c015b232a89c69a09edbd9717cac539a2e7a6bd98
+    source_sha256: 3af2c410bdd02d9b3669363f84fc8fb78569eb69dd966fee83f13e27a4680f48
     references:
       core/events: {disposition: mapped, targets: [events], reason: 新增 events，父级 agent-foundation，负责公共事件定义、发布与分发；ControllerAgent 专属事件处理仍归 controller。}
       core/single_agent: {disposition: mapped, targets: [single-agent], reason: single-agent 作为 agent-core 仓的顶层逻辑模块，与 agent-foundation 平级；不新增包装用 core 模块。}

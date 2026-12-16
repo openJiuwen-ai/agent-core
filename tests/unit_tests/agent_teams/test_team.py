@@ -3,6 +3,7 @@
 
 """Unit tests for AgentTeam module"""
 
+import json
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -753,6 +754,7 @@ class TestCancelTask:
         assert len(messages) == 1
         message = messages[0]
         assert "cancelled" in message.content.lower()
+        assert json.loads(message.meta)["delivery_source"] == "system"
         assert "Test Task" in message.content
         assert message.from_member_name == "leader1"
         assert message.to_member_name == "member1"

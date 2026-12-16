@@ -117,3 +117,14 @@ def test_rebuild():
     print(f"用户0姓名: {rebuilt_with_lists['data']['users'][0]['name']}")
     print(f"用户1年龄: {rebuilt_with_lists['data']['users'][1]['age']}")
     print(f"标签1: {rebuilt_with_lists['data']['tags'][1]}")
+
+
+def test_rebuild_nested_list_keeps_values():
+    nested = {
+        "matrix": [[1, 2], [3, 4]],
+        "pairs": [["$a", "$b"]],
+    }
+
+    rebuilt = rebuild_dict(extract_leaf_nodes(nested))
+
+    assert rebuilt == nested

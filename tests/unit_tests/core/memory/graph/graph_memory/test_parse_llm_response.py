@@ -71,6 +71,20 @@ class TestParseIso:
         assert parse_iso("2025-06-01T12:00:00Z") == (expected_ts, 0)
         assert parse_iso("2025-06-01T12:00:00z") == (expected_ts, 0)
 
+    @staticmethod
+    def test_fractional_seconds_preserve_timezone_offset():
+        """Fractional seconds (.123456) must not cause trailing Z or +/-HH:MM offsets to be dropped."""
+        from datetime import datetime, timezone
+
+        expected_plus8 = int(datetime(2025, 6, 1, 4, 0, 0, tzinfo=timezone.utc).timestamp())
+        assert parse_iso("2025-06-01T12:00:00.123456+08:00") == (expected_plus8, 32)
+
+        expected_minus5 = int(datetime(2026, 1, 1, 17, 0, 0, tzinfo=timezone.utc).timestamp())
+        assert parse_iso("2026-01-01T12:00:00.500-05:00") == (expected_minus5, -20)
+
+        expected_utc = int(datetime(2025, 6, 1, 12, 0, 0, tzinfo=timezone.utc).timestamp())
+        assert parse_iso("2025-06-01T12:00:00.500Z") == (expected_utc, 0)
+
 
 class TestDict2relation:
     """Tests for dict2relation"""

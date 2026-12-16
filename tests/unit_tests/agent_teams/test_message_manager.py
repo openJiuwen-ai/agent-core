@@ -4,6 +4,7 @@
 """Unit tests for TeamMessageManager module"""
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -738,6 +739,8 @@ async def test_multicast_message_single_batch(db, team_messaging):
     assert msgs3[0].content == "ping all"
     assert msgs2[0].from_member_name == "member1"
     assert msgs2[0].timestamp == msgs3[0].timestamp
+    for message in (msgs2[0], msgs3[0]):
+        assert json.loads(message.meta)["delivery_source"] == "default"
 
 
 @pytest.mark.asyncio
