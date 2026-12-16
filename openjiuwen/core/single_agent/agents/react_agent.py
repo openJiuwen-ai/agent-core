@@ -17,7 +17,7 @@ import inspect
 import json
 import time
 import uuid
-from contextlib import aclosing
+from contextlib import ExitStack, aclosing
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterable, List, Literal, Optional, Tuple, Union, cast
 
@@ -3431,7 +3431,11 @@ class ReActAgent(BaseAgent):
             if inputs.get("_input_parts"):
                 ctx.extra["_input_parts"] = list(inputs["_input_parts"])
 
+        from openjiuwen.extensions.observability.span_context import standalone_trajectory_execution
+
+        trajectory_scope = ExitStack()
         try:
+            trajectory_scope.enter_context(standalone_trajectory_execution(session.get_session_id()))
             async with ctx.lifecycle(AgentCallbackEvent.BEFORE_INVOKE, AgentCallbackEvent.AFTER_INVOKE):
                 user_input = ctx.inputs.query
                 # A continuation round carries no new query: it picks the
@@ -3809,21 +3813,21 @@ class ReActAgent(BaseAgent):
             steps_closed = abort_result.steps_closed
             raise  # Preserve the original ReAct failure for the caller
         finally:
-            # Close this run's step records before any commit, so
-            # post_agent_execute sees an idle or interrupted agent. An invoke
-            # rejected before the loop began keeps its resume point. The abort
-            # path may have closed them already, before its own commit.
-            if steps_started and not steps_closed:
-                step_result = invoke_inputs.result
-                await self._end_agent_steps(
-                    session,
-                    interrupted=agent_interrupted
-                    or (
-                        isinstance(step_result, dict)
-                        and step_result.get("result_type") == "interrupt"
-                    ),
-                )
             try:
+                # Close this run's step records before any commit, so
+                # post_agent_execute sees an idle or interrupted agent. An invoke
+                # rejected before the loop began keeps its resume point. The abort
+                # path may have closed them already, before its own commit.
+                if steps_started and not steps_closed:
+                    step_result = invoke_inputs.result
+                    await self._end_agent_steps(
+                        session,
+                        interrupted=agent_interrupted
+                        or (
+                            isinstance(step_result, dict)
+                            and step_result.get("result_type") == "interrupt"
+                        ),
+                    )
                 if need_cleanup and not stream_lifecycle_owner:
                     if invocation_accepted and not abort_persisted:
                         await self.context_engine.save_contexts(session)
@@ -3833,8 +3837,11 @@ class ReActAgent(BaseAgent):
             finally:
                 # The invoke scope (reset, classification, exception
                 # publication and restore) is owned by AgentCallbackContext.lifecycle.
-                reset_usage_attribution(attribution_token)
-                reset_usage_invocation_id(invocation_token)
+                try:
+                    reset_usage_attribution(attribution_token)
+                    reset_usage_invocation_id(invocation_token)
+                finally:
+                    trajectory_scope.close()
 
     @staticmethod
     def _iteration_observations_from_context(context: ModelContext) -> list[dict[str, Any]]:

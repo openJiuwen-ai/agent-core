@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.trace import StatusCode
 
 from openjiuwen.extensions.observability.config import ObservabilityConfig
@@ -74,7 +75,8 @@ def exporter() -> Iterator[InMemorySpanExporter]:
             redact_prompts=False,
             redact_completions=False,
         ),
-        span_exporter_override=memory,
+        span_exporter_override=InMemorySpanExporter(),
+        additional_span_processors=(SimpleSpanProcessor(memory),),
     )
     yield memory
     shutdown_observability()
