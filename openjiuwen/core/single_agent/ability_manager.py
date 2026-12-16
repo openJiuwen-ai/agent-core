@@ -18,6 +18,7 @@ from openjiuwen.core.common.exception.errors import AgentError
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm import ToolMessage, ToolCall
 from openjiuwen.core.foundation.tool import ToolInfo
+from openjiuwen.core.foundation.tool.execution_context import invoke_with_context
 from openjiuwen.core.foundation.tool import Tool
 from openjiuwen.core.foundation.tool import ToolCard
 from openjiuwen.core.foundation.tool import McpServerConfig
@@ -928,7 +929,16 @@ class AbilityManager:
         # between concurrent BEFORE/AFTER_TOOL_CALL hooks.
         tool_contexts: List[AgentCallbackContext] = []
         tasks = []
-        for single_tool_call in tool_calls:
+        for index, single_tool_call in enumerate(tool_calls):
+            extra = dict(ctx.extra)
+            extra.pop("_duplicate_tool_call_claims", None)
+            if index and single_tool_call.name == tool_calls[index - 1].name and (
+                single_tool_call.arguments == tool_calls[index - 1].arguments
+            ):
+                # Share claims only between consecutive, identical calls in this batch.
+                extra["_duplicate_tool_call_claims"] = tool_contexts[-1].extra.setdefault(
+                    "_duplicate_tool_call_claims", set()
+                )
             tool_ctx = AgentCallbackContext(
                 agent=ctx.agent,
                 inputs=ToolCallInputs(
@@ -939,7 +949,7 @@ class AbilityManager:
                 config=ctx.config,
                 session=session,
                 context=ctx.context,
-                extra=dict(ctx.extra),
+                extra=extra,
             )
             # Propagate steering queue so after_tool_call
             # rails can push_steering() on the same queue.
@@ -1284,10 +1294,9 @@ class AbilityManager:
                 call_timeout = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
             try:
                 with anyio.fail_after(call_timeout):
-                    result = await tool.invoke(
-                        tool_args,
-                        session=session,
-                        tool_call_id=tool_call.id,
+                    result = await invoke_with_context(
+                        tool, tool_args, session=session,
+                        tool_call_id=tool_call.id, tool_name=tool_name,
                     )
             except TimeoutError as e:
                 error_msg = f"Tool '{tool_name}' timed out after {call_timeout}s"
@@ -1395,10 +1404,9 @@ class AbilityManager:
                 call_timeout = MAX_TOOL_CALL_TIMEOUT_HARD_LIMIT
             try:
                 with anyio.fail_after(call_timeout):
-                    result = await tool.invoke(
-                        tool_args,
-                        session=session,
-                        tool_call_id=tool_call.id,
+                    result = await invoke_with_context(
+                        tool, tool_args, session=session,
+                        tool_call_id=tool_call.id, tool_name=tool_name,
                     )
             except TimeoutError as e:
                 error_msg = f"Tool '{tool_name}' timed out after {call_timeout}s"

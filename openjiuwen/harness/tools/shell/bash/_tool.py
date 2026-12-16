@@ -102,6 +102,42 @@ class BashTool(Tool):
 
     # ── input parsing ─────────────────────────────────────────
 
+    def resolve_shell_type(self, inputs: Dict[str, Any]) -> str | None:
+        """Return the registered executor's dialect, never the model's guess."""
+        if not isinstance(self._operation, SysOperation):
+            return None
+        sandbox = self._operation.sandbox_type
+        # These providers ignore shell_type and always use their fixed executor.
+        if sandbox == "aio":
+            return "bash"
+        if sandbox == "yuanrong":
+            return "sh"
+        parsed = self._parse_inputs(inputs)
+        if sandbox == "jiuwenbox":
+            return "bash" if parsed.shell_type == "auto" else parsed.shell_type
+        if sandbox is not None:
+            return None
+        if parsed.shell_type != "auto":
+            return parsed.shell_type
+        # Local auto is deterministic for this command and host. Resolve it with
+        # the same execution plan instead of treating the model value as a dialect.
+        from openjiuwen.core.sys_operation.local.shell_operation import ShellOperation
+        from openjiuwen.core.sys_operation.shell import ShellType
+
+        _args, _use_shell, dialect = ShellOperation._resolve_execution_plan(  # pylint: disable=protected-access
+            parsed.command, ShellType.AUTO,
+        )
+        return dialect if dialect in {"cmd", "powershell", "bash", "sh"} else None
+
+    def resolve_workdir(self, inputs: Dict[str, Any]) -> str | None:
+        """Execution directory after input clamping; ``None`` when unset.
+
+        Public hook so permission layers (e.g. deletion counting) that live
+        outside this class can read the workdir without touching the
+        protected ``_parse_inputs``.
+        """
+        return self._parse_inputs(inputs).workdir or None
+
     @staticmethod
     def _resolve_timeout(raw_value: Any, default: int = _DEFAULT_TIMEOUT_SECONDS) -> int:
         """Parse and validate a timeout value."""

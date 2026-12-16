@@ -5,11 +5,13 @@
 from __future__ import annotations
 
 import logging
+import ipaddress
 import re
 from typing import Any, Mapping
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from openjiuwen.harness.security.permission_engine.models import PermissionLevel, PermissionResult
+from openjiuwen.harness.security.permission_engine.match_trace import record_match, record_target
 from openjiuwen.harness.security.permission_engine.toolguard.pattern_matchers import match_wildcard
 
 logger = logging.getLogger(__name__)
@@ -39,6 +41,23 @@ def extract_fetch_url(tool_args: Mapping[str, Any] | None) -> str | None:
         if isinstance(raw, str) and raw.strip():
             return raw.strip().replace("\\", "/")
     return None
+
+
+def normalize_fetch_url_identity(url: str) -> str:
+    """Canonicalize only the equivalent empty HTTP root path, without widening URL identity."""
+    if not isinstance(url, str):
+        return url
+    scheme, separator, _tail = url.partition("://")
+    if not separator or scheme.lower() not in {"http", "https"} or any(c in url for c in "\r\n\t"):
+        return url
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return url
+    if parsed.hostname and not parsed.path:
+        end = len(scheme) + len(separator) + len(parsed.netloc)
+        return url[:end] + "/" + url[end:]
+    return url
 
 
 def url_hostname(url: str) -> str | None:
@@ -78,6 +97,24 @@ def match_net_pattern(pattern: str, url: str) -> bool:
         if "*" in pat or "?" in pat:
             return _match_url_glob(normalized, pat)
         return normalized == pat or normalized.startswith(pat)
+    endpoint = re.fullmatch(r"(\[[^\]]+\]|[^:/#@\[\]]+):([0-9]+)", pat)
+    if endpoint:
+        try:
+            port = int(endpoint[2])
+            target = urlparse(normalized if "://" in normalized else f"//{normalized}")
+            target_port = target.port
+            if target_port is None:
+                target_port = {"http": 80, "https": 443}.get(target.scheme.lower())
+            host = target.hostname
+        except ValueError:
+            return False
+        if not host or not 0 < port <= 65535 or target_port != port:
+            return False
+        pattern_host = endpoint[1].removeprefix("[").removesuffix("]")
+        try:
+            return ipaddress.ip_address(host) == ipaddress.ip_address(pattern_host)
+        except ValueError:
+            return match_wildcard(host.lower().rstrip("."), pattern_host.lower().rstrip("."))
     host = url_hostname(normalized)
     if not host:
         return False
@@ -129,6 +166,26 @@ class NetGuardChecker:
 
     def check_url(self, url: str | None) -> PermissionResult | None:
         """Return ASK/DENY or ``None`` (allowed); callers handle ASK before tools."""
+        # Match both forms so moving to the shared canonical identity can never
+        # make a previously matching DENY disappear (or vice versa).
+        forms = [url]
+        normalized = normalize_fetch_url_identity(url) if url else url
+        if normalized != url:
+            forms.append(normalized)
+        results = [self._check_url(form) for form in forms]
+        selected = next((index for index, item in enumerate(results) if item and item.is_denied), None)
+        if selected is None:
+            selected = next((index for index, item in enumerate(results) if item and item.needs_approval), 0)
+        # Evaluate alternate forms without side effects, then trace only the
+        # winning decision against the caller's original resource identity.
+        result = self._check_url(forms[selected], trace=True, trace_target=url or "")
+        if url:
+            record_target("domain", url, result.permission if result is not None else PermissionLevel.ALLOW)
+        return result
+
+    def _check_url(
+        self, url: str | None, *, trace: bool = False, trace_target: str = "",
+    ) -> PermissionResult | None:
         if not self._enabled:
             return None
         hits: list[tuple[str, str]] = []
@@ -136,6 +193,9 @@ class NetGuardChecker:
             for pattern, action in self._urls.items():
                 if match_net_pattern(pattern, url):
                     hits.append((pattern, action))
+                    if trace:
+                        record_match("domain", trace_target, PermissionLevel(action), pattern,
+                                     self._url_layers.get(pattern) if self._composed else None)
         if hits:
             if any(action == "deny" for _pattern, action in hits):
                 pattern = next(p for p, action in hits if action == "deny")
@@ -165,6 +225,10 @@ class NetGuardChecker:
                 return PermissionResult(PermissionLevel.ASK, f"net_guard:url:{pattern}",
                                         f"net_guard requires approval: {pattern}")
             return None
+        if trace:
+            record_match(
+                "domain", trace_target, PermissionLevel(self._defaults), "net_guard:defaults", is_default=True,
+            )
         if self._defaults in {"deny", "ask"}:
             return PermissionResult(
                 permission=PermissionLevel(self._defaults),
@@ -190,5 +254,6 @@ __all__ = [
     "build_net_guard_checker",
     "extract_fetch_url",
     "match_net_pattern",
+    "normalize_fetch_url_identity",
     "url_hostname",
 ]

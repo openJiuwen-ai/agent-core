@@ -14,7 +14,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from openjiuwen.core.sys_operation.cwd import get_cwd
 from openjiuwen.harness.security.permission_engine.models import PermissionResult
@@ -22,6 +22,9 @@ from openjiuwen.harness.security.permission_engine.toolguard.tool_categories imp
     is_shell_tool,
     shell_tools_from_config,
 )
+
+if TYPE_CHECKING:
+    from openjiuwen.harness.security.permission_engine.fileguard.path_extract import FileAction
 
 _FETCH_TOOLS = frozenset({"mcp_fetch_webpage", "fetch_webpage", "web_fetch_webpage"})
 
@@ -68,6 +71,8 @@ _RULE_RISK_LABELS = {
     "shell_privilege_escalation": "提权",
     "shell_fs_recursive_or_forced_delete": "递归或强制删除",
     "shell_ps_recursive_or_forced_delete": "递归或强制删除",
+    "del_guard": "批量删除",
+    "batch_delete": "批量删除",
     "shell_registry_delete": "注册表删除",
     "shell_disk_partition_or_raw_device_write": "磁盘分区或裸设备写入",
     "shell_remote_execution_or_lateral_movement": "远程执行或横向移动",
@@ -80,11 +85,12 @@ _RULE_RISK_LABELS = {
     "shell_docker_privileged": "Docker 特权运行",
 }
 
-_RULE_ID_RE = re.compile(r"(?:builtin|rules)\[([^\]]+)\]")
+# Composed policies label rule hits by source; keep legacy rules[...] support.
+_RULE_ID_RE = re.compile(r"(?:(?:builtin|user|cloud)(?:_group)?|rules)\[([^\]]+)\]")
 _FILE_SUFFIX_RE = re.compile(r"^\.[A-Za-z0-9]{1,15}$")
 _ESCALATING = frozenset({"MEDIUM", "HIGH", "CRITICAL"})
-_ACTION_RANK = {"write": 0, "exec": 1, "read": 2}
-_ACTION_CN = {"read": "读取", "write": "写入", "exec": "执行", "access": "访问"}
+_ACTION_RANK = {"write": 0, "delete": 0, "exec": 1, "read": 2}
+_ACTION_CN = {"read": "读取", "write": "写入", "exec": "执行", "access": "访问", "delete": "删除"}
 _SOURCE_ORDER = {"tool_arg": 0, "shlex": 1, "llm": 2, "script_scan": 3}
 _RISK_RANK = {"低": 0, "中": 1, "高": 2}
 _SEVERITY_LEVEL = {"LOW": "低", "MEDIUM": "中", "HIGH": "高", "CRITICAL": "高"}
@@ -166,15 +172,29 @@ def _file_operations(
         accesses = extract_accesses_native(extraction_name, args, workspace or Path(get_cwd()), permission_config)
     except (OSError, RuntimeError, ValueError):
         accesses = []
-    operations = [(str(path), action, source) for path, action, source in accesses]
+    operations: list[tuple[str, str, str]] = [(str(path), op_action, source) for path, op_action, source in accesses]
+    # 批量删除：已经抽到的目标也要标 delete，不能只给“提取漏掉”的路径打补丁。
+    is_batch_delete = "del_guard" in (result.matched_rule or "")
+    delete_keys = {_operation_path_key(path) for path in (result.external_paths or [])}
+    if is_batch_delete:
+        rewritten: list[tuple[str, str, str]] = []
+        for path, op_action, source in operations:
+            if delete_keys:
+                if _operation_path_key(path) in delete_keys:
+                    op_action = "delete"
+            elif op_action == "write":
+                op_action = "delete"
+            rewritten.append((path, op_action, source))
+        operations = rewritten
     # Never lose paths already identified by the permission decision if extraction
     # cannot reproduce them. Unknown actions are explicitly shown as access.
     known_paths = {_operation_path_key(path) for path, _, _ in operations}
     action = _PATH_ACTION.get(name, "access")
     action = {"edit": "write", "list": "read"}.get(action, action)
+    fallback_action = "delete" if is_batch_delete else action
     for path in result.external_paths or []:
         if _operation_path_key(path) not in known_paths:
-            operations.append((str(path), action, "tool_arg"))
+            operations.append((str(path), fallback_action, "tool_arg"))
     operations.sort(key=lambda item: _SOURCE_ORDER.get(item[2], len(_SOURCE_ORDER)))
     seen: set[tuple[str, str]] = set()
     unique: list[tuple[str, str, str]] = []
@@ -338,6 +358,8 @@ def _summary_for_category(
 
 def _risk_title(result: PermissionResult, category: str) -> str:
     rule = (result.matched_rule or "").strip()
+    if "del_guard" in rule:
+        return "检测到批量删除，需要确认后才能执行"
     for rid in _RULE_ID_RE.findall(rule):
         label = _RULE_RISK_LABELS.get(rid)
         if label:
@@ -547,7 +569,7 @@ def _shell_file_access_summary(
 
 
 def _is_file_io_access(path: Path, action: str) -> bool:
-    if action in {"write", "exec"}:
+    if action in {"write", "exec", "delete"}:
         return True
     if action != "read":
         return False
@@ -569,9 +591,9 @@ def _looks_like_file_suffix(suffix: str) -> bool:
 
 
 def _pick_shell_access(
-    accesses: list[tuple[Path, str]],
+    accesses: list[tuple[Path, FileAction]],
     external_paths: list[str],
-) -> tuple[Path, str] | None:
+) -> tuple[Path, FileAction] | None:
     externals = [_path_key(item) for item in external_paths]
     if externals:
         for path, action in accesses:

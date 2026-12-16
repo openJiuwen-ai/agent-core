@@ -227,8 +227,9 @@ class DeepAgentConfig:
             single task-loop iteration to complete.
             Used by the outer loop's wait_completion().
         enable_plan_mode: Whether to enable plan mode.
-        permissions: Tool permission policy dict (enabled, tools, rules, …); when
-            enabled, DeepAgent mounts PermissionInterruptRail automatically.
+        permissions: Tool permission policy dict (enabled, tools, rules, …). When
+            explicitly enabled or disabled, DeepAgent mounts PermissionInterruptRail;
+            disabled keeps only the Git control-plane floor and ordinary ALLOW behavior.
             常见键结构见 :class:`openjiuwen.harness.security.permission_engine.models.PermissionsSection`。
         permission_host: Optional ToolPermissionHost callbacks (YAML path,
             workspace, hot-reload snapshot, hosted confirmation).

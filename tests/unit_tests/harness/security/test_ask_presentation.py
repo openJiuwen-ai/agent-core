@@ -8,6 +8,8 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from openjiuwen.harness.security.permission_engine.approve.ask_presentation import (
     build_permission_ask_presentation,
     render_ask_presentation_message,
@@ -318,6 +320,55 @@ def test_static_risk_levels_use_commands_and_matched_rule_severity() -> None:
     assert pres.risk_level == "高"
 
 
+@pytest.mark.parametrize("source", ["user", "user_group", "cloud", "cloud_group", "builtin", "builtin_group"])
+@pytest.mark.parametrize(
+    ("rule_id", "command"),
+    [
+        ("shell_ask_chmod", 'chmod -R a-w ./target && echo "EXIT_OK" && ls -la ./target'),
+        ("shell_delete_files", "echo RISK005_DEL; rmdir ./to_delete"),
+    ],
+)
+def test_composed_high_rule_reaches_approval_metadata_and_message(
+    tmp_path: Path, source: str, rule_id: str, command: str,
+) -> None:
+    from openjiuwen.harness.rails.security.tool_security_rail import PermissionInterruptRail
+    from openjiuwen.harness.security.permission_engine.toolguard.tool_policy import evaluate_tiered_policy
+
+    config = {
+        "enabled": True,
+        "package_builtin_rules": False,
+        "tools": {"bash": "allow"},
+        "defaults": {"*": "allow"},
+        "rules": [{
+            "id": rule_id,
+            "tools": ["bash"],
+            "pattern": r"re:\b(?:chmod|rmdir)\b",
+            "severity": "HIGH",
+            "action": "ask",
+            "layer": source,
+        }],
+        "composition": {
+            "schema_version": 2 if source.endswith("_group") else 1,
+            "source_order": [source.removesuffix("_group"), source] if source.endswith("_group") else [source],
+        },
+        "file_guard": {"enabled": False},
+        "net_guard": {"enabled": False},
+    }
+    args = {"command": command, "shell_type": "bash", "workdir": str(tmp_path)}
+    original_args = dict(args)
+    permission, matched_rule = evaluate_tiered_policy(config, "bash", args)
+    assert permission == PermissionLevel.ASK
+    assert f"{source}[{rule_id}]" in matched_rule
+    result = PermissionResult(permission, matched_rule=matched_rule)
+    call = SimpleNamespace(name="bash", arguments=args)
+    rail = PermissionInterruptRail(config=config)
+
+    assert rail._build_interrupt_metadata(call, result)["ask_risk_level"] == "高"
+    assert "**风险等级：高风险**" in rail._build_message(call, result)
+    assert result.permission == PermissionLevel.ASK
+    assert args == original_args
+
+
 def test_legacy_manual_presentation_still_renders_summary() -> None:
     from openjiuwen.harness.security.permission_engine.approve.ask_presentation import PermissionAskPresentation
 
@@ -367,3 +418,56 @@ def test_relative_file_operations_bind_to_permission_workspace(tmp_path: Path) -
             "source": "tool_arg",
         }
     ]
+
+
+@pytest.mark.parametrize("explicit_workdir", [False, True])
+def test_interrupt_captures_execution_directory(tmp_path, monkeypatch, explicit_workdir):
+    from openjiuwen.harness.rails.security.tool_security_rail import PermissionInterruptRail
+    from openjiuwen.harness.security.permission_engine.approve import operation_grants
+    from openjiuwen.harness.security.permission_engine.host import ToolPermissionHost
+
+    runtime_dir = tmp_path / "runtime"
+    explicit_dir = tmp_path / "explicit"
+    monkeypatch.setattr(operation_grants, "get_cwd", lambda: str(runtime_dir))
+    args = {"command": "chmod -R a-w relative.txt && echo done", "cwd": "ignored-model-cwd"}
+    if explicit_workdir:
+        args["workdir"] = str(explicit_dir)
+    original = dict(args)
+    rail = PermissionInterruptRail(
+        config={"enabled": True},
+        host=ToolPermissionHost(resolve_workspace_dir=lambda: tmp_path / "workspace"),
+    )
+    metadata = rail._build_interrupt_metadata(
+        SimpleNamespace(name="bash", arguments=args), PermissionResult(PermissionLevel.ASK),
+    )
+    monkeypatch.setattr(operation_grants, "get_cwd", lambda: str(tmp_path / "later"))
+    expected = explicit_dir if explicit_workdir else runtime_dir
+    assert metadata["workdir"] == str(expected.resolve())
+    assert args == original
+
+
+def test_batch_delete_marks_rm_targets_delete_and_keeps_title(tmp_path: Path) -> None:
+    first = tmp_path / "bd_0.txt"
+    second = tmp_path / "bd_1.txt"
+    first.write_text("a", encoding="utf-8")
+    second.write_text("b", encoding="utf-8")
+    reason = "本次操作将删除 2 个文件，达到阈值 2，需要确认"
+    result = PermissionResult(
+        permission=PermissionLevel.ASK,
+        matched_rule="tools.bash|del_guard:batch_delete",
+        reason=reason,
+        external_paths=[str(first.resolve()), str(second.resolve())],
+    )
+    pres = build_permission_ask_presentation(
+        "bash",
+        {"command": f"rm -f {first.as_posix()} {second.as_posix()}", "workdir": str(tmp_path)},
+        result,
+    )
+    assert pres.title == "检测到批量删除，需要确认后才能执行"
+    assert pres.file_operations
+    assert {action for _path, action, _source in pres.file_operations} == {"delete"}
+    names = {Path(path).name for path, _action, _source in pres.file_operations}
+    assert names == {"bd_0.txt", "bd_1.txt"}
+    message = render_ask_presentation_message(pres)
+    assert "- 删除 " in message
+    assert "写入" not in message.split("涉及的文件操作：", 1)[-1]
