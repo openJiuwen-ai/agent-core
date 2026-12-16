@@ -2499,32 +2499,6 @@ def test_agent_managed_source_marker_rejects_identity_changes(tmp_path: Path, mo
     assert "managed source" in str(raised.value).casefold()
 
 
-def test_agent_managed_source_marker_keeps_code_examples(tmp_path: Path) -> None:
-    (
-        candidate,
-        _final_context_root,
-        source_root,
-        _baseline,
-        baseline_managed_pages,
-        source_id,
-        second_source_id,
-    ) = _managed_agent_candidate_fixture(tmp_path)
-    managed_page = candidate / "旧主题" / "来源页.md"
-    managed_page.write_text(
-        managed_page.read_text(encoding="utf-8")
-        + "\n<!-- note ` -->\n\n```markdown\n<!-- personal-context-managed-source: src_PLACEHOLDER -->\n```\n\n"
-        + f"`<!-- personal-context-managed-source: {second_source_id} -->`\n\n<!-- note ` -->\n",
-        encoding="utf-8",
-    )
-
-    assert context_pipeline._validate_agent_managed_source_identity(
-        candidate,
-        baseline_managed_pages_by_source=baseline_managed_pages,
-        deleted_source_ids=set(),
-        source_root=source_root,
-    ) == {source_id: "旧主题/来源页.md"}
-
-
 def _write_partition_page(
     context_root: Path,
     source_root: Path,
@@ -6472,7 +6446,7 @@ def test_short_reference_numbers_restart_for_each_page(tmp_path: Path) -> None:
     [
         ("# Page\n\n[[ref:9]]\n", "known"),
         ("# Page\n\n[[ref:01]]\n", "known"),
-        ("# Page\n\n[[ref:x]]\n", "known"),
+        ("# Page\n\n<!-- open ` -->\n\n[[ref:x]]\n\n<!-- ` close -->\n", "known"),
         ("# Page\n\n[[ref:0]]\n", "missing"),
     ],
 )
@@ -6716,7 +6690,7 @@ def test_reference_graph_distinguishes_examples_from_real_references(tmp_path: P
         source_root=source_root,
         repairable=True,
     )
-    (candidate / "page.md").write_text(page + "\n[[ref:01]]\n", encoding="utf-8")
+    (candidate / "page.md").write_text(page + "\n<!-- ` -->\n\n[[ref:01]]\n\n<!-- ` -->\n", encoding="utf-8")
     with pytest.raises(BaseError) as raised:
         context_pipeline._validate_reference_graph(
             candidate,

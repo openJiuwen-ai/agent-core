@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 from typing import Iterable, Iterator, Mapping
 
 from openjiuwen.harness.personal_context.context_usage import _fingerprint
-from openjiuwen.harness.personal_context.source_markdown import markdown_reference_text, rewrite_markdown_prose
+from openjiuwen.harness.personal_context.source_markdown import markdown_reference_text, rewrite_reference_prose
 
 
 def _existing_blocks(markdown: str) -> frozenset[str]:
@@ -49,7 +49,7 @@ def _knowledge_text(markdown: str, *, existing_blocks: frozenset[str] | None = N
                     after = after[1:]
             markdown = before + after
     markdown = _without_managed_source_markers(markdown)
-    markdown = rewrite_markdown_prose(markdown, lambda text: _MARKDOWN_INLINE_LINK.sub(r"\1", text))
+    markdown = rewrite_reference_prose(markdown, lambda text: _MARKDOWN_INLINE_LINK.sub(r"\1", text))
     return markdown
 
 
@@ -318,7 +318,7 @@ def merge_context_candidate(
                 return match.group(0)
             return match.group(0)[1:].partition("](")[0]
 
-        return rewrite_markdown_prose(
+        return rewrite_reference_prose(
             markdown, lambda text: _MARKDOWN_LINK.sub(remove_deleted_link, text),
         )
 

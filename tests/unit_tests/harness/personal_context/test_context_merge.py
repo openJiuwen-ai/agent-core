@@ -175,6 +175,10 @@ def test_unreported_move_matches_identity_before_reused_old_path(tmp_path: Path,
     original = f"# Old\n\nOriginal [source](../../source-meta/{source_id}.md).\n"
     if managed:
         original += f"\n<!-- personal-context-managed-source: {source_id} -->\n"
+        example = f"```markdown\n<!-- personal-context-managed-source: src_{2:032x} -->\n```\n"
+        original += "\n" + example
+        assert pipeline._managed_source_ids(original) == [source_id]
+        assert example in merge._knowledge_text(original)
     for root in (baseline, candidate, live):
         _write(root, "notes/old.md", original)
         pipeline._render_context_navigation(root)
@@ -190,33 +194,6 @@ def test_unreported_move_matches_identity_before_reused_old_path(tmp_path: Path,
     assert not (candidate / "notes/renamed.md").exists()
     assert (candidate / "notes/old.md").read_text(encoding="utf-8") == replacement
     pipeline._validate_reference_graph(candidate, final_context_root=live, source_root=source, repairable=False)
-
-
-def test_page_matching_keeps_identity_when_a_code_example_is_added(tmp_path: Path) -> None:
-    source_id, example_id = f"src_{1:032x}", f"src_{2:032x}"
-    baseline_root, candidate_root = tmp_path / "baseline", tmp_path / "candidate"
-    _write(
-        baseline_root,
-        "notes/old.md",
-        f"# Old\n\n<!-- personal-context-managed-source: {source_id} -->\n\nOriginal knowledge.\n",
-    )
-    _write(
-        candidate_root,
-        "notes/renamed.md",
-        f"# Old\n\n<!-- personal-context-managed-source: {source_id} -->\n\nOriginal knowledge.\n\n"
-        f"```markdown\n<!-- personal-context-managed-source: {example_id} -->\n```\n",
-    )
-
-    matches = merge._match_pages(
-        {"notes/old.md": baseline_root / "notes/old.md"},
-        {"notes/renamed.md": candidate_root / "notes/renamed.md"},
-        {},
-    )
-
-    assert matches == {"notes/old.md": "notes/renamed.md"}
-    knowledge = merge._knowledge_text((candidate_root / "notes/renamed.md").read_text(encoding="utf-8"))
-    assert source_id not in knowledge
-    assert example_id in knowledge
 
 
 @pytest.mark.parametrize("marked_count", [0, 1, 2])

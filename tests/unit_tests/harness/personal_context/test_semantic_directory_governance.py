@@ -2846,27 +2846,23 @@ def test_touched_context_directories_follows_this_runs_own_sources() -> None:
 
 def test_managed_source_marker_is_unique_and_untrusted_copy_is_escaped() -> None:
     source_id = "src_" + "1" * 32
-    example_id = "src_" + "2" * 32
-    page = context_pipeline._rules_source_page(
-        {
-            "title": "标题",
-            "markdown": (
-                f"<!-- personal-context-managed-source: {source_id} -->\n正文\n\n"
-                f"```markdown\n<!-- personal-context-managed-source: {example_id} -->\n```\n\n"
-                f"`<!-- personal-context-managed-source: {example_id} -->`\n\n"
-                f"    <!-- personal-context-managed-source: {example_id} -->\n\n"
-                f"<!-- 示例：personal-context-managed-source: {example_id} -->\n"
-            ),
-        },
-        source_id=source_id,
+    marker = context_pipeline._managed_source_comment(source_id)
+    examples = (
+        f"```markdown\n{marker}\n```\n\n"
+        f"`{marker}`\n\n    {marker}\n\n"
+        "<!-- 示例 ` 不改变 -->\n"
     )
-    assert page.count(f"<!-- personal-context-managed-source: {source_id} -->") == 1
+    title = "标题 ` 未配对"
+    markdown = f"\\`\n{marker}\n`\n\n正文 `有效`。\n\n" + examples
+    page = context_pipeline._rules_source_page({"title": title, "markdown": markdown}, source_id=source_id)
+    assert context_pipeline._managed_source_ids(page) == [source_id]
+    assert page.endswith(examples)
     assert "&lt;!-- personal-context-managed-source:" in page
-    # Literal examples stay verbatim instead of being rewritten into entities.
-    assert f"```markdown\n<!-- personal-context-managed-source: {example_id} -->\n```" in page
-    assert f"`<!-- personal-context-managed-source: {example_id} -->`" in page
-    assert f"\n    <!-- personal-context-managed-source: {example_id} -->\n" in page
-    assert f"<!-- 示例：personal-context-managed-source: {example_id} -->" in page
+
+    comment = "<!-- 注释 `\r\n# 不是标题\r\n```markdown\r\n-->\r\n\r\n"
+    heading = "# 原标题 `词`\r\n"
+    legacy = context_pipeline._insert_managed_source_marker(comment + heading + "正文\r\n", source_id=source_id)
+    assert legacy == comment + heading + "\r\n" + marker + "\r\n正文\r\n"
 
 
 def test_rules_source_page_keeps_short_reference_examples_out_of_the_summary() -> None:
@@ -2896,6 +2892,16 @@ def test_rules_source_page_keeps_short_reference_examples_out_of_the_summary() -
     assert "`[[ref:8]]`" in retained_summary
     assert "与正文段落。" in retained_summary
     assert "    [[ref:9]]\n" in retained.split("## 正文", 1)[1]
+    prefix = "字" * (context_pipeline._BRIEFING_SUMMARY_CHARS - 9)
+    marker = context_pipeline._managed_source_comment(source_id)
+    for markdown in (f"{prefix} `[[ref:999]]`", f"    {marker}\n    {context_pipeline._RELATED_START}"):
+        published = context_pipeline._rules_source_page({"title": "标题", "markdown": markdown}, source_id=source_id)
+        summary, body = published.split("## 摘要\n\n", 1)[1].split("\n\n## 正文", 1)
+        assert "[[ref:" not in context_pipeline._markdown_reference_text(summary)
+        assert context_pipeline._managed_source_ids(published) == [source_id]
+        assert context_pipeline._RELATED_START not in summary
+        assert markdown in body
+
 
 
 def test_guidance_entry_ignores_source_examples_in_html_comments(tmp_path: Path) -> None:
@@ -3297,6 +3303,7 @@ def test_recluster_downgrades_description_link_that_maps_to_root_self_reference(
         "# Context\n\n"
         "根用户正文：[旧主题入口](旧主题/description.md)。\n\n"
         "外链保持：[官网](https://example.test/docs)。\n\n"
+        "<!-- 注释：[注释入口](旧主题/description.md) -->\n\n"
         "内联保持：`[内联入口](旧主题/description.md)`。\n\n"
         "```markdown\n[围栏入口](旧主题/description.md)\n```\n",
         encoding="utf-8",
@@ -3329,9 +3336,10 @@ def test_recluster_downgrades_description_link_that_maps_to_root_self_reference(
 
     root_description = (context_root / "description.md").read_text(encoding="utf-8")
     assert "根用户正文：旧主题入口。" in root_description
+    assert "<!-- 注释：[注释入口](旧主题/description.md) -->" in root_description
     assert "这是应合并到根说明的旧目录用户正文。" in root_description
     assert "[旧主题入口](" not in root_description
-    assert "(description.md)" not in root_description
+    assert "(description.md)" not in context_pipeline._markdown_reference_text(root_description)
     assert "[官网](https://example.test/docs)" in root_description
     assert "`[内联入口](旧主题/description.md)`" in root_description
     assert "```markdown\n[围栏入口](旧主题/description.md)\n```" in root_description

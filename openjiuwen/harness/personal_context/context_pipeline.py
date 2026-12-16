@@ -89,9 +89,13 @@ from openjiuwen.harness.personal_context.source_link_book import (
     source_link_preview,
 )
 from openjiuwen.harness.personal_context.source_markdown import (
-    code_masked_markdown,
+    _MARKDOWN_BLOCK_CODE,
+    _MARKDOWN_COMMENT,
+    _MARKDOWN_INLINE_CODE,
     managed_markdown_view,
+    markdown_protected_ranges as _markdown_protected_ranges,
     markdown_reference_text,
+    rewrite_markdown_comments,
     rewrite_markdown_prose,
     rewrite_reference_prose,
 )
@@ -1564,15 +1568,16 @@ def _managed_source_comment(source_id: str) -> str:
     return f"<!-- personal-context-managed-source: {source_id} -->"
 
 
-def _managed_structure_view(markdown: str) -> str:
-    def is_managed(comment: str) -> bool:
-        return (
-            comment == _MANAGED_TOPIC_MARKER
-            or _MANAGED_SOURCE_MARKER_LIKE.fullmatch(comment) is not None
-            or _PERSONAL_CONTEXT_MANAGED_MARKER.fullmatch(comment) is not None
-        )
+def _is_managed_comment(comment: str) -> bool:
+    return (
+        comment == _MANAGED_TOPIC_MARKER
+        or _MANAGED_SOURCE_MARKER_LIKE.fullmatch(comment) is not None
+        or _PERSONAL_CONTEXT_MANAGED_MARKER.fullmatch(comment) is not None
+    )
 
-    return managed_markdown_view(markdown, is_managed)
+
+def _managed_structure_view(markdown: str) -> str:
+    return managed_markdown_view(markdown, _is_managed_comment)
 
 
 def _managed_source_ids(markdown: str) -> list[str]:
@@ -2088,6 +2093,11 @@ def _normalize_markdown_newlines(value: str, *, newline: str) -> str:
     return value.replace("\r\n", "\n").replace("\r", "\n").replace("\n", newline)
 
 
+def _top_level_heading_end(markdown: str) -> int | None:
+    heading = re.search(r"(?m)^# [^\r\n]+(?:\r?\n|$)", markdown_reference_text(markdown))
+    return heading.end() if heading is not None else None
+
+
 def _replace_managed_block(
     markdown: str,
     *,
@@ -2109,10 +2119,9 @@ def _replace_managed_block(
         return markdown
     if not markdown:
         markdown = f"# {default_heading}{newline}"
-    heading = re.search(r"(?m)^# [^\r\n]+(?:\r?\n|$)", markdown)
-    if heading is None:
+    heading_end = _top_level_heading_end(markdown)
+    if heading_end is None:
         raise _pipeline_error("managed Markdown file has no top-level heading")
-    heading_end = heading.end()
     return markdown[:heading_end] + newline + block + newline + markdown[heading_end:]
 
 
@@ -4193,110 +4202,7 @@ def _rewrite_context_markdown_links(
 
         return _MARKDOWN_LINK_TOKEN.sub(replace, segment)
 
-    return "".join(
-        segment if is_code else rewrite_segment(segment)
-        for segment, is_code, _fenced, _opening in _markdown_code_aware_segments(markdown)
-    )
-
-
-_MARKDOWN_BLOCK_CODE = "block"
-_MARKDOWN_INLINE_CODE = "inline"
-_MARKDOWN_COMMENT = "comment"
-
-
-_HTML_COMMENT_TAG_PATTERN: re.Pattern[str] | None = None
-
-
-def _html_comment_tag_pattern() -> re.Pattern[str]:
-    """Return the tag pattern without its string-start anchor, for matches at a position."""
-
-    global _HTML_COMMENT_TAG_PATTERN
-    if _HTML_COMMENT_TAG_PATTERN is None:
-        from markdown_it.rules_inline.html_inline import HTML_TAG_RE
-
-        pattern = HTML_TAG_RE.pattern
-        _HTML_COMMENT_TAG_PATTERN = re.compile(
-            pattern[1:] if pattern.startswith("^") else pattern, HTML_TAG_RE.flags,
-        )
-    return _HTML_COMMENT_TAG_PATTERN
-
-
-def _html_block_comment_ranges(markdown: str, begin: int, finish: int) -> list[tuple[int, int, str]]:
-    """Return the comments one raw HTML block holds, through the end when one stays open."""
-
-    pattern = _html_comment_tag_pattern()
-    ranges: list[tuple[int, int, str]] = []
-    cursor = begin
-    while True:
-        index = markdown.find("<!--", cursor, finish)
-        if index < 0:
-            return ranges
-        # A CommonMark comment body never holds "--", so the first "-->" after
-        # the opener is the only place the tag can end.
-        close = markdown.find("-->", index + 4, finish)
-        end = finish if close < 0 else close + 3
-        match = pattern.match(markdown, index, end)
-        if match is None:
-            ranges.append((index, finish, _MARKDOWN_COMMENT))
-            return ranges
-        ranges.append((index, match.end(), _MARKDOWN_COMMENT))
-        cursor = match.end()
-
-
-def _markdown_protected_ranges(markdown: str) -> list[tuple[int, int, str]]:
-    """Return the raw ranges CommonMark reads as code or as an HTML comment.
-
-    One parse decides both, so a backtick or a fence marker inside a comment
-    stays literal, and a comment inside a code example stays literal too.
-    """
-
-    from markdown_it import MarkdownIt
-    from markdown_it.rules_inline import backtick, html_inline
-
-    line_starts = [0]
-    line_starts.extend(match.end() for match in re.finditer("\n", markdown))
-    line_starts.append(len(markdown))
-    ranges: list[tuple[int, int, str]] = []
-    inline_blocks: list[tuple[int, int]] = []
-    base = 0
-
-    def capture(rule, state, silent):
-        start = state.pos
-        first = len(state.tokens)
-        matched = rule(state, silent)
-        if matched and not silent:
-            for token in state.tokens[first:]:
-                if token.type == "code_inline":
-                    ranges.append((base + start, base + state.pos, _MARKDOWN_INLINE_CODE))
-                    break
-                if token.type == "html_inline" and token.content.startswith("<!--"):
-                    ranges.append((base + start, base + state.pos, _MARKDOWN_COMMENT))
-                    break
-        return matched
-
-    parser = MarkdownIt("commonmark", {"html": True})
-    blocks = parser.parse(markdown)
-    for token in blocks:
-        if not token.map:
-            continue
-        begin, finish = token.map
-        start = line_starts[begin]
-        end = line_starts[min(finish, len(line_starts) - 1)]
-        if token.type in {"fence", "code_block"}:
-            ranges.append((start, end, _MARKDOWN_BLOCK_CODE))
-        elif token.type == "html_block":
-            ranges.extend(_html_block_comment_ranges(markdown, start, end))
-        elif token.type == "inline":
-            inline_blocks.append((start, end))
-
-    parser.inline.ruler.at("backticks", lambda state, silent: capture(backtick, state, silent))
-    parser.inline.ruler.at("html_inline", lambda state, silent: capture(html_inline, state, silent))
-    for start, end in inline_blocks:
-        base = start
-        parser.inline.parse(markdown[start:end], parser, {}, [])
-
-    ranges.sort()
-    return ranges
+    return rewrite_reference_prose(markdown, rewrite_segment)
 
 
 def _markdown_segments_with_kinds(
@@ -4321,46 +4227,23 @@ def _markdown_segments_with_kinds(
     return segments
 
 
-def _markdown_segments_from_ranges(
-    markdown: str, ranges: Sequence[tuple[int, int, str]],
-) -> list[tuple[str, bool, bool, bool]]:
-    return [segment[:4] for segment in _markdown_segments_with_kinds(markdown, ranges)]
-
-
-def _markdown_code_aware_segments(markdown: str) -> list[tuple[str, bool, bool, bool]]:
-    """Split Markdown into (segment, is_code, is_fenced, opens_fence) parts.
-
-    Fenced blocks, indented code blocks and inline code spans stay literal, so
-    every caller reads code examples exactly as the link rewriter leaves them.
-    The opening flag keeps two blocks that follow each other apart.
-    """
-
-    return _markdown_segments_from_ranges(markdown, _markdown_protected_ranges(markdown))
+def _escape_source_marker_comments(markdown: str) -> str:
+    pattern = re.compile(r"\A<!--\s*personal-context-managed-source\b", re.IGNORECASE)
+    return rewrite_markdown_comments(
+        markdown, lambda comment: pattern.sub("&lt;!-- personal-context-managed-source", comment)
+    )
 
 
 def _insert_managed_source_marker(markdown: str, *, source_id: str) -> str:
     markers = _managed_source_ids(markdown)
     if len(markers) > 1 or (markers and markers[0] != source_id):
         raise _pipeline_error("legacy managed source marker is ambiguous")
-    escaped = rewrite_markdown_prose(
-        markdown,
-        lambda prose: re.sub(
-            r"<!--\s*personal-context-managed-source\b",
-            "&lt;!-- personal-context-managed-source",
-            prose,
-            flags=re.IGNORECASE,
-        ),
-    )
-    heading = re.search(r"(?m)^# [^\r\n]+(?:\r?\n|$)", code_masked_markdown(escaped))
-    if heading is None:
+    escaped = _escape_source_marker_comments(markdown)
+    offset = _top_level_heading_end(escaped)
+    if offset is None:
         raise _pipeline_error("legacy managed source page has no top-level heading")
-    return (
-        escaped[slice(None, heading.end())]
-        + "\n"
-        + _managed_source_comment(source_id)
-        + "\n"
-        + escaped[slice(heading.end(), None)]
-    )
+    newline = _markdown_newline(escaped)
+    return escaped[:offset] + newline + _managed_source_comment(source_id) + newline + escaped[offset:]
 
 
 def _apply_context_layout_normalization(
@@ -6983,23 +6866,17 @@ def _rules_source_page(
 ) -> str:
     title = _markdown_label(title_override or str(document.get("title") or document.get("logical_id") or "来源"))
     markdown = str(document.get("markdown", "")).rstrip()
-    # Untrusted source text may quote the program marker. Only real prose is
-    # neutralized, so fenced, indented and inline examples stay byte-for-byte.
-    markdown = rewrite_markdown_prose(
-        markdown,
-        lambda prose: re.sub(
-            r"<!--\s*personal-context-managed-source\b",
-            "&lt;!-- personal-context-managed-source",
-            prose,
-            flags=re.IGNORECASE,
-        ),
-    )
+    markdown = _escape_source_marker_comments(markdown)
     summary_input = rewrite_reference_prose(markdown, lambda prose: _SHORT_REFERENCE.sub("", prose)).strip()
     preview = _deterministic_briefing_preview(summary_input)
-    # The preview flattens indented examples into prose, so a token that would
-    # become a live reference there is dropped instead of failing the run.
+    # Flattening and truncation can turn a literal example into active
+    # syntax. Clean only the generated copy, never the stored source body.
     derived = rewrite_reference_prose(
-        str(preview["summary"]).strip(), lambda prose: _SHORT_REFERENCE.sub("", prose)
+        str(preview["summary"]).strip(),
+        lambda prose: _SHORT_REFERENCE.sub("", prose).partition("[[ref:")[0],
+    )
+    derived = rewrite_markdown_comments(
+        derived, lambda comment: "" if _is_managed_comment(comment) else comment
     ).strip()
     summary = summary_override or derived or _EMPTY_DETERMINISTIC_PREVIEW
     from .context_guidance import source_page
@@ -12000,7 +11877,7 @@ def _snapshot_context_nodes(
     for relative, (_, fingerprint) in _snapshot_managed_files(root).items():
         if relative.casefold().endswith(".md"):
             markdown = _extended_path(root / relative).read_text(encoding="utf-8")
-            relocated = rewrite_markdown_prose(markdown, lambda text: _MARKDOWN_LINK_TOKEN.sub(relocate_link, text))
+            relocated = rewrite_reference_prose(markdown, lambda text: _MARKDOWN_LINK_TOKEN.sub(relocate_link, text))
             result[relative] = (fingerprint, hashlib.sha256(relocated.encode("utf-8")).hexdigest())
             if usage is not None and not _is_program_description(relative):
                 try:
