@@ -182,6 +182,9 @@ def _browser_instance_dict(inp: BrowserSubAgentInput) -> dict[str, Any] | None:
     shared-browser path). Otherwise returns a dict that survives the spawn wire
     payload and reconstructs into ``BrowserInstanceConfig`` in the child process.
     """
+    resource_provider = getattr(inp, "browser_resource_provider", "")
+    scope_namespace = getattr(inp, "browser_scope_namespace", "")
+    owner_scope = getattr(inp, "browser_owner_scope", "")
     has_config = any(
         (
             inp.browser_key,
@@ -189,9 +192,9 @@ def _browser_instance_dict(inp: BrowserSubAgentInput) -> dict[str, Any] | None:
             inp.browser_profile,
             inp.browser_driver,
             inp.browser_cdp_url,
-            inp.browser_resource_provider,
-            inp.browser_scope_namespace,
-            inp.browser_owner_scope,
+            resource_provider,
+            scope_namespace,
+            owner_scope,
         )
     )
     if not has_config:
@@ -205,12 +208,12 @@ def _browser_instance_dict(inp: BrowserSubAgentInput) -> dict[str, Any] | None:
         data["profile_name"] = inp.browser_profile
     if inp.browser_cdp_url:
         data["cdp_url"] = inp.browser_cdp_url
-    if inp.browser_resource_provider:
-        data["resource_provider"] = inp.browser_resource_provider
-    if inp.browser_scope_namespace:
-        data["scope_namespace"] = inp.browser_scope_namespace
-    if inp.browser_owner_scope:
-        data["owner_scope"] = inp.browser_owner_scope
+    if resource_provider:
+        data["resource_provider"] = resource_provider
+    if scope_namespace:
+        data["scope_namespace"] = scope_namespace
+    if owner_scope:
+        data["owner_scope"] = owner_scope
     data["driver_mode"] = inp.browser_driver or ("remote" if inp.browser_cdp_url else "managed")
     return data
 
