@@ -308,10 +308,14 @@ class Model:
                         if budget is None:
                             chunk = await stream_iterator.__anext__()
                         else:
-                            chunk = await asyncio.wait_for(
-                                stream_iterator.__anext__(),
-                                timeout=max(budget - waited_since_progress, 0.0),
-                            )
+                            remaining = budget - waited_since_progress
+                            if remaining <= 0:
+                                raise asyncio.TimeoutError
+                            # Use asyncio.timeout instead of asyncio.wait_for: in Python 3.11,
+                            # wait_for spawns a wrapper task and can swallow an external cancel
+                            # that lands on the same loop tick a buffered stream chunk resolves.
+                            async with asyncio.timeout(remaining):
+                                chunk = await stream_iterator.__anext__()
                     except StopAsyncIteration:
                         succeeded = True
                         break

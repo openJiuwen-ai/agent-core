@@ -228,3 +228,27 @@ async def test_model_stream_consumer_time_does_not_count_against_idle_budget():
         await asyncio.sleep(0.1)
 
     assert received == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_model_stream_does_not_swallow_cancel_on_immediate_chunk():
+    """Python 3.11 asyncio.wait_for swallows task.cancel() when a buffered chunk resolves on the same tick."""
+    async def immediate_then_slow_stream(**kwargs):
+        yield AssistantMessageChunk(content="chunk-1")
+        await asyncio.sleep(5.0)
+        yield AssistantMessageChunk(content="chunk-2")
+
+    model = _build_model_with_stream(
+        immediate_then_slow_stream,
+        first_timeout=30.0,
+        idle_timeout=30.0,
+    )
+
+    async def _consume():
+        return [chunk.content async for chunk in model.stream(messages=[])]
+
+    task = asyncio.create_task(_consume())
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1.0)

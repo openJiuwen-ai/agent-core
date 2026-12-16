@@ -103,6 +103,14 @@ class AgentRoundController(Protocol):
         """Cancel the running agent task."""
         ...
 
+    async def pause_agent(self) -> None:
+        """Pause the running agent round at its nearest step boundary."""
+        ...
+
+    async def resume_agent(self, *, query: str | None = None) -> None:
+        """Resume a paused agent round (warm in-place, or cold with query)."""
+        ...
+
     def leader_stop(self) -> dict | None:
         """Explicit abort barrier; only a later direct leader message releases it."""
         ...
