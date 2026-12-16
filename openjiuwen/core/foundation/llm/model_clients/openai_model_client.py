@@ -32,6 +32,12 @@ from openjiuwen.core.foundation.llm.headers_helper import (
     build_base_headers,
 )
 from openjiuwen.core.foundation.llm.model_clients.base_model_client import BaseModelClient
+from openjiuwen.core.foundation.llm.model_clients.context_overflow import (
+    is_context_overflow,
+    parse_context_limit,
+    parse_prompt_tokens,
+    trim_messages_for_limit,
+)
 from openjiuwen.core.foundation.llm.model_clients.dashscope_media import (  # noqa: F401
     DASHSCOPE_LANGUAGE_TYPE,
     DASHSCOPE_VOICE,
@@ -1323,6 +1329,55 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                 client._affinity_warning_logged = previous._affinity_warning_logged
         return client
 
+    async def _call_with_context_trim(
+            self,
+            async_client: Any,
+            params: dict,
+            *,
+            is_stream: bool,
+    ) -> Any:
+        """Call the API, trimming the prompt once when it exceeds the window.
+
+        A prompt longer than the served model's window is a hard 400 that never
+        succeeds however often it is retried. The limit is read out of that
+        error (the serving model is the authority, a configured window is not),
+        the oldest conversation rounds are dropped, and the call is made once
+        more. If nothing can be dropped the original error stands.
+        """
+        try:
+            return await self._chat_request_fallback.call(
+                async_client.chat.completions.create,
+                params,
+                is_stream=is_stream,
+            )
+        except Exception as exc:
+            if not is_context_overflow(exc):
+                raise
+            limit = parse_context_limit(exc)
+            if limit is None:
+                raise
+            messages = params.get("messages")
+            trimmed = trim_messages_for_limit(
+                messages,
+                limit,
+                prompt_tokens=parse_prompt_tokens(exc),
+            )
+            if trimmed is None:
+                raise
+            logger.warning(
+                "prompt exceeded the model context window; retrying once with trimmed "
+                "messages (limit=%s tokens, messages %s -> %s)",
+                limit,
+                len(messages or []),
+                len(trimmed),
+            )
+            params["messages"] = trimmed
+            return await self._chat_request_fallback.call(
+                async_client.chat.completions.create,
+                params,
+                is_stream=is_stream,
+            )
+
     async def invoke(
             self,
             messages: Union[str, List[BaseMessage], List[dict]],
@@ -1421,8 +1476,8 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                 params["timeout"] = timeout
 
             # Call API
-            response = await self._chat_request_fallback.call(
-                async_client.chat.completions.create,
+            response = await self._call_with_context_trim(
+                async_client,
                 params,
                 is_stream=False,
             )
@@ -1638,8 +1693,8 @@ class OpenAIModelClient(DashScopeMediaMixin, BaseModelClient):
                         yield parsed_chunk
             else:
                 sdk_client_used = True
-                response_stream = await self._chat_request_fallback.call(
-                    async_client.chat.completions.create,
+                response_stream = await self._call_with_context_trim(
+                    async_client,
                     params,
                     is_stream=True,
                 )
